@@ -32,7 +32,11 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -50,6 +54,7 @@ from serving.servers.routers.routing_info import (
     _provider_for_error,
     merge_adapter_routing,
 )
+from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
@@ -94,6 +99,12 @@ _SENTINEL: Any = object()
 
 def _extract_exception_status_code(exc: BaseException, default: int = 500) -> int:
     """Return the HTTP status carried by common upstream exception shapes."""
+    # No enabled route takes the request's media: the request's to change, and
+    # never a 503 a client retries. A ValueError, so it is read before anything
+    # that would answer a status-less exception 500.
+    if isinstance(exc, UnsupportedInputModalityError):
+        return 400
+
     # A decline by an engine's admission process that nothing carried to the
     # cloud: the request reached no engine, and the decline has no status.
     if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
@@ -135,6 +146,19 @@ def _extract_exception_status_code(exc: BaseException, default: int = 500) -> in
         return int(status_code)
     except (TypeError, ValueError):
         return default
+
+
+#: The statuses with which an upstream refuses a request for the request's own
+#: fault: malformed (400), too large (413), or unprocessable (422). Not 401,
+#: 402, 403 or 404: from an upstream those reject the gateway's own key,
+#: account or configured model id, an outage for every caller. Not 408 or 429:
+#: the service could not take the request now. Both are the operator's to see.
+_CALLER_ERROR_STATUSES = frozenset({400, 413, 422})
+
+
+def _is_caller_error(status_code: int) -> bool:
+    """Whether a failed stream's status says the request was at fault, not the gateway."""
+    return status_code in _CALLER_ERROR_STATUSES
 
 
 def _is_empty_completion(response_for_db: dict[str, Any]) -> bool:
@@ -473,6 +497,9 @@ class StreamSession:
         # Whether that failure was an upstream "model queued" answer (see
         # ``model_queued``); crosses to the caller the same way.
         self._model_queued = False
+        # How the caller answers a failure routing refused before sending
+        # anything (see ``refusal``); crosses to it the same way.
+        self._refusal: RoutingRefusal | None = None
 
     # -- public surface ------------------------------------------------------
 
@@ -508,6 +535,18 @@ class StreamSession:
         failed-request alert leaves the 503 out.
         """
         return self._model_queued
+
+    @property
+    def refusal(self) -> RoutingRefusal | None:
+        """How to answer this stream's failure, when routing refused the request.
+
+        Set when no route could be dispatched to (``routing_refusal``): its media
+        no enabled route accepts, or none can take it right now. Read by the
+        callers that turn a failure before the commit into the response's
+        status, so the client gets the refusal's own body and ``Retry-After``
+        rather than the generic envelope an error frame becomes. None otherwise.
+        """
+        return self._refusal
 
     @property
     def served_route(self) -> dict[str, Any]:
@@ -805,47 +844,83 @@ class StreamSession:
 
             await self._finalize_success()
         except Exception as exc:
-            # exc_info, not just the scrubbed user message: a router-internal
-            # crash (as opposed to a relayed upstream error) leaves no other
-            # trace anywhere. The IndexError behind #1361 ran for 18 days with
-            # nothing in the logs but "Internal server error" -- no type, no
-            # frame, nothing to grep for.
-            # The ``extra`` is load-bearing, not decoration: ``StreamFailureRateRule``
-            # (serving/observability/alert_rules.py) selects on ``event`` and scopes
-            # its window by ``model``. Matching a structured attribute rather than a
-            # substring of this message is what keeps the alert engine -- whose
-            # handler sits on the root logger and therefore sees its own output --
-            # from ever triggering the rule on a record it emitted itself. Removing
-            # or renaming these fields silently disables that alert; the message
-            # text stays as it is because operators grep for it.
-            logger.error(
-                f"Stream failed for model={self._model} request_id={self._request_id}",
-                exc_info=True,
-                extra={
-                    "event": "stream_failed",
-                    "model": self._model,
-                    # Class name only. The exception *message* can quote relayed
-                    # upstream text, which can echo the caller's own content, and
-                    # this field is rendered on an alert card.
-                    "error_type": type(exc).__name__,
-                },
+            self._refusal = routing_refusal(
+                exc, model=self._response_model or self._model, request_id=self._request_id
             )
+            exc_status_code = (
+                self._refusal.status
+                if self._refusal is not None
+                else _extract_exception_status_code(exc)
+            )
+            # A routing refusal names its own status: 400 for media no enabled
+            # route takes, 503 when one exists but cannot take it now.
+            callers_fault = _is_caller_error(exc_status_code)
+            if callers_fault:
+                # The request's own fault, answered with the 4xx it earned: a
+                # routing refusal (#2076: media no enabled route takes) or an
+                # upstream that refused the request itself (context length, an
+                # effort level, a media URL). Nothing failed, so no traceback and
+                # no ``stream_failed`` event: ``StreamFailureRateRule`` counts
+                # streams that failed on their own, and a client looping on a bad
+                # request would otherwise page about a healthy model (#2107).
+                logger.info(
+                    f"Stream refused for model={self._model} request_id={self._request_id}: "
+                    f"{type(exc).__name__}, status {exc_status_code}",
+                    extra={
+                        "event": "stream_refused",
+                        "model": self._model,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            else:
+                # exc_info, not just the scrubbed user message: a router-internal
+                # crash (as opposed to a relayed upstream error) leaves no other
+                # trace anywhere. The IndexError behind #1361 ran for 18 days with
+                # nothing in the logs but "Internal server error" -- no type, no
+                # frame, nothing to grep for.
+                # The ``extra`` is load-bearing, not decoration: ``StreamFailureRateRule``
+                # (serving/observability/alert_rules.py) selects on ``event`` and scopes
+                # its window by ``model``. Matching a structured attribute rather than a
+                # substring of this message is what keeps the alert engine -- whose
+                # handler sits on the root logger and therefore sees its own output --
+                # from ever triggering the rule on a record it emitted itself. Removing
+                # or renaming these fields silently disables that alert; the message
+                # text stays as it is because operators grep for it.
+                logger.error(
+                    f"Stream failed for model={self._model} request_id={self._request_id}",
+                    exc_info=True,
+                    extra={
+                        "event": "stream_failed",
+                        "model": self._model,
+                        # Class name only. The exception *message* can quote relayed
+                        # upstream text, which can echo the caller's own content, and
+                        # this field is rendered on an alert card.
+                        "error_type": type(exc).__name__,
+                    },
+                )
             await self._finalize_failure(exc)
-            exc_status_code = _extract_exception_status_code(exc)
-            user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
-            error_chunk = {
-                "error": {
-                    "message": user_msg,
-                    "type": "server_error",
-                    "code": exc_status_code,
+            if self._refusal is not None:
+                # Nothing was sent: say why in the client's terms, naming no
+                # endpoint, rather than as an internal error.
+                error_chunk = self._refusal.stream_frame()
+            else:
+                user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
+                error_chunk = {
+                    "error": {
+                        "message": user_msg,
+                        "type": "server_error",
+                        "code": exc_status_code,
+                    }
                 }
-            }
             error_msg = f"data: {json.dumps(error_chunk)}\n\n"
             # Before the commit this is the stream's first item, and no role chunk
             # precedes it: the SSE handler turns it into the HTTP status in
             # ``code`` (``completions.py``). After the commit it is the in-band
             # report it has always been.
-            logger.error(f"Yielding error chunk: {error_msg}")
+            if callers_fault:
+                logger.info(f"Yielding error chunk: {error_msg}")
+            else:
+                logger.error(f"Yielding error chunk: {error_msg}")
             yield error_msg
         except (asyncio.CancelledError, GeneratorExit):
             # Both a TimeoutMiddleware deadline (cancels the response task via

@@ -31,10 +31,10 @@ def _scan_cdf(profile: ProviderProfile, threshold_sec: float, now: float) -> flo
     """The scan the profile used to run, as a reference."""
     profile._prune(now)
     events = list(profile._events)
-    timed = [ttft for _ts, ttft, err, _p in events if err is None and ttft > 0]
+    timed = [ttft for _ts, ttft, err in events if err is None and ttft > 0]
     if not timed:
         return 0.0
-    errors = sum(1 for _ts, _ttft, err, _p in events if err is not None)
+    errors = sum(1 for _ts, _ttft, err in events if err is not None)
     within = sum(1 for ttft in timed if ttft / 1000.0 <= threshold_sec)
     return (1.0 - errors / len(events)) * (within / len(timed))
 
@@ -110,7 +110,7 @@ def test_the_one_checkpoint_look_ahead_decides_like_the_full_scan(seed):
         selected_endpoint = decision.metadata["selected_endpoint"]
         for checkpoint in checkpoints:
             now = time.time()
-            candidates, _ = router._build_candidates(
+            candidates = router._build_candidates(
                 "m", prompt_tokens=2000, predicted_output_tokens=512.0, envelope=None, now=now
             )
             kwargs = {

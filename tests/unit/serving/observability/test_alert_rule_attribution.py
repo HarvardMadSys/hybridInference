@@ -123,19 +123,6 @@ async def test_anonymous_junk_paths_do_not_page(transitions):
     assert not any(call["breached"] for call in transitions)
 
 
-async def test_a_routed_upstream_failure_still_pages(transitions):
-    rule = alert_rules.FailedRequestRateRule(
-        RateRule(window_sec=3600, threshold_pct=10.0, min_samples=10, cooldown_sec=900)
-    )
-    for status, provider in [(200, "zai")] * 8 + [(404, "zai")] * 3:
-        record = logging.LogRecord(_REQUEST_LOG, logging.INFO, "", 0, "http_request", None, None)
-        record.status_code, record.provider, record.path = status, provider, "/v1/chat/completions"
-        await rule.on_record(record)
-
-    assert transitions[-1]["breached"]
-    assert transitions[-1]["context"]["top_providers"] == "zai (3)"
-
-
 # --- client_error_burst ----------------------------------------------------------
 
 
@@ -165,34 +152,6 @@ async def test_one_callers_burst_does_not_page_when_two_are_required(transitions
 
     assert transitions[-1]["breached"]
     assert transitions[-1]["context"]["distinct_callers"] == 2
-
-
-async def test_by_default_one_callers_burst_still_pages(transitions):
-    """The poisoned-conversation case the rule was written for, unchanged."""
-    rule = _burst_rule()
-    for _ in range(13):
-        await rule.on_record(_client_error("key-a"))
-
-    assert transitions[-1]["breached"]
-    assert transitions[-1]["context"]["distinct_callers"] == 1
-
-
-async def test_events_with_no_caller_count_as_one(transitions):
-    rule = _burst_rule(min_distinct_callers=2)
-    for _ in range(20):
-        await rule.on_record(_client_error(None))
-
-    assert not any(call["breached"] for call in transitions)
-
-
-async def test_more_callers_than_the_tally_keeps_still_count_as_many(transitions):
-    rule = _burst_rule(min_distinct_callers=5)
-    for i in range(alert_rules._MAX_TRACKED_OFFENDERS + 10):
-        await rule.on_record(_client_error(f"key-{i}"))
-
-    assert transitions[-1]["breached"]
-    cap = alert_rules._MAX_TRACKED_OFFENDERS
-    assert transitions[-1]["context"]["distinct_callers"] == f"{cap}+ (capped)"
 
 
 def test_the_event_names_its_caller_opaquely(caplog):

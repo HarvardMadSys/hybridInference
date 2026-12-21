@@ -1,8 +1,11 @@
 import * as React from 'react';
 
+import { deploymentDefaultAssets } from '@/lib/site-assets';
+
 import {
   resolveRuntimeSiteConfig,
   withAgentsUrl,
+  withDefaultAssets,
   withOpenInfraUrl,
   type RuntimeSiteConfig,
 } from './site-config';
@@ -84,9 +87,14 @@ async function loadRuntimeSiteConfigUncached(): Promise<RuntimeSiteConfig> {
       throw new SiteConfigLoadError('Runtime site configuration response is not valid JSON.');
     }
 
-    return withOpenInfraUrl(
-      withAgentsUrl(resolveRuntimeSiteConfig(document), runtimeAgentsUrl()),
-      publicHttpsUrl('OPENINFRA_PUBLIC_URL'),
+    // deploymentDefaultAssets never throws: a missing or unreadable file is
+    // just no default, never a failed site configuration.
+    return withDefaultAssets(
+      withOpenInfraUrl(
+        withAgentsUrl(resolveRuntimeSiteConfig(document), runtimeAgentsUrl()),
+        publicHttpsUrl('OPENINFRA_PUBLIC_URL'),
+      ),
+      await deploymentDefaultAssets(),
     );
   } catch (error) {
     const reason = controller.signal.aborted

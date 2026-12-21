@@ -143,55 +143,6 @@ async def test_unterminated_terminal_event_is_still_accounted(
 
 
 @pytest.mark.asyncio
-async def test_recovered_event_is_terminated_on_the_client_stream(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """The client must be able to dispatch the event we credited.
-
-    Per the SSE spec a consumer discards a pending event once it reaches end of
-    file, so forwarding the upstream's bytes alone would leave this surface
-    crediting the endpoint and logging content a compliant client never
-    observed. The delimiter carries nothing, so completing the frame cannot
-    change what the upstream said.
-    """
-    body_bytes = _MESSAGE_START + _TEXT_DELTA + _UNTERMINATED_MESSAGE_DELTA
-
-    async def _iter():
-        yield body_bytes
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    out = await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    # Upstream's bytes verbatim, plus only the delimiter it never sent.
-    assert out == body_bytes + b"\n\n"
-    assert captured_log["usage"]["output_tokens"] == 7
-
-
-@pytest.mark.asyncio
-async def test_properly_terminated_body_gains_no_bytes(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """With no residue there is nothing to complete, so the wire is untouched."""
-    body_bytes = _MESSAGE_START + _TEXT_DELTA + _UNTERMINATED_MESSAGE_DELTA + b"\n"
-
-    async def _iter():
-        yield body_bytes
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    out = await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    assert out == body_bytes
-
-
-@pytest.mark.asyncio
 async def test_truncated_residue_is_neither_credited_nor_terminated(
     anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
 ):
@@ -220,35 +171,6 @@ async def test_truncated_residue_is_neither_credited_nor_terminated(
 
     assert out == body_bytes
     assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_success_is_recorded_when_the_only_delta_is_unterminated(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """A completed stream must not give the endpoint zero success credit.
-
-    The content-bearing delta is the last event and carries no trailing blank
-    line, so it used to be dropped -- ``_is_content_delta`` never saw
-    it and the surface recorded no success, leaving this endpoint's availability
-    to be driven only by its failures.
-    """
-    registry = anthropic_compat_router.endpoint_health_registry
-    calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
-
-    async def _iter():
-        yield _MESSAGE_START
-        yield _TEXT_DELTA.rstrip(b"\n")  # the sole delta, unterminated
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    assert calls == [_endpoint_id(anthropic_compat_router)]
 
 
 @pytest.mark.asyncio

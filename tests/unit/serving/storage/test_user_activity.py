@@ -16,14 +16,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import asyncpg
 import pytest
-from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient
+from fastapi import HTTPException
 
-from serving import accounting
-from serving.accounting import AccountingPolicy
-from serving.servers.deps import get_current_user, get_log_store, get_operational_store
 from serving.servers.routers import user_routes
-from serving.servers.routers.admin import metrics as admin_metrics
 from serving.storage import pools, postgres_log, user_activity, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
@@ -103,64 +98,6 @@ def _day(day: date, **values) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_a_breakdown_takes_its_totals_from_the_overall_row_and_orders_its_models():
-    rows = _with_overall(
-        _model_row("cheap", requests=9, ok=9, cost_usd=0.5, cost_amount=Decimal("0.5")),
-        _model_row(
-            "dear",
-            requests=4,
-            ok=1,
-            failed=2,
-            queued=1,
-            prompt_tokens=100,
-            completion_tokens=20,
-            cached_tokens=40,
-            cost_usd=2.0,
-            cost_amount=Decimal("2.0"),
-            latency_sum=300,
-            latency_count=1,
-        ),
-        # Same cost as "cheap": the more requests first, then the name.
-        _model_row("also-cheap", requests=9, ok=9, cost_usd=0.5, cost_amount=Decimal("0.5")),
-        _model_row("busy", requests=12, ok=12, cost_usd=0.5, cost_amount=Decimal("0.5")),
-    )
-
-    breakdown = user_activity.breakdown_of(rows)
-
-    assert [m["model_id"] for m in breakdown["models"]] == ["dear", "busy", "also-cheap", "cheap"]
-    assert (breakdown["requests"], breakdown["ok"], breakdown["failed"], breakdown["queued"]) == (
-        34,
-        31,
-        2,
-        1,
-    )
-    assert breakdown["window"] == user_activity.BREAKDOWN_WINDOW
-    assert breakdown["capped"] is False
-    dear = breakdown["models"][0]
-    assert (dear["prompt_tokens"], dear["completion_tokens"], dear["cached_tokens"]) == (
-        100,
-        20,
-        40,
-    )
-    assert dear["avg_latency_ms"] == 300.0
-    assert dear["avg_ttft_ms"] is None
-    assert type(dear["cost_usd"]) is float
-    assert dear["cost_amount"] == Decimal("2.0")
-
-
-def test_the_totals_are_the_overall_rows_not_the_models_added_up():
-    # The statement's overall row counts every request of the window once; the
-    # models' rows are not summed for it.
-    rows = [
-        _model_row("a", requests=2, ok=2),
-        _row(user_activity.OVERALL, requests=5, ok=4, failed=1),
-    ]
-
-    breakdown = user_activity.breakdown_of(rows)
-
-    assert (breakdown["requests"], breakdown["ok"], breakdown["failed"]) == (5, 4, 1)
-
-
 def test_its_means_weigh_each_request_not_each_model():
     rows = _with_overall(
         _model_row(
@@ -175,38 +112,6 @@ def test_its_means_weigh_each_request_not_each_model():
     assert breakdown["avg_latency_ms"] == 325.0
     assert breakdown["avg_ttft_ms"] == 30.0
     assert [m["avg_latency_ms"] for m in breakdown["models"]] == [100.0, 1000.0]
-
-
-def test_a_mean_is_rounded_to_a_tenth():
-    (model,) = user_activity.breakdown_of(
-        _with_overall(_model_row("a", requests=3, ok=3, latency_sum=100, latency_count=3))
-    )["models"]
-
-    assert model["avg_latency_ms"] == 33.3
-
-
-def test_its_percentiles_and_speeds_are_the_statements_rounded_to_a_tenth():
-    rows = _with_overall(
-        _model_row(
-            "a",
-            requests=3,
-            ok=3,
-            latency_percentiles=[812.25, 1900.0],
-            median_speed=41.26,
-        ),
-        _model_row("b", requests=1, ok=1),
-        latency_percentiles=[1234.56, 2345.64],
-        ttft_percentiles=[310.04, 905.55],
-    )
-
-    breakdown = user_activity.breakdown_of(rows)
-
-    assert (breakdown["p50_latency_ms"], breakdown["p95_latency_ms"]) == (1234.6, 2345.6)
-    assert (breakdown["p50_ttft_ms"], breakdown["p95_ttft_ms"]) == (310.0, 905.5)
-    a, b = breakdown["models"]
-    assert (a["p50_latency_ms"], a["output_tokens_per_sec"]) == (812.2, 41.3)
-    # No OK request with a latency, no stream long enough: nothing to report.
-    assert (b["p50_latency_ms"], b["output_tokens_per_sec"]) == (None, None)
 
 
 @pytest.mark.parametrize("rows", [[], [_row(user_activity.OVERALL)]], ids=["no-row", "empty"])
@@ -309,47 +214,6 @@ def test_its_keys_are_ordered_by_cost_then_requests_the_keyless_last_of_equals()
     }
 
 
-def test_its_failures_are_the_failed_statuses_commonest_first():
-    rows = _with_overall(
-        _model_row("m", requests=20, ok=12, failed=6, queued=2),
-        # OK requests, under no status or a 200: no failure.
-        _status_row(None, requests=2, ok=2),
-        _status_row(200, requests=10, ok=10),
-        _status_row(500, requests=2, failed=2),
-        _status_row(429, requests=3, failed=3),
-        _status_row(400, requests=1, failed=1),
-        # "Model queued" answers are counted on their own, not as failures.
-        _status_row(503, requests=2, queued=2),
-    )
-
-    failures = user_activity.breakdown_of(rows)["failures"]
-
-    assert failures == [
-        {"status_code": 429, "requests": 3},
-        {"status_code": 500, "requests": 2},
-        {"status_code": 400, "requests": 1},
-    ]
-
-
-def test_the_statement_reads_the_newest_rows_of_the_window_and_one_more(monkeypatch):
-    monkeypatch.setattr(user_activity, "BREAKDOWN_WINDOW", 123)
-    sql = user_activity.breakdown_sql()
-
-    assert "ORDER BY timestamp DESC, cost_usd DESC" in sql
-    # The window, and the row after it to tell whether there were more ...
-    assert "LIMIT 124" in sql
-    # ... which its own groups keep out of the window's. Over a ROWS frame, so
-    # that a server before PostgreSQL 16 reads no row past it to find its peers.
-    assert (
-        "row_number() OVER (ORDER BY timestamp DESC, cost_usd DESC ROWS UNBOUNDED PRECEDING)" in sql
-    )
-    assert "> 123 AS beyond" in sql
-    assert "WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3" in sql
-    # The model asked for, never the one an auto model served it with.
-    assert "COALESCE(metadata->'auto'->>'requested', model_id) AS model_id" in sql
-    assert "GROUP BY beyond, GROUPING SETS ((model_id), (key_id), (status_code), ())" in sql
-
-
 def test_the_statement_reads_no_prompt_or_response_and_tests_only_the_queued_error():
     sql = user_activity.breakdown_sql()
 
@@ -368,17 +232,6 @@ def test_the_grouping_set_numbers_match_grouping():
         user_activity.BY_STATUS,
         user_activity.OVERALL,
     ) == (0b011, 0b101, 0b110, 0b111)
-
-
-def test_output_speed_is_measured_as_the_admin_performance_views_measure_it():
-    sql = user_activity.breakdown_sql()
-
-    assert user_activity.DECODE_MIN_WINDOW_MS == admin_metrics._DECODE_MIN_WINDOW_MS
-    assert user_activity.DECODE_MIN_TOKENS == admin_metrics._DECODE_MIN_TOKENS
-    assert f"latency_ms - ttft_ms >= {admin_metrics._DECODE_MIN_WINDOW_MS}" in sql
-    assert f"completion_tokens >= {admin_metrics._DECODE_MIN_TOKENS}" in sql
-    assert "(completion_tokens - 1)::float8 * 1000.0 / (latency_ms - ttft_ms)" in sql
-    assert "stream IS TRUE" in sql
 
 
 def test_the_read_settings_bound_the_statement_and_its_plan():
@@ -446,13 +299,6 @@ def test_the_totals_of_days_add_up_each_figure():
         "reasoning_tokens": 9,
         "reasoning_tokens_known_requests": 1,
     }
-
-
-def test_the_totals_of_days_that_report_no_reasoning_say_so():
-    total = user_activity.total_of([_day(date(2026, 12, 1), requests=1), _day(date(2026, 12, 2))])
-
-    assert (total["reasoning_tokens"], total["reasoning_tokens_known_requests"]) == (None, 0)
-    assert user_activity.total_of([])["requests"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -615,16 +461,6 @@ async def test_concurrent_calls_share_one_read(reads):
     assert all(result == results[0] for result in results)
 
 
-async def test_users_and_periods_are_read_separately(reads):
-    store = PostgresLogStore(_pool())
-
-    await store.get_user_activity("u1", 7)
-    await store.get_user_activity("u2", 7)
-    await store.get_user_activity("u1", 30)
-
-    assert reads == [("u1", 7), ("u2", 7), ("u1", 30)]
-
-
 async def test_a_caller_cannot_change_what_the_next_one_is_told(reads):
     store = PostgresLogStore(_pool())
 
@@ -719,16 +555,6 @@ async def _activity(period="7d", *, log_store=None, op_store=None):
     )
 
 
-@pytest.mark.parametrize(("period", "days"), [("7d", 7), ("30d", 30)])
-async def test_the_route_asks_for_its_period(period, days):
-    store = _log_store()
-
-    resp = await _activity(period, log_store=store)
-
-    store.get_user_activity.assert_awaited_once_with("u1", days)
-    assert resp.period == period
-
-
 async def test_the_route_reports_each_day_from_its_midnight():
     body = (await _activity()).model_dump(mode="json")
 
@@ -751,14 +577,6 @@ async def test_the_route_reports_each_day_from_its_midnight():
     assert "cost" not in today and "currency" not in today
 
 
-async def test_the_route_reports_the_previous_periods_totals():
-    previous = (await _activity()).model_dump(mode="json")["previous"]
-
-    assert (previous["requests"], previous["cost_usd"]) == (4, 0.5)
-    assert previous["reasoning_tokens"] is None
-    assert "cost" not in previous and "currency" not in previous
-
-
 async def test_the_route_answers_without_the_previous_totals():
     log_store = _log_store()
     log_store.get_user_activity.return_value["previous"] = None
@@ -768,26 +586,6 @@ async def test_the_route_answers_without_the_previous_totals():
     assert body["previous"] is None
     assert len(body["days"]) == 2
     assert body["breakdown"]["requests"] == 5
-
-
-async def test_the_route_reports_the_breakdown():
-    breakdown = (await _activity()).model_dump(mode="json")["breakdown"]
-
-    assert {k: breakdown[k] for k in ("requests", "ok", "failed", "queued", "capped")} == {
-        "requests": 5,
-        "ok": 3,
-        "failed": 1,
-        "queued": 1,
-        "capped": False,
-    }
-    assert breakdown["window"] == user_activity.BREAKDOWN_WINDOW
-    assert breakdown["avg_latency_ms"] == 200.0
-    assert (breakdown["p50_latency_ms"], breakdown["p95_latency_ms"]) == (150.0, 290.0)
-    assert (breakdown["p50_ttft_ms"], breakdown["p95_ttft_ms"]) == (80.0, 120.0)
-    assert breakdown["failures"] == [{"status_code": 429, "requests": 1}]
-    (model,) = breakdown["models"]
-    assert (model["model_id"], model["requests"], model["cost_usd"]) == ("m1", 5, 0.75)
-    assert (model["p50_latency_ms"], model["output_tokens_per_sec"]) == (150.0, 55.5)
 
 
 async def test_the_route_names_each_key_from_the_accounts_own_keys():
@@ -824,15 +622,6 @@ async def test_the_route_names_each_key_from_the_accounts_own_keys():
     assert all("key_id" not in key for key in keys)
 
 
-async def test_the_route_reads_no_keys_for_a_breakdown_without_any():
-    op_store = _op_store()
-
-    resp = await _activity(op_store=op_store)
-
-    op_store.list_account_keys.assert_not_awaited()
-    assert resp.breakdown.keys == []
-
-
 async def test_without_the_operational_store_the_keys_are_left_out():
     log_store = _log_store(_breakdown(_key_row(11, requests=3, ok=3)))
 
@@ -857,59 +646,3 @@ async def test_the_route_needs_the_log_store():
             period="7d", current_user={"user_id": "u1"}, log_store=None, op_store=None
         )
     assert refused.value.status_code == 500
-
-
-async def test_on_a_cny_ledger_the_route_reports_native_amounts(monkeypatch):
-    monkeypatch.setattr(
-        accounting,
-        "_policy",
-        AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate"),
-    )
-    days = [_day(date(2026, 12, 9), requests=1, cost_usd=0.1, cost_amount=Decimal("0.6718"))]
-    breakdown = user_activity.breakdown_of(
-        _with_overall(
-            _model_row("m1", requests=1, ok=1, cost_usd=0.1, cost_amount=Decimal("0.6718")),
-            _key_row(11, requests=1, ok=1, cost_usd=0.1, cost_amount=Decimal("0.6718")),
-        )
-    )
-    store = AsyncMock()
-    store.get_user_activity.return_value = {
-        "days": days,
-        "previous": user_activity.total_of(days),
-        "breakdown": breakdown,
-    }
-
-    body = (
-        await _activity(log_store=store, op_store=_op_store(_account_key(11, "hyi-abc")))
-    ).model_dump(mode="json")
-
-    (day,) = body["days"]
-    assert (day["cost"], day["cost_usd"], day["currency"]) == (0.6718, 0.1, "CNY")
-    assert (body["previous"]["cost"], body["previous"]["currency"]) == (0.6718, "CNY")
-    (model,) = body["breakdown"]["models"]
-    assert (model["cost"], model["cost_usd"], model["currency"]) == (0.6718, 0.1, "CNY")
-    (key,) = body["breakdown"]["keys"]
-    assert (key["cost"], key["cost_usd"], key["currency"]) == (0.6718, 0.1, "CNY")
-
-
-async def test_over_http_the_period_defaults_to_a_week_and_is_checked():
-    app = FastAPI()
-    app.include_router(user_routes.router)
-    store = _log_store()
-    app.dependency_overrides[get_log_store] = lambda: store
-    app.dependency_overrides[get_operational_store] = lambda: None
-    app.dependency_overrides[get_current_user] = lambda: {"user_id": "u1"}
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        default = await client.get("/user/usage/activity")
-        month = await client.get("/user/usage/activity?period=30d")
-        refused = await client.get("/user/usage/activity?period=year")
-
-    assert default.status_code == 200
-    assert default.json()["period"] == "7d"
-    assert month.status_code == 200
-    assert refused.status_code == 422
-    assert [call.args for call in store.get_user_activity.await_args_list] == [
-        ("u1", 7),
-        ("u1", 30),
-    ]

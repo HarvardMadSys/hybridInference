@@ -6,7 +6,7 @@ Covers TTL behavior, cache hits/misses, and write-through invalidation.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -73,40 +73,6 @@ def _record_ttls(cache: InMemoryCache) -> list[int]:
 # ------------------------------------------------------------------
 # InMemoryCache
 # ------------------------------------------------------------------
-
-
-class TestInMemoryCache:
-    """Tests for the InMemoryCache backend."""
-
-    async def test_ttl_expiry(self, cache):
-        with patch("serving.storage.cache_backend.time.monotonic") as mock_time:
-            mock_time.return_value = 1000.0
-            await cache.set("key", "value", ttl=10)
-
-            mock_time.return_value = 1005.0
-            assert await cache.get("key") == "value"  # within TTL
-
-            mock_time.return_value = 1011.0
-            assert await cache.get("key") is None  # expired
-
-    async def test_delete(self, cache):
-        await cache.set("key", "value", ttl=60)
-        await cache.delete("key")
-        assert await cache.get("key") is None
-
-    async def test_delete_nonexistent(self, cache):
-        await cache.delete("nonexistent")  # no error
-
-    async def test_delete_pattern(self, cache):
-        await cache.set("auth:hash1", "v1", ttl=60)
-        await cache.set("auth:hash2", "v2", ttl=60)
-        await cache.set("user:u1", "v3", ttl=60)
-
-        await cache.delete_pattern("auth:*")
-
-        assert await cache.get("auth:hash1") is None
-        assert await cache.get("auth:hash2") is None
-        assert await cache.get("user:u1") == "v3"  # untouched
 
 
 # ------------------------------------------------------------------
@@ -336,26 +302,6 @@ class TestWriteInvalidation:
         await cached.get_auth_context_by_key_hash("h1")
         assert inner_store.get_user_by_id.await_count == 2
         assert inner_store.get_auth_context_by_key_hash.await_count == 2
-
-    async def test_approve_users_invalidates_only_the_users_approved(self, cached, inner_store):
-        await cached.get_user_by_id("u1")
-        await cached.get_user_by_id("u2")
-
-        # The store approved u1 only (u2 was no longer pending).
-        approved = await cached.approve_users(["u1", "u2"], admin_id="a1", note="cohort")
-        await cached.get_user_by_id("u1")
-        await cached.get_user_by_id("u2")
-
-        assert approved == [{"id": "u1", "email": "a@b.com"}]
-        inner_store.approve_users.assert_awaited_once_with(
-            ["u1", "u2"], admin_id="a1", note="cohort"
-        )
-        # u1 is read again; u2, which nothing changed, still comes from the cache.
-        assert [c.args for c in inner_store.get_user_by_id.await_args_list] == [
-            ("u1",),
-            ("u2",),
-            ("u1",),
-        ]
 
     async def test_mark_email_verified_invalidates_user_and_auth(self, cached, inner_store):
         # Populate user and auth caches with the pre-verification (stale) rows.

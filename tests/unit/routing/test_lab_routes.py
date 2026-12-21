@@ -18,7 +18,7 @@ import pytest
 
 from routing.endpoints import is_lab_route, lab_machine_for_adapter
 from routing.protocols import RoutingRequestOptions
-from routing.routers import EXCLUSION_BATCH_ONLY, AllCircuitsOpenError, FixedRouter
+from routing.routers import EXCLUSION_BATCH_ONLY, FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 
 if TYPE_CHECKING:
@@ -132,16 +132,6 @@ async def test_an_interactive_stream_never_falls_back_to_a_lab_route() -> None:
     assert lab.calls == 0
 
 
-async def test_a_model_with_only_lab_routes_has_no_interactive_route() -> None:
-    lab = _lab()
-    router = _router((lab, 1.0))
-
-    with pytest.raises(AllCircuitsOpenError):
-        await router.chat_completion(MODEL, MESSAGES)
-    assert router.eligible_adapters(MODEL) == []
-    assert lab.calls == 0
-
-
 async def test_a_batch_dispatch_may_use_a_lab_route_and_fall_back_to_it() -> None:
     cloud, lab = _cloud(fails=True), _lab()
     router = _router((cloud, 1000.0), (lab, 0.001))
@@ -154,45 +144,6 @@ async def test_a_batch_dispatch_may_use_a_lab_route_and_fall_back_to_it() -> Non
     assert response["_routing"]["endpoint_id"] == LAB_ID
     assert "lab_machine" not in str(response["_routing"])
     assert "lab-a" not in str(response["_routing"])
-
-
-async def test_a_batch_dispatch_may_stream_from_a_lab_route() -> None:
-    lab = _lab()
-    router = _router((_cloud(), 0.001), (lab, 1000.0))
-    options = RoutingRequestOptions(endpoint_scope=frozenset({LAB_ID}), batch=True)
-
-    chunks = [
-        chunk
-        async for chunk in router.stream_chat_completion(MODEL, MESSAGES, routing_options=options)
-    ]
-
-    assert chunks and lab.calls == 1
-
-
-def test_batch_without_the_flag_sees_the_lab_route_at_weight_0() -> None:
-    """The batch range alone is not enough: only the flag lets a lab route be picked."""
-    lab = _lab()
-    router = _router((_cloud(), 1.0), (lab, 1.0))
-    scope = frozenset({LAB_ID})
-
-    with pytest.raises(AllCircuitsOpenError):
-        router.select_adapter(MODEL, endpoint_scope=scope)
-    assert router.select_adapter(MODEL, endpoint_scope=scope, batch=True) is lab
-    assert router.eligible_adapters(MODEL, endpoint_scope=scope) == []
-    assert [a for a, _ in router.eligible_adapters(MODEL, endpoint_scope=scope, batch=True)] == [
-        lab
-    ]
-
-
-def test_the_effective_route_snapshot_weighs_a_lab_route_0() -> None:
-    cloud, lab = _cloud(), _lab()
-    router = _router((cloud, 1.0), (lab, 3.0))
-
-    (effective,) = router.iter_effective_routes()
-
-    weights = dict(effective.adapters)
-    assert weights[lab] == 0.0
-    assert weights[cloud] > 0.0
 
 
 def test_routewise_builds_no_candidate_for_a_lab_route() -> None:

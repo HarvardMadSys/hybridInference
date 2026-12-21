@@ -1,14 +1,21 @@
 import { BatchesSectionNav } from '../../BatchesSectionNav';
+import {
+  BatchHealthProvider,
+  BatchProblemsBanner,
+} from '@/components/features/admin/batchHealthContext';
 
 /**
- * The batch list, the batch requests, the model queue and the lab machines share
- * one section control.
+ * The Batches pages share one section control, one read of what batch work
+ * is doing now, and one banner for the faults that stop it everywhere.
  */
 export default function BatchesLayout({ children }: { children: React.ReactNode }) {
   return (
-    <div className="mt-6">
-      <BatchesSectionNav />
-      {children}
-    </div>
+    <BatchHealthProvider>
+      <div className="mt-6">
+        <BatchProblemsBanner />
+        <BatchesSectionNav />
+        {children}
+      </div>
+    </BatchHealthProvider>
   );
 }

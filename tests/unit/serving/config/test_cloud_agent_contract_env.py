@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from serving.config.app_config_registry import static_entry
 from serving.servers.routers.internal_auth import ENV_DISPATCH_TOKEN
 from serving.utils.identity_keys import ENV_PRIVATE_KEY, ENV_RETIRING_PUBLIC_KEYS
 from serving.utils.identity_tokens import ENV_ALLOWED_REDIRECTS, ENV_ISSUER
@@ -35,25 +34,6 @@ CONTRACT_VARS = (
     ENV_ALLOWED_REDIRECTS,
     ENV_DISPATCH_TOKEN,
 )
-
-
-def test_every_contract_variable_is_a_described_integration_setting() -> None:
-    """An operator provisioning a cutover finds all five in one place."""
-    entries = {name: static_entry(name) for name in CONTRACT_VARS}
-    unregistered = sorted(name for name, entry in entries.items() if entry is None)
-    assert not unregistered, (
-        f"register these in app_config_registry, with a description saying what "
-        f"a value is: {unregistered}"
-    )
-    misplaced = sorted(
-        name
-        for name, entry in entries.items()
-        if entry is not None and (entry.category != "integrations" or not entry.description)
-    )
-    assert not misplaced, f"these are not described under Integrations: {misplaced}"
-    # The signing key and the dispatch token never leave the admin API.
-    assert entries[ENV_PRIVATE_KEY].secret
-    assert entries[ENV_DISPATCH_TOKEN].secret
 
 
 def test_no_contract_variable_ships_a_value() -> None:

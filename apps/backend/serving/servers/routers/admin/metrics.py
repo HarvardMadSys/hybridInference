@@ -57,7 +57,8 @@ from serving.servers.routers.admin._common import (
     resolve_request_source_filter,
 )
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
-from serving.storage import admin_view_results, perf_metrics_index
+from serving.storage import account_rows, admin_view_results, perf_metrics_index
+from serving.storage.pools import DatabaseBusyError
 from serving.storage.utils import coerce_json_object
 from serving.utils.logging import get_logger
 
@@ -302,6 +303,16 @@ _OFFLOAD_SUMMARY_MAX_GROUPS = 100
 # gets this long, side by side with the page; past it, Postgres cancels it and the
 # list goes out with a lower bound and ``has_more`` instead of a total.
 _RECENT_REQUESTS_COUNT_BUDGET_MS = 3000
+# One account's page, read newest first through the account's own rows
+# (``account_id`` with nothing but a time range beside it): it reads at most
+# ``offset + limit + 1`` of them, so this is a backstop. Past it the list answers
+# a 503, as the user Requests page does, rather than holding a pool connection
+# for the general pool's minute.
+_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS = 5000
+_ACCOUNT_PAGE_READ_SETTINGS = (
+    f"SET LOCAL statement_timeout = '{_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS}ms'; "
+    f"{account_rows.NEWEST_FIRST_READ_SETTINGS}"
+)
 # Totals per filter tuple, so paging through one filtered list counts it once.
 # A count that ran past the budget is cached as None: it would again on the next
 # page. Longer-lived than the summaries above because paging is slower than
@@ -870,8 +881,10 @@ def _build_recent_requests_filters(
     *,
     days: int,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
     outcome: str | None = None,
     request_type: str | None = None,
@@ -925,6 +938,14 @@ def _build_recent_requests_filters(
         )
         needs_user_join = True
 
+    if account_id:
+        # Exact, unlike the substring search above: one account's requests, as
+        # Admin → Users lists them for the account it shows. A range of
+        # ``idx_api_logs_user_cost``, where the search can use no index and
+        # reads every account's rows of the lookback until it has a page.
+        params.append(account_id)
+        clauses.append(f"l.user_id = ${len(params)}")
+
     if session_id:
         # Exact match, and on the column rather than ``metadata->>'session_id'``:
         # a session id is an identifier a caller either has or does not, and the
@@ -935,7 +956,12 @@ def _build_recent_requests_filters(
         params.append(session_id)
         clauses.append(f"l.session_id = ${len(params)}")
 
-    if model_id:
+    if model_id and model_exact:
+        # One model's requests and no other's, as a link to them means: a
+        # substring would take in every model whose id contains this one.
+        params.append(model_id)
+        clauses.append(f"l.model_id = ${len(params)}")
+    elif model_id:
         params.append(_escape_ilike_substring_term(model_id))
         clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
@@ -1023,8 +1049,10 @@ async def admin_list_recent_requests(
     offset: int = 0,
     days: int = 7,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
     outcome: str | None = None,
     request_type: str | None = None,
@@ -1048,8 +1076,16 @@ async def admin_list_recent_requests(
     - offset: Pagination offset
     - days: Lookback window in days (default: 7, clamped to [1, 90])
     - user_id: Filter by user ID, name, or email (substring match)
+    - account_id: Filter to one account's requests (exact match on
+      ``api_logs.user_id``): Admin → Users lists an account's requests by it.
+      With nothing but a time range beside it, the page is read newest first,
+      ties broken by cost, through the account's own rows only
+      (:mod:`serving.storage.account_rows`), however the planner estimates it,
+      under a statement timeout past which the list answers a 503
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
-    - model_id: Filter by model ID
+    - model_id: Filter by model ID (substring match)
+    - model_exact: Match ``model_id`` exactly instead: one model's requests,
+      as the Request log opens them from a model's "See the errors" link
     - status_code: Filter by HTTP status code
     - outcome: Outcome class to show — ``"all"``, ``"errors"`` (every non-2xx/3xx
       or errored row, client disconnects included), ``"client_disconnect"``
@@ -1083,8 +1119,10 @@ async def admin_list_recent_requests(
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,
         user_id=user_id,
+        account_id=account_id,
         session_id=session_id,
         model_id=model_id,
+        model_exact=model_exact,
         status_code=status_code,
         outcome=outcome,
         request_type=request_type,
@@ -1094,6 +1132,21 @@ async def admin_list_recent_requests(
         end_time=end_time,
     )
     where_sql = "WHERE " + " AND ".join(where_clauses)
+    # One account's page is read through that account's rows alone, newest
+    # first, when nothing but a time range narrows them: such a page reads at
+    # most ``offset + limit + 1`` of the account's rows. Left to its estimates,
+    # the planner walks the timestamp index across every account's rows of the
+    # lookback for an account with few recent requests, or one its statistics
+    # count as heavy: the panel of such an account took the general pool's
+    # minute and then failed. Any other filter keeps the planner's choice: with
+    # the order forced, a filter few of a busy account's rows match would read
+    # all of its rows of the lookback to find them, and an exact session or
+    # batch has a narrower index of its own.
+    account_range, _, _ = _build_recent_requests_filters(
+        days=days, account_id=account_id, start_time=start_time, end_time=end_time
+    )
+    by_account = bool(account_id) and where_clauses == account_range
+    order_sql = account_rows.newest_first("l") if by_account else "l.timestamp DESC"
 
     # Only join users when a filter needs it — u.user_name/u.email are only
     # referenced by the user predicate, and api_logs is high-volume so the join
@@ -1153,13 +1206,23 @@ async def admin_list_recent_requests(
             FROM api_logs l
             LEFT JOIN users u ON u.id = l.user_id
             {where_sql}
-            ORDER BY l.timestamp DESC
+            ORDER BY {order_sql}
             LIMIT ${limit_idx} OFFSET ${offset_idx}
             """
 
     async def _fetch_page() -> list[Any]:
         async with db_logger.pool.acquire() as conn:
-            return await conn.fetch(page_sql, *params, limit + 1, offset)
+            if not by_account:
+                return await conn.fetch(page_sql, *params, limit + 1, offset)
+            try:
+                async with conn.transaction(readonly=True):
+                    await conn.execute(_ACCOUNT_PAGE_READ_SETTINGS)
+                    return await conn.fetch(page_sql, *params, limit + 1, offset)
+            except asyncpg.QueryCanceledError as exc:
+                # Stopped at its statement timeout: the database is too slow just now.
+                raise DatabaseBusyError(
+                    f"an account's recent requests ran past {_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS} ms"
+                ) from exc
 
     total: int | None
     if cached is not None:

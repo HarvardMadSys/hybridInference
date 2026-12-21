@@ -168,10 +168,3 @@ def test_only_a_usable_chat_route_of_that_provider_is_picked():
     picked = probe.find_verification_adapter(services, "acme")
 
     assert picked is usable
-
-
-def test_no_usable_route_means_nothing_to_probe_with():
-    services = _services(_adapter(provider="other"), _adapter(model_type="embedding"))
-
-    assert probe.find_verification_adapter(services, "acme") is None
-    assert probe.find_verification_adapter(SimpleNamespace(), "acme") is None

@@ -30,6 +30,7 @@ import {
   ADMISSIONS,
   DEPLOYMENT_TYPES,
   MODEL_TYPES,
+  NIMBUS_REMOTE_ROUTERS,
   ROUTERS,
   ROUTE_CAPABILITY_KEYS,
   adapterLabel,
@@ -45,6 +46,7 @@ import {
   newRoute,
   nimbusCloudMaxInputTokens,
   nimbusCloudTtft,
+  nimbusRemoteRouter,
   otherRouteKeys,
   parseCatalog,
   parseList,
@@ -56,7 +58,9 @@ import {
   withKey,
   withNimbusCloudMaxInputTokens,
   withNimbusCloudTtftField,
+  withNimbusRemoteRouter,
   withRouter,
+  type NimbusRemoteRouter,
 } from './modelCatalog';
 import { NOT_A_LOGIN_FIELD } from './notALoginField';
 import { POLICY_DEFAULTS } from './routingPolicy';
@@ -708,7 +712,7 @@ function ModelCard({
                 defaultLabel={`Gateway default (${defaultRouter})`}
                 hint={
                   router === 'nimbus'
-                    ? 'RouteWise sub-parameters (router_params.routewise) stay under Advanced.'
+                    ? 'Nimbus decides which requests the local engine accepts.'
                     : 'Extra router parameters (router_params), if any, are under Advanced.'
                 }
                 onChange={(value) => {
@@ -721,6 +725,18 @@ function ModelCard({
               />
               {router === 'nimbus' ? (
                 <>
+                  <SelectInput
+                    id={fid('nimbus-remote-router')}
+                    label="Remote router"
+                    options={NIMBUS_REMOTE_ROUTERS}
+                    value={nimbusRemoteRouter(model)}
+                    hint="Fixed splits on-demand traffic by weight. RouteWise also supports quota and concurrency. Switching to fixed removes RouteWise settings from Advanced."
+                    onChange={(value) =>
+                      onChange(withNimbusRemoteRouter(model, value as NimbusRemoteRouter), [
+                        'advanced',
+                      ])
+                    }
+                  />
                   <BufferedInput
                     key={bufferKey('nimbus-cloud-ttft-fixed')}
                     id={fid('nimbus-cloud-ttft-fixed')}

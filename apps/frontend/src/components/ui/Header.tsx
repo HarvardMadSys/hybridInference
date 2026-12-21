@@ -185,7 +185,17 @@ export function Header() {
               className={`${bar ? 'h-7' : 'h-8'} w-auto shrink-0 object-contain`}
             />
           ) : null}
-          {branding.appName}
+          {/* The organization name beside this link aligns to the link's
+              baseline. A flex container takes its baseline from a
+              baseline-aligned item, else from its first item, and an image's
+              baseline is its bottom edge: without `self-baseline` the
+              organization name lined up with the logo's bottom. A line as
+              tall as the logo keeps the name centered beside it. */}
+          <span
+            className={`min-w-0 self-baseline${branding.logoUrl ? (bar ? ' leading-7' : ' leading-8') : ''}`}
+          >
+            {branding.appName}
+          </span>
         </Link>
         {organization && (
           // Below `sm` the organization is in the menu instead, so the name,

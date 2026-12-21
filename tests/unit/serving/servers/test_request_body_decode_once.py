@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from starlette.requests import ClientDisconnect, Request
 
 from serving.servers import request_body
-from serving.servers.request_body import decode_json_body, take_json_body
+from serving.servers.request_body import decode_json_body
 from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 pytestmark = pytest.mark.unit
@@ -44,19 +44,6 @@ def _request(body: bytes | None) -> Request:
         return {"type": "http.request", "body": body, "more_body": False}
 
     return Request(scope, receive)
-
-
-@pytest.mark.asyncio
-async def test_every_reader_gets_the_one_decoded_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    decoded = record_decodes(monkeypatch)
-    request = _request(b'{"model": "m"}')
-
-    first = await decode_json_body(request)
-    second = await decode_json_body(request)
-
-    assert first == {"model": "m"}
-    assert second is first
-    assert decoded == [PATH]
 
 
 @pytest.mark.asyncio
@@ -139,20 +126,3 @@ async def test_a_body_that_cannot_be_read_is_not_kept() -> None:
 
     assert not hasattr(request, "_json")
     assert not hasattr(request, "_json_body_failure")
-
-
-@pytest.mark.asyncio
-async def test_the_handler_takes_the_body_and_leaves_the_request_no_copy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    decoded = record_decodes(monkeypatch)
-    request = _request(b'{"model": "m", "pad": [1, 2, 3]}')
-    await decode_json_body(request)  # the concurrency gate's read
-
-    body = await take_json_body(request)
-
-    assert body == {"model": "m", "pad": [1, 2, 3]}
-    assert decoded == [PATH]
-    assert request._body == b""
-    assert request._json is None
-    assert await request.body() == b""

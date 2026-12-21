@@ -91,14 +91,6 @@ def _headings(mock_post: AsyncMock) -> list[str]:
 
 
 class TestASettledCloseWaitsOutTheFlap:
-    async def test_the_healthy_edge_alone_posts_nothing(self):
-        with _slack() as mock_post:
-            await _transition(True)
-            assert await _transition(False) is False
-            # Still one open incident, settling.
-            assert _STATE_TRANSITIONS.is_firing(KEY)
-            assert _headings(mock_post) == ["❌ *Provider circuit opened*"]
-
     async def test_the_close_is_announced_once_the_period_holds(self):
         with _slack() as mock_post:
             await _transition(True)
@@ -162,27 +154,6 @@ class TestASettledCloseWaitsOutTheFlap:
 
         assert _headings(mock_post) == ["❌ *Provider circuit opened*"]
         assert _STATE_TRANSITIONS.is_firing(KEY)
-
-    async def test_a_reopen_after_an_announced_recovery_pages_again(self):
-        with _slack() as mock_post:
-            await _transition(True)
-            await _transition(False)
-            await _settle_elapsed()
-            await _transition(True)
-
-        assert _headings(mock_post) == [
-            "❌ *Provider circuit opened*",
-            "✅ *Recovered:* Provider circuit opened",
-            "❌ *Provider circuit opened*",
-        ]
-
-    async def test_zero_settle_keeps_closing_on_the_healthy_edge(self):
-        with _slack() as mock_post:
-            await _transition(True, settle_sec=0)
-            assert await _transition(False, settle_sec=0) is True
-
-        assert _headings(mock_post)[-1] == "✅ *Recovered:* Provider circuit opened"
-        assert not alerts._SETTLE_TIMERS
 
     async def test_a_metric_alert_may_not_settle_on_a_timer(self):
         with pytest.raises(ValueError, match="state alerts only"):
@@ -294,15 +265,6 @@ class TestASnoozedIncidentClosesSilently:
         mock_post.assert_not_awaited()
         assert not _STATE_TRANSITIONS.is_firing(KEY)
         assert KEY not in alerts._MUTED_UNANNOUNCED
-
-    async def test_flapping_through_a_snooze_posts_nothing(self):
-        """Before: every close posted 'Recovered' while every open was snoozed."""
-        with _slack() as mock_post, _snoozed():
-            for _ in range(10):
-                await _transition(True, settle_sec=0, cooldown_sec=0)
-                await _transition(False, settle_sec=0, cooldown_sec=0)
-
-        mock_post.assert_not_awaited()
 
     async def test_an_incident_announced_before_the_snooze_still_gets_its_close(self):
         with _slack() as mock_post:

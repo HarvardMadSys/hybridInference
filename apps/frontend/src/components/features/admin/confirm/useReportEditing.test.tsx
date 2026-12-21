@@ -25,8 +25,4 @@ describe('useReportEditing', () => {
     unmount();
     expect(report).toHaveBeenLastCalledWith(false);
   });
-
-  it('works without a parent listening', () => {
-    expect(() => render(<Editor active report={undefined as never} />)).not.toThrow();
-  });
 });

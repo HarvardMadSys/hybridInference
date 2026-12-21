@@ -159,6 +159,7 @@ class ExportFilters:
     user_id: str | None = None
     session_id: str | None = None
     model_id: str | None = None
+    model_exact: bool = False
     outcome: str | None = None
     request_type: str | None = None
     source: str | None = None
@@ -183,6 +184,8 @@ class ExportFilters:
         # written as one, must not turn content on.
         values["include_content"] = values["include_content"] is True
         values["research_consent"] = values["research_consent"] is True
+        # A link issued before the claim existed matches the model as a substring.
+        values["model_exact"] = values["model_exact"] is True
         return cls(**values)
 
 
@@ -192,6 +195,7 @@ def export_filters(
     user_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -207,6 +211,8 @@ def export_filters(
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID (substring match)
+    - model_exact: Match ``model_id`` exactly instead, as on
+      ``/admin/recent-requests``
     - outcome: Outcome class to export, as on ``/admin/recent-requests``
       (``"all"``, ``"errors"``, ``"errors_excluding_disconnects"``,
       ``"client_disconnect"`` or ``"model_queued"``)
@@ -234,6 +240,7 @@ def export_filters(
         user_id=user_id,
         session_id=session_id,
         model_id=model_id,
+        model_exact=model_exact,
         outcome=outcome,
         request_type=request_type,
         source=source,
@@ -258,7 +265,8 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     # Filters mirror /admin/recent-requests so the JSONL export matches exactly
     # what the admin sees in the Requests tab (which reuses the same filter
     # values): a substring match across user id/name/email/login name, and a
-    # substring match on model id. The SELECT below already joins users.
+    # substring match on model id, or an exact one under ``model_exact``. The
+    # SELECT below already joins users.
     if filters.user_id:
         params.append(_escape_ilike_substring_term(filters.user_id))
         idx = len(params)
@@ -277,7 +285,10 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
         params.append(filters.session_id)
         where_clauses.append(f"l.session_id = ${len(params)}")
 
-    if filters.model_id:
+    if filters.model_id and filters.model_exact:
+        params.append(filters.model_id)
+        where_clauses.append(f"l.model_id = ${len(params)}")
+    elif filters.model_id:
         params.append(_escape_ilike_substring_term(filters.model_id))
         where_clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
@@ -374,6 +385,7 @@ async def _export_response(
             # record exactly what was accessed.
             "session_id": filters.session_id,
             "model_id": filters.model_id,
+            "model_exact": filters.model_exact,
             "outcome": filters.outcome,
             "request_type": filters.request_type,
             "source": filters.source,

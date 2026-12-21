@@ -8,7 +8,7 @@ in each state the index can be in, the planner choosing the index for the
 statements' own filter, identical numbers with and without it, the stored
 results, the table's autovacuum parameter, and a hard delete dropping what was
 computed over the deleted rows. The same builder makes the request lists' source
-index, which keeps the Recent Requests and Batches → Requests totals index-only.
+index, which keeps the Recent Requests and Batches → Request log totals index-only.
 """
 
 from __future__ import annotations
@@ -328,7 +328,7 @@ async def test_a_failed_build_does_not_keep_the_next_index_from_being_built(db, 
     ids=["interactive", "batch", "one-batch"],
 )
 async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_id):
-    """The Recent Requests and Batches → Requests totals never read the heap.
+    """The Recent Requests and Batches → Request log totals never read the heap.
 
     Unfiltered, the week's count was an index-only scan of the timestamp index;
     the source predicate needs ``batch_job_id``, which only this index carries.

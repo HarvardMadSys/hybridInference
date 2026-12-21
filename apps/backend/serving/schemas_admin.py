@@ -265,7 +265,17 @@ class APIKeyDetailUsage(MoneyResponse):  # type: ignore[no-any-unimported]
         default_factory=dict,
         description="This month's usage: cost_usd, requests, quota_remaining_usd",
     )
-    models_used: list[str] = Field(default_factory=list, description="List of models accessed")
+    models_used: list[str] = Field(
+        default_factory=list,
+        description="The models of the user's newest requests of the last 30 days",
+    )
+    models_used_capped: bool = Field(
+        False,
+        description=(
+            "The user made more requests in the 30 days than models_used reads: "
+            "it names the models of the newest of them only"
+        ),
+    )
     last_request_at: datetime | None = Field(None, description="Timestamp of last request")
 
 
@@ -825,7 +835,10 @@ class UserDetailResponse(MoneyResponse):
     usage_today_requests: int = 0
     usage_month_usd: float = 0.0
     usage_month_requests: int = 0
+    # The models of the account's newest requests of the last 30 days, at most
+    # a bounded number of them; ``models_used_capped`` says it made more.
     models_used: list[str] = Field(default_factory=list)
+    models_used_capped: bool = False
     disabled_models: list[str] = Field(default_factory=list)
     last_request_at: datetime | None = None
     max_concurrent_requests: int | None = None
@@ -2820,6 +2833,7 @@ class ProviderRouteItem(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     route_id: str
     route_type: str
     provider: str
@@ -2884,6 +2898,7 @@ class ListProviderRoutesResponse(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     provider_options: list[ProviderRouteOption]
     openrouter_provider_options: list[OpenRouterProviderOption] = Field(default_factory=list)
     routes: list[ProviderRouteItem]

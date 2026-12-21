@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 
 /**
  * A modal confirmation: focus moves to Cancel when it opens and back to the
@@ -44,47 +45,16 @@ export function ConfirmDialog({
   const containerRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const [consoleThemed] = useState(insideConsole);
-  // The key handler is installed once; these keep it reading the latest props.
-  const busyRef = useRef(busy);
-  const onCancelRef = useRef(onCancel);
-  useEffect(() => {
-    busyRef.current = busy;
-    onCancelRef.current = onCancel;
+
+  useDialogFocusTrap({
+    containerRef,
+    escapeDisabled: busy,
+    focusableSelector:
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+    focusKey: initialFocusRef,
+    getInitialFocus: () => initialFocusRef?.current ?? cancelRef.current,
+    onEscape: onCancel,
   });
-
-  useEffect(() => {
-    const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    (initialFocusRef?.current ?? cancelRef.current)?.focus();
-    return () => restore?.focus();
-  }, [initialFocusRef]);
-
-  useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        if (!busyRef.current) onCancelRef.current();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const container = containerRef.current;
-      if (!container) return;
-      const focusables = container.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !container.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   const confirmClass =
     tone === 'danger'

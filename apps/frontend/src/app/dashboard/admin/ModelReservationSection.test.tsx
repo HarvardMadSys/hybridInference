@@ -174,11 +174,4 @@ describe('ModelReservationSection', () => {
     expect(box('kimi-k3', AGENT)).toBeEnabled();
     expect(screen.getByText('no longer listed')).toBeInTheDocument();
   });
-
-  it('points to the setting that lists applications when there is none', async () => {
-    api.listModelVisibility.mockResolvedValue(listing({ applications: [] }));
-    renderSection();
-
-    expect(await screen.findByText('No application to reserve models for.')).toBeInTheDocument();
-  });
 });

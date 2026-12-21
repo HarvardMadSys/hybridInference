@@ -391,6 +391,32 @@ def batch_route_paused(services: Any, model_id: str) -> bool:
     )
 
 
+def batch_may_use_lab_route(services: Any, model_id: str) -> bool:
+    """Whether batch work for ``model_id`` (its canonical id) may run on a lab machine.
+
+    True when one of its lab routes serves batch work now, or would once its
+    machine is switched on (:func:`route_batch_paused`). Lab routes batch work
+    never uses do not count: those of a model another strategy routes
+    (:func:`lab_routes_served`), those its stored choice refuses, any without
+    the switches, and any naming no valid machine.
+    """
+    router = getattr(services, "router", None)
+    if not has_lab_routes(router, model_id):
+        return False
+    route = router.routes[model_id]
+    canonical = getattr(route, "canonical_model_id", None) or model_id
+    served = lab_routes_served(router, getattr(services, "model_router_registry", None), model_id)
+    resolver = getattr(router, "batch_route_resolver", None)
+    return any(
+        lab_machine_for_adapter(adapter) is not None
+        and (
+            route_batch_allowed(resolver, canonical, adapter, lab_routes=served)
+            or route_batch_paused(resolver, canonical, adapter, lab_routes=served)
+        )
+        for adapter, _weight in route.adapters
+    )
+
+
 def has_lab_routes(router: Any, model_id: str) -> bool:
     """Whether ``model_id``'s entry in *router*'s route table has a lab route."""
     routes = getattr(router, "routes", None)

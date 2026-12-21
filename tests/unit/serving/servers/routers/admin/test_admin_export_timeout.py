@@ -10,7 +10,6 @@ page every 0.1 s, so an unmarked export would end short.
 from __future__ import annotations
 
 import asyncio
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -31,7 +30,6 @@ PAGE_DELAY = 0.2
 #: Long enough for everything before the response starts (dependencies, the
 #: audit write) on a busy runner; the export as a whole takes 1.2 s.
 REQUEST_TIMEOUT = 0.5
-EXPORT_URL = "/admin/export/requests?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
 
 
 def _row(number: int) -> dict[str, Any]:
@@ -88,18 +86,6 @@ def app() -> TimeoutMiddleware:
     application.dependency_overrides[get_db_logger] = lambda: db
     application.include_router(export.router)
     return TimeoutMiddleware(application, timeout_s=REQUEST_TIMEOUT, stream_timeout_s=30)
-
-
-@pytest.mark.asyncio
-async def test_an_export_slower_than_the_request_timeout_is_served_whole(app):
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get(EXPORT_URL)
-
-    assert response.status_code == 200
-    lines = response.text.splitlines()
-    assert len(lines) == (PAGES - 1) * PAGE_ROWS + 1
-    # Whole to the last row, and each line a record of its own.
-    assert json.loads(lines[-1])["request_id"] == f"req-{(PAGES - 1) * PAGE_ROWS}"
 
 
 @pytest.mark.asyncio

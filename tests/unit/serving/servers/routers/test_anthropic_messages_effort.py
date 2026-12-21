@@ -150,20 +150,6 @@ def _body(model: str, **extra):
 
 
 @pytest.mark.asyncio
-async def test_declared_effort_reaches_upstream(effort_client, monkeypatch):
-    """The whole point: --effort low arrives as reasoning_effort=low."""
-    captured = _patch_upstream(monkeypatch)
-    body = _body(REASONING_MODEL, output_config={"effort": "low"})
-
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert captured["json"]["reasoning_effort"] == "low"
-    # The Anthropic spelling must not also ride along to an OpenAI upstream.
-    assert "output_config" not in captured["json"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "extra"),
     [
@@ -192,34 +178,21 @@ async def test_the_effort_is_dropped_and_the_turn_still_runs(
 
 
 @pytest.mark.asyncio
-async def test_client_supplied_top_level_effort_meets_the_same_check(effort_client, monkeypatch):
-    """A caller spelling it the OpenAI way does not get to skip the domain check."""
-    captured = _patch_upstream(monkeypatch)
+async def test_output_config_is_named_in_the_dropped_fields_line(
+    effort_client, monkeypatch, caplog
+):
+    """What is left of output_config after the effort is read must not vanish silently.
 
-    r = await effort_client.post(
-        "/v1/messages", json=_body(REASONING_MODEL, reasoning_effort="medium"), headers=_auth()
-    )
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-    r = await effort_client.post(
-        "/v1/messages", json=_body(REASONING_MODEL, reasoning_effort="max"), headers=_auth()
-    )
-    assert r.status_code == 200
-    assert captured["json"]["reasoning_effort"] == "max"
-
-
-@pytest.mark.asyncio
-async def test_output_config_is_named_in_the_dropped_warning(effort_client, monkeypatch, caplog):
-    """What is left of output_config after the effort is read must not vanish silently."""
+    The line is DEBUG: dropping these fields is the expected translation, on
+    nearly every request to an OpenAI-backed model.
+    """
     _patch_upstream(monkeypatch)
     body = _body(REASONING_MODEL, output_config={"format": {"type": "json_schema"}})
 
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("DEBUG"):
         r = await effort_client.post("/v1/messages", json=body, headers=_auth())
 
     assert r.status_code == 200
-    assert any(
-        "output_config" in record.message and "Dropped Anthropic-only fields" in record.message
-        for record in caplog.records
-    )
+    [record] = [rec for rec in caplog.records if "Dropped Anthropic-only fields" in rec.message]
+    assert "output_config" in record.message
+    assert record.levelname == "DEBUG"

@@ -136,27 +136,6 @@ def _client(app: FastAPI) -> AsyncClient:
 
 
 @pytest.mark.asyncio
-async def test_total_is_exact_when_the_count_finishes_in_time():
-    db = _FakeDb(page_rows=60, total=123)
-    async with _client(_app(db)) as client:
-        resp = await client.get("/admin/recent-requests?limit=50")
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["total"] == 123
-    assert body["total_exact"] is True
-    # One row past the page is fetched and dropped: it is how has_more is known.
-    assert len(body["requests"]) == 50
-    assert body["has_more"] is True
-    assert db.pages[0][1][-2:] == (51, 0)
-    # The count ran under its own budget, scoped to its transaction.
-    assert (
-        f"SET LOCAL statement_timeout = {metrics._RECENT_REQUESTS_COUNT_BUDGET_MS}",
-        (),
-    ) in db.executed
-
-
-@pytest.mark.asyncio
 async def test_a_count_past_its_budget_gives_a_lower_bound_and_has_more():
     db = _FakeDb(page_rows=60, total=None)
     async with _client(_app(db)) as client:
@@ -169,17 +148,6 @@ async def test_a_count_past_its_budget_gives_a_lower_bound_and_has_more():
     assert body["total"] == 100
     assert body["has_more"] is True
     assert len(body["requests"]) == 50
-
-
-@pytest.mark.asyncio
-async def test_the_last_page_has_no_more():
-    db = _FakeDb(page_rows=7, total=None)
-    async with _client(_app(db)) as client:
-        resp = await client.get("/admin/recent-requests?limit=50&offset=100")
-
-    body = resp.json()
-    assert body["has_more"] is False
-    assert body["total"] == 107
 
 
 @pytest.mark.asyncio

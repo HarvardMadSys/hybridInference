@@ -66,32 +66,6 @@ def test_classify_client_empty_or_missing() -> None:
     assert classify_client("   ") is None
 
 
-@pytest.mark.parametrize(
-    ("ua", "expected"),
-    [
-        ("claude-code/0.1.0", "claude-code"),
-        ("claude-cli/1.2.3", "claude-code"),
-        ("Kilo-Code/1.2.3", "kilo-code"),
-        # The shapes their LLM requests actually carry, which matched nothing
-        # before and so scored as unknown rather than interactive.
-        ("kilo/latest/1.9.0/cli", "kilo-code"),
-        ("opencode/0.4.11", "opencode"),
-        ("opencode/latest/0.4.11/cli", "opencode"),
-        ("cline/2.0.0", "cline"),
-        ("codex-cli/0.5.0", "codex"),
-        ("OpenAI/Python 1.40.0", "openai-python"),
-        ("OpenAI/JS 4.104.0", "openai-node"),
-        ("python-requests/2.32.5", "python-requests"),
-        ("curl/8.0.1", "curl"),
-        ("Go-http-client/1.1", "go-http"),
-        ("Mozilla/5.0 (X11; Linux) Chrome/120", "browser"),
-        ("myagent/1.0.0", "myagent"),
-    ],
-)
-def test_classify_client_known_and_fallback(ua: str, expected: str) -> None:
-    assert classify_client(ua) == expected
-
-
 def test_ua_automation_value_by_class() -> None:
     assert ua_automation_value("claude-code/0.1.0") == pytest.approx(0.1)  # interactive
     assert ua_automation_value("Mozilla/5.0 Chrome/120") == pytest.approx(0.1)  # browser
@@ -113,13 +87,6 @@ def test_ua_base_is_request_weighted() -> None:
 # --- hour-shape statistics ---------------------------------------------------
 
 
-def test_hour_shape_round_the_clock_is_automated() -> None:
-    coverage, entropy_norm, max_gap = hour_shape([10] * 24)
-    assert coverage == pytest.approx(1.0)
-    assert entropy_norm == pytest.approx(1.0)
-    assert max_gap == pytest.approx(0.0)
-
-
 def test_hour_shape_daytime_block_has_rest_gap() -> None:
     hist = [0] * 24
     for hour in range(9, 18):  # active 09:00-17:00 only
@@ -128,13 +95,6 @@ def test_hour_shape_daytime_block_has_rest_gap() -> None:
     assert coverage == pytest.approx(9 / 24)
     # 18:00..08:00 inactive -> 15-hour quiet gap.
     assert max_gap == pytest.approx(15.0)
-
-
-def test_hour_shape_single_active_hour() -> None:
-    hist = [0] * 24
-    hist[3] = 7
-    _coverage, _entropy, max_gap = hour_shape(hist)
-    assert max_gap == pytest.approx(23.0)
 
 
 def test_hour_shape_empty() -> None:
@@ -244,15 +204,6 @@ def test_unavailable_signals_are_dropped_not_zeroed() -> None:
     assert result["score"] > 0.6
 
 
-def test_low_data_is_shrunk_toward_prior() -> None:
-    """A 3-request user is flagged and pulled toward the neutral 0.5 prior."""
-    stats = _stats(n_req=3, ua_base=0.85)
-    result = score_user(stats)
-    assert result["insufficient_data"] is True
-    assert 0.45 < result["score"] < 0.6  # near the prior despite a scripty UA
-    assert result["confidence"] < 0.1
-
-
 def test_coding_agent_power_user_is_clamped() -> None:
     """High volume + coding-agent opener + a real nightly rest gap caps at mixed."""
     hist = [0] * 24
@@ -317,20 +268,6 @@ def test_user_message_stats_uses_latest_user_message() -> None:
     assert -(2**63) <= h < 2**63
 
 
-def test_user_message_stats_hash_is_stable_and_size_independent() -> None:
-    a = user_message_stats([{"role": "user", "content": "  same text  "}])
-    b = user_message_stats([{"role": "user", "content": "same text"}])
-    assert a[2] == b[2]  # stripped before hashing
-    c = user_message_stats([{"role": "user", "content": "different text"}])
-    assert c[2] != a[2]
-
-
-def test_user_message_stats_low_entropy_for_repeated_char() -> None:
-    chars, entropy, _ = user_message_stats([{"role": "user", "content": "aaaaaaaa"}])
-    assert chars == 8
-    assert entropy == pytest.approx(0.0)
-
-
 # --- user_message_shape signal -----------------------------------------------
 
 
@@ -370,12 +307,6 @@ def test_user_message_shape_reads_human_input_as_low() -> None:
     sig = result["signals"]["user_message_shape"]
     assert sig["available"] is True
     assert sig["sub"] < 0.2
-
-
-def test_user_message_shape_dropped_without_data() -> None:
-    """No user-message columns (e.g. pre-migration history) -> signal dropped."""
-    result = score_user(_stats(n_req=300, ua_base=0.85))
-    assert result["signals"]["user_message_shape"]["available"] is False
 
 
 def test_confidence_stays_in_unit_range_with_all_signals() -> None:

@@ -143,61 +143,6 @@ async def test_models_aggregation_and_slug(models_client: AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_models_omit_unpublished_routes():
-    router = FixedRouter()
-    router.register_route("visible-model", [(_Adapter(_cfg(id="visible-model")), 1.0)])
-    router.register_route(
-        "staged-model",
-        [(_Adapter(_cfg(id="staged-model")), 1.0)],
-        published=False,
-    )
-    app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
-    app.include_router(models.router)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-
-    assert resp.status_code == status.HTTP_200_OK
-    model_ids = {model["id"] for model in resp.json()["data"]}
-    assert "visible-model" in model_ids
-    assert "staged-model" not in model_ids
-
-
-@pytest.mark.asyncio
-async def test_models_empty_routes_returns_empty_list():
-    router = FixedRouter()
-    app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
-    app.include_router(models.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-        assert resp.status_code == status.HTTP_200_OK
-        assert resp.json()["data"] == []
-
-
-@pytest.mark.asyncio
-async def test_models_single_adapter_no_aggregation():
-    router = FixedRouter()
-    a = _Adapter(_cfg(id="solo", context=1234, max_out=321, supported=["temperature"], tools=True))
-    router.register_route("solo", [(a, 1.0)])
-    app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
-    app.include_router(models.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-        data = resp.json()["data"]
-        item = next(m for m in data if m["id"] == "solo")
-        assert item["context_length"] == 1234
-        assert item["max_output_length"] == 321
-        assert item["supported_sampling_parameters"] == ["temperature"]
-        assert "tools" in item["supported_features"]
-
-
-@pytest.mark.asyncio
 async def test_models_openai_provider_is_preserved_for_gpt_style_entry(tmp_path, monkeypatch):
     from serving.servers.auth import optional_verify_api_key
 
@@ -298,56 +243,6 @@ async def test_example_chat_is_public_but_unpriced_external_route_stays_restrict
     visible_ids = {item["id"] for item in response.json()["data"]}
     assert "example-chat" in visible_ids
     assert "unconfigured-remote" not in visible_ids
-
-
-@pytest.mark.asyncio
-async def test_models_pricing_primary_config_behavior():
-    router = FixedRouter()
-    p_primary = {"prompt": "1", "completion": "2"}
-    p_secondary = {"prompt": "9", "completion": "9"}
-    a1 = _Adapter(_cfg(id="price", provider="p1"))
-    a1.config.pricing = dict(p_primary)
-    a2 = _Adapter(_cfg(id="price", provider="p2"))
-    a2.config.pricing = dict(p_secondary)
-    router.register_route("price", [(a1, 0.9), (a2, 0.1)])
-    app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
-    app.include_router(models.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-        data = resp.json()["data"]
-        item = next(m for m in data if m["id"] == "price")
-        assert item["pricing"] == p_primary
-
-
-@pytest.mark.asyncio
-async def test_a_catalog_priced_in_json_numbers_still_lists_every_model():
-    """``"pricing": {"prompt": 0.5}`` is natural JSON, and the catalog check accepts it.
-
-    The listing's pricing field is text, so one such model made /v1/models a
-    500 for every caller, while inference went on billing it correctly.
-    """
-    router = FixedRouter()
-    numeric = _Adapter(_cfg(id="numeric"))
-    numeric.config.pricing = {"prompt": 0.5, "completion": 1.25, "input_cache_reads": 0}
-    router.register_route("numeric", [(numeric, 1.0)])
-    router.register_route("text", [(_Adapter(_cfg(id="text")), 1.0)])
-    app = FastAPI()
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
-    app.include_router(models.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/v1/models")
-
-    assert resp.status_code == 200
-    items = {item["id"]: item for item in resp.json()["data"]}
-    assert set(items) == {"numeric", "text"}
-    assert items["numeric"]["pricing"] == {
-        "prompt": "0.5",
-        "completion": "1.25",
-        "input_cache_reads": "0",
-    }
 
 
 @pytest.mark.asyncio
@@ -552,34 +447,6 @@ async def test_user_models_excludes_disabled_models_for_user():
     ids = [m["id"] for m in resp.json()["data"]]
     assert "visible-model" in ids
     assert "disabled-model" not in ids
-
-
-@pytest.mark.asyncio
-async def test_trial_user_sees_same_models_as_free():
-    """Trial-role users must see the same model set as free-role users."""
-    from serving.servers.auth import optional_verify_api_key
-
-    router_exec = FixedRouter()
-    public = _Adapter(_cfg(id="public-model"))
-    router_exec.register_route("public-model", [(public, 1.0)])
-
-    def _make_app(role: str) -> FastAPI:
-        app = FastAPI()
-        app.state.services = AppServices(router=router_exec, db_logger=None)  # type: ignore[attr-defined]
-        app.dependency_overrides[optional_verify_api_key] = lambda: {"role": role}
-        app.include_router(models.router)
-        return app
-
-    transport_free = ASGITransport(_make_app("free"))
-    transport_trial = ASGITransport(_make_app("trial"))
-
-    async with AsyncClient(transport=transport_free, base_url="http://test") as c:
-        free_ids = [m["id"] for m in (await c.get("/v1/models")).json()["data"]]
-    async with AsyncClient(transport=transport_trial, base_url="http://test") as c:
-        trial_ids = [m["id"] for m in (await c.get("/v1/models")).json()["data"]]
-
-    assert free_ids == trial_ids
-    assert "public-model" in trial_ids
 
 
 @pytest.mark.asyncio

@@ -83,6 +83,9 @@ const runtimeBrandingSchema = z
         status_url: publicLinkSchema,
         github_url: publicBaseLinkSchema,
         nav: z.array(navLinkSchema),
+        // The gateway always sends footer; the default keeps a console built
+        // with this field working against a gateway released before it.
+        footer: z.array(navLinkSchema).default([]),
       })
       .strict(),
     example: z
@@ -300,6 +303,7 @@ function resolveBranding(input: unknown, displayName: string, supportEmail: stri
     statusUrl: document.links.status_url,
     githubUrl,
     navLinks: document.links.nav,
+    footerLinks: document.links.footer,
     commitUrlBase: githubUrl ? `${githubUrl}/commit` : '',
     contactEmail: supportEmail.trim(),
     exampleApiBase: document.example.api_base.replace(/\/+$/, ''),
@@ -384,6 +388,23 @@ export function withAgentsUrl(siteConfig: RuntimeSiteConfig, agentsUrl: string):
     agentsUrl,
     features: { ...siteConfig.features, agents: Boolean(agentsUrl) },
   };
+}
+
+/**
+ * Fill an empty logo or favicon URL with the deployment's conventional file
+ * (see `deploymentDefaultAssets` in `@/lib/site-assets`). A stored URL always
+ * wins; an empty default changes nothing.
+ */
+export function withDefaultAssets(
+  siteConfig: RuntimeSiteConfig,
+  defaults: { logoUrl: string; faviconUrl: string },
+): RuntimeSiteConfig {
+  const logoUrl = siteConfig.branding.logoUrl || defaults.logoUrl;
+  const faviconUrl = siteConfig.branding.faviconUrl || defaults.faviconUrl;
+  if (logoUrl === siteConfig.branding.logoUrl && faviconUrl === siteConfig.branding.faviconUrl) {
+    return siteConfig;
+  }
+  return { ...siteConfig, branding: { ...siteConfig.branding, logoUrl, faviconUrl } };
 }
 
 /**

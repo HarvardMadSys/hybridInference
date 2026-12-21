@@ -33,8 +33,13 @@ release = "0.1.0"
 
 extensions = [
     "myst_parser",  # Support for Markdown files
+    "sphinx_copybutton",  # One-click copy buttons on code blocks
     "sphinx_llm.txt",  # llms.txt, llms-full.txt and per-page Markdown
 ]
+
+# Strip common shell and Python REPL prompts when readers copy code blocks.
+copybutton_prompt_text = r"\$ |>>> |\.\.\. "
+copybutton_prompt_is_regexp = True
 
 # MyST parser configuration
 myst_enable_extensions = [
@@ -106,8 +111,21 @@ source_suffix = {
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
-html_theme = "sphinx_rtd_theme"
+_SITE_URL = "https://doc.hybridinference.org"
+
+html_theme = "shibuya"
+html_title = "HybridInference"
+html_baseurl = f"{_SITE_URL}/"
 html_static_path = ["_static"]
+
+# Keep the right sidebar focused on page navigation and source editing (no ads
+# or runtime GitHub star counters).
+html_sidebars = {
+    "**": [
+        "sidebars/localtoc.html",
+        "sidebars/edit-this-page.html",
+    ],
+}
 
 # Copied verbatim to the site root: the Cloudflare Pages `_redirects` table and
 # the `404.html` it falls back to. Both belong to the published site rather than
@@ -122,13 +140,31 @@ html_static_path = ["_static"]
 # files also land under `/<code>/`. Harmless -- Pages only reads the root copy.
 html_extra_path = ["_extra"]
 
-# RTD theme options
+_NAV_LINKS = {
+    "en": [
+        {"title": "User Guide", "url": "user/index"},
+        {"title": "Operator Guide", "url": "operator/index"},
+        {"title": "Developer Guide", "url": "developer/index"},
+        {"title": "Glossary", "url": "glossary"},
+    ],
+    "zh_CN": [
+        {"title": "用户指南", "url": "user/index"},
+        {"title": "运维指南", "url": "operator/index"},
+        {"title": "开发者指南", "url": "developer/index"},
+        {"title": "术语表", "url": "glossary"},
+    ],
+}
+
+# Shibuya theme options
 html_theme_options = {
-    "navigation_depth": 4,
-    "collapse_navigation": False,
-    "sticky_navigation": True,
-    "includehidden": True,
-    "titles_only": False,
+    "accent_color": "blue",
+    "github_url": "https://github.com/HarvardMadSys/hybridInference",
+    "nav_links": _NAV_LINKS["en"],
+    "globaltoc_expand_depth": 1,
+    "toctree_maxdepth": 3,
+    "show_ai_links": True,
+    "open_in_chatgpt": True,
+    "open_in_claude": True,
 }
 
 # Custom CSS files
@@ -164,6 +200,13 @@ llms_txt_description = (
 html_context = {
     "doc_languages": _languages,
     "doc_root_language": _root_language,
+    "doc_site_url": _SITE_URL,
+    "doc_nested_language": os.environ.get(_NESTED_ENV) == "1",
+    "source_type": "github",
+    "source_user": "HarvardMadSys",
+    "source_repo": "hybridInference",
+    "source_version": "dev",
+    "source_docs_path": "/docs/",
 }
 
 
@@ -226,7 +269,18 @@ def _build_nested_languages(app, exception):
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _localize_theme_options(app, config):
+    """Select localized top-bar links and canonical base URL for this language."""
+    lang = (config.language or "en").replace("-", "_")
+    config.html_theme_options["nav_links"] = list(_NAV_LINKS.get(lang, _NAV_LINKS["en"]))
+    if lang.lower() == _root_language.lower():
+        config.html_baseurl = f"{_SITE_URL}/"
+    else:
+        config.html_baseurl = f"{_SITE_URL}/{lang}/"
+
+
 def setup(app):
-    """Register the nested-language build."""
+    """Register localized nav links and the nested-language build."""
+    app.connect("config-inited", _localize_theme_options)
     app.connect("build-finished", _build_nested_languages)
     return {"parallel_read_safe": True, "parallel_write_safe": True}

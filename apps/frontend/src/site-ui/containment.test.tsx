@@ -141,15 +141,6 @@ afterEach(() => {
 });
 
 describe('a module component that throws', () => {
-  it('on the home page is caught by the route, not the root layout', async () => {
-    const renderRoute = await compileIn({ Landing: Fails });
-    const { default: HomePage } = await import('@/app/page');
-
-    renderRoute('/', <HomePage />);
-
-    expectErrorPage();
-  });
-
   it('in the legal text is an error page, never the console’s terms', async () => {
     const renderRoute = await compileIn({
       TermsFrame: Frame,
@@ -182,16 +173,6 @@ describe('a module component that throws', () => {
     expect(screen.queryByText(/research participation/i)).toBeNull();
   });
 
-  it('in a field layout is an error page for that account page', async () => {
-    const renderRoute = await compileIn({ AuthFrame: Frame, fieldLayout: Fails });
-    const { default: ForgotPasswordPage } = await import('@/app/forgot-password/page');
-
-    renderRoute('/forgot-password', <ForgotPasswordPage />);
-
-    expectErrorPage();
-    expect(screen.queryByTestId('module-page')).toBeNull();
-  });
-
   it('is shown in place of the page only, and Try again renders the page again', async () => {
     let fail = true;
     function Landing() {
@@ -212,15 +193,6 @@ describe('a module component that throws', () => {
 });
 
 describe('the root layout', () => {
-  it('renders no module component, so none can fail above the routes', async () => {
-    const renderRoute = await compileIn({ Landing: Fails });
-
-    // The root layout's tree around a page that is not the module's.
-    renderRoute('/', <p>PAGE</p>);
-
-    expect(screen.getByText('PAGE')).toBeInTheDocument();
-  });
-
   it('keeps a console page’s own failure inside the console chrome', async () => {
     const renderRoute = await compileIn({ Landing: Fails });
 

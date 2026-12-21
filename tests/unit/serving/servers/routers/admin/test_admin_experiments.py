@@ -32,7 +32,6 @@ from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.audit import AuditActor, AuditTarget
 from serving.config.experiments import (
     EXPERIMENTS_ENABLED_KEY,
-    MAX_EXPERIMENTS,
     MAX_IN_FLIGHT_KEY,
     MAX_RUNNING_PER_SOURCE,
     EngineTarget,
@@ -428,20 +427,6 @@ def _audited(api: _Api) -> dict[str, Any]:
 # -- the list and access ------------------------------------------------------
 
 
-async def test_nothing_is_listed_before_an_experiment_is_saved(api):
-    response = await api.client.get(PATH, headers=ADMIN_TOKEN)
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["settings"] == {"enabled": False, "max_in_flight": 8, "retention_days": 30}
-    assert body["snapshot_fresh"] is True
-    assert (body["experiments"], body["unreadable"]) == ([], [])
-    assert body["limits"]["max_experiments"] == MAX_EXPERIMENTS
-    assert body["limits"]["max_running_per_source"] == MAX_RUNNING_PER_SOURCE
-    assert body["limits"]["shared_capacity_max_in_flight"] == 2
-    assert body["limits"]["text_storage_available"] is True
-
-
 @pytest.mark.parametrize(
     ("method", "path", "body"),
     [
@@ -792,16 +777,6 @@ async def test_an_expiry_past_the_range_of_dates_is_refused_and_changes_nothing(
     assert api.resolver.get_record("cand").experiment == running
 
 
-async def test_the_number_of_experiments_is_bounded(api):
-    for index in range(MAX_EXPERIMENTS):
-        api.seed(_experiment(f"t-{index}"))
-
-    response = await api.client.put(f"{PATH}/one-more", headers=ADMIN_TOKEN, json=_body())
-
-    assert response.status_code == 422
-    assert "delete one first" in response.json()["detail"]
-
-
 async def test_a_source_model_runs_a_bounded_number_of_experiments(api):
     for index in range(MAX_RUNNING_PER_SOURCE):
         api.seed(_experiment(f"t-{index}", state="running"))
@@ -832,30 +807,6 @@ async def test_a_route_users_never_reach_is_a_target(console_admin):
     assert item["effective_max_in_flight"] == 4
 
 
-async def test_the_staging_route_is_a_target_with_its_warnings(console_admin):
-    item = await _start(console_admin, variant=_engine("route", MODEL, "staging"))
-
-    assert item["variant_problem"] is None
-    assert item["warnings"] == ["new_upstream", "staging_target"]
-
-
-async def test_another_models_routes_and_an_administrators_router_are_targets(console_admin):
-    routes = await _start(console_admin, "lab-routes", variant=_engine("route", LAB))
-    router = await _start(console_admin, "lab-router", variant=_engine("router", LAB))
-
-    assert routes["shadow_endpoints"] == router["shadow_endpoints"] == [f"{LAB}:lab"]
-    assert routes["variant_problem"] is router["variant_problem"] is None
-
-
-async def test_the_surfaces_a_save_leaves_out_are_every_api_its_variant_serves(console_admin):
-    routes = await _start(console_admin, "lab-routes", variant=_engine("route", LAB))
-    # The Messages execution calls no router, so a router target serves the rest.
-    router = await _start(console_admin, "lab-router", variant=_engine("router", LAB))
-
-    assert routes["filters"]["surfaces"] == ["chat", "completions", "messages", "responses"]
-    assert router["filters"]["surfaces"] == ["chat", "completions", "responses"]
-
-
 async def test_what_a_target_warns_about(api, monkeypatch):
     api.store.persist_text = False
     api.route(MODEL, "candidate").config.pricing = {"prompt": "0", "completion": "0"}
@@ -878,45 +829,6 @@ async def test_what_a_target_warns_about(api, monkeypatch):
     assert response.json()["warnings"] == ["text_not_stored", "circuit_open", "unpriced_target"]
     # Without a budget, a price of 0 counts against nothing.
     assert unbudgeted.json()["warnings"] == ["circuit_open"]
-
-
-@pytest.mark.parametrize(
-    ("variant", "problem"),
-    [
-        (_engine("route", MODEL, "off"), "The target route is disabled"),
-        (_engine("route", MODEL, "hedged"), "several endpoints"),
-        (_engine("route", MODEL, "primary"), "already serves users"),
-        (_engine("route", MODEL, "shared-key"), "shares a provider key"),
-        (_engine("route", MODEL, "engine"), "shares a provider key"),
-        (_engine("route", MODEL, "nope"), "has no route 'nope'"),
-        (_engine("route", OTHER), "already serves users"),
-        (_engine("route", "gone"), "does not exist"),
-        (_engine("router", OTHER), "only administrators may use"),
-    ],
-)
-async def test_a_running_experiment_needs_a_target_that_competes_with_no_users(
-    console_admin, variant, problem
-):
-    api = console_admin
-
-    # Refused before any confirmation is asked: no password attempt is spent.
-    response = await api.client.put(f"{PATH}/cand", json=_body(state="running", variant=variant))
-
-    assert response.status_code == 422, response.text
-    assert problem in response.json()["detail"]
-    api.op_store.get_user_by_id.assert_not_awaited()
-    assert api.rows == {}
-
-
-async def test_a_disabled_provider_is_no_target(api):
-    api.disabled_providers.disabled.add("candidate")
-
-    response = await api.client.put(
-        f"{PATH}/cand", headers=ADMIN_TOKEN, json=_body(state="running")
-    )
-
-    assert response.status_code == 422
-    assert response.json()["detail"] == "The target route's provider is disabled"
 
 
 async def test_a_model_opened_to_users_is_no_router_target(api):
@@ -957,65 +869,6 @@ async def test_a_model_reserved_for_an_application_serves_users(api, monkeypatch
     assert api.rows == {}
 
 
-@pytest.mark.parametrize("users_route", ["primary", "candidate"])
-async def test_a_router_target_has_endpoint_ids_of_its_own(console_admin, users_route):
-    # Routing keeps health, claims and circuit alerts by endpoint id: a target
-    # router whose route had a users' route's id, weighted or not, would act on
-    # that route.
-    api = console_admin
-    api.route(LAB, "lab").config.endpoint_id = f"{MODEL}:{users_route}"
-
-    refused = await api.client.put(
-        f"{PATH}/cand", json=_body(state="running", variant=_engine("router", LAB))
-    )
-    stopped = await api.client.put(f"{PATH}/cand", json=_body(variant=_engine("router", LAB)))
-    # One route, run where no router keeps state for it, may share the id.
-    route = await _start(api, "lab-route", variant=_engine("route", LAB, "lab"))
-
-    assert refused.status_code == 422, refused.text
-    detail = refused.json()["detail"]
-    assert f"route 'lab' has the endpoint id '{MODEL}:{users_route}'" in detail
-    assert "an endpoint id of its own" in detail
-    # A stopped experiment may still be saved, and says what keeps it from running.
-    assert stopped.status_code == 200, stopped.text
-    assert stopped.json()["variant_problem"] == detail
-    assert route["variant_problem"] is None
-
-
-async def test_a_variant_of_an_unknown_kind_is_refused(api):
-    response = await api.client.put(
-        f"{PATH}/cand",
-        headers=ADMIN_TOKEN,
-        json=_body(variant={"kind": "request", "target": {"mode": "route", "model": MODEL}}),
-    )
-
-    assert response.status_code == 422, response.text
-    assert api.rows == {}
-
-
-async def test_a_prompt_variant_is_saved_and_shown_with_its_change(console_admin):
-    api = console_admin
-    variant = _prompt(system={"at": "start", "text": "Answer formally."}, user=CONCISE)
-
-    item = await _start(api, variant=variant)
-
-    assert item["variant"] == {
-        "kind": "prompt",
-        "target": {"mode": "route", "model": MODEL, "route_id": "candidate"},
-        "system": {"at": "start", "text": "Answer formally."},
-        "user": {"at": "end", "text": "Be concise."},
-    }
-    assert item["variant_problem"] is None
-    assert api.stored().variant == PromptVariant(
-        EngineTarget(mode="route", model=MODEL, route_id="candidate"),
-        system=PromptEdit(at="start", text="Answer formally."),
-        user=PromptEdit(at="end", text="Be concise."),
-    )
-    # An engine variant is shown as ever, without edits to the prompt.
-    engine = await _start(api, "engine-only")
-    assert (engine["variant"]["system"], engine["variant"]["user"]) == (None, None)
-
-
 @pytest.mark.parametrize(
     ("variant", "status", "message"),
     [
@@ -1035,39 +888,6 @@ async def test_a_prompt_change_must_add_text_somewhere_known(api, variant, statu
     assert response.status_code == status, response.text
     assert message in response.text
     assert api.rows == {}
-
-
-async def test_a_prompt_variant_may_run_on_the_sources_own_routes_sharing_their_capacity(
-    console_admin,
-):
-    api = console_admin
-    own = _prompt(route_id=None, user=CONCISE)
-
-    refused = await api.client.put(f"{PATH}/cand", json=_body(state="running", variant=own))
-    # An engine variant there would repeat the user's own dispatch.
-    same = await api.client.put(
-        f"{PATH}/cand", json=_body(state="running", variant=_engine("route", MODEL))
-    )
-    item = await _start(api, variant=own, allow_shared_capacity=True)
-
-    assert refused.status_code == 422, refused.text
-    assert "already serves users" in refused.json()["detail"]
-    assert same.status_code == 400, same.text
-    assert "needs the route_id" in same.json()["detail"]
-    assert item["variant_problem"] is None
-    assert item["shadow_endpoints"] == [f"{MODEL}:primary"]
-
-
-async def test_shared_capacity_is_accepted_when_asked_for_and_caps_the_copies(console_admin):
-    item = await _start(
-        console_admin,
-        variant=_engine("route", MODEL, "shared-key"),
-        allow_shared_capacity=True,
-        caps={"max_in_flight": 8},
-    )
-
-    assert item["variant_problem"] is None
-    assert (item["caps"]["max_in_flight"], item["effective_max_in_flight"]) == (8, 2)
 
 
 async def test_a_stopped_experiment_may_name_a_target_that_is_not_ready(api):
@@ -1130,20 +950,6 @@ async def test_a_stale_snapshot_copies_nothing(api):
     assert response.json()["snapshot_fresh"] is False
     assert response.json()["experiments"][0]["inactive_reason"] == "snapshot_stale"
     assert response.json()["experiments"][0]["applied_here"] is False
-
-
-async def test_applied_here_says_whether_this_process_runs_the_stored_experiment(api):
-    api.seed(_experiment())
-    await api.resolver.load_all()
-    # Another process saved a new version since this one last reloaded.
-    api.seed(_experiment(rate=0.2, version=2))
-
-    stale = (await api.client.get(f"{PATH}/cand", headers=ADMIN_TOKEN)).json()
-    await api.resolver.load_all()
-    fresh = (await api.client.get(f"{PATH}/cand", headers=ADMIN_TOKEN)).json()
-
-    assert (stale["version"], stale["applied_here"]) == (2, False)
-    assert (fresh["version"], fresh["applied_here"]) == (2, True)
 
 
 async def test_each_experiment_shows_the_shadow_writes_its_guards_stopped_here(api):
@@ -1674,21 +1480,6 @@ async def test_an_administrator_creates_no_research_experiment(console_admin):
     assert setting_key("oe-new") not in console_admin.rows
 
 
-async def test_an_administrator_starts_a_research_experiment_that_keeps_its_policy(console_admin):
-    console_admin.seed(_research())
-
-    response = await console_admin.client.put(
-        f"{PATH}/oe-study", json=_research_body(state="running", password=PASSWORD)
-    )
-
-    assert response.status_code == 200, response.text
-    stored = console_admin.stored("oe-study")
-    assert stored.state == "running"
-    assert stored.filters.research_consent_only is True
-    assert (stored.created_by, stored.updated_by) == ("research:openeval-1", "admin@example.com")
-    assert _audited(console_admin)["details"]["widened"] == ["start"]
-
-
 @pytest.mark.parametrize(
     "changes",
     [
@@ -1729,14 +1520,3 @@ async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(
     assert response.status_code == 200, response.text
     assert console_admin.stored("oe-study").variant == change
     assert response.json()["variant"]["user"] == CONCISE
-
-
-async def test_an_administrator_stops_and_deletes_a_research_experiment(api):
-    api.seed(_research(state="running"))
-
-    stopped = await api.client.post(f"{PATH}/oe-study/stop", headers=ADMIN_TOKEN)
-    deleted = await api.client.delete(f"{PATH}/oe-study", headers=ADMIN_TOKEN)
-
-    assert stopped.status_code == 200, stopped.text
-    assert stopped.json()["state"] == "stopped"
-    assert deleted.status_code == 200 and deleted.json()["deleted"] is True

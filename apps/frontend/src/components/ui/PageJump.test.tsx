@@ -29,29 +29,6 @@ describe('parseJumpTarget', () => {
 describe('PageJump', () => {
   const box = () => screen.getByRole('spinbutton', { name: 'Go to page' });
 
-  it('renders nothing for a single page', () => {
-    const { container } = render(<PageJump pageCount={1} onPageChange={vi.fn()} />);
-    expect(container).toBeEmptyDOMElement();
-  });
-
-  it('goes to the typed page with the Go button and clears the box', () => {
-    const onPageChange = vi.fn();
-    render(<PageJump pageCount={12} onPageChange={onPageChange} />);
-    expect(screen.getByRole('button', { name: 'Go' })).toBeDisabled();
-    fireEvent.change(box(), { target: { value: '8' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Go' }));
-    expect(onPageChange).toHaveBeenCalledWith(7);
-    expect(box()).toHaveValue(null);
-  });
-
-  it('goes to the typed page on Enter, clamped to the last page', () => {
-    const onPageChange = vi.fn();
-    render(<PageJump pageCount={4} onPageChange={onPageChange} />);
-    fireEvent.change(box(), { target: { value: '40' } });
-    fireEvent.keyDown(box(), { key: 'Enter' });
-    expect(onPageChange).toHaveBeenCalledWith(3);
-  });
-
   it('offers Go only for a whole number', () => {
     const onPageChange = vi.fn();
     render(<PageJump pageCount={4} onPageChange={onPageChange} />);

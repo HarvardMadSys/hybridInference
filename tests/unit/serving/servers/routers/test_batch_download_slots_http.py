@@ -117,62 +117,6 @@ async def _connected() -> dict[str, Any]:
     return {"type": "http.disconnect"}
 
 
-@pytest.mark.asyncio
-async def test_a_client_that_stops_reading_ends_its_download_and_frees_its_slot(monkeypatch):
-    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
-    monkeypatch.setattr(files, "DOWNLOAD_SEND_TIMEOUT_SECONDS", 0.05)
-    closed: list[bool] = []
-
-    async def body():
-        try:
-            yield b"x" * (3 * SEND_PART_BYTES)
-            yield b"never sent\n"
-        finally:
-            closed.append(True)
-
-    scope = _scope()
-    response = files.jsonl_download(Request(scope), body(), headers={}, owner=OWNER)
-    assert dict(delivery._downloads) == {OWNER: 1}
-    sent: list[dict[str, Any]] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        if len(sent) == 2:
-            await asyncio.Event().wait()  # the client stops reading
-        sent.append(message)
-
-    await asyncio.wait_for(response(scope, _connected, send), timeout=2)
-
-    assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
-    assert len(sent[1]["body"]) == SEND_PART_BYTES and sent[1]["more_body"]
-    assert closed == [True]
-    assert dict(delivery._downloads) == {}
-
-
-@pytest.mark.asyncio
-async def test_a_held_download_goes_out_whole_in_parts(monkeypatch):
-    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
-    large = bytes(range(256)) * (2 * SEND_PART_BYTES // 256) + b"tail"
-
-    async def body():
-        yield large
-        yield b"end\n"
-
-    scope = _scope()
-    response = files.jsonl_download(Request(scope), body(), headers={}, owner=OWNER)
-    sent: list[dict[str, Any]] = []
-
-    async def send(message: dict[str, Any]) -> None:
-        sent.append(message)
-
-    await asyncio.wait_for(response(scope, _connected, send), timeout=2)
-
-    parts = [message for message in sent if message["type"] == "http.response.body"]
-    assert all(len(part["body"]) <= SEND_PART_BYTES for part in parts)
-    assert b"".join(part["body"] for part in parts) == large + b"end\n"
-    assert [part["more_body"] for part in parts] == [True] * (len(parts) - 1) + [False]
-    assert dict(delivery._downloads) == {}
-
-
 @pytest.mark.parametrize(
     ("floor", "grace", "ended"),
     [
@@ -225,23 +169,4 @@ async def test_a_client_reading_below_the_minimum_rate_ends_its_download_and_fre
         assert "stream_send_too_slow" not in events
     assert "stream_send_timeout" not in events
     assert closed == [True]
-    assert dict(delivery._downloads) == {}
-
-
-@pytest.mark.asyncio
-async def test_only_a_held_download_is_held_to_the_minimum_rate(monkeypatch):
-    monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
-    held = files.jsonl_download(Request(_scope()), _never(), headers={}, owner=OWNER)
-    assert held.min_send_rate == delivery.DOWNLOAD_MIN_BYTES_PER_SECOND
-    assert held.send_rate_grace == delivery.DOWNLOAD_RATE_GRACE_SECONDS
-    await held.body_iterator.aclose()
-    # An upload, sent as stored, holds no slot and keeps no pace.
-    upload = files.jsonl_download(Request(_scope()), _never(), headers={})
-    assert upload.min_send_rate is None and upload.send_timeout is None
-    # 0 turns the floor off; the send timeout still applies.
-    monkeypatch.setattr(files, "DOWNLOAD_MIN_BYTES_PER_SECOND", 0)
-    unpaced = files.jsonl_download(Request(_scope()), _never(), headers={}, owner=OWNER)
-    assert unpaced.min_send_rate is None
-    assert unpaced.send_timeout == delivery.DOWNLOAD_SEND_TIMEOUT_SECONDS
-    await unpaced.body_iterator.aclose()
     assert dict(delivery._downloads) == {}

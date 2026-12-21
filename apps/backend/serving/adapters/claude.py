@@ -46,8 +46,13 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import _key_pool_provider_label, completion_timeout_s
-from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
+from .openai_compat import completion_timeout_s
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
 
 logger = get_logger(__name__)
 
@@ -59,30 +64,12 @@ class ClaudeAdapter(BaseAdapter):
     ANTHROPIC_VERSION = "vertex-2023-10-16"
 
     async def _acquire_upstream_slot(self) -> UpstreamSlot:
-        """Take an outbound concurrency slot for this endpoint's provider account.
-
-        Single-key adapter, so the bucket — keyed on (provider label, key) — is
-        fixed for the route. Raises ``UpstreamSaturated`` when the account's
-        allowance is already full, which the router turns into a fallback to
-        another endpoint. The streaming path holds the slot for the whole body
-        iteration, not just the response open: concurrency means generations in
-        flight.
-        """
-        return await acquire_upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
 
     def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
         """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
-        return upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any

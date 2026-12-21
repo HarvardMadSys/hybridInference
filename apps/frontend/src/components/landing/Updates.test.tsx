@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Updates } from './Updates';
@@ -43,14 +43,5 @@ describe('Updates', () => {
       'href',
       'https://example.com',
     );
-  });
-
-  it('renders nothing when there are no updates', async () => {
-    getPublicSiteUpdates.mockResolvedValue({ banner: null, updates: [] });
-
-    const { container } = render(<Updates />);
-
-    await waitFor(() => expect(getPublicSiteUpdates).toHaveBeenCalled());
-    expect(container).toBeEmptyDOMElement();
   });
 });

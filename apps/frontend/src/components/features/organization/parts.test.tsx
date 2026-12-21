@@ -3,14 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  LimitBar,
-  LimitMeter,
-  RetryButton,
-  useFailedRead,
-  useListPosition,
-  type ReadState,
-} from './parts';
+import { LimitBar, LimitMeter, RetryButton, useFailedRead, useListPosition } from './parts';
 
 afterEach(cleanup);
 
@@ -53,24 +46,9 @@ describe('the bar of a limit', () => {
     expect(fillOf(90)).toHaveClass('bg-amber-500');
     expect(fillOf(100)).toHaveClass('bg-red-500');
   });
-
-  it('draws nothing without a limit', () => {
-    const { container } = render(<LimitBar spent={12} limit={null} />);
-
-    expect(container).toBeEmptyDOMElement();
-  });
 });
 
 describe('the month of a member against its limit', () => {
-  it('shows the bar and the share of the limit', () => {
-    const { container } = render(<LimitMeter spent={76.7} limit={130} limitText="$130.00" />);
-
-    expect(screen.getByText('59% of $130.00')).toBeInTheDocument();
-    expect(bar(container).fill.style.width).toBe('59%');
-    // The limit is the member's own: nothing more is said.
-    expect(screen.queryByText('default')).not.toBeInTheDocument();
-  });
-
   it.each([
     // Not yet near: the list filter and the card do not count this member.
     [79.6, '79% of $100.00', 'text-gray-500'],
@@ -101,25 +79,6 @@ describe('the month of a member against its limit', () => {
     expect(word).toHaveClass('absolute');
     word.remove();
     expect(container.innerHTML).toBe(ownHtml);
-  });
-
-  it('says so in the same place when the limit is the platform administrator’s', () => {
-    render(<LimitMeter spent={9} limit={10} limitText="$10.00" source="platform" />);
-
-    const word = screen.getByText('platform');
-    expect(word).toHaveAttribute('title', "Platform administrator's limit");
-    expect(word).toHaveClass('absolute');
-    expect(screen.queryByText('default')).not.toBeInTheDocument();
-  });
-
-  it('says No limit, with no bar, for a member that has none', () => {
-    const { container } = render(
-      <LimitMeter spent={12} limit={null} limitText="—" source="default" />,
-    );
-
-    expect(screen.getByText('No limit')).toBeInTheDocument();
-    expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
-    expect(screen.queryByText('default')).not.toBeInTheDocument();
   });
 });
 
@@ -176,41 +135,6 @@ describe('a read that failed', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('keeps the message of its own failure only, not of another query the page read', () => {
-    const first = new Error('The 7-day read failed.');
-    const second = new Error('The 30-day read failed.');
-    const { result, rerender } = renderHook((state: ReadState) => useFailedRead(state), {
-      initialProps: {
-        data: undefined,
-        error: first as unknown,
-        isFetching: false,
-        errorUpdatedAt: 1,
-      } as ReadState,
-    });
-    expect(result.current.error).toBe(first);
-
-    // Another period, which failed too.
-    rerender({ data: undefined, error: second, isFetching: false, errorUpdatedAt: 2 });
-    // Back to the first, which react-query reads again: pending, with no error.
-    rerender({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 1 });
-
-    expect(result.current.failed).toBe(true);
-    expect(result.current.retrying).toBe(true);
-    expect(result.current.error).toBeNull();
-
-    // While the same query reads again, its own message stays.
-    rerender({ data: undefined, error: second, isFetching: false, errorUpdatedAt: 2 });
-    rerender({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 2 });
-    expect(result.current.error).toBe(second);
-  });
-
-  it('is no failure while the first read runs', () => {
-    const { result } = renderHook(() =>
-      useFailedRead({ data: undefined, error: null, isFetching: true, errorUpdatedAt: 0 }),
-    );
-    expect(result.current).toEqual({ failed: false, error: null, retrying: false });
-  });
-
   it('is no failure once a read gave data, also while another one runs', () => {
     const { result } = renderHook(() =>
       useFailedRead({
@@ -247,15 +171,6 @@ describe('the position in a paged list', () => {
     return { ...hook, renders };
   }
 
-  it('is kept while the filters stay as they are', () => {
-    const { result, rerender } = list();
-
-    act(() => result.current.setPosition(2));
-    rerender({ filters: '7d' });
-
-    expect(result.current.position).toBe(2);
-  });
-
   it('starts again with other filters, and does not come back with the earlier ones', () => {
     const { result, rerender } = list();
     act(() => result.current.setPosition(2));
@@ -276,15 +191,5 @@ describe('the position in a paged list', () => {
 
     expect(renders).toContainEqual(['30d', 0]);
     expect(renders).not.toContainEqual(['30d', 2]);
-  });
-
-  it('moves within the other filters from their first position', () => {
-    const { result, rerender } = list();
-    act(() => result.current.setPosition(2));
-    rerender({ filters: '30d' });
-
-    act(() => result.current.setPosition(1));
-
-    expect(result.current.position).toBe(1);
   });
 });

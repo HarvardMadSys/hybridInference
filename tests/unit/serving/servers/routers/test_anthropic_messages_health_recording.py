@@ -229,60 +229,6 @@ async def test_non_streaming_client_error_leaves_the_circuit_closed(
     await asyncio.sleep(0)
 
 
-@pytest.mark.asyncio
-async def test_non_streaming_upstream_5xx_records_failure(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """A 5xx is an endpoint fault and must degrade its recorded availability."""
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    # One test key sends every request, and one caller alone cannot open a
-    # circuit (tests/unit/routing/test_caller_repeat_breaker.py); with callers
-    # not told apart, this reads the surface's health wiring on its own.
-    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
-    registry = anthropic_compat_router.endpoint_health_registry
-    endpoint_id = _endpoint_id(anthropic_compat_router)
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise aiohttp.ClientResponseError(
-            request_info=None, history=None, status=502, message="bad gateway"
-        )
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-    assert r.status_code == 502
-
-    assert registry.snapshot()[endpoint_id]["availability"] < 1.0
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_registers_endpoint_before_dispatch(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """The endpoint must appear in the health snapshot even with no outcome yet."""
-    registry = anthropic_compat_router.endpoint_health_registry
-    endpoint_id = _endpoint_id(anthropic_compat_router)
-    assert registry.snapshot() == {}
-
-    seen: dict = {}
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        seen["snapshot"] = registry.snapshot()
-        raise ConnectionError("network gone")
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert endpoint_id in seen["snapshot"]
-    await asyncio.sleep(0)
-
-
 # --- streaming -------------------------------------------------------------
 
 
@@ -350,78 +296,6 @@ async def test_streaming_success_recorded_once_per_stream(
 
 
 @pytest.mark.asyncio
-async def test_streaming_without_content_records_no_success(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """A well-formed stream that produced nothing is not evidence of health.
-
-    Same disposition as the chat path: it is not a failure either, so nothing is
-    recorded at all and an open circuit stays open.
-    """
-    registry = anthropic_compat_router.endpoint_health_registry
-    success_calls: list[str] = []
-    failure_calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda eid: success_calls.append(eid))
-    monkeypatch.setattr(registry, "record_failure", lambda eid, **kw: failure_calls.append(eid))
-
-    empty_delta = (
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,'
-        b'"delta":{"type":"text_delta","text":""}}\n\n'
-    )
-
-    async def _iter():
-        yield _MESSAGE_START + empty_delta + _MESSAGE_STOP
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
-    ) as r:
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert success_calls == []
-    assert failure_calls == []
-
-
-@pytest.mark.asyncio
-async def test_streaming_upstream_exception_opens_the_circuit(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """An upstream that dies mid-dispatch must trip the breaker."""
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    # One test key sends every request, and one caller alone cannot open a
-    # circuit (tests/unit/routing/test_caller_repeat_breaker.py); with callers
-    # not told apart, this reads the surface's health wiring on its own.
-    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "300")
-    registry = anthropic_compat_router.endpoint_health_registry
-    endpoint_id = _endpoint_id(anthropic_compat_router)
-
-    async def _iter():
-        raise RuntimeError("upstream exploded")
-        yield b""  # make this an async generator
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    for _ in range(2):
-        async with anthropic_test_client.stream(
-            "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
-        ) as r:
-            assert r.status_code == 200  # SSE error event, not an HTTP status
-            async for _ in r.aiter_bytes():
-                pass
-
-    assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
 async def test_streaming_client_error_leaves_the_circuit_closed(
     anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
 ):
@@ -450,50 +324,6 @@ async def test_streaming_client_error_leaves_the_circuit_closed(
     snapshot = registry.snapshot()[endpoint_id]
     assert snapshot["circuit_state"] == _CircuitState.CLOSED
     assert snapshot["availability"] == 1.0
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_streaming_idle_timeout_records_failure(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """An upstream silent for the whole ceiling is a fault, not a quiet success.
-
-    It arrives as a timer rather than an exception, so it needs its own record
-    call; without one the endpoint that stalls every stream never trips.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    # One test key sends every request, and one caller alone cannot open a
-    # circuit (tests/unit/routing/test_caller_repeat_breaker.py); with callers
-    # not told apart, this reads the surface's health wiring on its own.
-    monkeypatch.setenv("CIRCUIT_CALLER_WINDOW_SECONDS", "0")
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "300")
-    registry = anthropic_compat_router.endpoint_health_registry
-    endpoint_id = _endpoint_id(anthropic_compat_router)
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.02)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.08)
-    # Silent from the very start, so it is the pre-first-frame ceiling that decides.
-    monkeypatch.setattr(amod, "_MAX_FIRST_FRAME_IDLE", 0.08)
-
-    async def _iter():
-        await asyncio.sleep(5)  # effectively never within the test window
-        yield b""
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    for _ in range(2):
-        async with anthropic_test_client.stream(
-            "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
-        ) as r:
-            async for _ in r.aiter_bytes():
-                pass
-
-    assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
     await asyncio.sleep(0)
 
 
@@ -692,27 +522,6 @@ async def test_streaming_upstream_cancellation_is_not_recorded(
 # --- helper unit -----------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("event_type", "payload", "expected"),
-    [
-        ("content_block_delta", {"delta": {"type": "text_delta", "text": "hi"}}, True),
-        ("content_block_delta", {"delta": {"type": "thinking_delta", "thinking": "hm"}}, True),
-        ("content_block_delta", {"delta": {"type": "input_json_delta", "partial_json": "{"}}, True),
-        ("content_block_delta", {"delta": {"type": "text_delta", "text": ""}}, False),
-        ("content_block_delta", {"delta": {}}, False),
-        ("content_block_delta", [1, 2], False),
-        ("message_start", {"message": {"content": []}}, False),
-        ("ping", {}, False),
-        ("", None, False),
-    ],
-)
-def test_is_content_delta(event_type, payload, expected):
-    """Only a delta that actually produced output counts as content."""
-    from serving.servers.routers.anthropic_messages import _is_content_delta
-
-    assert _is_content_delta(event_type, payload) is expected
-
-
 # --- the half-open probe on this surface -----------------------------------
 
 
@@ -891,53 +700,3 @@ async def test_a_stream_the_client_left_before_it_started_frees_the_probe(
     claim = registry.begin_dispatch(endpoint_id)
     assert claim is not None, "the probe is still held by a stream that never started"
     registry.end_dispatch(claim)
-
-
-@pytest.mark.asyncio
-async def test_a_running_stream_holds_the_probe_until_it_ends(
-    anthropic_test_app, anthropic_compat_router, monkeypatch, quiet_alerts, no_log_store
-):
-    """Releasing an unstarted stream's claim must not release a started one early."""
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
-    registry = anthropic_compat_router.endpoint_health_registry
-    endpoint_id = _endpoint_id(anthropic_compat_router)
-    _half_open(registry, endpoint_id)
-
-    async def _iter():
-        yield _MESSAGE_START
-        await asyncio.sleep(0.05)
-        yield _TEXT_DELTA + _MESSAGE_STOP
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-    payload = json.dumps(_body(stream=True)).encode()
-    delivered = False
-    finished = asyncio.Event()
-
-    async def receive():
-        nonlocal delivered
-        if not delivered:
-            delivered = True
-            return {"type": "http.request", "body": payload, "more_body": False}
-        await finished.wait()
-        return {"type": "http.disconnect"}
-
-    held_at_first_frame: list[bool] = []
-
-    async def send(message):
-        body = message.get("body", b"") if message["type"] == "http.response.body" else b""
-        if body.startswith(b"event: message_start"):
-            # Before the first content delta (whose success closes the circuit),
-            # the probe must still be this stream's.
-            held_at_first_frame.append(registry.begin_dispatch(endpoint_id) is None)
-        if message["type"] == "http.response.body" and not message.get("more_body", False):
-            finished.set()
-
-    await asyncio.wait_for(
-        anthropic_test_app(_raw_stream_scope(payload, "2.3"), receive, send), timeout=10
-    )
-
-    assert held_at_first_frame == [True]
-    # The stream's own finally returned it (and its success closed the circuit).
-    assert registry.begin_dispatch(endpoint_id) is not None

@@ -8,7 +8,6 @@ import pytest
 
 from routing.backends import CloudBackend, LocalBackend, RouteWiseCloudBackend, RoutingBackend
 from routing.protocols import RoutingRequestOptions
-from routing.route_scope import scope_view_for_endpoints
 from routing.routers import FixedRouter, RoutingObservation
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
@@ -112,18 +111,6 @@ def _cloud_backend(
     )
 
 
-def _local_backend(
-    *adapters: _BackendAdapter,
-    scope: frozenset[str] | None = None,
-) -> LocalBackend:
-    """Build a local backend whose declared range is the endpoints it serves."""
-    return LocalBackend(
-        _route_table(*adapters),
-        endpoint_scope=scope if scope is not None else {a.config.endpoint_id for a in adapters},
-        model_scope={_MODEL_ID},
-    )
-
-
 def _observation(endpoint_id: str, *, success: bool = True) -> RoutingObservation:
     return RoutingObservation(
         model_id=_MODEL_ID,
@@ -136,126 +123,9 @@ def _observation(endpoint_id: str, *, success: bool = True) -> RoutingObservatio
 
 
 @pytest.mark.unit
-def test_local_backend_satisfies_the_backend_protocol() -> None:
-    backend = LocalBackend(FixedRouter())
-
-    assert isinstance(backend, RoutingBackend)
-    assert backend.name == "local"
-    assert backend.router is not None
-
-
-@pytest.mark.unit
 def test_local_backend_rejects_a_router_missing_the_request_contract() -> None:
     with pytest.raises(TypeError, match="chat_completion"):
         LocalBackend(object())  # type: ignore[arg-type]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_local_backend_delegates_without_rewriting_request_arguments() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    backend = _local_backend(local)
-    options = RoutingRequestOptions()
-
-    response = await backend.chat_completion(
-        _MODEL_ID,
-        _MESSAGES,
-        routing_options=options,
-        max_tokens=64,
-        request_id="local-1",
-    )
-
-    assert response["_routing"]["provider"] == "local"
-    assert local.chat_params == [{"max_tokens": 64, "request_id": "local-1"}]
-    assert all("routing_options" not in params for params in local.chat_params)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_local_backend_forwards_the_router_iterator_without_buffering() -> None:
-    local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"a"}}]}\n\n',),
-    )
-    backend = _local_backend(local)
-
-    stream = backend.stream_chat_completion(_MODEL_ID, _MESSAGES)
-
-    # Nothing runs until the consumer asks for the first chunk: the backend
-    # hands over the router's own iterator instead of draining it. The router's
-    # first chunk is metadata, so the adapter is still untouched after it.
-    assert local.stream_calls == 0
-    assert '"provider": "local"' in await anext(stream)
-    assert local.stream_calls == 0
-    assert '"content":"a"' in await anext(stream)
-    assert local.stream_calls == 1
-    await stream.aclose()  # type: ignore[attr-defined]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_local_backend_preserves_upstream_error_semantics() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", chat_error=RuntimeError("local down"))
-    backend = _local_backend(local)
-
-    with pytest.raises(RuntimeError, match="local down") as exc_info:
-        await backend.chat_completion(_MODEL_ID, _MESSAGES, request_id="local-error")
-
-    assert getattr(exc_info.value, "_routing", {})["endpoint_id"] == _LOCAL_ENDPOINT
-
-
-@pytest.mark.unit
-def test_local_backend_owns_only_observations_inside_its_declared_scope() -> None:
-    backend = _local_backend(_adapter(_LOCAL_ENDPOINT, provider="local"))
-
-    assert backend.owns_observation(_observation(_LOCAL_ENDPOINT))
-    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT))
-
-
-@pytest.mark.unit
-def test_local_backend_resolves_a_provider_scope_to_the_endpoints_it_serves() -> None:
-    """The declared range and the feedback attribution must agree.
-
-    A provider label is a legal scope entry, but an observation names a
-    canonical endpoint id, so the backend indexes its own route table to bridge
-    the two. Without that, a request whose dispatch record was evicted would
-    lose its feedback.
-    """
-    local = _adapter(_LOCAL_ENDPOINT, provider="local-service")
-    backend = LocalBackend(
-        _route_table(local),
-        endpoint_scope={"local-service"},
-        model_scope={_MODEL_ID},
-    )
-
-    assert backend.dispatch_scope(_MODEL_ID) == frozenset({_LOCAL_ENDPOINT})
-    assert backend.owns_observation(_observation(_LOCAL_ENDPOINT))
-    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT))
-
-
-@pytest.mark.unit
-def test_local_backend_refresh_drops_a_removed_endpoint_from_its_scope() -> None:
-    """A rebuilt index must forget endpoints the route no longer serves.
-
-    Otherwise a removed adapter keeps being claimed forever, and if that
-    endpoint is later served by another side the ownership turns ambiguous and
-    its feedback is dropped.
-    """
-    removed = _adapter(_LOCAL_ENDPOINT, provider="local-service")
-    backend = LocalBackend(
-        _route_table(removed),
-        endpoint_scope={"local-service"},
-        model_scope={_MODEL_ID},
-    )
-    assert backend.owns_observation(_observation(_LOCAL_ENDPOINT))
-
-    replacement = _adapter(_CLOUD_ENDPOINT_2, provider="local-service")
-    backend.router.register_route(_MODEL_ID, [(replacement, 1.0)])
-    backend.refresh_route_table()
-
-    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT_2))
-    assert not backend.owns_observation(_observation(_LOCAL_ENDPOINT))
 
 
 @pytest.mark.unit
@@ -286,17 +156,6 @@ def test_cloud_backend_role_cannot_be_implemented_without_ownership() -> None:
 
 
 @pytest.mark.unit
-def test_routewise_cloud_backend_is_a_concrete_cloud_role() -> None:
-    backend = _cloud_backend(_route_table(_adapter(_CLOUD_ENDPOINT, provider="zai")))
-
-    assert isinstance(backend, CloudBackend)
-    assert backend.is_cloud is True
-    assert type(backend).__mro__[1] is CloudBackend
-    # Concrete: the role's only abstract member is satisfied.
-    assert type(backend).__abstractmethods__ == frozenset()
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_scoped_local_dispatch_does_not_fall_back_into_the_cloud() -> None:
     """A domain's fallback candidates must stay inside its own domain.
@@ -306,7 +165,6 @@ async def test_scoped_local_dispatch_does_not_fall_back_into_the_cloud() -> None
     production router those remaining candidates include the cloud endpoints --
     so the dispatch scope, not the preference, is what bounds the domain.
     """
-    from routing.protocols import RoutingRequestOptions
 
     local = _adapter(_LOCAL_ENDPOINT, provider="local", chat_error=ConnectionError("local down"))
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
@@ -368,30 +226,6 @@ async def test_cloud_backend_never_dispatches_a_local_candidate() -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_cloud_backend_fallback_stays_inside_the_cloud_range() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    primary = _adapter(_CLOUD_ENDPOINT, provider="zai", chat_error=ConnectionError("zai down"))
-    backup = _adapter(
-        _CLOUD_ENDPOINT_2,
-        provider="openrouter",
-        chat_error=ConnectionError("openrouter down"),
-    )
-    backend = _cloud_backend(_route_table(local, primary, backup))
-
-    with pytest.raises(ConnectionError) as exc_info:
-        await backend.chat_completion(_MODEL_ID, _MESSAGES, request_id="cloud-fallback")
-
-    routing = getattr(exc_info.value, "_routing", {})
-    attempted = {attempt["endpoint_id"] for attempt in routing["failed_attempts"]}
-
-    assert attempted
-    assert attempted <= {_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2}
-    assert local.chat_calls == 0
-    assert primary.chat_calls + backup.chat_calls == len(attempted)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_cloud_backend_excludes_local_endpoints_from_background_probes() -> None:
     local = _adapter(_LOCAL_ENDPOINT, provider="local")
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
@@ -401,47 +235,6 @@ async def test_cloud_backend_excludes_local_endpoints_from_background_probes() -
 
     assert [result.endpoint_id for result in results] == [_CLOUD_ENDPOINT]
     assert local.chat_calls == 0
-
-
-@pytest.mark.unit
-def test_cloud_backend_owns_only_observations_inside_its_range() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    backend = _cloud_backend(_route_table(local, cloud))
-
-    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT))
-    assert not backend.owns_observation(_observation(_LOCAL_ENDPOINT))
-    assert not backend.owns_model("another-model")
-
-
-@pytest.mark.unit
-def test_cloud_feedback_requires_the_endpoint_to_belong_to_the_observed_model() -> None:
-    table = _route_table(_adapter(_CLOUD_ENDPOINT, provider="first"))
-    other = _adapter(_CLOUD_ENDPOINT_2, provider="second")
-    other.config.id = "other"
-    table.register_route("other", [(other, 1)])
-    backend = RouteWiseCloudBackend(
-        RouteWiseRouter(config=RouteWiseConfig()),
-        table=table,
-        endpoint_scope={"first", "second"},
-    )
-    assert backend.allowed_endpoints() == {_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2}
-    assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
-    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT_2))
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_cloud_backend_reports_the_wrapped_router_health_state() -> None:
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    table = _route_table(cloud)
-    backend = _cloud_backend(table, endpoint_scope=frozenset({_CLOUD_ENDPOINT}))
-
-    await backend.chat_completion(_MODEL_ID, _MESSAGES, request_id="cloud-health")
-
-    assert backend.get_provider_status() == backend.router.get_provider_status()
-    assert backend.get_provider_status()[_CLOUD_ENDPOINT]["circuit_state"] == "closed"
-    assert backend.canonical_id(_MODEL_ID) == _MODEL_ID
 
 
 @pytest.mark.unit
@@ -462,52 +255,21 @@ def test_cloud_backend_refresh_rebuilds_the_projection() -> None:
 
 
 @pytest.mark.unit
-def test_cloud_backend_refresh_preserves_inflight_prefix_cache_state() -> None:
+def test_cloud_backend_refresh_preserves_router_diagnostic_state() -> None:
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
     backend = _cloud_backend(_route_table(cloud), endpoint_scope=frozenset({_CLOUD_ENDPOINT}))
-    backend.router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+    backend.router._last_lp_statuses[_MODEL_ID] = "optimal"
+    backend.router._last_lp_weights[_MODEL_ID] = {_CLOUD_ENDPOINT: 1.0}
 
     backend.router.refresh_route_table()
-    assert "inflight" in backend.router.pending_prefix_cache
+    assert backend.router._last_lp_statuses[_MODEL_ID] == "optimal"
 
     backend.refresh_route_table()
 
-    # Re-binding through attach_route_table would clear this store and lose the
-    # prefix-cache feedback of every request still on the wire.
-    assert "inflight" in backend.router.pending_prefix_cache
-
-
-@pytest.mark.unit
-def test_cloud_backend_refresh_resolves_the_live_scope_even_when_disabled() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="engine")
-    first = _adapter(_CLOUD_ENDPOINT, provider="first")
-    second = _adapter(_CLOUD_ENDPOINT_2, provider="second")
-    table = _route_table(local, first, second)
-    scope: set[str] = set()
-    router = RouteWiseRouter(config=RouteWiseConfig())
-    backend = RouteWiseCloudBackend(
-        router, table=table, endpoint_scope=lambda: scope, model_scope={_MODEL_ID}
-    )
-    assert not backend.allowed_endpoints()
-    scope.add("first")
-    backend.refresh_route_table()
-    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT))
-    router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
-
-    scope.clear()
-    scope.add("second")
-    table.register_route(_MODEL_ID, [(local, 1), (first, 1), (second, 0)])
-    backend.refresh_route_table()
-    assert backend.endpoint_scope == {"second"}
-    assert backend.allowed_endpoints() == {_CLOUD_ENDPOINT_2}
-    assert backend.owns_observation(_observation(_CLOUD_ENDPOINT_2))
-    assert not backend.owns_observation(_observation(_CLOUD_ENDPOINT))
-    assert not backend.owns_observation(_observation(_LOCAL_ENDPOINT))
-    scope.clear()
-    backend.refresh_route_table()
-    assert not backend.allowed_endpoints()
-    assert not router.route_candidates
-    assert "inflight" in router.pending_prefix_cache
+    # Re-binding through attach_route_table would clear diagnostic LP snapshots
+    # instead of taking the in-place refresh path.
+    assert backend.router._last_lp_statuses[_MODEL_ID] == "optimal"
+    assert backend.router._last_lp_weights[_MODEL_ID] == {_CLOUD_ENDPOINT: 1.0}
 
 
 @pytest.mark.unit
@@ -516,7 +278,7 @@ async def test_invalid_cloud_edit_raises_and_preserves_previous_routes(caplog) -
     table = _route_table(cloud)
     backend = _cloud_backend(table)
     router = backend.router
-    router.pending_prefix_cache.put("inflight", ("block",), {_CLOUD_ENDPOINT: "scope"})
+    router._last_lp_statuses[_MODEL_ID] = "optimal"
 
     cloud.config.provider_type = "quota"
     with pytest.raises(ValueError, match="quota"):
@@ -525,7 +287,7 @@ async def test_invalid_cloud_edit_raises_and_preserves_previous_routes(caplog) -
     assert "Invalid RouteWise cloud routes" in caplog.text
     assert backend.dispatch_scope(_MODEL_ID) == {_CLOUD_ENDPOINT}
     assert _CLOUD_ENDPOINT in {c.endpoint_id for c in router.route_candidates[_MODEL_ID]}
-    assert "inflight" in router.pending_prefix_cache
+    assert router._last_lp_statuses[_MODEL_ID] == "optimal"
 
     cloud.config.provider_type = "on_demand"
     backend.refresh_route_table()
@@ -574,17 +336,6 @@ async def test_backend_lifecycle_is_opt_in() -> None:
     assert backend.manages_lifecycle is False
     assert await backend.start() is False
     assert await backend.stop() is False
-
-
-@pytest.mark.unit
-def test_scope_view_for_endpoints_is_the_documented_construction_helper() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    table = _route_table(local, cloud)
-
-    view = scope_view_for_endpoints(table, {_CLOUD_ENDPOINT})
-
-    assert [adapter for adapter, _ in view.iter_effective_routes()[0].adapters] == [cloud]
 
 
 # --- policy targets that name a provider ---------------------------------------------

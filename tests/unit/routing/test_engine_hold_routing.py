@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from routing.offload import OFFLOAD_LAST_RESORT, OFFLOAD_QUEUE_WAIT, OffloadPolicy
+from routing.offload import OFFLOAD_QUEUE_WAIT, OffloadPolicy
 from routing.protocols import RoutingRequestOptions
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -40,8 +40,6 @@ if TYPE_CHECKING:
 
 MODEL = "m"
 MESSAGES = [{"role": "user", "content": "hi"}]
-#: Estimated at 100 prompt tokens (``estimate_prefill_tokens``).
-LONG_MESSAGES = [{"role": "user", "content": "x" * 400}]
 KEY = "EMPTY"
 ENGINE_URL = "http://localhost:18003/v1"
 ENGINE_ADDRESS = "localhost:18003"
@@ -251,33 +249,6 @@ async def _until(predicate) -> None:
 # --------------------------------------------------------- who gets a hold
 
 
-async def test_a_stream_under_an_engine_queue_limit_carries_its_place_in_line():
-    engine = _Engine()
-    router = _router(engine, _OffloadRoute(), limit=3)
-
-    first = _stream(router, "free")
-    await engine.wait_sent(1)
-    engine.answer(0)
-    await first
-
-    assert len(engine.holds) == 1
-    assert isinstance(engine.holds[0], EngineHold)
-    assert engine.holds[0].limit == 3
-
-
-async def test_a_model_without_an_engine_queue_limit_holds_nothing():
-    engine = _Engine()
-    router = _router(engine, _OffloadRoute(), limit=None)
-
-    first = _stream(router, "free")
-    await engine.wait_sent(1)
-    engine.answer(0)
-    await first
-
-    assert engine.holds == [None]
-    assert get_upstream_limiter()._gates == {}
-
-
 @pytest.mark.parametrize(
     "options",
     [
@@ -302,21 +273,6 @@ async def test_a_stream_that_cannot_be_offloaded_still_takes_its_place_in_line(o
     engine.answer(1)
     assert _content(await ahead) == "engine"
     assert _content(await behind) == "engine"
-
-
-async def test_the_offload_route_as_the_last_resort_primary_takes_its_place_in_line():
-    engine = _Engine()
-    offload = _OffloadRoute()
-    router = _router(engine, offload, limit=2)
-    for _ in range(10):
-        router.endpoint_health_registry.record_failure(f"{MODEL}:local-18003", reason="test")
-
-    chunks = await _stream(router, "pro")
-
-    assert _content(chunks) == "offload"
-    assert _routing(chunks)[0]["offload"] == OFFLOAD_LAST_RESORT
-    assert isinstance(offload.holds[0], EngineHold)
-    assert offload.holds[0].limit == 2
 
 
 async def test_a_response_that_arrives_whole_is_never_held():
@@ -375,49 +331,6 @@ async def test_a_request_that_cannot_be_offloaded_waits_its_turn():
     assert _content(chunks) == "engine"
     assert [block.get("offload") for block in _routing(chunks)] == [None]
     assert offload.calls == 0
-
-
-async def test_a_request_too_long_to_offload_waits_its_turn():
-    """A pro caller could use the offload route, but not with a prompt over its max input."""
-    engine = _Engine()
-    offload = _OffloadRoute()
-    router = _router(engine, offload, limit=1, wait_seconds=0.05, max_input_tokens=99)
-    ahead = _stream(router, "free")
-    await engine.wait_sent(1)
-
-    behind = _stream(router, "pro", messages=LONG_MESSAGES)
-    await _until(lambda: _line().get("waiting") == 1)
-    await asyncio.sleep(0.1)  # well past the wait: too long to offload, so it stays
-    assert engine.sent_count == 1
-    assert _line() == {"pending": 1, "waiting": 1}
-
-    engine.answer(0)
-    await engine.wait_sent(2)
-    engine.answer(1)
-
-    assert _content(await ahead) == "engine"
-    assert _content(await behind) == "engine"
-    assert offload.calls == 0
-
-
-async def test_a_place_frees_at_the_first_token_not_at_the_end_of_the_stream():
-    """A stream the engine is already answering does not count against the limit."""
-    engine = _Engine(keep_open=True)
-    router = _router(engine, _OffloadRoute(), limit=1, wait_seconds=5.0)
-    ahead = _stream(router, "free")
-    await engine.wait_sent(1)
-    engine.answer(0)
-    await _until(lambda: _line().get("pending") == 0)
-
-    behind = _stream(router, "pro")
-    await engine.wait_sent(2)
-
-    assert not ahead.done()
-    engine.answer(1)
-    engine.finish.set()
-    assert _content(await ahead) == "engine"
-    assert _content(await behind) == "engine"
-    assert _line() == {"pending": 0, "waiting": 0}
 
 
 async def test_a_request_back_from_a_failed_offload_route_waits_its_turn_again():

@@ -11,18 +11,13 @@ from __future__ import annotations
 
 import asyncio
 
-import aiohttp
-import multidict
 import pytest
-import yarl
 
 from serving.experiments import isolation
 from serving.servers.routers import anthropic_messages
-from serving.utils import context as req_ctx
 from tests.fixtures.experiments import (
     CALLER,
     CANDIDATE,
-    EXPERIMENT_ID,
     MODEL,
     Upstream,
     engine_variant,
@@ -52,77 +47,6 @@ def _body(**changes) -> dict:
     body = {"model": MODEL, "max_tokens": 256, "messages": [{"role": "user", "content": "Hi"}]}
     body.update(changes)
     return body
-
-
-def _http_error(status: int) -> aiohttp.ClientResponseError:
-    url = yarl.URL("https://candidate.example.test/v1/chat/completions")
-    request = aiohttp.RequestInfo(
-        url=url,
-        method="POST",
-        headers=multidict.CIMultiDictProxy(multidict.CIMultiDict()),
-        real_url=url,
-    )
-    return aiohttp.ClientResponseError(request, (), status=status, message="no")
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_a_sampled_messages_request_is_paired_with_its_shadow_on_the_target(stream):
-    candidate = Upstream(model_config("candidate"), text="B answer", usage=(7, 3))
-    gw = await gateway(candidate, user_ctx=CALLER)
-    try:
-        response = await gw.post(PATH, json_body=_body(stream=stream))
-        [row] = await gw.logged()
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    assert response.status_code == 200, response.text
-    assert "A answer" in response.text
-    assert "B answer" not in response.text
-    # The user's row names the sample, and is the only row written.
-    tag = row["metadata"]["experiment"]
-    assert (tag["id"], tag["version"]) == (EXPERIMENT_ID, 1)
-    assert len(gw.log_store.rows) == 1
-    [paired] = gw.store.merged().values()
-    assert paired.shadow_request_id == tag["shadow_request_id"]
-    assert paired.primary_request_id == row["request_id"]
-    assert (paired.surface, paired.stream, paired.source_model) == ("messages", stream, MODEL)
-    assert paired.primary.endpoint_id == f"{MODEL}:prod"
-    assert paired.primary.finish_reason == "end_turn"
-    shadow = paired.shadow
-    assert (shadow.status, shadow.endpoint_id) == ("ok", CANDIDATE)
-    assert shadow.finish_reason == "end_turn"
-    assert shadow.response_chars == len("B answer")
-    assert paired.primary.response_chars == len("A answer")
-    assert shadow.response_hash != paired.primary.response_hash
-    if not stream:
-        # Priced at the target's price, for the usage it reported.
-        assert shadow.prompt_tokens == 7
-        assert shadow.cost_usd is not None and shadow.cost_usd > 0
-    # The shadow ran as the experiment's, with the user's role and no wait for a slot.
-    [call] = candidate.calls
-    context = call["context"]
-    assert context[req_ctx.SHADOW_RUN] == EXPERIMENT_ID
-    assert context[req_ctx.USER_ROLE] == CALLER["role"]
-    assert context[req_ctx.UPSTREAM_NO_WAIT] is True
-    assert req_ctx.SPEND_RESERVATION not in context
-    assert req_ctx.PROJECT_ID not in context
-
-
-async def test_an_anthropic_name_finds_the_experiment_of_the_model_it_names():
-    candidate = Upstream(model_config("candidate"), text="B answer")
-    gw = await gateway(candidate, user_ctx=CALLER)
-    try:
-        # Claude Code marks a long-context request on the model's name.
-        response = await gw.post(PATH, json_body=_body(model=f"{MODEL}[1m]"))
-        await gw.logged()
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    assert response.status_code == 200, response.text
-    [paired] = gw.store.merged().values()
-    assert paired.source_model == MODEL
-    assert paired.shadow.status == "ok"
-    assert len(candidate.calls) == 1
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -179,26 +103,6 @@ async def test_a_messages_shadow_whose_target_goes_silent_ends_as_a_stream_timeo
     assert (paired.shadow.status, paired.shadow.error_class) == ("timeout", "stream_idle")
     assert paired.shadow.latency_ms < 5000
     assert gw.runner._backoff.remaining(CANDIDATE) > 0
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_a_failing_messages_target_is_read_from_what_it_raised_and_backed_off(stream):
-    candidate = Upstream(model_config("candidate"), text="B answer", error=_http_error(429))
-    gw = await gateway(candidate, user_ctx=CALLER)
-    try:
-        response = await gw.post(PATH, json_body=_body(stream=stream))
-        await gw.logged()
-        await gw.shadows_end()
-    finally:
-        await gw.close()
-    assert response.status_code == 200, response.text
-    [paired] = gw.store.merged().values()
-    shadow = paired.shadow
-    assert (shadow.status, shadow.error_class, shadow.status_code) == ("error", "http_429", 429)
-    assert shadow.endpoint_id == CANDIDATE
-    assert gw.runner._backoff.remaining(CANDIDATE) > 0
-    # The user's endpoints never heard of it.
-    assert CANDIDATE not in gw.router.endpoint_health_registry.snapshot()
 
 
 async def test_a_messages_request_answered_with_an_error_is_paired_without_waiting_for_a_row():

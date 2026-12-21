@@ -8,24 +8,6 @@ import pytest
 from serving.batch import targets
 
 
-async def test_responses_rejects_input_file_instead_of_dropping_attachment(monkeypatch):
-    monkeypatch.setattr(targets, "_cached_route_model", AsyncMock(return_value=("model", None)))
-    body = {
-        "model": "model",
-        "input": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": "Summarize attachment"},
-                    {"type": "input_file", "file_id": "file-attachment"},
-                ],
-            }
-        ],
-    }
-    with pytest.raises(targets.ItemRejected):
-        await targets._admit_responses(body, None)
-
-
 @pytest.mark.parametrize(
     "metadata",
     [

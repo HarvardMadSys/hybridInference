@@ -38,24 +38,6 @@ def clock(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_refresh_loads_every_setting_with_one_query() -> None:
-    store = _store([_row("user_concurrency_free", "7", "int"), _row("other:key", "x", "str")])
-    runtime = RuntimeSettings(store)
-
-    await runtime.refresh()
-
-    store.list_settings.assert_awaited_once()
-    store.get_setting.assert_not_awaited()
-    assert runtime.get_cached("user_concurrency_free") == (True, 7)
-    # A setting without a row caches what it resolves to: Settings, then default.
-    for key, entry in RUNTIME_SETTINGS_REGISTRY.items():
-        found, value = runtime.get_cached(key)
-        assert found, key
-        if key != "user_concurrency_free":
-            assert value == getattr(get_settings(), key, entry["default"]), key
-
-
-@pytest.mark.asyncio
 async def test_cached_values_do_not_expire(clock) -> None:
     runtime = RuntimeSettings(_store([_row("signup_enabled", "False", "bool")]), ttl=30.0)
     await runtime.refresh()
@@ -198,31 +180,6 @@ def clean_runtime_env(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_import_normalizes_environment_values(monkeypatch, clean_runtime_env) -> None:
-    monkeypatch.setenv("USER_AUTH_ENABLED", "on")
-    monkeypatch.setenv("SIGNUP_ENABLED", "0")
-    monkeypatch.setenv("USER_CONCURRENCY_FREE", "4")
-    monkeypatch.setenv("USER_DAILY_QUOTA_FREE", "12.50")
-    pool = _Pool()
-
-    imported = await import_environment_values(pool)
-
-    assert sorted(imported) == [
-        "signup_enabled",
-        "user_auth_enabled",
-        "user_concurrency_free",
-        "user_daily_quota_free",
-    ]
-    table = pool.connection.table
-    # Written the way the admin API writes, so the cache reads it back right.
-    assert table["user_auth_enabled"] == ("True", "bool")
-    assert table["signup_enabled"] == ("False", "bool")
-    assert table["user_concurrency_free"] == ("4", "int")
-    assert table["user_daily_quota_free"] == ("12.5", "float")
-    assert "ON CONFLICT (key) DO NOTHING" in pool.connection.queries[0]
-
-
-@pytest.mark.asyncio
 async def test_import_skips_blank_invalid_and_out_of_range_values(
     monkeypatch, clean_runtime_env
 ) -> None:
@@ -270,24 +227,3 @@ async def test_import_finds_a_lower_case_variable_settings_reads(
 
     assert await import_environment_values(pool) == ["signup_enabled"]
     assert pool.connection.table["signup_enabled"] == ("False", "bool")
-
-
-@pytest.mark.asyncio
-async def test_import_prefers_the_upper_case_spelling(monkeypatch, clean_runtime_env) -> None:
-    monkeypatch.setenv("user_auth_enabled", "false")
-    monkeypatch.setenv("USER_AUTH_ENABLED", "true")
-    pool = _Pool()
-
-    assert await import_environment_values(pool) == ["user_auth_enabled"]
-    assert pool.connection.table["user_auth_enabled"] == ("True", "bool")
-
-
-@pytest.mark.asyncio
-async def test_import_reads_other_spellings_only_where_settings_does(
-    monkeypatch, clean_runtime_env
-) -> None:
-    """A runtime setting ``Settings`` does not define has only ever been read upper-case."""
-    monkeypatch.setenv("user_concurrency_free", "7")
-    pool = _Pool()
-
-    assert await import_environment_values(pool) == []

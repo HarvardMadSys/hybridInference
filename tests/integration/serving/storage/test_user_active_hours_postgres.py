@@ -182,6 +182,27 @@ async def test_single_word_zones_are_used(db, timezone):
     assert hours["requests"] > 0
 
 
+@pytest.mark.parametrize(
+    "timezone, zone",
+    [
+        ("Asia/Calcutta", "Asia/Kolkata"),
+        ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
+        ("Europe/Kiev", "Europe/Kyiv"),
+        ("US/Eastern", "America/New_York"),
+    ],
+)
+async def test_a_link_browsers_report_is_counted_in_its_zone(db, timezone, zone):
+    """Names ICU still reports, which time zone files without the links refuse (#2106)."""
+    await _seed(db)
+
+    async with db.acquire() as conn:
+        hours = await user_active_hours.fetch_active_hours(conn, "u1", 30, timezone, now=NOW)
+        in_zone = await user_active_hours.fetch_active_hours(conn, "u1", 30, zone, now=NOW)
+
+    assert hours["timezone"] == zone
+    assert hours == in_zone
+
+
 @pytest.mark.parametrize("user_id, requests", [("u1", 5), ("nobody", 0)])
 async def test_a_zone_the_database_does_not_know_is_counted_in_utc(db, user_id, requests):
     """Also for an account without rows, whose read would never convert a time."""

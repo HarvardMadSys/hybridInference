@@ -68,9 +68,12 @@ interface RequestContentState {
 
 /**
  * Recent LLM requests for a single user, shown inside the admin user detail
- * panel. Fetches `/admin/recent-requests?user_id=<id>` (exact id is a substring
- * of itself, so the backend's substring match resolves to this user) and lets
- * the admin expand a row to inspect the prompt/response payload on demand.
+ * panel. Fetches `/admin/recent-requests?account_id=<id>`: the account's own
+ * requests by its exact id, read through that account's rows alone. (The
+ * substring search, `user_id`, reads every account's requests of the week
+ * until it has a page, and for an account with few recent requests ran into
+ * the gateway's minute.) The admin can expand a row to inspect the
+ * prompt/response payload on demand.
  */
 export function UserRecentRequests({ userId }: { userId: string }) {
   const money = useMoney();
@@ -97,13 +100,16 @@ export function UserRecentRequests({ userId }: { userId: string }) {
         const d = await listRecentRequests(
           PAGE_SIZE,
           offset,
-          userId,
+          undefined,
           undefined,
           'all',
           undefined,
           undefined,
           undefined,
           refresh,
+          {},
+          null,
+          userId,
         );
         setEntries(d.requests);
         setTotal(d.total);

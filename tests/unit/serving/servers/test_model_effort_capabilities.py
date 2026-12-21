@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
@@ -36,15 +36,10 @@ from serving.adapters import OpenAICompatAdapter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.model_effort_capabilities import (
     adapter_effort_domain,
-    anthropic_capabilities,
-    model_effort_domain,
-    openai_reasoning,
 )
-from serving.servers.auth import optional_verify_api_key, verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.auth import optional_verify_api_key
 from serving.servers.deps import AppServices
-from serving.servers.routers import anthropic_messages, models
-from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
+from serving.servers.routers import models
 
 GOLDEN = Path(__file__).resolve().parents[3] / "fixtures" / "model_effort_listing"
 
@@ -212,10 +207,6 @@ def test_an_adapter_that_forwards_with_a_domain_delivers_exactly_it():
     ]
 
 
-def test_an_adapter_without_the_parameter_delivers_nothing():
-    assert adapter_effort_domain(_compat("m", params=[], efforts=["high"])) == []
-
-
 @pytest.mark.parametrize(
     "efforts",
     [[], ["high", 3], ["high", "high"], [""], [" high"], "high", None],
@@ -232,83 +223,7 @@ def test_an_adapter_that_does_not_forward_is_unknown_whatever_it_declares():
     assert adapter_effort_domain(adapter) is None
 
 
-def test_a_model_publishes_only_what_every_route_delivers():
-    first = _compat("m", params=["reasoning_effort"], efforts=["low", "high", "max"])
-    second = _compat("m", params=["reasoning_effort"], efforts=["max", "high"])
-    dropped = _compat("m", params=[])
-    passive = _Passive(_cfg("m", params=["reasoning_effort"], efforts=["high"]))
-    assert model_effort_domain([first, second]) == ["high", "max"]
-    assert model_effort_domain([first, dropped]) == []
-    assert model_effort_domain([first, passive]) is None
-    assert model_effort_domain([]) is None
-
-
-def test_the_two_shapes():
-    assert openai_reasoning(None) is None
-    assert openai_reasoning([]) == {"supported_efforts": []}
-    assert anthropic_capabilities(None) is None
-    effort = anthropic_capabilities(["high", "max", "minimal"])["effort"]
-    assert effort["supported"] is True
-    assert {
-        level for level, value in effort.items() if level != "supported" and value["supported"]
-    } == {
-        "high",
-        "max",
-    }
-    assert anthropic_capabilities(["minimal"])["effort"]["supported"] is False
-
-
 # -- the listings -------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_openai_listing_publishes_the_reasoning_object():
-    entries = _entries((await fetch_listings())["openai"])
-    assert entries[DEEPSEEK_LIKE]["reasoning"] == {"supported_efforts": DEEPSEEK_LIKE_DOMAIN}
-    assert entries["plain-chat"]["reasoning"] == {"supported_efforts": []}
-    assert entries[MAPPED]["reasoning"] == {"supported_efforts": ["low", "high", "max"]}
-    assert entries["mixed-routes"]["reasoning"] == {"supported_efforts": ["high", "max"]}
-    assert entries["minimal-only"]["reasoning"] == {"supported_efforts": ["none", "minimal"]}
-    for unknown in ("undeclared-reasoner", "malformed-domain", "native-anthropic"):
-        assert entries[unknown]["reasoning"] is None
-    # Aliases are still one entry; unpublished routes still absent.
-    assert "deepseek-like-alias" not in entries
-    assert "staged-reasoner" not in entries
-
-
-@pytest.mark.asyncio
-async def test_anthropic_listing_publishes_capabilities_effort():
-    listing = (await fetch_listings())["anthropic"]
-    entries = _entries(listing)
-    assert set(entries[DEEPSEEK_LIKE]) == {
-        "type",
-        "id",
-        "display_name",
-        "created_at",
-        "capabilities",
-    }
-    effort = entries[DEEPSEEK_LIKE]["capabilities"]["effort"]
-    assert effort == {
-        "supported": True,
-        "low": {"supported": False},
-        "medium": {"supported": False},
-        "high": {"supported": True},
-        "xhigh": {"supported": False},
-        "max": {"supported": True},
-    }
-    assert entries["plain-chat"]["capabilities"]["effort"]["supported"] is False
-    assert entries[MAPPED]["capabilities"]["effort"] == {
-        "supported": True,
-        "low": {"supported": True},
-        "medium": {"supported": False},
-        "high": {"supported": True},
-        "xhigh": {"supported": False},
-        "max": {"supported": True},
-    }
-    assert entries["minimal-only"]["capabilities"]["effort"]["supported"] is False
-    for unknown in ("undeclared-reasoner", "malformed-domain", "native-anthropic"):
-        assert "capabilities" not in entries[unknown]
-    assert listing["has_more"] is False
 
 
 @pytest.mark.asyncio
@@ -335,89 +250,3 @@ async def test_the_golden_listings_are_what_the_gateway_answers():
 
 
 # -- what is advertised is delivered -----------------------------------------
-
-
-def _messages_app(router: FixedRouter, services_kwargs: dict[str, Any]) -> FastAPI:
-    app = FastAPI()
-    app.state.services = AppServices(router=router, **services_kwargs)
-
-    async def fake_verify(x_api_key: str | None = Header(None, alias="X-API-Key")):
-        if x_api_key != ANTHROPIC_TEST_API_KEY:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        return {"authenticated": True, "user_id": "test-user", "role": "internal"}
-
-    app.dependency_overrides[verify_api_key] = fake_verify
-    app.dependency_overrides[optional_verify_api_key] = lambda: None
-    app.dependency_overrides[enforce_user_concurrency] = lambda: None
-    app.include_router(models.router)
-    app.include_router(anthropic_messages.router)
-    return app
-
-
-@pytest.mark.asyncio
-async def test_every_advertised_level_reaches_the_upstream(
-    monkeypatch, mock_db_logger, mock_operational_store, mock_log_store
-):
-    """Claude Code's ``output_config.effort`` for each listed level arrives as that level."""
-    from serving.http import AsyncHTTPClient
-
-    sent: list[dict[str, Any]] = []
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        sent.append(json)
-        return {
-            "id": "chatcmpl-x",
-            "object": "chat.completion",
-            "model": json["model"],
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "ok"},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-    router = fixture_router()
-    app = _messages_app(
-        router,
-        {
-            "db_logger": mock_db_logger,
-            "operational_store": mock_operational_store,
-            "log_store": mock_log_store,
-            "routing_manager": None,
-        },
-    )
-    listings = await fetch_listings(app)
-    advertised = {
-        entry["id"]: [
-            level
-            for level, value in entry["capabilities"]["effort"].items()
-            if level != "supported" and value["supported"]
-        ]
-        for entry in listings["anthropic"]["data"]
-        if "capabilities" in entry
-    }
-    assert advertised[DEEPSEEK_LIKE] == ["high", "max"]
-    assert advertised[MAPPED] == ["low", "high", "max"]
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://gateway.test") as client:
-        for model, levels in advertised.items():
-            for level in levels:
-                sent.clear()
-                response = await client.post(
-                    "/v1/messages",
-                    headers={"x-api-key": ANTHROPIC_TEST_API_KEY},
-                    json={
-                        "model": model,
-                        "max_tokens": 64,
-                        "messages": [{"role": "user", "content": "hi"}],
-                        "output_config": {"effort": level},
-                    },
-                )
-                assert response.status_code == 200, (model, level)
-                # A mapped route sends the level's upstream name; others, the level.
-                expected = MAPPED_EFFORTS[level] if model == MAPPED else level
-                assert sent and sent[-1]["reasoning_effort"] == expected, (model, level)

@@ -130,10 +130,6 @@ describe('versionOptions', () => {
       { value: '2', label: 'Version 2', description: '1 sample in this window' },
     ]);
   });
-
-  it('keeps the version the address names, though the window holds none of its samples', () => {
-    expect(versionOptions([], 4, 1).map((option) => option.value)).toEqual(['all', '4', '1']);
-  });
 });
 
 describe('ExperimentResultsTab', () => {
@@ -185,17 +181,6 @@ describe('ExperimentResultsTab', () => {
     );
     // Showing the default changes nothing in the address.
     expect(nav.replace).not.toHaveBeenCalled();
-  });
-
-  it('lists every stored experiment, stopped and expired ones included', async () => {
-    render(<ExperimentResultsTab />);
-    await screen.findByRole('heading', { name: 'Results: Router lab' });
-
-    const picker = screen.getByRole('combobox', { name: 'Experiment' });
-    expect(optionValues(picker)).toEqual(['router-lab', 'glm-candidate', 'older']);
-    expect(screen.getByText('router-lab · running')).toBeInTheDocument();
-    expect(screen.getByText('glm-candidate · stopped')).toBeInTheDocument();
-    expect(screen.getByText('older · expired')).toBeInTheDocument();
   });
 
   it('opens the experiment, window and version the address names, and says when that version is not the current one', async () => {

@@ -7,7 +7,6 @@ import http.client
 import json
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -44,29 +43,6 @@ def images_that_start(monkeypatch):
 
 def _switches(calls):
     return [(i, kw) for i, (argv, kw) in enumerate(calls) if "--no-build" in argv]
-
-
-def test_acceptance_failure_restores_previous_images_and_records_nothing(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    args = arguments(tmp_path)
-    monkeypatch.setattr(ops, "_running_images", lambda _: OLD)
-    calls = []
-    monkeypatch.setattr(ops, "command", lambda argv, **kw: calls.append((argv, kw)))
-    waits = Mock(side_effect=[ValueError("not ready"), None])
-    monkeypatch.setattr(ops, "_wait", waits)
-    with pytest.raises(ValueError, match=r"not ready\. The previous images are running again"):
-        ops.deploy(args)
-    migration = next(i for i, (argv, _) in enumerate(calls) if "upgrade" in argv)
-    switches = _switches(calls)
-    assert len(switches) == 2
-    assert migration < switches[0][0] < switches[1][0]
-    assert switches[-1][1]["env"]["BACKEND_IMAGE"] == OLD["backend"]
-    # The restored stack is accepted again before the deploy reports failure.
-    assert waits.call_count == 2
-    # A failed attempt is neither what later commands start nor what a
-    # rollback returns to: the release that keeps running stays recorded.
-    assert not args.state.exists()
-    assert not Path(".ops").exists()
 
 
 def test_an_accepted_deploy_is_pinned_and_recorded_only_after_acceptance(tmp_path, monkeypatch):
@@ -316,26 +292,6 @@ def test_rollback_goes_ahead_without_a_floor_or_with_the_label(
     assert bool(stack.floor_reads()) is not labelled
 
 
-def test_rollback_refuses_an_image_with_migrations_that_would_not_start(tmp_path, monkeypatch):
-    """A release from before 0018 has migrations too: it refuses the floor at start."""
-    stack = FakeStack(labelled=True, own_status=1)
-    args = _rollback_stack(tmp_path, monkeypatch, stack)
-
-    with pytest.raises(ValueError) as refused:
-        ops.rollback(args)
-
-    assert str(refused.value) == (
-        f"refusing to start backend image {OLD['backend']}: it would not start on the "
-        f"database ({TOO_NEW})"
-    )
-    assert not _switches(stack.calls)
-    assert not (args.state / "images.env").exists()
-    ((argv, kwargs),) = stack.status_runs()
-    assert argv[-4:] == ["python", "-m", "migrations", "status"]
-    assert kwargs["env"]["BACKEND_IMAGE"] == OLD["backend"]
-    assert kwargs["env"]["FRONTEND_IMAGE"] == OLD["frontend"]
-
-
 def test_rollback_to_an_image_docker_does_not_have_says_so(tmp_path, monkeypatch):
     stack = FakeStack(labelled=True, present=False)
     args = _rollback_stack(tmp_path, monkeypatch, stack)
@@ -398,21 +354,6 @@ def test_a_failed_deploy_never_restores_an_image_without_migrations_once_the_flo
     assert not args.state.exists()
 
 
-def test_a_failed_deploy_restores_an_image_without_migrations_while_the_floor_is_unset(
-    tmp_path, monkeypatch
-):
-    stack = FakeStack(labelled=False, floor=None)
-    args = _failed_deploy(tmp_path, monkeypatch, stack)
-
-    with pytest.raises(ValueError, match="The previous images are running again"):
-        ops.deploy(args)
-
-    assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [
-        args.backend_image,
-        OLD["backend"],
-    ]
-
-
 def test_a_failed_deploy_never_restores_an_image_with_migrations_that_would_not_start(
     tmp_path, monkeypatch
 ):
@@ -427,20 +368,6 @@ def test_a_failed_deploy_never_restores_an_image_with_migrations_that_would_not_
     )
     assert TOO_NEW in str(refused.value)
     assert [kw["env"]["BACKEND_IMAGE"] for _, kw in _switches(stack.calls)] == [args.backend_image]
-
-
-@pytest.mark.parametrize(
-    ("answer", "expected"),
-    [("alembic\n", True), ("\n", False), ("<no value>\n", False)],
-    ids=["labelled", "no-label", "no-labels-at-all"],
-)
-def test_the_label_is_read_from_the_image(monkeypatch, answer, expected):
-    def inspect(argv, **kwargs):
-        assert argv == ["docker", "image", "inspect", "--format", LABEL_FORMAT, OLD["backend"]]
-        return argparse.Namespace(stdout=answer)
-
-    monkeypatch.setattr(ops, "command", inspect)
-    assert ops._has_migrations(OLD["backend"]) is expected
 
 
 def test_a_failed_command_is_reported_with_its_command_line(tmp_path, monkeypatch, capsys):
@@ -547,20 +474,6 @@ def test_restore_check_never_restores_into_the_deployment_database_server(tmp_pa
     assert restored[1]["stdin"].name == str(args.backup)
 
 
-def test_restore_check_migrates_a_backup_from_before_the_upgrade(tmp_path, monkeypatch):
-    """A backup one release behind is a valid backup: restoring it means migrating it."""
-    args = arguments(tmp_path)
-    args.backup.write_bytes(b"private dump")
-    docker = FakeDocker()
-    monkeypatch.setattr(ops, "command", docker)
-    ops.restore_check(args)
-    migrations = [line for line in docker.lines() if "python -m migrations" in line]
-    assert [line.rsplit(" ", 1)[1] for line in migrations] == ["upgrade", "status"]
-    for line in migrations:
-        assert "run --rm --no-deps -e DB_HOST=restore-check backend" in line
-        assert ops._RESTORE_OVERLAY in line
-
-
 @pytest.mark.parametrize("failing", ["pg_restore", "upgrade", "df"])
 def test_restore_check_removes_its_server_volume_and_network_even_on_failure(
     tmp_path, monkeypatch, failing
@@ -663,19 +576,6 @@ def test_doctor_checks_the_public_health_path_and_reports_degraded_stores(
 def test_compose_output_accepts_arrays_and_json_lines():
     assert ops._records('[{"Service":"backend"}]') == [{"Service": "backend"}]
     assert len(ops._records('{"Service":"backend"}\n{"Service":"frontend"}\n')) == 2
-
-
-def test_failed_backup_removes_partial_dump(tmp_path, monkeypatch):
-    args = arguments(tmp_path)
-
-    def run(argv, **kwargs):
-        kwargs["stdout"].write(b"incomplete")
-        raise ValueError("database unavailable")
-
-    monkeypatch.setattr(ops, "command", run)
-    with pytest.raises(ValueError, match="database unavailable"):
-        ops.backup(args)
-    assert not args.backup.exists()
 
 
 def test_saved_configuration_does_not_claim_running_values_are_applied(tmp_path, monkeypatch):

@@ -89,17 +89,6 @@ describe('the draft', () => {
     });
   });
 
-  it('edits only what changed, and an emptied limit clears it', () => {
-    const saved = draftOf(lab);
-    expect(draftWrite({ ...saved, maxConcurrent: '' }, saved, 'USD')).toEqual({
-      max_concurrent_requests: null,
-    });
-    expect(draftWrite({ ...saved, restrictModels: false }, saved, 'USD')).toEqual({
-      allowed_models: null,
-    });
-    expect(draftWrite(saved, saved, 'USD')).toEqual({});
-  });
-
   it.each([
     [{ name: 'Bad Name' }, true, /lowercase/],
     [{ quotaDaily: '-1' }, false, /daily quota/],

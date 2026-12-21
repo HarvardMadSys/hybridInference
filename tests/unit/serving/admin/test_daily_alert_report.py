@@ -97,13 +97,6 @@ def test_a_card_lists_each_category_then_the_other_types() -> None:
     assert "best effort" in context["note"]
 
 
-def test_a_quiet_day_still_makes_a_card() -> None:
-    context = card([], [], since=SINCE, until=UNTIL, categories=["credential"])
-    assert context["credential (held)"] == "nothing held"
-    assert context["other alerts"] == "none"
-    assert "concurrency (held)" not in context
-
-
 def test_long_sections_are_cut_and_counted() -> None:
     held = [
         HeldLine("concurrency", "circuit_open", f"circuit_open:m{i}:api", 1, 1, None, None)

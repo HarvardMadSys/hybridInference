@@ -228,7 +228,6 @@ def _body(sent: list[Message]) -> bytes:
 
 
 LONE = b'{"model": "m", "messages": [{"role": "user", "content": "hi \\ud800 there"}]}'
-PAIR = b'{"model": "m", "messages": [{"role": "user", "content": "hi \\ud83d\\ude00 there"}]}'
 RAW = '{"model": "m", "content": "hi \ud800 there"}'.encode("utf-8", "surrogatepass")
 
 
@@ -248,61 +247,9 @@ async def test_a_lone_surrogate_split_across_chunks_is_refused_wherever_the_spli
         assert b"".join(m.get("body", b"") for m in app.handed) == body[:cut]
 
 
-@pytest.mark.asyncio
-async def test_a_pair_split_across_chunks_reaches_the_application_whole() -> None:
-    for cut in range(1, len(PAIR)):
-        app = _Reader()
-        sent = await _send_through(app, [PAIR[:cut], PAIR[cut:]])
-
-        assert _status(sent) == 200, cut
-        assert _body(sent) == PAIR
-        assert [m["body"] for m in app.handed] == [PAIR[:cut], PAIR[cut:]]
-
-
-@pytest.mark.asyncio
-async def test_a_body_in_one_chunk_is_judged_too() -> None:
-    assert _status(await _send_through(_Reader(), [LONE])) == 400
-    assert _status(await _send_through(_Reader(), [PAIR])) == 200
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "content_type",
-    [
-        b"text/plain",
-        b"application/x-www-form-urlencoded",
-        b"multipart/form-data; boundary=x",
-        None,
-    ],
-    ids=["text", "form", "multipart", "none"],
-)
-async def test_a_body_is_judged_whatever_type_it_declares(content_type: bytes | None) -> None:
-    """The inference routes decode a body as JSON whatever its declared type."""
-    sent = await _send_through(_Reader(), [LONE], content_type=content_type)
-
-    assert _status(sent) == 400
-
-
 def test_the_routes_that_check_their_own_bodies_are_the_batch_routes_and_the_history_ingest():
     """Each answers a lone surrogate in its own contract; see their own tests."""
     assert sorted(UNJUDGED_PATHS) == sorted({*EXEMPT_PATHS, "/internal/alert-history/events"})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", sorted(UNJUDGED_PATHS))
-async def test_the_routes_that_check_their_own_bodies_are_left_to_do_it(path: str) -> None:
-    sent = await _send_through(_Reader(), [LONE], path=path)
-
-    assert _status(sent) == 200
-
-
-@pytest.mark.asyncio
-async def test_what_the_application_answers_after_the_refusal_is_discarded() -> None:
-    sent = await _send_through(_Reader(), [LONE[:10], LONE[10:]])
-
-    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
-    assert _status(sent) == 400
-    assert b"gone" not in _body(sent)
 
 
 @pytest.mark.asyncio

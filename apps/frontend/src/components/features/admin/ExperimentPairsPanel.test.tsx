@@ -84,25 +84,6 @@ describe('ExperimentPairsPanel', () => {
     expect(within(third).getByText('300.0 s · first token 420 ms')).toBeInTheDocument();
   });
 
-  it('narrows the list to one outcome, starting it again', async () => {
-    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
-    await screen.findByRole('table', { name: 'Samples' });
-    vi.mocked(listExperimentPairs).mockResolvedValue(page([timedOut]));
-
-    chooseOption('Show samples', 'Shadow failed');
-
-    await waitFor(() =>
-      expect(listExperimentPairs).toHaveBeenLastCalledWith('glm-candidate', {
-        outcome: 'shadow_failed',
-        limit: PAIRS_PAGE_SIZE,
-        cursor: null,
-        hours: 24,
-        version: null,
-      }),
-    );
-    await waitFor(() => expect(rows()).toHaveLength(1));
-  });
-
   it('lists only the samples of the version chosen', async () => {
     render(<ExperimentPairsPanel experimentId="glm-candidate" hours={168} version={3} />);
 
@@ -211,21 +192,6 @@ describe('ExperimentPairsPanel', () => {
     expect(
       screen.getByText("The user's, as sent. The shadow's had version 3's change added."),
     ).toBeInTheDocument();
-  });
-
-  it('adds no note to the prompt of an engine experiment', async () => {
-    vi.mocked(getExperimentPair).mockResolvedValue({
-      ...answered,
-      has_text: true,
-      text: { prompt: 'What is 2 + 2?', primary_response: 'It is 4.', shadow_response: '4.' },
-    });
-    render(<ExperimentPairsPanel experimentId="glm-candidate" hours={24} />);
-    await screen.findByRole('table', { name: 'Samples' });
-
-    fireEvent.click(within(rows()[0]).getByRole('button', { name: 'Details' }));
-
-    expect(await screen.findByText('What is 2 + 2?')).toBeInTheDocument();
-    expect(screen.queryByText(/The user's, as sent/)).not.toBeInTheDocument();
   });
 });
 

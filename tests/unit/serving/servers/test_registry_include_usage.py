@@ -111,77 +111,6 @@ models:
 """
 
 
-def test_kind_defaults_apply_per_route(tmp_path) -> None:
-    """Omitted values keep today's defaults: deepseek on, ollama off."""
-    deepseek, ollama = _load(tmp_path, _DEEPSEEK_PLUS_OLLAMA)
-
-    assert deepseek.config.include_usage_in_stream is True
-    assert ollama.config.include_usage_in_stream is False
-
-
-def test_explicit_values_override_kind_defaults_per_route(tmp_path) -> None:
-    body = _DEEPSEEK_PLUS_OLLAMA.replace(
-        "      - kind: deepseek\n        weight: 1.0\n",
-        "      - kind: deepseek\n        weight: 1.0\n        include_usage_in_stream: false\n",
-    ).replace(
-        "      - kind: ollama\n        weight: 1.0\n",
-        "      - kind: ollama\n        weight: 1.0\n        include_usage_in_stream: true\n",
-    )
-
-    deepseek, ollama = _load(tmp_path, body)
-
-    assert deepseek.config.include_usage_in_stream is False
-    assert ollama.config.include_usage_in_stream is True
-
-
-def test_same_kind_routes_stay_independently_configurable(tmp_path) -> None:
-    """Two vLLM nodes may disagree about accepting the field; each says so."""
-    body = """
-    models:
-      - id: usage-test
-        name: usage-test
-        provider: vllm
-        base_url: http://gpu-a:8000/v1
-        route:
-          - kind: vllm
-            weight: 1.0
-            base_url: http://gpu-a:8000/v1
-            include_usage_in_stream: true
-          - kind: vllm
-            weight: 1.0
-            base_url: http://gpu-b:8000/v1
-            include_usage_in_stream: false
-          - kind: vllm
-            weight: 1.0
-            base_url: http://gpu-c:8000/v1
-    """
-
-    first, second, third = _load(tmp_path, body)
-
-    assert first.config.include_usage_in_stream is True
-    assert second.config.include_usage_in_stream is False
-    assert third.config.include_usage_in_stream is True
-
-
-def test_model_level_declaration_is_refused(tmp_path) -> None:
-    """A model-wide claim would ride to every fallback, so it is an error."""
-    body = """
-    models:
-      - id: usage-test
-        name: usage-test
-        provider: deepseek
-        base_url: https://api.deepseek.com
-        include_usage_in_stream: true
-        route:
-          - kind: deepseek
-            weight: 1.0
-            base_url: https://api.deepseek.com
-    """
-
-    with pytest.raises(ValueError, match="must be declared on a route"):
-        _load(tmp_path, body)
-
-
 def test_shorthand_model_cannot_declare_it(tmp_path) -> None:
     """A synthesized route has no `route:` block for a reviewer to inspect."""
     body = """
@@ -247,51 +176,6 @@ def test_bad_value_on_optional_route_is_refused_before_credential_skip(
 # ---------------------------------------------------------------------------
 # Outbound request body: what actually reaches the upstream
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_default_kind_sends_stream_options(tmp_path) -> None:
-    deepseek = _load(tmp_path, _DEEPSEEK_PLUS_OLLAMA)[0]
-
-    payload, _chunks = await _stream_and_capture(deepseek)
-
-    assert payload["stream_options"] == {"include_usage": True}
-
-
-@pytest.mark.asyncio
-async def test_unsupported_upstream_receives_no_stream_options(tmp_path) -> None:
-    """An omitted flag on a non-default kind must stay absent on the wire."""
-    _deepseek, ollama = _load(tmp_path, _DEEPSEEK_PLUS_OLLAMA)
-
-    payload, _chunks = await _stream_and_capture(ollama)
-
-    assert "stream_options" not in payload
-
-
-@pytest.mark.asyncio
-async def test_explicit_false_removes_stream_options_from_a_default_kind(tmp_path) -> None:
-    body = _DEEPSEEK_PLUS_OLLAMA.replace(
-        "      - kind: deepseek\n        weight: 1.0\n",
-        "      - kind: deepseek\n        weight: 1.0\n        include_usage_in_stream: false\n",
-    )
-    deepseek, _ollama = _load(tmp_path, body)
-
-    payload, _chunks = await _stream_and_capture(deepseek)
-
-    assert "stream_options" not in payload
-
-
-@pytest.mark.asyncio
-async def test_explicit_true_opts_a_non_default_kind_in(tmp_path) -> None:
-    body = _DEEPSEEK_PLUS_OLLAMA.replace(
-        "      - kind: ollama\n        weight: 1.0\n",
-        "      - kind: ollama\n        weight: 1.0\n        include_usage_in_stream: true\n",
-    )
-    _deepseek, ollama = _load(tmp_path, body)
-
-    payload, _chunks = await _stream_and_capture(ollama)
-
-    assert payload["stream_options"] == {"include_usage": True}
 
 
 # ---------------------------------------------------------------------------

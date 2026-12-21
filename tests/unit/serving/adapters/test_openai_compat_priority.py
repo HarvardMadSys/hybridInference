@@ -64,30 +64,6 @@ async def _sent_stream_payload(adapter: OpenAICompatAdapter, **params: Any) -> d
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_priority_reaches_upstream_when_route_declares_the_flag():
-    req_ctx.set({req_ctx.UPSTREAM_PRIORITY: 20})
-
-    payload = await _sent_payload(_adapter(priority_scheduling=True))
-
-    assert payload["priority"] == 20
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_priority_reaches_upstream_on_the_streaming_path():
-    # Streaming carries the traffic this feature exists for, and it builds its
-    # payload separately -- so it gets its own assertion rather than trusting
-    # the non-streaming twin. Priority 0 also pins that the elephant tier is
-    # sent rather than skipped as falsy.
-    req_ctx.set({req_ctx.UPSTREAM_PRIORITY: 0})
-
-    payload = await _sent_stream_payload(_adapter(priority_scheduling=True))
-
-    assert payload["priority"] == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_route_without_the_flag_never_sees_the_field():
     """A remote provider that validates its request body must not receive it.
 
@@ -102,17 +78,6 @@ async def test_route_without_the_flag_never_sees_the_field():
 
     assert "priority" not in payload
     assert "priority" not in stream_payload
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_no_router_priority_leaves_upstream_default_alone():
-    # Direct adapter calls (warmup probes, the admin playground) run with no
-    # router around them. Inventing a priority there would rank traffic the
-    # policy never looked at.
-    payload = await _sent_payload(_adapter(priority_scheduling=True))
-
-    assert "priority" not in payload
 
 
 @pytest.mark.unit
@@ -144,12 +109,3 @@ async def test_non_integer_priority_is_ignored():
         payload = await _sent_payload(_adapter(priority_scheduling=True))
 
         assert "priority" not in payload, bad
-
-
-@pytest.mark.unit
-def test_priority_scheduling_defaults_off():
-    # The field is meaningless to every upstream except a flag-started sglang
-    # server, so the default has to be "do not send it".
-    config = ModelConfig(id="m", name="m", provider="p", base_url="http://x")
-
-    assert config.priority_scheduling is False

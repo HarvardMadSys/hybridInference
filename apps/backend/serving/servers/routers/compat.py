@@ -8,7 +8,11 @@ uses, and answered in the chat route's shape. An experiment copies them as the
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
@@ -38,11 +42,18 @@ from .completions import (
 router = APIRouter()
 
 
-@router.post("/completion")
-@estimated_as("chat")
-async def single_completion(
+@dataclass(frozen=True, slots=True)
+class _CompatContext:
+    authorization: str | None
+    user_ctx: dict[str, Any]
+    services: ChatServices
+    runtime_settings: RuntimeSettings | None
+    concurrency_slot: Any
+    streams: list[ChatStream]
+
+
+async def _compat_context(
     request: Request,
-    http_response: Response,
     authorization: str | None = Header(None),
     user_ctx: dict = Depends(verify_api_key),
     router_exec=Depends(get_router),
@@ -53,28 +64,12 @@ async def single_completion(
     completions_logger=Depends(get_completions_logger),
     pricing_lookup=Depends(get_pricing_lookup),
     cost_tracker=Depends(get_cost_tracker),
-    _concurrency_slot=Depends(enforce_user_concurrency),
-    _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
-    _experiment: None = Depends(capture_for("completions"), scope="request"),
-):
-    """Compatibility alias for single-shot completion requests.
-
-    Served as /v1/chat/completions serves the provided payload.
-    """
-    try:
-        body = await take_json_body(request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(400, unreadable_body_detail(e)) from e
-    serving = serve_chat_http(
-        body,
-        request,
-        http_response,
+    concurrency_slot=Depends(enforce_user_concurrency),
+    streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+) -> _CompatContext:
+    return _CompatContext(
         authorization=authorization,
         user_ctx=user_ctx,
-        concurrency_slot=_concurrency_slot,
-        streams=_streams,
         services=_chat_services(
             request,
             router_exec,
@@ -86,10 +81,58 @@ async def single_completion(
             cost_tracker,
         ),
         runtime_settings=runtime_settings,
+        concurrency_slot=concurrency_slot,
+        streams=streams,
+    )
+
+
+async def _serve_compat_request(
+    request: Request,
+    http_response: Response,
+    ctx: _CompatContext,
+    *,
+    require_dict: bool = False,
+    transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> Any:
+    """Decode the JSON body, optionally rewrite it, and serve it as chat."""
+    try:
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, unreadable_body_detail(e)) from e
+    if require_dict and not isinstance(body, dict):
+        raise HTTPException(400, "Request body must be a JSON object")
+    payload = transform(body) if transform is not None else body
+    serving = serve_chat_http(
+        payload,
+        request,
+        http_response,
+        authorization=ctx.authorization,
+        user_ctx=ctx.user_ctx,
+        concurrency_slot=ctx.concurrency_slot,
+        streams=ctx.streams,
+        services=ctx.services,
+        runtime_settings=ctx.runtime_settings,
     )
     # As in chat_completions: the call holds the body, and this frame does not.
-    del body
+    del body, payload
     return await serving
+
+
+@router.post("/completion")
+@estimated_as("chat")
+async def single_completion(
+    request: Request,
+    http_response: Response,
+    ctx: _CompatContext = Depends(_compat_context),
+    _experiment: None = Depends(capture_for("completions"), scope="request"),
+):
+    """Compatibility alias for single-shot completion requests.
+
+    Served as /v1/chat/completions serves the provided payload.
+    """
+    return await _serve_compat_request(request, http_response, ctx)
 
 
 @router.post("/v1/completions")
@@ -97,53 +140,18 @@ async def single_completion(
 async def legacy_completions(
     request: Request,
     http_response: Response,
-    authorization: str | None = Header(None),
-    user_ctx: dict = Depends(verify_api_key),
-    router_exec=Depends(get_router),
-    log_store=Depends(get_log_store),
-    model_router_registry=Depends(get_model_router_registry),
-    model_visibility_resolver=Depends(get_model_visibility_resolver),
-    runtime_settings: RuntimeSettings | None = Depends(get_runtime_settings),
-    completions_logger=Depends(get_completions_logger),
-    pricing_lookup=Depends(get_pricing_lookup),
-    cost_tracker=Depends(get_cost_tracker),
-    _concurrency_slot=Depends(enforce_user_concurrency),
-    _streams: list[ChatStream] = Depends(release_unstarted_chat_streams, scope="request"),
+    ctx: _CompatContext = Depends(_compat_context),
     _experiment: None = Depends(capture_for("completions", legacy_prompt=True), scope="request"),
 ):
     """OpenAI-style legacy completions endpoint: convert to chat format."""
     # A client's malformed body is a 400 here as on /completion, not a 500.
-    try:
-        body = await take_json_body(request)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(400, unreadable_body_detail(e)) from e
-    if not isinstance(body, dict):
-        raise HTTPException(400, "Request body must be a JSON object")
-    serving = serve_chat_http(
-        legacy_prompt_to_chat(body),
+    return await _serve_compat_request(
         request,
         http_response,
-        authorization=authorization,
-        user_ctx=user_ctx,
-        concurrency_slot=_concurrency_slot,
-        streams=_streams,
-        services=_chat_services(
-            request,
-            router_exec,
-            log_store,
-            model_router_registry,
-            model_visibility_resolver,
-            completions_logger,
-            pricing_lookup,
-            cost_tracker,
-        ),
-        runtime_settings=runtime_settings,
+        ctx,
+        require_dict=True,
+        transform=legacy_prompt_to_chat,
     )
-    # As in chat_completions: the call holds the body, and this frame does not.
-    del body
-    return await serving
 
 
 def legacy_prompt_to_chat(body: dict[str, Any]) -> dict[str, Any]:

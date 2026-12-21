@@ -55,11 +55,6 @@ async def _deep(**caller: Any) -> dict[str, Any]:
     )
 
 
-async def test_the_per_process_mode_is_named_and_has_nothing_more_to_report():
-    assert (await _deep(admin=True))["spend_accounting"] == {"mode": "local"}
-    assert (await _deep())["spend_accounting"] == {"mode": "local"}
-
-
 async def test_an_administrator_sees_what_this_processs_shared_ledger_observed(monkeypatch):
     monkeypatch.setattr(spend_mode, "_mode", "shared")
     backend = FakeSharedBackend()

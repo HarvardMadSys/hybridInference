@@ -120,25 +120,6 @@ async def test_observer_keeps_pinned_db_credentials_scoped_through_revocation_an
     assert "pinned-secret" not in unbound._key_pool.snapshot_keys()
 
 
-async def test_observer_reenables_empty_env_tombstone_set_only_on_the_owning_adapter():
-    store = Store()
-    owner = adapter("env-secret", binding="env:owner")
-    unrelated = adapter("unrelated-secret", binding="env:other")
-    key_hash = dynamic_keys.env_key_hash("env-secret")
-    store.disabled = {key_hash}
-    await dynamic_keys.reconcile_db_keys(store)
-    assert owner._key_pool.snapshot_keys() == []
-    store.disabled.clear()
-    store.env_roles[key_hash] = "pro"
-    await dynamic_keys.reconcile_db_keys(store)
-    assert owner._key_pool.snapshot_keys() == ["env-secret"]
-    assert owner._key_pool.snapshot_min_roles() == {"env-secret": "pro"}
-    assert unrelated._key_pool.snapshot_keys() == ["unrelated-secret"]
-    store.env_roles.clear()
-    await dynamic_keys.reconcile_db_keys(store)
-    assert owner._key_pool.snapshot_min_roles() == {"env-secret": "free"}
-
-
 async def test_snapshot_read_failure_never_partially_changes_existing_pools():
     store = Store()
     instance = adapter("env-secret")

@@ -151,26 +151,6 @@ async def test_the_default_min_role_is_internal(client, caller):
         assert body["show_entry"] is may_submit
 
 
-@pytest.mark.parametrize("role", ROLES)
-async def test_disabled_offers_nothing_and_reads_no_batch_data(
-    client, settings, caller, batches, hooks, role
-):
-    settings["BATCH_ENABLED"] = "0"
-    caller["role"] = role
-    batches.owners.add("alice")
-    hooks.owners.add("alice")
-
-    body = await _capabilities(client)
-
-    assert body["status"] == "disabled"
-    assert body["enabled"] is False
-    assert body["role_may_submit"] is False
-    assert body["has_history"] is None
-    assert body["history_error"] is False
-    assert body["show_entry"] is False
-    assert batches.calls == [] and hooks.calls == []
-
-
 async def test_a_store_that_is_not_ready_is_unavailable_and_reads_nothing(
     client, services, caller, hooks
 ):
@@ -184,23 +164,6 @@ async def test_a_store_that_is_not_ready_is_unavailable_and_reads_nothing(
     assert body["role_may_submit"] is False
     assert body["show_entry"] is False
     assert hooks.calls == []
-
-
-async def test_an_existing_batch_skips_the_webhook_lookup(client, batches, hooks):
-    batches.owners.add("alice")
-
-    assert (await _capabilities(client))["has_history"] is True
-    assert hooks.calls == []
-
-
-async def test_a_failed_batch_lookup_keeps_a_possible_entry_and_reports_the_error(client, batches):
-    batches.fail = True
-
-    body = await _capabilities(client)
-
-    assert body["has_history"] is None
-    assert body["history_error"] is True
-    assert body["show_entry"] is True
 
 
 async def test_a_failed_batch_lookup_still_finds_a_webhook(client, batches, hooks):

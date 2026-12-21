@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { exportRequests } from '../admin';
+import { exportRequests, listRecentRequests } from '../admin';
 import { setAccessToken } from '../client';
 
 const fetchMock = vi.fn();
@@ -81,5 +81,56 @@ describe('exportRequests', () => {
       'Admin access required.',
     );
     expect(clicked).toHaveLength(0);
+  });
+
+  it('matches the model exactly only when asked, and only with a model', async () => {
+    fetchMock.mockImplementation(async () => json({ url: LINK, expires_in: 60 }));
+    const start = '2026-09-01T00:00:00.000Z';
+
+    await exportRequests({ startTime: start, modelId: 'qwen4-35b-a3b', modelExact: true });
+    await exportRequests({ startTime: start, modelId: 'qwen4' });
+    await exportRequests({ startTime: start, modelExact: true });
+
+    const sent = fetchMock.mock.calls.map(([url]) =>
+      Object.fromEntries(new URL(String(url), 'http://console.test').searchParams),
+    );
+    expect(sent).toEqual([
+      { start_time: start, model_id: 'qwen4-35b-a3b', model_exact: 'true' },
+      { start_time: start, model_id: 'qwen4' },
+      { start_time: start },
+    ]);
+  });
+});
+
+describe('listRecentRequests', () => {
+  it('matches the model exactly only when asked, and only with a model', async () => {
+    const page = {
+      requests: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+      total_exact: true,
+      has_more: false,
+    };
+    fetchMock.mockImplementation(async () => json(page));
+    const list = (modelId: string | undefined, modelExact?: boolean) =>
+      listRecentRequests(50, 0, undefined, modelId, 'errors', undefined, 7, undefined, false, {
+        source: 'batch',
+        modelExact,
+      });
+
+    await list('qwen4-35b-a3b', true);
+    await list('qwen4');
+    await list(undefined, true);
+
+    const sent = fetchMock.mock.calls.map(([url]) => {
+      const params = new URL(String(url), 'http://console.test').searchParams;
+      return [params.get('model_id'), params.get('model_exact'), params.get('source')];
+    });
+    expect(sent).toEqual([
+      ['qwen4-35b-a3b', 'true', 'batch'],
+      ['qwen4', null, 'batch'],
+      [null, null, 'batch'],
+    ]);
   });
 });

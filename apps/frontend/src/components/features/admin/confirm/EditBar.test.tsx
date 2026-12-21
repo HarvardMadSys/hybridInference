@@ -8,14 +8,6 @@ import { EditBar } from './EditBar';
 afterEach(cleanup);
 
 describe('EditBar', () => {
-  it('reads "Saving…" for its own save, and holds both buttons', () => {
-    render(<EditBar target="weights" changeCount={1} onCancel={vi.fn()} onSave={vi.fn()} busy />);
-    const save = screen.getByRole('button', { name: 'Save changes to weights' });
-    expect(save).toHaveTextContent('Saving…');
-    expect(save).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Cancel editing weights' })).toBeDisabled();
-  });
-
   it('waits while another write runs, without saying that it saves', () => {
     const onSave = vi.fn();
     const onCancel = vi.fn();

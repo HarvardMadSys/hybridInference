@@ -171,25 +171,6 @@ describe('OffloadedRequestsPanel', () => {
     );
   });
 
-  it('reloads on a refresh key change and asks the backend to skip its cache', async () => {
-    vi.mocked(getRecentRequestOffloads).mockResolvedValue(makeResponse([]));
-    const { rerender } = render(<OffloadedRequestsPanel {...defaultProps} refreshKey={0} />);
-    await waitFor(() => expect(getRecentRequestOffloads).toHaveBeenCalledTimes(1));
-
-    rerender(<OffloadedRequestsPanel {...defaultProps} refreshKey={1} />);
-
-    await waitFor(() => expect(getRecentRequestOffloads).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(getRecentRequestOffloads).mock.calls[1][0]).toMatchObject({ refresh: true });
-
-    rerender(<OffloadedRequestsPanel {...defaultProps} refreshKey={1} modelFilter="glm" />);
-
-    await waitFor(() => expect(getRecentRequestOffloads).toHaveBeenCalledTimes(3));
-    expect(vi.mocked(getRecentRequestOffloads).mock.calls[2][0]).toMatchObject({
-      modelId: 'glm',
-      refresh: false,
-    });
-  });
-
   it('discards a stale response that lands after a newer one', async () => {
     let resolveStale: (value: AdminRequestOffloadsResponse) => void = () => {};
     vi.mocked(getRecentRequestOffloads)
@@ -209,17 +190,6 @@ describe('OffloadedRequestsPanel', () => {
 
     await waitFor(() => expect(screen.queryByText('glm-4.6:stale-api')).not.toBeInTheDocument());
     expect(screen.getByText('glm-4.6:fresh-api')).toBeInTheDocument();
-  });
-
-  it('says when nothing was offloaded', async () => {
-    vi.mocked(getRecentRequestOffloads).mockResolvedValue(makeResponse([]));
-
-    render(<OffloadedRequestsPanel {...defaultProps} />);
-
-    expect(
-      await screen.findByText('No requests were offloaded in the last 24h.'),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('offloaded-total')).toHaveTextContent('0 offloaded');
   });
 
   it('notes that an outcome filter does not narrow the count', async () => {

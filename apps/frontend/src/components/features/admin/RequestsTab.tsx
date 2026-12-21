@@ -28,16 +28,22 @@ import {
   listRecentRequests,
 } from '@/lib/api/admin';
 import { userDetailHref } from '@/app/dashboard/admin/users/lib/userLink';
+import { relTime } from '@/lib/utils/formatTime';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
-import { Select } from '@/components/ui/Select';
+import { Select, type SelectOption } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useConfirmAction } from './confirm/useConfirmAction';
 import { FoldedText } from './requestContent';
-import { BATCH_REQUESTS_PATH } from './batchRoutes';
+import {
+  BATCHES_PATH,
+  BATCH_MODELS_PATH,
+  BATCH_REQUESTS_PATH,
+  batchDetailsHref,
+} from './batchRoutes';
 import { OffloadedRequestsPanel } from './OffloadedRequestsPanel';
 import { RequestPerformancePanel } from './RequestPerformancePanel';
 
@@ -48,6 +54,28 @@ const REQ_PAGE_SIZE = 50;
 // that answers 499 lands here as an ordinary failure.
 const CLIENT_DISCONNECT_TERMINAL_STATE = 'client_disconnect';
 const REQUEST_TABLE_DRAG_THRESHOLD_PX = 4;
+
+// The batch worker never streams and is its own client, so no caller hangs up
+// on a batch attempt: the client-disconnect outcomes describe nothing there.
+// What matters is telling a failure from a model whose GPU job is not up yet.
+const BATCH_OUTCOME_OPTIONS: SelectOption<RequestOutcome>[] = [
+  { value: 'all', label: 'All' },
+  { value: 'errors', label: 'Errors' },
+  { value: 'model_queued', label: 'Waiting for a GPU' },
+];
+/** An outcome the address names, if the batch list offers it; else every outcome. */
+function batchOutcomeFrom(value: string): RequestOutcome {
+  return BATCH_OUTCOME_OPTIONS.find((option) => option.value === value)?.value ?? 'all';
+}
+const BATCH_OUTCOME_TITLE =
+  '“Errors” lists the attempts that failed. “Waiting for a GPU” lists the tries that found no GPU serving the model yet (an on-demand GPU job not started, or a lab machine’s batch engine not running): nothing ran or was charged, and the request is tried again without spending an attempt, so these are not errors.';
+// A batch attempt's own wording for the two statuses that are not failures.
+const BATCH_QUEUED_TITLE =
+  'Waiting for a GPU: no GPU served the model yet (an on-demand GPU job not started, or a lab machine’s batch engine not running). Nothing ran or was charged, and the request is tried again without spending an attempt.';
+const BATCH_DISCONNECT_TITLE =
+  'The batch worker stopped this attempt before an answer came, for example while its gateway process shut down.';
+// The batch list's columns; Time first, since a log is read by when.
+const BATCH_COLUMNS = ['Time', 'Batch', 'Model', 'Status', 'Latency', 'Tokens', 'Cost'];
 
 type RequestTableScrollMetrics = {
   clientWidth: number;
@@ -61,19 +89,6 @@ type RequestTableDragState = {
   startScrollLeft: number;
   startX: number;
 };
-
-function relTime(s: string | null): string {
-  if (!s) return 'Never';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 30) return `${d}d ago`;
-  return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
 
 export function parseClientTool(ua: string | null | undefined): string | null {
   if (!ua) return null;
@@ -599,12 +614,18 @@ function RequestMetricsCard({
  *
  * `source` says whose requests: `interactive` (the Recent Requests tab) lists
  * every request a caller made directly and leaves the batch worker's out, so a
- * large batch cannot bury them; `batch` (Batches → Requests) lists only the
+ * large batch cannot bury them; `batch` (Batches → Request log) lists only the
  * batch worker's, one row per attempt, narrowed to one batch by
- * `initialBatchId` or by clicking a row's batch. The batch list leaves out
- * what describes interactive traffic: the volume cards (interactive requests,
- * with the batch worker's stacked on each bar), the per-endpoint streaming
- * summaries and Clear errors.
+ * `initialBatchId` or by clicking a row's batch, and opened on one model
+ * (`initialModel`, matched exactly while the filter shows it, where a typed
+ * model matches every id containing it) or outcome (`initialOutcome`, one of the batch list's:
+ * `errors` or `model_queued`), as a "See the errors" link does; the
+ * interactive list ignores these two. The batch list leaves out
+ * what describes interactive traffic or never changes for batch work: the
+ * volume cards (interactive requests, with the batch worker's stacked on each
+ * bar), the per-endpoint streaming summaries, Clear errors, the user, client,
+ * decode and turns columns, the client-disconnect outcomes, and the expanded
+ * row's IP, user agent, referer, stream and TTFT.
  *
  * Clicking a volume bar narrows the list to that bar's stretch;
  * `initialWindowStart` / `initialWindowEnd` (ISO instants, from the address)
@@ -613,16 +634,28 @@ function RequestMetricsCard({
 export function RequestsTab({
   source = 'interactive',
   initialBatchId = '',
+  initialModel = '',
+  initialOutcome = '',
   initialWindowStart = '',
   initialWindowEnd = '',
 }: {
   source?: RequestSource;
   initialBatchId?: string;
+  initialModel?: string;
+  initialOutcome?: string;
   initialWindowStart?: string;
   initialWindowEnd?: string;
 } = {}) {
   const money = useMoney();
   const isBatch = source === 'batch';
+  // The model the address names, on the batch list only. While the filter
+  // still shows it, it is matched exactly: a link to one model's requests must
+  // not take in every model whose id contains it, as a typed filter does.
+  const addressModel = isBatch ? initialModel : '';
+  const isAddressModel = useCallback(
+    (filter: string) => addressModel !== '' && filter === addressModel,
+    [addressModel],
+  );
   const toast = useAccountToast();
   // Requests state
   const [reqEntries, setReqEntries] = useState<AdminRecentRequestItem[]>([]);
@@ -634,23 +667,25 @@ export function RequestsTab({
   const [reqLoading, setReqLoading] = useState(false);
   const [reqOffset, setReqOffset] = useState(0);
   const [reqUserFilter, setReqUserFilter] = useState('');
-  const [reqModelFilter, setReqModelFilter] = useState('');
+  const [reqModelFilter, setReqModelFilter] = useState(addressModel);
   // Set by clicking a session on a row rather than typed, so it needs no
   // debounce: one click, one fetch. Empty means "every session".
   const [reqSessionFilter, setReqSessionFilter] = useState('');
-  // One batch, exact, on the batch list: from the address (a batch's Requests
-  // link on the Batches tab) or a click on a row's batch. Empty: every batch.
+  // One batch, exact, on the batch list: from the address (the Request log
+  // link in a batch's details) or a click on a row's batch. Empty: every batch.
   const [reqBatchFilter, setReqBatchFilter] = useState(initialBatchId);
   // Debounced copies of the text filters drive the fetch, so typing doesn't fire
   // a request per keystroke. The raw values above stay synchronous for the
   // inputs and for actions (Refresh/Export) that must read the current filters.
   const [debouncedUserFilter, setDebouncedUserFilter] = useState('');
-  const [debouncedModelFilter, setDebouncedModelFilter] = useState('');
+  const [debouncedModelFilter, setDebouncedModelFilter] = useState(addressModel);
   // Outcome class shown in the table. Client disconnects (status 499 — the
   // caller hung up mid-stream) are logged with an `error` string but are not a
   // service fault, so "Errors" alone can be dominated by them; the other two
   // options read them on their own or keep them out while triaging failures.
-  const [reqOutcome, setReqOutcome] = useState<RequestOutcome>('all');
+  const [reqOutcome, setReqOutcome] = useState<RequestOutcome>(() =>
+    isBatch ? batchOutcomeFrom(initialOutcome) : 'all',
+  );
   // Request-type and lookback-window filters. The admin view is a global,
   // time-ordered stream dominated by chat traffic, so sparse embedding requests
   // (tagged request_type="embedding") are easily buried below the first page —
@@ -711,6 +746,19 @@ export function RequestsTab({
     setReqOffset(0);
   }, [initialWindowStart, initialWindowEnd]);
 
+  // And, on the batch list, another model or outcome (a "See the errors"
+  // link): the model at once, without the typing debounce.
+  useEffect(() => {
+    setReqModelFilter(addressModel);
+    setDebouncedModelFilter(addressModel);
+    setReqOffset(0);
+  }, [addressModel]);
+  useEffect(() => {
+    if (!isBatch) return;
+    setReqOutcome(batchOutcomeFrom(initialOutcome));
+    setReqOffset(0);
+  }, [isBatch, initialOutcome]);
+
   // Monotonic id for list fetches so an out-of-order response (e.g. a slow
   // request issued under an older filter) can't overwrite a newer one.
   const reqSeqRef = useRef(0);
@@ -734,7 +782,11 @@ export function RequestsTab({
           reqDays,
           reqSessionFilter || undefined,
           refresh,
-          { source, batchId: (isBatch && reqBatchFilter) || undefined },
+          {
+            source,
+            batchId: (isBatch && reqBatchFilter) || undefined,
+            modelExact: isAddressModel(modelFilter) || undefined,
+          },
           reqWindow && { start: reqWindow.start, end: reqWindow.end },
         );
         if (seq !== reqSeqRef.current) return;
@@ -758,6 +810,7 @@ export function RequestsTab({
       isBatch,
       reqBatchFilter,
       reqWindow,
+      isAddressModel,
       toast,
     ],
   );
@@ -930,10 +983,28 @@ export function RequestsTab({
       {isBatch ? (
         <div className="mb-4 flex items-center justify-between gap-3">
           <div>
-            <h2 className="text-[15px] font-semibold text-gray-900">Batch requests</h2>
+            <h2 className="text-[15px] font-semibold text-gray-900">Batch request log</h2>
+            {/* A row is logged only when an attempt ends, so this page cannot
+                say what is running or waiting: it points to the pages that do. */}
             <p className="text-[12px] text-gray-500">
-              Every request the batch worker ran, newest first: one row per attempt, with the batch
-              it belongs to. Recent Requests leaves these out.
+              Every attempt the batch worker sent upstream, newest first. What is running or waiting
+              now is on{' '}
+              <Link
+                href={BATCHES_PATH}
+                prefetch={false}
+                className="text-gray-600 underline decoration-gray-300 underline-offset-2 hover:text-gray-900"
+              >
+                Batches
+              </Link>{' '}
+              and{' '}
+              <Link
+                href={BATCH_MODELS_PATH}
+                prefetch={false}
+                className="text-gray-600 underline decoration-gray-300 underline-offset-2 hover:text-gray-900"
+              >
+                Models
+              </Link>
+              .
             </p>
           </div>
           {refreshButton}
@@ -1038,15 +1109,23 @@ export function RequestsTab({
               setReqOutcome(next);
               setReqOffset(0);
             }}
-            options={[
-              { value: 'all', label: 'All' },
-              { value: 'errors', label: 'Errors' },
-              { value: 'errors_excluding_disconnects', label: 'Errors, no disconnects' },
-              { value: 'client_disconnect', label: 'Client disconnects' },
-              { value: 'model_queued', label: 'Model queued' },
-            ]}
+            options={
+              isBatch
+                ? BATCH_OUTCOME_OPTIONS
+                : [
+                    { value: 'all', label: 'All' },
+                    { value: 'errors', label: 'Errors' },
+                    { value: 'errors_excluding_disconnects', label: 'Errors, no disconnects' },
+                    { value: 'client_disconnect', label: 'Client disconnects' },
+                    { value: 'model_queued', label: 'Model queued' },
+                  ]
+            }
             aria-label="Filter by outcome"
-            title="A client disconnect is the caller hanging up mid-stream. It is logged with an error string, so “Errors” includes it — the other two options read those rows on their own, or hold them out of the way. An upstream that answers 499 stays an error. “Model queued” is an on-demand model waiting for a GPU: nothing ran and a batch retries it, so it is not an error."
+            title={
+              isBatch
+                ? BATCH_OUTCOME_TITLE
+                : 'A client disconnect is the caller hanging up mid-stream. It is logged with an error string, so “Errors” includes it — the other two options read those rows on their own, or hold them out of the way. An upstream that answers 499 stays an error. “Model queued” is an on-demand model waiting for a GPU: nothing ran and a batch retries it, so it is not an error.'
+            }
             className="w-44"
           />
         </label>
@@ -1155,7 +1234,7 @@ export function RequestsTab({
             prefetch={false}
             className="text-gray-600 underline decoration-gray-300 underline-offset-2 hover:text-gray-900"
           >
-            Batches → Requests
+            Batches → Request log
           </Link>
           .
         </p>
@@ -1238,6 +1317,7 @@ export function RequestsTab({
                       userId: reqUserFilter || undefined,
                       sessionId: reqSessionFilter || undefined,
                       modelId: reqModelFilter || undefined,
+                      modelExact: isAddressModel(reqModelFilter) || undefined,
                       outcome: reqOutcome === 'all' ? undefined : reqOutcome,
                       requestType: reqType === 'all' ? undefined : reqType,
                       source,
@@ -1326,48 +1406,66 @@ export function RequestsTab({
               {isBatch ? 'No batch requests found' : 'No requests found'}
             </p>
             <p className="text-[12px] text-gray-500">
-              Try adjusting your filters or the lookback window.
+              {isBatch
+                ? // The likeliest reasons a batch's own link opens empty: its
+                  // requests have not ended an attempt yet, or it is older
+                  // than the lookback, which the batch filter does not widen.
+                  'An attempt is logged once it ends, so requests still waiting or running are not listed. For an older batch, choose a longer lookback.'
+                : 'Try adjusting your filters or the lookback window.'}
             </p>
           </div>
         ) : (
           <RequestTableScrollArea>
             <table className="min-w-full">
               <thead className="bg-gray-50/80">
-                <tr className="border-b border-gray-200">
-                  <th className="py-2 pl-4 pr-3 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Model
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    User
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Client
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Status
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Latency
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Decode
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Tokens
-                  </th>
-                  <th
-                    className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500"
-                    title="Conversation turns: total messages, user turns, and tool calls"
-                  >
-                    Turns
-                  </th>
-                  <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
-                    Cost
-                  </th>
-                  <th className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-wider text-gray-500 pr-4">
-                    Time
-                  </th>
-                </tr>
+                {isBatch ? (
+                  <tr className="border-b border-gray-200">
+                    {BATCH_COLUMNS.map((label, i) => (
+                      <th
+                        key={label}
+                        className={`${i === 0 ? 'py-2 pl-4 pr-3' : i === BATCH_COLUMNS.length - 1 ? 'py-2 pl-3 pr-4' : 'px-3 py-2'} text-left text-[12px] font-medium text-gray-500`}
+                      >
+                        {label}
+                      </th>
+                    ))}
+                  </tr>
+                ) : (
+                  <tr className="border-b border-gray-200">
+                    <th className="py-2 pl-4 pr-3 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Model
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      User
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Client
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Status
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Latency
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Decode
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Tokens
+                    </th>
+                    <th
+                      className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500"
+                      title="Conversation turns: total messages, user turns, and tool calls"
+                    >
+                      Turns
+                    </th>
+                    <th className="px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-gray-500">
+                      Cost
+                    </th>
+                    <th className="px-3 py-2 text-right text-[11px] font-medium uppercase tracking-wider text-gray-500 pr-4">
+                      Time
+                    </th>
+                  </tr>
+                )}
               </thead>
               <tbody>
                 {reqEntries.map((req) => {
@@ -1384,13 +1482,67 @@ export function RequestsTab({
                   const isExpanded = reqExpandedId === req.request_id;
                   const cachedTokens = req.cache_read_tokens ?? null;
                   const routewiseDecision = formatRouteWiseDecision(req);
+                  const batchId = req.batch_job_id;
+                  const sessionChip = req.session_id ? (
+                    <button
+                      onClick={(e) => {
+                        // The row itself expands on click; this is a
+                        // filter, so it must not also toggle the row.
+                        e.stopPropagation();
+                        setReqSessionFilter(req.session_id!);
+                        setReqOffset(0);
+                      }}
+                      className="mt-0.5 block max-w-[220px] truncate font-mono text-[10px] text-gray-500 transition hover:text-gray-700 hover:underline"
+                      title={`session ${req.session_id}${
+                        req.session_id_source ? ` (from ${req.session_id_source})` : ''
+                      } — click to show only this session`}
+                    >
+                      {shortSessionId(req.session_id)}
+                    </button>
+                  ) : null;
+                  const timeText = (
+                    <span title={new Date(req.timestamp).toLocaleString('en-US')}>
+                      {relTime(req.timestamp)}
+                    </span>
+                  );
                   return (
                     <Fragment key={req.request_id}>
                       <tr
                         className="border-b border-gray-100 hover:bg-gray-50/60 cursor-pointer transition-colors"
                         onClick={() => handleToggleRequestRow(req.request_id)}
                       >
-                        <td className="py-2.5 pl-4 pr-3 text-[13px]">
+                        {isBatch && (
+                          <td className="whitespace-nowrap py-2.5 pl-4 pr-3 text-[12px] text-gray-500">
+                            {timeText}
+                          </td>
+                        )}
+                        {isBatch && (
+                          <td className="px-3 py-2.5 text-[12px] text-gray-600">
+                            {batchId ? (
+                              // A filter, not a link: the expanded row links to
+                              // the batch itself.
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setReqBatchFilter(batchId);
+                                  setReqOffset(0);
+                                }}
+                                className="inline-flex max-w-[220px] truncate rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 ring-1 ring-inset ring-indigo-600/20 transition hover:bg-indigo-100"
+                                title={`batch ${batchId} — click to show only this batch`}
+                              >
+                                {shortBatchId(batchId)}
+                              </button>
+                            ) : (
+                              <span className="text-gray-300">—</span>
+                            )}
+                            {sessionChip}
+                          </td>
+                        )}
+                        <td
+                          className={
+                            isBatch ? 'px-3 py-2.5 text-[13px]' : 'py-2.5 pl-4 pr-3 text-[13px]'
+                          }
+                        >
                           <div className="flex items-center gap-1.5 font-medium text-gray-900">
                             <span className="whitespace-nowrap">{req.model_id}</span>
                             {req.request_type === 'embedding' && (
@@ -1416,128 +1568,102 @@ export function RequestsTab({
                             />
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-[12px] font-mono text-gray-500">
-                          {req.user_id ? (
-                            // The account, on the Users tab: a link, so it can
-                            // also open in a new tab and leave this list as it is.
-                            <Link
-                              href={userDetailHref(req.user_id)}
-                              prefetch={false}
-                              // The row itself expands on click; this leaves it.
-                              onClick={(e) => e.stopPropagation()}
-                              className="block max-w-[220px] text-left transition hover:text-gray-900 hover:underline"
-                              title={`${req.user_name || req.user_id}${
-                                req.user_email ? ` <${req.user_email}>` : ''
-                              } — click to open in Users`}
-                            >
-                              <span className="block truncate font-sans text-[13px] font-medium text-gray-800">
-                                {req.user_name || req.user_id}
+                        {!isBatch && (
+                          <td className="whitespace-nowrap px-3 py-2.5 text-[12px] font-mono text-gray-500">
+                            {req.user_id ? (
+                              // The account, on the Users tab: a link, so it can
+                              // also open in a new tab and leave this list as it is.
+                              <Link
+                                href={userDetailHref(req.user_id)}
+                                prefetch={false}
+                                // The row itself expands on click; this leaves it.
+                                onClick={(e) => e.stopPropagation()}
+                                className="block max-w-[220px] text-left transition hover:text-gray-900 hover:underline"
+                                title={`${req.user_name || req.user_id}${
+                                  req.user_email ? ` <${req.user_email}>` : ''
+                                } — click to open in Users`}
+                              >
+                                <span className="block truncate font-sans text-[13px] font-medium text-gray-800">
+                                  {req.user_name || req.user_id}
+                                </span>
+                                {req.user_email ? (
+                                  <span className="block truncate text-[11px] text-gray-500">
+                                    {req.user_email}
+                                  </span>
+                                ) : (
+                                  <span className="block truncate text-[11px] text-gray-500">
+                                    {req.user_id.slice(0, 12)}…
+                                  </span>
+                                )}
+                              </Link>
+                            ) : req.credential_owner_id ? (
+                              // Identified, never authenticated: the key names
+                              // this account, which is not the same claim as the
+                              // account having made the request. Shown plainly
+                              // rather than linked as the requester for that
+                              // reason — the row is not part of that user's history.
+                              <span
+                                className="block max-w-[220px] truncate font-sans text-[13px] text-gray-500"
+                                title={`${req.credential_owner_id} — ${CREDENTIAL_STATE_TITLE}`}
+                              >
+                                {req.credential_owner_id}
                               </span>
-                              {req.user_email ? (
-                                <span className="block truncate text-[11px] text-gray-500">
-                                  {req.user_email}
-                                </span>
-                              ) : (
-                                <span className="block truncate text-[11px] text-gray-500">
-                                  {req.user_id.slice(0, 12)}…
-                                </span>
-                              )}
-                            </Link>
-                          ) : req.credential_owner_id ? (
-                            // Identified, never authenticated: the key names
-                            // this account, which is not the same claim as the
-                            // account having made the request. Shown plainly
-                            // rather than linked as the requester for that
-                            // reason — the row is not part of that user's history.
-                            <span
-                              className="block max-w-[220px] truncate font-sans text-[13px] text-gray-500"
-                              title={`${req.credential_owner_id} — ${CREDENTIAL_STATE_TITLE}`}
-                            >
-                              {req.credential_owner_id}
-                            </span>
-                          ) : (
-                            <span className="text-gray-300">—</span>
-                          )}
-                          {req.credential_state && req.credential_state !== 'active' ? (
-                            <span
-                              className="mt-0.5 inline-flex items-center rounded bg-amber-50 px-1 py-px font-sans text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-600/20"
-                              title={CREDENTIAL_STATE_TITLE}
-                            >
-                              {formatCredentialState(req.credential_state)}
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="px-3 py-2.5 text-[12px] text-gray-600">
-                          {(() => {
-                            // A batch request's client is always the batch
-                            // worker: name its batch instead, as a filter.
-                            if (isBatch && req.batch_job_id) {
-                              const batchId = req.batch_job_id;
-                              return (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setReqBatchFilter(batchId);
-                                    setReqOffset(0);
-                                  }}
-                                  className="inline-flex max-w-[220px] truncate rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] text-indigo-700 ring-1 ring-inset ring-indigo-600/20 transition hover:bg-indigo-100"
-                                  title={`batch ${batchId} — click to show only this batch`}
-                                >
-                                  {shortBatchId(batchId)}
-                                </button>
-                              );
-                            }
-                            // Prefer the agent's self-declared identity from the
-                            // system prompt; fall back to User-Agent parsing.
-                            const tool = req.agent || parseClientTool(req.user_agent);
-                            if (tool) {
-                              return (
-                                <span
-                                  className="inline-flex max-w-[220px] truncate rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[11px] text-gray-700"
-                                  title={req.user_agent ?? undefined}
-                                >
-                                  {tool}
-                                </span>
-                              );
-                            }
-                            if (req.user_agent) {
-                              return (
-                                <span
-                                  className="block max-w-[220px] truncate text-gray-500"
-                                  title={req.user_agent}
-                                >
-                                  {req.user_agent}
-                                </span>
-                              );
-                            }
-                            return <span className="text-gray-300">—</span>;
-                          })()}
-                          {req.session_id ? (
-                            <button
-                              onClick={(e) => {
-                                // The row itself expands on click; this is a
-                                // filter, so it must not also toggle the row.
-                                e.stopPropagation();
-                                setReqSessionFilter(req.session_id!);
-                                setReqOffset(0);
-                              }}
-                              className="mt-0.5 block max-w-[220px] truncate font-mono text-[10px] text-gray-500 transition hover:text-gray-700 hover:underline"
-                              title={`session ${req.session_id}${
-                                req.session_id_source ? ` (from ${req.session_id_source})` : ''
-                              } — click to show only this session`}
-                            >
-                              {shortSessionId(req.session_id)}
-                            </button>
-                          ) : null}
-                        </td>
+                            ) : (
+                              <span className="text-gray-300">—</span>
+                            )}
+                            {req.credential_state && req.credential_state !== 'active' ? (
+                              <span
+                                className="mt-0.5 inline-flex items-center rounded bg-amber-50 px-1 py-px font-sans text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-600/20"
+                                title={CREDENTIAL_STATE_TITLE}
+                              >
+                                {formatCredentialState(req.credential_state)}
+                              </span>
+                            ) : null}
+                          </td>
+                        )}
+                        {!isBatch && (
+                          <td className="px-3 py-2.5 text-[12px] text-gray-600">
+                            {(() => {
+                              // Prefer the agent's self-declared identity from the
+                              // system prompt; fall back to User-Agent parsing.
+                              const tool = req.agent || parseClientTool(req.user_agent);
+                              if (tool) {
+                                return (
+                                  <span
+                                    className="inline-flex max-w-[220px] truncate rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[11px] text-gray-700"
+                                    title={req.user_agent ?? undefined}
+                                  >
+                                    {tool}
+                                  </span>
+                                );
+                              }
+                              if (req.user_agent) {
+                                return (
+                                  <span
+                                    className="block max-w-[220px] truncate text-gray-500"
+                                    title={req.user_agent}
+                                  >
+                                    {req.user_agent}
+                                  </span>
+                                );
+                              }
+                              return <span className="text-gray-300">—</span>;
+                            })()}
+                            {sessionChip}
+                          </td>
+                        )}
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px]">
                           {req.status_code != null ? (
                             <span
                               title={
                                 isClientDisconnect
-                                  ? 'Client disconnected before the stream completed'
+                                  ? isBatch
+                                    ? BATCH_DISCONNECT_TITLE
+                                    : 'Client disconnected before the stream completed'
                                   : isModelQueued
-                                    ? 'Model queued for capacity: nothing ran, and a batch retries it without spending an attempt'
+                                    ? isBatch
+                                      ? BATCH_QUEUED_TITLE
+                                      : 'Model queued for capacity: nothing ran, and a batch retries it without spending an attempt'
                                     : undefined
                               }
                               className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -1551,7 +1677,11 @@ export function RequestsTab({
                               }`}
                             >
                               {req.status_code}
-                              {isModelQueued ? ' · queued' : ''}
+                              {isModelQueued
+                                ? isBatch
+                                  ? ' · waiting for a GPU'
+                                  : ' · queued'
+                                : ''}
                             </span>
                           ) : (
                             <span className="text-gray-300">—</span>
@@ -1564,11 +1694,13 @@ export function RequestsTab({
                               : `${req.latency_ms}ms`
                             : '—'}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
-                          {req.decode_throughput_tps != null
-                            ? `${req.decode_throughput_tps.toFixed(1)} tok/s`
-                            : '—'}
-                        </td>
+                        {!isBatch && (
+                          <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
+                            {req.decode_throughput_tps != null
+                              ? `${req.decode_throughput_tps.toFixed(1)} tok/s`
+                              : '—'}
+                          </td>
+                        )}
                         <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
                           {req.prompt_tokens != null || req.completion_tokens != null ? (
                             <>
@@ -1582,46 +1714,50 @@ export function RequestsTab({
                             '—'
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
-                          {req.num_turns != null ? (
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="font-medium text-gray-700"
-                                title="Total messages in the conversation"
-                              >
-                                {req.num_turns.toLocaleString()}
-                              </span>
-                              <span
-                                className="inline-flex items-center rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-inset ring-sky-600/15"
-                                title={`${(req.num_user_turns ?? 0).toLocaleString()} user turns`}
-                              >
-                                {(req.num_user_turns ?? 0).toLocaleString()}u
-                              </span>
-                              {(req.num_tool_calls ?? 0) > 0 && (
+                        {!isBatch && (
+                          <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
+                            {req.num_turns != null ? (
+                              <div className="flex items-center gap-1.5">
                                 <span
-                                  className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-600/15"
-                                  title={`${(req.num_tool_calls ?? 0).toLocaleString()} tool calls`}
+                                  className="font-medium text-gray-700"
+                                  title="Total messages in the conversation"
                                 >
-                                  {(req.num_tool_calls ?? 0).toLocaleString()}t
+                                  {req.num_turns.toLocaleString()}
                                 </span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-gray-300">—</span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600">
+                                <span
+                                  className="inline-flex items-center rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 ring-1 ring-inset ring-sky-600/15"
+                                  title={`${(req.num_user_turns ?? 0).toLocaleString()} user turns`}
+                                >
+                                  {(req.num_user_turns ?? 0).toLocaleString()}u
+                                </span>
+                                {(req.num_tool_calls ?? 0) > 0 && (
+                                  <span
+                                    className="inline-flex items-center rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-600/15"
+                                    title={`${(req.num_tool_calls ?? 0).toLocaleString()} tool calls`}
+                                  >
+                                    {(req.num_tool_calls ?? 0).toLocaleString()}t
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-gray-300">—</span>
+                            )}
+                          </td>
+                        )}
+                        <td
+                          className={`whitespace-nowrap px-3 py-2.5 text-[12px] tabular-nums text-gray-600${isBatch ? ' pr-4' : ''}`}
+                        >
                           {money.requestCost(req)}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-2.5 text-right text-[12px] text-gray-500 pr-4">
-                          <span title={new Date(req.timestamp).toLocaleString('en-US')}>
-                            {relTime(req.timestamp)}
-                          </span>
-                        </td>
+                        {!isBatch && (
+                          <td className="whitespace-nowrap px-3 py-2.5 text-right text-[12px] text-gray-500 pr-4">
+                            {timeText}
+                          </td>
+                        )}
                       </tr>
                       {isExpanded && (
                         <tr className="border-b border-gray-100 bg-gray-50/40">
-                          <td colSpan={10} className="px-4 py-3">
+                          <td colSpan={isBatch ? BATCH_COLUMNS.length : 10} className="px-4 py-3">
                             <div className="grid grid-cols-2 gap-x-8 gap-y-1 text-[11px] sm:grid-cols-4">
                               <div>
                                 <span className="text-gray-500">Request ID:</span>{' '}
@@ -1631,24 +1767,31 @@ export function RequestsTab({
                                     : req.request_id}
                                 </span>
                               </div>
-                              <div>
-                                <span className="text-gray-500">TTFT:</span>{' '}
-                                <span className="text-gray-700">
-                                  {req.ttft_ms != null ? `${req.ttft_ms}ms` : '—'}
-                                </span>
-                              </div>
+                              {/* The batch worker sends every request unstreamed,
+                                  from inside the gateway: TTFT, stream, IP, user
+                                  agent and referer are the same on every row. */}
+                              {!isBatch && (
+                                <div>
+                                  <span className="text-gray-500">TTFT:</span>{' '}
+                                  <span className="text-gray-700">
+                                    {req.ttft_ms != null ? `${req.ttft_ms}ms` : '—'}
+                                  </span>
+                                </div>
+                              )}
                               <div>
                                 <span className="text-gray-500">Cached:</span>{' '}
                                 <span className="text-gray-700">
                                   {cachedTokens != null ? cachedTokens.toLocaleString() : '—'}
                                 </span>
                               </div>
-                              <div>
-                                <span className="text-gray-500">Stream:</span>{' '}
-                                <span className="text-gray-700">
-                                  {req.stream != null ? (req.stream ? 'Yes' : 'No') : '—'}
-                                </span>
-                              </div>
+                              {!isBatch && (
+                                <div>
+                                  <span className="text-gray-500">Stream:</span>{' '}
+                                  <span className="text-gray-700">
+                                    {req.stream != null ? (req.stream ? 'Yes' : 'No') : '—'}
+                                  </span>
+                                </div>
+                              )}
                               <div>
                                 <span className="text-gray-500">Turns:</span>{' '}
                                 <span className="text-gray-700">
@@ -1681,9 +1824,21 @@ export function RequestsTab({
                               )}
                               <div>
                                 <span className="text-gray-500">User:</span>{' '}
-                                <span className="text-gray-700">
-                                  {req.user_name || req.user_id || req.credential_owner_id || '—'}
-                                </span>
+                                {isBatch && req.user_id ? (
+                                  // The batch list has no user column, so the
+                                  // owner's link to Users is here.
+                                  <Link
+                                    href={userDetailHref(req.user_id)}
+                                    prefetch={false}
+                                    className="text-gray-700 underline decoration-gray-300 underline-offset-2 hover:text-gray-900"
+                                  >
+                                    {req.user_name || req.user_id}
+                                  </Link>
+                                ) : (
+                                  <span className="text-gray-700">
+                                    {req.user_name || req.user_id || req.credential_owner_id || '—'}
+                                  </span>
+                                )}
                                 {req.credential_state && req.credential_state !== 'active' ? (
                                   <span className="text-gray-500" title={CREDENTIAL_STATE_TITLE}>
                                     {' '}
@@ -1695,18 +1850,33 @@ export function RequestsTab({
                                 <span className="text-gray-500">Email:</span>{' '}
                                 <span className="text-gray-700">{req.user_email || '—'}</span>
                               </div>
-                              <div>
-                                <span className="text-gray-500">User IP:</span>{' '}
-                                <span className="text-gray-700 font-mono">
-                                  {req.user_ip ?? '—'}
-                                </span>
-                              </div>
+                              {!isBatch && (
+                                <div>
+                                  <span className="text-gray-500">User IP:</span>{' '}
+                                  <span className="text-gray-700 font-mono">
+                                    {req.user_ip ?? '—'}
+                                  </span>
+                                </div>
+                              )}
                               {req.batch_job_id ? (
                                 <div className="col-span-full">
                                   <span className="text-gray-500">Batch:</span>{' '}
-                                  <span className="text-gray-700 font-mono break-all">
-                                    {req.batch_job_id}
-                                  </span>
+                                  {isBatch ? (
+                                    // The batch's owner, state and progress are on
+                                    // the Batches page; the chip above only filters.
+                                    <Link
+                                      href={batchDetailsHref(req.batch_job_id)}
+                                      prefetch={false}
+                                      title="Open this batch on the Batches page"
+                                      className="font-mono text-gray-700 underline decoration-gray-300 underline-offset-2 break-all hover:text-gray-900"
+                                    >
+                                      {req.batch_job_id}
+                                    </Link>
+                                  ) : (
+                                    <span className="text-gray-700 font-mono break-all">
+                                      {req.batch_job_id}
+                                    </span>
+                                  )}
                                 </div>
                               ) : null}
                               <div className="col-span-full">
@@ -1729,18 +1899,22 @@ export function RequestsTab({
                                   <span className="text-gray-700">—</span>
                                 )}
                               </div>
-                              <div className="col-span-full">
-                                <span className="text-gray-500">User agent:</span>{' '}
-                                <span className="text-gray-700 font-mono break-all">
-                                  {req.user_agent || '—'}
-                                </span>
-                              </div>
-                              <div className="col-span-full">
-                                <span className="text-gray-500">Referer:</span>{' '}
-                                <span className="text-gray-700 font-mono break-all">
-                                  {req.referer || '—'}
-                                </span>
-                              </div>
+                              {!isBatch && (
+                                <div className="col-span-full">
+                                  <span className="text-gray-500">User agent:</span>{' '}
+                                  <span className="text-gray-700 font-mono break-all">
+                                    {req.user_agent || '—'}
+                                  </span>
+                                </div>
+                              )}
+                              {!isBatch && (
+                                <div className="col-span-full">
+                                  <span className="text-gray-500">Referer:</span>{' '}
+                                  <span className="text-gray-700 font-mono break-all">
+                                    {req.referer || '—'}
+                                  </span>
+                                </div>
+                              )}
                               {(() => {
                                 const content = reqContentCache.get(req.request_id);
                                 if (!content || content.loading) {
@@ -1774,7 +1948,9 @@ export function RequestsTab({
                                 <div className="col-span-full mt-1">
                                   {isModelQueued ? (
                                     <span className="text-violet-700">
-                                      Model queued (waiting for capacity, not a failure):{' '}
+                                      {isBatch
+                                        ? 'Waiting for a GPU (not a failure):'
+                                        : 'Model queued (waiting for capacity, not a failure):'}{' '}
                                       <span className="text-gray-600">{req.error}</span>
                                     </span>
                                   ) : (

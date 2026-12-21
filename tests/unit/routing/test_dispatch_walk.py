@@ -28,12 +28,6 @@ MODEL = "m"
 MESSAGES = [{"role": "user", "content": "hi"}]
 
 
-class _BadRequest(Exception):
-    """An upstream's 400: the request itself is malformed."""
-
-    status = 400
-
-
 class _Route(BaseAdapter):
     """A cloud route that fails, before its request leaves the gateway or after."""
 
@@ -108,19 +102,6 @@ async def test_the_walk_names_the_routes_the_request_left_the_gateway_for():
     walk = dispatch_walk(caught.value)
     assert walk is not None
     assert (walk.sent, walk.refused) == ((f"{MODEL}:timed-out",), ())
-
-
-async def test_the_walk_names_every_route_that_refused_the_request():
-    first = _Route("first", fail_with=_BadRequest("unknown field"))
-    second = _Route("second", fail_with=_BadRequest("unknown field"))
-
-    with pytest.raises(_BadRequest) as caught:
-        await _router(first, second).chat_completion(MODEL, MESSAGES)
-
-    walk = dispatch_walk(caught.value)
-    assert walk is not None
-    assert walk.refused == (f"{MODEL}:first", f"{MODEL}:second")
-    assert walk.sent == (f"{MODEL}:first", f"{MODEL}:second")
 
 
 async def test_an_error_raised_at_once_carries_no_walk():

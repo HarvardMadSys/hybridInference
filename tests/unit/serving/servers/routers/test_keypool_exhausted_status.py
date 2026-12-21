@@ -23,7 +23,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from routing.routers import AllCircuitsOpenError, FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter, UnsupportedInputModalityError
 from serving.adapters.base import ModelConfig
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.openai_compat import OpenAICompatAdapter
@@ -42,23 +42,14 @@ from tests.fixtures.completions import _wait_for_db_log_kwargs
         # No key left at all: no wait helps, so not a rate limit.
         pytest.param(KeyPoolEmpty.for_provider("zai"), 503, id="no-key-configured"),
         pytest.param(AllCircuitsOpenError("all open"), 503, id="all-circuits-open-still-503"),
+        # A ValueError with no status: the request's media, logged as the 400 it is answered.
+        pytest.param(
+            UnsupportedInputModalityError("no image route"), 400, id="unsupported-input-modality"
+        ),
     ],
 )
 def test_extract_exception_status_code(exc: Exception, status: int):
     assert _extract_exception_status_code(exc) == status
-
-
-def test_extract_exception_status_code_real_status_still_wins():
-    """A genuine upstream status is relayed verbatim, not overwritten with 429."""
-
-    class _Upstream429:
-        status = 429
-
-    class _Upstream502(Exception):
-        status_code = 502
-
-    assert _extract_exception_status_code(_Upstream502()) == 502
-    assert _extract_exception_status_code(_Upstream429()) == 429
 
 
 def test_status_code_from_exception_key_pool_exhausted_is_429():

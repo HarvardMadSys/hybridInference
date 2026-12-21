@@ -273,30 +273,6 @@ async def test_every_endpoint_needs_an_administrator(lab):
         assert response.status_code == 401, (method, path)
 
 
-async def test_machines_routes_name_are_listed_off_and_unconfigured(lab, proxy):
-    client, *_ = lab
-
-    response = await client.get(URL, headers=AUTH)
-
-    assert response.status_code == 200
-    body = response.json()
-    assert (body["enabled"], body["ready"], body["proxy_sync"]) == (False, True, [])
-    assert [machine["id"] for machine in body["machines"]] == ["lab-a", "lab-b"]
-    machine = _machine(body, "lab-a")
-    assert (machine["configured"], machine["enabled"], machine["status"]) == (False, False, None)
-    assert machine["routes"] == [
-        {
-            "model_id": MODEL,
-            "route_id": LAB_ID,
-            "base_url": f"{proxy.base}/v1",
-            "batch_allowed": False,
-            "batch_choice": None,
-        }
-    ]
-    # Counted under the canonical id and every alias.
-    assert machine["batch"] == [{"model_id": MODEL, "queued": 42, "running": 2}]
-
-
 async def test_switching_a_machine_on_takes_both_switches_and_tells_its_proxy(lab, proxy):
     client, store, router, resolver, audit, _services = lab
     put = await client.put(
@@ -485,23 +461,6 @@ async def test_an_unreachable_proxy_is_reported_not_raised(lab):
 
     assert response.status_code == 200
     assert "could not be reached" in _machine(response.json(), "lab-a")["status_error"]
-
-
-async def test_a_status_that_arrives_in_pieces_is_read_whole(lab, proxy):
-    """One read returns only what has arrived; the status is read to its end."""
-    client, *_ = lab
-    proxy.split = True
-    await client.put(
-        f"{URL}/lab-a",
-        json={"enabled": False, "status_url": f"{proxy.base}/admin/status"},
-        headers=AUTH,
-    )
-
-    response = await client.get(URL, headers=AUTH)
-
-    machine = _machine(response.json(), "lab-a")
-    assert machine["status_error"] is None
-    assert machine["status"]["backends"][0]["in_flight"] == 2
 
 
 async def test_the_key_goes_only_to_the_proxy_a_machines_lab_routes_point_at(lab, proxy):

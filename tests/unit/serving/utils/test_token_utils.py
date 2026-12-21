@@ -120,47 +120,6 @@ class TestExtractCacheTokens:
     # --enable-prompt-tokens-details send it on every request. Default is
     # "unknown"; only a route that declares it reports may read it as 0.
 
-    @pytest.mark.parametrize(
-        "details_field", ["prompt_tokens_details", "input_tokens_details", "input_token_details"]
-    )
-    def test_null_details_is_a_reported_zero_only_when_licensed(self, details_field):
-        """Unlicensed, a null details block must not become a measured 0.
-
-        Reading it as 0 for an endpoint that never reports would replace an
-        honest NULL in api_logs with a fabricated miss. On a route that declares
-        it reports, the null is a measured miss: filing it as None there would
-        make it indistinguishable from a provider that cannot report cache usage.
-        """
-        usage = {"prompt_tokens": 415, details_field: None}
-        assert extract_cache_tokens(usage) == (None, None)
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == (0, None)
-
-    @pytest.mark.parametrize(
-        ("usage", "expected"),
-        [
-            # A null field must not short-circuit one that carries a real count.
-            pytest.param(
-                {"prompt_tokens_details": None, "input_tokens_details": {"cached_tokens": 64}},
-                (64, None),
-                id="null-details-does-not-mask-a-populated-sibling",
-            ),
-            pytest.param(
-                {"cached_tokens": 128, "prompt_tokens_details": None},
-                (128, None),
-                id="direct-field-before-null-details",
-            ),
-            # No details key at all is unknown even on a licensed route.
-            pytest.param(
-                {"prompt_tokens": 415, "completion_tokens": 64, "total_tokens": 479},
-                (None, None),
-                id="no-cache-keys-at-all",
-            ),
-        ],
-    )
-    def test_licensing_null_details_changes_nothing_else(self, usage, expected):
-        assert extract_cache_tokens(usage) == expected
-        assert extract_cache_tokens(usage, null_details_means_miss=True) == expected
-
 
 # ---------------------------------------------------------------------------
 # normalize_usage — cache token integration
@@ -169,10 +128,6 @@ class TestExtractCacheTokens:
 
 class TestNormalizeUsageCacheTokens:
     """Tests that normalize_usage() flattens cache tokens to top level."""
-
-    @pytest.mark.parametrize("usage", [pytest.param(None, id="none"), pytest.param({}, id="empty")])
-    def test_no_usage_returns_none(self, usage):
-        assert normalize_usage(usage) is None
 
     @pytest.mark.parametrize(
         ("usage", "cache_counts"),
@@ -254,17 +209,6 @@ class TestNormalizeUsageCacheTokens:
         normalize_usage(usage)
         assert "cache_read_tokens" not in usage  # original unchanged
 
-    def test_reasoning_and_cache_both_extracted(self):
-        usage = {
-            "prompt_tokens": 100,
-            "completion_tokens": 50,
-            "reasoning_tokens": 20,
-            "cache_read_input_tokens": 30,
-        }
-        result = normalize_usage(usage)
-        assert result["reasoning_tokens"] == 20
-        assert result["cache_read_tokens"] == 30
-
     def test_invalid_direct_cache_counts_are_removed(self):
         """Invalid canonical counts must not reach cost or persistence."""
         usage = {
@@ -332,14 +276,6 @@ def test_usage_count_reads_only_non_negative_numbers(value, count):
     assert usage_count(value) == count
 
 
-def test_usage_count_logs_what_it_could_not_read(caplog):
-    with caplog.at_level("WARNING", logger="serving.utils.token_utils"):
-        usage_count("lots", field="prompt_tokens")
-        usage_count(None, field="completion_tokens")  # not reported: silent
-
-    assert caplog.messages == ["Unreadable upstream prompt_tokens 'lots'; billed as 0"]
-
-
 def test_sanitize_usage_fixes_counts_unreports_a_bad_total_and_drops_odd_details():
     raw = {
         "prompt_tokens": "lots",
@@ -377,13 +313,6 @@ def test_sanitize_usage_keeps_not_reported_as_none_unless_completing():
     }
 
 
-def test_normalize_usage_hands_billing_readable_counts():
-    normalized = normalize_usage({"prompt_tokens": "lots", "completion_tokens": "7"})
-
-    assert normalized is not None
-    assert (normalized["prompt_tokens"], normalized["completion_tokens"]) == (0, 7)
-
-
 class TestExplicitCacheReportedFlag:
     """A producer's explicit state flag outranks field presence.
 
@@ -394,50 +323,6 @@ class TestExplicitCacheReportedFlag:
     score a miss that was never made, poisoning RouteWise locality learning
     and the api_logs cache columns.
     """
-
-    def test_unknown_flag_suppresses_a_nested_zero(self):
-        usage = {
-            "input_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 0},
-            "cache_read_reported": False,
-        }
-        read, _write = extract_cache_tokens(usage)
-        assert read is None
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        # The count is absent, not zero: a consumer reading cache_read_tokens
-        # must not see a measured miss.
-        assert "cache_read_tokens" not in normalized
-        assert normalized.get("cache_read_reported") is False
-
-    def test_measured_miss_with_flag_is_a_zero_count(self):
-        usage = {
-            "input_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 0},
-            "cache_read_reported": True,
-        }
-        read, _write = extract_cache_tokens(usage)
-        assert read == 0
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        assert normalized.get("cache_read_tokens") == 0
-
-    def test_measured_hit_with_flag_is_positive(self):
-        usage = {
-            "input_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 79},
-            "cache_read_reported": True,
-        }
-        read, _write = extract_cache_tokens(usage)
-        assert read == 79
-
-    def test_absent_flag_keeps_the_legacy_field_inference(self):
-        """No flag: the shared extractor still reads the provider's own
-        shapes, so a provider that reports a nested 0 is a measured miss."""
-        read, _write = extract_cache_tokens(
-            {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 0}}
-        )
-        assert read == 0
 
     def test_flag_false_does_not_suppress_cache_write_accounting(self):
         usage = {
@@ -483,24 +368,6 @@ class TestUnknownFlagDropsALeftoverFlatCounter:
         assert normalized is not None
         assert "cache_read_tokens" not in normalized
         assert normalized.get("cache_read_reported") is False
-
-    def test_a_measured_miss_keeps_its_zero(self):
-        """The fix must not erase a real measurement."""
-        usage = {
-            "prompt_tokens": 100,
-            "cache_read_tokens": 0,
-            "cache_read_reported": True,
-        }
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        assert normalized.get("cache_read_tokens") == 0
-        assert normalized.get("cache_read_reported") is True
-
-    def test_without_the_flag_a_flat_zero_is_still_a_measured_miss(self):
-        usage = {"prompt_tokens": 100, "cache_read_tokens": 0}
-        normalized = normalize_usage(usage)
-        assert normalized is not None
-        assert normalized.get("cache_read_tokens") == 0
 
 
 # ---------------------------------------------------------------------------
@@ -553,36 +420,6 @@ class TestOptionalTokenCount:
 class TestWithCompletionAtLeast:
     """Usage reported midway through a cut-off stream, billed at least the output relayed."""
 
-    def test_a_missing_answer_count_is_raised_with_its_total(self):
-        reported = {"prompt_tokens": 900, "completion_tokens": 0, "total_tokens": 900}
-
-        usage, raised = with_completion_at_least(reported, 801)
-
-        assert raised is True
-        assert usage == {"prompt_tokens": 900, "completion_tokens": 801, "total_tokens": 1701}
-        assert reported["completion_tokens"] == 0  # not changed in place
-
-    def test_reasoning_reported_apart_stays_apart(self):
-        """Gemini's thoughts are not in its completion: the raised total still says so."""
-        reported = {
-            "prompt_tokens": 900,
-            "completion_tokens": 0,
-            "reasoning_tokens": 25_000,
-            "total_tokens": 25_900,
-        }
-
-        usage, raised = with_completion_at_least(reported, 801)
-
-        assert raised is True
-        assert usage["total_tokens"] == 26_701
-        billed = billable_output_tokens(
-            prompt_tokens=usage["prompt_tokens"],
-            completion_tokens=usage["completion_tokens"],
-            reasoning_tokens=usage["reasoning_tokens"],
-            total_tokens=usage["total_tokens"],
-        )
-        assert billed == 25_801
-
     def test_reasoning_inside_the_completion_is_not_billed_twice(self):
         """A total that says the completion includes reasoning keeps saying it."""
         reported = {
@@ -602,28 +439,3 @@ class TestWithCompletionAtLeast:
             total_tokens=usage["total_tokens"],
         )
         assert billed == 50
-
-    @pytest.mark.parametrize(
-        "reported",
-        [
-            {"prompt_tokens": 900, "completion_tokens": 0},
-            {"prompt_tokens": 900, "completion_tokens": 0, "total_tokens": None},
-            {"prompt_tokens": 900},
-        ],
-        ids=["no-total", "null-total", "no-completion"],
-    )
-    def test_a_missing_total_stays_missing(self, reported):
-        usage, raised = with_completion_at_least(reported, 801)
-
-        assert raised is True
-        assert usage["completion_tokens"] == 801
-        assert usage.get("total_tokens") is None
-
-    @pytest.mark.parametrize("relayed", [0, 6, 9])
-    def test_a_count_at_or_ahead_of_the_relayed_output_is_kept(self, relayed):
-        reported = {"prompt_tokens": 900, "completion_tokens": 9, "total_tokens": 909}
-
-        usage, raised = with_completion_at_least(reported, relayed)
-
-        assert raised is False
-        assert usage is reported

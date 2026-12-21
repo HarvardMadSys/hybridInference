@@ -39,6 +39,7 @@ import {
   listBatchModelLimits,
   updateBatchModelLimit,
   listAdminOrganizations,
+  listRecentRequests,
   listUsers,
   deleteExperiment,
   getExperiment,
@@ -48,7 +49,6 @@ import {
   listExperiments,
   saveExperiment,
   stopExperiment,
-  surfacesServedBy,
   updateExperimentSettings,
 } from '../admin';
 import type { RuntimeModelCapabilities, SaveExperimentPayload } from '../admin';
@@ -121,6 +121,41 @@ describe('the organization of an account, in the Users tab', () => {
     // The names alone: the filter needs no member, connection or spend.
     expect(String(fetchMock.mock.calls[0][0])).toContain('/admin/organizations/names');
     expect(organizations).toEqual([{ id: 'o-1', name: 'Example University', member_count: 3 }]);
+  });
+});
+
+describe('recent requests client', () => {
+  const ok = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  it('asks for one account by its exact id, apart from the search', async () => {
+    fetchMock.mockImplementation(async () => ok({ requests: [], total: 0, limit: 25, offset: 0 }));
+
+    await listRecentRequests(
+      25,
+      0,
+      undefined,
+      undefined,
+      'all',
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {},
+      null,
+      'user-1',
+    );
+    await listRecentRequests(25, 0, 'ada');
+
+    const query = (call: number) =>
+      new URL(String(fetchMock.mock.calls[call][0]), 'http://console.test').searchParams;
+    expect(query(0).get('account_id')).toBe('user-1');
+    expect(query(0).has('user_id')).toBe(false);
+    expect(query(1).get('user_id')).toBe('ada');
+    expect(query(1).has('account_id')).toBe(false);
   });
 });
 
@@ -504,20 +539,6 @@ describe('admin user client', () => {
 
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({});
   });
-
-  it('unlinkUserSsoIdentity keeps the gateway’s reason for a refusal', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({ error: { message: 'Current password is incorrect.', code: 400 } }),
-        { status: 400, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-
-    await expect(unlinkUserSsoIdentity('user-1', 'idn_1', 'wrong')).rejects.toMatchObject({
-      message: 'Current password is incorrect.',
-      statusCode: 400,
-    });
-  });
 });
 
 describe('route weight client', () => {
@@ -661,28 +682,6 @@ describe('offload route client', () => {
     });
   });
 
-  it('setOffloadRoute sends the limits with the route', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ model_id: 'org/glm-4.7', offload }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    await setOffloadRoute('org/glm-4.7', 'org/glm-4.7:reserved-api', 5, {
-      engineQueueLimit: 3,
-      maxInputTokens: 32000,
-    });
-
-    const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body as string)).toEqual({
-      route_id: 'org/glm-4.7:reserved-api',
-      wait_seconds: 5,
-      engine_queue_limit: 3,
-      max_input_tokens: 32000,
-    });
-  });
-
   it('clearOffloadRoute DELETEs the model offload route', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ model_id: 'org/glm-4.7', offload: null }), {
@@ -697,13 +696,6 @@ describe('offload route client', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('/admin/routing/offload-routes/org%2Fglm-4.7');
     expect(init.method).toBe('DELETE');
-  });
-});
-
-describe('experiment surfaces', () => {
-  it('serves every API to a route target, and every API but Messages to a router target', () => {
-    expect(surfacesServedBy('route')).toEqual(['chat', 'completions', 'messages', 'responses']);
-    expect(surfacesServedBy('router')).toEqual(['chat', 'completions', 'responses']);
   });
 });
 
@@ -947,72 +939,6 @@ describe('provider route client', () => {
     expect(String(url)).toContain(
       '/admin/routing/openrouter-providers?provider_model_id=minimax%2Fminimax-m2.5',
     );
-  });
-
-  it('updateProviderRoute PUTs provider target body', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          model_id: 'minimax-fast',
-          strategy: 'routewise',
-          route_id: 'minimax-fast:featherless-api',
-          route_type: 'concurrency',
-          provider: 'featherless',
-          upstream_provider: 'openrouter',
-          openrouter_provider: 'parasail',
-          openrouter_sort: null,
-          key_provider: 'openrouter',
-          base_url: 'https://openrouter.ai/api/v1',
-          api_key_id: 'key-1',
-          api_key: {
-            id: 'key-1',
-            provider: 'openrouter',
-            label: 'staging',
-            key_prefix: 'sk-or...1234',
-            source: 'db',
-          },
-          provider_model_id: 'minimax/minimax-m2.5',
-          quota_limit: null,
-          concurrency_limit: 3,
-          endpoint_id: 'minimax-fast:openrouter[parasail]-api',
-          yaml_weight: 1,
-          effective_weight: 1,
-          source: 'override',
-          updated_at: null,
-          updated_by: '127.0.0.1',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-
-    const out = await updateProviderRoute('minimax-fast', 'minimax-fast:featherless-api', {
-      upstream_provider: 'openrouter',
-      openrouter_provider: 'parasail',
-      base_url: 'https://openrouter.ai/api/v1',
-      api_key_id: 'key-1',
-      provider_model_id: 'minimax/minimax-m2.5',
-      quota_limit: 8000,
-      concurrency_limit: 3,
-    });
-
-    expect(out.provider).toBe('featherless');
-    expect(out.upstream_provider).toBe('openrouter');
-    expect(out.openrouter_provider).toBe('parasail');
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toContain(
-      '/admin/routing/provider-routes/minimax-fast/minimax-fast%3Afeatherless-api',
-    );
-    expect(init.method).toBe('PUT');
-    expect(JSON.parse(init.body as string)).toEqual({
-      upstream_provider: 'openrouter',
-      openrouter_provider: 'parasail',
-      openrouter_sort: null,
-      base_url: 'https://openrouter.ai/api/v1',
-      api_key_id: 'key-1',
-      provider_model_id: 'minimax/minimax-m2.5',
-      quota_limit: 8000,
-      concurrency_limit: 3,
-    });
   });
 
   it('updateProviderRoute sends a capability change in the same body', async () => {

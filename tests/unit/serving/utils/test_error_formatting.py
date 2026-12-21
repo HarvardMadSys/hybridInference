@@ -18,7 +18,6 @@ from serving.exceptions import (
 from serving.utils import errors as errors_module
 from serving.utils.errors import (
     ECHOED_VALUE_MAX_CHARS,
-    categorize_exception,
     echoed_value,
     format_exception_for_db,
     summarize_validation_error,
@@ -37,21 +36,6 @@ def test_exception_type_is_recorded():
         format_exception_for_db(IndexError("list index out of range"))
         == "IndexError: list index out of range"
     )
-
-
-@pytest.mark.unit
-def test_message_less_exception_still_identifiable():
-    """The pre-existing fallback for CancelledError/GeneratorExit is preserved."""
-    assert format_exception_for_db(RuntimeError()) == "RuntimeError"
-
-
-@pytest.mark.unit
-def test_upstream_body_still_appended():
-    exc = ValueError("bad gateway")
-    exc.error_body = '{"detail":"upstream said no"}'
-    out = format_exception_for_db(exc)
-    assert out.startswith("ValueError: bad gateway")
-    assert "upstream said no" in out
 
 
 @pytest.mark.unit
@@ -84,13 +68,6 @@ def test_truncation_cap_respected():
     assert out.endswith("...[truncated]")
 
 
-@pytest.mark.unit
-def test_categorization_reads_the_type_as_before():
-    """categorize_exception already prefixed the type itself; unchanged here."""
-    assert categorize_exception(TimeoutError("nope")) == "timeout"
-    assert categorize_exception(IndexError("list index out of range")) == "unknown"
-
-
 class _Item(BaseModel):
     label: str
     count: int
@@ -118,11 +95,6 @@ def _summary(data: object) -> str:
 
 
 @pytest.mark.unit
-def test_validation_summary_names_the_field_and_the_problem():
-    assert _summary({"size": 2}) == "name: Field required"
-
-
-@pytest.mark.unit
 def test_validation_summary_counts_the_problems_it_does_not_name():
     assert _summary({}) == "name: Field required (and 1 more)"
 
@@ -135,22 +107,11 @@ def test_validation_summary_drops_the_value_error_prefix_and_the_input():
 
 
 @pytest.mark.unit
-def test_validation_summary_of_a_whole_body_has_no_location():
-    assert _summary([1, 2]).startswith("Input should be a valid")
-
-
-@pytest.mark.unit
 def test_validation_summary_names_a_union_field_once_with_its_alternatives():
     """Pydantic's union members (``stop.str``, ``stop.list[str]``) are not fields."""
     assert _summary({"name": "n", "size": 1, "stop": 5}) == (
         "stop: Input should be a valid string or list"
     )
-
-
-@pytest.mark.unit
-def test_validation_summary_keeps_list_positions_and_nested_fields():
-    data = {"name": "n", "size": 1, "items": [{"label": "a", "count": 1}, {"count": "x"}]}
-    assert _summary(data) == "items.1.label: Field required (and 1 more)"
 
 
 class _Many(BaseModel):

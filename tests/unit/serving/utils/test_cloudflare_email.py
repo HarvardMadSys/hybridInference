@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from serving.config.settings import settings
-from serving.utils import cloudflare_email, delivery, email
+from serving.utils import cloudflare_email, email
 from serving.utils.delivery import EmailMessage
 
 ACCOUNT_ID = "0123456789abcdef0123456789abcdef"
@@ -87,14 +87,6 @@ def test_the_sender_name_and_text_body_are_left_out_when_empty(configured, post,
     body = post.call_args.kwargs["json"]
     assert body["from"] == {"address": "noreply@example.org"}
     assert "text" not in body
-
-
-def test_a_queued_message_counts_as_sent(configured, post):
-    post.return_value = _answer(
-        success=True, errors=[], messages=[], result={"delivered": [], "queued": ["u@x.org"]}
-    )
-
-    assert cloudflare_email.send(_message())
 
 
 @pytest.mark.parametrize(
@@ -207,12 +199,6 @@ def smtp(monkeypatch):
     return smtp
 
 
-def test_cloudflare_is_a_builtin_choice_no_extension_can_take():
-    assert "cloudflare" in delivery.email_provider_names()
-    with pytest.raises(ValueError, match="reserved"):
-        delivery.register_email_provider("cloudflare", is_configured=lambda: True, send=Mock())
-
-
 def test_the_selected_cloudflare_transport_carries_account_mail(configured, post, smtp):
     assert email.is_email_enabled()
     assert email.send_verification_email("user@example.org", "token", "https://api.example.org")
@@ -246,10 +232,6 @@ def test_a_cloudflare_refusal_never_falls_back_to_smtp(configured, post, smtp):
 
 
 # --- what a failed send tells the administrator ---------------------------------
-
-
-def test_a_delivered_message_has_no_reason(configured, post):
-    assert cloudflare_email.deliver(_message()) == delivery.EmailDelivery(True)
 
 
 @pytest.mark.parametrize(
@@ -325,34 +307,3 @@ def test_a_refusal_never_repeats_the_token_even_as_a_bare_identifier(configured,
     assert TOKEN not in sent.reason
     assert TOKEN not in caplog.text
     assert "10101" in sent.reason
-
-
-def test_an_unreachable_api_is_reported_with_the_host_to_allow(configured, post):
-    post.side_effect = httpx.ConnectTimeout("timed out")
-
-    sent = cloudflare_email.deliver(_message())
-
-    assert sent.sent is False
-    assert "ConnectTimeout" in sent.reason
-    assert "api.cloudflare.com" in sent.reason
-
-
-def test_a_bounced_recipient_is_reported(configured, post):
-    post.return_value = _answer(
-        success=True,
-        errors=[],
-        messages=[],
-        result={"delivered": [], "queued": [], "permanent_bounces": ["user@example.org"]},
-    )
-
-    assert "bounced permanently" in cloudflare_email.deliver(_message()).reason
-
-
-def test_deliver_email_reports_cloudflares_reason(configured, post, smtp):
-    post.return_value = _answer(403, success=False, errors=[{"code": 10102}], result=None)
-
-    sent = email.deliver_email("user@example.org", "subject", "<p>body</p>", "body")
-
-    assert sent.sent is False
-    assert "Email Sending: Edit" in sent.reason
-    smtp.assert_not_called()

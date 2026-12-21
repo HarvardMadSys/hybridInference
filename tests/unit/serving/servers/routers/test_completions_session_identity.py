@@ -2,7 +2,7 @@
 
 The chat surface used to read only ``X-Session-ID``. These tests pin what a
 coding agent's own declaration now does: it labels the log row *and* reaches
-the router, which is where session-scoped prefix-cache accounting reads it.
+the router in ``params["session_id"]``.
 """
 
 from __future__ import annotations
@@ -130,8 +130,7 @@ async def test_a_declared_session_labels_the_row_and_reaches_routing(
     assert kwargs is not None, "log_request was never called"
     assert kwargs["metadata"]["session_id"] == session_id
     assert kwargs["metadata"]["session_id_source"] == source
-    # The router (and so RouteWise's session-scoped prefix-cache accounting)
-    # sees the same value the log row carries.
+    # The router sees the same session_id value the log row carries.
     assert adapter.seen_params["session_id"] == session_id
 
 

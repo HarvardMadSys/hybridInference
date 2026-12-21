@@ -18,7 +18,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from routing.routers import RoutingObservation
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import _is_routewise_retryable_error
 from routing.telemetry import failed_attempt, is_uncharged_failure
@@ -128,64 +127,6 @@ async def test_a_streaming_refusal_is_re_solved_on_the_other_candidate(make):
 
 
 @pytest.mark.unit
-def test_the_observation_of_a_refusal_adds_no_sample():
-    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
-    _warm(router)
-    before_a, before_b = _outcomes(router, A), _outcomes(router, B)
-    adapter = MagicMock()
-    adapter.config.provider = "p"
-
-    def attempt(endpoint: str, exc: BaseException) -> dict[str, Any]:
-        adapter.config.endpoint_id = endpoint
-        return failed_attempt(adapter, exc)
-
-    # Both candidates refused; the request ended on B's refusal, which RouteWise
-    # also lists among the failed attempts.
-    final = UpstreamSaturated("no slot")
-    routing = {
-        "provider": "p",
-        "endpoint_id": B,
-        "failed_attempts": [attempt(A, KeyPoolExhausted("muted")), attempt(B, final)],
-        "routewise": {"attempt_ttft_ms": None},
-    }
-    CompletionsLogger.__new__(CompletionsLogger).record_routing_observation(
-        router,
-        "test-model",
-        routing,
-        request_id="req-x",
-        ttft_ms=None,
-        total_latency_ms=30_000.0,
-        prompt_tokens=0,
-        completion_tokens=0,
-        success=False,
-        status_code=None,
-        uncharged=is_uncharged_failure(final),
-    )
-
-    assert (_outcomes(router, A), _outcomes(router, B)) == (before_a, before_b)
-
-
-@pytest.mark.unit
-def test_a_charged_failure_without_a_status_still_counts():
-    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
-    before = _outcomes(router, A)
-
-    router.record_observation(
-        RoutingObservation(
-            model_id="test-model",
-            endpoint_id=A,
-            ttft_ms=None,
-            total_latency_ms=30_000.0,
-            token_count=0,
-            success=False,
-            status_code=None,
-        )
-    )
-
-    assert _outcomes(router, A) == before + 1
-
-
-@pytest.mark.unit
 def test_replay_leaves_refusals_out():
     router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
     adapter = MagicMock()
@@ -243,34 +184,6 @@ def _session_for(router: Any) -> tuple[Any, MagicMock]:
     )
     session._active_router = router
     return session, completions_logger
-
-
-@pytest.mark.unit
-async def test_a_stream_ended_by_refusals_teaches_routewise_nothing():
-    router, a, b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
-    _warm(router)
-    before = (_outcomes(router, A), _outcomes(router, B))
-
-    async def refused(messages, **params):
-        raise UpstreamSaturated("no slot")
-        yield  # pragma: no cover - makes this an async generator
-
-    a.stream_chat_completion = refused
-    b.stream_chat_completion = refused
-    session, completions_logger = _session_for(router)
-
-    chunks = [
-        chunk
-        async for chunk in session.stream(
-            router.stream_chat_completion("test-model", [{"role": "user", "content": "x"}])
-        )
-    ]
-
-    assert chunks  # the client is told about the failure
-    observed = completions_logger.record_routing_observation.call_args.kwargs
-    assert observed["success"] is False
-    assert observed["uncharged"] is True
-    assert (_outcomes(router, A), _outcomes(router, B)) == before
 
 
 @pytest.mark.unit

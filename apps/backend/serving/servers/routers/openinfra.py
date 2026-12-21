@@ -37,7 +37,7 @@ the request lists, so no caller can make every request miss.
 
 **Fine histories.** A window and spacing of more than
 :data:`FREE_HISTORY_POINTS` points a series (five-second points over more
-than ten hours, one-minute ones over more than five days) is served only to a
+than ten hours, ten-second ones over more than twenty) is served only to a
 reader who presents ``OPENINFRA_HISTORY_PASSWORD`` in ``X-OpenInfra-Password``: 401
 without it or with another, 403 while the deployment has set none. A wrong one
 counts against the reader's source as a wrong API key does, and a blocked
@@ -68,6 +68,7 @@ from serving.openinfra.store import (
 )
 from serving.openinfra.wire import IngestError, parse_snapshot
 from serving.servers.deps import get_db_logger
+from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.internal_auth import error, refuse_blocked_source
 from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
@@ -462,32 +463,15 @@ async def require_ingest_token(
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Invalid ingest token.")
 
 
-async def _bounded_body(request: Request) -> bytes | None:
-    """The raw body, or ``None`` once it passes :data:`MAX_BODY_BYTES` (never buffered past it)."""
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            if int(declared) > MAX_BODY_BYTES:
-                return None
-        except ValueError:
-            return None
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 @router.post("/internal/openinfra/ingest", dependencies=[Depends(require_ingest_token)])
 async def ingest(request: Request, db=Depends(get_db_logger)) -> dict[str, Any]:
     """Store one host's snapshot; the counts of GPU and engine rows it wrote."""
     if not db or not db.pool:
         raise error(status.HTTP_503_SERVICE_UNAVAILABLE, "unavailable", _UNAVAILABLE)
     try:
-        body = await asyncio.wait_for(_bounded_body(request), timeout=BODY_READ_TIMEOUT_SEC)
+        body = await asyncio.wait_for(
+            read_bounded_body(request, MAX_BODY_BYTES), timeout=BODY_READ_TIMEOUT_SEC
+        )
     except TimeoutError:
         raise error(
             status.HTTP_408_REQUEST_TIMEOUT, "request_timeout", "The body was not received in time."

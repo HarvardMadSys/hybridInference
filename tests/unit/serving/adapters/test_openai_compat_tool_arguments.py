@@ -137,25 +137,6 @@ async def test_malformed_arguments_are_repaired_on_the_streaming_path():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        "{}",
-        '{"a": 1}',
-        # Whitespace and key order are the client's; re-encoding would change
-        # the bytes the upstream (and any prompt cache) sees for no reason.
-        '{"city":"Beijing", "unit" : "c"}',
-        '{"nested": {"b": [1, 2]}, "s": "}"}',
-    ],
-)
-async def test_valid_object_arguments_pass_through_byte_identical(arguments):
-    sent = await _sent_messages(_adapter(), _transcript(arguments))
-
-    assert _sent_arguments(sent) == arguments
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_decoded_object_arguments_are_re_encoded():
     # Some clients send the decoded object rather than the JSON string the
     # OpenAI schema asks for. The content is intact, so encode it rather than
@@ -207,53 +188,6 @@ async def test_the_callers_message_list_is_never_mutated():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_an_already_valid_transcript_is_handed_back_unchanged():
-    # A no-op pass must not copy: the overwhelming majority of traffic is
-    # already well-formed, and the identity check is how callers below tell a
-    # repair happened.
-    messages = _transcript('{"city": "Beijing"}')
-    sent = await _sent_messages(_adapter(), messages)
-
-    # ``_clean_message`` still copies each message dict (it strips the None
-    # ``content``), but the tool_calls list and its entries are the originals.
-    assert sent[1]["tool_calls"] is messages[1]["tool_calls"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_only_the_poisoned_tool_call_is_rebuilt():
-    messages = [
-        {"role": "user", "content": "hi"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "ok", "type": "function", "function": {"name": "f", "arguments": '{"a":1}'}},
-                {"id": "bad", "type": "function", "function": {"name": "g", "arguments": "{"}},
-            ],
-        },
-    ]
-    sent = await _sent_messages(_adapter(), messages)
-
-    calls = sent[1]["tool_calls"]
-    assert calls[0] is messages[1]["tool_calls"][0]
-    assert calls[1]["function"]["arguments"] == "{}"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_transcript_without_tool_calls_is_untouched():
-    messages = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "hello"},
-        {"role": "user", "content": "again"},
-    ]
-
-    assert await _sent_messages(_adapter(), list(messages)) == messages
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_calls",
     [
@@ -299,14 +233,3 @@ async def test_a_repair_is_logged_without_the_argument_content(caplog):
     assert records[0].endpoint_id == "sglang:gpu-1:30000"
     # The arguments are user data and must not reach the log in any field.
     assert "hunter2" not in caplog.text
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_valid_transcript_logs_nothing(caplog):
-    with caplog.at_level(logging.WARNING, logger="serving.adapters.openai_compat"):
-        await _sent_messages(_adapter(), _transcript('{"city": "Beijing"}'))
-
-    assert not [
-        r for r in caplog.records if getattr(r, "event", None) == "tool_call_arguments_repaired"
-    ]

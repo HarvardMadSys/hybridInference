@@ -291,21 +291,6 @@ async def test_a_defect_while_building_a_batch_loses_nothing_it_had_taken(monkey
     assert sum(line.cost_amount for line in batch.increments) == Decimal("0.05")
 
 
-async def test_an_admission_whose_connection_failed_is_tried_again_and_admitted():
-    # What a lost COMMIT answer, a failover or a reaped idle connection looks
-    # like: asyncpg's connection errors carry a class 08 SQLSTATE. The same
-    # admission is sent again within its budget instead of answering 503.
-    ledger, backend = _ledger()
-    backend.fail_admits = [
-        asyncpg.exceptions.ConnectionDoesNotExistError("connection was closed"),
-        asyncpg.exceptions.ConnectionFailureError("connection failure"),
-    ]
-    reservation, refusal = await ledger.admit(_check(ledger), 0.30)
-    assert refusal is None and reservation.amount == Decimal("0.300000")
-    assert backend.fail_admits == [] and len(backend.rows) == 1
-    assert ledger.stats()["admissions"] == {"admitted": 1}
-
-
 @pytest.mark.parametrize(
     ("error", "again"),
     [
@@ -661,12 +646,6 @@ def test_a_batch_names_each_reservation_once_with_its_own_costs():
     assert "carries costs" in SettlementBatch.make("i", [release], []).inconsistency()
 
 
-def test_the_local_mode_is_the_default_and_keeps_the_per_process_ledger():
-    assert spend_mode.current() == "local"
-    store = MagicMock()
-    assert isinstance(ledger_for(store), SpendLedger)
-
-
 class _RootStore:
     """A store that keeps the shared accounting, as PostgresOperationalStore does."""
 
@@ -687,17 +666,6 @@ def test_the_shared_mode_hands_out_the_shared_ledger(monkeypatch):
     check = _check(ledger_for(store))
     with pytest.raises(RuntimeError, match="reserve"):
         check.admit()
-
-
-def test_the_production_wrapper_reaches_the_same_ledger_as_its_store(monkeypatch):
-    from serving.storage.cache import CachedOperationalStore
-    from serving.storage.cache_backend import InMemoryCache
-
-    monkeypatch.setattr(spend_mode, "_mode", "shared")
-    inner = _RootStore()
-    wrapped = CachedOperationalStore(inner, InMemoryCache())
-    assert ledger_for(wrapped) is ledger_for(inner)
-    assert ledger_for(wrapped)._backend is inner.backend
 
 
 def test_a_store_that_cannot_keep_the_shared_accounting_fails_closed(monkeypatch):

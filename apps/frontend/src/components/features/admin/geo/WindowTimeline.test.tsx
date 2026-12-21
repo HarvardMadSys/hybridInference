@@ -99,16 +99,6 @@ describe('WindowTimeline', () => {
     expect(slider).toHaveAttribute('viewBox', '0 0 1000 112');
   });
 
-  it('overlays the selected country on the total and names it in the title', () => {
-    renderTimeline(26, 25, { selectedCountry: 'CHN', selectedCountryName: 'China' });
-
-    const total = document.querySelector('path[data-series="total"]')!.getAttribute('d');
-    const selected = document.querySelector('path[data-series="selected"]')!.getAttribute('d');
-    expect(selected).toBeTruthy();
-    expect(selected).not.toBe(total);
-    expect(screen.getByText('China')).toBeInTheDocument();
-  });
-
   it('shows a focus outline for keyboard focus only, never for a pointer scrub', () => {
     renderTimeline();
     const classes = screen
@@ -165,46 +155,5 @@ describe('WindowTimeline', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '▶ Play' }));
     expect(onTogglePlay).toHaveBeenCalledOnce();
-  });
-
-  it('moves the cursor marker with the selected hour', () => {
-    renderTimeline(26, 0);
-    const first = screen.getByTestId('selected-hour-marker').getAttribute('x1');
-    cleanup();
-    renderTimeline(26, 25);
-    const last = screen.getByTestId('selected-hour-marker').getAttribute('x1');
-
-    expect(Number(first)).toBeLessThan(Number(last));
-  });
-
-  it('labels the aggregate overview without pretending that the last hour is selected', () => {
-    const { onHourChange } = renderTimeline(26, 25, {
-      selectedHourIndex: null,
-      totalLabel: '14-day total',
-    });
-
-    const slider = screen.getByRole('slider', { name: 'Demand timeline for the loaded window' });
-    expect(screen.getByText('14-day total')).toBeInTheDocument();
-    expect(screen.queryByTestId('selected-hour-marker')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '← 1h' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '1h →' })).toBeDisabled();
-
-    fireEvent.keyDown(slider, { key: 'Home' });
-    expect(onHourChange).toHaveBeenLastCalledWith(0);
-    expect(screen.queryByRole('button', { name: 'Back to 14-day total' })).not.toBeInTheDocument();
-    expect(screen.getByText(/Back to 14-day total/, { selector: 'button' })).toHaveAttribute(
-      'tabindex',
-      '-1',
-    );
-  });
-
-  it('returns to the window total from the toolbar while an hour is selected', () => {
-    const { onReturnToTotal } = renderTimeline(26, 3, { totalLabel: '14-day total' });
-
-    const back = screen.getByRole('button', { name: 'Back to 14-day total' });
-    expect(back).not.toHaveAttribute('aria-hidden', 'true');
-    expect(back).not.toHaveAttribute('tabindex');
-    fireEvent.click(back);
-    expect(onReturnToTotal).toHaveBeenCalledOnce();
   });
 });

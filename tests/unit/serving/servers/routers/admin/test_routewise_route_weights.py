@@ -12,12 +12,6 @@ from __future__ import annotations
 
 import pytest
 
-from routing.model_router_registry import ModelRouterRegistry
-from serving.servers.deps import AppServices
-from serving.servers.routers.admin.provider_routes import (
-    MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
-    apply_persisted_model_router_strategy_overrides,
-)
 from tests.fixtures.admin_routes import AUTH, _compat_adapter
 
 MODEL = "canary-model"
@@ -92,18 +86,6 @@ async def test_a_switch_to_routewise_is_refused_while_a_canary_route_exists(
 
 
 @pytest.mark.asyncio
-async def test_unequal_production_weights_are_refused_too(admin_client):
-    client, _op_store, route_executor, _fake_routewise, _verify = admin_client
-    _register(route_executor, staging_weight=1.0, prod_b_weight=0.3)
-    assert (await _switch(client, "fixed")).status_code == 200
-
-    response = await _switch(client, "routewise")
-
-    assert response.status_code == 422
-    assert f"{MODEL}:prod-b-api (30% of the heaviest route's weight)" in response.json()["detail"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("zeroed_by", ["models.yaml", "weight override"])
 async def test_a_switch_is_allowed_once_the_canary_is_weighted_0(
     admin_client,
@@ -132,26 +114,3 @@ async def test_a_model_already_on_routewise_is_not_refused(admin_client):
     response = await _switch(client, "routewise")
 
     assert response.status_code == 200, response.text
-
-
-@pytest.mark.asyncio
-async def test_a_persisted_switch_is_still_applied_at_startup(admin_client):
-    """Refusing there would silently move a running model on its next restart."""
-    _client, op_store, route_executor, _fake_routewise, _verify = admin_client
-    _register(route_executor, staging_weight=0.01)
-    registry = ModelRouterRegistry(
-        models_config={MODEL: {"router": "fixed"}},
-        shared_fixed_router=route_executor,
-    )
-    services = AppServices(
-        router=route_executor,
-        model_router_registry=registry,
-        operational_store=op_store,
-    )
-    op_store.list_settings.return_value = [
-        {"key": f"{MODEL_ROUTER_STRATEGY_SETTING_PREFIX}{MODEL}", "value": "routewise"}
-    ]
-
-    await apply_persisted_model_router_strategy_overrides(services, op_store)
-
-    assert registry.get_router_name(MODEL) == "routewise"

@@ -3,7 +3,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version:  HybridInference\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"POT-Creation-Date: 2026-12-12 21:40+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -14,35 +14,35 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Generated-By: Babel 2.18.0\n"
 
-#: ../index.rst:79
+#: ../index.rst:69
 msgid "User Guide"
 msgstr "用户指南"
 
-#: ../index.rst:90
+#: ../index.rst:80
 msgid "Operator Guide: Getting Started"
 msgstr "运维指南：入门"
 
-#: ../index.rst:99
+#: ../index.rst:89
 msgid "Operator Guide: Models and Routing"
 msgstr "运维指南：模型与路由"
 
-#: ../index.rst:109
+#: ../index.rst:99
 msgid "Operator Guide: Accounts and Access"
 msgstr "运维指南：账号与访问"
 
-#: ../index.rst:119
+#: ../index.rst:109
 msgid "Operator Guide: Running a Gateway"
 msgstr "运维指南：运行网关"
 
-#: ../index.rst:132
+#: ../index.rst:122
 msgid "Operator Guide: Understanding Your Users"
 msgstr "运维指南：了解你的用户"
 
-#: ../index.rst:142
+#: ../index.rst:133
 msgid "Developer Guide"
 msgstr "开发者指南"
 
-#: ../index.rst:157
+#: ../index.rst:148
 msgid "Reference"
 msgstr "参考"
 
@@ -52,90 +52,76 @@ msgstr "HybridInference"
 
 #: ../index.rst:4
 msgid ""
-"HybridInference is an open-source gateway for large language models. You "
-"give it your inference servers (vLLM, SGLang, Ollama or anything else "
-"that speaks the OpenAI API) and your hosted provider accounts, and it "
-"gives your users a single OpenAI-compatible API in front of all of them."
+"HybridInference is an open-source gateway for large language models. It "
+"puts one OpenAI-compatible API in front of your inference servers (vLLM, "
+"SGLang, Ollama or anything else that speaks the OpenAI API) and your "
+"hosted provider accounts."
 msgstr ""
-"HybridInference 是一个开源的大语言模型网关。你把自己的推理服务器（vLLM、SGLang、Ollama，或任何兼容 OpenAI "
-"API 的服务器）和托管 provider 的账号交给它，它就为你的用户提供一套统一的 OpenAI 兼容 API，挡在这些服务之前。"
+"HybridInference 是一个开源的大语言模型网关。它在你的推理服务器（vLLM、SGLang、Ollama，或任何兼容 OpenAI "
+"API 的服务器）和托管 provider 账号之前，提供一套统一的 OpenAI 兼容 API。"
 
 #: ../index.rst:9
 msgid ""
-"Your users ask for a *model id*. The gateway decides which *endpoint* "
-"answers. Because one model id can have several routes behind it, the "
-"gateway can split traffic between them, move away from an endpoint that "
-"is struggling, and price and log every request, all while your users keep"
-" sending the same id."
+"Users ask for a *model id*, and the gateway picks the *endpoint* that "
+"answers, so it can split traffic across routes, avoid a struggling "
+"endpoint, and price and log every request."
 msgstr ""
-"你的用户请求的是一个\\ *模型 id*\\ ，由网关决定哪个\\ *端点*\\ 来回答。一个模型 id "
-"背后可以有多条路由，所以网关可以在它们之间分流、避开状态不佳的端点，并为每个请求计价、记录日志，而用户始终发送同一个 id。"
+"用户请求的是\\ *模型 id*\\ ，由网关挑选回答它的\\ *端点*\\ "
+"，所以网关可以在多条路由之间分流、避开状态不佳的端点，并为每个请求计价、记录日志。"
 
-#: ../index.rst:14
-msgid ""
-"These pages describe the gateway software, not any particular deployment "
-"of it. Which models a gateway offers, and how you get an account on it, "
-"is up to the people who run it."
-msgstr "本站介绍的是网关软件本身，不针对任何一个具体部署。某个网关提供哪些模型、怎样在上面开账号，由运行它的人决定。"
+#: ../index.rst:13
+msgid "These pages cover the software, not any one deployment."
+msgstr "这些页面介绍的是软件本身，而不是某一个部署。"
 
-#: ../index.rst:19
+#: ../index.rst:16
 msgid "Pick your guide"
 msgstr "选择你的指南"
 
-#: ../index.rst:21
-msgid "The documentation is split by what you want to do."
-msgstr "文档按你想做的事情分成几部分。"
-
-#: ../index.rst:27
+#: ../index.rst:22
 msgid "Guide"
 msgstr "指南"
 
-#: ../index.rst:28
+#: ../index.rst:23
 msgid "Read it if you"
 msgstr "适合你，如果你"
 
-#: ../index.rst:29
+#: ../index.rst:24
 msgid ":doc:`user/index`"
 msgstr ":doc:`user/index`"
 
-#: ../index.rst:30
+#: ../index.rst:25
 msgid ""
-"have an account on a HybridInference gateway and want to call it: send "
-"requests, run batches, connect Claude Code or build an application on top"
-" of it."
-msgstr "在某个 HybridInference 网关上有账号，想调用它：发送请求、运行批处理、接入 Claude Code，或在它之上构建应用。"
+"have an account on a gateway and want to send requests, run batches, "
+"connect Claude Code or build an application on it."
+msgstr "在某个网关上有账号，想发送请求、运行批处理、接入 Claude Code，或在它之上构建应用。"
 
-#: ../index.rst:33
+#: ../index.rst:27
 msgid ":doc:`operator/index`"
 msgstr ":doc:`operator/index`"
 
-#: ../index.rst:34
-msgid ""
-"want to install, configure and run a gateway of your own, for yourself or"
-" for other people."
-msgstr "想为自己或为其他人安装、配置并运行一个自己的网关。"
+#: ../index.rst:28
+msgid "want to install, configure and run a gateway."
+msgstr "想安装、配置并运行一个网关。"
 
-#: ../index.rst:36
+#: ../index.rst:29
 msgid ":doc:`developer/index`"
 msgstr ":doc:`developer/index`"
 
-#: ../index.rst:37
-msgid ""
-"want to change the gateway's code: fix a bug, add a provider or a routing"
-" strategy, or send a patch."
-msgstr "想修改网关的代码：修复 bug、添加 provider 或路由策略，或者提交补丁。"
+#: ../index.rst:30
+msgid "want to change the gateway's code."
+msgstr "想修改网关的代码。"
 
-#: ../index.rst:40
+#: ../index.rst:32
 msgid ""
-"Not sure which words mean what? The :doc:`glossary` explains *route*, "
-"*endpoint*, *distribution* and the rest."
-msgstr "不确定某个词是什么意思？:doc:`glossary` 解释了\\ *路由*\\ 、\\ *端点*\\ 、\\ *发行版*\\ 等术语。"
+"The :doc:`glossary` explains *route*, *endpoint*, *distribution* and the "
+"other terms."
+msgstr ":doc:`glossary` 解释了\\ *路由*\\ 、\\ *端点*\\ 、\\ *发行版*\\ 等术语。"
 
-#: ../index.rst:44
+#: ../index.rst:36
 msgid "What you get"
 msgstr "你能得到什么"
 
-#: ../index.rst:46
+#: ../index.rst:38
 msgid ""
 "**An OpenAI-compatible API**: ``/v1/chat/completions``, "
 "``/v1/embeddings``, ``/v1/responses``, ``/v1/models`` and the Batch API "
@@ -147,72 +133,85 @@ msgstr ""
 " 和 Batch API（``/v1/files``、``/v1/batches``），另有 Anthropic 的 Messages "
 "API：``/v1/messages`` 和 ``/anthropic/v1/messages``。"
 
-#: ../index.rst:50
+#: ../index.rst:42
 msgid ""
-"**Routing**: a router for each model, weighted selection, fallback to the"
-" next route, and a circuit breaker for each endpoint."
-msgstr "**路由**：每个模型有自己的 router，按权重挑选路由，失败时回退到下一条路由，每个端点都有熔断器。"
+"**Routing**: a router per model, weighted selection, fallback and a "
+"circuit breaker per endpoint."
+msgstr "**路由**：每个模型一个 router，按权重挑选，每个端点有回退和熔断器。"
 
-#: ../index.rst:52
+#: ../index.rst:44
 msgid ""
-"**Adapters**: a generic OpenAI-compatible adapter, which also serves your"
-" local servers, and dedicated adapters for OpenRouter, Anthropic, Claude "
-"on Google Vertex and Gemini."
+"**Adapters**: a generic OpenAI-compatible one, which also serves local "
+"servers, plus OpenRouter, Anthropic, Claude on Google Vertex and Gemini."
 msgstr ""
-"**adapter**：一个通用的 OpenAI 兼容 adapter（你的本地服务器也用它），以及 "
-"OpenRouter、Anthropic、Google Vertex 上的 Claude 和 Gemini 的专用 adapter。"
+"**adapter**：一个通用的 OpenAI 兼容 adapter（本地服务器也用它），以及 "
+"OpenRouter、Anthropic、Google Vertex 上的 Claude 和 Gemini 的 adapter。"
 
-#: ../index.rst:55
+#: ../index.rst:46
 msgid ""
-"**A console**: a Next.js app where people sign up, manage API keys, check"
-" their usage and request history and try models in a chat playground, "
-"with an admin area for users, providers, models, routing and settings."
+"**A console**: a Next.js app for sign-up, API keys, usage, request "
+"history and a chat playground, with an admin area for users, providers, "
+"models, routing and settings."
 msgstr ""
-"**控制台**：一个 Next.js 应用，用户可以在这里注册、管理 API key、查看用量和请求记录，并在对话 playground "
-"里试用模型；管理后台则用来管理用户、provider、模型、路由和设置项。"
+"**控制台**：一个 Next.js 应用，提供注册、API key、用量、请求记录和对话 "
+"playground，管理后台则管理用户、provider、模型、路由和设置项。"
 
-#: ../index.rst:58
+#: ../index.rst:49
 msgid ""
-"**Postgres**: accounts, API keys, the request log and the gateway's own "
-"configuration all live in one database."
-msgstr "**Postgres**：账号、API key、请求日志和网关自身的配置都保存在同一个数据库里。"
+"**Postgres**: one database for accounts, API keys, the request log and "
+"the gateway's configuration."
+msgstr "**Postgres**：账号、API key、请求日志和网关的配置都在同一个数据库里。"
 
-#: ../index.rst:62
+#: ../index.rst:53
 msgid "About the project"
 msgstr "关于本项目"
 
-#: ../index.rst:64
+#: ../index.rst:55
 msgid ""
 "HybridInference is developed by the `Harvard MadSys Lab "
 "<https://juncheng.seas.harvard.edu/>`_ at the Harvard John A. Paulson "
-"School of Engineering and Applied Sciences and published under the `MIT "
-"license "
-"<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_. "
-"Its RouteWise router is the subject of the lab's EuroSys '27 paper and "
-"ships separately as the MIT-licensed `llm-routewise "
-"<https://github.com/HarvardMadSys/RouteWise>`_ library; this gateway is "
-"its production reference integration."
+"School of Engineering and Applied Sciences under the `MIT license "
+"<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_."
 msgstr ""
 "HybridInference 由哈佛大学 John A. Paulson 工程与应用科学学院的 `Harvard MadSys Lab "
 "<https://juncheng.seas.harvard.edu/>`_ 开发，以 `MIT 许可证 "
 "<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_ "
-"发布。它的 RouteWise router 是该实验室 EuroSys '27 论文的研究内容，并作为采用 MIT 许可的 `llm-"
-"routewise <https://github.com/HarvardMadSys/RouteWise>`_ "
-"库单独发布；本网关是它在生产环境中的参考集成。"
+"发布。"
 
-#: ../index.rst:73
+#: ../index.rst:60
 msgid ""
-"The source is at `github.com/HarvardMadSys/hybridInference "
-"<https://github.com/HarvardMadSys/hybridInference>`_, and its "
-"`contributors page "
+"The gateway integrates two MIT-licensed libraries you can also use "
+"independently."
+msgstr "网关集成了两个采用 MIT 许可证的开源库，两者都可以独立使用。"
+
+#: ../index.rst:62
+msgid ""
+"`RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27) "
+"selects a provider for each request based on price and measured latency."
+msgstr ""
+"`RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27) "
+"根据价格和实测延迟，为每个请求选择服务提供商。"
+
+#: ../index.rst:64
+msgid ""
+"`Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ decides which "
+"requests your GPUs can serve within your latency targets and when to "
+"start them."
+msgstr ""
+"`Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ 判断本地 GPU "
+"能在目标延迟内处理哪些请求，并决定何时开始处理。"
+
+#: ../index.rst:63
+msgid ""
+"The source and `contributors "
 "<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ "
-"lists everyone who has landed a change. Found a bug or have a question? "
-"Open an issue on the `issue tracker "
+"are at `github.com/HarvardMadSys/hybridInference "
+"<https://github.com/HarvardMadSys/hybridInference>`_. Report bugs and "
+"questions on the `issue tracker "
 "<https://github.com/HarvardMadSys/hybridInference/issues>`_."
 msgstr ""
-"源代码在 `github.com/HarvardMadSys/hybridInference "
-"<https://github.com/HarvardMadSys/hybridInference>`_，它的 `贡献者页面 "
-"<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ "
-"列出了每一位提交过修改的人。发现 bug 或有问题？请在 `issue 跟踪器 "
-"<https://github.com/HarvardMadSys/hybridInference/issues>`_ 上提 issue。"
-
+"源代码和\\ `贡献者 "
+"<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_\\"
+" 在 `github.com/HarvardMadSys/hybridInference "
+"<https://github.com/HarvardMadSys/hybridInference>`_。bug 和问题请提交到 `issue "
+"跟踪器 <https://github.com/HarvardMadSys/hybridInference/issues>`_。"

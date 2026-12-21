@@ -77,6 +77,24 @@ async def test_provider_keys_round_trip(postgres_op_store: PostgresOperationalSt
     assert await postgres_op_store.delete_provider_key(key_id) is False
 
 
+async def test_a_row_stored_under_an_older_mask_is_listed_under_the_current_one(
+    postgres_op_store: PostgresOperationalStore,
+):
+    """A 20-character key saved when 16 or more showed 12 characters shows its last 4 now."""
+    raw_key = "gpu-key-0123456789ab"
+    key_id = await postgres_op_store.add_provider_key(
+        provider="zai", api_key=raw_key, label=None, created_by=None
+    )
+    async with postgres_op_store._pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE provider_api_keys SET key_prefix = $1 WHERE id = $2", "gpu-key-...89ab", key_id
+        )
+
+    (row,) = await postgres_op_store.list_provider_keys("zai")
+
+    assert row.key_prefix == "...89ab"
+
+
 async def _add(store: PostgresOperationalStore, api_key: str, **kwargs) -> str:
     return await store.add_provider_key(
         provider=kwargs.pop("provider", "itest-p"),

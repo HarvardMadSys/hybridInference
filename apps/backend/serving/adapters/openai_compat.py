@@ -25,12 +25,17 @@ from serving.utils.messages import (
     move_tool_media,
 )
 from serving.utils.tokens import (
+    default_output_limit,
     dispatched_output_cap,
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
 )
 
-from .base import BaseAdapter, UsageInfo
+from .base import (
+    BaseAdapter,
+    UsageInfo,
+    key_pool_provider_label as _key_pool_provider_label,
+)
 from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
 from .engine_admission import admission_headers
 from .key_pool import (
@@ -72,6 +77,9 @@ logger = get_logger(__name__)
 _INCOMPLETE_STREAM_ERROR = (
     "Upstream stream ended without a terminal finish_reason or [DONE] sentinel"
 )
+
+#: The body fields an OpenAI-compatible upstream reads as the output limit.
+_OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
 
 
 def _stream_payload(chunk: Any) -> dict[str, Any] | None:
@@ -532,37 +540,6 @@ def _pool_affinity_key() -> str | None:
     return ctx.get("auth_key_hash") or "_anon"
 
 
-def _key_pool_provider_label(config: Any) -> str:
-    """Return a stable operator-facing provider label for key-pool errors/logs."""
-    provider = getattr(config, "provider", None)
-    if isinstance(provider, str) and provider.strip():
-        return provider.strip()
-
-    metadata = getattr(config, "route_metadata", None)
-    if isinstance(metadata, dict):
-        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-
-    base_url = getattr(config, "base_url", None)
-    if isinstance(base_url, str) and base_url.strip():
-        try:
-            host = (urlsplit(base_url).hostname or "").lower()
-        except ValueError:
-            host = ""
-        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
-            if known in host:
-                return known
-        if host:
-            return host
-
-    endpoint_id = getattr(config, "endpoint_id", None)
-    if isinstance(endpoint_id, str) and endpoint_id.strip():
-        return endpoint_id.strip()
-    return "unknown"
-
-
 def unpack_first_choice(
     response: dict[str, Any], provider: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -822,8 +799,10 @@ class OpenAICompatAdapter(BaseAdapter):
             "presence_penalty",
             # Self-hosted vLLM/sglang return them; most hosted APIs do not, so
             # only models whose supported_params declare them send them.
+            # logprob_token_ids is vLLM's alone.
             "logprobs",
             "top_logprobs",
+            "logprob_token_ids",
             "reasoning_effort",
             "thinking",
             "tool_stream",
@@ -1571,6 +1550,36 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         return payload
 
+    def _apply_default_output_limit(self, payload: dict[str, Any]) -> None:
+        """Send the route's declared output limit with a request that names none, if it fits.
+
+        Without ``max_tokens`` an engine generates until its context window is
+        full: a model caught in a repetition loop streamed hundreds of
+        thousands of tokens past ``max_output_length``, holding a decode slot
+        and the caller's concurrency slot all the while, and charging the
+        caller output it never used. The Anthropic adapters always send a
+        limit. This one sends ``max_output_length`` when the route declared its
+        window and output limit (``ModelConfig.token_limits_declared``), the
+        payload about to go upstream -- the client's parameters and the route's
+        ``extra_body`` -- names no output limit, and
+        :func:`~serving.utils.tokens.default_output_limit` finds room for it
+        beside the prompt. Otherwise it sends nothing, as before: ModelConfig's
+        own defaults are no fact about the upstream, and an engine refuses a
+        request whose prompt and ``max_tokens`` exceed its window.
+        """
+        if getattr(self.config, "token_limits_declared", False) is not True:
+            return
+        if any(field in payload for field in _OUTPUT_LIMIT_FIELDS):
+            return
+        limit = default_output_limit(
+            payload.get("messages") or [],
+            tools=payload.get("tools"),
+            context_length=self.config.context_length,
+            max_output_length=self.config.max_output_length,
+        )
+        if limit:
+            payload["max_tokens"] = limit
+
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
     ) -> dict[str, Any]:
@@ -1616,6 +1625,7 @@ class OpenAICompatAdapter(BaseAdapter):
         self._apply_response_format(payload, params, stream=False)
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=False)
+        self._apply_default_output_limit(payload)
 
         # Make request
         url = self._build_url()
@@ -1695,12 +1705,12 @@ class OpenAICompatAdapter(BaseAdapter):
             payload["stream_options"] = {**existing_options, "include_usage": True}
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=True)
+        self._apply_default_output_limit(payload)
         # What reasoning out of sight may cost: the output limit as sent, read
         # from the payload that goes upstream, never from the client's body.
         output_cap = dispatched_output_cap(
             payload,
-            "max_tokens",
-            "max_completion_tokens",
+            *_OUTPUT_LIMIT_FIELDS,
             route_limit=self.config.max_output_length,
         )
 

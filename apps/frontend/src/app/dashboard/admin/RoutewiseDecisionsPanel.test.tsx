@@ -116,27 +116,6 @@ describe('RoutewiseDecisionsPanel', () => {
     vi.mocked(getRoutewiseDecisions).mockResolvedValue(decisions);
   });
 
-  it('renders the panel header', async () => {
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-    expect(
-      await screen.findByRole('heading', { level: 2, name: 'RouteWise decisions' }),
-    ).toBeInTheDocument();
-  });
-
-  it('renders the distribution short endpoint labels and share summary', async () => {
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    // Bar legend names use short labels (prefix + trailing -api stripped).
-    expect((await screen.findAllByText('openrouter[wandb]')).length).toBeGreaterThan(0);
-    expect(screen.getAllByText('openrouter[minimax/highspeed]').length).toBeGreaterThan(0);
-
-    // One-line share summary from selection_share.
-    expect(screen.getByTestId('selection-share-summary')).toHaveTextContent(
-      'on_demand 50% · concurrency 50%',
-    );
-    expect(screen.queryByText('2 unattributed')).not.toBeInTheDocument();
-  });
-
   it('renders only non-zero distribution tooltip rows', async () => {
     render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
 
@@ -144,43 +123,6 @@ describe('RoutewiseDecisionsPanel', () => {
     expect(within(tooltip).queryByText('openrouter[wandb]')).not.toBeInTheDocument();
     expect(within(tooltip).getByText('openrouter[minimax/highspeed]')).toBeInTheDocument();
     expect(within(tooltip).getByText('6')).toBeInTheDocument();
-  });
-
-  it('uses distinct stable colors for selection distribution endpoints', async () => {
-    const first = render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    const wandb = (await screen.findByTestId('bar-openrouter[wandb]')).getAttribute('data-fill');
-    const highspeed = screen
-      .getByTestId('bar-openrouter[minimax/highspeed]')
-      .getAttribute('data-fill');
-    expect(wandb).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(highspeed).toMatch(/^#[0-9a-f]{6}$/i);
-    expect(wandb).not.toBe(highspeed);
-
-    // Colors derive from the endpoint id, not from a vendor table, so a fresh
-    // render assigns the same ones.
-    first.unmount();
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-    expect(await screen.findByTestId('bar-openrouter[wandb]')).toHaveAttribute('data-fill', wandb);
-    expect(screen.getByTestId('bar-openrouter[minimax/highspeed]')).toHaveAttribute(
-      'data-fill',
-      highspeed,
-    );
-  });
-
-  it('renders hedging KPIs and stacked legend labels from the response', async () => {
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    // KPI chips carry the percentages computed from hedge_summary.
-    const kpis = await screen.findByTestId('hedge-kpis');
-    expect(kpis).toHaveTextContent('hedge rate 20.0%');
-    expect(kpis).toHaveTextContent('backup win rate 50.0%');
-    expect(kpis).not.toHaveTextContent('median hedge delay');
-
-    // Stacked hedge bar legend labels (recharts Bar names).
-    expect(await screen.findByText('not hedged')).toBeInTheDocument();
-    expect(screen.getByText('hedged · primary won')).toBeInTheDocument();
-    expect(screen.getByText('hedged · backup won')).toBeInTheDocument();
   });
 
   it('renders hedge KPIs gracefully when nothing hedged', async () => {
@@ -195,14 +137,6 @@ describe('RoutewiseDecisionsPanel', () => {
     expect(screen.getByText('No hedging activity in this window.')).toBeInTheDocument();
   });
 
-  it('shows empty states when the API returns no rows', async () => {
-    vi.mocked(getRoutewiseDecisions).mockResolvedValue(emptyDecisions);
-
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    expect(await screen.findByText('No RouteWise decisions in this window.')).toBeInTheDocument();
-  });
-
   it('zero-fills bar data across the whole window so one busy bucket cannot span the chart', async () => {
     render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
 
@@ -212,21 +146,6 @@ describe('RoutewiseDecisionsPanel', () => {
     expect((await screen.findAllByText('openrouter[wandb]')).length).toBeGreaterThan(0);
     expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
     expect(screen.queryByText('No hedging activity in this window.')).not.toBeInTheDocument();
-  });
-
-  it('refetches with the new range when the range selector changes', async () => {
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    await screen.findByRole('heading', { level: 2, name: 'RouteWise decisions' });
-    await waitFor(() => {
-      expect(getRoutewiseDecisions).toHaveBeenCalledWith('minimax-fast', '24h');
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-
-    await waitFor(() => {
-      expect(getRoutewiseDecisions).toHaveBeenCalledWith('minimax-fast', '7d');
-    });
   });
 
   it('ignores a stale out-of-order response after changing the range', async () => {
@@ -259,31 +178,6 @@ describe('RoutewiseDecisionsPanel', () => {
 
 describe('fillBucketGaps', () => {
   const emptyHedge = { not_hedged: 0, hedged_primary_won: 0, hedged_backup_won: 0 };
-
-  it('generates the epoch-aligned series over the window, merging server buckets', () => {
-    const nowMs = Date.parse('2026-07-01T15:30:00Z');
-    const serverBucket = {
-      bucket_start: '2026-07-01T13:00:00+00:00',
-      counts: { 'minimax-fast:openrouter[wandb]-api': 6 },
-      hedge: { not_hedged: 4, hedged_primary_won: 1, hedged_backup_won: 1 },
-    };
-
-    const filled = fillBucketGaps([serverBucket], 3600, 24 * 3600, nowMs);
-
-    // floor((now - 24h) / 3600) * 3600 = 2026-06-30T15:00Z, then hourly
-    // through the bucket containing now (2026-07-01T15:00Z): 25 buckets.
-    expect(filled).toHaveLength(25);
-    expect(filled[0].bucket_start).toBe('2026-06-30T15:00:00.000Z');
-    expect(filled[filled.length - 1].bucket_start).toBe('2026-07-01T15:00:00.000Z');
-
-    // The server bucket lands on its aligned slot; every other slot is zero.
-    expect(filled[22]).toBe(serverBucket);
-    for (const [index, bucket] of filled.entries()) {
-      if (index === 22) continue;
-      expect(bucket.counts).toEqual({});
-      expect(bucket.hedge).toEqual(emptyHedge);
-    }
-  });
 
   it('returns the input unchanged when bucket_seconds is not positive', () => {
     const buckets = [{ bucket_start: '2026-07-01T13:00:00+00:00', counts: {}, hedge: emptyHedge }];

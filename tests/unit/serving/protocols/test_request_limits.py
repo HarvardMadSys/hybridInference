@@ -14,6 +14,7 @@ import pytest
 
 from serving.protocols import request_limits
 from serving.protocols.request_limits import (
+    MAX_LOGPROB_TOKEN_IDS,
     MAX_MESSAGES,
     MAX_PARTS_PER_MESSAGE,
     MAX_PARTS_PER_REQUEST,
@@ -101,8 +102,21 @@ def test_an_ordinary_chat_request_is_within_every_limit():
             _chat(stop=["x"] * (MAX_STOP_SEQUENCES + 1)),
             f"Too many stop sequences: {MAX_STOP_SEQUENCES + 1}, at most {MAX_STOP_SEQUENCES}",
         ),
+        (
+            _chat(logprobs=True, logprob_token_ids=[0] * (MAX_LOGPROB_TOKEN_IDS + 1)),
+            f"Too many logprob token ids: {MAX_LOGPROB_TOKEN_IDS + 1}, "
+            f"at most {MAX_LOGPROB_TOKEN_IDS}",
+        ),
     ],
-    ids=["messages", "parts-in-a-message", "parts-and-calls", "parts-in-all", "tools", "stop"],
+    ids=[
+        "messages",
+        "parts-in-a-message",
+        "parts-and-calls",
+        "parts-in-all",
+        "tools",
+        "stop",
+        "logprob-token-ids",
+    ],
 )
 def test_a_chat_request_over_a_limit_is_named(body, expected):
     assert chat_limit_problem(body) == expected
@@ -114,6 +128,8 @@ def test_a_chat_request_at_every_limit_passes():
         messages=[{"role": "user", "content": [_TEXT] * per_message}] * MAX_MESSAGES,
         tools=[_TOOL] * MAX_TOOLS,
         stop=["x"] * MAX_STOP_SEQUENCES,
+        logprobs=True,
+        logprob_token_ids=[0] * MAX_LOGPROB_TOKEN_IDS,
     )
 
     assert chat_limit_problem(body) is None
@@ -320,12 +336,13 @@ def test_a_request_at_the_message_limit_holds_few_enough_values():
     assert _values_problem(json.dumps(body).encode()) is None
 
 
-_FOUR_MIB = 4 * 1024 * 1024
+_BODY_LIMIT = 32 * 1024 * 1024
 _REPOSITORY = Path(__file__).resolve().parents[4]
 
 
-def _four_mib_of(text: str) -> str:
-    return (text * (_FOUR_MIB // len(text) + 1))[:_FOUR_MIB]
+def _mib_of(text: str, mib: int) -> str:
+    size = mib * 1024 * 1024
+    return (text * (size // len(text) + 1))[:size]
 
 
 def _prose() -> str:
@@ -362,33 +379,165 @@ def _lockfile() -> str:
     return json.dumps({"name": "app", "lockfileVersion": 3, "packages": packages}, indent=2)
 
 
+def _counted_with_text(raw: bytes) -> int:
+    """What a body counted when the text of its strings counted too."""
+    return (
+        raw.count(b'"')
+        + 2 * raw.count(b",")
+        + 4 * (raw.count(b"[") + raw.count(b"{") + raw.count(b":"))
+    )
+
+
 @pytest.mark.parametrize(
     "text",
     [_prose, _source_code, _prices_csv, _lockfile],
     ids=["prose", "source-code", "csv-of-prices", "lockfile"],
 )
-def test_a_million_token_prompt_of_text_and_large_media_hold_few_enough_values(text):
-    """A prompt's own text counts too: 4 MiB of it, about a million tokens, passes."""
-    image = base64.b64encode(os.urandom(15 * 1024 * 1024)).decode()  # 20 MiB
+def test_the_text_of_a_prompt_counts_nothing_whatever_it_holds(text):
+    """Sixteen MiB of it, millions of tokens, and large media: only their strings' quotes count."""
+    image = base64.b64encode(os.urandom(7 * 1024 * 1024)).decode()  # 9.3 MiB
     content = [
-        {"type": "text", "text": _four_mib_of(text())},
+        {"type": "text", "text": _mib_of(text(), 16)},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
     ]
     body = json.dumps(_chat(messages=[{"role": "user", "content": content}])).encode()
 
-    assert len(body) < 32 * 1024 * 1024
+    assert len(body) < _BODY_LIMIT
     assert _values_problem(body) is None
 
 
-def test_the_densest_json_text_reaches_the_bound_from_about_a_megabyte():
-    """One-letter keys and one-digit values: the text that counts most for its length."""
-    dense = json.dumps([{"x": i % 10, "y": i % 7} for i in range(100_000)], separators=(",", ":"))
+def test_json_sent_as_text_counts_as_one_string():
+    """The densest JSON text, one-letter keys and one-digit values, passes as a prompt.
 
-    def prompt(chars: int) -> bytes:
-        return json.dumps(_chat(messages=[{"role": "user", "content": dense[:chars]}])).encode()
+    It reached the bound from about a megabyte when text counted; the same data
+    sent as JSON values, not as text, is refused.
+    """
+    data = [{"x": i % 10, "y": i % 7} for i in range(1_000_000)]
+    as_text = json.dumps(_chat(messages=[{"role": "user", "content": json.dumps(data)}])).encode()
+    as_values = json.dumps(_chat(metadata=data)).encode()
 
-    assert _values_problem(prompt(900_000)) is None
-    assert _values_problem(prompt(1_200_000)) is not None
+    assert len(as_text) < _BODY_LIMIT
+    assert _counted_with_text(as_text) > 10 * request_limits.MAX_BODY_VALUES
+    assert _values_problem(as_text) is None
+    assert _values_problem(as_values) is not None
+
+
+#: Text whose escapes a count on bytes could misread: a string that ends in a
+#: backslash, quotes, a backslash before a quote, and characters past ASCII.
+_ESCAPED = ["C:\\Users\\", 'say "hi"', 'a \\" b', '\\\\"\\', "é😀\u2028"]
+
+
+@pytest.mark.parametrize("ensure_ascii", [True, False], ids=["ascii", "utf-8"])
+@pytest.mark.parametrize("text", _ESCAPED)
+def test_punctuation_in_text_does_not_count_whatever_its_escapes(text, ensure_ascii):
+    """Each string counts its own two quotes, however its text escapes them."""
+    filler = (text + ',:[{"}]') * 200_000
+    body = json.dumps(["a", filler, "b"], ensure_ascii=ensure_ascii).encode()
+
+    assert _counted_with_text(body) > request_limits.MAX_BODY_VALUES
+    assert request_limits.counted_values(body) is None
+
+
+@pytest.mark.parametrize("text", _ESCAPED)
+def test_the_values_after_a_string_of_escapes_still_count(text):
+    """A string ends at its closing quote, after an escaped backslash too: what follows counts."""
+    head = json.dumps(["a", text * 1_000]).encode()[:-1]  # without its closing bracket
+    body = head + b",[" + b"0," * (request_limits.MAX_BODY_VALUES // 2) + b"0]]"
+
+    assert request_limits.counted_values(body) is not None
+
+
+def _weight(value) -> int:
+    """What a decoded value counts as in JSON: two quotes a string, commas, colons, brackets."""
+    if isinstance(value, str):
+        return 2
+    if isinstance(value, list):
+        return 4 + sum(map(_weight, value)) + 2 * max(len(value) - 1, 0)
+    if isinstance(value, dict):
+        members = sum(2 + 4 + _weight(item) for item in value.values())
+        return 4 + members + 2 * max(len(value) - 1, 0)
+    return 0
+
+
+#: The characters a string's text is made of: every one JSON escapes, the
+#: letters that follow a backslash in an escape, and characters past ASCII.
+_CHARACTERS = '"\\,:[]{}/bfnrtu \n\x00é😀\u2028'
+
+
+def _random_text(rng: random.Random, longest: int) -> str:
+    return "".join(rng.choice(_CHARACTERS) for _ in range(rng.randrange(longest)))
+
+
+def _random_value(rng: random.Random, depth: int = 0):
+    kind = rng.randrange(5 if depth < 4 else 3)
+    if kind < 2:
+        return _random_text(rng, 12)
+    if kind == 2:
+        return rng.choice([0, -12, 3.5, True, False, None])
+    if kind == 3:
+        return [_random_value(rng, depth + 1) for _ in range(rng.randrange(5))]
+    return {_random_text(rng, 6): _random_value(rng, depth + 1) for _ in range(rng.randrange(5))}
+
+
+@pytest.mark.parametrize("chunk", [1 << 20, 7], ids=["whole", "split-across-strings"])
+@pytest.mark.parametrize("ensure_ascii", [True, False], ids=["ascii", "utf-8"])
+def test_the_count_without_text_is_exact_for_any_json(ensure_ascii, chunk, monkeypatch):
+    """Strings of every escape, keys and values, nested anywhere: each counts its quotes only.
+
+    A body is split into its strings a megabyte at a time; split a few bytes at
+    a time, chunks end inside strings and outside them.
+    """
+    monkeypatch.setattr(request_limits, "_SPLIT_CHUNK", chunk)
+    rng = random.Random(7)
+    for _ in range(3_000):
+        value = _random_value(rng)
+        raw = json.dumps(value, ensure_ascii=ensure_ascii).encode()
+
+        assert request_limits._count_outside_strings(raw) == _weight(value), raw
+
+
+@pytest.mark.parametrize("chunk", range(1, 10))
+def test_a_chunk_never_ends_inside_an_escape(chunk, monkeypatch):
+    """However a body is cut, a run of backslashes is read whole, with the byte after it."""
+    monkeypatch.setattr(request_limits, "_SPLIT_CHUNK", chunk)
+    for before in range(6):
+        for after in range(6):
+            text = "\\" * before + '"' + "\\" * after
+            value = [text, {text: [text, 1]}, "a"]
+            raw = json.dumps(value).encode()
+
+            assert request_limits._count_outside_strings(raw) == _weight(value), raw
+
+
+def test_a_body_in_utf16_counts_its_text_too():
+    """``json`` reads UTF-16 as well, in whose bytes the strings cannot be found."""
+    text = '{"a": 1},' * 200_000
+    body = json.dumps(_chat(messages=[{"role": "user", "content": text}]))
+
+    assert _values_problem(body.encode()) is None
+    assert _values_problem(body.encode("utf-16")) is not None
+
+
+def test_counting_stops_once_past_the_bound():
+    """A body of three million quotes is not split at each one: its count is a lower bound."""
+    strings = request_limits.MAX_BODY_VALUES
+    body = b"[" + b",".join([b'""'] * strings) + b"]"
+    counted = request_limits.counted_values(body)
+
+    assert len(body) > 4 * request_limits._SPLIT_CHUNK
+    assert counted is not None
+    assert request_limits.MAX_BODY_VALUES < counted < 4 + 2 * strings + 2 * (strings - 1)
+
+
+def test_a_body_read_into_a_bytearray_counts_as_its_bytes():
+    """A batch's create body is read into a ``bytearray``; its text does not count either."""
+    within = json.dumps(["a", '{"x": [1, 2]},' * 200_000, "b"]).encode()
+    past = within[:-1] + b"," + b"0," * (request_limits.MAX_BODY_VALUES // 2) + b"0]"
+
+    assert _counted_with_text(within) > request_limits.MAX_BODY_VALUES
+    assert request_limits.counted_values(bytearray(within)) is None
+    assert request_limits.counted_values(past) is not None
+    assert request_limits.counted_values(bytearray(past)) == request_limits.counted_values(past)
 
 
 def test_a_body_of_one_value_more_than_the_bound_is_refused():
@@ -400,19 +549,19 @@ def test_a_body_of_one_value_more_than_the_bound_is_refused():
 
     assert _values_problem(at_bound) is None
     assert _values_problem(past_it) == (
-        f"Request body holds too many JSON values: more than {bound}."
-        f" {request_limits.VALUES_ADVICE}."
+        "Request body holds too many JSON values: at least 1,500,002, more than the 1,500,000"
+        f" a request body may hold; {request_limits.VALUES_RULE}. {request_limits.VALUES_ADVICE}."
     )
 
 
-def test_the_refusal_says_what_to_do_instead():
-    """What a real request reaches the bound with is structured text: say how to send it."""
+def test_the_refusal_says_how_values_count_and_what_to_do_instead():
+    """A request reaches the bound with elements, not text: say how they count, and what to send."""
     problem = _values_problem(b"[" + b"0," * request_limits.MAX_BODY_VALUES + b"0]")
 
     assert problem is not None
-    assert "in text too" in problem
-    assert "JSON or CSV" in problem
-    assert "as a file or attachment" in problem
+    assert "each string counts 2, whatever its text" in problem
+    assert "outside strings each comma counts 2 and each colon, [ or { 4" in problem
+    assert "structured data as text in a string" in problem
 
 
 def test_an_object_member_counts_as_eight_values():

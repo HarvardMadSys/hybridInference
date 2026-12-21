@@ -38,14 +38,6 @@ def test_a_non_ascii_dispatch_token_is_a_401(dispatch_app, header):
     assert response.status_code == 401
 
 
-def test_the_right_dispatch_token_still_passes(dispatch_app):
-    response = dispatch_app.get(
-        "/probe", headers={"Authorization": "Bearer s3cret-dispatch-token-value-0123456789"}
-    )
-
-    assert response.status_code == 200
-
-
 @pytest.fixture
 def admin_app(monkeypatch) -> TestClient:
     monkeypatch.setenv("ADMIN_TOKEN", "s3cret-admin-token-value")

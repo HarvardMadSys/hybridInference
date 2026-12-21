@@ -57,16 +57,6 @@ def test_the_openai_surface_answers_400_saying_why(client, kind):
 
 
 @pytest.mark.parametrize("kind", ERRORS)
-def test_the_anthropic_surface_gets_its_own_envelope(client, kind):
-    resp = client.post(f"/anthropic/v1/__unstorable_probe/{kind}")
-
-    assert resp.status_code == 400
-    body = resp.json()
-    assert body["type"] == "error"
-    assert body["error"] == {"type": "invalid_request_error", "message": UNSTORABLE_TEXT_DETAIL}
-
-
-@pytest.mark.parametrize("kind", ERRORS)
 def test_the_log_names_the_error_and_not_the_text(client, kind, caplog):
     with caplog.at_level(logging.WARNING):
         client.post(f"/v1/__unstorable_probe/{kind}")

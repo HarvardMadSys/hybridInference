@@ -1364,6 +1364,7 @@ async def get_user_detail(
     usage_month_usd = 0.0
     usage_month_req = 0
     models_used: list[str] = []
+    models_used_capped = False
     last_request_at = None
     avg_turns: float | None = None
     avg_user_turns: float | None = None
@@ -1388,6 +1389,7 @@ async def get_user_detail(
             usage_month_usd = detail.get("usage_month_usd", 0.0)
             usage_month_req = detail.get("usage_month_requests", 0)
             models_used = detail.get("models_used", [])
+            models_used_capped = bool(detail.get("models_used_capped", False))
             last_request_at = detail.get("last_request_at")
 
     if key_row:
@@ -1427,6 +1429,7 @@ async def get_user_detail(
         usage_month_usd=usage_month_usd,
         usage_month_requests=usage_month_req,
         models_used=models_used,
+        models_used_capped=models_used_capped,
         disabled_models=get_disabled_models_from_preferences(user_row.get("preferences")),
         last_request_at=last_request_at,
         max_concurrent_requests=user_row.get("max_concurrent_requests"),

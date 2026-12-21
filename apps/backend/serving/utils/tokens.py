@@ -12,6 +12,7 @@ import concurrent.futures
 import contextvars
 import functools
 import itertools
+import json
 import math
 import random
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import tiktoken
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 T = TypeVar("T")
 
@@ -113,23 +114,25 @@ def token_limit(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
-def output_allowance(payload: Any, output_limit: Any, field: str | None) -> int:
+def output_allowance(payload: Any, output_limit: Any, fields: Iterable[str]) -> int:
     """The output tokens a client's request asks for, within *output_limit*.
 
-    What it asks for is *field* in *payload*: the one output-limit field its
-    API forwards upstream (``serving.servers.concurrency.OUTPUT_LIMIT_FIELDS``),
-    None for an API not known, when no field can be trusted. Any other field
+    What it asks for is the smallest of *fields* in *payload*: the output-limit
+    fields its API reads (``serving.servers.concurrency.OUTPUT_LIMIT_FIELDS``),
+    none for an API not known, when no field can be trusted. Any other field
     the body carries is ignored, as its API ignores it. *output_limit* is the
-    most its route produces (``max_output_length``). The limit when the field
-    is absent or holds no positive integer -- the request then runs with no
-    limit of its own -- and 0 when neither names a count. Admission reserves
-    this much output (``serving.servers.concurrency``). It reads the body the
-    client wrote, before a route is picked: never bill from it.
-    :func:`dispatched_output_cap` reads what was sent.
+    most its route produces (``max_output_length``). The limit when no field
+    holds a positive integer -- the request then runs with no limit of its own
+    -- and 0 when neither names a count. Admission reserves this much output
+    (``serving.servers.concurrency``). It reads the body the client wrote,
+    before a route is picked: never bill from it. :func:`dispatched_output_cap`
+    reads what was sent.
     """
     limit = token_limit(output_limit)
     asked = (
-        token_limit(payload.get(field)) if field is not None and isinstance(payload, dict) else 0
+        min(filter(None, (token_limit(payload.get(field)) for field in fields)), default=0)
+        if isinstance(payload, dict)
+        else 0
     )
     if not asked:
         return limit
@@ -165,9 +168,12 @@ def dispatched_output_cap(payload: Any, *fields: str, route_limit: Any) -> int:
     an OpenAI-compatible route -- in *payload*, the body as it went upstream,
     each read by :func:`requested_token_count`. The largest, because which one
     an upstream honours when it gets both is its own affair. Without any,
-    *route_limit*, the route's ``max_output_length``: the upstream's own default
-    is unknown, and that is the most the route says it produces. 0 when neither
-    names a count.
+    *route_limit*, the route's ``max_output_length``: the native adapters always
+    send a limit, and the OpenAI-compatible one sends none only where the route
+    declared no limits or the prompt leaves its window too little room for the
+    route's (:func:`default_output_limit`). The upstream's own default is then
+    unknown, and the route's limit is the most it says it produces. 0 when
+    neither names a count.
 
     An adapter reports it with reasoning its stream does not show
     (``dispatch_watch.report_hidden_reasoning``): the upstream bills that
@@ -212,6 +218,9 @@ IMAGE_TOKEN_ESTIMATE = 85  # matches OpenAI's low-detail image base cost
 AUDIO_TOKEN_ESTIMATE = 200  # coarse placeholder; precise counts come from upstream
 VIDEO_TOKEN_ESTIMATE = 1000  # coarse placeholder; real cost scales with frames/fps upstream
 
+#: The content block types that hold an image.
+_IMAGE_BLOCK_TYPES = ("image_url", "image", "input_image")
+
 
 def _collect_block(block: Any, texts: list[str]) -> int:
     """Collect one content block's text into *texts*; return its flat token count.
@@ -234,7 +243,7 @@ def _collect_block(block: Any, texts: list[str]) -> int:
         if isinstance(text, str):
             texts.append(text)
         return 0
-    if block_type in ("image_url", "image", "input_image"):
+    if block_type in _IMAGE_BLOCK_TYPES:
         return IMAGE_TOKEN_ESTIMATE
     if block_type in ("input_audio", "audio"):
         return AUDIO_TOKEN_ESTIMATE
@@ -442,6 +451,99 @@ def estimate_prompt_tokens_bounded(
     fixed, texts = _prompt_token_parts(messages)
     texts.extend(extra_texts)
     return fixed + estimate_texts_tokens_bounded(texts, max_chars=max_chars)
+
+
+#: How far the prompt estimate is trusted to fall short when the gateway picks
+#: the output limit of a request that set none (:func:`default_output_limit`):
+#: the estimate counts with ``cl100k_base``, the upstream with the model's own
+#: tokenizer. The headroom the routing layer's context check allows too
+#: (``routing.model_selection.constraints.PROMPT_ESTIMATE_HEADROOM``).
+DEFAULT_OUTPUT_PROMPT_HEADROOM = 1.25
+#: Tokens a chat template may add around the messages and tool definitions --
+#: role markers, a default system prompt, tool-calling instructions -- beyond
+#: the few a message the estimate allows.
+DEFAULT_OUTPUT_TEMPLATE_TOKENS = 1_024
+#: Tokens one image may take in the window. The estimate counts an image at
+#: :data:`IMAGE_TOKEN_ESTIMATE`; a vision encoder sizes it by its resolution,
+#: and a large image takes over ten thousand.
+DEFAULT_OUTPUT_IMAGE_TOKENS = 16_384
+
+
+def _prompt_bound(messages: list[dict[str, Any]], tools: Any) -> int | None:
+    """The most tokens the prompt may take upstream; None when that cannot be told.
+
+    The bounded estimate of its text -- the messages' content, the tool calls
+    and reasoning they carry, and the tool definitions -- times
+    :data:`DEFAULT_OUTPUT_PROMPT_HEADROOM`, plus
+    :data:`DEFAULT_OUTPUT_TEMPLATE_TOKENS`, plus
+    :data:`DEFAULT_OUTPUT_IMAGE_TOKENS` for each image. None for a prompt with
+    audio, video or any other block whose size depends on what the gateway does
+    not read.
+    """
+    images = 0
+    extra_texts: list[str] = [json.dumps(tools)] if tools else []
+    for message in messages:
+        content = message.get("content")
+        blocks = content if isinstance(content, list) else [content]
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type == "text" or (block_type is None and "text" in block):
+                continue
+            if block_type not in _IMAGE_BLOCK_TYPES:
+                return None
+            images += 1
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            extra_texts.append(json.dumps(tool_calls))
+        for key in ("reasoning_content", "reasoning"):
+            reasoning = message.get(key)
+            if isinstance(reasoning, str) and reasoning:
+                extra_texts.append(reasoning)
+    estimate = estimate_prompt_tokens_bounded(messages, extra_texts=tuple(extra_texts))
+    return (
+        math.ceil(estimate * DEFAULT_OUTPUT_PROMPT_HEADROOM)
+        + DEFAULT_OUTPUT_TEMPLATE_TOKENS
+        + images * DEFAULT_OUTPUT_IMAGE_TOKENS
+    )
+
+
+def default_output_limit(
+    messages: list[dict[str, Any]],
+    *,
+    tools: Any = None,
+    context_length: Any,
+    max_output_length: Any,
+) -> int:
+    """The output limit to send with a chat request that set none; 0 to send none.
+
+    *max_output_length*, the route's, when the prompt leaves room for all of it
+    in *context_length*, the route's window. An OpenAI-compatible engine (vLLM,
+    SGLang) refuses a request whose prompt and ``max_tokens`` together exceed
+    its window, and without ``max_tokens`` generates until the window is full:
+    so the limit is sent only where it cannot turn a request the engine takes
+    into one it refuses. The prompt is sized from above (:func:`_prompt_bound`).
+
+    0 for a prompt too long for the whole limit, rather than a smaller one: the
+    upstream then stops where the window ends, at most about the limit plus the
+    margin the prompt was sized with, whereas a smaller limit computed from an
+    estimate could still be refused, or cut short an answer the window has room
+    for. 0 as well for a prompt whose size cannot be told, and when either
+    count is unknown or 0, as an embedding model's output limit is. Never raises.
+    """
+    limit = token_limit(max_output_length)
+    window = token_limit(context_length)
+    if not limit or not window:
+        return 0
+    try:
+        prompt = _prompt_bound(messages, tools)
+    except Exception:
+        # A body this cannot read is sent as it was before: without a limit.
+        return 0
+    if prompt is None or prompt + limit > window:
+        return 0
+    return limit
 
 
 #: One small pool for tokenizing off the event loop. tiktoken releases the GIL

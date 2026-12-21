@@ -53,6 +53,7 @@ export interface Branding {
   statusUrl: string;
   githubUrl: string;
   navLinks: NavLink[];
+  footerLinks: NavLink[];
   commitUrlBase: string;
   contactEmail: string;
   // Published API base for copy-paste examples; '' when the deployment
@@ -102,6 +103,7 @@ export const branding: Branding = {
   // Extra header links are distribution identity by definition, so the
   // neutral console ships none and only the runtime document adds any.
   navLinks: [],
+  footerLinks: [],
   commitUrlBase: `${githubUrl}/commit`,
   contactEmail: '',
 

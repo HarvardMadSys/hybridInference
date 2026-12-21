@@ -332,6 +332,10 @@ class BatchScheduler:
         # round after round.
         self._owner_scope_caps: dict[str, int] = {}
         self._owner_slot_held: dict[str, float] = {}
+        # When each owner was last refused a slot of their project, for the
+        # console, until one is granted: the hold above lasts only until the
+        # next claim tries again (see _project_refused).
+        self._owner_slot_refused: dict[str, float] = {}
         self._failure_streak: Counter[str] = Counter()
         self._cooldown_until: dict[str, float] = {}
         # Why each model in _cooldown_until is held: "failures" (failed
@@ -420,10 +424,27 @@ class BatchScheduler:
         (``BatchStore.health``). What only a worker knows is here: a model it
         gives no new claims for a while, after ``cooldown_failures`` retryable
         failures in a row (``failures``) or because the model's upstream queued
-        it for capacity (``queued``), and each model's current failure streak.
-        Times are epoch seconds.
+        it for capacity (``queued``), the models it is ``probing`` after such a
+        wait (one item at a time until one succeeds), and each model's current
+        failure streak. Times are epoch seconds. ``owner_holds`` are the
+        owners whose items it claims none of now, and why (``_owner_hold``).
         """
         now = self._clock()
+        cfg = batch_config()
+        owner_holds = []
+        for owner in dict.fromkeys(
+            [
+                *self._owner_roles,
+                *self._owner_scope_caps,
+                *self._owner_held,
+                *self._owner_probing,
+                *self._owner_slot_refused,
+            ]
+        ):
+            hold = self._owner_hold(owner, cfg, now)
+            if hold is not None:
+                owner_holds.append(hold)
+        owner_holds.sort(key=lambda hold: hold["user_id"])
         offset = time.time() - now
         holds = [
             {
@@ -447,9 +468,11 @@ class BatchScheduler:
             "models_running": dict(sorted(self._running.items())),
             "model_holds": holds,
             "models_waiting_for_capacity": waiting,
+            "probing": sorted(self._queued_probing),
             "failure_streaks": dict(sorted(self._failure_streak.items())),
             "cooldown_failures": self._timings.cooldown_failures,
             "owners_held": sum(1 for until in self._owner_held.values() if until > now),
+            "owner_holds": owner_holds,
             "shared_load_unavailable": self._shared_unavailable,
         }
 
@@ -985,6 +1008,37 @@ class BatchScheduler:
             cap = limits.get("free", 0)
         return cap if cap > 0 else None
 
+    def _owner_hold(self, owner: str, cfg: BatchConfig, now: float) -> dict[str, Any] | None:
+        """Why this process claims none of the owner's items now, for the console; None if it may.
+
+        ``reason`` is ``plan`` or ``project`` when as many of their items run
+        here as their role's quota or their project's cap allows (``limit``,
+        the smaller of the two), ``spend`` while what their items in flight may
+        still cost holds them (``_refused_spend``), and ``project_busy`` when
+        no slot of their project was free at their last try (their interactive
+        requests and other members share it; ``limit`` is its cap). With
+        ``running``, their items running here.
+        """
+        running = self._owner_running[owner]
+        role_cap = self._owner_cap(owner, cfg)
+        project_cap = self._owner_scope_caps.get(owner)
+        caps = [
+            (cap, why)
+            for cap, why in ((role_cap, "plan"), (project_cap, "project"))
+            if cap is not None
+        ]
+        reason: str | None = None
+        limit: int | None = None
+        if caps and running >= min(caps)[0]:
+            limit, reason = min(caps)
+        elif self._owner_held.get(owner, 0) > now or (owner in self._owner_probing and running):
+            reason = "spend"
+        elif self._project_refused(owner, now):
+            reason, limit = "project_busy", project_cap
+        if reason is None:
+            return None
+        return {"user_id": owner, "reason": reason, "running": running, "limit": limit}
+
     def _owner_rooms(self, cfg: BatchConfig) -> dict[str, int]:
         """How many more items of each known owner this process can run now.
 
@@ -1017,7 +1071,23 @@ class BatchScheduler:
         now = self._clock()
         for owner in [o for o, until in self._owner_slot_held.items() if until <= now]:
             del self._owner_slot_held[owner]
+        for owner in [o for o in self._owner_slot_refused if not self._project_refused(o, now)]:
+            del self._owner_slot_refused[owner]
         return list(self._owner_slot_held)
+
+    def _project_refused(self, owner: str, now: float) -> bool:
+        """Whether the owner's project refused them a slot within two retries of now.
+
+        A refused item is tried again after ``slot_retry_seconds``, at the
+        next round at the latest ``idle_poll_seconds`` on: refused again, the
+        time moves on; granted, the refusal is dropped. One try may come late
+        (a round busy with other work); past two, nothing of theirs is being
+        tried (their batch ended, or their model is full), and the old refusal
+        says nothing of why their items wait.
+        """
+        refused = self._owner_slot_refused.get(owner)
+        window = 2 * (self._timings.slot_retry_seconds + self._timings.idle_poll_seconds)
+        return refused is not None and now - refused <= window
 
     def _held_owners(self) -> list[str]:
         """The owners held back here for a moment, moving those whose hold ended to probing."""
@@ -1046,6 +1116,7 @@ class BatchScheduler:
                 if not self._owner_running[stale]:
                     del self._owner_roles[stale]
                     self._owner_scope_caps.pop(stale, None)
+                    self._owner_slot_refused.pop(stale, None)
                     break
 
     def _results_full(self, batch_id: str, cfg: BatchConfig) -> bool:
@@ -1319,6 +1390,7 @@ class BatchScheduler:
             self._owner_slot_held[entry.user_id] = self._clock() + self._timings.slot_retry_seconds
             await self._defer_for_slot(entry)
             return
+        self._owner_slot_refused.pop(entry.user_id, None)
         reservation = None
         try:
             # Admitted against the owner's quotas and the key's budgets in one
@@ -1463,7 +1535,7 @@ class BatchScheduler:
         Estimated as an interactive request to its target's API is
         (:func:`~serving.servers.concurrency.request_cost_estimate`), from the
         body the attempt sends, JSON-encoded, and the model it is pinned to:
-        the output it allows is the field that API forwards and no other
+        the output it allows is read from the fields that API reads and no other
         (:data:`~serving.servers.concurrency.OUTPUT_LIMIT_FIELDS`, by the
         target's name). The flat minimum for a body that cannot be encoded.
         Reserved at the flat minimum alone, an owner's items that may each
@@ -1570,6 +1642,10 @@ class BatchScheduler:
                     )
                     if not granted:
                         give_back()
+                        # Their project's slots are all taken, interactive
+                        # requests and other members' included: the console
+                        # says so until one is granted (_owner_hold).
+                        self._owner_slot_refused[owner] = self._clock()
                         return None
                     acquired_scopes.append(slot)
         except BaseException:

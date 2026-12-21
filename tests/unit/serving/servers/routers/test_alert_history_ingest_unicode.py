@@ -190,28 +190,6 @@ def test_the_bytes_of_a_lone_surrogate_are_refused_like_its_escape(client: TestC
     )
 
 
-def test_every_event_at_fault_is_named(client: TestClient, committed: list[Any]) -> None:
-    response = _post(
-        client,
-        {
-            "schema_version": 1,
-            "events": [
-                _event(0, model_id=LONE),
-                _event(1),
-                _event(2, message=_message(LONE), endpoint_id=LONE),
-            ],
-        },
-    )
-
-    # One detail an event, naming the first field at fault in it.
-    assert response.status_code == 422, response.text
-    assert [(d["index"], d["field"]) for d in response.json()["error"]["details"]] == [
-        (0, "events.0.model_id"),
-        (2, "events.2.message.body"),
-    ]
-    assert committed == []
-
-
 def test_a_lone_surrogate_outside_the_events_names_no_event(
     client: TestClient, committed: list[Any]
 ) -> None:

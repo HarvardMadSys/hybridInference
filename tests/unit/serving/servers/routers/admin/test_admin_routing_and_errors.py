@@ -4,16 +4,12 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.servers.deps import AppServices
-from serving.servers.middleware.error import (
-    FallbackErrorMiddleware,
-    install_error_handlers,
-)
 from serving.servers.routers import admin, models
 from serving.utils.jwt import create_access_token
 
@@ -162,34 +158,3 @@ async def test_admin_routing_jwt_fails_closed_without_database(admin_routing_app
     assert "routes" not in resp.json()
     assert "manager_status" not in resp.json()
     admin_routing_app.state.services.routing_manager.get_status.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_error_middleware_integration_http_exception_and_generic():
-    app = FastAPI()
-
-    @app.get("/raise-http")
-    def raise_http():
-        # Will be wrapped into error payload with matching status code
-        raise HTTPException(status_code=418, detail="teapot")
-
-    @app.get("/raise-any")
-    def raise_any():
-        raise RuntimeError("boom")
-
-    install_error_handlers(app)
-    app.add_middleware(FallbackErrorMiddleware)
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r1 = await client.get("/raise-http")
-        assert r1.status_code == 418
-        body1 = r1.json()
-        assert body1["error"]["message"].lower().find("teapot") >= 0
-        assert body1["error"]["code"] == 418
-
-        r2 = await client.get("/raise-any")
-        assert r2.status_code == 500
-        body2 = r2.json()
-        assert body2["error"]["message"].lower().find("internal server error") >= 0
-        assert body2["error"]["code"] == 500

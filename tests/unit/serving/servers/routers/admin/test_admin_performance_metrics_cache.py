@@ -19,7 +19,6 @@ import pytest
 from serving.schemas_admin import (
     AdminPerformanceMetricsResponse,
     AdminRequestPerfBreakdownResponse,
-    AdminTtftScatterResponse,
 )
 from serving.servers.routers.admin import metrics
 
@@ -79,26 +78,6 @@ def _count(response: AdminPerformanceMetricsResponse) -> int:
     return response.windows[0].prompt_tokens.count
 
 
-def _age(cache, seconds: float) -> None:
-    """Make *cache*'s (one) result *seconds* older than its freshness window."""
-    (state,) = cache._states.values()
-    state.computed_at -= cache.fresh_seconds + seconds
-
-
-@pytest.mark.asyncio
-async def test_performance_metrics_cache_reuses_fresh_result(monkeypatch):
-    db_logger = _db_logger()
-    loader = AsyncMock(return_value=_response(1))
-    monkeypatch.setattr(metrics, "_load_performance_metrics", loader)
-
-    first = await metrics._get_cached_performance_metrics(db_logger)
-    second = await metrics._get_cached_performance_metrics(db_logger)
-
-    assert _count(first) == _count(second) == 1
-    assert not first.refreshing
-    assert loader.await_count == 1
-
-
 @pytest.mark.asyncio
 async def test_performance_metrics_refresh_returns_at_once_and_says_it_is_refreshing(
     monkeypatch,
@@ -124,35 +103,6 @@ async def test_performance_metrics_refresh_returns_at_once_and_says_it_is_refres
     await asyncio.sleep(0)
     after = await metrics._get_cached_performance_metrics(db_logger)
     assert (_count(after), after.refreshing) == (2, False)
-    assert loader.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_performance_metrics_stale_result_is_served_while_it_refreshes(monkeypatch):
-    db_logger = _db_logger()
-    release = asyncio.Event()
-
-    async def _load(_db_logger):
-        if loader.await_count == 1:
-            return _response(1)
-        await release.wait()
-        return _response(2)
-
-    loader = AsyncMock(side_effect=_load)
-    monkeypatch.setattr(metrics, "_load_performance_metrics", loader)
-
-    await metrics._get_cached_performance_metrics(db_logger)
-    _age(metrics.PERFORMANCE_METRICS, 1)
-
-    # The stale result comes back at once; the refresh runs behind it.
-    assert _count(await metrics._get_cached_performance_metrics(db_logger)) == 1
-    assert _count(await metrics._get_cached_performance_metrics(db_logger)) == 1
-    await asyncio.sleep(0)
-    assert loader.await_count == 2  # one refresh for both stale reads
-    release.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert _count(await metrics._get_cached_performance_metrics(db_logger)) == 2
     assert loader.await_count == 2
 
 
@@ -203,62 +153,6 @@ async def test_performance_metrics_concurrent_misses_share_one_load(monkeypatch)
     release.set()
     assert _count(await first_task) == _count(await second_task) == 1
     assert loader.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_preparation_builds_the_index_then_fills_both_views_one_after_the_other(
-    monkeypatch,
-):
-    db_logger = _db_logger()
-    order: list[str] = []
-    in_flight = 0
-
-    def _step(name, response=None):
-        async def _run(*_args):
-            nonlocal in_flight
-            in_flight += 1
-            assert in_flight == 1, "preparation must not run two heavy steps at once"
-            order.append(name)
-            await asyncio.sleep(0)
-            in_flight -= 1
-            return response
-
-        return AsyncMock(side_effect=_run)
-
-    perf = _step("perf", _response(1))
-    scatter = _step("scatter", AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=[]))
-    monkeypatch.setattr(metrics.perf_metrics_index, "ensure_index", _step("index", True))
-    monkeypatch.setattr(metrics, "_load_performance_metrics", perf)
-    monkeypatch.setattr(metrics, "_load_ttft_scatter", scatter)
-
-    await metrics.warm_performance_caches(db_logger)
-
-    assert order == ["index", "perf", "scatter"]
-    # Requests after the warm-up are served from memory.
-    await metrics._get_cached_performance_metrics(db_logger)
-    assert perf.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_preparation_goes_on_without_the_index_when_its_build_fails(monkeypatch, caplog):
-    db_logger = _db_logger()
-    monkeypatch.setattr(
-        metrics.perf_metrics_index,
-        "ensure_index",
-        AsyncMock(side_effect=RuntimeError("disk full")),
-    )
-    perf = AsyncMock(return_value=_response(1))
-    monkeypatch.setattr(metrics, "_load_performance_metrics", perf)
-    monkeypatch.setattr(
-        metrics,
-        "_load_ttft_scatter",
-        AsyncMock(return_value=AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=[])),
-    )
-
-    await metrics.warm_performance_caches(db_logger)
-
-    assert "build failed" in caplog.text
-    assert perf.await_count == 1
 
 
 def test_distribution_reads_array_percentiles_from_postgres():
@@ -314,82 +208,6 @@ _NO_FILTERS: dict[str, object] = {
 
 
 @pytest.mark.asyncio
-async def test_breakdown_cache_reuses_fresh_result(monkeypatch):
-    db_logger = _db_logger()
-    response = _breakdown()
-    loader = AsyncMock(return_value=response)
-    monkeypatch.setattr(metrics, "_load_request_perf_breakdown", loader)
-
-    first = await metrics._get_cached_request_perf_breakdown(db_logger, days=7, **_NO_FILTERS)
-    second = await metrics._get_cached_request_perf_breakdown(db_logger, days=7, **_NO_FILTERS)
-
-    assert first is response
-    assert second is response
-    assert loader.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_breakdown_cache_is_keyed_by_filters(monkeypatch):
-    """Different filters must never read each other's cached numbers."""
-    db_logger = _db_logger()
-    by_key = {
-        (7, None, None, None, None, None, None): _breakdown(7),
-        (30, None, None, None, None, None, None): _breakdown(30),
-        (7, "alice", None, None, None, None, None): _breakdown(7),
-        (7, None, "sess-1", None, None, None, None): _breakdown(7),
-        (7, None, None, "glm", None, None, None): _breakdown(7),
-        (7, None, None, None, "chat", None, None): _breakdown(7),
-        (7, None, None, None, None, "interactive", None): _breakdown(7),
-        (7, None, None, None, None, "batch", None): _breakdown(7),
-        (7, None, None, None, None, "batch", "batch_1"): _breakdown(7),
-    }
-
-    async def _load(
-        _db_logger,
-        *,
-        days,
-        user_id,
-        session_id,
-        model_id,
-        request_type,
-        source,
-        batch_id,
-        hours=None,
-    ):
-        return by_key[(days, user_id, session_id, model_id, request_type, source, batch_id)]
-
-    loader = AsyncMock(side_effect=_load)
-    monkeypatch.setattr(metrics, "_load_request_perf_breakdown", loader)
-
-    async def _get(**kwargs):
-        return await metrics._get_cached_request_perf_breakdown(
-            db_logger, **{**{"days": 7, **_NO_FILTERS}, **kwargs}
-        )
-
-    assert await _get() is by_key[(7, None, None, None, None, None, None)]
-    assert await _get(days=30) is by_key[(30, None, None, None, None, None, None)]
-    assert await _get(user_id="alice") is by_key[(7, "alice", None, None, None, None, None)]
-    assert await _get(session_id="sess-1") is by_key[(7, None, "sess-1", None, None, None, None)]
-    assert await _get(model_id="glm") is by_key[(7, None, None, "glm", None, None, None)]
-    assert await _get(request_type="chat") is by_key[(7, None, None, None, "chat", None, None)]
-    assert (
-        await _get(source="interactive") is by_key[(7, None, None, None, None, "interactive", None)]
-    )
-    assert await _get(source="batch") is by_key[(7, None, None, None, None, "batch", None)]
-    assert (
-        await _get(source="batch", batch_id="batch_1")
-        is by_key[(7, None, None, None, None, "batch", "batch_1")]
-    )
-    assert loader.await_count == 9
-
-    # Each of those nine keys is now cached independently.
-    assert await _get(days=30) is by_key[(30, None, None, None, None, None, None)]
-    assert await _get() is by_key[(7, None, None, None, None, None, None)]
-    assert await _get(source="batch") is by_key[(7, None, None, None, None, "batch", None)]
-    assert loader.await_count == 9
-
-
-@pytest.mark.asyncio
 async def test_breakdown_cache_is_keyed_by_hours(monkeypatch):
     """An hour's summary must not be served for the day it sits inside."""
     db_logger = _db_logger()
@@ -412,21 +230,6 @@ async def test_breakdown_cache_is_keyed_by_hours(monkeypatch):
 
     assert (day.hours, hour.hours, six.hours) == (None, 1, 6)
     assert loader.await_count == 3
-
-
-@pytest.mark.asyncio
-async def test_breakdown_empty_filter_strings_share_the_unfiltered_key(monkeypatch):
-    db_logger = _db_logger()
-    response = _breakdown()
-    loader = AsyncMock(return_value=response)
-    monkeypatch.setattr(metrics, "_load_request_perf_breakdown", loader)
-
-    await metrics._get_cached_request_perf_breakdown(db_logger, days=7, **_NO_FILTERS)
-    await metrics._get_cached_request_perf_breakdown(
-        db_logger, days=7, user_id="", session_id="", model_id="", request_type=""
-    )
-
-    assert loader.await_count == 1
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyl
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
+import { relTime } from '@/lib/utils/formatTime';
 
 import {
   canMarkSecret,
@@ -65,20 +66,7 @@ function configBadges(entry: ConfigEntry): Array<{ label: string; tone: BadgeTon
 }
 
 function relativeTime(iso: string): string {
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return '';
-  const minutes = Math.floor((Date.now() - then) / 60_000);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d ago`;
-  return new Date(iso).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
+  return relTime(iso, { emptyLabel: '', invalidLabel: '', includeYear: true });
 }
 
 const INPUT_CLASS = TEXT_FIELD;

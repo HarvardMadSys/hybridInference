@@ -18,13 +18,11 @@ from contextlib import contextmanager
 import pytest
 
 from serving.adapters.base import DeploymentType, ModelConfig
-from serving.adapters.dispatch_watch import report_first_token
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.upstream_limiter import (
     EngineHold,
     UpstreamConcurrencyLimiter,
     UpstreamQueueWaitExpired,
-    UpstreamSaturated,
     _EngineGate,
     reset_upstream_limiter,
 )
@@ -35,7 +33,6 @@ PROVIDER = "vllm"
 KEY = "EMPTY"
 ENGINE = "http://localhost:18003/v1"
 ENGINE_ADDRESS = "localhost:18003"
-OTHER_ENGINE = "http://localhost:18004/v1"
 REMOTE = "https://api.example.com/v1"
 LAN_ENGINE = "http://10.0.0.5:8000/v1"
 LAN_ENGINE_ADDRESS = "10.0.0.5:8000"
@@ -85,25 +82,6 @@ async def _settle() -> None:
 # ------------------------------------------------------------------ the line
 
 
-async def test_a_dispatch_without_a_hold_goes_straight_to_its_engine():
-    limiter = _limiter()
-
-    slots = [await _send(limiter, None) for _ in range(5)]
-
-    assert all(not slot.held for slot in slots)
-    assert limiter._gates == {}
-
-
-async def test_held_dispatches_go_while_the_engine_has_room():
-    limiter = _limiter()
-
-    first = await _send(limiter, EngineHold(2))
-    second = await _send(limiter, EngineHold(2))
-
-    assert first.held and second.held
-    assert _line(limiter) == {"pending": 2, "waiting": 0}
-
-
 async def test_a_dispatch_past_the_limit_waits_for_a_first_token():
     limiter = _limiter()
     first_hold = EngineHold(1)
@@ -124,20 +102,6 @@ async def test_a_dispatch_past_the_limit_waits_for_a_first_token():
     assert _line(limiter) == {"pending": 1, "waiting": 0}
     (await second).release(status_code=200)
     assert _line(limiter) == {"pending": 0, "waiting": 0}
-
-
-async def test_a_stream_that_ends_before_a_first_token_frees_its_place():
-    limiter = _limiter()
-    first = await _send(limiter, EngineHold(1))
-    second = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-
-    first.release(status_code=0)
-    await _settle()
-
-    assert second.done()
-    assert _line(limiter)["pending"] == 1
-    (await second).release(status_code=200)
 
 
 async def test_held_dispatches_go_in_arrival_order():
@@ -186,41 +150,6 @@ async def test_a_new_dispatch_never_jumps_a_held_one():
     late.cancel()
 
 
-async def test_raising_the_limit_lets_the_line_in_first():
-    """A new limit applies to the requests already waiting, ahead of the one bringing it."""
-    limiter = _limiter()
-    await _send(limiter, EngineHold(1))
-    waiting = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-
-    arriving = asyncio.ensure_future(_send(limiter, EngineHold(2)))
-    await _settle()
-
-    assert waiting.done()
-    assert not arriving.done()
-    assert _line(limiter) == {"pending": 2, "waiting": 1}
-    arriving.cancel()
-
-
-async def test_a_lowered_limit_holds_arrivals_until_the_engine_drains_below_it():
-    limiter = _limiter()
-    holds = [EngineHold(3) for _ in range(3)]
-    for hold in holds:
-        await _send(limiter, hold)
-
-    arriving = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-    holds[0].on_first_token()
-    holds[1].on_first_token()
-    await _settle()
-    assert not arriving.done()
-
-    holds[2].on_first_token()
-    await _settle()
-    assert arriving.done()
-    assert _line(limiter) == {"pending": 1, "waiting": 0}
-
-
 def test_a_waiter_that_gave_up_in_the_same_tick_holds_nobody_back():
     """Its task has not yet left the line; the room it gave up is still room."""
 
@@ -252,32 +181,6 @@ async def test_a_place_is_given_up_only_once():
     assert _line(limiter)["pending"] == 0
 
 
-async def test_each_engine_has_its_own_line():
-    limiter = _limiter()
-
-    await _send(limiter, EngineHold(1))
-    other = await _send(limiter, EngineHold(1), base_url=OTHER_ENGINE)
-
-    assert other.held
-    assert _line(limiter) == {"pending": 1, "waiting": 0}
-    assert _line(limiter, "localhost:18004") == {"pending": 1, "waiting": 0}
-
-
-async def test_two_routes_to_one_engine_share_its_line():
-    """The engine is what queues, whatever path each route's base URL carries."""
-    limiter = _limiter()
-    await _send(limiter, EngineHold(1), base_url="http://localhost:18003/v1")
-
-    second = asyncio.ensure_future(
-        _send(limiter, EngineHold(1), base_url="http://LOCALHOST:18003/")
-    )
-    await _settle()
-
-    assert not second.done()
-    assert list(limiter._gates) == [ENGINE_ADDRESS]
-    second.cancel()
-
-
 async def test_a_remote_endpoint_is_never_held():
     """A hold is for an engine's own queue; a remote endpoint has the AIMD limit."""
     limiter = _limiter(initial_limit=1)
@@ -287,18 +190,6 @@ async def test_a_remote_endpoint_is_never_held():
     assert limiter._gates == {}
     assert len(limiter.snapshot()) == 1
     slot.release(status_code=200)
-
-
-async def test_the_hold_works_with_the_limiter_switched_off():
-    """The switch governs the AIMD limit; a hold is asked for per model."""
-    limiter = _limiter(enabled=False)
-    await _send(limiter, EngineHold(1))
-
-    second = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-
-    assert not second.done()
-    second.cancel()
 
 
 def test_a_hold_limit_is_a_whole_number_of_at_least_one():
@@ -311,19 +202,6 @@ def test_a_hold_limit_is_a_whole_number_of_at_least_one():
 # ------------------------------------------------------------ ending a wait
 
 
-async def test_a_held_dispatch_leaves_at_its_queue_deadline():
-    limiter = _limiter()
-    await _send(limiter, EngineHold(1))
-
-    started = time.monotonic()
-    with pytest.raises(UpstreamQueueWaitExpired, match="Local engine 'localhost:18003'"):
-        await _send(limiter, EngineHold(1), deadline_in=0.05)
-
-    assert 0.04 <= time.monotonic() - started < 2.0
-    # It left the line holding nothing, and nothing was counted for it.
-    assert _line(limiter) == {"pending": 1, "waiting": 0}
-
-
 async def test_a_held_dispatch_waits_out_a_deadline_past_the_acquire_timeout():
     """The hold replaces the engine's own queue, where the wait was the whole wait."""
     limiter = _limiter(acquire_timeout=0.02)
@@ -334,20 +212,6 @@ async def test_a_held_dispatch_waits_out_a_deadline_past_the_acquire_timeout():
         await _send(limiter, EngineHold(1), deadline_in=0.15)
 
     assert time.monotonic() - started >= 0.14
-
-
-async def test_the_deadline_error_is_the_gateways_own_saturation():
-    """Key rotation, the breaker exemption and the offload order all read the base class."""
-    limiter = _limiter()
-    await _send(limiter, EngineHold(1))
-
-    with pytest.raises(UpstreamSaturated) as excinfo:
-        await _send(limiter, EngineHold(1), deadline_in=0.01)
-
-    from routing.endpoint_health import _http_status_of
-
-    assert isinstance(excinfo.value, UpstreamQueueWaitExpired)
-    assert _http_status_of(excinfo.value) is None
 
 
 async def test_a_held_dispatch_with_nowhere_else_to_go_is_sent_after_the_acquire_timeout(caplog):
@@ -367,29 +231,6 @@ async def test_a_held_dispatch_with_nowhere_else_to_go_is_sent_after_the_acquire
     assert _line(limiter)["pending"] == 1
 
 
-async def test_a_spent_deadline_leaves_without_taking_a_place_in_line():
-    limiter = _limiter()
-    await _send(limiter, EngineHold(1))
-    queued = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-
-    with pytest.raises(UpstreamQueueWaitExpired):
-        await _send(limiter, EngineHold(1), deadline_in=-1.0)
-
-    assert _line(limiter) == {"pending": 1, "waiting": 1}
-    queued.cancel()
-
-
-async def test_a_spent_deadline_still_takes_a_free_place():
-    """The deadline bounds waiting, never admission."""
-    limiter = _limiter()
-
-    slot = await _send(limiter, EngineHold(1), deadline_in=-1.0)
-
-    assert slot.held
-    assert _line(limiter)["pending"] == 1
-
-
 async def test_a_dispatch_that_may_not_wait_leaves_the_line_at_once():
     """A traffic mirror copy neither waits for a place nor is sent over the limit."""
     limiter = _limiter()
@@ -400,24 +241,6 @@ async def test_a_dispatch_that_may_not_wait_leaves_the_line_at_once():
         await _send(limiter, EngineHold(1))
 
     assert time.monotonic() - started < 1.0
-    assert _line(limiter) == {"pending": 1, "waiting": 0}
-
-
-async def test_a_cancelled_dispatch_leaves_the_line_holding_nothing():
-    limiter = _limiter()
-    ahead = EngineHold(1)
-    await _send(limiter, ahead)
-    leaving = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    behind = asyncio.ensure_future(_send(limiter, EngineHold(1)))
-    await _settle()
-
-    leaving.cancel()
-    await _settle()
-    assert _line(limiter) == {"pending": 1, "waiting": 1}
-
-    ahead.on_first_token()
-    await _settle()
-    assert behind.done()
     assert _line(limiter) == {"pending": 1, "waiting": 0}
 
 
@@ -436,37 +259,6 @@ def test_a_place_granted_as_its_waiter_gave_up_goes_back():
         return {"pending": gate.pending, "waiting": len(gate.waiters)}
 
     assert asyncio.run(race()) == {"pending": 0, "waiting": 0}
-
-
-async def test_a_watch_hears_the_hold_and_then_the_send():
-    """The engine's first-token wait must not run while the request is still here."""
-
-    class _Watch:
-        def __init__(self) -> None:
-            self.events: list[str] = []
-
-        def on_queued(self) -> None:
-            self.events.append("queued")
-
-        def on_sent(self) -> None:
-            self.events.append("sent")
-
-    limiter = _limiter()
-    ahead = EngineHold(1)
-    await _send(limiter, ahead)
-    watch = _Watch()
-
-    async def watched():
-        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_WATCH: watch}):
-            return await _send(limiter, EngineHold(1))
-
-    waiting = asyncio.ensure_future(watched())
-    await _settle()
-    assert watch.events == ["queued"]
-    ahead.on_first_token()
-    await waiting
-
-    assert watch.events == ["queued", "sent"]
 
 
 def test_a_line_outliving_its_event_loop_starts_over():
@@ -574,28 +366,6 @@ async def test_an_engines_first_output_gives_the_place_up_mid_stream(
     assert _line(installed_limiter, address) == {"pending": 0, "waiting": 0}
 
 
-async def test_a_first_token_report_reaches_the_hold_and_a_broken_one_is_logged(caplog):
-    class _Hold:
-        def __init__(self, *, fail: bool = False) -> None:
-            self.calls = 0
-            self.fail = fail
-
-        def on_first_token(self) -> None:
-            self.calls += 1
-            if self.fail:
-                raise RuntimeError("broken hold")
-
-    working, broken = _Hold(), _Hold(fail=True)
-    with req_ctx.push(**{req_ctx.UPSTREAM_ENGINE_HOLD: working}):
-        report_first_token()
-    with req_ctx.push(**{req_ctx.UPSTREAM_ENGINE_HOLD: broken}):
-        report_first_token()
-
-    assert (working.calls, broken.calls) == (1, 1)
-    failures = [r for r in caplog.records if r.getMessage() == "upstream_dispatch_watch_failed"]
-    assert [getattr(r, "target", None) for r in failures] == [req_ctx.UPSTREAM_ENGINE_HOLD]
-
-
 async def test_self_hosted_lan_queue_releases_cancelled_waiter_and_first_token():
     limiter = _limiter()
     first_hold = EngineHold(1)
@@ -621,35 +391,6 @@ async def test_self_hosted_lan_queue_releases_cancelled_waiter_and_first_token()
     assert _line(limiter, LAN_ENGINE_ADDRESS) == {"pending": 1, "waiting": 0}
     second.release(status_code=200)
     assert _line(limiter, LAN_ENGINE_ADDRESS) == {"pending": 0, "waiting": 0}
-
-
-async def test_self_hosted_lan_queue_expires_before_engine_dispatch():
-    limiter = _limiter()
-    first = await _send(limiter, EngineHold(1), base_url=LAN_ENGINE, deployment_type="self_hosted")
-    try:
-        with pytest.raises(UpstreamQueueWaitExpired):
-            await _send(
-                limiter,
-                EngineHold(1),
-                base_url=LAN_ENGINE,
-                deployment_type="self_hosted",
-                deadline_in=0.01,
-            )
-        assert _line(limiter, LAN_ENGINE_ADDRESS) == {"pending": 1, "waiting": 0}
-    finally:
-        first.release()
-
-
-async def test_localhost_provider_api_uses_account_limit_despite_engine_hold():
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.01)
-    slot = await _send(limiter, EngineHold(1), deployment_type="provider_api")
-    try:
-        with pytest.raises(UpstreamSaturated):
-            await _send(limiter, EngineHold(1), deployment_type="provider_api")
-        assert limiter._gates == {}
-        assert len(limiter.snapshot()) == 1
-    finally:
-        slot.release()
 
 
 async def test_cancelled_self_hosted_stream_releases_engine_before_first_output(

@@ -56,8 +56,8 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import _key_pool_provider_label, completion_timeout_s
-from .upstream_limiter import UpstreamSlot, upstream_slot
+from .openai_compat import completion_timeout_s
+from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 logger = get_logger(__name__)
 
@@ -893,21 +893,8 @@ class AnthropicAdapter(BaseAdapter):
         return headers
 
     def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
-        """Return a guard holding an outbound concurrency slot for the block.
-
-        This adapter is single-key (``config.api_key``), so the bucket is fixed
-        for the route. For a stream the guard must wrap the whole body
-        iteration, not just the response open — concurrency is generations in
-        flight. Entering it raises ``UpstreamSaturated`` when the provider
-        account's allowance is already full, which the router turns into a
-        fallback to another endpoint.
-        """
-        return upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        """Return an ``async with`` guard holding a single-key outbound slot."""
+        return single_key_upstream_slot(self.config)
 
     # ------------------------------------------------------------------
     # OpenAI-format northbound -> Anthropic upstream

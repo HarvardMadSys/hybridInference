@@ -981,7 +981,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         "MODEL_QUEUE_STATUS_URL",
         "providers",
         "Queue status address of an on-demand model host, as this backend reaches it "
-        "(for example an HPC on-demand proxy's /status). Admin -> Batches -> Model queue "
+        "(for example an HPC on-demand proxy's /status). Admin -> Batches -> Models "
         "shows the jobs it reports and the batch requests waiting for each model. Empty "
         "shows no queue.",
     ),

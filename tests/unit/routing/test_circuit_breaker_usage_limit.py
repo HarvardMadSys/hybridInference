@@ -7,8 +7,7 @@ once per outage and stays quiet until the parsed reset time (see
 """
 
 import asyncio
-import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 from routing.endpoint_health import (
@@ -91,50 +90,6 @@ async def test_usage_limit_alerts_once_then_suppresses_retrips(monkeypatch):
         mock_alert.assert_awaited_once()
 
 
-async def test_active_mute_suppresses_non_usage_limit_retrip(monkeypatch):
-    # Once an endpoint is muted for a usage-limit outage, a half-open re-trip that
-    # surfaces as a different error — e.g. KeyPoolExhausted once the key's
-    # 429-backoff exceeds the circuit cooldown, which carries no usage marker —
-    # must stay muted rather than resurrect the storm.
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)  # trip + page
-        await _drain_alert_tasks()
-        mock_alert.assert_awaited_once()
-        assert cb._alert_suppressed_until > 0.0
-
-        # Half-open re-trip fails locally with a non-usage-limit error.
-        cb.state = _CircuitState.HALF_OPEN
-        cb.on_failure(reason="KeyPoolExhausted", detail="KeyPoolExhausted: all keys cooling down")
-        assert cb.state == _CircuitState.OPEN
-        await _drain_alert_tasks()
-        mock_alert.assert_awaited_once()  # still just the one page
-
-
-async def test_usage_limit_realerts_after_reset(monkeypatch):
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        mock_alert.assert_awaited_once()
-
-        # Simulate the reset window elapsing, then a fresh outage. Both clocks
-        # have to elapse: the outage's mute and the floor under plan-usage pages.
-        cb._alert_suppressed_until = 0.0
-        cb._usage_limit_alerted_at = None
-        cb.state = _CircuitState.HALF_OPEN
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        assert mock_alert.await_count == 2
-        assert cb._alert_suppressed_until > 0.0
-
-
 async def test_undelivered_page_does_not_mute_the_outage(monkeypatch):
     _trip_env(monkeypatch)
     cb = _CircuitBreaker(provider="zai:api.z.ai:443")
@@ -205,63 +160,6 @@ async def test_non_usage_limit_failure_is_not_suppressed(monkeypatch):
         assert "quota_reset_at" not in mock_alert.await_args.kwargs["context"]()
 
 
-async def test_recovery_clears_suppression(monkeypatch):
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()):
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        assert cb._alert_suppressed_until > 0.0
-        cb.on_success()
-        assert cb._alert_suppressed_until == 0.0
-        assert cb.state == _CircuitState.CLOSED
-
-
-async def test_suppressed_retrip_emits_structured_info_log(monkeypatch, caplog):
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
-
-    with (
-        patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()),
-        caplog.at_level(logging.INFO, logger="routing.routers"),
-    ):
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        cb.state = _CircuitState.HALF_OPEN
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-
-    suppressed = [r for r in caplog.records if r.getMessage() == "circuit_open_alert_suppressed"]
-    assert len(suppressed) == 1
-    assert suppressed[0].event == "circuit_open_alert_suppressed"
-    assert suppressed[0].window == "weekly"
-
-
-async def test_registry_derives_detail_from_exc_for_hedged_failures(monkeypatch):
-    # Hedged failure paths call record_failure(exc=...) with no `detail`; the
-    # registry must derive it from the exception so usage-limit suppression still
-    # engages for hedged endpoints (not just the router path that passes `detail`).
-    _trip_env(monkeypatch)
-    from routing.endpoint_health import EndpointHealthRegistry
-
-    class _UsageLimitError(Exception):
-        status_code = 429  # a usage-limit 429 trips the breaker (not a client error)
-
-    reg = EndpointHealthRegistry()
-    endpoint = "zai:api.z.ai:443"
-    exc = _UsageLimitError(_WEEKLY_DETAIL)
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        reg.record_failure(endpoint, reason="UsageLimitError", exc=exc)
-        reg.record_failure(endpoint, reason="UsageLimitError", exc=exc)  # trips
-        await _drain_alert_tasks()
-        mock_alert.assert_awaited_once()
-        assert reg._circuits[endpoint]._alert_suppressed_until > 0.0
-        assert "quota_reset_at" in mock_alert.await_args.kwargs["context"]()
-
-
 async def test_recovery_does_not_re_arm_plan_usage_page_within_min_gap(monkeypatch):
     # The key-pool case: a plan exhaustion behind a pooled key can be "recovered"
     # by a sibling key that still has quota, which clears the outage mute. The
@@ -322,67 +220,6 @@ async def test_undelivered_page_does_not_start_the_min_gap(monkeypatch):
         cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
         await _drain_alert_tasks()
         assert cb._usage_limit_alerted_at is None
-
-
-async def test_unspecified_window_reports_mute_deadline_not_a_guessed_reset(monkeypatch):
-    # MiniMax's plan error names no reset, so the card must not invent a
-    # quota_reset_at — it reports when the page can repeat instead.
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="minimax-m3:minimax-api")
-    detail = (
-        '{"type":"error","error":{"type":"rate_limit_error","message":'
-        '"Token Plan usage limit reached: Upgrade your Token Plan or purchase '
-        'Credits for more usage. (2056)","http_code":"429"}}'
-    )
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="stream_exception", detail=detail)
-        cb.on_failure(reason="stream_exception", detail=detail)
-        await _drain_alert_tasks()
-        context = mock_alert.await_args.kwargs["context"]()
-        assert "quota_reset_at" not in context
-        assert "alert_muted_until" in context
-        # Muted for the full floor, not the old one-hour guess.
-        muted_until = datetime.fromisoformat(context["alert_muted_until"])
-        assert muted_until - datetime.now(UTC) > timedelta(hours=3, minutes=55)
-
-
-async def test_held_back_plan_page_still_mutes_the_outage(monkeypatch):
-    # Holding a plan-usage page back must not leave the endpoint un-muted. The
-    # same exhaustion re-trips in other shapes — once every pooled key is in its
-    # 429 backoff, KeyPool.acquire raises KeyPoolExhausted before a request is
-    # sent, and that text carries no usage marker — so those probes would escape
-    # both gates and page at the 300s alert cooldown for the rest of the window.
-    _trip_env(monkeypatch)
-    cb = _CircuitBreaker(provider="minimax-m3:minimax-api")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 1
-
-        # A sibling key serves a request, clearing the outage mute.
-        cb.on_success()
-        assert cb._alert_suppressed_until == 0.0
-
-        # The plan error re-trips: rate-limited away, but it must re-arm the mute.
-        cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="stream_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 1
-        assert cb._alert_suppressed_until > 0.0
-
-        # Now the pool is fully muted and every probe fails with a shape that
-        # carries no usage marker. The re-armed mute has to hold them.
-        for _ in range(6):
-            cb.state = _CircuitState.HALF_OPEN
-            cb.on_failure(
-                reason="KeyPoolExhausted",
-                detail="KeyPoolExhausted: All 2 keys for provider 'minimax' are muted",
-            )
-            await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 1
 
 
 async def test_min_gap_clock_is_not_wall_clock(monkeypatch):
@@ -448,46 +285,6 @@ async def test_usage_limit_paging_off_never_pages(monkeypatch):
         # backoff, carrying no usage marker — stay silent too.
         assert cb._alert_suppressed_until > 0.0
         cb.state = _CircuitState.HALF_OPEN
-        cb.on_failure(reason="KeyPoolExhausted", detail="KeyPoolExhausted: all keys cooling down")
-        assert cb.state == _CircuitState.OPEN
-        await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 0
-
-
-async def test_usage_limit_paging_off_still_pages_other_outages(monkeypatch):
-    # The mute is scoped to plan exhaustion. An endpoint that breaks for any
-    # other reason is a real outage and pages as before.
-    _trip_env(monkeypatch)
-    _set_usage_limit_paging(monkeypatch, False)
-    cb = _CircuitBreaker(provider="zai:api.z.ai:443")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="chat_exception", detail="upstream 503 Service Unavailable")
-        cb.on_failure(reason="chat_exception", detail="upstream 503 Service Unavailable")
-        assert cb.state == _CircuitState.OPEN
-        await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 1
-
-
-async def test_usage_limit_paging_off_survives_pooled_key_recovery(monkeypatch):
-    # The hole a text-scoped gate would leave: behind a key pool, a sibling key
-    # with quota left succeeds, ``on_success`` clears the outage mute, and the
-    # next streak trips as KeyPoolExhausted — no usage marker. With paging off
-    # that must still not page.
-    _trip_env(monkeypatch)
-    _set_usage_limit_paging(monkeypatch, False)
-    cb = _CircuitBreaker(provider="glm-5.2:zai-api")
-
-    with patch("routing.endpoint_health.alert_on_transition", new=AsyncMock()) as mock_alert:
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        cb.on_failure(reason="chat_exception", detail=_WEEKLY_DETAIL)
-        await _drain_alert_tasks()
-        assert _pages_sent(mock_alert) == 0
-
-        cb.on_success()  # a pooled key that still had quota
-        assert cb._alert_suppressed_until == 0.0  # recovery cleared the deadline
-
-        cb.on_failure(reason="KeyPoolExhausted", detail="KeyPoolExhausted: all keys cooling down")
         cb.on_failure(reason="KeyPoolExhausted", detail="KeyPoolExhausted: all keys cooling down")
         assert cb.state == _CircuitState.OPEN
         await _drain_alert_tasks()

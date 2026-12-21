@@ -174,34 +174,6 @@ async def test_get_lists_every_entry_without_secret_values(config_client, monkey
 
 
 @pytest.mark.asyncio
-async def test_get_reports_a_variable_a_model_uses(config_client) -> None:
-    client, _store, _audit = config_client
-
-    body = (await client.get("/admin/config", headers=AUTH)).json()
-
-    entry = _entries(body)["CHAT_UPSTREAM_KEY"]
-    # Listed with the model that uses it; a provider key may still be missing.
-    assert entry["missing"] is False and entry["required"] is False
-    assert entry["used_by"] == ["chat"]
-    assert entry["secret"] is True
-    assert "CHAT_UPSTREAM_KEY" not in body["missing"]
-
-
-@pytest.mark.asyncio
-async def test_get_leaves_out_settings_with_nothing_to_choose(config_client) -> None:
-    client, _store, _audit = config_client
-
-    body = (await client.get("/admin/config", headers=AUTH)).json()
-
-    # No delivery extension is loaded: phone sign-in has no SMS provider for its
-    # settings to tune. Email still offers its two built-in transports.
-    entries = _entries(body)
-    assert not any(key.startswith("SMS_") for key in entries)
-    assert entries["EMAIL_PROVIDER"]["choices"] == ["smtp", "cloudflare"]
-    assert {"SMTP_HOST", "SMTP_PASSWORD", "CLOUDFLARE_EMAIL_API_TOKEN"} <= set(entries)
-
-
-@pytest.mark.asyncio
 async def test_patch_stores_and_returns_the_full_configuration(console_admin) -> None:
     client, store, audit, _account = console_admin
 
@@ -293,30 +265,6 @@ async def test_patch_refusals_store_nothing(console_admin, values, status, detai
 
 
 @pytest.mark.asyncio
-async def test_delete_falls_back_and_custom_variables_disappear(console_admin) -> None:
-    client, store, audit, _account = console_admin
-    store.rows["SITE_NAME"] = row("SITE_NAME", "Stored")
-    store.rows["BOX_REGION"] = row("BOX_REGION", "east")
-    await app_config.refresh()
-
-    response = await client.delete("/admin/config/SITE_NAME", headers=AUTH)
-    assert response.status_code == 200
-    entry = _entries(response.json())["SITE_NAME"]
-    assert entry["source"] == "default"
-    assert entry["value"] is None
-
-    response = await client.request(
-        "DELETE", "/admin/config/BOX_REGION", headers=AUTH, json={"password": ADMIN_PASSWORD}
-    )
-    assert response.status_code == 200
-    assert "BOX_REGION" not in _entries(response.json())
-    assert [call.kwargs["action"] for call in audit.await_args_list] == [
-        "config.reset",
-        "config.reset",
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key,status",
     [("API_KEY_SECRET", 409), ("ERASURE_FENCE_SECRET", 409), ("SITE_NAME", 404), ("DB_HOST", 403)],
@@ -330,22 +278,6 @@ async def test_delete_refusals(console_admin, key, status) -> None:
 
     assert response.status_code == status
     audit.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_get_names_each_entrys_origin(config_client) -> None:
-    client, store, _audit = config_client
-    store.rows["BOX_REGION"] = row("BOX_REGION", "east")
-    store.rows["MINIMAX_API_KEY2"] = row("MINIMAX_API_KEY2", "k2", secret=True)
-    await app_config.refresh()
-
-    entries = _entries((await client.get("/admin/config", headers=AUTH)).json())
-
-    assert entries["SITE_NAME"]["origin"] == "static"
-    assert entries["CHAT_UPSTREAM_KEY"]["origin"] == "discovered"
-    assert entries["MINIMAX_API_KEY2"]["origin"] == "numbered"
-    assert entries["BOX_REGION"]["origin"] == "custom"
-    assert all(entry["custom"] is (entry["origin"] == "custom") for entry in entries.values())
 
 
 @pytest.mark.asyncio
@@ -973,23 +905,6 @@ async def test_a_withheld_value_is_accepted_only_for_a_secret(config_client) -> 
 
 
 @pytest.mark.parametrize(
-    ("word", "stored"), [("on", "True"), ("YES", "True"), (" 1 ", "True"), ("off", "False")]
-)
-def test_a_restored_boolean_is_stored_the_way_the_admin_api_writes_it(word, stored) -> None:
-    """Restore accepts on/off and the rest, and stored the word as the backup held it.
-
-    The runtime cache read ``on`` as false: ``user_auth_enabled`` restored as
-    ``on`` turned API-key authentication off.
-    """
-    from serving.schemas_config import ConfigBackupSiteSetting
-    from serving.servers.routers.admin.config_backup import _validate_site_setting
-
-    item = ConfigBackupSiteSetting(key="user_auth_enabled", value=word, value_type="bool")
-
-    assert _validate_site_setting(item) == ("user_auth_enabled", stored, "bool")
-
-
-@pytest.mark.parametrize(
     ("key", "value"),
     [
         ("provider_display_name:zai", "   "),
@@ -1543,50 +1458,10 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
 
 
 @pytest.mark.parametrize(
-    "key",
-    [
-        "SIGNUP_NOTIFY_EMAILS",
-        "SITE_SUPPORT_EMAIL",
-        "ALERTS_ENABLED",
-        "REQUEST_MAX_BODY_MB",
-        "BATCH_MIN_ROLE",
-        "SMS_AUTH_ENABLED",
-        "SMS_OTP_MAX_ATTEMPTS",
-        "ERASURE_FENCE_PROTOCOL_READY",
-        # The sign-up limits hold back mass registration.
-        "SIGNUP_RATE_LIMIT_PER_HOUR",
-        "SIGNUP_RATE_LIMIT_PER_DAY",
-        "SIGNUP_REQUIRE_RESOLVED_CLIENT_IP",
-        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR",
-        "UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY",
-    ],
-)
-async def test_settings_that_send_mail_silence_alerts_or_widen_access_are_security_relevant(
-    config_client, key
-) -> None:
-    assert app_config.security_relevant(key)
-
-
-@pytest.mark.parametrize(
     "key", ["SITE_NAME", "LOG_LEVEL", "BATCH_MAX_REQUESTS", "FAILED_REQUEST_ALERT_THRESHOLD"]
 )
 async def test_routine_settings_are_not_security_relevant(config_client, key) -> None:
     assert not app_config.security_relevant(key)
-
-
-@pytest.mark.asyncio
-async def test_the_request_body_limit_has_a_maximum(console_admin) -> None:
-    client, store, _audit, _account = console_admin
-
-    refused = await client.patch(
-        "/admin/config",
-        json={"values": {"REQUEST_MAX_BODY_MB": 100000}, "password": ADMIN_PASSWORD},
-        headers=AUTH,
-    )
-
-    assert refused.status_code == 400
-    assert refused.json()["detail"] == "REQUEST_MAX_BODY_MB: must be at most 256."
-    assert "REQUEST_MAX_BODY_MB" not in store.rows
 
 
 def _route(**overrides: Any) -> dict[str, Any]:

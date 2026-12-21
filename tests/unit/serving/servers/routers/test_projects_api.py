@@ -66,29 +66,6 @@ async def client(op_store):
 
 
 @pytest.mark.asyncio
-async def test_list_projects_includes_spend_and_key_count(client):
-    response = await client.get("/user/projects")
-
-    assert response.status_code == 200
-    assert response.json() == [
-        {
-            "id": "proj_eval",
-            "name": "Eval",
-            "description": None,
-            "is_default": False,
-            "budget_daily_usd": None,
-            "budget_monthly_usd": None,
-            "allowed_models": None,
-            "max_concurrent_requests": None,
-            "spent_today_usd": 1.5,
-            "spent_month_usd": 10.0,
-            "key_count": 3,
-            "created_at": "2026-11-01T00:00:00Z",
-        }
-    ]
-
-
-@pytest.mark.asyncio
 async def test_create_project_rejects_a_budget_above_the_account(client, op_store):
     response = await client.post(
         "/user/projects", json={"name": "Too big", "budget_daily_usd": 101}

@@ -1,24 +1,19 @@
 HybridInference
 ===============
 
-HybridInference is an open-source gateway for large language models. You give
-it your inference servers (vLLM, SGLang, Ollama or anything else that speaks the
-OpenAI API) and your hosted provider accounts, and it gives your users a single
-OpenAI-compatible API in front of all of them.
+HybridInference is an open-source gateway for large language models. It puts
+one OpenAI-compatible API in front of your inference servers (vLLM, SGLang,
+Ollama or anything else that speaks the OpenAI API) and your hosted provider
+accounts.
 
-Your users ask for a *model id*. The gateway decides which *endpoint* answers.
-Because one model id can have several routes behind it, the gateway can split
-traffic between them, move away from an endpoint that is struggling, and price
-and log every request, all while your users keep sending the same id.
+Users ask for a *model id*, and the gateway picks the *endpoint* that answers,
+so it can split traffic across routes, avoid a struggling endpoint, and price
+and log every request.
 
-These pages describe the gateway software, not any particular deployment of it.
-Which models a gateway offers, and how you get an account on it, is up to the
-people who run it.
+These pages cover the software, not any one deployment.
 
 Pick your guide
 ---------------
-
-The documentation is split by what you want to do.
 
 .. list-table::
    :header-rows: 1
@@ -27,18 +22,15 @@ The documentation is split by what you want to do.
    * - Guide
      - Read it if you
    * - :doc:`user/index`
-     - have an account on a HybridInference gateway and want to call it: send
-       requests, run batches, connect Claude Code or build an application on
-       top of it.
+     - have an account on a gateway and want to send requests, run batches,
+       connect Claude Code or build an application on it.
    * - :doc:`operator/index`
-     - want to install, configure and run a gateway of your own, for yourself
-       or for other people.
+     - want to install, configure and run a gateway.
    * - :doc:`developer/index`
-     - want to change the gateway's code: fix a bug, add a provider or a
-       routing strategy, or send a patch.
+     - want to change the gateway's code.
 
-Not sure which words mean what? The :doc:`glossary` explains *route*,
-*endpoint*, *distribution* and the rest.
+The :doc:`glossary` explains *route*, *endpoint*, *distribution* and the other
+terms.
 
 What you get
 ------------
@@ -47,36 +39,39 @@ What you get
   ``/v1/responses``, ``/v1/models`` and the Batch API (``/v1/files``,
   ``/v1/batches``), plus Anthropic's Messages API at ``/v1/messages`` and
   ``/anthropic/v1/messages``.
-- **Routing**: a router for each model, weighted selection, fallback to the next
-  route, and a circuit breaker for each endpoint.
-- **Adapters**: a generic OpenAI-compatible adapter, which also serves your local
-  servers, and dedicated adapters for OpenRouter, Anthropic, Claude on Google
-  Vertex and Gemini.
-- **A console**: a Next.js app where people sign up, manage API keys, check
-  their usage and request history and try models in a chat playground, with an
-  admin area for users, providers, models, routing and settings.
-- **Postgres**: accounts, API keys, the request log and the gateway's own
-  configuration all live in one database.
+- **Routing**: a router per model, weighted selection, fallback and a circuit
+  breaker per endpoint.
+- **Adapters**: a generic OpenAI-compatible one, which also serves local
+  servers, plus OpenRouter, Anthropic, Claude on Google Vertex and Gemini.
+- **A console**: a Next.js app for sign-up, API keys, usage, request history
+  and a chat playground, with an admin area for users, providers, models,
+  routing and settings.
+- **Postgres**: one database for accounts, API keys, the request log and the
+  gateway's configuration.
 
 About the project
 -----------------
 
 HybridInference is developed by the `Harvard MadSys Lab
 <https://juncheng.seas.harvard.edu/>`_ at the Harvard John A. Paulson School of
-Engineering and Applied Sciences and published under the `MIT license
-<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_. Its
-RouteWise router is the subject of the lab's EuroSys '27 paper and ships
-separately as the MIT-licensed `llm-routewise
-<https://github.com/HarvardMadSys/RouteWise>`_ library; this gateway is its
-production reference integration.
+Engineering and Applied Sciences under the `MIT license
+<https://github.com/HarvardMadSys/hybridInference/blob/main/LICENSE>`_.
 
-The source is at `github.com/HarvardMadSys/hybridInference
-<https://github.com/HarvardMadSys/hybridInference>`_, and its `contributors page
-<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ lists
-everyone who has landed a change. Found a bug or have a question? Open an issue
+The gateway integrates two MIT-licensed libraries you can also use independently.
+
+- `RouteWise <https://github.com/HarvardMadSys/RouteWise>`_ (EuroSys '27)
+  selects a provider for each request based on price and measured latency.
+- `Nimbus <https://github.com/HarvardMadSys/Nimbus>`_ decides which requests
+  your GPUs can serve within your latency targets and when to start them.
+
+The source and `contributors
+<https://github.com/HarvardMadSys/hybridInference/graphs/contributors>`_ are at
+`github.com/HarvardMadSys/hybridInference
+<https://github.com/HarvardMadSys/hybridInference>`_. Report bugs and questions
 on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`_.
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: User Guide
 
@@ -88,6 +83,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    user/organizations
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Getting Started
 
@@ -97,6 +93,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/configuration
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Models and Routing
 
@@ -107,6 +104,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/experiments
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Accounts and Access
 
@@ -117,6 +115,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/trusted-proxies-and-client-ips
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Running a Gateway
 
@@ -130,6 +129,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/rag-chat
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Operator Guide: Understanding Your Users
 
@@ -141,6 +141,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    operator/duplicate-accounts
 
 .. toctree::
+   :hidden:
    :maxdepth: 2
    :caption: Developer Guide
 
@@ -156,6 +157,7 @@ on the `issue tracker <https://github.com/HarvardMadSys/hybridInference/issues>`
    developer/translations
 
 .. toctree::
+   :hidden:
    :maxdepth: 1
    :caption: Reference
 

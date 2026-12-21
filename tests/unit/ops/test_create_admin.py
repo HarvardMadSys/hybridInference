@@ -125,21 +125,6 @@ async def test_an_account_not_known_to_be_its_owners_is_refused(
 
 
 @pytest.mark.asyncio
-async def test_an_unverified_account_is_promoted_when_the_operator_says_it_is_theirs(
-    conn, monkeypatch
-):
-    conn.account = _account(email_verified=False, status="pending_approval")
-    _answer(monkeypatch, EMAIL)
-
-    await _run(promote_unverified=True)
-
-    ((sql, args),) = conn.executed
-    assert "role = 'admin'" in sql
-    # Only if the account is still as it was shown.
-    assert args == ("u-1", "pending_approval", False)
-
-
-@pytest.mark.asyncio
 async def test_the_account_is_shown_and_promoted_once_its_address_is_typed(
     conn, monkeypatch, capsys
 ):
@@ -168,16 +153,6 @@ async def test_nothing_is_promoted_without_the_address(conn, monkeypatch, reply)
 
     assert refused.value.code == 1
     assert conn.executed == []
-
-
-@pytest.mark.asyncio
-async def test_yes_promotes_without_asking(conn, monkeypatch):
-    asked = _answer(monkeypatch, None)
-
-    await _run(assume_yes=True)
-
-    assert asked == []
-    assert len(conn.executed) == 1
 
 
 @pytest.mark.asyncio

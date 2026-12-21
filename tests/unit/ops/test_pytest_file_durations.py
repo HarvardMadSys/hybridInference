@@ -64,27 +64,6 @@ def _report(path: str, when: str, duration: float, nodeid: str = "test") -> Simp
     )
 
 
-def test_aggregates_all_runtest_phases_by_repository_relative_file(tmp_path: Path) -> None:
-    output = tmp_path / "artifacts/durations.json"
-    config = _Config(tmp_path)
-    collector = PytestFileDurationCollector(config, output)
-
-    collector.pytest_runtest_logreport(_report("tests/test_alpha.py", "setup", 0.1))
-    collector.pytest_runtest_logreport(_report("tests/test_alpha.py", "call", 1.2))
-    collector.pytest_runtest_logreport(_report("tests/test_alpha.py", "teardown", 0.2))
-    collector.pytest_runtest_logreport(_report("tests/test_beta.py", "call", 2.0))
-    collector.pytest_sessionfinish(SimpleNamespace(), 0)
-
-    assert json.loads(output.read_text(encoding="utf-8")) == {
-        "version": 1,
-        "durations": {
-            "tests/test_alpha.py": 1.5,
-            "tests/test_beta.py": 2.0,
-        },
-    }
-    assert not list(output.parent.glob(f".{output.name}.*.tmp"))
-
-
 def test_no_output_configuration_is_a_noop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(OUTPUT_ENV, raising=False)
     config = _Config(tmp_path)

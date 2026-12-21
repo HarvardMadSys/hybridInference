@@ -62,6 +62,8 @@ export function adapterLabel(kind: string): string {
 export const DEPLOYMENT_TYPES = ['self_hosted', 'provider_api'] as const;
 export const ADMISSIONS = ['nimbus'] as const;
 export const ROUTERS = ['fixed', 'routewise', 'nimbus'] as const;
+export const NIMBUS_REMOTE_ROUTERS = ['fixed', 'routewise'] as const;
+export type NimbusRemoteRouter = (typeof NIMBUS_REMOTE_ROUTERS)[number];
 export const MODEL_TYPES = ['chat', 'embedding'] as const;
 
 const FIXED_PARAM_KEYS = new Set<string>(['local_fraction', 'hybrid_composition']);
@@ -268,6 +270,24 @@ export function effectiveRouter(model: JsonObject, defaultRouter = 'fixed'): str
   return stringAt(model, 'router') || defaultRouter;
 }
 
+/** An empty RouteWise object opts in to defaults. Omission and null select Fixed. */
+export function nimbusRemoteRouter(model: JsonObject): NimbusRemoteRouter {
+  return isJsonObject(model.router_params) && isJsonObject(model.router_params.routewise)
+    ? 'routewise'
+    : 'fixed';
+}
+
+export function withNimbusRemoteRouter(model: JsonObject, remote: NimbusRemoteRouter): JsonObject {
+  const params = isJsonObject(model.router_params) ? model.router_params : {};
+  const routewise = isJsonObject(params.routewise) ? params.routewise : {};
+  const nextParams = withKey(params, 'routewise', remote === 'routewise' ? routewise : undefined);
+  return withKey(
+    model,
+    'router_params',
+    Object.keys(nextParams).length > 0 ? nextParams : undefined,
+  );
+}
+
 /** Nimbus `router_params.cloud_ttft` fields when present as an object. */
 export function nimbusCloudTtft(model: JsonObject): {
   fixed_ms: JsonValue | undefined;
@@ -384,7 +404,7 @@ export function withRouter(model: JsonObject, router: string, defaultRouter = 'f
         }
       }
     }
-    if (Object.keys(nested).length > 0) {
+    if (isJsonObject(params.routewise) || Object.keys(nested).length > 0) {
       define(reshaped, 'routewise', nested);
     }
   } else {
@@ -488,6 +508,10 @@ export function modelProblems(
         if (invalid.length > 0) {
           add(index, `Nimbus router does not accept router_params keys: ${invalid.join(', ')}.`);
         }
+        const { routewise } = model.router_params;
+        if (routewise != null && !isJsonObject(routewise)) {
+          add(index, 'Nimbus router_params.routewise must be a JSON object.');
+        }
       }
     }
     if (router === 'nimbus') {
@@ -519,15 +543,28 @@ export function modelProblems(
         if (!hasCloud) {
           add(index, 'Nimbus router requires at least one cloud route without Nimbus admission.');
         }
+        const remoteRouter = nimbusRemoteRouter(model);
         routes.forEach((route, number) => {
-          if (
-            stringAt(route, 'admission') === 'nimbus' &&
-            stringAt(route, 'deployment_type') === 'provider_api'
-          ) {
+          const admission = stringAt(route, 'admission') === 'nimbus';
+          if (admission && stringAt(route, 'deployment_type') === 'provider_api') {
             add(
               index,
               `Route ${number + 1} with Nimbus admission must use self_hosted deployment.`,
             );
+          }
+          const providerType = stringAt(route, 'provider_type').trim().toLowerCase();
+          if (providerType === 'quota' || providerType === 'concurrency') {
+            if (admission) {
+              add(
+                index,
+                `Route ${number + 1} with Nimbus admission cannot use ${providerType} provider_type.`,
+              );
+            } else if (remoteRouter !== 'routewise') {
+              add(
+                index,
+                `Route ${number + 1} uses ${providerType} provider_type, which requires Remote router set to routewise.`,
+              );
+            }
           }
         });
       }

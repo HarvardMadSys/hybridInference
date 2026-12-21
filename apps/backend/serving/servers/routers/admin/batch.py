@@ -26,7 +26,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from serving.audit import AuditActor, AuditTarget
 from serving.batch.config import batch_config
 from serving.batch.interactive_load import LOAD_TTL_SECONDS
+from serving.batch.renderers import CATEGORIES, FINISHED, PROCESSING_STATUSES
 from serving.batch.schemas import BatchStatus
+from serving.config.batch_routes import batch_may_use_lab_route, batch_route_paused
 from serving.schemas_admin import (
     BatchModelLimitItem,
     ListBatchModelLimitsResponse,
@@ -45,11 +47,16 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.files import require_prompts_readable
+from serving.utils.logging import get_logger
 
 router = APIRouter(prefix="/admin")
+logger = get_logger(__name__)
 
 #: The statuses a batch shows; the overview filters on these, not the stored ones.
 _STATUS_PATTERN = f"^({'|'.join(get_args(BatchStatus))})$"
+#: The console's groups of those statuses (``renderers.display_category``),
+#: and every finished batch whatever its group.
+_CATEGORY_PATTERN = f"^({'|'.join((*CATEGORIES, FINISHED))})$"
 
 
 def _is_canonical_model(model_id: str, route: Any) -> bool:
@@ -178,7 +185,16 @@ async def list_all_batches(
         pattern=_STATUS_PATTERN,
         description="Only batches showing this status (the one listed with them)",
     ),
-    limit: int = Query(50, ge=1, le=200),
+    category: str | None = Query(
+        None,
+        pattern=_CATEGORY_PATTERN,
+        description=(
+            "Only batches in this group: processing, completed, issues or cancelled; "
+            "or finished, every batch outside processing"
+        ),
+    ),
+    # Up to 500, so the console lists every open batch on one page.
+    limit: int = Query(50, ge=1, le=500),
     after: str | None = Query(None),
     _admin_id: str = Depends(verify_admin_access),
     batch_store=Depends(get_batch_store),
@@ -186,21 +202,36 @@ async def list_all_batches(
     """Every user's batches, newest first, with counts, tokens and known cost.
 
     Each batch also carries its owner's ``user_name`` and ``user_email``
-    (None for an account without one, or one that no longer exists).
+    (None for an account without one, or one that no longer exists), and
+    ``activity``: for an open batch (one showing a processing status), how its
+    open requests stand now (``BatchStore.batch_activity``, with
+    ``next_attempt_at`` in epoch seconds and ``models``, the queued and
+    deferred requests of each model it has open requests of); None for a
+    finished one.
     """
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     from serving.servers.routers.batch_console import batch_view
 
     rows = await batch_store.list_batches(
-        user_id=user_id, limit=limit + 1, after=after, status=status
+        user_id=user_id, limit=limit + 1, after=after, status=status, category=category
     )
     data = [batch_view(row) for row in rows[:limit]]
     labels = await batch_store.user_labels([batch["user_id"] for batch in data])
+    # A finished batch has no open request to count.
+    activity = await batch_store.batch_activity(
+        [batch["id"] for batch in data if batch["status"] in PROCESSING_STATUSES]
+    )
     for batch in data:
         label = labels.get(batch["user_id"]) or {}
         batch["user_name"] = label.get("user_name")
         batch["user_email"] = label.get("email")
+        counts = activity.get(batch["id"])
+        batch["activity"] = (
+            None
+            if counts is None
+            else {**counts, "next_attempt_at": _epoch(counts["next_attempt_at"])}
+        )
     return {
         "object": "list",
         "data": data,
@@ -259,6 +290,36 @@ def _epoch(value: Any) -> int | None:
     return int(value.timestamp()) if value is not None else None
 
 
+def _lab_paused(services: Any, model_id: str) -> bool:
+    """Whether *model_id*'s batch work waits for a lab machine to be switched back on.
+
+    False when the route table cannot tell: a hint for the console, which must
+    never cost the rest of the health view.
+    """
+    try:
+        return bool(batch_route_paused(services, model_id))
+    except Exception:
+        logger.warning(
+            "Could not tell whether model %s waits for a lab machine", model_id, exc_info=True
+        )
+        return False
+
+
+def _lab_routes(services: Any, model_id: str) -> bool:
+    """Whether *model_id*'s batch work may run on a lab machine.
+
+    Only a lab route batch work may use counts, switched on or not
+    (:func:`batch_may_use_lab_route`): one under another router strategy, or
+    one its stored choice refuses, never runs it. False when the route table
+    cannot tell, as for :func:`_lab_paused`.
+    """
+    try:
+        return bool(batch_may_use_lab_route(services, model_id))
+    except Exception:
+        logger.warning("Could not tell whether model %s has a lab route", model_id, exc_info=True)
+        return False
+
+
 @router.get("/batch/health")
 async def batch_health(
     _admin_id: str = Depends(verify_admin_access),
@@ -270,14 +331,18 @@ async def batch_health(
     ``models`` lists each model with open batch requests: running, stalled
     (a lease ran out), ready (waiting only for capacity), backing off (waiting
     out a retry), paused (the owner's quota, budget or role), held, and how
-    many have failed an attempt already; with its cap and the interactive
-    requests in flight that batch work yields to. ``workers`` lists the batch
-    workers holding requests or seen lately, ``paused`` the paused batches by
-    reason, and ``recent`` the outcomes of the last hour's attempts of
-    unfinished batches by error code. ``this_worker`` is what only the worker
-    of the process answering knows: models it gives no new claims for a while
-    (after failures in a row, or while their upstream queues them for
-    capacity). Nothing a request sent or was answered is returned.
+    many have failed an attempt already; with its cap, the interactive
+    requests in flight that batch work yields to, ``lab_paused`` (it runs
+    batch work only on lab machines, which are switched off for it now) and
+    ``lab_routes`` (its batch work may run on a lab machine, switched on or
+    not).
+    ``workers`` lists the batch workers holding requests or seen lately,
+    ``paused`` the paused batches by reason, and ``recent`` the outcomes of the
+    last hour's attempts of unfinished batches by error code. ``this_worker``
+    is what only the worker of the process answering knows: models it gives no
+    new claims for a while (after failures in a row, or while their upstream
+    queues them for capacity), and those it probes with one request after such
+    a wait. Nothing a request sent or was answered is returned.
     """
     if batch_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -314,6 +379,14 @@ async def batch_health(
         if cfg.yield_to_interactive:
             cap -= row["interactive"] + cfg.interactive_reserve
         row["room"] = max(0, cap - row["running"])
+        # Room or not, a worker claims nothing for the model while its only
+        # batch routes are lab routes switched off (BatchScheduler._top_up).
+        row["lab_paused"] = _lab_paused(services, canonical)
+        # A wait for a GPU may then be a lab machine's batch engine that is not
+        # up, not only an on-demand GPU job: the console words it so. Only a
+        # lab route batch work may use counts: under another router strategy
+        # its engine never takes the model's batch work.
+        row["lab_routes"] = _lab_routes(services, canonical)
         row["oldest_ready_at"] = _epoch(row["oldest_ready_at"])
         row["next_retry_at"] = _epoch(row["next_retry_at"])
     for row in health["workers"]:

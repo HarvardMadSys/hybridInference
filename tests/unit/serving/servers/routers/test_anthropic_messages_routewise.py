@@ -14,8 +14,9 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter, UnsupportedInputModalityError
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.adapters.dispatch_watch import report_sent
 from serving.adapters.openrouter import OpenRouterAdapter
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -32,6 +33,7 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
+from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers import anthropic_messages, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
@@ -418,10 +420,11 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
-    monkeypatch, stream: bool
+@pytest.mark.parametrize("strategy", ["routewise", "fixed", "fixed_fallback"])
+async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
+    monkeypatch, stream: bool, strategy: str
 ) -> None:
-    """Declined Nimbus /v1/messages requests dispatch through cloud_routewise_router."""
+    """Declined Nimbus /v1/messages requests use the configured cloud pool, including pre-token fallback."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     local = _LocalNimbusDecliningAdapter()
     expensive, exp_calls = _make_or_adapter(
@@ -432,6 +435,7 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         served_subprovider="ExpensiveCloud",
         upstream_cost=0.002,
         reply_text="cloud-expensive",
+        fail_status=503 if strategy == "fixed_fallback" else None,
     )
     cheap, cheap_calls = _make_or_adapter(
         endpoint_id=f"{MODEL}:openrouter:cheap",
@@ -443,14 +447,18 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         reply_text="cloud-cheap",
     )
     table = FixedRouter()
-    table.register_route(MODEL, [(local, 1.0), (expensive, 1.0), (cheap, 1.0)])
+    # A deterministic draw selects the heavier route in either ordering of weights.
+    if strategy != "routewise":
+        monkeypatch.setattr("routing.routers.random.random", lambda: 0.5)
+    weights = {"routewise": (1, 1), "fixed": (1, 99), "fixed_fallback": (99, 1)}[strategy]
+    table.register_route(MODEL, [(local, 1.0), (expensive, weights[0]), (cheap, weights[1])])
     registry = ModelRouterRegistry(
         {
             MODEL: {
                 "router": "nimbus",
                 "router_params": {
                     "cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1},
-                    "routewise": {"budget_alpha": 0.0},
+                    **({"routewise": {"budget_alpha": 0.0}} if strategy == "routewise" else {}),
                 },
             }
         },
@@ -479,13 +487,17 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_routewise(
         await nimbus_router.stop()
 
     assert local.calls == 1
-    assert exp_calls["count"] == 0
+    assert exp_calls["count"] == int(strategy == "fixed_fallback")
     assert cheap_calls["count"] == 1
     row = log_store.log_request.call_args.kwargs
     assert row["metadata"]["offload"] == "declined_at_cutoff"
     assert row["metadata"]["openrouter_provider"] == "DeepInfra"
-    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     assert row["upstream_cost_usd"] == pytest.approx(0.000073)
+    if strategy != "routewise":
+        assert nimbus_router.cloud_routewise_router is None
+        assert "routewise" not in row["metadata"]
+        return
+    assert row["metadata"]["routewise"]["final_endpoint"] == f"{MODEL}:openrouter:cheap"
     cloud_rw = nimbus_router.cloud_routewise_router
     assert cloud_rw is not None
     cloud_profile = cloud_rw._latency_profiles[f"{MODEL}:openrouter:cheap"]
@@ -648,6 +660,170 @@ async def test_messages_routewise_rejects_unsupported_modality_with_400_and_no_f
     assert profile.total_count(time.time()) == 0
 
 
+_IMAGE_MESSAGES = [
+    {
+        "role": "user",
+        "content": [
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+            },
+            {"type": "text", "text": "describe this"},
+        ],
+    }
+]
+
+
+def _text_and_muted_image_routes() -> tuple[FixedRouter, ModelRouterRegistry, list[dict[str, int]]]:
+    """The issue's repro (#2061): a text-only route at weight 1, the only image route at 0."""
+    text_only, text_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:text",
+        pin="deepinfra",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="DeepInfra",
+        upstream_cost=0.00005,
+        reply_text="text-route",
+    )
+    text_only.config.input_modalities = ["text"]
+    vision, vision_calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:vision",
+        pin="together",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="Together",
+        upstream_cost=0.00005,
+        reply_text="vision-route",
+    )
+    vision.config.input_modalities = ["text", "image"]
+    table = FixedRouter()
+    table.register_route(MODEL, [(text_only, 1.0), (vision, 0.0)])
+    registry = ModelRouterRegistry({MODEL: {"router": "routewise"}}, shared_fixed_router=table)
+    return table, registry, [text_calls, vision_calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_messages_routewise_image_route_at_weight_0_is_a_400_not_a_503(
+    monkeypatch, stream: bool
+) -> None:
+    """Only a muted route takes the image: the request's to change, never a 503 to retry."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    table, registry, calls = _text_and_muted_image_routes()
+    rw_router = registry.get_router(MODEL)
+    log_store = AsyncMock()
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=log_store, op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": stream,
+                    "messages": _IMAGE_MESSAGES,
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == f"Model '{MODEL}' has no enabled route that accepts image input"
+    assert "openrouter:" not in resp.text
+    assert [count["count"] for count in calls] == [0, 0]
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
+    assert profile.total_count(time.time()) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("refusal", ["media", "no_route"])
+async def test_messages_routewise_refusal_at_dispatch_names_no_endpoint(
+    monkeypatch, stream: bool, refusal: str
+) -> None:
+    """A refusal RouteWise raises itself, after the surface's own checks passed.
+
+    A route edit can land between the two. The media refusal is a 400 and never
+    a 502 charged to an endpoint; a no-route one says so, with ``retry-after``,
+    instead of "Internal server error". Neither is a failure RouteWise learns
+    from, and neither names an endpoint.
+    """
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    table, registry, calls = _text_and_muted_image_routes()
+    rw_router = registry.get_router(MODEL)
+    exc: Exception = (
+        UnsupportedInputModalityError(
+            f"No route for model {MODEL} accepts input modalities ['image']: "
+            f"filtered out {MODEL}:openrouter:text",
+            model_id=MODEL,
+            modalities={"image"},
+        )
+        if refusal == "media"
+        else AllCircuitsOpenError(
+            f"No admissible route for model {MODEL}: {MODEL}:openrouter:text=circuit_open"
+        )
+    )
+
+    def _refusing_stream(*args: Any, **kwargs: Any) -> Any:
+        async def _frames() -> Any:
+            raise exc
+            yield  # pragma: no cover
+
+        return _frames()
+
+    monkeypatch.setattr(rw_router, "chat_completion", AsyncMock(side_effect=exc))
+    monkeypatch.setattr(rw_router, "stream_chat_completion", _refusing_stream)
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    expected_type, expected_message = (
+        ("invalid_request_error", f"Model '{MODEL}' has no enabled route that accepts image input")
+        if refusal == "media"
+        else ("overloaded_error", f"No provider is currently available for model '{MODEL}'")
+    )
+    if stream:
+        # Headers are sent before RouteWise runs: the refusal is the stream's error event.
+        assert resp.status_code == 200, resp.text
+        (event,) = [
+            json.loads(line.removeprefix("data: "))
+            for line in resp.text.splitlines()
+            if line.startswith("data: ") and '"type": "error"' in line
+        ]
+        error = event["error"]
+    else:
+        assert resp.status_code == (400 if refusal == "media" else 503), resp.text
+        error = resp.json()["error"]
+        if refusal == "no_route":
+            assert resp.headers["retry-after"] == "5"
+    assert error["type"] == expected_type
+    assert error["message"].startswith(f"{expected_message} (request_id: ")
+    assert "openrouter:" not in resp.text
+    assert "circuit_open" not in resp.text
+    assert [count["count"] for count in calls] == [0, 0]
+    profile = rw_router._latency_profiles[f"{MODEL}:openrouter:text"]
+    assert profile.total_count(time.time()) == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "finish_reason", "expected_stop", "expected_blocks"),
@@ -739,3 +915,92 @@ async def test_messages_non_stream_openrouter_reasoning_emits_thinking_block(
     body = resp.json()
     assert body["stop_reason"] == expected_stop
     assert body["content"] == expected_blocks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent,fallback,timeout", [(False, False, False), (True, False, False), (True, True, True)]
+)
+async def test_messages_nimbus_fixed_cancel(monkeypatch, sent, fallback, timeout):
+    """Charge only the sent attempt and never count cancellation as an endpoint fault."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    monkeypatch.setattr("routing.routers.random.random", lambda: 0.5)
+    local = _LocalNimbusDecliningAdapter()
+
+    def cloud(name, price, fail=None):
+        return _make_or_adapter(
+            endpoint_id=f"{MODEL}:{name}",
+            pin=name,
+            prompt_price=price,
+            completion_price="20",
+            served_subprovider=name,
+            upstream_cost=0.01,
+            reply_text="unused",
+            fail_status=fail,
+        )
+
+    first, calls = cloud("first", "10", 503)
+    target, _ = cloud("target", "2")
+    ready = asyncio.Event()
+
+    async def pending(*args, **kwargs):
+        if sent:
+            report_sent()
+        ready.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(target, "_post_with_pool", pending)
+    table = FixedRouter()
+    routes = [(local, 1.0), (target, 1.0)]
+    if fallback:
+        routes.insert(1, (first, 99.0))
+    table.register_route(MODEL, routes)
+    registry = ModelRouterRegistry(
+        {
+            MODEL: {
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 400, "per_input_token_ms": 0.1}},
+            }
+        },
+        shared_fixed_router=table,
+    )
+    router = registry.get_router(MODEL)
+    await router.start()
+    logged = asyncio.Event()
+    log, op = AsyncMock(), AsyncMock()
+    log.log_request.side_effect = lambda *a, **kw: logged.set()
+    app, logger, _ = _build_messages_app(table=table, registry=registry, log_store=log, op_store=op)
+    if timeout:
+        app.add_middleware(TimeoutMiddleware, timeout_s=0.5, stream_timeout_s=60)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            task = asyncio.create_task(_send_messages(client, stream=False))
+            await asyncio.wait_for(ready.wait(), 3)
+            if timeout:
+                assert (await asyncio.wait_for(task, 3))[0] == 504
+            else:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await asyncio.wait_for(logged.wait(), 3)
+            await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+    finally:
+        await logger.stop()
+        await router.stop()
+    assert calls["count"] == int(fallback)
+    log.log_request.assert_awaited_once()
+    row = log.log_request.await_args.kwargs
+    assert row["status_code"] == (504 if timeout else 499)
+    assert table.endpoint_health_registry.snapshot()[target.config.endpoint_id]["availability"] == 1
+    if not sent:
+        op.increment_user_cost.assert_not_awaited()
+        return
+    assert row["provider"] == "openrouter"
+    assert row["metadata"]["endpoint_id"] == target.config.endpoint_id
+    assert row["pricing"]["prompt"] == "2"
+    if fallback:
+        assert row["metadata"]["failed_attempts"][0]["endpoint_id"] == first.config.endpoint_id
+    op.increment_user_cost.assert_awaited_once()
+    assert op.increment_user_cost.await_args.args[1] == pytest.approx(
+        row["usage"]["prompt_tokens"] * 2 / 1_000_000
+    )

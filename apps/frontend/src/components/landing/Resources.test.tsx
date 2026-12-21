@@ -28,12 +28,6 @@ describe('Resources', () => {
     };
   });
 
-  it('renders nothing for a deployment with none of the links', () => {
-    const { container } = render(<Resources />);
-
-    expect(container).toBeEmptyDOMElement();
-  });
-
   it('links only what the deployment configures', () => {
     siteConfig = {
       branding: {

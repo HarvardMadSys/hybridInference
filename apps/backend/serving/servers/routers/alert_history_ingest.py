@@ -27,6 +27,7 @@ from serving.observability.alert_history.wire import (
     IngestRequest,
     to_record,
 )
+from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.alert_history_auth import WriterCredential, require_history_writer
 from serving.storage import alert_history_store as store
 from serving.utils.logging import get_logger
@@ -79,25 +80,6 @@ def _error(status_code: int, error_type: str, message: str, **extra: Any) -> JSO
         status_code=status_code,
         headers=headers,
     )
-
-
-async def _bounded_body(request: Request) -> bytes | None:
-    """The raw body, or ``None`` once it exceeds the limit (never buffered past it)."""
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            if int(declared) > MAX_BODY_BYTES:
-                return None
-        except ValueError:
-            return None
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 def _details(exc: ValidationError) -> list[dict[str, Any]]:
@@ -190,7 +172,9 @@ async def ingest_events(
     # The body is read before any commit slot is taken, under its own budget,
     # so a slow sender cannot hold a database connection or stall the others.
     try:
-        body = await asyncio.wait_for(_bounded_body(request), timeout=BODY_READ_TIMEOUT_SEC)
+        body = await asyncio.wait_for(
+            read_bounded_body(request, MAX_BODY_BYTES), timeout=BODY_READ_TIMEOUT_SEC
+        )
     except TimeoutError:
         return _error(408, "request_timeout", "The body was not received in time.")
     if body is None:

@@ -1,9 +1,9 @@
-"""Inventory private deployment metadata in the repository that will be public.
+"""Inventory private deployment metadata in this public repository.
 
-This is a direct-tree migration guard, not a publication filter. The default
-run fails on a finding outside an explicitly owned migration bucket. ``--strict``
-also fails while any bucket still contains findings and is the visibility-flip
-acceptance command.
+A direct-tree guard, not a publication filter: ``make test`` runs it through
+``tests/unit/ops/test_private_surface_sweep.py``. The default run fails on a
+finding outside an explicitly owned migration bucket. ``--strict`` also fails
+while any bucket still contains findings.
 
     uv run python ops/admin/private_surface_sweep.py
     uv run python ops/admin/private_surface_sweep.py --strict

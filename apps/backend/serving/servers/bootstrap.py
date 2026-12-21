@@ -46,6 +46,7 @@ from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
 from serving.servers.routewise_compat import (
+    ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
     RouteWiseRouter,
     RouteWiseSettingsResolver,
@@ -155,10 +156,18 @@ def _collect_routewise_routers(
             continue
         owner = model_router_registry.get_router(info.model_id)
         routewise_router = routewise_router_for(owner)
-        if routewise_router is None or not isinstance(owner, ManagedRouter):
+        if not isinstance(owner, ManagedRouter) or (
+            routewise_router is None
+            and (strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False))
+        ):
             raise _RouteWiseRouterTypeError(
                 f"{strategy} strategy returned {type(owner).__name__} for model {info.model_id!r}"
             )
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
+        if routewise_router is None:
+            continue
         model_ids_by_router.setdefault(id(routewise_router), set()).update(
             [info.model_id, *info.aliases]
         )
@@ -171,9 +180,6 @@ def _collect_routewise_routers(
                 overrides[donor_id] = info.model_id
         if all(id(existing) != id(routewise_router) for existing in routewise_routers):
             routewise_routers.append(routewise_router)
-        if id(owner) not in managed_ids:
-            managed_routers.append(owner)
-            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
@@ -221,6 +227,72 @@ def _report_route_weight_divergence(router: Any | None) -> None:
         logger.warning("Route weight divergence report failed", exc_info=True)
 
 
+def _spawn_background_task(coro: Awaitable[Any]) -> asyncio.Task[Any]:
+    """Schedule *coro* on the running loop and keep a strong reference until done."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def _spawn_nonfatal_backfill(label: str, action: Callable[[], Awaitable[Any]]) -> asyncio.Task[Any]:
+    """Run a startup backfill in the background, logging failures as non-fatal warnings."""
+
+    async def _run() -> None:
+        try:
+            await action()
+        except Exception as bf_exc:
+            logger.warning(f"{label} backfill failed (non-fatal): {bf_exc}")
+
+    return _spawn_background_task(_run())
+
+
+async def _run_periodic_refresh(
+    action: Callable[[], Awaitable[Any]],
+    *,
+    interval_seconds: float,
+    failure_message: str,
+) -> None:
+    """Sleep *interval_seconds* then run *action* forever, logging non-fatal errors."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await action()
+        except Exception:
+            logger.warning(failure_message, exc_info=True)
+
+
+async def _run_effective_route_refresh(
+    resolver: Any,
+    model_router_registry: ModelRouterRegistry | None,
+    *,
+    interval_seconds: float,
+    rebuild_pending: bool,
+    router: Any | None,
+    failure_message: str,
+) -> None:
+    """Periodically reload an effective-route resolver and report weight divergence."""
+    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
+
+    async def _step() -> None:
+        changed = await _reload_effective_route_state(
+            resolver,
+            model_router_registry,
+            refresh_state,
+        )
+        if changed:
+            # The report itself is deduplicated on the divergence set, so a
+            # reload that changed a model this router does not serve costs
+            # one walk of the route table and no log line.
+            _report_route_weight_divergence(router)
+
+    await _run_periodic_refresh(
+        _step,
+        interval_seconds=interval_seconds,
+        failure_message=failure_message,
+    )
+
+
 async def _refresh_weight_override_snapshots(
     resolver: WeightOverrideResolver,
     model_router_registry: ModelRouterRegistry | None = None,
@@ -230,22 +302,14 @@ async def _refresh_weight_override_snapshots(
     router: Any | None = None,
 ) -> None:
     """Periodically reload route weight overrides so workers converge after admin edits."""
-    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            changed = await _reload_effective_route_state(
-                resolver,
-                model_router_registry,
-                refresh_state,
-            )
-            if changed:
-                # The report itself is deduplicated on the divergence set, so a
-                # reload that changed a model this router does not serve costs
-                # one walk of the route table and no log line.
-                _report_route_weight_divergence(router)
-        except Exception:
-            logger.warning("Route weight override snapshot refresh failed", exc_info=True)
+    await _run_effective_route_refresh(
+        resolver,
+        model_router_registry,
+        interval_seconds=interval_seconds,
+        rebuild_pending=rebuild_pending,
+        router=router,
+        failure_message="Route weight override snapshot refresh failed",
+    )
 
 
 async def _refresh_disabled_provider_snapshots(
@@ -257,19 +321,14 @@ async def _refresh_disabled_provider_snapshots(
     router: Any | None = None,
 ) -> None:
     """Periodically reload the disabled-provider set so workers converge after admin edits."""
-    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            changed = await _reload_effective_route_state(
-                resolver,
-                model_router_registry,
-                refresh_state,
-            )
-            if changed:
-                _report_route_weight_divergence(router)
-        except Exception:
-            logger.warning("Disabled provider snapshot refresh failed", exc_info=True)
+    await _run_effective_route_refresh(
+        resolver,
+        model_router_registry,
+        interval_seconds=interval_seconds,
+        rebuild_pending=rebuild_pending,
+        router=router,
+        failure_message="Disabled provider snapshot refresh failed",
+    )
 
 
 async def _refresh_route_state_snapshots(
@@ -365,12 +424,11 @@ async def _refresh_batch_route_snapshots(
     No RouteWise rebuild follows a change: a batch request's routes are worked
     out from the snapshot when it is dispatched.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Batch route snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Batch route snapshot refresh failed",
+    )
 
 
 async def _refresh_lab_machine_snapshots(
@@ -379,12 +437,11 @@ async def _refresh_lab_machine_snapshots(
     interval_seconds: float = 10.0,
 ) -> None:
     """Periodically reload the lab machine switches so workers converge after admin edits."""
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Lab machine switch refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Lab machine switch refresh failed",
+    )
 
 
 async def _load_lab_machines(store: Any) -> LabMachineResolver:
@@ -436,12 +493,11 @@ async def _refresh_offload_route_snapshots(
     No RouteWise rebuild follows a change: offload is a FixedRouter behavior,
     read from the resolver on each request, and RouteWise ignores it.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Offload route snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Offload route snapshot refresh failed",
+    )
 
 
 async def _refresh_experiment_snapshots(
@@ -455,12 +511,11 @@ async def _refresh_experiment_snapshots(
     minute old (``ExperimentResolver.ready``), so an experiment stopped through
     another process is not left running here.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Experiment snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Experiment snapshot refresh failed",
+    )
 
 
 def _experiments_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
@@ -1283,35 +1338,29 @@ async def initialize() -> AppServices:
                         # a complete table. Run in the background so a slow 30-day
                         # aggregation on a large api_logs table cannot block
                         # server startup or trip readiness checks.
-                        async def _run_backfill(pool=db_logger.pool):
+                        pool = db_logger.pool
+
+                        async def _run_provider_stats_backfill(p=pool):
                             try:
-                                await backfill_provider_stats(pool, days=30)
+                                await backfill_provider_stats(p, days=30)
                             except Exception as bf_exc:
                                 logger.warning(
                                     f"provider-stats backfill failed (non-fatal): {bf_exc}"
                                 )
                             try:
-                                await backfill_token_columns(pool, days=30)
+                                await backfill_token_columns(p, days=30)
                             except Exception as bf_exc:
                                 logger.warning(
                                     f"provider-stats token backfill failed (non-fatal): {bf_exc}"
                                 )
 
-                        _bf_task = asyncio.create_task(_run_backfill())
-                        _BACKGROUND_TASKS.add(_bf_task)
-                        _bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_background_task(_run_provider_stats_backfill())
 
                         # Geo coverage backfills in its own task, independently
                         # of the provider-stats backfill above.
-                        async def _run_geo_backfill(pool=db_logger.pool):
-                            try:
-                                await backfill_geo_demand(pool, days=90)
-                            except Exception as bf_exc:
-                                logger.warning(f"geo-demand backfill failed (non-fatal): {bf_exc}")
-
-                        _geo_bf_task = asyncio.create_task(_run_geo_backfill())
-                        _BACKGROUND_TASKS.add(_geo_bf_task)
-                        _geo_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "geo-demand", lambda p=pool: backfill_geo_demand(p, days=90)
+                        )
 
                         # Store the completed hours the admin Request volume
                         # cards read and the table lacks: a month of them on the
@@ -1319,46 +1368,25 @@ async def initialize() -> AppServices:
                         # counts changes, otherwise those that ended while the
                         # server was down. Counting them here keeps that work
                         # out of an admin's page load.
-                        async def _run_request_volume_backfill(pool=db_logger.pool):
-                            try:
-                                await backfill_request_volume(pool)
-                            except Exception as bf_exc:
-                                logger.warning(
-                                    f"request-volume backfill failed (non-fatal): {bf_exc}"
-                                )
-
-                        _volume_bf_task = asyncio.create_task(_run_request_volume_backfill())
-                        _BACKGROUND_TASKS.add(_volume_bf_task)
-                        _volume_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "request-volume", lambda p=pool: backfill_request_volume(p)
+                        )
 
                         # The days of the Analytics growth series (the last 95) the
                         # rollup lacks, the same way.
-                        async def _run_daily_activity_backfill(pool=db_logger.pool):
-                            try:
-                                await daily_activity_rollup.backfill_missing(pool)
-                            except Exception as bf_exc:
-                                logger.warning(
-                                    f"daily-activity backfill failed (non-fatal): {bf_exc}"
-                                )
-
-                        _activity_bf_task = asyncio.create_task(_run_daily_activity_backfill())
-                        _BACKGROUND_TASKS.add(_activity_bf_task)
-                        _activity_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "daily-activity",
+                            lambda p=pool: daily_activity_rollup.backfill_missing(p),
+                        )
 
                         # Store the completed days the Users table's all-time
                         # request and token totals read and the table lacks: the
                         # whole history on the first start with the table,
                         # otherwise the days that ended while the server was
                         # down. Until then the totals count those days live.
-                        async def _run_user_usage_backfill(pool=db_logger.pool):
-                            try:
-                                await user_usage_rollup.backfill_missing(pool)
-                            except Exception as bf_exc:
-                                logger.warning(f"user-usage backfill failed (non-fatal): {bf_exc}")
-
-                        _usage_bf_task = asyncio.create_task(_run_user_usage_backfill())
-                        _BACKGROUND_TASKS.add(_usage_bf_task)
-                        _usage_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "user-usage", lambda p=pool: user_usage_rollup.backfill_missing(p)
+                        )
 
                         # Routing → Performance's percentile and TTFT-scatter views
                         # take seconds to minutes over a large api_logs and are
@@ -1370,9 +1398,7 @@ async def initialize() -> AppServices:
                             warm_performance_caches,
                         )
 
-                        _perf_warm_task = asyncio.create_task(warm_performance_caches(db_logger))
-                        _BACKGROUND_TASKS.add(_perf_warm_task)
-                        _perf_warm_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_background_task(warm_performance_caches(db_logger))
                     except Exception as sched_exc:
                         logger.error(f"Email scheduler startup failed: {sched_exc}")
                         try:
@@ -1572,9 +1598,7 @@ async def initialize() -> AppServices:
             except Exception:
                 logger.warning("Project backfill failed", exc_info=True)
 
-        _project_backfill_task = asyncio.create_task(_run_project_backfill())
-        _BACKGROUND_TASKS.add(_project_backfill_task)
-        _project_backfill_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_run_project_backfill())
         # The Responses store is always constructed so reads, deletes and the
         # hard-delete purge work on any pre-existing rows. *Writing* new
         # responses is gated on the same privacy switch as prompt/response
@@ -1897,7 +1921,7 @@ async def initialize() -> AppServices:
     offload_route_refresh_task = None
     experiment_resolver: ExperimentResolver | None = None
     experiment_refresh_task = None
-    if operational_store is not None:
+    if operational_store is not None and ROUTEWISE_AVAILABLE:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
                 operational_store,
@@ -1914,6 +1938,7 @@ async def initialize() -> AppServices:
             logger.info("Per-model RouteWise settings resolver initialized")
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings initialization failed: {exc}")
+    if operational_store is not None:
         try:
             model_visibility_resolver = ModelVisibilityResolver(operational_store)
             logger.info("Model visibility resolver initialized")
@@ -1940,7 +1965,7 @@ async def initialize() -> AppServices:
                     "Initial RouteWise weight snapshot rebuild failed; will retry",
                     exc_info=True,
                 )
-            weight_override_refresh_task = asyncio.create_task(
+            weight_override_refresh_task = _spawn_background_task(
                 _refresh_weight_override_snapshots(
                     weight_override_resolver,
                     model_router_registry,
@@ -1948,8 +1973,6 @@ async def initialize() -> AppServices:
                     router=router,
                 )
             )
-            _BACKGROUND_TASKS.add(weight_override_refresh_task)
-            weight_override_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
             logger.info("Route weight override resolver initialized")
         except Exception as exc:
             logger.warning(f"Route weight override resolver initialization failed: {exc}")
@@ -1966,7 +1989,7 @@ async def initialize() -> AppServices:
                     "Initial RouteWise disabled-provider rebuild failed; will retry",
                     exc_info=True,
                 )
-            disabled_provider_refresh_task = asyncio.create_task(
+            disabled_provider_refresh_task = _spawn_background_task(
                 _refresh_disabled_provider_snapshots(
                     disabled_provider_resolver,
                     model_router_registry,
@@ -1974,13 +1997,11 @@ async def initialize() -> AppServices:
                     router=router,
                 )
             )
-            _BACKGROUND_TASKS.add(disabled_provider_refresh_task)
-            disabled_provider_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
             logger.info("Disabled provider resolver initialized")
         except Exception as exc:
             logger.warning(f"Disabled provider resolver initialization failed: {exc}")
         if route_state_resolver is not None:
-            route_state_refresh_task = asyncio.create_task(
+            route_state_refresh_task = _spawn_background_task(
                 _refresh_route_state_snapshots(
                     route_state_resolver,
                     model_router_registry,
@@ -1989,8 +2010,6 @@ async def initialize() -> AppServices:
                     services=provider_route_services,
                 )
             )
-            _BACKGROUND_TASKS.add(route_state_refresh_task)
-            route_state_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         # Attached even when the first load fails: an empty snapshot routes
         # exactly as a gateway without offload routes does, and the refresh loop
         # picks the stored policies up on its next pass instead of leaving them
@@ -2009,11 +2028,9 @@ async def initialize() -> AppServices:
         router.offload_policy_resolver = AppliedOffloadPolicies(
             offload_route_resolver, model_router_registry, router
         )
-        offload_route_refresh_task = asyncio.create_task(
+        offload_route_refresh_task = _spawn_background_task(
             _refresh_offload_route_snapshots(offload_route_resolver)
         )
-        _BACKGROUND_TASKS.add(offload_route_refresh_task)
-        offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
 
         # Experiments (serving/config/experiments.py). Attached even when the
@@ -2027,11 +2044,9 @@ async def initialize() -> AppServices:
                 "Experiment snapshot load failed; retrying in the background",
                 exc_info=True,
             )
-        experiment_refresh_task = asyncio.create_task(
+        experiment_refresh_task = _spawn_background_task(
             _refresh_experiment_snapshots(experiment_resolver)
         )
-        _BACKGROUND_TASKS.add(experiment_refresh_task)
-        experiment_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         # Their results past the retention, and those of deleted experiments, hourly.
         experiment_scheduler = email_scheduler.get_scheduler()
         if (
@@ -2051,19 +2066,11 @@ async def initialize() -> AppServices:
         # Which routes batch work may use (serving/config/batch_routes.py), and
         # the switches lab routes need (serving/config/lab_machines.py).
         lab_machine_resolver = await _load_lab_machines(operational_store)
-        lab_machine_refresh_task = asyncio.create_task(
-            _refresh_lab_machine_snapshots(lab_machine_resolver)
-        )
-        _BACKGROUND_TASKS.add(lab_machine_refresh_task)
-        lab_machine_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_refresh_lab_machine_snapshots(lab_machine_resolver))
         batch_route_resolver = await _attach_batch_routes(
             router, operational_store, lab_machine_resolver
         )
-        batch_route_refresh_task = asyncio.create_task(
-            _refresh_batch_route_snapshots(batch_route_resolver)
-        )
-        _BACKGROUND_TASKS.add(batch_route_refresh_task)
-        batch_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_refresh_batch_route_snapshots(batch_route_resolver))
 
     # Say which routes the operational store just took out of service. Both
     # resolvers are attached by now, so this is the first moment the effective
@@ -2168,15 +2175,13 @@ async def initialize() -> AppServices:
             logger.warning(f"Managed router start() failed: {exc}")
 
     if routewise_settings_resolver is not None:
-        routewise_settings_refresh_task = asyncio.create_task(
+        routewise_settings_refresh_task = _spawn_background_task(
             _refresh_routewise_model_settings(
                 routewise_settings_resolver,
                 model_router_registry,
                 model_router_transition_locks,
             )
         )
-        _BACKGROUND_TASKS.add(routewise_settings_refresh_task)
-        routewise_settings_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     # Every worker re-reads the stored configuration and the runtime settings,
     # so a write made through one of them reaches the others.

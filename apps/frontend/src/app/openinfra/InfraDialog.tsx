@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useId, useRef, type ReactNode } from 'react';
+import { useDialogFocusTrap } from '@/lib/hooks/useDialogFocusTrap';
 
 /**
  * A modal panel for the page's chart zoom, export and password: focus moves to
@@ -26,48 +27,15 @@ export function InfraDialog({
 }) {
   const titleId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
-  const onCloseRef = useRef(onClose);
-  useEffect(() => {
-    onCloseRef.current = onClose;
+
+  useDialogFocusTrap({
+    containerRef,
+    focusableSelector: 'button:not([disabled]), input:not([disabled]), select:not([disabled])',
+    getInitialFocus: () =>
+      containerRef.current?.querySelector<HTMLElement>('[data-autofocus]') ??
+      containerRef.current?.querySelector<HTMLElement>('button, select, input'),
+    onEscape: onClose,
   });
-
-  useEffect(() => {
-    const restore = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const container = containerRef.current;
-    (
-      container?.querySelector<HTMLElement>('[data-autofocus]') ??
-      container?.querySelector<HTMLElement>('button, select, input')
-    )?.focus();
-    return () => restore?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onCloseRef.current();
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const container = containerRef.current;
-      if (!container) return;
-      const focusables = container.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled])',
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey && (active === first || !container.contains(active))) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
 
   return (
     <div

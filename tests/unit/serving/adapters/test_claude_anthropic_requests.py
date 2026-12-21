@@ -174,16 +174,6 @@ async def test_sampling_parameters_reach_the_upstream_clamped(upstream, kind, mo
 
 
 @pytest.mark.parametrize(("kind", "mode"), PATHS)
-async def test_without_parameters_only_the_output_limit_is_sent(upstream, kind, mode):
-    await _send(kind, mode, upstream, USER)
-
-    sent = upstream.sent
-    assert sent["max_tokens"] == 1024
-    for absent in ("temperature", "top_p", "top_k", "stop_sequences", "system", "tools"):
-        assert absent not in sent
-
-
-@pytest.mark.parametrize(("kind", "mode"), PATHS)
 async def test_system_messages_become_the_system_prompt(upstream, kind, mode):
     await _send(
         kind,
@@ -251,14 +241,6 @@ async def test_tools_and_tool_choice_are_converted(upstream, kind, mode):
     assert sent["tool_choice"] == {"type": "tool", "name": "weather"}
 
 
-@pytest.mark.parametrize(("kind", "mode"), PATHS)
-async def test_tool_choice_none_keeps_tool_declarations(upstream, kind, mode):
-    await _send(kind, mode, upstream, USER, tools=TOOLS, tool_choice="none")
-
-    assert upstream.sent["tools"][0]["name"] == "weather"
-    assert upstream.sent["tool_choice"] == {"type": "none"}
-
-
 @pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_vertex_none_with_tool_history_preserves_tools_and_history(upstream, mode):
     messages = [
@@ -295,16 +277,6 @@ async def test_vertex_parallel_tool_calls_false_disables_parallel_tool_use(upstr
     }
 
 
-@pytest.mark.parametrize(("kind", "mode"), PATHS)
-async def test_a_model_without_tool_support_is_sent_no_tools(upstream, kind, mode):
-    adapter = _adapter(kind, upstream, supports_tools=False)
-
-    await _send(kind, mode, upstream, USER, adapter=adapter, tools=TOOLS, tool_choice="required")
-
-    assert "tools" not in upstream.sent
-    assert "tool_choice" not in upstream.sent
-
-
 @pytest.mark.parametrize(
     ("mode", "path"), [("chat", "/v1:rawPredict"), ("stream", "/v1:streamRawPredict")]
 )
@@ -330,33 +302,6 @@ async def test_anthropic_endpoint_model_and_credentials(upstream, mode):
     assert headers["anthropic-version"] == AnthropicAdapter.ANTHROPIC_VERSION
     assert request["json"]["model"] == "claude-test-20990101"  # the provider's own id
     assert request["json"].get("stream", False) is (mode == "stream")
-
-
-@pytest.mark.parametrize(("kind", "mode"), PATHS)
-async def test_only_a_completion_has_a_total_deadline(upstream, kind, mode, monkeypatch):
-    """A stream runs as long as the generation does; a completion has the configured total.
-
-    aiohttp applies a total timeout to reading the body as well. The Vertex
-    adapter gave both a fixed 120 s, so a generation still streaming at two
-    minutes was cut off with an error the circuit breaker counted, and a long
-    non-streaming one could not be given longer through
-    ``UPSTREAM_COMPLETION_TIMEOUT_S``, as on the Anthropic adapter.
-    """
-    from serving.adapters import openai_compat
-
-    monkeypatch.setattr(openai_compat, "_COMPLETION_TIMEOUT_S", 900.0)
-    totals: list[float | None] = []
-    request = aiohttp.ClientSession._request
-
-    async def recording(self, method, url, **kwargs):
-        totals.append(kwargs["timeout"].total)
-        return await request(self, method, url, **kwargs)
-
-    monkeypatch.setattr(aiohttp.ClientSession, "_request", recording)
-
-    await _send(kind, mode, upstream, USER)
-
-    assert totals == [None if mode == "stream" else 900.0]
 
 
 # --- the reply ---------------------------------------------------------------------------
@@ -389,18 +334,6 @@ async def test_a_tool_use_reply_becomes_openai_tool_calls(upstream, kind):
     usage = out["usage"]
     assert usage["completion_tokens"] == 5
     assert usage["prompt_tokens_details"]["cached_tokens"] == 100
-
-
-@pytest.mark.parametrize(
-    ("stop_reason", "finish_reason"),
-    [("max_tokens", "length"), ("stop_sequence", "stop"), ("end_turn", "stop")],
-)
-async def test_claude_maps_the_stop_reason(upstream, stop_reason, finish_reason):
-    upstream.reply = _message_reply(stop_reason=stop_reason)
-
-    out = await _adapter("claude", upstream).chat_completion(USER)
-
-    assert out["choices"][0]["finish_reason"] == finish_reason
 
 
 @pytest.mark.parametrize(

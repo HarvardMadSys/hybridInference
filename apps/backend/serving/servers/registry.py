@@ -653,6 +653,20 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             validate_admission(route["admission"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
+    provider_type = route.get("provider_type")
+    if isinstance(provider_type, str):
+        provider_type = provider_type.strip().lower()
+    if model.get("router") == "nimbus" and provider_type in ("quota", "concurrency"):
+        if route.get("admission") == "nimbus":
+            raise RegistryConfigError(
+                f"Nimbus admission routes cannot use provider_type {provider_type!r} ({where})"
+            )
+        params = model.get("router_params")
+        if not isinstance(params, dict) or params.get("routewise") is None:
+            raise RegistryConfigError(
+                f"provider_type {provider_type!r} on router: nimbus requires "
+                f"router_params.routewise ({where})"
+            )
     for flag in ("include_usage_in_stream", "null_cache_details_means_miss", "hides_reasoning"):
         # `bool("false")` is True: a quoted scalar would turn an explicit
         # opt-out into an opt-in with nothing in the log. null is refused too:
@@ -1455,6 +1469,13 @@ def register_from_models_document(
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
                 adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
+                # Whether the catalog stated the model's window and output limit
+                # (ModelConfig.token_limits_declared). Left out, a route serves
+                # with ModelConfig's defaults, which no request is capped at.
+                adapter_cfg["token_limits_declared"] = all(
+                    top_cfg.get(name) is not None
+                    for name in ("context_length", "max_output_length")
+                )
                 adapter_cfg["api_key"] = api_key
                 adapter_cfg["api_keys"] = api_keys
                 # Normalize bracket-form openrouter kind to base "openrouter" for the

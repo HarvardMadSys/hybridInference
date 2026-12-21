@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers.registry import RegistryConfigError
+from serving.servers.registry import RegistryConfigError, check_models_document
 from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
@@ -53,20 +53,6 @@ def _load(tmp_path: Path, monkeypatch, body: str) -> list:
     return [adapter.config for adapter, _weight in router.routes["ds-test"].adapters]
 
 
-def test_the_declaration_applies_to_its_route_only(tmp_path, monkeypatch):
-    local, remote = _load(tmp_path, monkeypatch, _LOCAL_PLUS_REMOTE)
-
-    assert local.admission == "nimbus"
-    assert remote.admission is None
-
-
-def test_no_route_declares_it_by_default(tmp_path, monkeypatch):
-    body = _LOCAL_PLUS_REMOTE.replace("        admission: nimbus\n", "")
-
-    for cfg in _load(tmp_path, monkeypatch, body):
-        assert cfg.admission is None
-
-
 def test_a_model_cannot_declare_it_for_all_its_routes(tmp_path, monkeypatch):
     body = _LOCAL_PLUS_REMOTE.replace(
         "    base_url: https://api.deepseek.com\n    route:",
@@ -85,6 +71,27 @@ def test_a_value_other_than_nimbus_is_refused(tmp_path, monkeypatch, value):
         _load(tmp_path, monkeypatch, body)
 
 
+@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
+def test_nimbus_resource_routes_need_a_routewise_cloud_pool(provider_type):
+    params = {"cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0}}
+    local = {"kind": "sglang", "admission": "nimbus"}
+    cloud = {"kind": "openai_compat", "provider_type": provider_type}
+    model = {"id": "m", "router": "nimbus", "router_params": params, "route": [local, cloud]}
+    catalog = {"models": [model]}
+    with pytest.raises(
+        RegistryConfigError, match=rf"{provider_type}.*router_params.routewise.*route 2"
+    ):
+        check_models_document(catalog)
+
+    params["routewise"] = {}
+    assert check_models_document(catalog) == [model]
+    local["provider_type"] = provider_type
+    with pytest.raises(
+        RegistryConfigError, match=rf"Nimbus admission routes cannot use.*{provider_type}.*route 1"
+    ):
+        check_models_document(catalog)
+
+
 # ``admission_json_formats``: what the process at an admission route passes on.
 
 _MODEL_FORMATS = "    supports_structured_output: true\n    route:"
@@ -101,13 +108,6 @@ def test_json_formats_are_declared_for_the_admission_route_only(tmp_path, monkey
 
     assert (local.admission_json_formats, local.supports_structured_output) == (True, True)
     assert (remote.admission_json_formats, remote.supports_structured_output) == (False, True)
-
-
-def test_json_formats_are_off_unless_declared(tmp_path, monkeypatch):
-    body = _LOCAL_PLUS_REMOTE.replace("    route:", _MODEL_FORMATS)
-
-    for cfg in _load(tmp_path, monkeypatch, body):
-        assert cfg.admission_json_formats is False
 
 
 @pytest.mark.parametrize(

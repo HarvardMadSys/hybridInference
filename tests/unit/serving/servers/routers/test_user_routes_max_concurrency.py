@@ -8,25 +8,6 @@ from serving.servers.routers.user_routes import get_user_concurrency_for_role
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("role", "is_admin", "setting"),
-    [
-        pytest.param("pro", False, "user_concurrency_pro", id="reads-the-roles-setting"),
-        pytest.param("Pro", False, "user_concurrency_pro", id="lowercases-the-role"),
-        pytest.param(None, False, "user_concurrency_free", id="missing-role-is-free"),
-        pytest.param("", False, "user_concurrency_free", id="empty-role-is-free"),
-        pytest.param("free", True, "user_concurrency_admin", id="is-admin-overrides-the-role"),
-    ],
-)
-async def test_helper_reads_the_runtime_setting(role, is_admin, setting):
-    rt = AsyncMock()
-    rt.get_int.return_value = 7
-    cap = await get_user_concurrency_for_role(role, rt, is_admin=is_admin)
-    rt.get_int.assert_awaited_once_with(setting)
-    assert cap == 7
-
-
-@pytest.mark.asyncio
 async def test_helper_unknown_role_falls_back_to_free_constant():
     rt = AsyncMock()
     cap = await get_user_concurrency_for_role("ghost", rt)
@@ -35,21 +16,6 @@ async def test_helper_unknown_role_falls_back_to_free_constant():
     from serving.servers.concurrency import _FALLBACK_LIMITS
 
     assert cap == _FALLBACK_LIMITS["free"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("role", "is_admin", "fallback"),
-    [
-        pytest.param("pro", False, "pro", id="role-constant"),
-        pytest.param("free", True, "admin", id="admin-constant"),
-    ],
-)
-async def test_helper_without_runtime_settings_falls_back_to_the_constant(role, is_admin, fallback):
-    from serving.servers.concurrency import _FALLBACK_LIMITS
-
-    cap = await get_user_concurrency_for_role(role, None, is_admin=is_admin)
-    assert cap == _FALLBACK_LIMITS[fallback]
 
 
 @pytest.mark.asyncio

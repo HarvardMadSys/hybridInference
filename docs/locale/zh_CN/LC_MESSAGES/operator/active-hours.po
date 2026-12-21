@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 20:44+0000\n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,13 +26,12 @@ msgstr "活跃时段"
 
 #: ../operator/active-hours.md:3
 msgid ""
-"Active hours show when an account sends requests: a grid of its requests "
-"by weekday and hour of the day, with its active hours, its active days "
-"and its busiest hour. A user sees their own on the dashboard home. An "
-"administrator sees any user's in that user's detail in **Admin → Users**."
+"Active hours show when an account sends requests: a weekday-by-hour grid "
+"with active hours, active days and the busiest hour. Users see their own "
+"on the dashboard home; administrators see anyone's in **Admin → Users**."
 msgstr ""
-"活跃时段显示一个账户在什么时候发送请求：按星期和小时统计的请求网格，以及它的活跃小时、活跃天数和最繁忙时段。用户在控制台首页看到自己的活跃时段；管理员在"
-" **Admin → Users** 的用户详情里看到任一用户的活跃时段。"
+"活跃时段显示一个账户在什么时候发送请求：按星期和小时统计的网格，以及活跃小时、活跃天数和最繁忙时段。用户在控制台首页看到自己的；管理员在 "
+"**Admin → Users** 中看到任何人的。"
 
 #: ../operator/active-hours.md:5
 msgid "What it counts"
@@ -40,65 +39,57 @@ msgstr "统计什么"
 
 #: ../operator/active-hours.md:7
 msgid ""
-"The figures cover the last 7, 30 or 90 days, today included: whole local "
-"dates, from the midnight that starts the first of them up to now. The "
-"dashboard offers those three periods, and the admin endpoint accepts "
-"`days` from 1 to 90."
-msgstr ""
-"统计范围是最近 7、30 或 90 天，包括今天：按完整的本地日期计算，从第一天的零点起到现在。控制台提供这三种范围，管理端接口的 `days` "
-"接受 1 到 90。"
+"The dashboard offers the last 7, 30 or 90 days, today included, counted "
+"from local midnight of the first day; the admin endpoint takes `days` "
+"from 1 to 90."
+msgstr "控制台提供最近 7、30 或 90 天（含今天），从第一天的本地零点算起；管理端接口的 `days` 接受 1 到 90。"
 
 #: ../operator/active-hours.md:9
 msgid ""
-"**Active hours**: the clock hours of the window with at least one "
-"request, the same measure the [user portraits](user-portraits.md) and the"
-" [automatic user tags](user-tags.md) use. They are shown out of the clock"
-" hours the window has touched so far."
+"**Active hours**: clock hours with a request (as in [user portraits"
+"](user-portraits.md) and [automatic user tags](user-tags.md)), out of the"
+" hours the window has covered so far."
 msgstr ""
-"**活跃小时**：窗口内至少有一个请求的整点小时，与[用户画像](user-portraits.md)和[自动用户标签](user-"
-"tags.md)使用的度量相同。分母是窗口到目前为止经过的整点小时数。"
+"**活跃小时**：有请求的整点小时（与[用户画像](user-portraits.md)和[自动用户标签](user-"
+"tags.md)相同），分母是窗口到目前为止经过的小时数。"
 
 #: ../operator/active-hours.md:10
-msgid "**Active days**: the dates of the window with at least one request."
-msgstr "**活跃天数**：窗口内至少有一个请求的日期。"
+msgid "**Active days**: dates with a request."
+msgstr "**活跃天数**：有请求的日期。"
 
 #: ../operator/active-hours.md:11
-msgid "**Busiest hour**: the weekday and hour with the most requests."
-msgstr "**最繁忙时段**：请求最多的星期和小时。"
-
-#: ../operator/active-hours.md:12
 msgid ""
-"**The grid**: one row per weekday, Monday first, and one column per hour."
-" A darker cell had more requests."
-msgstr "**网格**：每个星期几一行，从星期一开始；每个小时一列。颜色越深，请求越多。"
+"**The grid**: weekdays as rows from Monday, hours as columns; darker "
+"means more requests."
+msgstr "**网格**：每行一个星期几，从星期一开始，每列一个小时；颜色越深，请求越多。"
 
-#: ../operator/active-hours.md:14
+#: ../operator/active-hours.md:13
 msgid ""
-"Hours and dates are those of the viewer's time zone, which the browser "
-"names, so an administrator reads a user's hours on the administrator's "
-"clock. The page names the zone it used. A zone that is not spelled as an "
-"IANA name, or that the database does not know, is counted in UTC, and the"
-" page says so. When summer time ends, the repeated hour counts once."
+"Times use the viewer's browser time zone, so administrators see a user's "
+"hours on their own clock. An old name for a zone that some browsers still "
+"report, such as `Asia/Calcutta`, counts as that zone (`Asia/Kolkata`). An "
+"unknown or non-IANA zone falls back to UTC; the page shows the zone used. "
+"The repeated hour at the end of summer time counts once."
 msgstr ""
-"小时和日期按查看者所在的时区计算，时区由浏览器提供，因此管理员看到的是按自己时钟换算的用户活跃时段。页面会写明所用的时区。不是 IANA "
-"时区名写法的时区，或数据库不认识的时区，按 UTC 统计，页面也会注明。夏令时结束时重复的那个小时只算一次。"
+"时间按查看者浏览器的时区计算，因此管理员看到的是按自己时钟换算的用户时段。部分浏览器仍会报告时区的旧名称，例如 "
+"`Asia/Calcutta`，按其对应的时区（`Asia/Kolkata`）计算。未知或非 IANA 的时区回退到 "
+"UTC；页面会显示所用的时区。夏令时结束时重复的那个小时只算一次。"
 
-#: ../operator/active-hours.md:16
+#: ../operator/active-hours.md:15
 msgid "What it reads"
 msgstr "读取什么"
 
-#: ../operator/active-hours.md:18
+#: ../operator/active-hours.md:17
 msgid ""
-"One query of the account's `api_logs` rows in the window, through the "
-"account's own index. It reads only each request's time: no model, key, "
-"prompt or response. A query still running after 5 seconds is stopped, and"
-" the page says the figures could not be read. An answer is kept for a "
-"minute for each account, period and time zone."
+"Only the time of each of the account's `api_logs` rows; no model, key, "
+"prompt or response. A query is cancelled after 5 seconds, leaving the "
+"figures `null`. Results are cached for a minute per account, period and "
+"time zone."
 msgstr ""
-"对该账户在窗口内的 `api_logs` 行做一次查询，走账户自己的索引。只读取每个请求的时间，不读取模型、密钥、提示词或回答。查询运行超过 5 "
-"秒会被停止，页面会说明暂时读取不到数据。每个账户、统计范围和时区的结果会缓存一分钟。"
+"只读取该账户每条 `api_logs` 行的时间，不读取模型、密钥、提示词或回答。查询超过 5 秒会被取消，数字为 "
+"`null`。结果按账户、统计范围和时区缓存一分钟。"
 
-#: ../operator/active-hours.md:20
+#: ../operator/active-hours.md:19
 msgid "Endpoints"
 msgstr "接口"
 
@@ -141,18 +132,15 @@ msgstr "管理员"
 msgid "`days`: 1 to 90, 30 by default; `tz`: as above"
 msgstr "`days`：1 到 90，默认 30；`tz`：同上"
 
-#: ../operator/active-hours.md:27
+#: ../operator/active-hours.md:26
 msgid ""
-"Both answer `days`, `timezone` (the zone the hours were counted in), "
-"`start` (the local midnight that starts the window), `end`, "
-"`window_hours` (the clock hours the window has touched), `requests`, "
-"`active_hours`, `active_days` and `cells`: one entry per weekday (`0` for"
-" Monday to `6` for Sunday) and hour (`0` to `23`) that had requests, with"
-" its `requests` and its `active_hours`. The figures are `null` when the "
-"query was stopped."
+"Both return `days`, `timezone`, `start` (local midnight of the first "
+"day), `end`, `window_hours` (clock hours covered), `requests`, "
+"`active_hours`, `active_days` and `cells`: one per weekday (`0` Monday to"
+" `6` Sunday) and hour (`0` to `23`) with requests, giving its `requests` "
+"and `active_hours`."
 msgstr ""
 "两个接口都返回 "
-"`days`、`timezone`（统计所用的时区）、`start`（窗口开始的本地零点）、`end`、`window_hours`（窗口经过的整点小时数）、`requests`、`active_hours`、`active_days`"
-" 和 `cells`：每个有请求的星期几（`0` 表示星期一，`6` 表示星期日）和小时（`0` 到 `23`）一项，包含它的 "
-"`requests` 和 `active_hours`。查询被停止时这些数字为 `null`。"
-
+"`days`、`timezone`、`start`（第一天的本地零点）、`end`、`window_hours`（经过的整点小时数）、`requests`、`active_hours`、`active_days`"
+" 和 `cells`：每个有请求的星期几（`0` 为星期一到 `6` 为星期日）和小时（`0` 到 `23`）一项，给出其 `requests` "
+"和 `active_hours`。"

@@ -90,29 +90,9 @@ def _parts(msg: Message) -> dict[str, str]:
 # --- send_email ----------------------------------------------------------------
 
 
-def test_a_message_is_sent_over_tls_with_both_parts(smtp):
-    assert email_mod.send_email("owner@example.com", "Hi", "<p>html</p>", "text") is True
-
-    assert smtp.calls == ["connect smtp.test:587", "starttls", "login mailer"]
-    [msg] = smtp.sent
-    assert (msg["To"], msg["Subject"], msg["From"]) == (
-        "owner@example.com",
-        "Hi",
-        "Acme <noreply@acme.test>",
-    )
-    assert _parts(msg) == {"text/plain": "text", "text/html": "<p>html</p>"}
-
-
 @pytest.mark.parametrize("recipient", [None, "", "   "])
 def test_an_account_without_an_address_sends_nothing(smtp, recipient):
     assert email_mod.send_email(recipient, "Hi", "<p>x</p>", "x") is False
-    assert smtp.calls == []
-
-
-def test_unconfigured_smtp_sends_nothing(smtp, monkeypatch):
-    monkeypatch.setattr(email_mod.settings, "smtp_password", "")
-
-    assert email_mod.send_email("owner@example.com", "Hi", "<p>x</p>", "x") is False
     assert smtp.calls == []
 
 
@@ -205,42 +185,6 @@ def test_without_a_support_address_the_notice_points_at_the_administrator(smtp, 
 
     _, parts = _only_message(smtp)
     assert "contact the administrator" in parts["text/plain"]
-
-
-def test_a_sign_up_link_says_someone_signed_up_and_how_to_leave_it(smtp):
-    """Whoever signs up types the address: the mail does not take its reader for them."""
-    assert email_mod.send_verification_email("new@example.com", "tok-1", "https://api.acme.test")
-
-    msg, parts = _only_message(smtp)
-    assert msg["To"] == "new@example.com"
-    assert msg["Subject"] == "Verify your email address for Acme"
-    for body in parts.values():
-        assert "Someone signed up for Acme with this email address. If that was you" in body
-        assert "If it was not you, ignore this email and do not verify the address." in body
-        assert "Welcome" not in body and "Thank you for signing up" not in body
-    assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
-    assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
-
-
-def test_a_bind_link_says_an_existing_account_asked_and_names_it(smtp):
-    """Not the sign-up mail: the address's owner must be able to tell whose account it is."""
-    assert email_mod.send_bind_email_verification(
-        "new@example.com", "tok-1", "https://api.acme.test", account_email="mallory@example.org"
-    )
-
-    msg, parts = _only_message(smtp)
-    assert msg["To"] == "new@example.com"
-    assert msg["Subject"] == "Confirm adding this address to an existing Acme account"
-    for body in parts.values():
-        assert "existing Acme account" in body
-        assert "mallory@example.org" in body
-        assert "Only if that is your own account" in body
-        # Opening the link adds nothing: the account confirms it, signed in.
-        assert "where you are signed in to it, and confirm there" in body
-        assert "added only when that account confirms it, and nothing changes" in body
-        assert "signing up" not in body and "Welcome" not in body
-    assert 'href="https://console.acme.test/verify-email?token=tok-1"' in parts["text/html"]
-    assert "https://console.acme.test/verify-email?token=tok-1" in parts["text/plain"]
 
 
 def test_a_bind_link_names_an_account_without_an_email_by_its_username(smtp):

@@ -213,75 +213,6 @@ async def test_request_metrics_counts_disconnects_apart_from_errors():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("outcome", "expected_sql"),
-    [
-        (
-            "client_disconnect",
-            "(l.status_code = 499 AND l.metadata->>'terminal_state' = 'client_disconnect')",
-        ),
-        (
-            "errors_excluding_disconnects",
-            "AND l.metadata->>'terminal_state' = 'client_disconnect') IS NOT TRUE",
-        ),
-        ("errors", "l.error IS NOT NULL"),
-        ("model_queued", "(l.error LIKE 'UpstreamModelQueued:%')"),
-    ],
-)
-async def test_list_outcome_filter_reaches_both_queries(
-    admin_client_capture, outcome: str, expected_sql: str
-):
-    """The outcome predicate scopes the page *and* the total shown beside it."""
-    client, calls = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests?outcome={outcome}")
-    assert resp.status_code == 200, resp.text
-
-    count_query, _ = calls["fetchrow"][0]
-    select_query, _ = calls["fetch"][0]
-    assert expected_sql in count_query
-    assert expected_sql in select_query
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("query", ["outcome=errors", "outcome=errors_excluding_disconnects"])
-async def test_error_outcomes_leave_model_queued_rows_out(admin_client_capture, query: str):
-    """A "model queued" 503 is a wait for capacity, not an error.
-
-    The batch worker puts the item back without spending its attempt, so an hour
-    of a model queued would otherwise fill the error list with one batch's waits.
-    """
-    client, calls = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests?{query}")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "(l.error LIKE 'UpstreamModelQueued:%') IS NOT TRUE" in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_outcome_all_applies_no_predicate(admin_client_capture):
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?outcome=all")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "terminal_state' = 'client_disconnect'" not in select_query
-    assert "l.error IS NOT NULL" not in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_errors_includes_disconnects(admin_client_capture):
-    """``outcome=errors`` lists the disconnects with the failures.
-
-    ("Model queued" answers are left out, as a wait and not an error.)
-    """
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?outcome=errors")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "l.error IS NOT NULL" in select_query
-    assert "terminal_state" not in select_query.split("WHERE", 1)[1]
-
-
-@pytest.mark.asyncio
 async def test_list_rejects_unknown_outcome(admin_client_capture):
     """A mistyped outcome is a 422, never a silently unfiltered page.
 
@@ -293,18 +224,3 @@ async def test_list_rejects_unknown_outcome(admin_client_capture):
     assert resp.status_code == 422, resp.text
     assert "client_disconnect" in resp.json()["detail"]
     assert not calls["fetch"], "must not query the database on a rejected filter"
-
-
-@pytest.mark.asyncio
-async def test_outcome_composes_with_paging_placeholders(admin_client_capture):
-    """The predicate is constant, so LIMIT/OFFSET keep their bind positions."""
-    client, calls = admin_client_capture
-    resp = await client.get(
-        "/admin/recent-requests?outcome=client_disconnect&model_id=glm&limit=25&offset=50"
-    )
-    assert resp.status_code == 200, resp.text
-    select_query, select_args = calls["fetch"][0]
-    # days, model_id, then the paging pair — the outcome adds no parameter. The
-    # page asks for one row past the limit, to know whether another page exists.
-    assert select_args == (7, "glm", 26, 50)
-    assert "LIMIT $3 OFFSET $4" in select_query

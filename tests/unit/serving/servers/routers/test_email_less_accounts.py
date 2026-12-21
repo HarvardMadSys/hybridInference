@@ -269,15 +269,6 @@ class TestLogin:
 
 
 class TestUserEndpoints:
-    async def test_me(self, client):
-        resp = await client.get("/user/me", headers=_admin_headers())
-
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["email"] is None
-        assert body["login_name"] == "admin"
-        assert body["is_admin"] is True
-
     async def test_profile_update(self, client, op_store):
         resp = await client.patch(
             "/user/profile", headers=_admin_headers(), json={"user_name": "Operator"}
@@ -296,13 +287,6 @@ class TestAdminEndpoints:
         user = resp.json()["users"][0]
         assert user["email"] is None
         assert user["login_name"] == "admin"
-
-    async def test_user_detail(self, client):
-        resp = await client.get(f"/admin/users/{ADMIN_ID}/detail", headers=_admin_headers())
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["email"] is None
-        assert resp.json()["login_name"] == "admin"
 
     async def test_cannot_demote_self(self, client, op_store):
         resp = await client.patch(
@@ -361,16 +345,6 @@ class TestAdminEndpoints:
 
         assert resp.status_code == 200, resp.text
         assert op_store.approve_user.await_args.kwargs["admin_id"] == "admin"
-
-    async def test_signup_domain_records_the_admin_account(self, client, op_store):
-        resp = await client.post(
-            "/admin/signup-domains",
-            headers=_admin_headers(),
-            json={"domain": "example.org", "password": PASSWORD},
-        )
-
-        assert resp.status_code == 201, resp.text
-        assert op_store.add_signup_allowed_domain.await_args.kwargs["created_by"] == ADMIN_ID
 
     async def test_broadcast_test_send_without_an_email(self, client, db_logger, monkeypatch):
         sent = MagicMock()

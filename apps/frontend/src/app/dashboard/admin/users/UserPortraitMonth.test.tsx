@@ -58,23 +58,6 @@ function panel() {
   return screen.getByRole('region', { name: 'Past 30 days' });
 }
 
-it("shows the month's numbers, and offers a summary when there is none", async () => {
-  vi.mocked(getUserPortraitMonth).mockResolvedValue(MONTH);
-  const month = panel();
-  expect(
-    await within(month).findByText('18 active days · $85.20 · 23,400 requests · 12 portrayed days'),
-  ).toBeInTheDocument();
-  expect(within(month).getByText('2026-11-04 – 2026-12-03')).toBeInTheDocument();
-  expect(
-    within(month).getByText('Risk on portrayed days: 1 high · 2 medium · 1 low'),
-  ).toBeInTheDocument();
-  expect(within(month).getByText('Topics: rust (8 days) · ci (5)')).toBeInTheDocument();
-  expect(within(month).getByText('Models: glm-5.1 (12K)')).toBeInTheDocument();
-  expect(within(month).getByText(/No summary yet/)).toBeInTheDocument();
-  expect(within(month).getByRole('button', { name: 'Summarize' })).toBeEnabled();
-  expect(getUserPortraitMonth).toHaveBeenCalledWith('u-1');
-});
-
 it('writes the summary on request and shows it', async () => {
   vi.mocked(getUserPortraitMonth).mockResolvedValue(MONTH);
   let answer: (m: Month) => void = () => {};

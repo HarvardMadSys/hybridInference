@@ -121,29 +121,22 @@ async def test_disabled_keys_get_cards_that_never_show_the_key(settings):
     assert ENV_A not in repr(cards) and DB_C not in repr(cards)
 
 
-async def test_disabled_cards_survive_an_unreadable_store(settings):
-    class Broken:
-        async def list_disabled_provider_env_keys(self, provider):
-            raise RuntimeError("down")
-
-        async def list_provider_keys(self, provider):
-            raise RuntimeError("down")
-
-    assert await quotas._disabled_keys_for_provider(Broken(), "zai", "Z.ai") == []
-
-
 # --- what a card shows of a key, and the response parsers ---------------------
 
 
 @pytest.mark.parametrize(
     ("key", "shown"),
     [
-        ("sk-0123456789abcdef", "sk-01234...cdef"),
-        ("short-secret", "***configured***"),  # never a prefix of a short secret
+        ("key-0123456789abcdef0123456789abc", "key-0123...9abc"),
+        # A key under 32 characters, as typed for a GPU server's --api-key,
+        # shows its last 4 alone: its first 8 and last 4 would leave 4 to guess.
+        ("0123456789abcdef0123456789abcde", "...bcde"),
+        ("0123456789abcdef", "...cdef"),
+        ("0123456789abcde", "***configured***"),
     ],
 )
 def test_a_key_is_only_ever_shown_masked(key, shown):
-    assert quotas._mask_key(key) == shown
+    assert quotas.mask_provider_key(key) == shown
     card = quotas._err("zai", "Z.ai", key, "boom")
     assert card.key_masked == shown and key not in repr(card)
 

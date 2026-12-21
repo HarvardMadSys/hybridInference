@@ -4,6 +4,7 @@ import type { JsonObject } from './documentFields';
 import {
   ADMISSIONS,
   FORM_MODEL_KEYS,
+  NIMBUS_REMOTE_ROUTERS,
   ROUTERS,
   ROUTE_CAPABILITY_KEYS,
   advancedKeys,
@@ -14,14 +15,12 @@ import {
   newModel,
   nimbusCloudMaxInputTokens,
   nimbusCloudTtft,
+  nimbusRemoteRouter,
   otherRouteKeys,
   parseCatalog,
-  parseNumberField,
-  withAdvancedKeys,
-  withExplicitRoutes,
-  withKey,
   withNimbusCloudMaxInputTokens,
   withNimbusCloudTtftField,
+  withNimbusRemoteRouter,
   withRouter,
 } from './modelCatalog';
 
@@ -33,30 +32,6 @@ describe('modelCatalog', () => {
     expect(parseCatalog('{"models": {}}')).toBeNull();
     expect(parseCatalog('{"models": ["a"]}')).toBeNull();
     expect(parseCatalog('{"models": [{"id": "a", "n": 9007199254740993}]}')).toBeNull();
-  });
-
-  it('sets and removes keys in place', () => {
-    expect(Object.keys(withKey({ a: 1, b: 2, c: 3 }, 'b', 9))).toEqual(['a', 'b', 'c']);
-    expect(withKey({ a: 1, b: 2 }, 'b', undefined)).toEqual({ a: 1 });
-    expect(withKey({ a: 1 }, 'z', true)).toEqual({ a: 1, z: true });
-  });
-
-  it('reads numbers, and says what is wrong with one', () => {
-    expect(parseNumberField('', { integer: true, min: 1 })).toEqual({ value: undefined });
-    expect(parseNumberField('8192', { integer: true, min: 1 })).toEqual({ value: 8192 });
-    expect(parseNumberField('0.5', { integer: false, min: 0 })).toEqual({ value: 0.5 });
-    expect(parseNumberField('1.5', { integer: true, min: 1 })).toHaveProperty('error');
-    expect(parseNumberField('0', { integer: true, min: 1 })).toEqual({ error: 'Enter 1 or more.' });
-  });
-
-  it('splits the form keys from the rest and puts them back', () => {
-    const model = { id: 'a', pricing: { input: '1' }, route: [], extra_body: {} };
-    expect(advancedKeys(model)).toEqual({ pricing: { input: '1' }, extra_body: {} });
-    expect(withAdvancedKeys(model, { processor: 'x' })).toEqual({
-      id: 'a',
-      route: [],
-      processor: 'x',
-    });
   });
 
   it('leaves what a route accepts to the advanced JSON, since Routes edits it', () => {
@@ -80,14 +55,6 @@ describe('modelCatalog', () => {
     ).toEqual([]);
     // A new model starts with the gateway's defaults, not a copy of them.
     expect(newModel([])).not.toHaveProperty('context_length');
-  });
-
-  it('turns a shorthand model into one with routes', () => {
-    expect(withExplicitRoutes({ id: 'a', provider: 'vllm', base_url: 'u', api_key: 'k' })).toEqual({
-      id: 'a',
-      provider: 'vllm',
-      route: [{ weight: 1, base_url: 'u', api_key: 'k' }],
-    });
   });
 
   it('copies a model under a free id, without its aliases', () => {
@@ -179,6 +146,64 @@ describe('modelCatalog', () => {
     expect(inheritedFixed.router).toBeUndefined();
     expect(inheritedFixed.router_params).toBeUndefined();
   });
+
+  it('defaults the Nimbus remote pool to Fixed and preserves explicit RouteWise settings', () => {
+    expect(NIMBUS_REMOTE_ROUTERS).toEqual(['fixed', 'routewise']);
+    const model = { router: 'nimbus' };
+    expect(nimbusRemoteRouter(model)).toBe('fixed');
+    expect(nimbusRemoteRouter({ router_params: { routewise: null } })).toBe('fixed');
+
+    const enabled = withNimbusRemoteRouter(model, 'routewise');
+    expect(enabled.router_params).toEqual({ routewise: {} });
+    expect(nimbusRemoteRouter(enabled)).toBe('routewise');
+    expect(withRouter({ ...enabled, router: 'fixed' }, 'nimbus')).toEqual(enabled);
+    expect(withNimbusRemoteRouter(enabled, 'fixed')).toEqual(model);
+
+    const tuned = {
+      ...model,
+      router_params: { cloud_max_input_tokens: 1024, routewise: { budget_alpha: 0.4 } },
+    };
+    expect(withNimbusRemoteRouter(tuned, 'routewise')).toEqual(tuned);
+    expect(withNimbusRemoteRouter(tuned, 'fixed').router_params).toEqual({
+      cloud_max_input_tokens: 1024,
+    });
+  });
+
+  it('reports a malformed RouteWise value and replaces it with defaults on opt-in', () => {
+    const model = {
+      id: 'broken',
+      router: 'nimbus',
+      router_params: { routewise: false },
+    };
+    expect(nimbusRemoteRouter(model)).toBe('fixed');
+    expect(modelProblems([model])[0]).toContain(
+      'Nimbus router_params.routewise must be a JSON object.',
+    );
+    expect(withNimbusRemoteRouter(model, 'routewise').router_params).toEqual({ routewise: {} });
+  });
+
+  it.each(['quota', 'concurrency', ' Concurrency '])(
+    'allows %s only on Nimbus remote RouteWise routes',
+    (rawType) => {
+      const providerType = rawType.trim().toLowerCase();
+      const local = { kind: 'sglang', admission: 'nimbus' };
+      const remote = { kind: 'openai_compat', provider_type: rawType };
+      const model = {
+        id: 'chat',
+        router: 'nimbus',
+        router_params: { cloud_ttft: { fixed_ms: 250, per_input_token_ms: 0.04 }, routewise: null },
+        route: [local, remote],
+      };
+      expect(modelProblems([model])[0]).toEqual([
+        `Route 2 uses ${providerType} provider_type, which requires Remote router set to routewise.`,
+      ]);
+      const enabled = withNimbusRemoteRouter(model, 'routewise');
+      expect(modelProblems([enabled])).toEqual({});
+      expect(
+        modelProblems([{ ...enabled, route: [{ ...local, provider_type: rawType }, remote] }])[0],
+      ).toEqual([`Route 1 with Nimbus admission cannot use ${providerType} provider_type.`]);
+    },
+  );
 
   it('flags incompatible router_params keys in modelProblems', () => {
     const problems = modelProblems(

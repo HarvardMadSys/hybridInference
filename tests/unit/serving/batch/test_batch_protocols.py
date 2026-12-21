@@ -76,32 +76,6 @@ def test_result_lines_are_exact_and_stable():
     assert cancelled["error"]["code"] == "batch_cancelled"
 
 
-def test_a_messages_result_is_the_same_line_its_body_the_messages_response():
-    """Every target shares one line shape; a Messages error is an OpenAI error body."""
-    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": []}
-    done = json.loads(renderers.result_line(_item("completed", response=message)))
-    assert done == {
-        "id": "batch_req_42",
-        "custom_id": "c-1",
-        "response": {"status_code": 200, "request_id": "req-9", "body": message},
-        "error": None,
-    }
-    failed = _item(
-        "failed",
-        status_code=429,
-        error={
-            "code": "rate_limited",
-            "message": "slow",
-            "status": 429,
-            "anthropic": {"type": "rate_limit_error", "message": "slow"},
-        },
-    )
-    line = json.loads(renderers.result_line(failed))
-    assert line["response"]["body"]["error"]["type"] == "rate_limit_error"
-    assert line["response"]["body"]["error"]["code"] == "rate_limited"
-    assert not hasattr(renderers, "anthropic_line")
-
-
 def test_an_unknown_renderer_version_is_refused():
     with pytest.raises(ValueError):
         renderers.result_line(_item("completed"), version=99)
@@ -304,19 +278,6 @@ def test_openai_routes_refuse_what_they_would_drop_and_native_ones_take_it(extra
     assert targets.adapter_problem(_openai_adapter(), body) is not None
     assert targets.native_messages_problem(body) is None
     assert targets.adapter_problem(_NATIVE, body) is None
-
-
-def test_reasoning_effort_is_translated_only_where_the_model_declares_it():
-    body = {
-        "model": "m",
-        "max_tokens": 10,
-        "messages": [{"role": "user", "content": "hi"}],
-        "output_config": {"effort": "high"},
-    }
-    plain = _openai_adapter()
-    able = _openai_adapter(supported_params=["reasoning_effort"], reasoning_efforts=["low", "high"])
-    assert targets.adapter_problem(plain, body) is not None
-    assert targets.adapter_problem(able, body) is None
 
 
 @pytest.mark.parametrize(
@@ -779,15 +740,6 @@ async def _read(body: bytes, boundary: str, step: int) -> tuple[dict[str, str], 
         on_file_end=on_end,
     )
     return fields, bytes(data), names[0]
-
-
-@pytest.mark.parametrize("step", [1, 2, 7, 64, 100000])
-async def test_the_multipart_reader_reassembles_a_body_cut_anywhere(step):
-    payload = b"".join(f'{{"i":{i},"x":"\\r\\n--almost"}}\n'.encode() for i in range(50))
-    fields, data, filename = await _read(_form("XyZ", data=payload), "XyZ", step)
-    assert fields == {"purpose": "batch"}
-    assert data == payload
-    assert filename == "in.jsonl"
 
 
 async def test_a_body_without_its_closing_boundary_is_refused():

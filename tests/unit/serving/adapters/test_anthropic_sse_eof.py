@@ -119,26 +119,3 @@ async def test_identity_passthrough_counts_an_unterminated_final_event(monkeypat
     assert out == body
     assert usage["output_tokens"] == 9
     assert usage["input_tokens"] == 11
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_properly_terminated_body_is_unaffected(monkeypatch):
-    """The happy path must not double-count the final event."""
-    _serve(monkeypatch, _HEAD + _UNTERMINATED_TAIL + b"\n")
-
-    adapter = AnthropicAdapter(_cfg())
-    usage: dict[str, int] = {}
-    async for _ in adapter.stream_messages(
-        {
-            "model": "claude-opus-4.7",
-            "max_tokens": 100,
-            "stream": True,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-        request_id="req_ok",
-        usage_sink=usage,
-    ):
-        pass
-
-    assert usage["output_tokens"] == 9

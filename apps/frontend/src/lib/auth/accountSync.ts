@@ -11,6 +11,8 @@
  * is unavailable nothing is announced and the refresh check still applies.
  */
 
+import { createLazyBroadcastChannel } from './broadcastChannel';
+
 const CHANNEL = 'hybridinference:accounts';
 
 type AccountSyncMessage =
@@ -22,18 +24,7 @@ type AccountSyncMessage =
 // One channel object per tab, for sending and receiving alike. A message is
 // delivered to every *other* object with the channel's name, including ones in
 // the sending tab, so a second object here would hear this tab's own news.
-let channel: BroadcastChannel | null | undefined;
-
-function tabChannel(): BroadcastChannel | null {
-  if (channel === undefined) {
-    try {
-      channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL);
-    } catch {
-      channel = null;
-    }
-  }
-  return channel;
-}
+const tabChannel = createLazyBroadcastChannel(CHANNEL);
 
 export function announceAccounts(message: AccountSyncMessage): void {
   try {

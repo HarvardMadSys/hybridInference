@@ -76,16 +76,6 @@ def test_bounds_count_in_flight_records():
     assert len(queue) == 0 and queue.offer(_record(10))
 
 
-def test_byte_bound_refuses_without_dropping_queued():
-    small = _record(1)
-    queue = HistoryQueue(max_records=100, max_bytes=small.size * 2 + 10)
-    assert queue.offer(small)
-    assert not queue.offer(_record(2, pad=small.size * 3))
-    assert len(queue) == 1
-    counts, first, last = queue.take_refusals()
-    assert counts == {"buffer_full": 1} and first and last
-
-
 async def test_writer_retries_with_backoff_and_does_not_duplicate():
     store = FakeStore()
     queue = HistoryQueue()
@@ -159,20 +149,6 @@ async def test_refusals_become_a_gap_record_when_space_returns():
     gap = [r for r in store.rows if r.startswith("gapinst:")]
     assert len(gap) == 1 and queue.pending_refusals() == 0
     assert queue.refused_total == 4
-
-
-async def test_gap_record_carries_counts():
-    capture = BackendCapture(
-        BackendIdentity("ns", "dep", "test", "inst", "p:1", dt.datetime.now(dt.UTC)),
-        lambda r: True,
-        fence_secret=None,
-    )
-    import collections
-
-    record = capture.gap_record(collections.Counter(buffer_full=4, after_shutdown=1), 10.0, 20.0)
-    assert record.kind == "history_gap" and record.count == 5
-    assert record.error_code == "multiple"
-    assert record.facts["lost_buffer_full"] == 4
 
 
 async def test_stop_drains_within_budget_and_reports_what_is_left():

@@ -42,6 +42,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # The job's token can push and publish releases: keep it out of
+          # .git/config, where every later step could read it. The repository
+          # is public, so `git fetch` needs none; `gh` gets it as GH_TOKEN.
+          persist-credentials: false
 
       - name: Check the commit is on dev
         id: target

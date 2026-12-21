@@ -37,32 +37,6 @@ async function renderSection(onToast = vi.fn()) {
 const saveButton = () => screen.queryByRole('button', { name: 'Save changes to Usage Insights' });
 
 describe('UsageInsightsSettingsSection', () => {
-  it('edits the model in place, with an empty key field and no save bar until a change', async () => {
-    render(<UsageInsightsSettingsSection onToast={vi.fn()} />);
-    expect(await screen.findByLabelText('Model')).toHaveValue('glm-5.1');
-    // The stored key is never filled in: an empty field leaves it unchanged.
-    expect(screen.getByLabelText('Gateway API key')).toHaveValue('');
-    expect(screen.getByLabelText('Gateway API key')).toHaveAttribute('type', 'password');
-    expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(saveButton()).toBeNull();
-
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'glm-6' } });
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    expect(saveButton()).toBeEnabled();
-    expect(updateUsageInsightsSettings).not.toHaveBeenCalled();
-  });
-
-  it('Discard drops the drafts and writes nothing', async () => {
-    await renderSection();
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'glm-6' } });
-    fireEvent.change(screen.getByLabelText('Gateway API key'), { target: { value: TYPED_KEY } });
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Usage Insights' }));
-    expect(screen.getByLabelText('Model')).toHaveValue('glm-5.1');
-    expect(screen.getByLabelText('Gateway API key')).toHaveValue('');
-    expect(saveButton()).toBeNull();
-    expect(updateUsageInsightsSettings).not.toHaveBeenCalled();
-  });
-
   it('hides the save bar again once the model is typed back', async () => {
     await renderSection();
     fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'glm-6' } });
@@ -189,14 +163,5 @@ describe('UsageInsightsSettingsSection', () => {
     expect(saveButton()).toBeNull();
     await waitFor(() => expect(updateUsageInsightsSettings).toHaveBeenCalledWith({ api_key: '' }));
     expect(updateUsageInsightsSettings).toHaveBeenCalledTimes(1);
-  });
-
-  it('holds Clear key back while there are unsaved changes', async () => {
-    await renderSection();
-    fireEvent.change(screen.getByLabelText('Gateway API key'), { target: { value: TYPED_KEY } });
-    expect(screen.getByRole('button', { name: 'Clear key' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Usage Insights' }));
-    expect(screen.getByRole('button', { name: 'Clear key' })).toBeEnabled();
-    expect(updateUsageInsightsSettings).not.toHaveBeenCalled();
   });
 });

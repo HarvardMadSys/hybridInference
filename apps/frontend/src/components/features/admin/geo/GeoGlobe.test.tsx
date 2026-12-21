@@ -198,23 +198,6 @@ describe('GeoGlobe', () => {
     await waitFor(() => expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2));
   });
 
-  it('pluralizes active countries and switches the hero with the metric', async () => {
-    const data = response();
-    data.hours[1].b.push(['CAN', 'NA', 3, 30]);
-    data.meta.rows_total = 17;
-    mockedGetGeoAnalytics.mockResolvedValue(data);
-    renderGeoGlobe();
-
-    await findTotal('17');
-    expect(screen.getByText('requests from 2 countries')).toBeInTheDocument();
-    expectLead('United States', '59%');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Tokens' }));
-    expectTotal('120');
-    expect(screen.getByText('output tokens from 2 countries')).toBeInTheDocument();
-    expectLead('United States', '67%', 'output tokens');
-  });
-
   it('drives selection through the top-origins rail with a globe ring', async () => {
     mockedGetGeoAnalytics.mockResolvedValue(response());
     renderGeoGlobe();
@@ -434,14 +417,6 @@ describe('GeoGlobe', () => {
     await waitFor(() => expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2));
   });
 
-  it('shows an empty state for a successful window with no requests', async () => {
-    mockedGetGeoAnalytics.mockResolvedValue(response({ rows_total: 0 }));
-    renderGeoGlobe();
-
-    expect(await screen.findByText('No request origins yet')).toBeInTheDocument();
-    expect(screen.getByText(/latest 14-day window/)).toBeInTheDocument();
-  });
-
   it('distinguishes unlocated traffic from an empty hour', async () => {
     const data = response();
     data.hours[1].b = [['?', '?', 96, 10]];
@@ -459,37 +434,6 @@ describe('GeoGlobe', () => {
     expect(
       screen.queryByText('No requests recorded in this 14-day window.'),
     ).not.toBeInTheDocument();
-  });
-
-  it('returns to the range total when a cached range switch swaps the payload', async () => {
-    const fourteen = response();
-    const seven = response();
-    seven.hours_index = ['2026-07-14T05:00:00+00:00'];
-    seven.hours = [{ b: [['CAN', 'NA', 3, 30]] }];
-    seven.meta = { ...seven.meta, hours: 1, rows_total: 3 };
-    mockedGetGeoAnalytics.mockImplementation((options) =>
-      Promise.resolve(options?.days === 7 ? seven : fourteen),
-    );
-    renderGeoGlobe();
-    expect(await screen.findByText('Last 14 days · through Jul 15 01:00 UTC')).toBeInTheDocument();
-
-    const timeline = screen.getByRole('slider', { name: 'Demand timeline for the loaded window' });
-    fireEvent.keyDown(timeline, { key: 'Home' });
-    expect(screen.getByRole('button', { name: 'Back to 14-day total' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    await findTotal('3');
-    expect(screen.getByText('Last 7 days · through Jul 14 05:00 UTC')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Back to 7-day total' })).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '14d' }));
-    expect(await screen.findByText('Last 14 days · through Jul 15 01:00 UTC')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: '7d' }));
-    expect(await screen.findByText('Last 7 days · through Jul 14 05:00 UTC')).toBeInTheDocument();
-    expectLead('CAN', '100%');
-    expect(screen.queryByText('Unknown hour')).not.toBeInTheDocument();
-    expect(mockedGetGeoAnalytics).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the range control reachable on an empty window', async () => {

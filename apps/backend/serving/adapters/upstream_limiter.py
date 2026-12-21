@@ -112,7 +112,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -120,6 +120,7 @@ import aiohttp
 from serving.adapters.base import (
     DeploymentType,
     ExplicitDeploymentType,
+    key_pool_provider_label,
     validate_deployment_type,
 )
 from serving.adapters.dispatch_watch import report_queued, report_sent
@@ -129,6 +130,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
 
@@ -1190,3 +1192,23 @@ async def upstream_slot(
         # Idempotent; only reached without a release if the block exited in a
         # way neither branch above saw.
         slot.release()
+
+
+async def acquire_single_key_slot(config: Any) -> UpstreamSlot:
+    """Take an outbound concurrency slot for a single-key adapter config."""
+    return await acquire_upstream_slot(
+        key_pool_provider_label(config),
+        config.api_key,
+        base_url=config.base_url,
+        deployment_type=config.deployment_type,
+    )
+
+
+def single_key_upstream_slot(config: Any) -> AbstractAsyncContextManager[UpstreamSlot]:
+    """Return an ``async with`` guard holding an outbound slot for a single-key config."""
+    return upstream_slot(
+        key_pool_provider_label(config),
+        config.api_key,
+        base_url=config.base_url,
+        deployment_type=config.deployment_type,
+    )

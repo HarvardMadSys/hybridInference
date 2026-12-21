@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="456" viewBox="0 0 560 456" role="img" aria-labelledby="overview-title overview-desc">
+  <title id="overview-title">HybridInference request flow</title>
+  <desc id="overview-desc">Apps send requests to the HybridInference Gateway. Nimbus checks whether your GPUs can meet the latency target locally. If not, RouteWise selects a cloud API provider to minimize latency within your budget.</desc>
+  <defs>
+    <marker id="oh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3f3f46" />
+    </marker>
+    <marker id="ohr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#a51c30" />
+    </marker>
+    <marker id="ohc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2463c9" />
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="559" height="455" rx="14" fill="#ffffff" stroke="#e4e4e7" />
+  <g transform="translate(20, 16)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#18181b">
+    <rect x="160" y="6" width="200" height="54" rx="12" fill="#ffffff" stroke="#d4d4d8" />
+    <text x="260" y="29" text-anchor="middle" font-weight="700">Your apps</text>
+    <text x="260" y="48" text-anchor="middle" fill="#6b6b76" font-size="13.5">OpenAI / Anthropic API</text>
+    <path d="M260 60 V94" stroke="#3f3f46" stroke-width="2" marker-end="url(#oh)" fill="none" />
+
+    <rect x="130" y="98" width="260" height="50" rx="12" fill="#18181b" />
+    <text x="260" y="128" text-anchor="middle" font-weight="700" fill="#ffffff">HybridInference Gateway</text>
+
+    <path d="M180 148 C160 176 130 180 125 202" stroke="#a51c30" stroke-width="2.4" fill="none" marker-end="url(#ohr)" />
+    <text x="122" y="182" text-anchor="end" fill="#a51c30" font-size="13.5" font-weight="600">Every request</text>
+
+    <rect x="10" y="206" width="230" height="84" rx="12" fill="#fbeef0" stroke="#a51c30" />
+    <text x="125" y="232" text-anchor="middle" font-weight="700" fill="#a51c30">Nimbus</text>
+    <text x="125" y="252" text-anchor="middle" fill="#3f3f46" font-size="13.5">Can we meet the</text>
+    <text x="125" y="269" text-anchor="middle" fill="#3f3f46" font-size="13.5">latency target locally?</text>
+
+    <path d="M242 248 H274" stroke="#2463c9" stroke-width="2.4" stroke-dasharray="5 4" fill="none" marker-end="url(#ohc)" />
+    <text x="258" y="238" text-anchor="middle" fill="#2463c9" font-size="12.5" font-weight="600">no</text>
+
+    <rect x="280" y="206" width="230" height="84" rx="12" fill="#eaf1fc" stroke="#2463c9" />
+    <text x="395" y="232" text-anchor="middle" font-weight="700" fill="#2463c9">RouteWise</text>
+    <text x="395" y="252" text-anchor="middle" fill="#3f3f46" font-size="13.5">How do we minimize</text>
+    <text x="395" y="269" text-anchor="middle" fill="#3f3f46" font-size="13.5">latency within budget?</text>
+
+    <path d="M125 290 V316" stroke="#a51c30" stroke-width="2.4" fill="none" marker-end="url(#ohr)" />
+    <text x="135" y="308" fill="#a51c30" font-size="12.5" font-weight="600">yes</text>
+    <path d="M395 290 V316" stroke="#2463c9" stroke-width="2.4" fill="none" marker-end="url(#ohc)" />
+
+    <rect x="10" y="320" width="230" height="98" rx="12" fill="#ffffff" stroke="#a51c30" stroke-width="1.5" />
+    <g transform="translate(43,340)">
+      <rect x="0" y="0" width="44" height="32" rx="4" fill="#fbeef0" stroke="#a51c30" stroke-width="1.5" />
+      <path d="M8 0 V-5 M18 0 V-5 M26 0 V-5 M36 0 V-5 M8 32 V37 M18 32 V37 M26 32 V37 M36 32 V37" stroke="#a51c30" stroke-width="1.5" />
+      <text x="22" y="20" text-anchor="middle" font-size="12" font-weight="700" fill="#a51c30">GPU</text>
+    </g>
+    <g transform="translate(103,340)">
+      <rect x="0" y="0" width="44" height="32" rx="4" fill="#fbeef0" stroke="#a51c30" stroke-width="1.5" />
+      <path d="M8 0 V-5 M18 0 V-5 M26 0 V-5 M36 0 V-5 M8 32 V37 M18 32 V37 M26 32 V37 M36 32 V37" stroke="#a51c30" stroke-width="1.5" />
+      <text x="22" y="20" text-anchor="middle" font-size="12" font-weight="700" fill="#a51c30">GPU</text>
+    </g>
+    <g transform="translate(163,340)">
+      <rect x="0" y="0" width="44" height="32" rx="4" fill="#fbeef0" stroke="#a51c30" stroke-width="1.5" />
+      <path d="M8 0 V-5 M18 0 V-5 M26 0 V-5 M36 0 V-5 M8 32 V37 M18 32 V37 M26 32 V37 M36 32 V37" stroke="#a51c30" stroke-width="1.5" />
+      <text x="22" y="20" text-anchor="middle" font-size="12" font-weight="700" fill="#a51c30">GPU</text>
+    </g>
+    <text x="125" y="396" text-anchor="middle" font-weight="700" font-size="14">Your GPUs</text>
+    <text x="125" y="411" text-anchor="middle" fill="#6b6b76" font-size="12">vLLM / SGLang / Ollama</text>
+
+    <rect x="280" y="320" width="230" height="98" rx="12" fill="#ffffff" stroke="#2463c9" stroke-width="1.5" />
+    <g font-size="11.5">
+      <rect x="291" y="340" width="64" height="32" rx="7" fill="#ffffff" stroke="#d4d4d8" />
+      <text x="323" y="360" text-anchor="middle">Together</text>
+      <rect x="363" y="340" width="64" height="32" rx="7" fill="#ffffff" stroke="#2463c9" />
+      <text x="395" y="360" text-anchor="middle">DeepInfra</text>
+      <rect x="435" y="340" width="64" height="32" rx="7" fill="#ffffff" stroke="#d4d4d8" />
+      <text x="467" y="360" text-anchor="middle">Fireworks</text>
+    </g>
+    <text x="395" y="396" text-anchor="middle" font-weight="700" font-size="14">Cloud API providers</text>
+    <text x="395" y="411" text-anchor="middle" fill="#6b6b76" font-size="12">pay per token</text>
+  </g>
+</svg>

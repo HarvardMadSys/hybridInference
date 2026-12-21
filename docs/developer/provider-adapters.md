@@ -1,22 +1,15 @@
 # Writing a Provider Adapter
 
-Read this page when you want the gateway to talk to a provider it doesn't
-support yet. It walks you from deciding whether you need any code at all,
-through writing and registering an adapter, to checking that requests reach the
-new provider.
-
-If the provider is already supported and you only want to serve another of its
-models, you don't need code; see
+An adapter lets the gateway talk to a new provider. Another model from a
+supported provider needs no code; see
 [Adding a New Model](../operator/adding-models.md).
 
 ## Step 1: decide whether you need an adapter at all
 
-Most providers don't need an adapter class. If the provider exposes an
-OpenAI-style `/chat/completions` endpoint, **don't write one.** Instead, add a
-provider profile in `apps/backend/serving/adapters/profiles.py` that describes
-its usage or path quirks. Then change `_build_adapter` in
-`apps/backend/serving/servers/registry.py` (which `_make_adapter` calls) in two
-places:
+For an OpenAI-style `/chat/completions` endpoint, **don't write an adapter.**
+Add a provider profile for its usage or path quirks in
+`apps/backend/serving/adapters/profiles.py`, then edit `_build_adapter` in
+`apps/backend/serving/servers/registry.py` (called by `_make_adapter`) twice:
 
 ```python
 # ...among the per-kind arms of _build_adapter:
@@ -42,20 +35,14 @@ if kind in (
     return OpenAICompatAdapter(model_cfg)
 ```
 
-Two more lists in the same module need the kind:
+Also add the kind to `RESERVED_PROVIDER_LABELS`, the kinds the catalog accepts
+and routes may not use as labels (a test catches a missing one), and to `_STREAM_USAGE_DEFAULT_KINDS` if the provider answers
+`stream_options.include_usage` with a final usage chunk. `deepseek`, `zai`,
+`kimi` and `minimax` are built this way.
 
-- **`RESERVED_PROVIDER_LABELS`.** This set is the list of kinds the catalog
-  accepts, and it stops routes from borrowing the kind as a label. A unit test
-  fails if a kind you can dispatch to is missing from it.
-- **`_STREAM_USAGE_DEFAULT_KINDS`**, if the provider answers
-  `stream_options.include_usage` with a final usage chunk.
-
-`deepseek`, `zai`, `kimi` and `minimax` are all built this way.
-
-You need a dedicated adapter only when the provider uses a different wire
-format, such as Gemini's `generateContent`, the Anthropic Messages API or
-OpenRouter's provider-pinning fields. `gemini`, `claude`, `anthropic` and
-`openrouter` each get their own branch:
+A different wire format (Gemini's `generateContent`, the Anthropic Messages
+API, OpenRouter's provider-pinning fields) needs an adapter and its own
+branch, like `gemini`, `claude`, `anthropic` and `openrouter`:
 
 ```python
 if kind == "your_provider":
@@ -64,10 +51,8 @@ if kind == "your_provider":
 
 ## Step 2: write the adapter (custom protocols only)
 
-Skip this step if you added a profile in step 1.
-
-Create `apps/backend/serving/adapters/your_provider.py`. The package root is
-`apps/backend`, so imports start with `serving.` or `routing.`:
+Otherwise, create `apps/backend/serving/adapters/your_provider.py`. Imports
+start with `serving.` or `routing.`, since the package root is `apps/backend`:
 
 ```python
 import json
@@ -220,7 +205,7 @@ class YourProviderAdapter(BaseAdapter):
                 continue
 ```
 
-Export the class from `apps/backend/serving/adapters/__init__.py`:
+Export it from `apps/backend/serving/adapters/__init__.py`:
 
 ```python
 from .your_provider import YourProviderAdapter
@@ -231,7 +216,7 @@ __all__ = [
 ]
 ```
 
-Then import it at the top of `apps/backend/serving/servers/registry.py`:
+Then import it in `apps/backend/serving/servers/registry.py`:
 
 ```python
 from serving.adapters import (
@@ -242,10 +227,10 @@ from serving.adapters import (
 
 ## Step 3: add the model to your registry
 
-Add an entry like this one to the `models` list of the catalog (**Admin →
-Routing → Models**). The
+Add an entry like this to the catalog's `models` list (**Admin → Routing →
+Models**); the
 [Configuration Reference](../operator/adding-models.md#configuration-reference)
-explains every field:
+explains each field:
 
 ```json
 {
@@ -271,34 +256,27 @@ explains every field:
 
 ## Step 4: set the variables
 
-The entry above refers to two variables. Add both in **Admin → Settings →
-Providers** with **Add variable**, mark the key **Secret**, and restart the
-backend.
-
-A gateway without a database reads them from `.env` instead. A gateway with a
-database also copies them from `.env` into the database at startup, unless it
-already stores that name:
+Add both in **Admin → Settings → Providers** (**Add variable**), mark the key
+**Secret** and restart. Without a database the gateway reads them
+from `.env`; with one, it copies them from `.env` at startup unless the name is
+already stored:
 
 ```bash
 YOUR_PROVIDER_BASE_URL=https://api.yourprovider.example/v1
 YOUR_PROVIDER_API_KEY=your-api-key-here
 ```
 
-If a `${VAR}` in `api_key`, `api_keys` or `base_url` is empty, the gateway
-skips the whole model and logs the model and the variable. To skip only that
-route instead, mark it `optional: true`.
+An empty `${VAR}` in `api_key`, `api_keys` or `base_url` makes the gateway skip
+the whole model and log both names; mark the route `optional: true` to skip
+only that route.
 
-## Step 5: verify it
-
-Restart the backend with your code, then send the model a request as
-described in
+Then restart the backend and send the model a request as in
 [Verify it through the gateway](../operator/adding-models.md#verify-it-through-the-gateway).
 
 ## Deployment-local adapters
 
-A deployment can add its own adapter without editing the built-in dispatch, by
-registering an adapter factory. The factory lives in a module that exposes a
-synchronous `register()` taking no arguments:
+A deployment can add an adapter without touching the built-in dispatch by
+registering a factory from a module's synchronous, no-argument `register()`:
 
 ```python
 from serving.adapters import ModelConfig, OpenAICompatAdapter
@@ -313,19 +291,15 @@ def register():
     register_adapter_factory("example_service", make_example_adapter)
 ```
 
-Set `BACKEND_EXTENSIONS` to the module's import name, and use
-`"kind": "example_service"` in the catalog.
-
-The factory receives the route's configuration dictionary before any built-in
-defaults are applied, so it has to supply its own profile and path defaults.
-Registering a kind twice fails. Replacing a built-in kind needs
-`register_adapter_factory(kind, factory, override=True)`, and the gateway logs
-it. See [Backend Extensions](backend-extensions.md) for how extensions load.
+Set `BACKEND_EXTENSIONS` to the module and use `"kind": "example_service"` in
+the catalog. The factory gets the route configuration before built-in
+defaults, so it supplies its own profile and path defaults. Registering a kind twice fails; replacing a built-in kind needs
+`override=True` and is logged. See [Backend Extensions](backend-extensions.md).
 
 ## BaseAdapter API reference
 
 Every adapter subclasses `BaseAdapter` (`apps/backend/serving/adapters/base.py`)
-and implements these two methods:
+and implements:
 
 ```python
 async def chat_completion(
@@ -339,11 +313,9 @@ async def stream_chat_completion(
     """Execute streaming chat completion."""
 ```
 
-The base class already serves the Anthropic Messages API: its `messages()` and
-`stream_messages()` translate to and from those two methods. An
-Anthropic-native adapter overrides them.
-
-The base class also gives you these helpers:
+The base class serves the Anthropic Messages API by translating `messages()` and
+`stream_messages()` to these; an Anthropic-native adapter overrides them. It
+also provides these helpers and attributes:
 
 ```python
 def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -373,8 +345,6 @@ def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> str
     """Format tool calls into an OpenAI-compatible streaming chunk."""
 ```
 
-And these attributes:
-
 ```python
 self.config       # ModelConfig instance
 self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
@@ -382,125 +352,89 @@ self.http         # AsyncHTTPClient (apps/backend/serving/http.py), shared
 
 ## Capabilities
 
-- **Images.** A model with `"input_modalities": ["text", "image"]` sends image
-  content blocks, so handle them in `chat_completion`. A route can declare
-  narrower modalities, so a text-only fallback never receives media.
-- **Tools.** With `"supports_tools": true`, convert the provider's tool calls to
-  the OpenAI shape and pass them to `format_response(tool_calls=...)`.
-- **Structured output.** With `"supports_structured_output": true`, forward
-  `response_format`. The gateway also checks replies itself; see
-  [Structured output checks](#structured-output-checks).
-- **Concurrency.** Don't add a limiter of your own. The gateway already caps
-  open requests per provider key and lowers the cap on 429 (see
-  [Outbound concurrency](../operator/routing.md#outbound-concurrency)). Wrap
-  your upstream call in a slot from
-  `apps/backend/serving/adapters/upstream_limiter.py`, as the built-in adapters
-  do.
+- Images: with `"input_modalities": ["text", "image"]`, handle image content
+  blocks in `chat_completion`. Narrower route modalities keep media from
+  text-only fallbacks.
+- Tools: with `"supports_tools": true`, convert tool calls to the OpenAI shape
+  and pass them to `format_response(tool_calls=...)`.
+- Structured output: with `"supports_structured_output": true`, forward
+  `response_format` ([checks below](#structured-output-checks)).
+- Concurrency: don't add a limiter; the gateway caps open requests per key
+  and lowers the cap on 429
+  ([Outbound concurrency](../operator/routing.md#outbound-concurrency)). Wrap
+  the upstream call in a slot from
+  `apps/backend/serving/adapters/upstream_limiter.py`.
 
 ### Structured output checks
 
-You don't need to validate structured output in your adapter. On top of
-forwarding `response_format`, the gateway does this:
+Adapters needn't validate structured output. The OpenAI-compatible adapter puts
+the format in the prompt when an endpoint can't take it; `kind: vllm` routes get
+`structured_outputs` with `disable_any_whitespace`; and a non-streaming reply
+that isn't valid JSON for the schema is retried up to twice with the schema in
+the prompt (unless `max_tokens` cut it off). If none conforms, the last reply
+is returned and `metadata.structured_output` in the request log records the
+attempts.
 
-- When an endpoint can't take the format, the OpenAI-compatible adapter puts it
-  in the prompt.
-- `kind: vllm` routes get `structured_outputs` with `disable_any_whitespace`.
-- A non-streaming reply that isn't valid JSON for the schema is retried up to
-  twice with the schema in the prompt (not when `max_tokens` cut it off). If no
-  attempt conforms, the last reply is returned as is, and
-  `metadata.structured_output` in the request log records the attempts.
+The check runs on the event loop, so it's bounded and never runs the schema's
+regexes or formats. A reply it skips is held only to being JSON, counted as
+conforming and logged as `structured_output_unchecked` with the reason (a
+schema refused at build time is logged then, not per reply). Upstream schema
+enforcement still applies. It skips:
 
-The check runs on the event loop, so it's bounded. It never runs the schema's
-regexes or formats, and it skips some schemas and some replies entirely. A
-reply that isn't checked against its schema is held only to being JSON.
+- schemas with over 64 KiB of JSON text, 64 levels of nesting, 8,192 objects
+  and arrays, 1,000 members in one of them, or 2,048 arrays and objects in
+  `enum` and `const` values; a `$ref` other than a JSON pointer into the schema
+  of at most 32 segments and 512 characters; a dynamic or recursive reference
+  or anchor; an `$id` or `$schema` below the root; or `true` or `false` among
+  `anyOf` or `oneOf` branches;
+- replies nested deeper than their length allows;
+- replies that don't fit the time budget.
 
-**Schemas it doesn't apply.** The check doesn't apply a schema that has any of
-these:
+**Nesting.** Errors copy the nested part once per level, so a reply may nest
+only as deep as keeps the copies within 4 MiB, and never past 64 levels. A
+character costs up to 4 bytes in an ASCII-only reply, 12 when all are within
+U+FFFF and 40 with any beyond, such as an emoji; with a `\u` escape, up to 16
+in an ASCII reply. In practice:
 
-- more than 64 KiB of JSON text;
-- more than 64 levels of nesting;
-- more than 8,192 objects and arrays;
-- more than 1,000 members in one of them;
-- more than 2,048 among the arrays and objects that make up `enum` and `const`
-  values;
-- a `$ref` other than a JSON pointer into the schema of up to 32 segments and
-  512 characters;
-- a dynamic or recursive reference or anchor;
-- an `$id` or `$schema` below its root;
-- `true` or `false` among the branches of an `anyOf` or `oneOf`.
+| Reply | 64 levels up to | Shallower |
+|---|---|---|
+| ASCII | 16 KiB | 8 levels at 128 KiB |
+| Chinese | some 5,400 characters | 16 levels at some 21,800 |
+| With an emoji | some 1,600 characters | 16 levels at some 6,500 |
 
-**Replies nested too deeply.** Nor does the check apply any schema to a reply
-nested more deeply than its length allows. An error describes the part of the
-reply it's about and copies what is nested once for each level. So the reply's
-arrays and objects may nest only as deeply as keeps those copies within 4 MiB,
-and never more than 64 levels. In those copies, a character takes up to:
+Any reply may nest 2 levels (an array of objects); 128 KiB nested 9 deep is
+held only to being JSON.
 
-| Reply | Bytes per character |
-|---|---|
-| ASCII only | 4 |
-| Other characters, all within U+FFFF | 12 |
-| A character past U+FFFF, such as an emoji | 40 |
-
-A `\u` escape can stand for any character: with one, a character takes up to
-16 bytes in an ASCII reply and 40 in any other. In practice:
-
-- An ASCII reply may nest 64 levels deep up to 16 KiB, and 8 at 128 KiB.
-- A reply in Chinese may nest 64 levels up to some 5,400 characters, and 16 at
-  some 21,800.
-- A reply with an emoji may nest 64 levels up to some 1,600 characters, and 16
-  at some 6,500.
-- A longer or deeper reply, such as one of 128 KiB nested 9 levels deep, is
-  held only to being JSON.
-- Any reply may nest 2 levels, as an array of objects does.
-
-**The time budget.** The checks of one request, its retries' included, stop at
-their next step once they have taken 5 ms of processor time or 10 ms of
-wall-clock time in all, finding how deeply each reply nests included. The step
-under way still finishes. It can take time in proportion to the schema, within
-the limits above, or to the reply's length: a step can describe the whole reply
-twice in errors. A description takes up to some 100 ns a character, and its
-copies up to some 2 ms more, or some 40 ns a character in a reply too long for
-4 MiB at 2 levels. Such a step took up to some 25 ms for a reply of 128 KB.
-Building the check for a schema text not checked recently can take a few
-milliseconds more, outside that budget.
-
-The time limit leaves larger replies unchecked. How large depends on the
-machine and on the reply's shape: of the order of a few hundred small objects
-or a thousand integers, but only some ten items under a 20-way `anyOf` when
-each matches one of its last branches.
-
-**What an unchecked reply looks like.** A reply that isn't checked against its
-schema, such as one nested too deep, is held only to being JSON, and
-`metadata.structured_output` counts it as conforming. The log records
-`structured_output_unchecked` with the reason. A schema refused when its check
-is built is logged then, not with each reply. An upstream that enforces the
-schema still does.
+**Time budget.** One request's checks, retries and nesting measurement
+included, stop at their next step after 5 ms of processor time or 10 ms of
+wall-clock time. The running step finishes; its time grows with the schema
+(within the limits above) or the reply, which it can describe twice in errors
+at up to some 100 ns a character plus up to some 2 ms of copies (some 40 ns a
+character in a reply too long for 4 MiB at 2 levels). One took some 25 ms on a
+128 KB reply. Building a check for a schema not checked recently can add a few
+milliseconds outside the budget. Depending on machine and shape, replies of a
+few hundred small objects or a thousand integers go unchecked, or only some ten
+items under a 20-way `anyOf` when each matches one of its last branches.
 
 ## Checklist
 
-Go through this list before you open a pull request:
-
-- Return the OpenAI response shape from `format_response()`, with integer
-  `UsageInfo` fields and a `finish_reason` of `stop`, `length`,
-  `content_filter` or `tool_calls`.
-- Prefer provider-reported usage; fall back to `estimate_prompt_tokens()` and
+- `format_response()` returns the OpenAI shape: integer `UsageInfo` fields and
+  a `finish_reason` of `stop`, `length`, `content_filter` or `tool_calls`.
+- Usage is provider-reported when possible, else `estimate_prompt_tokens()` and
   `estimate_text_tokens()`.
-- Stream SSE lines (`data: {json}\n\n`) with `format_stream_chunk()`. Send the
-  first content chunk as soon as you have it (time to first token is measured
-  from it), then the final usage chunk (`make_final_usage_chunk()`), then
-  `done_sentinel()`. Skip lines that are not valid JSON.
-- Use `self.http.json_post_with_retry()`, and give provider errors useful
-  messages.
-- Keep request and response shapes aligned with
-  `apps/backend/serving/schemas.py`, and keep provider-specific logic out of
+- Streams emit SSE lines (`data: {json}\n\n`) via `format_stream_chunk()`,
+  the first content chunk immediately (it sets time to first token), then
+  `make_final_usage_chunk()` and `done_sentinel()`, skipping invalid JSON
+  lines.
+- Requests use `self.http.json_post_with_retry()` and give useful provider
+  errors.
+- Shapes follow `apps/backend/serving/schemas.py`; provider logic stays out of
   shared code.
-- Test streaming and non-streaming paths, including large prompts.
-- Put keys, cookies and endpoints in settings and reference them as `${NAME}`.
-  The catalog refuses inline credentials, which it recognizes by the key they
-  sit under.
+- Both paths are tested, including large prompts.
+- Keys, cookies and endpoints are settings referenced as `${NAME}`; the catalog
+  refuses inline credentials, detected by the key they sit under.
 
-Two good examples to read: `apps/backend/serving/adapters/gemini.py` (a
-non-OpenAI format) and the `deepseek` profile in
-`apps/backend/serving/adapters/profiles.py` (an OpenAI-compatible provider with
-no adapter file). To see where adapters sit in a request, read
-[Architecture](architecture.md#adapters).
+Read `apps/backend/serving/adapters/gemini.py` (a non-OpenAI format) and the
+`deepseek` profile in `apps/backend/serving/adapters/profiles.py` (no adapter
+file) as examples, and [Architecture](architecture.md#adapters) for where
+adapters sit.

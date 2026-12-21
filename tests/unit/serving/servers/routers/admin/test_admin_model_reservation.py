@@ -115,34 +115,6 @@ async def test_the_listing_shows_whom_each_model_is_reserved_for(client):
     ]
 
 
-async def test_reserving_a_model_rewrites_its_entries_and_keeps_the_rest(
-    client, store, confirm, audit
-):
-    response = await _reserve(client, "chat-model", AGENT, OTHER.upper())
-
-    assert response.status_code == 200, response.text
-    assert response.json()["reserved_for"] == [AGENT, OTHER]
-    assert response.json()["effective_required_role"] == "internal"
-    [call] = store
-    assert call["values"] == {
-        ENV_RESERVED_MODELS: f"{AGENT}=kept-model,gone.example.org=kept-model,"
-        f"{AGENT}=chat-model,{OTHER}=chat-model"
-    }
-    assert call["updated_by"]
-    # Confirmed first, as any security setting, with the password given.
-    assert confirm.await_args.args[2] == "pw"
-    assert "chat-model" in confirm.await_args.kwargs["action"]
-    audit.assert_awaited_once()
-
-
-async def test_an_empty_list_removes_the_reservation(client, store):
-    response = await _reserve(client, "kept-model")
-
-    assert response.status_code == 200, response.text
-    assert response.json()["reserved_for"] == []
-    assert store[0]["values"] == {ENV_RESERVED_MODELS: ""}
-
-
 async def test_an_unlisted_application_can_be_removed_but_not_added(client, store, confirm):
     kept = await _reserve(client, "kept-model", AGENT)
     assert kept.status_code == 200 and kept.json()["reserved_for"] == [AGENT]

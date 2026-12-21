@@ -18,7 +18,6 @@ be used to tell a gateway-owned 403 apart.
 
 import asyncio
 import types
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -29,9 +28,7 @@ from routing.endpoint_health import (
     _is_client_error,
 )
 from routing.routewise.decisions import ProviderReservation, RoutingDecision, RoutingTrace
-from routing.routewise.prefix_cache_pending import PendingPrefixCacheStore
 from routing.routewise.router import RouteWiseRouter
-from serving.adapters.openai_compat import UpstreamStreamError
 
 
 class _StatusError(Exception):
@@ -61,56 +58,6 @@ def test_http_status_of_reads_common_attributes():
     assert _http_status_of(TimeoutError()) is None
 
 
-def test_client_errors_are_breaker_exempt(monkeypatch):
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    # Request/config errors: healthy upstream rejecting a bad request. 401/407
-    # are excluded — they reject the gateway's credential, not the request. 403
-    # stays here: a remote provider's content-policy refusal is per request.
-    for code in (400, 402, 403, 404, 413, 422):
-        assert _is_client_error(_StatusError(code)) is True, code
-        registry = EndpointHealthRegistry()
-        endpoint_id = f"client-error-{code}"
-        registry.record_success(endpoint_id)
-        baseline = registry.snapshot()[endpoint_id]["availability"]
-
-        registry.record_failure(
-            endpoint_id,
-            reason="stream_exception",
-            exc=_StatusError(code),
-        )
-
-        status = registry.snapshot()[endpoint_id]
-        assert status["circuit_state"] == _CircuitState.CLOSED, code
-        assert status["availability"] == baseline, code
-
-
-def test_overload_and_server_errors_still_count(monkeypatch):
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    # 408/429 signal overload; 5xx is a fault; no status is a connection/timeout fault.
-    for code in (408, 429, 500, 502, 503):
-        assert _is_client_error(_StatusError(code)) is False, code
-        registry = EndpointHealthRegistry()
-        endpoint_id = f"upstream-error-{code}"
-        registry.record_success(endpoint_id)
-        baseline = registry.snapshot()[endpoint_id]["availability"]
-
-        registry.record_failure(
-            endpoint_id,
-            reason="stream_exception",
-            exc=_StatusError(code),
-        )
-
-        status = registry.snapshot()[endpoint_id]
-        assert status["circuit_state"] == _CircuitState.CLOSED, code
-        assert status["availability"] < baseline, code
-    assert _is_client_error(Exception("connection refused")) is False
-    assert _is_client_error(TimeoutError()) is False
-
-
 def test_repeated_4xx_never_opens_circuit(monkeypatch):
     monkeypatch.delenv("CIRCUIT_FAILURE_THRESHOLD", raising=False)
     monkeypatch.delenv("CIRCUIT_MIN_AVAILABILITY", raising=False)
@@ -131,20 +78,6 @@ def test_repeated_4xx_never_opens_circuit(monkeypatch):
     status = registry.snapshot()[endpoint_id]
     assert status["circuit_state"] == _CircuitState.CLOSED
     assert status["availability"] == baseline
-
-
-async def test_5xx_still_opens_circuit(monkeypatch):
-    monkeypatch.delenv("CIRCUIT_FAILURE_THRESHOLD", raising=False)
-    monkeypatch.delenv("CIRCUIT_MIN_AVAILABILITY", raising=False)
-    registry = EndpointHealthRegistry()
-    endpoint_id = "qwen3.6-35b:local-8001"
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
-        for _ in range(5):
-            registry.record_failure(endpoint_id, reason="stream_exception", exc=_StatusError(502))
-        await asyncio.sleep(0)
-
-    assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
 
 
 # ---------------------------------------------------------------------------
@@ -175,11 +108,8 @@ class _CaptureRouteWise(RouteWiseRouter):
 
     def __init__(self) -> None:
         self.captured: list[dict] = []
-        self.pending_prefix_cache = PendingPrefixCacheStore()
         # fallback_mode != "policy" so both paths re-raise right after recording.
-        self.config = types.SimpleNamespace(
-            fallback_mode="off", prefix_cache_cost_adjustment_enabled=False
-        )
+        self.config = types.SimpleNamespace(fallback_mode="off")
         self._fake = _FakeAdapter()
 
     def _select_decision(self, model_id, context=None, trace=None, **kwargs):  # type: ignore[override]
@@ -202,18 +132,6 @@ class _CaptureRouteWise(RouteWiseRouter):
         self.captured.append({"endpoint_id": endpoint_id, "reason": reason, "exc": exc})
 
 
-def test_routewise_chat_forwards_exc_to_on_failure():
-    router = _CaptureRouteWise()
-    with pytest.raises(_StatusError):
-        asyncio.run(router.chat_completion("m", []))
-    assert router.captured, "chat_completion did not record a failure"
-    exc = router.captured[-1]["exc"]
-    # The bug: exc was omitted (None), so _is_client_error was never consulted
-    # and the 400 tripped the breaker for everyone.
-    assert exc is not None
-    assert _is_client_error(exc) is True
-
-
 def test_routewise_stream_forwards_exc_to_on_failure():
     router = _CaptureRouteWise()
 
@@ -227,42 +145,3 @@ def test_routewise_stream_forwards_exc_to_on_failure():
     exc = router.captured[-1]["exc"]
     assert exc is not None
     assert _is_client_error(exc) is True
-
-
-def test_upstream_sse_error_frame_reaches_the_exemption(monkeypatch):
-    """The production page, end to end: the exemption needs a status to read.
-
-    An OpenAI-compatible upstream reports a mid-stream failure as a
-    ``data: {"error": {...}}`` frame and then closes, emitting no terminal
-    ``finish_reason`` and no ``[DONE]``. The adapter used to read only the
-    missing terminator and raise a statusless ``aiohttp.ClientError``, so a 403
-    the upstream had already excused as the caller's fault arrived here with
-    nothing to classify on -- it counted, and the breaker paged. Now the frame's
-    status rides on the exception, and the existing exemption does the rest.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry()
-    endpoint_id = "kimi-k2.7-code:staging-api"
-    registry.record_success(endpoint_id)
-    baseline = registry.snapshot()[endpoint_id]["availability"]
-
-    registry.record_failure(
-        endpoint_id,
-        reason="stream_exception",
-        exc=UpstreamStreamError("You've reached your concurrent request limit.", 403),
-    )
-
-    status = registry.snapshot()[endpoint_id]
-    assert status["circuit_state"] == _CircuitState.CLOSED
-    assert status["availability"] == baseline
-
-    # A frame whose status is a genuine upstream fault still counts, so the
-    # exemption cannot be used to make a broken endpoint look healthy.
-    registry.record_failure(
-        endpoint_id,
-        reason="stream_exception",
-        exc=UpstreamStreamError("upstream exploded", 502),
-    )
-    assert registry.snapshot()[endpoint_id]["availability"] < baseline

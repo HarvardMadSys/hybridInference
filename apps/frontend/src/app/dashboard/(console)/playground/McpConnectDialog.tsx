@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Select } from '@/components/ui/Select';
+import { EyeIcon } from '@/components/ui/icons';
 
 export type McpAuthMode = 'none' | 'token' | 'headers';
 
@@ -51,25 +52,6 @@ export function mcpAuthHeaders(
   return {};
 }
 
-function EyeIcon({ open }: { open: boolean }) {
-  return (
-    <svg
-      aria-hidden="true"
-      className="h-4 w-4"
-      fill="none"
-      viewBox="0 0 24 24"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z" />
-      <circle cx="12" cy="12" r="3" />
-      {!open && <path d="M3 3l18 18" />}
-    </svg>
-  );
-}
-
 function SecretInput({
   value,
   onChange,
@@ -105,7 +87,7 @@ function SecretInput({
         disabled={disabled}
         className="absolute inset-y-0 right-0 flex w-9 items-center justify-center text-gray-400 transition hover:text-gray-700 disabled:opacity-40"
       >
-        <EyeIcon open={shown} />
+        <EyeIcon crossed={!shown} />
       </button>
     </div>
   );

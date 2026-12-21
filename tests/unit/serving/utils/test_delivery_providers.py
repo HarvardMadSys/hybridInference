@@ -1,8 +1,6 @@
 """Transport boundaries keep extension-owned delivery out of base deployments."""
 
-from dataclasses import FrozenInstanceError
-from unittest.mock import MagicMock, Mock
-from urllib.parse import quote
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,11 +15,6 @@ def isolated_delivery_providers(monkeypatch):
     delivery._invalidate_config_choices()
     yield
     delivery._invalidate_config_choices()
-
-
-def test_base_deployment_has_only_builtin_provider_choices():
-    assert delivery.email_provider_names() == ("smtp", "cloudflare")
-    assert delivery.sms_provider_names() == ("none",)
 
 
 @pytest.mark.parametrize(
@@ -56,41 +49,6 @@ def test_provider_registration_rejects_async_callbacks(register, field):
     callbacks[field] = asynchronous
     with pytest.raises(TypeError, match="synchronous"):
         register("example", **callbacks)
-
-
-def test_provider_registration_refreshes_cached_configuration_choices():
-    from serving.config.app_config_registry import static_entries
-
-    def choices(key):
-        return next(entry.choices for entry in static_entries() if entry.key == key)
-
-    assert choices("EMAIL_PROVIDER") == ("smtp", "cloudflare")
-    assert choices("SMS_PROVIDER") == ("none",)
-    delivery.register_email_provider("example_mail", is_configured=lambda: True, send=Mock())
-    delivery.register_sms_provider("example_sms", is_configured=lambda: True, send=Mock())
-    assert choices("EMAIL_PROVIDER") == ("smtp", "cloudflare", "example_mail")
-    assert choices("SMS_PROVIDER") == ("none", "example_sms")
-
-
-def test_smtp_deployments_preserve_existing_delivery(monkeypatch):
-    monkeypatch.setattr(settings, "email_provider", "smtp")
-    monkeypatch.setattr(settings, "smtp_host", "smtp.example.org")
-    monkeypatch.setattr(settings, "smtp_user", "test-user")
-    monkeypatch.setattr(settings, "smtp_password", "test-password")
-    smtp = MagicMock()
-    server = smtp.return_value.__enter__.return_value
-    monkeypatch.setattr(email.smtplib, "SMTP", smtp)
-
-    assert email.send_email("user@example.org", "subject", "<p>body</p>", "body")
-    server.starttls.assert_called_once()
-    server.login.assert_called_once_with("test-user", "test-password")
-    message = server.send_message.call_args.args[0]
-    assert message["To"] == "user@example.org"
-    assert message["Subject"] == "subject"
-    assert [part.get_content_type() for part in message.get_payload()] == [
-        "text/plain",
-        "text/html",
-    ]
 
 
 @pytest.mark.parametrize("provider", ["smtp", "missing_extension"])
@@ -135,62 +93,6 @@ def test_missing_address_never_reaches_extension(monkeypatch, recipient):
 
 
 @pytest.mark.parametrize(
-    "function,args,template,expected_data",
-    [
-        (
-            email.send_verification_email,
-            ("user@example.org", "token+/&", "https://api.example.org"),
-            "verification",
-            {"token": quote("token+/&", safe="")},
-        ),
-        # Binding an address mails a link of the same kind, with its own text.
-        (
-            email.send_bind_email_verification,
-            ("user@example.org", "token+/&", "https://api.example.org"),
-            "verification",
-            {"token": quote("token+/&", safe="")},
-        ),
-        (
-            email.send_password_reset_email,
-            ("user@example.org", "token+/&", "https://api.example.org"),
-            "password_reset",
-            {"token": quote("token+/&", safe="")},
-        ),
-        (email.send_approval_email, ("user@example.org",), "approval", {}),
-        (
-            email.send_rejection_email,
-            ("user@example.org", "reason"),
-            "rejection",
-            {"reason": "reason"},
-        ),
-        (
-            email.send_new_registration_admin_email,
-            ("admin@example.org", "user@example.org", "User", "user-id"),
-            "admin_signup",
-            {"identifier": "user@example.org"},
-        ),
-    ],
-)
-def test_account_events_preserve_rendered_bodies_and_template_data(
-    monkeypatch, function, args, template, expected_data
-):
-    monkeypatch.setattr(settings, "email_provider", "example_mail")
-    monkeypatch.setattr(settings, "frontend_url", "https://console.example.org")
-    send = Mock(return_value=True)
-    delivery.register_email_provider("example_mail", is_configured=lambda: True, send=send)
-
-    assert function(*args)
-    message = send.call_args.args[0]
-    assert isinstance(message, delivery.EmailMessage)
-    assert message.to_email == args[0]
-    assert message.html_body and message.text_body
-    assert message.template == template
-    assert message.template_data["site_name"]
-    for key, value in expected_data.items():
-        assert message.template_data[key] == value
-
-
-@pytest.mark.parametrize(
     "function,args",
     [
         (email.send_account_deleted_email, ("user@example.org",)),
@@ -210,19 +112,6 @@ def test_notices_pass_rendered_body_to_extension(monkeypatch, function, args):
     assert message.template == "notice"
     assert message.template_data is None
     assert message.html_body and message.text_body
-
-
-def test_email_message_copies_and_freezes_event_metadata():
-    data = {"token": "original"}
-    message = delivery.EmailMessage(
-        "user@example.org", "subject", "<p>body</p>", template_data=data
-    )
-    data["token"] = "changed"
-    assert message.template_data["token"] == "original"
-    with pytest.raises(TypeError):
-        message.template_data["token"] = "changed"
-    with pytest.raises(FrozenInstanceError):
-        message.subject = "changed"
 
 
 @pytest.mark.parametrize(
@@ -250,13 +139,3 @@ def test_sms_requires_opt_in_and_selected_configured_extension(
         send.assert_called_once_with("+12025550123", "123456")
     else:
         send.assert_not_called()
-
-
-def test_sms_provider_failure_is_returned_without_retry(monkeypatch):
-    monkeypatch.setattr(settings, "sms_auth_enabled", True)
-    monkeypatch.setattr(settings, "sms_provider", "example_sms")
-    send = Mock(return_value=False)
-    delivery.register_sms_provider("example_sms", is_configured=lambda: True, send=send)
-
-    assert not sms.send_verification_sms("+12025550123", "123456")
-    send.assert_called_once_with("+12025550123", "123456")

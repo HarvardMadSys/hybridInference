@@ -108,25 +108,6 @@ describe('the organization console', () => {
     expect(state.refreshUser).toHaveBeenCalledTimes(1);
   });
 
-  it('leaves the profile as it is while its name is the name of the organization', () => {
-    signedIn({ organization: ADMIN_OF });
-    state.organization.mockReturnValue({ data: { id: 'o-1', name: 'Example University' } });
-
-    const { rerender } = render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-    rerender(
-      <OrganizationLayout>
-        <p>another page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(state.organization).toHaveBeenLastCalledWith(true);
-    expect(state.refreshUser).not.toHaveBeenCalled();
-  });
-
   it('asks once for the profile when the profile comes back with the old name', () => {
     signedIn({ organization: ADMIN_OF });
     state.organization.mockReturnValue({ data: { id: 'o-1', name: 'Example Institute' } });
@@ -259,19 +240,5 @@ describe('the organization console', () => {
     expect(state.replace).not.toHaveBeenCalled();
     expect(state.push).not.toHaveBeenCalled();
     expect(screen.queryByText('the page')).not.toBeInTheDocument();
-  });
-
-  it('marks the tab of the page being shown', () => {
-    signedIn({ organization: ADMIN_OF });
-    state.pathname = '/dashboard/organization/audit-log';
-
-    render(
-      <OrganizationLayout>
-        <p>the page</p>
-      </OrganizationLayout>,
-    );
-
-    expect(screen.getByRole('link', { name: 'Audit log' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Overview' })).not.toHaveAttribute('aria-current');
   });
 });

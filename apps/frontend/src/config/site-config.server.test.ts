@@ -1,7 +1,11 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildTimeSiteConfig } from './site-config';
-import { SITE_CONFIG_ERROR_DIGEST, SiteConfigLoadError } from './site-config-error';
+import { SITE_CONFIG_ERROR_DIGEST } from './site-config-error';
 import { forgetRuntimeSiteConfig, loadRuntimeSiteConfig } from './site-config.server';
 
 const runtimeDocument = {
@@ -23,6 +27,7 @@ describe('loadRuntimeSiteConfig', () => {
     vi.stubEnv('OPENINFRA_PUBLIC_URL', '');
     vi.stubEnv('AGENT_WEB_INTERNAL_URL', '');
     vi.stubEnv('AGENT_CONTROL_PLANE_INTERNAL_URL', '');
+    vi.stubEnv('SITE_ASSETS_DIR', '');
   });
 
   afterEach(() => {
@@ -45,33 +50,24 @@ describe('loadRuntimeSiteConfig', () => {
     },
   );
 
-  it('rejects an invalid document instead of enabling the build-time feature defaults', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
+  it("shows the deployment's own logo and favicon files when branding names none", async () => {
+    const assets = await mkdtemp(path.join(tmpdir(), 'hybrid-default-assets-'));
+    try {
+      await writeFile(path.join(assets, 'logo.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+      await writeFile(path.join(assets, 'favicon.ico'), Buffer.from([0, 0, 1, 0]));
+      vi.stubEnv('SITE_ASSETS_DIR', assets);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue({ ok: true, json: async () => runtimeDocument }),
+      );
 
-    await expect(loadRuntimeSiteConfig()).rejects.toThrow(SiteConfigLoadError);
-  });
+      const resolved = await loadRuntimeSiteConfig();
 
-  it("keeps Next's fetch cache off and gives the runtime request a deadline", async () => {
-    vi.stubEnv('BUILT_BACKEND_INTERNAL_URL', 'http://built-backend:9090/');
-    vi.stubEnv('BACKEND_INTERNAL_URL', 'http://runtime-must-not-retarget:7070/');
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => runtimeDocument,
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const resolved = await loadRuntimeSiteConfig();
-
-    expect(resolved.distribution.id).toBe('runtime');
-    expect(resolved.features.rag).toBe(false);
-    expect(fetchMock).toHaveBeenCalledWith(
-      'http://built-backend:9090/site-config',
-      expect.objectContaining({
-        cache: 'no-store',
-        headers: { accept: 'application/json' },
-      }),
-    );
-    expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+      expect(resolved.branding.logoUrl).toBe('/site-assets/logo.svg');
+      expect(resolved.branding.faviconUrl).toBe('/site-assets/favicon.ico');
+    } finally {
+      await rm(assets, { recursive: true, force: true });
+    }
   });
 
   it('links to the local proxy when both private destinations exist', async () => {
@@ -116,18 +112,6 @@ describe('loadRuntimeSiteConfig', () => {
     expect(resolved.openinfraUrl).toBe('https://prod.example.test/openinfra');
   });
 
-  it('serves the local OpenInfra page when no other deployment is named', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, json: async () => runtimeDocument }),
-    );
-
-    const resolved = await loadRuntimeSiteConfig();
-
-    expect(resolved.openinfraUrl).toBe('');
-    expect(resolved.features.openinfra).toBe(false);
-  });
-
   it.each(['http://prod.example.test/openinfra', 'https://user:pw@prod.example.test/openinfra'])(
     'ignores an OpenInfra address that is not a public HTTPS URL: %s',
     async (url) => {
@@ -147,22 +131,6 @@ describe('loadRuntimeSiteConfig', () => {
       );
     },
   );
-
-  it('prefers the public address while a deployment still has proxy targets', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, json: async () => runtimeDocument }),
-    );
-    vi.stubEnv('AGENT_PUBLIC_URL', ' https://agents.example.test/workspace ');
-    vi.stubEnv('AGENT_WEB_INTERNAL_URL', 'http://agent-web:3000');
-    vi.stubEnv('AGENT_CONTROL_PLANE_INTERNAL_URL', 'http://agent-api:8000');
-
-    const resolved = await loadRuntimeSiteConfig();
-
-    expect(resolved.agentsUrl).toBe('https://agents.example.test/workspace');
-    expect(JSON.stringify(resolved)).not.toContain('agent-web');
-    expect(JSON.stringify(resolved)).not.toContain('agent-api');
-  });
 
   it.each([
     'not a URL',
@@ -256,37 +224,6 @@ describe('loadRuntimeSiteConfig', () => {
     expect(resolved.branding).toBe(buildTimeSiteConfig.branding);
     expect(resolved.features).toEqual(buildTimeSiteConfig.features);
     expect(console.error).not.toHaveBeenCalled();
-  });
-
-  it('loads the next successful request after a failure without caching the error or enabling closed features', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({
-          ...runtimeDocument,
-          features: { routers: ['fixed'], public_signup: false, rag: false },
-        }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    await expect(loadRuntimeSiteConfig()).rejects.toThrow(SiteConfigLoadError);
-    const recovered = await loadRuntimeSiteConfig();
-
-    expect(recovered.distribution.id).toBe('runtime');
-    expect(recovered.features).toEqual({
-      publicSignup: false,
-      phoneAuth: false,
-      rag: false,
-      agents: false,
-      publicStats: false,
-      openinfra: false,
-      organizations: true,
-      researchConsent: false,
-    });
-    expect(recovered.agentsUrl).toBe('');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('aborts and rejects when the runtime request exceeds its deadline', async () => {

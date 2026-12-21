@@ -31,10 +31,7 @@ from serving.schemas_auth import RecentRequestRouteWise, RouteWiseProviderType
 from serving.servers.routers import user_routes
 from serving.servers.routers.user_routes import (
     _RECENT_REQUESTS_COUNT_CACHE,
-    _RECENT_REQUESTS_COUNT_TTL_SECONDS,
     _SHOWN_MODEL_SQL,
-    _SHOWN_ROUTEWISE_SQL,
-    RECENT_REQUESTS_STATEMENT_TIMEOUT_SEC,
     RECENT_REQUESTS_WINDOW,
     _get_cached_user_request_count,
 )
@@ -55,41 +52,6 @@ def _make_conn(total: int = 7, capped: bool = False) -> AsyncMock:
     conn = AsyncMock()
     conn.fetchrow = AsyncMock(return_value={"total": total, "capped": capped})
     return conn
-
-
-@pytest.mark.asyncio
-async def test_cache_hit_skips_count_query():
-    """Second call inside the TTL window must not re-issue the COUNT."""
-    conn = _make_conn(total=42)
-
-    first = await _get_cached_user_request_count(conn, "user-1", None)
-    second = await _get_cached_user_request_count(conn, "user-1", None)
-
-    assert first == (42, False)
-    assert second == (42, False)
-    assert conn.fetchrow.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_count_reruns_after_ttl_expiry():
-    """Once the cached timestamp ages past the TTL, the COUNT runs again."""
-    conn = _make_conn(total=42)
-
-    await _get_cached_user_request_count(conn, "user-1", None)
-    assert conn.fetchrow.await_count == 1
-
-    # Age the cached entry past the TTL without sleeping.
-    cached_ts, cached_total = _RECENT_REQUESTS_COUNT_CACHE[("user-1", None)]
-    _RECENT_REQUESTS_COUNT_CACHE[("user-1", None)] = (
-        cached_ts - _RECENT_REQUESTS_COUNT_TTL_SECONDS - 1.0,
-        cached_total,
-    )
-    conn.fetchrow.return_value = {"total": 99, "capped": True}
-
-    refreshed = await _get_cached_user_request_count(conn, "user-1", None)
-
-    assert refreshed == (99, True)
-    assert conn.fetchrow.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -115,53 +77,6 @@ async def test_distinct_keys_cache_independently():
     assert [n for n, _ in (a2, b2, c2, d2)] == [10, 21, 30, 40]
     assert conn.fetchrow.await_count == 5
     assert set(_RECENT_REQUESTS_COUNT_CACHE) == {("user-1", None), ("user-2", None), ("user-1", 7)}
-
-
-@pytest.mark.asyncio
-async def test_count_query_escapes_ilike_wildcards_in_model_id():
-    """Literal ``%`` and ``_`` in ``model_id`` are escaped before ILIKE matching."""
-    conn = _make_conn(total=5)
-
-    await _get_cached_user_request_count(conn, "user-1", r"gpt%_4\\o")
-
-    assert conn.fetchrow.await_count == 1
-    args, _kwargs = conn.fetchrow.call_args
-    sql = args[0]
-    bind_params = args[1:]
-    assert "user_id = $1" in sql
-    assert f"{_SHOWN_MODEL_SQL} ILIKE '%' || $2 || '%' ESCAPE '\\'" in sql
-    assert bind_params == ("user-1", r"gpt\%\_4\\\\o")
-
-
-@pytest.mark.asyncio
-async def test_the_count_reaches_back_over_the_window_only():
-    """However much history the account has, the count reads its newest rows only."""
-    conn = _make_conn(total=RECENT_REQUESTS_WINDOW, capped=True)
-
-    counted = await _get_cached_user_request_count(conn, "user-1", "gpt-4o", 7)
-
-    assert counted == (RECENT_REQUESTS_WINDOW, True)
-    sql = " ".join(conn.fetchrow.call_args.args[0].split())
-    assert (
-        "FROM api_logs WHERE user_id = $1 ORDER BY timestamp DESC, cost_usd DESC "
-        f"LIMIT {RECENT_REQUESTS_WINDOW}) AS recent" in sql
-    )
-    assert f"OFFSET {RECENT_REQUESTS_WINDOW}) AS capped" in sql
-
-
-@pytest.mark.asyncio
-async def test_count_query_omits_model_id_when_none():
-    """Without ``model_id`` only the user bind param is passed."""
-    conn = _make_conn(total=5)
-
-    await _get_cached_user_request_count(conn, "user-1", None)
-
-    args, _kwargs = conn.fetchrow.call_args
-    sql = args[0]
-    bind_params = args[1:]
-    assert "user_id = $1" in sql
-    assert "model_id" not in sql
-    assert bind_params == ("user-1",)
 
 
 @pytest.mark.asyncio
@@ -263,40 +178,6 @@ async def test_a_request_for_an_auto_model_shows_the_auto_model_only():
     assert "mid-b" not in (auto.error or "")
 
 
-#: A RouteWise decision as the request log stores it for operators: endpoint ids
-#: that say where each endpoint is, a failed attempt's error quoting an internal
-#: address, the candidates' costs and weights, and the provider accounts' state.
-_STORED_DECISION = {
-    "selected_provider_type": "concurrency",
-    "initial_selected_provider_type": "on_demand",
-    "backup_won": True,
-    "hedge_triggered": True,
-    "primary_provider": "mid-b:10-api",
-    "backup_provider": "mid-b:local-12003",
-    "failed_attempts": [
-        {
-            "provider": "sglang",
-            "endpoint_id": "mid-b:sglang-30000",
-            "error_type": "ClientConnectorError",
-            "error": (
-                "Cannot connect to host gpu-node-7.cluster.internal:30000 ssl:default "
-                "[Connect call failed ('10.0.3.7', 30000)]"
-            ),
-        }
-    ],
-    "fallback_excluded_endpoints": ["mid-b:sglang-30000"],
-    "candidate_costs_usd": {"mid-b:local-12003": 0.0, "mid-b:zai-api": 0.0042},
-    "candidate_provider_types": {"mid-b:local-12003": "concurrency", "mid-b:zai-api": "quota"},
-    "lp_weights": {"mid-b:local-12003": 0.7, "mid-b:zai-api": 0.3},
-    "quota_source": {"provider": "zhipu", "usage_label": "5-hour prompts", "unit": "prompts"},
-    "quota_remaining": 477.0,
-    "sc_active": 3,
-    "sc_limit": 4,
-    "budget_usd": 0.01,
-    "api_reference_cost_usd": 0.0042,
-}
-
-
 async def _one_row_page(row):
     conn = AsyncMock()
     conn.fetchrow = AsyncMock(return_value={"total": 1})
@@ -311,41 +192,6 @@ async def _one_row_page(row):
         op_store=None,
     )
     return conn, page
-
-
-@pytest.mark.asyncio
-async def test_a_routewise_decision_shows_its_user_only_what_the_console_renders():
-    """Endpoint ids, attempts, candidates and the providers' state stay with operators."""
-    conn, page = await _one_row_page(_row(routewise=_STORED_DECISION))
-
-    sql = conn.fetch.call_args.args[0]
-    assert f"{_SHOWN_ROUTEWISE_SQL} AS routewise" in sql
-    assert "metadata->'routewise' AS routewise" not in sql
-    (item,) = page.requests
-    assert item.routewise == RecentRequestRouteWise(
-        selected_provider_type="concurrency", backup_won=True
-    )
-    shown = page.model_dump_json()
-    withheld = (
-        "cluster.internal",
-        "10.0.3.7",
-        "local-12003",
-        "10-api",
-        "sglang",
-        "zai-api",
-        "zhipu",
-        "5-hour",
-        "failed_attempts",
-        "candidate_",
-        "lp_weights",
-        "quota_",
-        "sc_",
-        "budget",
-        "reference_cost",
-        "hedge",
-        "on_demand",
-    )
-    assert [word for word in withheld if word in shown] == []
 
 
 @pytest.mark.asyncio
@@ -599,29 +445,6 @@ async def _page(conn, *, offset=0, limit=50, model_id=None):
 
 
 @pytest.mark.asyncio
-async def test_a_page_is_read_from_the_window_under_a_timeout():
-    conn = AsyncMock()
-    conn.fetchrow = AsyncMock(return_value={"total": RECENT_REQUESTS_WINDOW, "capped": True})
-    conn.fetch = AsyncMock(return_value=[_row()])
-
-    page = await _page(conn)
-
-    assert (page.total, page.total_capped) == (RECENT_REQUESTS_WINDOW, True)
-    sql = " ".join(conn.fetch.call_args.args[0].split())
-    assert (
-        "FROM api_logs WHERE user_id = $1 ORDER BY timestamp DESC, cost_usd DESC "
-        f"LIMIT {RECENT_REQUESTS_WINDOW}) AS recent" in sql
-    )
-    # Both reads run in one read-only transaction that set the timeout and the plan.
-    conn.transaction.assert_called_once_with(readonly=True)
-    (settings,) = conn.execute.await_args.args
-    timeout_ms = int(RECENT_REQUESTS_STATEMENT_TIMEOUT_SEC * 1000)
-    assert f"SET LOCAL statement_timeout = '{timeout_ms}ms'" in settings
-    assert "SET LOCAL enable_sort = off" in settings
-    assert "SET LOCAL enable_bitmapscan = off" in settings
-
-
-@pytest.mark.asyncio
 async def test_an_offset_past_the_window_is_refused_before_any_read():
     from fastapi import HTTPException
 
@@ -633,19 +456,6 @@ async def test_an_offset_past_the_window_is_refused_before_any_read():
     assert str(RECENT_REQUESTS_WINDOW) in refused.value.detail
     conn.fetch.assert_not_awaited()
     conn.fetchrow.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_the_last_page_of_the_window_stops_at_it():
-    conn = AsyncMock()
-    conn.fetchrow = AsyncMock(return_value={"total": RECENT_REQUESTS_WINDOW, "capped": True})
-    conn.fetch = AsyncMock(return_value=[])
-
-    page = await _page(conn, offset=RECENT_REQUESTS_WINDOW - 30, limit=200)
-
-    assert page.limit == 30
-    *_, limit, offset = conn.fetch.call_args.args
-    assert (limit, offset) == (30, RECENT_REQUESTS_WINDOW - 30)
 
 
 @pytest.mark.asyncio

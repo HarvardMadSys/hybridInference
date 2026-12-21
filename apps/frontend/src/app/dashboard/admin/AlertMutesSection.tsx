@@ -11,6 +11,7 @@ import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoRe
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { AlertTypeMute, listAlertMutes, muteAlertType, unmuteAlertType } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { formatUntil } from '@/lib/utils/formatTime';
 import {
   AdminEmptyState,
   AdminLoading,
@@ -47,15 +48,6 @@ function muteOptionsFor(type: AlertTypeMute) {
 // A mute can run for 30 days, but setTimeout fires at once for any delay past
 // 2^31-1 ms (~24.8 days), so the check for a lapsed mute waits in bounded steps.
 const MAX_LAPSE_CHECK_MS = 6 * 60 * 60 * 1000;
-
-function formatUntil(epochSeconds: number): string {
-  return new Date(epochSeconds * 1000).toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-}
 
 function statusText(type: AlertTypeMute): string {
   if (!type.muted) return 'Sending';

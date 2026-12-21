@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"POT-Creation-Date: 2026-12-12 21:43+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../operator/api-key-authorization.md:1
 msgid "API Key Authorization"
@@ -27,340 +27,225 @@ msgstr "API key 授权"
 #: ../operator/api-key-authorization.md:3
 msgid ""
 "API key authorization lets an application, such as an agent or a chat "
-"client, get an API key on a user's own account once the user approves it "
-"in the console. This page shows you how to turn it on for an application,"
-" how to reserve models for one application, and how to let an application"
-" have accounts made for its own users. If you're the developer of such an"
-" application, [Getting API Keys for Your Application's Users](../user"
-"/api-key-authorization.md) explains what your users see and how to "
-"implement the flow."
+"client, get an ordinary API key on a user's own account once the user "
+"approves it in the console, signing in or registering on the way. The key"
+" spends that account's quota, and the user can revoke it like any other. "
+"The flow is OAuth 2.0 with PKCE, using the parameters and response of "
+"OpenRouter's PKCE key flow, with `S256` as the only challenge method. "
+"Application developers should read [Getting API Keys for Your "
+"Application's Users](../user/api-key-authorization.md)."
 msgstr ""
-"API key 授权让一个应用（例如 agent 或聊天客户端）在用户于控制台中批准之后，得到该用户自己账号上的一个 API "
-"key。本页告诉你怎样为某个应用开启这项功能、怎样把模型保留给某一个应用，以及怎样让应用为它自己的用户创建账号。如果你是这样一个应用的开发者，[为你的应用用户获取"
-" API key](../user/api-key-authorization.md)说明了你的用户会看到什么，以及怎样实现这个流程。"
+"API key 授权让一个应用（例如 agent 或聊天客户端）在用户于控制台中批准之后，得到该用户自己账号上的一个普通 API "
+"key；用户可以在途中登录或注册。这个 key 消耗该账号的配额，用户可以像吊销其他 key 一样吊销它。整个流程是带 PKCE 的 OAuth "
+"2.0，参数和响应与 OpenRouter 的 PKCE key 流程相同，challenge 方法只支持 "
+"`S256`。应用开发者请阅读[为你的应用用户获取 API key](../user/api-key-authorization.md)。"
 
 #: ../operator/api-key-authorization.md:11
-msgid ""
-"Here's how it works. The application sends the user to the console, where"
-" they approve it, signing in or creating an account on the way. The "
-"application then receives an ordinary API key on that user's account. The"
-" key spends the account's quota, and the user can revoke it like any "
-"other key. The flow is OAuth 2.0 with PKCE, with the parameters and the "
-"response of OpenRouter's PKCE key flow, and `S256` as the only challenge "
-"method."
-msgstr ""
-"它是这样运作的：应用把用户引导到控制台，用户在那里批准这个应用，途中可以登录或注册账号。随后应用得到该用户账号上的一个普通 API key。这个 "
-"key 消耗该账号的配额，用户可以像吊销其他 key 一样吊销它。整个流程是带 PKCE 的 OAuth 2.0，参数和响应与 "
-"OpenRouter 的 PKCE key 流程相同，challenge 方法只支持 `S256`。"
-
-#: ../operator/api-key-authorization.md:18
 msgid "Turn it on for an application"
 msgstr "为应用开启"
 
+#: ../operator/api-key-authorization.md:13
+msgid ""
+"Add the application's callback URL, the address on its server that the "
+"user's browser returns to (such as "
+"`https://app.example.org/connections/callback`), to "
+"`API_KEY_AUTHORIZATION_CALLBACKS` under **Admin → Settings → "
+"Integrations**. It's a comma-separated list with one or more entries per "
+"application. Changes apply without a restart, and saving asks you to "
+"confirm who you are. An empty list turns the feature off: the consent "
+"page and every endpoint refuse."
+msgstr ""
+"把应用的回调 URL，也就是用户浏览器返回到的、应用服务器上的地址（例如 "
+"`https://app.example.org/connections/callback`），加入 **Admin → Settings → "
+"Integrations** 下的 "
+"`API_KEY_AUTHORIZATION_CALLBACKS`。它是以逗号分隔的列表，每个应用可有一项或多项。修改无需重启即可生效，保存时会要求你确认身份。列表为空即关闭此功能：授权确认页面和所有端点都会拒绝。"
+
 #: ../operator/api-key-authorization.md:20
 msgid ""
-"Ask the application for its callback URL: the address on its server that "
-"the user's browser returns to, such as "
-"`https://app.example.org/connections/callback`."
+"A callback matches an entry with the same scheme, host, port and path; "
+"the query string belongs to the application and isn't compared. Entries "
+"must use `https` (`http` only for `localhost` and `127.0.0.1`), have no "
+"query string, fragment or user information, and use only letters, digits,"
+" hyphens and dots in the host."
 msgstr ""
-"向应用索取它的回调 URL：用户浏览器回到的、该应用服务器上的地址，例如 "
-"`https://app.example.org/connections/callback`。"
+"回调的协议、主机、端口和路径与某一项完全相同时才算匹配；查询字符串属于应用自己，不参与比较。每一项都必须使用 `https`（只有 "
+"`localhost` 和 `127.0.0.1` 可用 `http`），不含查询字符串、片段或用户信息，主机名只由字母、数字、连字符和点组成。"
 
-#: ../operator/api-key-authorization.md:23
-msgid ""
-"Add it to the `API_KEY_AUTHORIZATION_CALLBACKS` setting, under **Admin → "
-"Settings → Integrations**. The setting is a comma-separated list of "
-"callback URLs, one or more for each application."
-msgstr ""
-"把它加入 **Admin → Settings → Integrations** 中的 "
-"`API_KEY_AUTHORIZATION_CALLBACKS` 设置项。这个设置项是以逗号分隔的回调 URL 列表，每个应用一个或多个。"
-
-#: ../operator/api-key-authorization.md:27
-msgid ""
-"Changes apply without a restart. Saving the setting asks you to confirm "
-"who you are, as other security settings do. An empty list turns the "
-"feature off: the consent page and every endpoint refuse."
-msgstr "修改无需重启即可生效。保存这个设置项时会要求你确认身份，和其他安全设置项一样。列表为空即关闭这项功能：授权确认页面和所有端点都会拒绝请求。"
-
-#: ../operator/api-key-authorization.md:31
-msgid ""
-"A callback matches an entry when its scheme, host, port and path are "
-"exactly the same. Its query string belongs to the application and isn't "
-"compared. Each entry must:"
-msgstr "回调的协议、主机、端口和路径与某一项完全相同时，才算匹配。它的查询字符串属于应用自己，不参与比较。每一项都必须："
-
-#: ../operator/api-key-authorization.md:35
-msgid "use `https`, or `http` for `localhost` and `127.0.0.1` only;"
-msgstr "使用 `https`；只有 `localhost` 和 `127.0.0.1` 可以用 `http`；"
-
-#: ../operator/api-key-authorization.md:36
-msgid "have no query string, fragment or user information;"
-msgstr "不带查询字符串、片段或用户信息；"
-
-#: ../operator/api-key-authorization.md:37
-msgid "name its host with letters, digits, hyphens and dots."
-msgstr "主机名只由字母、数字、连字符和点组成。"
-
-#: ../operator/api-key-authorization.md:39
+#: ../operator/api-key-authorization.md:26
 msgid "Reserve models for an application"
 msgstr "为应用保留模型"
 
-#: ../operator/api-key-authorization.md:41
+#: ../operator/api-key-authorization.md:28
 msgid ""
-"You can offer some models through one application and nowhere else: for "
-"example, models that users reach through a coding agent but not with a "
-"key they create themselves."
-msgstr "你可以让某些模型只通过一个应用提供，别处都用不到：例如用户能通过编程 agent 使用、却不能用自己创建的 key 调用的模型。"
-
-#: ../operator/api-key-authorization.md:45
-msgid ""
-"To reserve a model, go to **Admin → Routing → Models → Reserved Models**."
-" The section lists every model, with one column for each application in "
-"`API_KEY_AUTHORIZATION_CALLBACKS`. Tick the applications a model is "
-"reserved for, untick them all to open it again, and save. Saving asks you"
-" to confirm, as for any security setting. If an application's callback "
-"was taken off the list, you can still untick it, but you can't tick it "
-"any more."
+"You can offer a model through one application only, such as a coding "
+"agent, and not with keys users create themselves. In **Admin → Routing → "
+"Models → Reserved Models**, tick the applications (one column per entry "
+"in `API_KEY_AUTHORIZATION_CALLBACKS`) a model is reserved for, or untick "
+"them all to open it again, and save. An application whose callback was "
+"removed can be unticked but not ticked."
 msgstr ""
-"要保留模型，请进入 **Admin → Routing → Models → Reserved "
-"Models**。这一节列出每个模型，`API_KEY_AUTHORIZATION_CALLBACKS` "
-"中的每个应用各占一列。勾选模型要保留给的应用，全部取消勾选即重新开放，然后保存。保存时会要求你确认，和任何安全设置项一样。如果某个应用的回调已从列表中移除，你仍可以取消勾选它，但不能再勾选。"
+"你可以让某个模型只通过一个应用（例如编程 agent）提供，用户自己创建的 key 则用不了。在 **Admin → Routing → "
+"Models → Reserved Models** "
+"中，勾选模型要保留给的应用（`API_KEY_AUTHORIZATION_CALLBACKS` "
+"中的每一项各占一列），全部取消勾选即重新开放，然后保存。回调已被移除的应用可以取消勾选，但不能勾选。"
 
-#: ../operator/api-key-authorization.md:52
+#: ../operator/api-key-authorization.md:35
 msgid ""
-"The section writes the `API_KEY_AUTHORIZATION_RESERVED_MODELS` setting, "
-"which you can also edit directly under **Admin → Settings → "
-"Integrations**. It's a comma-separated list of `<application>=<model>` "
-"pairs:"
+"That writes `API_KEY_AUTHORIZATION_RESERVED_MODELS`, which you can also "
+"edit under **Admin → Settings → Integrations**: a comma-separated list of"
+" `<application>=<model>` pairs."
 msgstr ""
-"这一节写入 `API_KEY_AUTHORIZATION_RESERVED_MODELS` 设置项，你也可以在 **Admin → "
-"Settings → Integrations** 中直接编辑它。它是以逗号分隔的 `<application>=<model>` 列表："
+"这会写入 `API_KEY_AUTHORIZATION_RESERVED_MODELS`，你也可以在 **Admin → Settings → "
+"Integrations** 中编辑它：一个以逗号分隔的 `<application>=<model>` 列表。"
 
-#: ../operator/api-key-authorization.md:60
+#: ../operator/api-key-authorization.md:43
 msgid ""
 "The application is its callback's host, as the consent page shows it and "
-"as its keys are named: `app.example.org`, or `localhost:3000` when the "
-"callback has a port that isn't its scheme's default."
+"its keys are named: `app.example.org`, or `localhost:3000` when the port "
+"isn't the scheme's default. The model is its canonical id, and aliases "
+"follow their model. To reserve a model for several applications, give it "
+"one entry each. An entry with no application, which only an environment "
+"value can contain, keeps the model from everyone."
 msgstr ""
-"应用用它回调的主机名表示，与授权确认页面显示的、以及它的 key "
-"的名字一致：`app.example.org`；回调的端口不是协议默认端口时带上端口，如 `localhost:3000`。"
+"应用以它回调的主机名表示，和授权确认页面显示的以及它的 key 的命名一致：`app.example.org`；如果端口不是该协议的默认端口，则为"
+" `localhost:3000` 这样的形式。模型用它的规范 "
+"id，别名跟随其模型。要把一个模型保留给多个应用，每个应用各写一项。没有写应用的一项（只有环境变量的值里才可能出现）会让所有人都用不了这个模型。"
 
-#: ../operator/api-key-authorization.md:63
-msgid "The model is its canonical id, not an alias. An alias follows its model."
-msgstr "模型写规范 id，不写别名。别名跟随它的模型。"
-
-#: ../operator/api-key-authorization.md:64
-msgid "To reserve a model for several applications, give it one entry for each."
-msgstr "要把一个模型保留给多个应用，就为每个应用各写一项。"
-
-#: ../operator/api-key-authorization.md:66
+#: ../operator/api-key-authorization.md:50
 msgid ""
-"Then give the application a secret, in the "
-"`API_KEY_AUTHORIZATION_APPLICATION_SECRETS` setting beside it: a comma-"
-"separated list of `<application>=<secret>` pairs. A secret is at least 32"
-" printable characters, without spaces or commas; `openssl rand -hex 32` "
-"makes one. Hand it to the application's operator, who stores it on the "
-"application's server only."
+"Then give the application a secret in "
+"`API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, a comma-separated list of "
+"`<application>=<secret>` pairs. A secret is at least 32 printable "
+"characters, without spaces or commas; `openssl rand -hex 32` makes one. "
+"The application's operator keeps it on the application's server only. An "
+"application with no secret reaches no reserved model. To replace a "
+"secret, list the new one beside the old, update the application, then "
+"remove the old one."
 msgstr ""
-"然后在旁边的 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` "
-"设置项里给应用一个密钥：这个设置项是以逗号分隔的 `<application>=<secret>` 列表。密钥至少 32 "
-"个可打印字符，不含空格和逗号；可以用 `openssl rand -hex 32` 生成。把它交给应用的运维人员，只保存在应用的服务器上。"
+"然后在 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` 中给应用一个密钥，这个设置项是以逗号分隔的 "
+"`<application>=<secret>` 列表。密钥至少 32 个可打印字符，不含空格和逗号；可以用 `openssl rand -hex"
+" 32` "
+"生成。应用的运维人员只把它保存在应用的服务器上。没有密钥的应用用不到任何被保留的模型。更换密钥时，先把新密钥和旧密钥并列写上，再更新应用，最后删掉旧密钥。"
 
-#: ../operator/api-key-authorization.md:73
-msgid "A request reaches a reserved model only when it carries both:"
-msgstr "请求同时带有以下两样，才能用到被保留的模型："
-
-#: ../operator/api-key-authorization.md:75
+#: ../operator/api-key-authorization.md:58
 msgid ""
-"an API key the application created through API key authorization, which "
-"the exchange records on the key and an administrator's key metadata "
-"can't, and"
-msgstr "该应用通过 API key 授权创建的 API key（由授权交换记录在 key 上，管理员设置的 key 元数据无法伪造这一记录），以及"
-
-#: ../operator/api-key-authorization.md:77
-msgid "the application's secret, in the `X-Application-Secret` header."
-msgstr "放在 `X-Application-Secret` 请求头里的应用密钥。"
-
-#: ../operator/api-key-authorization.md:79
-msgid ""
-"Every other request is answered as if the model didn't exist: the "
-"application's key without the secret, another key of the same account, "
-"the playground and the rest of the console, and an anonymous request. The"
-" model is also left out of the public statistics, and it can't be used in"
-" a batch."
+"A reserved model serves only requests that have both a key the "
+"application created through API key authorization (the exchange records "
+"this on the key, and an administrator can't set it through key metadata) "
+"and the application's secret in the `X-Application-Secret` header. To "
+"every other request the model doesn't exist: the application's key "
+"without the secret, the account's other keys, the playground and the rest"
+" of the console, and anonymous requests. It's also left out of the public"
+" statistics and can't be used in a batch. The key alone isn't enough "
+"because users can read it, on the API keys page or wherever the "
+"application runs their code; copied elsewhere, it reaches only the "
+"account's unreserved models."
 msgstr ""
-"其他请求得到的回答都与模型不存在时相同：只带应用的 key 而没有密钥、同一账号的其他 key、playground "
-"和控制台的其余部分，以及匿名请求。这个模型也不出现在公开统计中，并且不能用于 batch。"
+"只有同时具备以下两样的请求才能用到被保留的模型：该应用通过 API key 授权创建的 key（由授权交换记录在 key 上，管理员无法通过 "
+"key 元数据设置这一记录），以及放在 `X-Application-Secret` "
+"请求头中的应用密钥。对其他请求来说，这个模型并不存在：只带应用的 key 而没有密钥、同一账号的其他 key、playground "
+"和控制台的其余部分，以及匿名请求。它也不出现在公开统计中，并且不能用于 batch。只有 key 不够，是因为用户读得到它：在 API keys "
+"页面上，或者在应用运行用户代码的地方；复制到别处后，它只能用到账号中未被保留的模型。"
 
-#: ../operator/api-key-authorization.md:84
-msgid ""
-"Why isn't the key enough? Because its user can read it, on the API keys "
-"page and wherever the application runs the user's code beside it. Copied "
-"into another program, the key still reaches every other model its account"
-" may use, but none of the reserved ones."
-msgstr ""
-"为什么只有 key 不够？因为用户读得到它：在 API keys 页面上，以及应用在 key 旁边运行用户代码的地方。把 key "
-"复制到别的程序里，仍然可以用账号能用的其他模型，但用不到任何被保留的模型。"
-
-#: ../operator/api-key-authorization.md:89
+#: ../operator/api-key-authorization.md:69
 msgid ""
 "Every user of the application reaches a reserved model, whatever their "
-"role. So you can offer a model kept for internal accounts to all of the "
-"application's users and to nobody else: reserve it and leave its "
-"`required_role` as it is. Removing the reservation returns the model to "
-"that role. Everything else still applies to the application's requests: "
-"the account's quota, its disabled models and every allowlist."
+"role, so you can give an internal-only model to one application's users "
+"by reserving it and leaving its `required_role` alone; removing the "
+"reservation returns it to that role. The account's quota, disabled models"
+" and allowlists still apply."
 msgstr ""
-"应用的每个用户都能用到被保留的模型，无论其角色。因此，你可以把一个只给内部账号使用的模型提供给该应用的所有用户，而不提供给其他任何人：保留它，并保持它的"
-" `required_role` 不变。删除保留后，模型恢复到原来的角色要求。应用的请求仍受其他所有限制：账号的配额、已停用的模型和各级允许列表。"
+"应用的每个用户都能用到被保留的模型，无论其角色。所以要把一个只给内部账号使用的模型提供给某个应用的用户，就保留它，并保持它的 "
+"`required_role` 不变；删除保留后，模型恢复到原来的角色要求。账号的配额、已停用的模型和各级允许列表仍然适用。"
 
-#: ../operator/api-key-authorization.md:96
+#: ../operator/api-key-authorization.md:74
 msgid ""
 "Changes apply without a restart. Saving either setting asks you to "
-"confirm, because a reservation gives the model to every user of its "
-"application, and removing one gives the model to every caller its role "
-"allows. Creating a model under a reserved id in **Admin → Routing** asks "
-"for the same confirmation, even when the model is for administrators "
-"only, and the admin token, which can't confirm, creates no such model."
+"confirm, since a reservation opens the model to every user of the "
+"application and removing one opens it to every caller its role allows. "
+"Creating a model under a reserved id in **Admin → Routing** needs the "
+"same confirmation, even for an administrators-only model, so the admin "
+"token, which can't confirm, can't create one."
 msgstr ""
-"修改无需重启即可生效。保存这两个设置项中的任何一个都会要求你确认，因为一项保留会把模型交给该应用的每个用户，而删掉一项保留，角色允许的所有调用方就都能用这个模型。在"
+"修改无需重启即可生效。保存这两个设置项中的任何一个都会要求你确认，因为一项保留会把模型开放给该应用的每个用户，而删除一项保留会把模型开放给角色允许的所有调用方。在"
 " **Admin → Routing** 中以被保留的 id "
-"创建模型，即使该模型只供管理员使用，也要经过同样的确认；管理员令牌无法确认，因此不能创建这样的模型。"
+"创建模型，即使该模型只供管理员使用，也需要同样的确认；管理员令牌无法确认，因此不能创建这样的模型。"
 
-#: ../operator/api-key-authorization.md:103
-msgid "Two edge cases:"
-msgstr "两种边界情况："
-
-#: ../operator/api-key-authorization.md:105
+#: ../operator/api-key-authorization.md:81
 msgid ""
-"An entry that names no application, which only an environment value can "
-"hold, keeps its model from everyone."
-msgstr "没有写应用的一项（只有环境变量的值里才可能出现）会让所有人都用不了它的模型。"
-
-#: ../operator/api-key-authorization.md:107
-msgid "An application with no secret reaches no reserved model."
-msgstr "没有密钥的应用用不到任何被保留的模型。"
-
-#: ../operator/api-key-authorization.md:109
-msgid ""
-"To replace a secret, list the new one beside the old, change the "
-"application, then remove the old one."
-msgstr "更换密钥时，先把新密钥和旧密钥并列写上，再改应用，最后删掉旧密钥。"
-
-#: ../operator/api-key-authorization.md:112
-msgid ""
-"The application has its part to do, as [Use a reserved model](../user"
-"/api-key-authorization.md#use-a-reserved-model) tells its developer:"
+"The application must add the model's id wherever it lists this gateway's "
+"models, and send the secret from its own server on every request for a "
+"reserved model and on the model listings it reads, never to a user, a "
+"browser or code the user controls; see [Use a reserved model](../user"
+"/api-key-authorization.md#use-a-reserved-model)."
 msgstr ""
-"应用也有自己要做的部分，[使用被保留的模型](../user/api-key-authorization.md#use-a-reserved-"
-"model)一节会告诉它的开发者："
+"应用必须在它列出本网关模型的地方加上这个模型的 "
+"id，并在每个针对被保留模型的请求、以及它读取的模型列表请求中，从自己的服务器发送密钥，绝不交给用户、浏览器或用户控制的代码；见[使用被保留的模型](../user"
+"/api-key-authorization.md#use-a-reserved-model)。"
 
-#: ../operator/api-key-authorization.md:116
-msgid ""
-"Offer the model. Add its id wherever the application lists the models of "
-"this gateway."
-msgstr "提供这个模型。在应用列出本网关模型的地方加上它的 id。"
-
-#: ../operator/api-key-authorization.md:118
-msgid ""
-"Send the secret from its own server, on every request for a reserved "
-"model and on the model listings it reads, and never give it to a user, a "
-"browser or code the user controls."
-msgstr "从自己的服务器发送密钥：每个对被保留模型的请求以及它读取的模型列表请求都要带上，并且绝不把密钥交给用户、浏览器或用户控制的代码。"
-
-#: ../operator/api-key-authorization.md:122
+#: ../operator/api-key-authorization.md:87
 msgid "Make accounts for an application's users"
 msgstr "为应用的用户创建账号"
 
-#: ../operator/api-key-authorization.md:124
+#: ../operator/api-key-authorization.md:89
 msgid ""
-"An application can also have the gateway make an account for each of its "
-"own users, so that they never see the console: for example, an agent "
-"service that sets up models for its users in one click. The application's"
-" server asks for a key, and the gateway answers with one on the account "
-"it made for that user, making the account the first time."
-msgstr ""
-"应用还可以让网关为它自己的每个用户创建账号，让这些用户完全不必打开控制台：例如一个 agent 服务，让用户一键设置好模型。应用的服务器请求一个 "
-"key，网关返回它为该用户创建的账号上的一个 key，第一次请求时创建这个账号。"
+"An application, such as an agent service with one-click model setup, can "
+"also have the gateway create an account for each of its users, who then "
+"never see the console. To allow it:"
+msgstr "应用（例如提供一键设置模型的 agent 服务）还可以让网关为它的每个用户创建账号，这些用户因此完全不必打开控制台。要允许这样做："
 
-#: ../operator/api-key-authorization.md:130
-msgid "To turn it on for an application:"
-msgstr "为应用开启这项功能："
-
-#: ../operator/api-key-authorization.md:132
+#: ../operator/api-key-authorization.md:93
 msgid ""
-"Give it a secret in `API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, as for "
-"reserved models, named by the host of its callback."
-msgstr "在 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` 中为它设置密钥，和保留模型时一样，以它回调的主机名命名。"
+"Give the application a secret in "
+"`API_KEY_AUTHORIZATION_APPLICATION_SECRETS`, under its callback's host."
+msgstr "在 `API_KEY_AUTHORIZATION_APPLICATION_SECRETS` 中为应用设置密钥，以它回调的主机名命名。"
 
-#: ../operator/api-key-authorization.md:134
+#: ../operator/api-key-authorization.md:95
 msgid ""
-"Add that host to `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS`, under "
+"Add that host to `API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS` under "
 "**Admin → Settings → Integrations**."
 msgstr ""
-"把这个主机名加入 **Admin → Settings → Integrations** 中的 "
+"把这个主机名加入 **Admin → Settings → Integrations** 下的 "
 "`API_KEY_AUTHORIZATION_ACCOUNT_APPLICATIONS`。"
 
-#: ../operator/api-key-authorization.md:136
+#: ../operator/api-key-authorization.md:97
 msgid ""
-"Check `API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR`: how many accounts each "
-"application may have made in an hour, 60 unless set. Accounts it already "
-"made still get keys past it, and 0 makes no new one."
+"Check `API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR`, the number of accounts "
+"each application may have created per hour (60 unless set). Existing "
+"accounts still get keys past the limit, and 0 stops new ones."
 msgstr ""
-"检查 `API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR`：每个应用一小时内最多能让网关创建多少个账号，未设置时为 "
-"60。超过上限后，已经创建的账号仍能拿到 key；设为 0 则不再创建新账号。"
+"检查 `API_KEY_AUTHORIZATION_ACCOUNTS_PER_HOUR`：每个应用每小时最多能让网关创建多少个账号（未设置时为 "
+"60）。超过上限后，已有账号仍能拿到 key；设为 0 则不再创建新账号。"
 
-#: ../operator/api-key-authorization.md:140
+#: ../operator/api-key-authorization.md:101
 msgid ""
 "The application's server then calls `POST /v1/auth/application-accounts` "
-"with its secret and a handle that stands for one of its users; [Get keys "
-"for accounts the gateway makes](../user/api-key-authorization.md#get-"
-"keys-for-accounts-the-gateway-makes) describes the call. The gateway "
-"binds each handle to the account it made for it and comes back to that "
-"account on every later request. It never matches a handle to an email or "
-"to any other account, and stores only the handle's SHA-256."
+"with its secret and a handle for one of its users (see [Get keys for "
+"accounts the gateway makes](../user/api-key-authorization.md#get-keys-"
+"for-accounts-the-gateway-makes)). The gateway creates an account for a "
+"new handle, binds the handle to it, and returns a key on that account "
+"every time. It never matches a handle to an email or any other account, "
+"and stores only the handle's SHA-256."
 msgstr ""
 "之后，应用的服务器带上它的密钥和一个代表其某个用户的 handle，调用 `POST /v1/auth/application-"
-"accounts`；[为网关创建的账号获取 key](../user/api-key-authorization.md#get-keys-for-"
-"accounts-the-gateway-makes) 一节说明了这个调用。网关把每个 handle "
-"绑定到为它创建的账号，之后的每次请求都回到这个账号。网关从不把 handle 与邮箱或任何其他账号匹配，只存储 handle 的 SHA-256。"
+"accounts`（见[为网关创建的账号获取 key](../user/api-key-authorization.md#get-keys-"
+"for-accounts-the-gateway-makes)）。对新的 handle，网关会创建一个账号并把 handle "
+"绑定到它，之后每次都返回这个账号上的一个 key。网关从不把 handle 与邮箱或任何其他账号匹配，只存储 handle 的 SHA-256。"
 
-#: ../operator/api-key-authorization.md:148
-msgid "What you'll see on the accounts it makes:"
-msgstr "它创建的账号有这些特点："
-
-#: ../operator/api-key-authorization.md:150
-msgid "The account is active, with the role and quota new accounts get."
-msgstr "账号处于可用状态，角色和配额与新账号相同。"
-
-#: ../operator/api-key-authorization.md:151
+#: ../operator/api-key-authorization.md:108
 msgid ""
-"It has no email, password or phone, so nobody signs in to it, and its "
-"login name starts with `app-`."
-msgstr "它没有邮箱、密码或手机号，所以没有人能登录它，它的登录名以 `app-` 开头。"
-
-#: ../operator/api-key-authorization.md:153
-msgid ""
-"It confirmed nothing at sign-up, so none of its requests is exported for "
-"research."
-msgstr "它在注册时没有确认任何内容，所以它的请求都不会被导出用于研究。"
-
-#: ../operator/api-key-authorization.md:155
-msgid ""
-"Its keys are labelled with the application, as a key from the consent "
-"page is, so they reach the models reserved for the application. Each "
-"request revokes the account's earlier keys for the application: the "
-"application holds one, the newest."
+"These accounts are active, with the role and quota new accounts get. They"
+" have no email, password or phone, so nobody can sign in to them, and "
+"their login names start with `app-`. They consented to nothing at sign-"
+"up, so none of their requests is exported for research. Their keys are "
+"labelled with the application, like keys from the consent page, so they "
+"reach its reserved models, and each request revokes the account's earlier"
+" keys for that application. Suspend or delete such an account like any "
+"other, and the application gets no key for its handle; after a permanent "
+"delete, the handle gets a new account next time."
 msgstr ""
-"它的 key 和通过授权确认页面得到的 key 一样标明了应用，所以能用到为该应用保留的模型。每次请求都会吊销该账号此前为这个应用签发的 "
-"key：应用只持有一个，即最新的那个。"
-
-#: ../operator/api-key-authorization.md:160
-msgid ""
-"Suspend or delete such an account like any other, and the application "
-"gets no key for its handle. Once the account is permanently deleted, the "
-"handle gets a new account the next time it's asked for."
-msgstr ""
-"像对待其他账号一样停用或删除这样的账号后，应用就拿不到该 handle 的 key。账号被永久删除之后，下次再请求这个 handle "
-"时会为它创建一个新账号。"
-
+"这些账号处于可用状态，角色和配额与新账号相同。它们没有邮箱、密码或手机号，所以没有人能登录，登录名以 `app-` "
+"开头。它们在注册时没有做出任何同意，所以它们的请求都不会被导出用于研究。它们的 key 和通过授权确认页面得到的 key "
+"一样标明了应用，所以能用到该应用的被保留模型；每次请求都会吊销该账号此前为这个应用签发的 "
+"key。像对待其他账号一样停用或删除这样的账号后，应用就拿不到该 handle 的 key；账号被永久删除之后，下次请求这个 handle "
+"时会得到一个新账号。"

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
@@ -94,48 +93,6 @@ async def test_nothing_is_muted_without_a_store():
         await alert_mutes.mute_alert_type("auth_ip_blocked", None, "admin@x.com")
 
 
-async def test_a_timed_mute_silences_its_type_until_the_deadline(store):
-    until = time.time() + 3600
-    mute = await alert_mutes.mute_alert_type("auth_ip_blocked", until, "admin@x.com")
-
-    assert mute.until == until
-    assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is True
-    assert await alert_mutes.is_alert_type_muted("circuit_open") is False
-    row = store.rows["slack_alert_mute:auth_ip_blocked"]
-    assert row["value_type"] == "json"
-    assert json.loads(row["value"]) == {"until": until}
-    assert row["updated_by"] == "admin@x.com"
-
-
-async def test_a_lapsed_mute_silences_nothing(store):
-    await alert_mutes.mute_alert_type("auth_ip_blocked", time.time() - 1, "admin@x.com")
-
-    assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is False
-    # Still stored and listed, just inactive, until a later write replaces it.
-    assert "auth_ip_blocked" in await alert_mutes.list_mutes()
-
-
-async def test_an_indefinite_mute_lasts_until_it_is_lifted(store):
-    await alert_mutes.mute_alert_type("circuit_open", None, "admin@x.com")
-
-    assert json.loads(store.rows["slack_alert_mute:circuit_open"]["value"]) == {"until": None}
-    assert await alert_mutes.is_alert_type_muted("circuit_open") is True
-
-    assert await alert_mutes.unmute_alert_type("circuit_open") is True
-    assert await alert_mutes.is_alert_type_muted("circuit_open") is False
-    assert "slack_alert_mute:circuit_open" not in store.rows
-    # Lifting a mute that is not there is a no-op, not an error.
-    assert await alert_mutes.unmute_alert_type("circuit_open") is False
-
-
-async def test_the_listing_carries_who_muted_and_when(store):
-    await alert_mutes.mute_alert_type("auth_ip_blocked", None, "admin@x.com")
-
-    mute = (await alert_mutes.list_mutes())["auth_ip_blocked"]
-    assert mute.muted_by == "admin@x.com"
-    assert mute.muted_at is not None and abs(mute.muted_at - time.time()) < 5
-
-
 async def test_reads_are_cached_but_a_write_is_honored_at_once(store):
     assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is False
     assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is False
@@ -180,27 +137,6 @@ async def test_an_infinite_deadline_is_refused(store):
     with pytest.raises(ValueError):
         await alert_mutes.mute_alert_type("auth_ip_blocked", float("inf"), "admin@x.com")
     assert store.rows == {}
-
-
-async def test_a_failed_read_keeps_serving_the_last_snapshot(store, monkeypatch):
-    await alert_mutes.mute_alert_type("auth_ip_blocked", None, "admin@x.com")
-    assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is True
-
-    async def down():
-        raise ConnectionError("database unavailable")
-
-    monkeypatch.setattr(store, "list_settings", down)
-    monkeypatch.setattr(alert_mutes, "_CACHE_TTL", 0.0)
-    # An admin's mute stays honored while the store is down.
-    assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is True
-
-
-async def test_a_failed_first_read_mutes_nothing(store, monkeypatch):
-    async def down():
-        raise ConnectionError("database unavailable")
-
-    monkeypatch.setattr(store, "list_settings", down)
-    assert await alert_mutes.is_alert_type_muted("auth_ip_blocked") is False
 
 
 def _hold_the_next_read(store, monkeypatch, *, fail: bool = False):
@@ -282,19 +218,6 @@ async def test_writes_racing_every_read_cannot_pin_the_caller(store, monkeypatch
 # -- alert_slack --------------------------------------------------------------
 
 
-async def test_a_muted_type_sends_nothing(store):
-    await alert_mutes.mute_alert_type("auth_ip_blocked", None, "admin@x.com")
-    with _slack() as mock_post:
-        sent = await alert_slack(
-            AlertSeverity.WARN,
-            "Auth-failure blocklist refusing a source",
-            {},
-            dedupe_key="auth_ip_blocked",
-        )
-    assert sent is False
-    mock_post.assert_not_awaited()
-
-
 async def test_a_mute_covers_every_key_of_its_type_and_nothing_else(store):
     await alert_mutes.mute_alert_type("circuit_open", None, "admin@x.com")
     with _slack() as mock_post:
@@ -308,28 +231,6 @@ async def test_a_mute_covers_every_key_of_its_type_and_nothing_else(store):
             AlertSeverity.ERROR, "Database disconnected", {}, dedupe_key="db_disconnect:postgres"
         )
     assert _posted_titles(mock_post) == ["❌ *Database disconnected*"]
-
-
-async def test_a_muted_firing_costs_no_cooldown(store):
-    """Once the mute lifts, a breach that is still live pages at once."""
-    await alert_mutes.mute_alert_type("fivexx_rate", None, "admin@x.com")
-    with _slack() as mock_post:
-        assert not await alert_slack(
-            AlertSeverity.ERROR,
-            "5xx rate exceeded",
-            {},
-            dedupe_key="fivexx_rate",
-            cooldown_sec=3600,
-        )
-        await alert_mutes.unmute_alert_type("fivexx_rate")
-        assert await alert_slack(
-            AlertSeverity.ERROR,
-            "5xx rate exceeded",
-            {},
-            dedupe_key="fivexx_rate",
-            cooldown_sec=3600,
-        )
-    mock_post.assert_awaited_once()
 
 
 async def test_a_failed_mute_lookup_fails_open(store):

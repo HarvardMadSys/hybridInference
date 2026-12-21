@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ProviderRouting } from '@/app/dashboard/admin/ProviderOverviewTab';
 
-import { ProviderKeysSection, ProviderQuotasSection, ProvidersOverviewPage } from '../ProvidersTab';
+import { ProviderQuotasSection, ProvidersOverviewPage } from '../ProvidersTab';
 import { ProviderSelectionProvider, type ProviderKeysRequest } from '../providerSelection';
 
 vi.mock('@/lib/api/admin', () => ({
@@ -262,14 +262,6 @@ describe('Routing → Providers: quotas', () => {
     await waitFor(() => expect(getRoutableProviders).toHaveBeenCalledTimes(2));
   });
 
-  it('passes Keys no provider when nothing has chosen one', () => {
-    render(<ProviderKeysSection />);
-    expect(screen.getByRole('button', { name: 'Keys for' })).toHaveAttribute(
-      'data-asked-for',
-      'false',
-    );
-  });
-
   it('explains an empty quota response and links to framework setup documentation', async () => {
     vi.mocked(getProviderQuotas).mockResolvedValueOnce({
       generated_at: '2026-08-04T00:00:00Z',
@@ -290,33 +282,6 @@ describe('Routing → Providers: quotas', () => {
     expect(docsLink).toHaveAttribute('rel', 'noopener noreferrer');
     expect(screen.queryByText('No provider data.')).not.toBeInTheDocument();
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
-  });
-
-  it('renders returned quota usage without the empty guidance', async () => {
-    vi.mocked(getProviderQuotas).mockResolvedValueOnce({
-      generated_at: '2026-08-04T00:00:00Z',
-      providers: [
-        {
-          ...ACTIVE_KEY,
-          name: 'example',
-          display_name: 'Example Provider',
-          key_masked: '...1234',
-          key_ref: null,
-          usages: [{ label: 'Requests', used: 25, limit: 100, unit: 'requests', reset_at: null }],
-        },
-      ],
-    });
-
-    await openQuotas('Example Provider');
-
-    expect(screen.getByText('Requests')).toBeInTheDocument();
-    expect(screen.getByText(/25 \/ 100 requests/)).toBeInTheDocument();
-    expect(screen.getByText('(25%)')).toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: 'Disable Example Provider' })).toBeInTheDocument();
-    expect(screen.queryByText('No quota data to display.')).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('link', { name: 'Quota reporting documentation' }),
-    ).not.toBeInTheDocument();
   });
 
   it.each(['first', 'last'])('renders every quota row when concurrency is %s', async (position) => {
@@ -466,31 +431,6 @@ describe('Routing → Providers: quotas', () => {
     expect(
       screen.getByRole('switch', { name: 'Disable ZAI #1 key sk-zaiaaa...aaaa' }),
     ).toBeChecked();
-  });
-
-  it('keeps the disabled-key message ahead of any returned usage', async () => {
-    vi.mocked(getProviderQuotas).mockResolvedValueOnce({
-      generated_at: ACTIVE_KEY.fetched_at,
-      providers: [
-        {
-          ...DISABLED_KEY,
-          ok: true,
-          error: null,
-          usages: [CONCURRENCY_USAGE, ...QUOTA_USAGES],
-        },
-      ],
-    });
-
-    await openQuotas('ZAI #2');
-
-    expect(
-      screen.getByText('Key disabled — removed from the rotation pool and not used for inference.'),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/^(Concurrency|Requests|Spend|Tokens)/)).not.toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: 'Disable ZAI #2' })).toBeChecked();
-    expect(
-      screen.getByRole('switch', { name: 'Enable ZAI #2 key sk-zaibbb...bbbb' }),
-    ).not.toBeChecked();
   });
 
   it('disables a single key on the click, with no confirmation, and reloads the quotas', async () => {

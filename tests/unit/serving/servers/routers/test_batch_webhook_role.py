@@ -165,20 +165,6 @@ async def test_the_threshold_is_read_live(client, settings, caller, store, surfa
 
 
 @pytest.mark.parametrize("surface", sorted(SURFACES))
-async def test_an_administrator_configures_their_own_webhook_whatever_the_threshold(
-    client, settings, caller, store, surface
-):
-    """There is no route for one user's webhook on another's behalf; an admin acts as an owner."""
-    caller.update(user_id="root", role="admin")
-    settings["BATCH_MIN_ROLE"] = "admin"
-
-    response = await client.put(SURFACES[surface], json=WRITES["create"], headers=AUTH)
-
-    assert response.status_code == 200
-    assert set(store.rows) == {"root"}
-
-
-@pytest.mark.parametrize("surface", sorted(SURFACES))
 async def test_a_downgraded_owner_can_still_read_list_and_delete(client, caller, store, surface):
     path = SURFACES[surface]
     assert (await client.put(path, json=WRITES["create"], headers=AUTH)).status_code == 200

@@ -2,10 +2,10 @@
 
 ``api_logs.session_id`` -- and the ``(session_id, timestamp DESC)`` index over
 it -- exists so one conversation's requests can be pulled out of the firehose,
-and RouteWise's prefix-cache cost adjustment scopes its warm entries on the
-same value. Both were built around ``X-Session-ID``, the gateway's own header,
-and both were empty for exactly the traffic they are most useful on, because no
-coding agent sent that header. Some now send one of their own -- Claude Code
+and the same session identifier is forwarded into routing ``params``. It was
+built around ``X-Session-ID``, the gateway's own header, and was empty for
+exactly the traffic it is most useful on, because no coding agent sent that
+header. Some now send one of their own -- Claude Code
 sends ``x-claude-code-session-id`` -- but never the gateway's. A Claude Code
 session is hundreds of requests, and every one of them logged
 ``session_id = NULL``.
@@ -45,9 +45,9 @@ nobody promised us, and an operator looking at a suspicious grouping needs to
 know that without re-deriving it.
 
 Trust: every source here is client-declared, ``X-Session-ID`` included. Nothing
-is authorized, billed, or rate-limited by a session id -- it labels log rows and
-scopes a prefix-cache warm entry that is *already* keyed on the caller's own
-affinity key, so one caller's declaration cannot reach another's. What a
+is authorized, billed, or rate-limited by a session id -- it only labels log
+rows and experiment sampling keys scoped alongside the caller's own identity, so
+one caller's declaration cannot reach another's. What a
 declaration can still do is land an unbounded string in an indexed column, so
 :func:`normalize_session_id` bounds the length and rejects control characters,
 uniformly across sources. The Claude Code parse is stricter still -- it accepts

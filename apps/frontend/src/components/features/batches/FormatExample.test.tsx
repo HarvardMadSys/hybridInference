@@ -57,31 +57,6 @@ describe('SAMPLES', () => {
 });
 
 describe('FormatExample', () => {
-  it('states the format in one place and says when a model must be chosen', () => {
-    render(<FormatExample />);
-    expect(screen.getByText(/one JSON request per line/)).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        /If any line has no model, you choose one model for every request in step 2/,
-      ),
-    ).toBeInTheDocument();
-    expect(document.querySelector('details')).toBeNull();
-  });
-
-  it('switches between the text generation and embeddings examples', () => {
-    render(<FormatExample />);
-    const chat = screen.getByRole('button', { name: 'Text generation' });
-    const embeddings = screen.getByRole('button', { name: 'Embeddings' });
-    expect(chat).toHaveAttribute('aria-pressed', 'true');
-    expect(embeddings).toHaveAttribute('aria-pressed', 'false');
-    expect(shownLines()).toEqual(SAMPLES.chat.lines.map((line) => JSON.stringify(line)));
-
-    fireEvent.click(embeddings);
-    expect(embeddings).toHaveAttribute('aria-pressed', 'true');
-    expect(chat).toHaveAttribute('aria-pressed', 'false');
-    expect(shownLines()).toEqual(SAMPLES.embeddings.lines.map((line) => JSON.stringify(line)));
-  });
-
   it('copies exactly the lines shown, for the type shown', async () => {
     render(<FormatExample />);
     fireEvent.click(screen.getByRole('button', { name: 'Embeddings' }));

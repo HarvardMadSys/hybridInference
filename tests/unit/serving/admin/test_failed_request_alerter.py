@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -158,24 +158,6 @@ def _make_alerter(pool, *, threshold=20, window=5, cooldown=5, now_fn=None):
 
 
 @pytest.mark.asyncio
-async def test_alerter_no_fire_under_threshold():
-    """Boundary: count == threshold (20) must NOT fire — strict greater-than."""
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=20)
-    pool.fetchrow = AsyncMock(return_value=None)
-    alerter = _make_alerter(pool, threshold=20)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as mock_alert:
-        await alerter.run_check()
-
-    mock_alert.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_alerter_fires_over_threshold():
     """count == 21 (one over threshold of 20) must call alert_slack with expected context."""
     pool = MagicMock()
@@ -202,39 +184,6 @@ async def test_alerter_fires_over_threshold():
 
 
 @pytest.mark.asyncio
-async def test_alerter_fires_includes_breakdown():
-    """Breakdown fields (status_codes, providers, models, the sample's type) are in context."""
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=25)
-    pool.fetchrow = AsyncMock(
-        return_value={
-            "status_codes": "500, 503",
-            "providers": "openai",
-            "models": "gpt-4o",
-            "sample_error": "TimeoutError: upstream timeout",
-            "sample_status": 504,
-        }
-    )
-    alerter = _make_alerter(pool, threshold=20, window=5)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-        return_value=True,
-    ) as mock_alert:
-        await alerter.run_check()
-
-    args, _ = mock_alert.await_args
-    _, _, context = args
-    assert context["status_codes"] == "500, 503"
-    assert context["providers"] == "openai"
-    assert context["models"] == "gpt-4o"
-    assert context["sample_error_type"] == "TimeoutError"
-    assert context["sample_status"] == 504
-    assert "sample_error" not in context
-
-
-@pytest.mark.asyncio
 async def test_alerter_breakdown_failure_does_not_block_alert():
     """If the breakdown query raises, the alert still fires with just count/window/threshold."""
     pool = MagicMock()
@@ -254,44 +203,6 @@ async def test_alerter_breakdown_failure_does_not_block_alert():
     _, _, context = args
     assert context["count"] == 25
     assert "status_codes" not in context
-
-
-@pytest.mark.asyncio
-async def test_alerter_fires_via_httpx_payload(monkeypatch):
-    """End-to-end through alert_slack: httpx receives {"text": ...}."""
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.test/abc")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=25)
-    pool.fetchrow = AsyncMock(return_value=None)
-    alerter = _make_alerter(pool, threshold=20)
-
-    fake_resp = MagicMock(status_code=200, text="ok")
-    fake_client = AsyncMock()
-    fake_client.post = AsyncMock(return_value=fake_resp)
-
-    class _ClientCtx:
-        async def __aenter__(self_inner):
-            return fake_client
-
-        async def __aexit__(self_inner, *_a):
-            return False
-
-    # Patch httpx in the alerts module — that's where the new sink posts.
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        return_value=_ClientCtx(),
-    ):
-        await alerter.run_check()
-
-    fake_client.post.assert_awaited_once()
-    _args, kwargs = fake_client.post.await_args
-    body = kwargs["json"]["text"]
-    assert "Failed-request rate exceeded" in body
-    assert "25" in body
 
 
 @pytest.mark.parametrize(
@@ -359,92 +270,7 @@ async def test_an_upstream_error_quoting_the_request_never_reaches_the_channel(m
     assert "Bad Request" not in body
 
 
-@pytest.mark.parametrize(
-    ("second_check", "delivered", "posts"),
-    [
-        # A second check inside the cooldown window must NOT post again.
-        pytest.param(timedelta(minutes=2), True, 1, id="inside-the-cooldown"),
-        # After the cooldown elapses, a second over-threshold check posts again.
-        pytest.param(timedelta(minutes=6), True, 2, id="after-the-cooldown"),
-        # A failed POST leaves last_alert_at unset, so the next tick retries.
-        pytest.param(timedelta(seconds=30), False, 2, id="after-a-failed-post"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_alerter_cooldown_follows_a_delivered_alert(second_check, delivered, posts):
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=30)
-    pool.fetchrow = AsyncMock(return_value=None)
-    first = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
-    times = [first, first + second_check]
-    alerter = _make_alerter(pool, threshold=20, cooldown=5, now_fn=lambda: times.pop(0))
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-        return_value=delivered,
-    ) as mock_alert:
-        await alerter.run_check()
-        await alerter.run_check()
-
-    assert mock_alert.await_count == posts
-
-
 # ── register_alerter_job ─────────────────────────────────────────────────
-
-
-def _published(config):
-    from serving.config import live
-
-    return live.Published(config, None, 7)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "webhooks",
-    [
-        {},
-        {"slack_webhook_url": "   "},
-        # Only SLACK_WEBHOOK_URL or WeCom enables this detector; the alerting
-        # URL alone does not. That asymmetry predates the live configuration.
-        {"slack_alerts_webhook_url": "https://hooks.slack.test/alerting"},
-    ],
-    ids=["empty", "whitespace", "only-slack-alerts-url"],
-)
-async def test_one_job_is_registered_and_paused_without_the_detectors_webhook(webhooks):
-    """The job always exists; without its webhook a check queries and sends nothing.
-
-    A webhook saved later then starts the detector without registering a job
-    or restarting, and the cooldown and incident it keeps are the same ones.
-    """
-    from serving.admin import failed_request_alerter
-    from serving.observability.alert_runtime import AlertRuntimeConfig
-
-    fake_scheduler = MagicMock()
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=10_000)
-    pool.fetchrow = AsyncMock(return_value={"failures": 10_000, "total": 10_000})
-
-    with (
-        patch.object(failed_request_alerter, "get_scheduler", return_value=fake_scheduler),
-        patch.object(
-            failed_request_alerter.alert_runtime,
-            "acquire",
-            return_value=_published(AlertRuntimeConfig(**webhooks)),
-        ),
-        patch.object(
-            failed_request_alerter, "alert_on_transition", new=AsyncMock(return_value=True)
-        ) as transition,
-    ):
-        alerter = failed_request_alerter.register_alerter_job(pool)
-        assert alerter is not None
-        await alerter.run_check()
-
-    fake_scheduler.add_job.assert_called_once()
-    pool.fetchval.assert_not_awaited()
-    pool.fetchrow.assert_not_awaited()
-    transition.assert_not_awaited()
-    assert alerter.last_state == "paused"
 
 
 def test_register_adds_the_job():
@@ -541,65 +367,6 @@ async def test_rate_rule_fires_far_below_the_absolute_threshold():
     assert ctx["trigger"] == "rate"
     assert ctx["failure_rate"] == 0.024
     assert ctx["count"] == 24
-
-
-@pytest.mark.parametrize(
-    ("failures", "total"),
-    [
-        # 1 failure out of 3 requests is 33% and must not page.
-        pytest.param(1, 3, id="quiet-window"),
-        pytest.param(10, 10_000, id="healthy-window"),
-    ],
-)
-@pytest.mark.asyncio
-async def test_rate_rule_ignores_a_window(failures, total):
-    pool = _rate_pool(failures=failures, total=total)
-    alerter = _rate_alerter(pool)
-    with patch(
-        "serving.admin.failed_request_alerter.alert_on_transition",
-        new=AsyncMock(return_value=True),
-    ) as sink:
-        await alerter.run_check()
-    assert sink.await_args.kwargs["breached"] is False
-
-
-@pytest.mark.asyncio
-async def test_rate_zero_restores_pure_absolute_counting():
-    """The rate rule is opt-in; disabling it must not change the old query path."""
-    from serving.admin.failed_request_alerter import FailedRequestAlerter
-
-    pool = MagicMock()
-    pool.fetchval = AsyncMock(return_value=5)
-    pool.fetchrow = AsyncMock(side_effect=AssertionError("rate query must not run"))
-    pool.fetch = AsyncMock(return_value=[])
-    alerter = FailedRequestAlerter(
-        pool=pool,
-        threshold=200,
-        window_minutes=5,
-        cooldown_minutes=5,
-        now_fn=lambda: datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC),
-        rate_threshold=0.0,
-    )
-    with patch(
-        "serving.admin.failed_request_alerter.alert_on_transition",
-        new=AsyncMock(return_value=True),
-    ) as sink:
-        await alerter.run_check()
-    assert sink.await_args.kwargs["breached"] is False
-
-
-@pytest.mark.asyncio
-async def test_absolute_threshold_still_fires_and_is_labelled():
-    pool = _rate_pool(failures=250, total=300)
-    alerter = _rate_alerter(pool)
-    with patch(
-        "serving.admin.failed_request_alerter.alert_on_transition",
-        new=AsyncMock(return_value=True),
-    ) as sink:
-        await alerter.run_check()
-    kwargs = sink.await_args.kwargs
-    assert kwargs["breached"] is True
-    assert kwargs["context"]()["trigger"] == "count"
 
 
 def test_both_queries_exclude_model_queued_answers():

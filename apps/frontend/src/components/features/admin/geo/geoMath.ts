@@ -352,3 +352,15 @@ export function openingRotation(
 export function rotationForCoordinate(coordinate: [number, number]): [number, number] {
   return [-coordinate[0], -Math.max(-55, Math.min(55, coordinate[1]))];
 }
+
+/** Compact count formatter shared across the globe, tooltip, and list views. */
+export function formatCompactCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
+  return Math.round(value).toLocaleString('en-US');
+}
+
+/** Human-readable unit label for a geographic demand metric. */
+export function geoMetricUnit(metric: GeoMetric): string {
+  return metric === 'tout' ? 'output tokens' : 'requests';
+}

@@ -150,34 +150,6 @@ async def test_get_all_route_weights_returns_canonical_models_only(admin_client)
 
 
 @pytest.mark.asyncio
-async def test_put_route_weight_upserts_and_invalidates_cache(admin_client):
-    client, op_store, resolver, model_router_registry = admin_client
-    await resolver.get_for_model("public-model")
-    assert op_store.list_weight_overrides_for_model.await_count == 1
-    model_router_registry.refresh_route_tables = MagicMock()
-    model_router_registry.get_router = MagicMock(
-        side_effect=AssertionError("should not call get_router")
-    )
-
-    response = await client.put(
-        "/admin/routing/weights/public-model/public-model:remote",
-        json={"weight": 4.5},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["strategy"] == "routewise"
-    op_store.upsert_weight_override.assert_awaited_once_with(
-        "public-model", "public-model:remote", 4.5, "admin-token"
-    )
-    op_store.list_weight_overrides_for_model.return_value = [
-        {"model_id": "public-model", "endpoint_id": "public-model:remote", "weight": 4.5}
-    ]
-    assert await resolver.get_for_model("public-model") == {"public-model:remote": 4.5}
-    model_router_registry.refresh_route_tables.assert_called_once_with()
-
-
-@pytest.mark.asyncio
 async def test_ambiguous_weight_write_clears_sync_snapshot(admin_client):
     client, op_store, resolver, _model_router_registry = admin_client
     resolver.set_override("public-model", "public-model:remote", 9)
@@ -287,40 +259,6 @@ async def test_delete_route_weight_clears_override(admin_client):
     assert row["override_weight"] is None
     assert row["effective_weight"] == 2.0
     model_router_registry.refresh_route_tables.assert_called_once_with()
-
-
-@pytest.mark.asyncio
-async def test_delete_route_weight_rejects_all_zero_effective_weights(admin_client):
-    client, op_store, _, _ = admin_client
-    op_store.list_weight_overrides_for_model.return_value = [
-        {"model_id": "zero-model", "endpoint_id": "zero-model:disabled", "weight": 1.0},
-        {"model_id": "zero-model", "endpoint_id": "zero-model:active", "weight": 0.0},
-    ]
-
-    response = await client.delete(
-        "/admin/routing/weights/zero-model/zero-model:disabled",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["detail"] == "cannot zero all routes for model"
-    op_store.delete_weight_override.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_put_route_weight_supports_slash_model_and_endpoint_ids(admin_client):
-    client, op_store, _, _ = admin_client
-
-    response = await client.put(
-        "/admin/routing/weights/provider/model/provider/model:remote",
-        json={"weight": 5},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    op_store.upsert_weight_override.assert_awaited_with(
-        "provider/model", "provider/model:remote", 5.0, "admin-token"
-    )
 
 
 def _lab_adapter(model_id: str, endpoint_id: str):

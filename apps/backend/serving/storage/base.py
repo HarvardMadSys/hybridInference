@@ -3236,8 +3236,11 @@ class LogStore(ABC):
 
         Returns dict with keys: ``usage_today_usd``, ``usage_today_requests``,
         ``usage_month_usd``, ``usage_month_requests``, ``models_used``,
-        ``last_request_at``, ``avg_turns``, ``avg_user_turns``,
-        ``ask_question_fraction``. The two averages are the all-time mean
+        ``models_used_capped``, ``last_request_at``, ``avg_turns``,
+        ``avg_user_turns``, ``ask_question_fraction``. ``models_used`` names the
+        models of the user's newest requests of the last 30 days, at most a
+        bounded number of them; ``models_used_capped`` is true when the user made
+        more requests than that in the 30 days. The two averages are the all-time mean
         message / user-message count across the user's chat-style requests
         (``None`` when they have none); ``ask_question_fraction`` is the share
         of the user's early-conversation requests (first few turns) whose
@@ -3316,7 +3319,8 @@ class LogStore(ABC):
 
         Returns dict with keys: ``today`` (cost_usd, requests),
         ``this_month`` (cost_usd, requests), ``models_used``,
-        ``last_request_at``.
+        ``models_used_capped``, ``last_request_at``, as
+        :meth:`get_user_detail_usage` reads them.
         """
 
     # -- analytics -----------------------------------------------------------

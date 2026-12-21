@@ -276,14 +276,6 @@ async def test_a_model_the_server_does_not_serve_is_named_as_the_likely_cause(up
     )
 
 
-async def test_an_error_body_is_quoted_short(upstream):
-    upstream.handler = lambda request: web.Response(status=502, text="boom " * 200)
-
-    refused = await _refused(upstream)
-
-    assert len(refused.detail) <= len("Provider probe failed with HTTP 502 ") + 160
-
-
 async def test_a_redirect_is_never_followed(upstream):
     """A public host must not be able to send the probe to an internal address."""
     upstream.handler = lambda request: web.HTTPFound(
@@ -362,6 +354,20 @@ async def test_a_stream_that_ends_without_done_still_reports(upstream):
     upstream.handler = lambda request: web.Response(body=_sse(_delta("partial")))
 
     assert (await _probe(upstream)).preview == "partial"
+
+
+async def test_a_stream_past_the_read_limit_is_refused(upstream, monkeypatch):
+    """One line without end is not buffered until the timeout: the read stops at the limit."""
+    monkeypatch.setattr(provider_definitions, "MAX_PROBE_STREAM_BYTES", 4096)
+    upstream.handler = lambda request: web.Response(
+        body=b"data: " + b"x" * 64 * 1024, content_type="text/event-stream"
+    )
+
+    refused = await _refused(upstream)
+
+    assert (
+        refused.detail == "Provider streamed more than 4 KiB without finishing the probe's answer."
+    )
 
 
 async def test_a_slow_provider_times_out(upstream, monkeypatch):

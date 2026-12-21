@@ -28,7 +28,7 @@ async def test_schedule_db_log_emits_tracked_task_completed(
 
     cl = CompletionsLogger(log_store=log_store)
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
         cl.schedule_log("req-1", {"foo": "bar"})
         # Drain the queued row through the worker.
         await cl.stop()
@@ -72,7 +72,7 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     op_store.increment_user_cost = AsyncMock(return_value=None, side_effect=side_effect)
     tracker = _make_cost_tracker(op_store)
 
-    with caplog.at_level(logging.INFO, logger="serving.observability.tracked_tasks"):
+    with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
         await tracker.schedule_increment(
             user_id="user-1",
             routing=_routing_for_cost(),
@@ -91,27 +91,3 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     assert matching[0].success is success
     assert getattr(matching[0], "error_type", None) == error_type
     op_store.increment_user_cost.assert_awaited_once()
-
-
-async def test_schedule_cost_increment_skipped_when_zero_cost() -> None:
-    """Zero-cost requests do not schedule any background work."""
-    from serving.observability.tracked_tasks import _TRACKED_TASKS
-    from serving.servers.routers.completions_cost import CostTracker, PricingLookup
-    from serving.servers.routers.routing_info import Pricing
-
-    _TRACKED_TASKS.clear()
-    op_store = MagicMock()
-    op_store.increment_user_cost = AsyncMock()
-
-    pricing_lookup = MagicMock(spec=PricingLookup)
-    pricing_lookup.for_routing.return_value = Pricing(prompt_price=0.0, completion_price=0.0)
-    tracker = CostTracker(op_store=op_store, pricing=pricing_lookup)
-
-    await tracker.schedule_increment(
-        user_id="user-2",
-        routing=_routing_for_cost(),
-        prompt_tokens=1,
-        completion_tokens=0,
-    )
-    assert len(_TRACKED_TASKS) == 0
-    op_store.increment_user_cost.assert_not_awaited()

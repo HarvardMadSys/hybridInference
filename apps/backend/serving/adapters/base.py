@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
@@ -128,6 +129,13 @@ class ModelConfig:
     output_modalities: list[str] = field(default_factory=lambda: ["text"])
     context_length: int = 8192
     max_output_length: int = 4096
+    # Whether this route's ``context_length`` and ``max_output_length`` were
+    # stated -- by its model's catalog entry, by the admin who created the route,
+    # or by an admin's capability override -- rather than left at the defaults
+    # above, which are no fact about any upstream. Only a declared output limit
+    # is sent upstream for a request that names none
+    # (``OpenAICompatAdapter._apply_default_output_limit``).
+    token_limits_declared: bool = False
     supports_tools: bool = False
     supports_structured_output: bool = False
     # The endpoint is a vLLM server, which takes ``structured_outputs`` beside
@@ -597,11 +605,22 @@ class BaseAdapter(ABC):
             yield ant
 
     def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Validate and clamp request parameters to provider limits."""
+        """Validate and clamp request parameters to provider limits.
+
+        The output limit goes on as ``max_tokens`` alone: the smaller of
+        ``max_tokens`` and its alias ``max_completion_tokens``, clamped to the
+        route's ``max_output_length``. Absent from both, it is absent here too;
+        an adapter that sends a limit of its own then picks it.
+        """
         validated = {}
 
-        if "max_tokens" in params:
-            validated["max_tokens"] = min(params["max_tokens"], self.config.max_output_length)
+        limits = [
+            params[name]
+            for name in ("max_tokens", "max_completion_tokens")
+            if params.get(name) is not None
+        ]
+        if limits:
+            validated["max_tokens"] = min(*limits, self.config.max_output_length)
 
         if "temperature" in params:
             validated["temperature"] = max(0.0, min(2.0, params["temperature"]))
@@ -701,3 +720,34 @@ class BaseAdapter(ABC):
             ],
         }
         return f"data: {json.dumps(chunk)}\n\n"
+
+
+def key_pool_provider_label(config: Any) -> str:
+    """Return a stable operator-facing provider label for key-pool errors/logs."""
+    provider = getattr(config, "provider", None)
+    if isinstance(provider, str) and provider.strip():
+        return provider.strip()
+
+    metadata = getattr(config, "route_metadata", None)
+    if isinstance(metadata, dict):
+        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    base_url = getattr(config, "base_url", None)
+    if isinstance(base_url, str) and base_url.strip():
+        try:
+            host = (urlsplit(base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
+            if known in host:
+                return known
+        if host:
+            return host
+
+    endpoint_id = getattr(config, "endpoint_id", None)
+    if isinstance(endpoint_id, str) and endpoint_id.strip():
+        return endpoint_id.strip()
+    return "unknown"

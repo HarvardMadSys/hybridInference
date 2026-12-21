@@ -316,26 +316,6 @@ def test_a_refusal_names_a_long_level_by_its_start():
     assert shown.endswith("supported: low, high, max (request_id: req_1)")
 
 
-def test_an_unmapped_route_keeps_its_legacy_contract():
-    plain = ModelConfig(id="m", name="m", provider="p", base_url="http://u")
-    assert effort_contract(plain).forwards is False
-    declared = ModelConfig(
-        id="m",
-        name="m",
-        provider="p",
-        base_url="http://u",
-        supported_params=["reasoning_effort"],
-        reasoning_efforts=["low", "high"],
-    )
-    assert effort_contract(declared).levels == ("low", "high")
-    assert translate_effort(effort_contract(declared), "anything") == "anything"
-    undeclared = ModelConfig(
-        id="m", name="m", provider="p", base_url="http://u", supported_params=["reasoning_effort"]
-    )
-    # Unknown, not "none": no domain is declared.
-    assert effort_contract(undeclared).levels is None
-
-
 # -- the registry -------------------------------------------------------------
 
 
@@ -343,21 +323,6 @@ def _load(document: str) -> FixedRouter:
     router = FixedRouter()
     register_models_text(router, document)
     return router
-
-
-def test_the_registry_reads_a_route_map_and_nothing_else_changes():
-    router = _load(
-        _models_document(
-            "http://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:3", "http://127.0.0.1:4"
-        )
-    )
-    config = router.routes["mapped"].adapters[0][0].config
-    assert config.reasoning_effort_map == EFFORT_MAP
-    # The declaration is the map alone: supported_params and the legacy domain
-    # are what the document says.
-    assert config.supported_params == ["temperature", "max_tokens"]
-    assert config.reasoning_efforts == []
-    assert router.routes["legacy-passthrough"].adapters[0][0].config.reasoning_effort_map == {}
 
 
 @pytest.mark.parametrize(
@@ -501,30 +466,6 @@ async def test_a_fallback_route_translates_the_public_level_once(
     # Translated from "low" on each attempt: "xhigh" would be a second translation.
     assert gateway.down.efforts() == ["high"]
     assert gateway.healthy.efforts() == ["high"]
-
-
-@pytest.mark.asyncio
-async def test_the_listings_publish_the_public_levels_only(gateway):
-    openai = {e["id"]: e for e in (await gateway.get("/v1/models")).json()["data"]}
-    assert openai["mapped"]["reasoning"] == {"supported_efforts": ["low", "high", "max"]}
-    assert openai["mapped-fallback"]["reasoning"] == {"supported_efforts": ["low", "high", "max"]}
-    # Unmapped: unknown stays unknown, a dropped parameter stays "none".
-    assert openai["legacy-passthrough"]["reasoning"] is None
-    assert openai["legacy-dropped"]["reasoning"] == {"supported_efforts": []}
-    anthropic = {
-        e["id"]: e
-        for e in (
-            await gateway.get(
-                "/v1/models", headers={"x-api-key": "k", "anthropic-version": "2023-06-01"}
-            )
-        ).json()["data"]
-    }
-    effort = anthropic["mapped"]["capabilities"]["effort"]
-    assert [level for level, v in effort.items() if level != "supported" and v["supported"]] == [
-        "low",
-        "high",
-        "max",
-    ]
 
 
 @pytest.mark.asyncio

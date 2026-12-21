@@ -12,6 +12,7 @@ import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoRe
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
+import { relTime } from '@/lib/utils/formatTime';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { Select } from '@/components/ui/Select';
 import {
@@ -49,18 +50,7 @@ const ROLE_OPTIONS = (['free', 'pro', 'internal', 'admin'] as const).map((role) 
   label: TIER_LABELS[role],
 }));
 
-export function relTime(s: string | null): string {
-  if (!s) return 'Never';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 30) return `${d}d ago`;
-  return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
+export { relTime };
 
 function shortDate(s: string | null): string {
   if (!s) return '—';
@@ -1148,7 +1138,19 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
         )}
         {detail.models_used.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-gray-100 px-4 py-2.5">
-            <span className="mr-1 text-[11px] font-medium text-gray-500">Models used</span>
+            <span
+              className="mr-1 text-[11px] font-medium text-gray-500"
+              title={
+                detail.models_used_capped
+                  ? 'Models of the newest requests only: this account made more requests in the last 30 days than the list reads.'
+                  : undefined
+              }
+            >
+              Models used
+              {detail.models_used_capped && (
+                <span className="font-normal text-gray-400"> · latest requests</span>
+              )}
+            </span>
             {detail.models_used.map((m) => (
               <span
                 key={m}

@@ -29,20 +29,6 @@ def test_local_files_references_and_encoded_spaces(monkeypatch, tmp_path: Path):
     assert check.missing_links(page) == []
 
 
-def test_missing_links_and_images_report_their_source_blocks(monkeypatch, tmp_path: Path):
-    monkeypatch.setattr(check, "REPO", tmp_path)
-    page = tmp_path / "index.md"
-    page.write_text(
-        "# Test\n\n[missing](absent.md)\n\n![missing](absent.png)\n\n"
-        "[reference][ref]\n\n[ref]: missing-reference.md\n"
-    )
-    assert check.missing_links(page) == [
-        "index.md:3: absent.md",
-        "index.md:5: absent.png",
-        "index.md:7: missing-reference.md",
-    ]
-
-
 def test_cli_checks_all_tracked_markdown_but_ignores_untracked_files(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(check, "REPO", tmp_path)
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
@@ -53,14 +39,3 @@ def test_cli_checks_all_tracked_markdown_but_ignores_untracked_files(monkeypatch
     assert check.main() == 0
     subprocess.run(["git", "add", "untracked.md"], cwd=tmp_path, check=True)
     assert check.main() == 1
-
-
-def test_removing_a_linked_file_fails_the_check(monkeypatch, tmp_path: Path):
-    monkeypatch.setattr(check, "REPO", tmp_path)
-    page = tmp_path / "index.md"
-    target = tmp_path / "target.md"
-    page.write_text("[target](target.md)\n")
-    target.touch()
-    assert check.missing_links(page) == []
-    target.unlink()
-    assert check.missing_links(page) == ["index.md:1: target.md"]

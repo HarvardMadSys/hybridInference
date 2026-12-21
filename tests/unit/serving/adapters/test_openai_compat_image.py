@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
-
 from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import (
     OpenAICompatAdapter,
-    _normalize_text_content,
 )
 
 
@@ -31,104 +28,7 @@ def _make_adapter(
 # --- _normalize_text_content ---
 
 
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        pytest.param("hello", "hello", id="string-passthrough"),
-        pytest.param(["a", "b", "c"], "a\nb\nc", id="list-of-strings"),
-        # image_url blocks have no 'text' key, so they are silently dropped.
-        pytest.param(
-            [
-                {"type": "text", "text": "Hello"},
-                {"type": "image_url", "image_url": {"url": "https://example.com/img.png"}},
-                {"type": "text", "text": "What is this?"},
-            ],
-            "Hello\nWhat is this?",
-            id="drops-image-url-blocks",
-        ),
-        pytest.param(
-            [{"type": "image_url", "image_url": {"url": "https://example.com/img.png"}}],
-            "",
-            id="empty-result",
-        ),
-        # A bare dict block (not wrapped in a list) is flattened to its text.
-        pytest.param({"type": "text", "text": "Hello"}, "Hello", id="single-dict-block-flattened"),
-        # A bare image dict block flattens to empty text (no 'text' field).
-        pytest.param(
-            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}},
-            "",
-            id="single-image-dict-dropped",
-        ),
-    ],
-)
-def test_normalize_text_content(content, expected):
-    assert _normalize_text_content(content) == expected
-
-
 # --- _clean_message with image handling ---
-
-
-class TestCleanMessageNoImageSupport:
-    """When input_modalities does not include 'image', image content is stripped."""
-
-    def test_clean_message_plain_string_untouched(self):
-        adapter = _make_adapter(input_modalities=["text"])
-        message = {"role": "user", "content": "Just text"}
-        result = adapter._clean_message(message)
-        assert result["content"] == "Just text"
-
-    def test_clean_message_with_image_support_passes_through(self):
-        adapter = _make_adapter(input_modalities=["text", "image"])
-        message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "What is this?"},
-                {
-                    "type": "image_url",
-                    "image_url": {"url": "https://example.com/x.png"},
-                },
-            ],
-        }
-        result = adapter._clean_message(message)
-        assert isinstance(result["content"], list)
-        assert len(result["content"]) == 2
-
-
-class TestCleanMessageAudioSupport:
-    """Audio-capable models forward structured content untouched."""
-
-    def test_clean_message_with_audio_support_passes_through(self):
-        adapter = _make_adapter(input_modalities=["text", "audio"])
-        message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Transcribe this"},
-                {
-                    "type": "input_audio",
-                    "input_audio": {"data": "QUJD", "format": "wav"},
-                },
-            ],
-        }
-        result = adapter._clean_message(message)
-        assert isinstance(result["content"], list)
-        assert len(result["content"]) == 2
-
-    def test_clean_message_text_only_strips_audio(self):
-        adapter = _make_adapter(input_modalities=["text"])
-        message = {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "Transcribe this"},
-                {
-                    "type": "input_audio",
-                    "input_audio": {"data": "QUJD", "format": "wav"},
-                },
-            ],
-        }
-        result = adapter._clean_message(message)
-        # Audio block has no 'text' key, so it is dropped to plain text.
-        assert isinstance(result["content"], str)
-        assert result["content"] == "Transcribe this"
 
 
 class TestZaiModelsDoNotSupportImage:

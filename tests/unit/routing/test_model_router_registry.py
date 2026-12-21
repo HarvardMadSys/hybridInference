@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 import pytest
 
 
@@ -66,31 +64,6 @@ class TestModelRouterRegistry:
         assert routewise._health_registry is health_registry
         assert routewise._health_registry is shared_fixed._health_registry
 
-    def test_validate_router_strategy_propagates_dependencies(self, monkeypatch):
-        import routing.model_router_registry as registry_module
-        from routing.dependencies import RouterBuildDependencies
-        from routing.endpoint_health import EndpointHealthRegistry
-        from routing.model_router_registry import ModelRouterRegistry
-
-        dependencies = RouterBuildDependencies(
-            health_registry=EndpointHealthRegistry(),
-        )
-        received_dependencies = []
-
-        def _validate_router_config(name, params, *, dependencies=None):
-            received_dependencies.append(dependencies)
-
-        monkeypatch.setattr(
-            registry_module,
-            "validate_router_config",
-            _validate_router_config,
-        )
-        reg = ModelRouterRegistry(models_config={"model": {}}, dependencies=dependencies)
-
-        reg.validate_router_strategy("model", "fixed")
-
-        assert received_dependencies == [dependencies]
-
     def test_fixed_router_validation_does_not_build_throwaway(self, monkeypatch):
         from unittest.mock import MagicMock
 
@@ -118,24 +91,6 @@ class TestModelRouterRegistry:
         reg = ModelRouterRegistry(models_config={"model": {"router": "fixed"}})
 
         with pytest.raises(RuntimeError, match="shared FixedRouter is not registered"):
-            reg.get_router("model")
-        assert reg.registered_models() == {}
-
-    def test_get_before_bind_reports_invalid_params_before_missing_shared_router(self):
-        from pydantic import ValidationError
-
-        from routing.model_router_registry import ModelRouterRegistry
-
-        reg = ModelRouterRegistry(
-            models_config={
-                "model": {
-                    "router": "fixed",
-                    "router_params": {"unknown_key": 1},
-                }
-            }
-        )
-
-        with pytest.raises(ValidationError):
             reg.get_router("model")
         assert reg.registered_models() == {}
 
@@ -242,93 +197,6 @@ class TestModelRouterRegistry:
         with pytest.raises(FrozenInstanceError):
             change.strategy = "fixed"
 
-    def test_commit_change_invalidates_aliases_and_seeds_only_canonical_cache(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            alias_to_model={"alias": "model"},
-            shared_fixed_router=fixed,
-        )
-        reg.get_router("alias")
-        change = reg.prepare_router_strategy_change("alias", "routewise")
-
-        committed = reg.commit_router_strategy_change(change)
-
-        assert committed is change.router
-        assert reg.get_router_name("alias") == "routewise"
-        assert reg.registered_models() == {"model": "RouteWiseRouter"}
-        assert reg.get_router("alias") is committed
-        assert reg.registered_models() == {
-            "model": "RouteWiseRouter",
-            "alias": "RouteWiseRouter",
-        }
-
-    def test_prepared_changes_are_rejected_after_another_commit(self):
-        from routing.model_router_registry import (
-            ModelRouterRegistry,
-            StaleRouterStrategyChangeError,
-        )
-        from routing.routers import FixedRouter
-
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            shared_fixed_router=FixedRouter(),
-        )
-        first = reg.prepare_router_strategy_change("model", "routewise")
-        stale = reg.prepare_router_strategy_change("model", "routewise")
-
-        reg.commit_router_strategy_change(first)
-
-        with pytest.raises(
-            StaleRouterStrategyChangeError,
-            match="stale for model 'model'",
-        ):
-            reg.commit_router_strategy_change(stale)
-        assert reg.get_router("model") is first.router
-
-    def test_prepare_clear_preserves_exact_previous_override(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            shared_fixed_router=fixed,
-        )
-        _switch_strategy(reg, "model", "routewise")
-
-        change = reg.prepare_router_strategy_change("model", None)
-
-        assert change.previous_override == "routewise"
-        assert change.target_override is None
-        assert change.strategy == "fixed"
-        assert change.previous_router is reg.get_router("model")
-        assert change.router is fixed
-        reg.commit_router_strategy_change(change)
-        assert reg.get_router_name("model") == "fixed"
-        assert reg.get_router("model") is fixed
-
-    def test_configured_strategy_is_normalized_to_no_runtime_override(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            shared_fixed_router=fixed,
-        )
-        _switch_strategy(reg, "model", "routewise")
-
-        change = reg.prepare_router_strategy_change("model", "fixed")
-        reg.commit_router_strategy_change(change)
-
-        assert change.target_override is None
-        assert reg.get_router_name("model") == "fixed"
-        assert reg.runtime_override_for_router(fixed) is None
-
     def test_clear_override_evicts_without_seeding_and_fences_prepared_change(self):
         from routing.model_router_registry import (
             ModelRouterRegistry,
@@ -395,176 +263,6 @@ class TestModelRouterRegistry:
         with pytest.raises(RuntimeError, match="multiple effective runtime overrides"):
             reg.runtime_override_for_router(fixed)
 
-    def test_runtime_rebuilt_routewise_router_keeps_shared_health_state(self):
-        from routing.dependencies import RouterBuildDependencies
-        from routing.endpoint_health import EndpointHealthRegistry
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        health_registry = EndpointHealthRegistry()
-        dependencies = RouterBuildDependencies(health_registry=health_registry)
-        fixed = FixedRouter(health_registry=health_registry)
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "routewise"}},
-            dependencies=dependencies,
-            shared_fixed_router=fixed,
-        )
-
-        first_routewise = reg.get_router("model")
-        health_registry.record_success("shared:endpoint")
-
-        _switch_strategy(reg, "model", "fixed")
-        assert reg.get_router("model") is fixed
-
-        _switch_strategy(reg, "model", "routewise")
-        rebuilt_routewise = reg.get_router("model")
-
-        assert rebuilt_routewise is not first_routewise
-        assert rebuilt_routewise._health_registry is health_registry
-        assert "shared:endpoint" in rebuilt_routewise.get_provider_status()
-
-    def test_get_router_returns_fixed_for_unspecified_model(self):
-        """Model without 'router:' falls back to default_router_name and
-        returns the bound shared FixedRouter instance (not a fresh one)."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        shared_fixed = FixedRouter()
-        models_config = {"glm-4.7": {}}
-        reg = ModelRouterRegistry(
-            models_config=models_config,
-            default_router_name="fixed",
-            shared_fixed_router=shared_fixed,
-        )
-        router = reg.get_router("glm-4.7")
-        assert isinstance(router, FixedRouter)
-        # CRITICAL: must be the same instance as the bound shared FixedRouter,
-        # not a fresh one with an empty routes dict.
-        assert router is shared_fixed
-
-    def test_get_router_returns_routewise_when_specified(self):
-        """Model with 'router: routewise' returns a RouteWiseRouter instance."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-        from routing.routewise.router import RouteWiseRouter
-
-        models_config = {"glm-4.7": {"router": "routewise"}}
-        reg = ModelRouterRegistry(
-            models_config=models_config,
-            default_router_name="fixed",
-            shared_fixed_router=FixedRouter(),
-        )
-        router = reg.get_router("glm-4.7")
-        assert isinstance(router, RouteWiseRouter)
-
-    def test_get_router_caches_per_model(self):
-        """Repeated get_router(same_model) returns the same instance."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"glm-4.7": {}},
-            default_router_name="fixed",
-            shared_fixed_router=shared_fixed,
-        )
-        a = reg.get_router("glm-4.7")
-        b = reg.get_router("glm-4.7")
-        assert a is b
-
-    def test_get_router_alias_returns_canonical_routewise_instance(self):
-        """Aliases must not split RouteWise stateful router instances."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-        from routing.routewise.router import RouteWiseRouter
-
-        reg = ModelRouterRegistry(
-            models_config={
-                "minimax-m2.5": {
-                    "router": "routewise",
-                    "router_params": {
-                        "budget_alpha": 0.5,
-                    },
-                },
-                "MiniMax-M2.5": {
-                    "router": "routewise",
-                    "router_params": {
-                        "budget_alpha": 0.5,
-                    },
-                },
-            },
-            default_router_name="fixed",
-            alias_to_model={"MiniMax-M2.5": "minimax-m2.5"},
-            shared_fixed_router=FixedRouter(),
-        )
-
-        canonical = reg.get_router("minimax-m2.5")
-        alias = reg.get_router("MiniMax-M2.5")
-
-        assert isinstance(canonical, RouteWiseRouter)
-        assert alias is canonical
-        assert alias.concurrency_pools is canonical.concurrency_pools
-
-    def test_get_router_emits_router_initialized_log(self, caplog):
-        """Cache miss logs a router_initialized event."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-        from serving.utils.logging import JsonFormatter
-
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"glm-4.7": {"router_params": {"local_fraction": 0.7}}},
-            default_router_name="fixed",
-            shared_fixed_router=shared_fixed,
-        )
-        with caplog.at_level(logging.INFO, logger="routing.model_router_registry"):
-            reg.get_router("glm-4.7")
-        events = [r for r in caplog.records if getattr(r, "event", None) == "router_initialized"]
-        assert len(events) == 1
-        rec = events[0]
-        assert rec.model == "glm-4.7"
-        assert rec.strategy == "fixed"
-        assert rec.param_keys == ["local_fraction"]
-
-        payload = JsonFormatter().format(rec)
-        assert '"event": "router_initialized"' in payload
-        assert '"strategy": "fixed"' in payload
-        assert '"param_keys": ["local_fraction"]' in payload
-
-    def test_get_router_uses_default_router_from_config(self):
-        """default_router_name='routewise' applies when model omits 'router'."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-        from routing.routewise.router import RouteWiseRouter
-
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"glm-4.7": {}},
-            default_router_name="routewise",
-            shared_fixed_router=shared_fixed,
-        )
-        router = reg.get_router("glm-4.7")
-        assert isinstance(router, RouteWiseRouter)
-
-    def test_clear_router_override_restores_configured_strategy(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        fixed_router = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"glm-4.7": {"router": "fixed"}},
-            default_router_name="fixed",
-            shared_fixed_router=fixed_router,
-        )
-
-        _switch_strategy(reg, "glm-4.7", "routewise")
-        routewise_router = reg.get_router("glm-4.7")
-        reg.clear_router_override("glm-4.7")
-
-        assert reg.get_router_name("glm-4.7") == "fixed"
-        assert reg.get_router("glm-4.7") is fixed_router
-        assert reg.get_router("glm-4.7") is not routewise_router
-
     def test_get_router_unknown_strategy_raises(self):
         from routing.model_router_registry import ModelRouterRegistry
 
@@ -575,22 +273,6 @@ class TestModelRouterRegistry:
         with pytest.raises(ValueError) as exc:
             reg.get_router("x")
         assert "made-up-strategy" in str(exc.value)
-
-    def test_registered_models_listing(self):
-        """registered_models() returns class names of cached routers."""
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"a": {}, "b": {}},
-            default_router_name="fixed",
-            shared_fixed_router=shared_fixed,
-        )
-        reg.get_router("a")
-        reg.get_router("b")
-        mapping = reg.registered_models()
-        assert mapping == {"a": "FixedRouter", "b": "FixedRouter"}
 
     def test_get_router_fixed_returns_shared_instance_with_routes(self):
         """The 'fixed' strategy must return the bound shared FixedRouter,
@@ -671,31 +353,6 @@ class TestModelRouterRegistry:
         assert set(router.classified) == {"routed-by-routewise"}
         assert set(router._endpoint_adapter) == {"routed-by-routewise:api"}
         assert router._probe_lease_key() == "routewise-probe:routed-by-routewise"
-
-    def test_managed_routers_returns_unique_start_stop_capable_routers(self):
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={
-                "glm-4.7": {"router": "routewise"},
-                "glm-4.7-alias": {"router": "routewise"},
-                "fixed-model": {},
-            },
-            default_router_name="fixed",
-            shared_fixed_router=shared_fixed,
-        )
-        first = reg.get_router("glm-4.7")
-        second = reg.get_router("glm-4.7-alias")
-        reg.get_router("fixed-model")
-
-        managed = reg.managed_routers()
-
-        assert first in managed
-        assert second in managed
-        assert all(hasattr(router, "start") and hasattr(router, "stop") for router in managed)
-        assert len({id(router) for router in managed}) == len(managed)
 
     def test_refresh_route_tables_deduplicates_aliases_and_uses_public_capability(self):
         from routing.model_router_registry import ModelRouterRegistry

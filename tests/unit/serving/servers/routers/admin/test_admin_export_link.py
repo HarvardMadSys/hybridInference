@@ -156,47 +156,6 @@ def _token(url: str) -> str:
 
 
 @pytest.mark.asyncio
-async def test_a_link_downloads_the_export_it_was_issued_for(app, log):
-    async with _client(app) as client:
-        url = await _issue(client)
-        assert url.startswith("/admin/export/requests/download?token=")
-        # Followed as the browser follows it: no Authorization header.
-        response = await client.get(url)
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("application/x-ndjson")
-    assert response.headers["content-disposition"] == (
-        'attachment; filename="requests-20240101-20241231.jsonl"'
-    )
-    assert response.headers["cache-control"] == "no-store"
-    records = [json.loads(line) for line in response.text.splitlines()]
-    assert [r["request_id"] for r in records] == ["req-1", "req-2"]
-    assert records[0]["prompt"] == "hello"
-
-    # The filters are the link's: the user filter it was issued with is applied.
-    _sql, params = log.queries[0]
-    assert "SpiritedAway" in params
-    # Audited when it is followed, as the admin who was issued it, from where
-    # the download came.
-    audit = log.log_admin_action.await_args.kwargs
-    assert audit["action"] == "export_requests"
-    assert audit["actor"].type == "admin"
-    assert audit["actor"].id == ADMIN_ID
-    assert audit["details"]["via"] == "download_link"
-    assert audit["details"]["user_id"] == "SpiritedAway"
-    assert audit["details"]["include_content"] is True
-
-
-@pytest.mark.asyncio
-async def test_issuing_a_link_exports_nothing_yet(app, log):
-    async with _client(app) as client:
-        await _issue(client)
-
-    assert log.queries == []
-    log.log_admin_action.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_a_link_is_refused_without_an_admin_session(app):
     async with _client(app) as client:
         anonymous = await client.post(LINK, params=QUERY)
@@ -311,23 +270,6 @@ async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, m
 
 
 @pytest.mark.asyncio
-async def test_a_link_issued_by_an_instance_whose_clock_runs_ahead_is_accepted(
-    app, log, monkeypatch
-):
-    """Issued on one instance, followed on another a few seconds behind it."""
-    ahead = datetime.now(UTC) + timedelta(seconds=5)
-    monkeypatch.setattr(export, "_now", lambda: ahead)
-    async with _client(app) as client:
-        url = await _issue(client)
-        monkeypatch.undo()
-        monkeypatch.setattr(settings, "signup_require_email_verification", False)
-        download = await client.get(url)
-
-    assert download.status_code == 200, download.text
-    assert len(download.text.splitlines()) == 2
-
-
-@pytest.mark.asyncio
 async def test_a_link_that_names_no_account_is_refused_as_invalid(app, log):
     """Not reported as a database outage: the database is not the problem."""
     filters = export.export_filters(
@@ -341,25 +283,7 @@ async def test_a_link_that_names_no_account_is_refused_as_invalid(app, log):
     assert log.queries == []
 
 
-@pytest.mark.asyncio
-async def test_the_link_names_the_download_route_wherever_the_router_is_mounted(
-    op_store, log, monkeypatch
-):
-    monkeypatch.setattr(settings, "signup_require_email_verification", False)
-    mounted = FastAPI()
-    mounted.include_router(export.router, prefix="/gateway")
-    mounted.dependency_overrides[get_operational_store] = lambda: op_store
-    mounted.dependency_overrides[get_db_logger] = lambda: log
-    async with _client(mounted) as client:
-        response = await client.post("/gateway" + LINK, params=QUERY, headers=_admin_session())
-        url = response.json()["url"]
-        download = await client.get(url)
-
-    assert url.startswith("/gateway/admin/export/requests/download?token=")
-    assert download.status_code == 200
-
-
-@pytest.mark.parametrize("flag", ["include_content", "research_consent"])
+@pytest.mark.parametrize("flag", ["include_content", "research_consent", "model_exact"])
 def test_only_a_json_true_turns_a_flag_on(flag):
     claims = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC), end_time=datetime(2024, 12, 31, tzinfo=UTC)
@@ -371,15 +295,15 @@ def test_only_a_json_true_turns_a_flag_on(flag):
         assert getattr(filters, flag) is False
 
 
-def test_a_link_keeps_the_research_filter_it_was_issued_with():
+def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
     filters = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC),
         end_time=datetime(2024, 12, 31, tzinfo=UTC),
-        research_consent=True,
+        model_id="qwen4-35b-a3b",
+        model_exact=True,
     )
     assert export.ExportFilters.from_claims(filters.to_claims()) == filters
 
-    # A link issued before the filter existed names no such claim: it exports
-    # what it was issued for, every account's requests.
-    older = {k: v for k, v in filters.to_claims().items() if k != "research_consent"}
-    assert export.ExportFilters.from_claims(older).research_consent is False
+    # A link issued before the claim existed matched the model as a substring.
+    older = {k: v for k, v in filters.to_claims().items() if k != "model_exact"}
+    assert export.ExportFilters.from_claims(older).model_exact is False

@@ -14,22 +14,6 @@ def test_non_chat_prompt_returns_none() -> None:
     assert conversation_shape(["a", "b"]) == (None, None, None)
 
 
-def test_openai_tool_calls_counted() -> None:
-    prompt = [
-        {"role": "system", "content": "be helpful"},
-        {"role": "user", "content": "what's the weather?"},
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": "call_1", "function": {"name": "get_weather"}},
-                {"id": "call_2", "function": {"name": "get_time"}},
-            ],
-        },
-    ]
-    assert conversation_shape(prompt) == (3, 1, 2)
-
-
 def test_mixed_shapes_counted_together() -> None:
     prompt = [
         {

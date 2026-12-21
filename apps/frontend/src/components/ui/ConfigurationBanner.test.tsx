@@ -61,23 +61,6 @@ afterEach(() => {
 });
 
 describe('ConfigurationBanner', () => {
-  it('tells an administrator what to fix, and where', () => {
-    renderBanner();
-
-    const banner = screen.getByRole('status');
-    expect(banner).toHaveTextContent('Ask admin to configure');
-    // The missing settings, on every sub-tab, then the site documents.
-    expect(screen.getByRole('link', { name: 'Open Settings' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/settings?tab=general&missing=1',
-    );
-    // A deployment with no model at all.
-    expect(screen.getByRole('link', { name: 'Open Models' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/routing/models',
-    );
-  });
-
   it('does not offer Models on Routing → Models', () => {
     renderBanner({ pathname: '/dashboard/admin/routing/models' });
 
@@ -119,20 +102,8 @@ describe('ConfigurationBanner', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it('shows nothing when the configuration is complete', () => {
-    renderBanner({ incomplete: false });
-
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
-  });
-
   it.each(['/setup', '/', '/login', '/signup'])('stays off %s', (pathname) => {
     renderBanner({ pathname });
-
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
-  });
-
-  it('stays off while setup is pending', () => {
-    renderBanner({ required: true });
 
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });

@@ -11,7 +11,7 @@ import time
 from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
@@ -101,6 +101,7 @@ from serving.servers.registry import (
     adapter_asks_for_stream_usage,
     parse_openrouter_kind,
 )
+from serving.servers.routers.admin._common import raw_route_entries as _raw_route_entries
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
     confirm_administrator,
@@ -122,7 +123,11 @@ from serving.utils.admin_upstreams import (
 from serving.utils.ip_classification import parse_ip
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_hostname
-from serving.utils.upstream_errors import connection_failure, error_message
+from serving.utils.upstream_errors import (
+    connection_failure,
+    error_message,
+    mask_provider_key,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -420,17 +425,24 @@ class PreparedRouteCandidateEdit:
         return None if endpoint_id == self.route_id else endpoint_id
 
 
-def _mask(api_key: str) -> str:
-    if len(api_key) >= 16:
-        return f"{api_key[:8]}...{api_key[-4:]}"
-    return "***configured***"
-
-
 def _strategy_for_model(services: AppServices, model_id: str) -> str:
     registry = services.model_router_registry
     if registry is None:
         return "fixed"
     return registry.get_router_name(model_id)
+
+
+def _nimbus_uses_routewise(services: AppServices, model_id: str) -> bool:
+    registry = services.model_router_registry
+    return registry is not None and registry.nimbus_uses_routewise(model_id)
+
+
+def _remote_strategy_for_model(
+    services: AppServices, model_id: str, strategy: str
+) -> Literal["fixed", "routewise"] | None:
+    if strategy != "nimbus":
+        return None
+    return "routewise" if _nimbus_uses_routewise(services, model_id) else "fixed"
 
 
 def _configured_strategy_for_model(services: AppServices, model_id: str) -> str:
@@ -546,7 +558,9 @@ def _validate_model_router_strategy(
                 "offload routes need fixed routing"
             ),
         )
-    if strategy == "fixed":
+    if strategy == "fixed" or (
+        strategy == "nimbus" and not registry.nimbus_uses_routewise(canonical_model_id)
+    ):
         resource_route_types = sorted(
             {
                 _route_type(adapter)
@@ -556,11 +570,15 @@ def _validate_model_router_strategy(
         )
         if resource_route_types:
             resource_text = ", ".join(resource_route_types)
+            label = "fixed strategy" if strategy == "fixed" else "nimbus strategy without RouteWise"
             raise HTTPException(
                 status_code=422,
-                detail=(f"fixed strategy cannot be used while model has {resource_text} routes"),
+                detail=f"{label} cannot be used while model has {resource_text} routes",
             )
-    registry.validate_router_strategy(canonical_model_id, strategy)
+    try:
+        registry.validate_router_strategy(canonical_model_id, strategy)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return canonical_model_id, route
 
 
@@ -926,16 +944,6 @@ def _detach_model_router_strategy_override(
 
 def _is_canonical_model(model_id: str, route) -> bool:
     return bool(route.adapters) and route.adapters[0][0].config.id == model_id
-
-
-def _raw_route_entries(route) -> list[tuple[object, float, str]]:
-    raw_adapters = getattr(route, "raw_adapters", None)
-    if raw_adapters:
-        return list(raw_adapters)
-    return [
-        (adapter, float(weight), endpoint_id_for_adapter(adapter))
-        for adapter, weight in route.adapters
-    ]
 
 
 def _route_id_for_entry(adapter, endpoint_id: str) -> str:
@@ -1788,11 +1796,12 @@ def _route_provider(adapter) -> str:
 
 def _route_type(adapter) -> str:
     route_metadata = getattr(adapter.config, "route_metadata", None) or {}
-    return str(
+    provider_type = (
         getattr(adapter.config, "provider_type", None)
         or route_metadata.get("provider_type")
         or "on_demand"
     )
+    return str(provider_type).strip().lower()
 
 
 class _BaseUrlNotResolved(HTTPException):
@@ -2453,7 +2462,7 @@ async def _api_key_ref(
                     id=api_key_id,
                     provider=key_provider,
                     label=None,
-                    key_prefix=_mask(raw),
+                    key_prefix=mask_provider_key(raw),
                     source="env",
                 )
         return ProviderRouteApiKeyRef(
@@ -2680,6 +2689,11 @@ def _normalize_runtime_model_capabilities(raw: Any) -> dict[str, Any] | None:
 # with the config, so a route rebuilt from an overridden config (a target edit)
 # still knows what resetting the override returns it to.
 _CAPABILITY_BASELINE = "capability_baseline"
+# route_metadata key holding, beside the baseline, whether the route's own
+# context window and output limit were declared (ModelConfig.token_limits_declared).
+# An override's are, since the admin states them; resetting it returns the route
+# to its own.
+_BASELINE_TOKEN_LIMITS_DECLARED = "capability_baseline_token_limits_declared"
 
 
 def _config_capabilities(config) -> dict[str, Any]:
@@ -2700,15 +2714,21 @@ def _config_capabilities(config) -> dict[str, Any]:
     return capabilities
 
 
-def _capability_config_fields(capabilities: dict[str, Any]) -> dict[str, Any]:
+def _capability_config_fields(
+    capabilities: dict[str, Any], *, declared: bool = True
+) -> dict[str, Any]:
     """The ``ModelConfig`` fields a route declared with ``capabilities`` is built with.
 
     A declaration without an effort map -- every one stored before the field
     existed -- builds a route with none, which is what such a route always had.
+    ``declared=False`` for values nobody declared for this route (another
+    route's baseline): its token limits are then not declared either
+    (``ModelConfig.token_limits_declared``).
     """
     return {
         "context_length": capabilities["context_length"],
         "max_output_length": capabilities["max_output_length"],
+        "token_limits_declared": declared,
         "input_modalities": capabilities["input_modalities"],
         "supports_tools": capabilities["supports_tools"],
         EFFORT_MAP_FIELD: read_effort_map(capabilities.get(EFFORT_MAP_FIELD)),
@@ -2825,7 +2845,9 @@ def _apply_capability_overrides(route, entries: list[tuple[object, float, str]])
     route) and a cleared one leaves no trace. The config is changed in place:
     adapters and routers read these four fields on each request, so the next
     request is served with them, and an adapter's identity, endpoint id and
-    RouteWise state stay as they were.
+    RouteWise state stay as they were. An override's window and output limit
+    count as declared (``ModelConfig.token_limits_declared``); a reset gives the
+    route back its own.
     """
     overrides = getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {}
     for adapter, _weight, endpoint_id in entries:
@@ -2837,14 +2859,20 @@ def _apply_capability_overrides(route, entries: list[tuple[object, float, str]])
             if not isinstance(baseline, dict):
                 baseline = _config_capabilities(config)
                 route_metadata[_CAPABILITY_BASELINE] = baseline
+                route_metadata[_BASELINE_TOKEN_LIMITS_DECLARED] = (
+                    getattr(config, "token_limits_declared", False) is True
+                )
             target = override
+            limits_declared = True
         elif isinstance(baseline, dict):
             del route_metadata[_CAPABILITY_BASELINE]
             target = baseline
+            limits_declared = route_metadata.pop(_BASELINE_TOKEN_LIMITS_DECLARED, False) is True
         else:
             continue
         config.context_length = int(target["context_length"])
         config.max_output_length = int(target["max_output_length"])
+        config.token_limits_declared = limits_declared
         config.input_modalities = list(target["input_modalities"])
         config.supports_tools = bool(target["supports_tools"])
         # The effort map is optional in an override: one without it (every row
@@ -3001,7 +3029,7 @@ def _validate_resource_route_target(route_type: str, target: ProviderTarget) -> 
 
 
 def _validate_route_type_for_strategy(
-    route_type: str, strategy: str, *, admission: str | None = None
+    route_type: str, strategy: str, *, admission: str | None = None, nimbus_routewise: bool = False
 ) -> None:
     if route_type not in RESOURCE_ROUTE_TYPES:
         return
@@ -3009,18 +3037,28 @@ def _validate_route_type_for_strategy(
         raise HTTPException(
             status_code=422, detail=f"Nimbus admission routes cannot use {route_type}"
         )
-    if strategy in ("routewise", "nimbus"):
+    if strategy == "routewise" or (strategy == "nimbus" and nimbus_routewise):
         return
+    if strategy == "nimbus":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{route_type} routes on a nimbus model require RouteWise on its remote pool "
+                "(router_params.routewise)"
+            ),
+        )
     raise HTTPException(
         status_code=422,
-        detail=f"{route_type} routes require routewise or nimbus strategy",
+        detail=f"{route_type} routes require routewise strategy (or nimbus with router_params.routewise)",
     )
 
 
-def _validate_route_for_strategy(adapter, strategy: str) -> None:
+def _validate_route_for_strategy(adapter, strategy: str, *, nimbus_routewise: bool = False) -> None:
     config = adapter.config
     admission = config.admission
-    _validate_route_type_for_strategy(_route_type(adapter), strategy, admission=admission)
+    _validate_route_type_for_strategy(
+        _route_type(adapter), strategy, admission=admission, nimbus_routewise=nimbus_routewise
+    )
     if strategy != "nimbus":
         return
     self_hosted = is_local_endpoint(config.base_url, deployment_type=config.deployment_type)
@@ -3243,7 +3281,8 @@ async def _prepare_route_candidate(
         raise HTTPException(status_code=422, detail="unknown route_type")
     canonical_model_id = entries[0][0].config.id
     strategy = strategy or _strategy_for_model(services, canonical_model_id)
-    _validate_route_type_for_strategy(route_type, strategy)
+    nimbus_routewise = _nimbus_uses_routewise(services, canonical_model_id)
+    _validate_route_type_for_strategy(route_type, strategy, nimbus_routewise=nimbus_routewise)
     if route_type == "quota" and quota_limit is None:
         raise HTTPException(status_code=422, detail="quota_limit is required for quota routes")
     if route_type != "quota" and quota_limit is not None:
@@ -3357,7 +3396,8 @@ async def _prepare_route_candidate(
         # Never the first route's effort map: it names one server's values.
         cfg.update(
             _capability_config_fields(
-                {**_baseline_capabilities(template_adapter.config), EFFORT_MAP_FIELD: None}
+                {**_baseline_capabilities(template_adapter.config), EFFORT_MAP_FIELD: None},
+                declared=False,
             )
         )
     _apply_target_adapter_defaults(cfg, target)
@@ -3382,7 +3422,7 @@ async def _prepare_route_candidate(
         cfg["concurrency"] = {"limit": concurrency_limit}
 
     adapter = _make_adapter(target.kind, cfg)
-    _validate_route_for_strategy(adapter, strategy)
+    _validate_route_for_strategy(adapter, strategy, nimbus_routewise=nimbus_routewise)
     _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
@@ -3820,7 +3860,11 @@ async def _prepare_route_update(
     )
 
     adapter = _make_adapter(adapter_kind, cfg)
-    _validate_route_for_strategy(adapter, strategy or _strategy_for_model(services, model_id))
+    _validate_route_for_strategy(
+        adapter,
+        strategy or _strategy_for_model(services, model_id),
+        nimbus_routewise=_nimbus_uses_routewise(services, model_id),
+    )
     _validate_hidden_reasoning(adapter)
     _drop_unmappable_effort(adapter)
     if restoring:
@@ -5493,6 +5537,7 @@ async def _route_row(
     return ProviderRouteItem(
         model_id=model_id,
         strategy=strategy,
+        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
         configured_strategy=_configured_strategy_for_model(services, model_id),
         route_id=route_id,
         route_type=_route_type(adapter),
@@ -5661,6 +5706,7 @@ async def list_provider_routes(
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy=strategy,
+        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
         configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
@@ -5844,9 +5890,11 @@ async def update_provider_route_strategy(
     )
 
     override_rows = await op_store.list_provider_route_configs_for_model(canonical_model_id)
+    strategy = _strategy_for_model(services, canonical_model_id)
     return ListProviderRoutesResponse(
         model_id=canonical_model_id,
-        strategy=_strategy_for_model(services, canonical_model_id),
+        strategy=strategy,
+        remote_strategy=_remote_strategy_for_model(services, canonical_model_id, strategy),
         configured_strategy=_configured_strategy_for_model(services, canonical_model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
@@ -6257,7 +6305,9 @@ async def create_provider_route_candidate(
         if current_route is not candidate.route:
             raise HTTPException(status_code=409, detail="model routes changed during verification")
         _validate_route_for_strategy(
-            candidate.adapter, _strategy_for_model(services, canonical_model_id)
+            candidate.adapter,
+            _strategy_for_model(services, canonical_model_id),
+            nimbus_routewise=_nimbus_uses_routewise(services, canonical_model_id),
         )
         _ensure_route_id_available(
             _identity_entries(current_route),
@@ -6568,7 +6618,11 @@ async def update_provider_route_candidate(
                 candidate.endpoint_id,
                 replacing_route_id=route_id,
             )
-        _validate_route_for_strategy(candidate.adapter, _strategy_for_model(services, model_id))
+        _validate_route_for_strategy(
+            candidate.adapter,
+            _strategy_for_model(services, model_id),
+            nimbus_routewise=_nimbus_uses_routewise(services, model_id),
+        )
         snapshot = _rows_by_route_id(
             await op_store.list_provider_route_candidates_for_model(model_id)
         ).get(route_id)
@@ -7074,7 +7128,11 @@ async def update_provider_route(
                 update.endpoint_id,
                 replacing_route_id=route_id,
             )
-        _validate_route_for_strategy(update.adapter, _strategy_for_model(services, model_id))
+        _validate_route_for_strategy(
+            update.adapter,
+            _strategy_for_model(services, model_id),
+            nimbus_routewise=_nimbus_uses_routewise(services, model_id),
+        )
         override_snapshot = _rows_by_route_id(
             await op_store.list_provider_route_configs_for_model(model_id)
         ).get(route_id)
@@ -7300,7 +7358,11 @@ async def delete_provider_route_override(
             )
         baseline_entries = _baseline_route_entries(route)
         baseline_adapter = baseline_entries[_route_index_for_id(baseline_entries, route_id)][0]
-        _validate_route_for_strategy(baseline_adapter, _strategy_for_model(services, model_id))
+        _validate_route_for_strategy(
+            baseline_adapter,
+            _strategy_for_model(services, model_id),
+            nimbus_routewise=_nimbus_uses_routewise(services, canonical_model_id),
+        )
         override_snapshot = _rows_by_route_id(
             await op_store.list_provider_route_configs_for_model(model_id)
         ).get(route_id)
@@ -7609,35 +7671,17 @@ async def delete_provider_route_candidate(
         ) = await _finish_router_transition_on_cancellation(persist_and_remove())
 
     if deleting_model:
-        return ListProviderRoutesResponse(
-            model_id=model_id,
-            strategy="fixed",
-            provider_options=await _route_provider_options(op_store),
-            openrouter_provider_options=_openrouter_provider_options(services),
-            routes=[],
-        )
-
-    override_rows = await op_store.list_provider_route_configs_for_model(model_id)
-    return ListProviderRoutesResponse(
-        model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
-        provider_options=await _route_provider_options(op_store),
-        openrouter_provider_options=_openrouter_provider_options(services),
-        routes=await _build_routes_for_model(
-            services,
-            op_store,
-            model_id=model_id,
-            route=route,
-            overrides=_rows_by_route_id(override_rows),
-        ),
-    )
+        return await _gone_model_response(services, op_store, model_id)
+    return await _list_model_routes_response(services, op_store, model_id, route)
 
 
 async def _list_model_routes_response(services, op_store, model_id: str, route):
     override_rows = await op_store.list_provider_route_configs_for_model(model_id)
+    strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
         model_id=model_id,
-        strategy=_strategy_for_model(services, model_id),
+        strategy=strategy,
+        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
@@ -8039,6 +8083,7 @@ async def _gone_model_response(services, op_store, model_id: str) -> ListProvide
     return ListProviderRoutesResponse(
         model_id=model_id,
         strategy="fixed",
+        remote_strategy=None,
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=[],
@@ -8545,7 +8590,11 @@ async def restore_config_provider_route(
             else (update.adapter, float(baseline_entry[1]), update.endpoint_id)
         )
 
-        _validate_route_for_strategy(restored_entry[0], _strategy_for_model(services, model_id))
+        _validate_route_for_strategy(
+            restored_entry[0],
+            _strategy_for_model(services, model_id),
+            nimbus_routewise=_nimbus_uses_routewise(services, model_id),
+        )
 
         def unpublish_state() -> None:
             resolver.set_state(model_id, route_id, previous)
@@ -9575,8 +9624,8 @@ async def _reconcile_live_model(
         or capability_overrides != (getattr(route, CAPABILITY_OVERRIDES_ATTR, None) or {})
         or required_role is not None
     )
-    # Toward RouteWise first, which serves every route type; toward Fixed last,
-    # once the routes it cannot serve are gone.
+    # Only standalone RouteWise accepts any route topology. Fixed and Nimbus
+    # must validate against the reconciled routes, including any new cloud route.
     if strategy_change == "routewise":
         await _apply_stored_strategy(services, model_id, strategy_change)
     if changed:
@@ -9657,7 +9706,7 @@ def _has_runtime_strategy_override(services, model_id: str) -> bool:
 
 
 async def _start_restored_routewise_routers(services) -> None:
-    """Bring every RouteWise router a reconcile leaves serving into the state boot gives it.
+    """Start restored RouteWise and Nimbus owners with their boot settings.
 
     A reconcile resets each model to its configured router and re-applies the
     persisted strategy overrides and runtime routes from the store. That can leave
@@ -9667,8 +9716,8 @@ async def _start_restored_routewise_routers(services) -> None:
     and was not tracked for shutdown, and with no quota refresh loop its quota
     legs never became ready, so traffic went to paid legs until a restart.
 
-    Each one is attached to the operational store, given the model's RouteWise
-    settings, tracked and started. ``start`` is idempotent, so a router that was
+    Only RouteWise needs the operational store and model settings. Each owner
+    is tracked and started. ``start`` is idempotent, so a router that was
     already running only picks up the restored settings and any quota source a
     restored route added.
     """
@@ -9681,38 +9730,42 @@ async def _start_restored_routewise_routers(services) -> None:
         if not _is_canonical_model(model_id, route):
             continue
         try:
-            if registry.get_router_name(model_id) not in ("routewise", "nimbus"):
+            strategy = registry.get_router_name(model_id)
+            if strategy not in ("routewise", "nimbus"):
                 continue
             router_obj = registry.get_router(model_id)
         except Exception as exc:
             logger.warning(
-                "Failed to load the RouteWise router for model=%s after restore: %s",
+                "Failed to load the router for model=%s after restore: %s",
                 model_id,
                 exc,
             )
             continue
         routewise_router = routewise_router_for(router_obj)
-        if routewise_router is None or id(router_obj) in handled:
+        if id(router_obj) in handled or not isinstance(router_obj, ManagedRouter):
+            continue
+        if routewise_router is None and strategy != "nimbus":
             continue
         handled.add(id(router_obj))
-        routewise_router.attach_operational_store(services.operational_store)
-        settings_resolver = services.routewise_settings_resolver
-        if settings_resolver is not None:
-            try:
-                await apply_routewise_settings_to_router(
-                    settings_resolver,
-                    registry,
-                    model_id,
-                    routewise_router,
-                    # A running Nimbus owner treats start() as a no-op.
-                    refresh_probe_task=routewise_router is not router_obj,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to apply RouteWise settings for model=%s after restore: %s",
-                    model_id,
-                    exc,
-                )
+        if routewise_router is not None:
+            routewise_router.attach_operational_store(services.operational_store)
+            settings_resolver = services.routewise_settings_resolver
+            if settings_resolver is not None:
+                try:
+                    await apply_routewise_settings_to_router(
+                        settings_resolver,
+                        registry,
+                        model_id,
+                        routewise_router,
+                        # A running Nimbus owner treats start() as a no-op.
+                        refresh_probe_task=routewise_router is not router_obj,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to apply RouteWise settings for model=%s after restore: %s",
+                        model_id,
+                        exc,
+                    )
         if id(router_obj) not in _managed_router_ids(services):
             services.managed_routers.append(router_obj)
         try:
@@ -9725,7 +9778,7 @@ async def _start_restored_routewise_routers(services) -> None:
             )
         except Exception as exc:
             logger.warning(
-                "Failed to start the RouteWise router for model=%s after restore: %s",
+                "Failed to start the router for model=%s after restore: %s",
                 model_id,
                 exc,
             )

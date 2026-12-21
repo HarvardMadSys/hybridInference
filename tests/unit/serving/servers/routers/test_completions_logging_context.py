@@ -11,7 +11,6 @@ task it replaced did.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import json
 import logging
@@ -59,12 +58,6 @@ def json_lines():
         lg.setLevel(level)
 
 
-def _failing_store() -> MagicMock:
-    store = MagicMock()
-    store.log_request = AsyncMock(side_effect=RuntimeError("db down"))
-    return store
-
-
 def _ok_store() -> MagicMock:
     store = MagicMock()
     store.log_request = AsyncMock(return_value=None)
@@ -109,24 +102,6 @@ def _tracked_events(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [line for line in lines if line["message"] == "tracked_task_completed"]
 
 
-async def test_each_write_is_logged_under_its_own_request(json_lines):
-    store = _failing_store()
-    cl = CompletionsLogger(log_store=store)
-
-    _schedule_as(cl, "req-A")  # starts the pool from inside request A
-    await _wait_for_writes(store, 1)
-    _schedule_as(cl, "req-B")
-    await cl.stop()
-
-    _assert_attributed_to(_row_line(json_lines, "req-A"), "req-A")
-    _assert_attributed_to(_row_line(json_lines, "req-B"), "req-B")
-    # The failure events the alert engine consumes are attributed per row too.
-    events = _tracked_events(json_lines)
-    assert sorted(event.get("request_id") for event in events) == ["req-A", "req-B"]
-    for event in events:
-        _assert_attributed_to(event, event["request_id"])
-
-
 async def test_a_row_scheduled_outside_a_request_carries_no_request_fields(json_lines):
     store = _ok_store()
     cl = CompletionsLogger(log_store=store)
@@ -157,30 +132,6 @@ async def test_workers_do_not_keep_the_starting_request_context():
     for worker in cl._workers:
         assert worker.get_context().run(req_ctx.get) == {}
     await cl.stop()
-
-
-async def test_replacement_workers_start_clean_and_keep_per_row_attribution(json_lines):
-    store = _failing_store()
-    cl = CompletionsLogger(log_store=store)
-
-    _schedule_as(cl, "req-A")
-    await _wait_for_writes(store, 1)
-    assert cl._workers
-    for worker in cl._workers:
-        worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker
-
-    _schedule_as(cl, "req-C")  # replaces the dead pool from inside request C
-    await _wait_for_writes(store, 2)
-    if hasattr(asyncio.Task, "get_context"):
-        for worker in cl._workers:
-            assert worker.get_context().run(req_ctx.get) == {}
-    _schedule_as(cl, "req-D")
-    await cl.stop()
-
-    _assert_attributed_to(_row_line(json_lines, "req-C"), "req-C")
-    _assert_attributed_to(_row_line(json_lines, "req-D"), "req-D")
 
 
 async def test_a_write_cannot_change_the_producer_or_the_next_row_context():

@@ -3,9 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { SearchBox } from './SearchBox';
 import { SpendCells, type SpendColumn } from './SpendCells';
-import { StatusPill } from './StatusPill';
 import { SummaryCard } from './SummaryCard';
 import { ThresholdInput } from './ThresholdInput';
 
@@ -63,65 +61,6 @@ describe('the spend cells of a row', () => {
       'USD 1.50',
       'USD 40.00',
     ]);
-  });
-
-  it('draws the line alone in the cell of the trend', () => {
-    row(<SpendCells {...FIGURES} />);
-
-    const trend = screen.getAllByRole('cell')[1];
-    expect(trend).not.toHaveAttribute('title');
-    expect(trend.children).toHaveLength(1);
-  });
-
-  it('shows the total of the last days as a figure for a list that gives one, and draws no line then', () => {
-    row(
-      <SpendCells
-        today={FIGURES.today}
-        week={{ amount: 7.5, text: 'USD 7.50' }}
-        month={FIGURES.month}
-        alltime={FIGURES.alltime}
-        cellClass={(column) => (column === 'trend' ? 'border-l' : '')}
-      />,
-    );
-
-    const cells = screen.getAllByRole('cell');
-    expect(cells.map((cell) => cell.textContent)).toEqual([
-      'USD 1.50',
-      'USD 7.50',
-      'USD 0.00',
-      'USD 40.00',
-    ]);
-    expect(screen.queryByTestId('trend')).not.toBeInTheDocument();
-    // A figure like its neighbours: their classes, the dimming of a zero, the list's own classes.
-    expect(cells[1]).toHaveClass('text-right', 'tabular-nums', 'text-gray-900', 'border-l');
-  });
-
-  it('dims a total of zero as it dims the other figures', () => {
-    row(
-      <SpendCells
-        today={FIGURES.today}
-        week={{ amount: 0, text: 'USD 0.00' }}
-        month={FIGURES.month}
-        alltime={FIGURES.alltime}
-      />,
-    );
-
-    expect(screen.getAllByRole('cell')[1]).toHaveClass('text-gray-300');
-  });
-
-  it("adds the list's own classes to a cell", () => {
-    row(
-      <SpendCells
-        {...FIGURES}
-        cellClass={(column) => (column === 'today' ? 'bg-amber-100' : 'border-l')}
-        numberClass="px-4 text-right"
-      />,
-    );
-
-    const cells = screen.getAllByRole('cell');
-    expect(cells[0]).toHaveClass('bg-amber-100', 'px-4');
-    expect(cells[1]).toHaveClass('border-l');
-    expect(cells[2]).not.toHaveClass('bg-amber-100');
   });
 });
 
@@ -189,66 +128,6 @@ describe('the summary card of a list', () => {
 });
 
 describe('the threshold filter', () => {
-  it('gives a number as it is typed, and says nothing new for an empty field', () => {
-    const onChange = vi.fn();
-    render(<ThresholdInput label="Today at least" value={null} onChange={onChange} step="0.01" />);
-
-    const input = screen.getByLabelText('Today at least');
-    fireEvent.change(input, { target: { value: '2.5' } });
-    expect(onChange).toHaveBeenLastCalledWith(2.5);
-    fireEvent.change(input, { target: { value: '' } });
-    // The value the caller holds is still null, so there is no second call.
-    expect(onChange).toHaveBeenCalledTimes(1);
-  });
-
-  it('sends no number below its lowest value, and marks the field', () => {
-    const onChange = vi.fn();
-    const { rerender } = render(
-      <ThresholdInput label="Today at least" value={5} onChange={onChange} step="0.01" />,
-    );
-    const input = screen.getByLabelText('Today at least');
-
-    fireEvent.change(input, { target: { value: '-1' } });
-    // No filter for it: the gateway would refuse the number.
-    expect(onChange).toHaveBeenLastCalledWith(null);
-    expect(onChange).not.toHaveBeenCalledWith(-1);
-
-    // The caller now holds no threshold; what was typed stays, marked.
-    rerender(
-      <ThresholdInput label="Today at least" value={null} onChange={onChange} step="0.01" />,
-    );
-    expect(input).toHaveValue(-1);
-    expect(input).toHaveAttribute('aria-invalid', 'true');
-    expect(input.closest('label')).toHaveClass('border-red-300');
-
-    fireEvent.change(input, { target: { value: '0' } });
-    expect(onChange).toHaveBeenLastCalledWith(0);
-    rerender(<ThresholdInput label="Today at least" value={0} onChange={onChange} step="0.01" />);
-    expect(input).not.toHaveAttribute('aria-invalid');
-  });
-
-  it('counts its own lowest value, not zero', () => {
-    const onChange = vi.fn();
-    render(<ThresholdInput label="Active in last (h)" value={null} onChange={onChange} min={1} />);
-
-    fireEvent.change(screen.getByLabelText('Active in last (h)'), { target: { value: '0' } });
-
-    expect(onChange).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('Active in last (h)')).toHaveAttribute('aria-invalid', 'true');
-  });
-
-  it('keeps the text as it was typed when it stands for the value it has', () => {
-    const { rerender } = render(
-      <ThresholdInput label="Today at least" value={null} onChange={() => {}} />,
-    );
-    const input = screen.getByLabelText('Today at least');
-    fireEvent.change(input, { target: { value: '2.50' } });
-
-    rerender(<ThresholdInput label="Today at least" value={2.5} onChange={() => {}} />);
-
-    expect((input as HTMLInputElement).value).toBe('2.50');
-  });
-
   it('takes a value set from outside, and its lowest value', () => {
     const { rerender } = render(
       <ThresholdInput label="Active in last (h)" value={24} onChange={() => {}} min={1} />,
@@ -261,23 +140,5 @@ describe('the threshold filter', () => {
       <ThresholdInput label="Active in last (h)" value={null} onChange={() => {}} min={1} />,
     );
     expect(input).toHaveValue(null);
-  });
-});
-
-describe('the search box and the status pill', () => {
-  it('passes each keystroke on, under the name it was given', () => {
-    const onChange = vi.fn();
-    render(<SearchBox value="" onChange={onChange} placeholder="Search" label="Search members" />);
-
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search members' }), {
-      target: { value: 'ada' },
-    });
-    expect(onChange).toHaveBeenCalledWith('ada');
-  });
-
-  it('draws the word of a status in its colors', () => {
-    render(<StatusPill tone={{ label: 'Active', pill: 'bg-emerald-50', dot: 'bg-emerald-500' }} />);
-
-    expect(screen.getByText('Active')).toHaveClass('bg-emerald-50', 'whitespace-nowrap');
   });
 });

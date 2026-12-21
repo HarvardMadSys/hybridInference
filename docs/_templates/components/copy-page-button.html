@@ -1,0 +1,95 @@
+{# Copy-page & LLM actions wired directly to sphinx-llm's generated Markdown
+   files (`/<pagename>.md` and `/llms.txt`), using inline SVGs so the menu
+   works offline and locally with zero external Iconify CDN requests. #}
+{%- if meta and meta.hide_ai_links == "true" -%}
+  {% set _show_ai_links = False %}
+{%- else -%}
+  {% set _show_ai_links = theme_show_ai_links %}
+{%- endif -%}
+
+{%- if _show_ai_links and pagename not in ("search", "genindex", "py-modindex", "404") -%}
+{#- Nested language builds share the root build's Markdown outputs one level
+    higher; standalone single-language builds (`make docs-lang`) emit their own
+    Markdown files at their build root. -#}
+{%- set _md_root = '../' * (pagename.count('/') + (1 if doc_nested_language else 0)) -%}
+{%- set _local_md_url = _md_root ~ pagename ~ '.md' -%}
+{%- set _local_llms_url = _md_root ~ 'llms.txt' -%}
+{%- set _public_base = (doc_site_url or 'https://doc.hybridinference.org')|trim('/') -%}
+{%- set _public_md_url = _public_base ~ '/' ~ pagename ~ '.md' -%}
+{%- set prompt_text = theme_ai_prompt_template.format(url=_public_md_url) -%}
+<div class="copy-page-wrapper relative pb-4 lg:absolute lg:top-8 lg:right-6 xl:right-12">
+  <div id="copy-page-trigger">
+    <button
+      type="button"
+      class="js-copy px-3 py-1 inline-flex items-center gap-1"
+      data-url="{{ _local_md_url }}"
+    >
+      <i class="i-lucide" data-icon="copy"></i>
+      <span>{{ _('Copy page') }}</span>
+    </button>
+    <button class="js-menu px-2 py-1" type="button" aria-label="{{ _('More actions') }}"
+      aria-haspopup="menu" aria-expanded="false" aria-controls="copy-page-content">
+      <i class="i-lucide chevron-down"></i>
+    </button>
+  </div>
+  <div id="copy-page-content" role="menu" aria-orientation="vertical" aria-hidden="true">
+    <div role="presentation">
+      <div class="flex flex-col" role="group">
+        <button class="js-copy" type="button" role="menuitem" data-url="{{ _local_md_url }}">
+          <span class="iconify-icon">
+            <i class="i-lucide" data-icon="copy"></i>
+          </span>
+          <span>{{ _('Copy page') }}</span>
+        </button>
+        <a role="menuitem" href="{{ _local_md_url }}" target="_blank" rel="noopener">
+          <span class="iconify-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="20" height="14" x="2" y="5" rx="2"/>
+              <path d="M6 15V9l2.5 3L11 9v6"/>
+              <path d="M16 9v6"/>
+              <path d="m13.5 12.5 2.5 2.5 2.5-2.5"/>
+            </svg>
+          </span>
+          <span>{{ _('View as Markdown') }}</span>
+        </a>
+        <a role="menuitem" href="{{ _local_llms_url }}" target="_blank" rel="noopener">
+          <span class="iconify-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <path d="M14 2v6h6"/>
+              <path d="M16 13H8"/>
+              <path d="M16 17H8"/>
+              <path d="M10 9H8"/>
+            </svg>
+          </span>
+          <span>llms.txt</span>
+        </a>
+        {%- if theme_open_in_claude -%}
+        <a role="menuitem" href="https://claude.ai/new?q={{ prompt_text|urlencode }}" target="_blank" rel="nofollow noopener">
+          <span class="iconify-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3v18"/>
+              <path d="m5.6 5.6 12.8 12.8"/>
+              <path d="M3 12h18"/>
+              <path d="M5.6 18.4 18.4 5.6"/>
+            </svg>
+          </span>
+          <span>{{ _('Open in Claude') }}</span>
+        </a>
+        {%- endif -%}
+        {%- if theme_open_in_chatgpt -%}
+        <a role="menuitem" href="https://chatgpt.com/?hints=search&q={{ prompt_text|urlencode }}" target="_blank" rel="nofollow noopener">
+          <span class="iconify-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7"/>
+              <path d="M7 7h10v10"/>
+            </svg>
+          </span>
+          <span>{{ _('Open in ChatGPT') }}</span>
+        </a>
+        {%- endif -%}
+      </div>
+    </div>
+  </div>
+</div>
+{%- endif -%}

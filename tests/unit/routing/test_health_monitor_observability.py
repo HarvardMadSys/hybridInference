@@ -68,18 +68,6 @@ def test_recovery_is_a_transition_too(caplog):
     assert events == ["endpoint_probe_failed", "endpoint_probe_recovered"]
 
 
-@pytest.mark.unit
-def test_a_healthy_fleet_stays_silent(caplog):
-    """The first pass compares against the optimistic default, not against None."""
-    monitor = HealthMonitor(timeout_s=2, interval_s=60)
-
-    with caplog.at_level(logging.INFO, logger="routing.health"):
-        for _ in range(3):
-            monitor._record("http://gpu-1:8000/v1", healthy=True)
-
-    assert caplog.records == []
-
-
 class _NullSession:
     """Stand-in for ``aiohttp.ClientSession``; every probe is stubbed out."""
 

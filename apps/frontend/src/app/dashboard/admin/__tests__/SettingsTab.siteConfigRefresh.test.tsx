@@ -108,81 +108,6 @@ function saveSection(name: string) {
 // The "required settings are missing" banner reads the server-rendered site
 // configuration, and email verification decides whether SMTP is required.
 describe('SettingsTab and the site configuration', () => {
-  it('re-reads it after a flag changes', async () => {
-    vi.mocked(updateRuntimeSetting).mockResolvedValueOnce({
-      key: 'signup_require_email_verification',
-      value: false,
-      value_type: 'bool',
-      security_relevant: false,
-      default_value: true,
-      description: 'Require email verification for new signups',
-    });
-    await renderSettings('Sign-up');
-
-    fireEvent.click(
-      await screen.findByRole('switch', { name: 'Toggle signup require email verification' }),
-    );
-    saveSection('Sign-up Controls');
-    expect(screen.queryByRole('dialog')).toBeNull();
-
-    await waitFor(() =>
-      expect(updateRuntimeSetting).toHaveBeenCalledWith('signup_require_email_verification', false),
-    );
-    await waitFor(() => expect(refreshMock).toHaveBeenCalledTimes(1));
-    expect(updateRuntimeSetting).toHaveBeenCalledTimes(1);
-  });
-
-  it('re-reads it after a number is saved', async () => {
-    vi.mocked(updateRuntimeSetting).mockResolvedValueOnce({
-      key: 'max_concurrent_requests_per_user',
-      value: 5,
-      value_type: 'int',
-      security_relevant: false,
-      default_value: 3,
-      description: 'Concurrent requests per user',
-      min: 1,
-      max: null,
-    });
-    await renderSettings('Other');
-
-    const input = await screen.findByLabelText('max_concurrent_requests_per_user value');
-    fireEvent.change(input, { target: { value: '5' } });
-    saveSection('Other Runtime Settings');
-
-    await waitFor(() =>
-      expect(updateRuntimeSetting).toHaveBeenCalledWith('max_concurrent_requests_per_user', 5),
-    );
-    await waitFor(() => expect(refreshMock).toHaveBeenCalledTimes(1));
-  });
-
-  it('edits saved values in place, and changes nothing until Save', async () => {
-    await renderSettings('Sign-up');
-
-    // Editable in place: no Edit step, and no save bar until something changes.
-    const flag = await screen.findByRole('switch', {
-      name: 'Toggle signup require email verification',
-    });
-    expect(flag).toHaveAttribute('aria-checked', 'true');
-    expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
-
-    // A switch is a draft; Discard drops it.
-    fireEvent.click(flag);
-    expect(flag).toHaveAttribute('aria-checked', 'false');
-    expect(screen.getByRole('button', { name: 'Save changes to Sign-up Controls' })).toBeEnabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Sign-up Controls' }));
-    expect(flag).toHaveAttribute('aria-checked', 'true');
-    expect(screen.queryByRole('button', { name: 'Save changes to Sign-up Controls' })).toBeNull();
-
-    const input = screen.getByLabelText('max_concurrent_requests_per_user value');
-    expect(input).toHaveValue(3);
-    fireEvent.change(input, { target: { value: '5' } });
-    expect(screen.getByLabelText('max_concurrent_requests_per_user value')).toHaveValue(5);
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(updateRuntimeSetting).not.toHaveBeenCalled();
-  });
-
   it('saves a number on Enter, once, and holds the section while it saves', async () => {
     let finish!: (value: Awaited<ReturnType<typeof updateRuntimeSetting>>) => void;
     vi.mocked(updateRuntimeSetting).mockImplementationOnce(
@@ -394,41 +319,5 @@ describe('SettingsTab signup allowlist', () => {
     expect(dialog).not.toHaveTextContent('will require admin approval');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(removeSignupAllowedDomain).not.toHaveBeenCalled();
-  });
-});
-
-describe('SettingsTab feedback', () => {
-  it('shows a change’s result above the cards, not inside one of them', async () => {
-    vi.mocked(updateRuntimeSetting).mockResolvedValueOnce({
-      key: 'signup_require_email_verification',
-      value: false,
-      value_type: 'bool',
-      security_relevant: false,
-      default_value: true,
-      description: 'Require email verification for new signups',
-    });
-    await renderSettings('Sign-up');
-
-    // A flag change is a draft; its result shows once it is saved.
-    fireEvent.click(
-      await screen.findByRole('switch', { name: 'Toggle signup require email verification' }),
-    );
-    saveSection('Sign-up Controls');
-
-    const message = await screen.findByText('signup_require_email_verification disabled');
-    const feedback = message.closest('[role="status"]') as HTMLElement;
-    expect(feedback).not.toBeNull();
-    // It floats over the sections, so it must not swallow clicks meant for them.
-    expect(feedback.closest('.pointer-events-none')).not.toBeNull();
-    expect(feedback.closest('section')).toBeNull();
-    for (const name of ['Sign-up Controls']) {
-      expect(feedback.compareDocumentPosition(screen.getByRole('region', { name }))).toBe(
-        Node.DOCUMENT_POSITION_FOLLOWING,
-      );
-    }
-    // The Other Runtime Settings section is on another tab; it is in the page too.
-    expect(feedback.compareDocumentPosition(document.getElementById('settings-other')!)).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
   });
 });

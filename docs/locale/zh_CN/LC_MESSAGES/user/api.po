@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference VERSION\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
-"POT-Creation-Date: 2026-12-12 16:58+0000\n"
+"POT-Creation-Date: 2026-12-12 21:40+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -26,227 +26,160 @@ msgstr "调用 API"
 
 #: ../user/api.md:3
 msgid ""
-"You have an account on a HybridInference gateway and you want to send it "
-"requests from your own code. This page gets you from an API key to a "
-"working call, shows the endpoints you're most likely to use, and explains"
-" the errors you may run into."
+"A HybridInference gateway speaks the OpenAI API and Anthropic's Messages "
+"API, so most SDKs and tools built for either work once you point them at "
+"it."
 msgstr ""
-"你在某个 HybridInference 网关上有账号，想从自己的代码向它发送请求。本页带你从一个 API key "
-"走到一次能用的调用，介绍你最可能用到的端点，并解释你可能遇到的错误。"
+"HybridInference 网关兼容 OpenAI API 和 Anthropic 的 Messages API，因此为两者之一构建的大多数 "
+"SDK 和工具，只要指向它就能使用。"
 
-#: ../user/api.md:8
-msgid ""
-"The gateway speaks the OpenAI API, and Anthropic's Messages API as well, "
-"so most SDKs and tools built for either work once you point them at your "
-"gateway."
-msgstr ""
-"网关兼容 OpenAI API，也兼容 Anthropic 的 Messages API，因此为两者之一构建的大多数 SDK "
-"和工具，只要指向你的网关就能使用。"
-
-#: ../user/api.md:11
+#: ../user/api.md:6
 msgid "Before you start"
 msgstr "开始之前"
 
+#: ../user/api.md:8
+msgid ""
+"You need the gateway's address, from your operator, and an API key. The "
+"API usually lives under the console's address: if you sign in at "
+"`https://gateway.example.com`, the OpenAI-compatible API is at "
+"`https://gateway.example.com/v1`, the placeholder used below."
+msgstr ""
+"你需要运营方提供的网关地址和一个 API key。API 通常位于控制台地址之下：如果你在 "
+"`https://gateway.example.com` 登录，兼容 OpenAI 的 API 就在 "
+"`https://gateway.example.com/v1`，下文用的就是这个占位地址。"
+
 #: ../user/api.md:13
-msgid "You need two things:"
-msgstr "你需要两样东西："
-
-#: ../user/api.md:15
 msgid ""
-"**The gateway's address.** Whoever runs your gateway gives it to you. The"
-" console and the API usually share one address, so if you sign in to the "
-"console at `https://gateway.example.com`, the OpenAI-compatible API is at"
-" `https://gateway.example.com/v1`. The examples on this page use that "
-"placeholder; replace it with your own."
+"To get a key, sign in to the console, open **API Keys** and create one. "
+"**Show key** shows a saved key again. Keys start with `hyi-` and work "
+"like a password: everything sent with yours is billed to your account."
 msgstr ""
-"**网关的地址**。运营你网关的人会告诉你。控制台和 API 通常共用一个地址，所以如果你在 "
-"`https://gateway.example.com` 登录控制台，兼容 OpenAI 的 API 就在 "
-"`https://gateway.example.com/v1`。本页的示例使用这个占位地址，请换成你自己的。"
+"获取 key：登录控制台，打开 **API Keys** 并创建一个。**Show key** 可以再次查看已保存的 key。key 以 "
+"`hyi-` 开头，要像密码一样保管：用你的 key 发送的一切都记在你的账号上。"
 
-#: ../user/api.md:20
-msgid ""
-"**An API key.** Sign in to the console and open **API Keys**. Create a "
-"key and copy it; **Show key** shows a saved key again later. Keys start "
-"with `hyi-`."
-msgstr ""
-"**一个 API key**。登录控制台并打开 **API Keys**。创建一个 key 并复制；之后可以用 **Show key** "
-"再次查看已保存的 key。key 以 `hyi-` 开头。"
-
-#: ../user/api.md:24
-msgid ""
-"Treat the key like a password: every request made with it is billed to "
-"your account. The examples read it from an environment variable:"
-msgstr "请像对待密码一样保管 key：用它发出的每个请求都记在你的账号上。示例从环境变量中读取它："
-
-#: ../user/api.md:31
+#: ../user/api.md:21
 msgid "Authenticate"
 msgstr "认证"
 
-#: ../user/api.md:33
-msgid "Send your key as a bearer token on every request:"
-msgstr "在每个请求中以 bearer token 的形式发送你的 key："
-
-#: ../user/api.md:40
+#: ../user/api.md:23
 msgid ""
-"An `X-API-Key: <your key>` header works too, which is what Anthropic's "
-"SDKs send."
-msgstr "`X-API-Key: <your key>` 请求头也可以，Anthropic 的 SDK 发送的就是它。"
+"Send the key as a bearer token, or in an `X-API-Key` header as "
+"Anthropic's SDKs do:"
+msgstr "把 key 作为 bearer token 发送，或像 Anthropic 的 SDK 那样放在 `X-API-Key` 请求头中："
 
-#: ../user/api.md:43
+#: ../user/api.md:31
 msgid ""
-"`GET /v1/key` is a good first call. It describes the key you sent: its "
-"project, the models it's limited to (`null` when it isn't), its budgets "
-"and what it has spent, and `concurrency.max_in_flight`, how many requests"
-" it may have running at once (`null` when unlimited). It keeps answering "
-"when your quota is spent."
+"`GET /v1/key` describes the key: its project, the models it's limited to "
+"(`null` if none), its budgets and spend, and `concurrency.max_in_flight`,"
+" how many requests it may run at once (`null` if unlimited). It works "
+"even after your quota is spent."
 msgstr ""
-"`GET /v1/key` 很适合作为第一次调用。它描述你发送的 key：所属项目、限定可用的模型（不限定时为 "
-"`null`）、预算和已花费的金额，以及 `concurrency.max_in_flight`，即它同时最多可以有多少个请求在运行（不限时为 "
-"`null`）。额度用完时它照样会应答。"
+"`GET /v1/key` 描述这个 key：所属项目、限定可用的模型（不限定时为 `null`）、预算和已花费的金额，以及 "
+"`concurrency.max_in_flight`，即它同时最多可以运行多少个请求（不限时为 `null`）。额度用完后它仍然可用。"
 
-#: ../user/api.md:49
+#: ../user/api.md:36
 msgid "List the models"
 msgstr "列出模型"
 
-#: ../user/api.md:51
-msgid "`GET /v1/models` lists the models you can call:"
-msgstr "`GET /v1/models` 列出你可以调用的模型："
-
-#: ../user/api.md:58
+#: ../user/api.md:43
 msgid ""
-"Use one of those ids as `model` in your requests. Each entry also gives "
-"the model's `context_length`, `max_output_length`, `pricing` and input "
-"and output modalities. A few things worth knowing:"
+"Use one of these ids as `model`. Each entry also gives `context_length`, "
+"`max_output_length`, `pricing` and input and output modalities. The "
+"console's **Models** page shows the same list."
 msgstr ""
-"在请求中把其中一个 id 用作 `model`。每一项还给出模型的 "
-"`context_length`、`max_output_length`、`pricing` 以及输入和输出模态。有几点值得了解："
+"把其中一个 id 用作 `model`。每一项还给出 `context_length`、`max_output_length`、`pricing`"
+" 以及输入和输出模态。控制台的 **Models** 页面显示同一份列表。"
 
-#: ../user/api.md:62
-msgid ""
-"Send your key. Without one you see only what the gateway lists for "
-"anyone; a key only widens the list."
-msgstr "请带上你的 key。不带 key 时，你只能看到网关对所有人公开列出的模型；带上 key 只会让列表变长。"
+#: ../user/api.md:47
+msgid "Without a key you see only the public list."
+msgstr "不带 key 时你只能看到公开列表。"
 
-#: ../user/api.md:64
+#: ../user/api.md:48
 msgid ""
-"An embedding model lists `embeddings` in its `supported_features`. Call "
-"it through `/v1/embeddings`, not chat."
+"Models with `embeddings` in `supported_features` work only through "
+"`/v1/embeddings`."
+msgstr "`supported_features` 中含 `embeddings` 的模型只能通过 `/v1/embeddings` 调用。"
+
+#: ../user/api.md:50
+msgid ""
+"A model with `on_demand: true` starts on shared GPUs at its first "
+"request. Expect a slow first answer, or `503` while it waits for a GPU."
+msgstr "`on_demand: true` 的模型会在第一次被请求时才在共享 GPU 上启动。第一次回答会较慢，等待 GPU 期间也可能返回 `503`。"
+
+#: ../user/api.md:52
+msgid "`auto` and `auto-<name>` models pick a suitable model for each request."
+msgstr "`auto` 和 `auto-<name>` 模型会为每个请求挑选一个合适的模型。"
+
+#: ../user/api.md:53
+msgid ""
+"`/anthropic/v1/models` returns Anthropic's shape, as does `/v1/models` "
+"with an `anthropic-version` header."
 msgstr ""
-"embedding 模型会在 `supported_features` 中列出 `embeddings`。请通过 `/v1/embeddings`"
-" 调用它，而不是对话接口。"
+"`/anthropic/v1/models` 返回 Anthropic 的格式；带 `anthropic-version` 请求头的 "
+"`/v1/models` 也一样。"
 
-#: ../user/api.md:66
-msgid ""
-"A model with `on_demand` set to `true` starts on shared GPUs when it's "
-"first asked for, so its first answer can take a while, and it may answer "
-"`503` while it waits for a GPU."
-msgstr ""
-"`on_demand` 为 `true` 的模型会在第一次被请求时才在共享 GPU 上启动，所以第一次回答可能要等一会儿，等待 GPU "
-"期间它还可能返回 `503`。"
-
-#: ../user/api.md:69
-msgid ""
-"If the gateway offers `auto` or `auto-<name>` models, each of those picks"
-" a suitable model for every request you send it."
-msgstr "如果网关提供 `auto` 或 `auto-<name>` 模型，它们会为你发来的每个请求挑选一个合适的模型。"
-
-#: ../user/api.md:71
-msgid ""
-"Anthropic's SDKs get the list in Anthropic's shape: `/v1/models` answers "
-"in that shape when the request carries an `anthropic-version` header, and"
-" `/anthropic/v1/models` always does."
-msgstr ""
-"Anthropic 的 SDK 会拿到 Anthropic 格式的列表：请求带有 `anthropic-version` "
-"请求头时，`/v1/models` 以这种格式应答，而 `/anthropic/v1/models` 总是如此。"
-
-#: ../user/api.md:75
-msgid "The console's **Models** page shows the same catalog."
-msgstr "控制台的 **Models** 页面显示同一份模型目录。"
-
-#: ../user/api.md:77
+#: ../user/api.md:56
 msgid "Send a chat completion"
 msgstr "发送一次 Chat Completions 请求"
 
-#: ../user/api.md:79
-msgid "`POST /v1/chat/completions` takes an OpenAI chat completion request:"
-msgstr "`POST /v1/chat/completions` 接受 OpenAI 的 Chat Completions 请求："
-
-#: ../user/api.md:90
+#: ../user/api.md:67
 msgid ""
-"With the OpenAI Python SDK, set the base URL to your gateway's `/v1` and "
-"pass your key:"
-msgstr "使用 OpenAI Python SDK 时，把 base URL 设为你网关的 `/v1`，并传入你的 key："
+"With the OpenAI Python SDK, or any OpenAI client, set the base URL to "
+"your gateway's `/v1`:"
+msgstr "使用 OpenAI Python SDK 或任何 OpenAI 客户端时，把 base URL 设为你网关的 `/v1`："
 
-#: ../user/api.md:107
-msgid ""
-"Other OpenAI SDKs and tools work the same way: give them the base URL and"
-" your key. The older `POST /v1/completions` endpoint is served too."
-msgstr ""
-"其他 OpenAI SDK 和工具的用法相同：提供 base URL 和你的 key 即可。网关也提供较旧的 `POST "
-"/v1/completions` 端点。"
+#: ../user/api.md:84
+msgid "The older `POST /v1/completions` works too."
+msgstr "旧的 `POST /v1/completions` 也可以用。"
 
-#: ../user/api.md:110
+#: ../user/api.md:86
 msgid "Stream the answer"
 msgstr "流式获取回答"
 
-#: ../user/api.md:112
-msgid ""
-"Set `stream` to `true` to get the answer as server-sent events while it's"
-" generated:"
-msgstr "把 `stream` 设为 `true`，即可在生成过程中以 server-sent events 的形式拿到回答："
+#: ../user/api.md:88
+msgid "Set `stream` to `true` to receive server-sent events:"
+msgstr "把 `stream` 设为 `true`，即可接收 server-sent events："
 
-#: ../user/api.md:126
+#: ../user/api.md:101
 msgid ""
-"Stream anything that may take a while. By default the gateway answers "
-"`504` to a request that isn't streamed and hasn't finished within 120 "
-"seconds, while a stream may run much longer. A stream also sends a "
-"keepalive every 15 seconds, which SDKs ignore."
+"Stream anything slow. By default a non-streamed request that runs past "
+"120 seconds gets `504`, while a stream can run much longer, with a "
+"keepalive every 15 seconds."
 msgstr ""
-"可能耗时较长的请求请用流式。默认情况下，非流式请求如果 120 秒内没有完成，网关会返回 "
-"`504`，而流式请求可以运行长得多的时间。流式响应还会每 15 秒发送一次 keepalive，SDK 会忽略它。"
+"耗时较长的请求请用流式。默认情况下，非流式请求超过 120 秒会得到 `504`，而流式请求可以运行长得多的时间，每 15 秒还会收到一次 "
+"keepalive。"
 
-#: ../user/api.md:131
+#: ../user/api.md:105
 msgid "Embeddings"
 msgstr "Embeddings"
 
-#: ../user/api.md:133
-msgid ""
-"`POST /v1/embeddings` turns text into vectors with an embedding model. "
-"`input` is one string or a list of strings:"
-msgstr "`POST /v1/embeddings` 用 embedding 模型把文本转换为向量。`input` 是一个字符串或一个字符串列表："
+#: ../user/api.md:107
+msgid "`POST /v1/embeddings` takes one string or a list as `input`:"
+msgstr "`POST /v1/embeddings` 的 `input` 可以是一个字符串或一个列表："
 
-#: ../user/api.md:144
+#: ../user/api.md:117
 msgid "The Responses API"
 msgstr "Responses API"
 
-#: ../user/api.md:146
-msgid ""
-"`POST /v1/responses` takes OpenAI's Responses requests and works with the"
-" gateway's chat models:"
-msgstr "`POST /v1/responses` 接受 OpenAI 的 Responses 请求，可以使用网关的对话模型："
+#: ../user/api.md:119
+msgid "`POST /v1/responses` accepts OpenAI Responses requests for chat models:"
+msgstr "`POST /v1/responses` 接受对话模型的 OpenAI Responses 请求："
 
-#: ../user/api.md:154
+#: ../user/api.md:126
 #, python-brace-format
 msgid ""
-"Unless you send `\"store\": false`, the gateway keeps the response, so "
-"you can continue the conversation by passing its `id` as "
-"`previous_response_id`, read it again with `GET /v1/responses/{id}` and "
-"delete it with `DELETE /v1/responses/{id}`. Streaming works as it does in"
-" chat."
+"Unless you send `\"store\": false`, the response is stored: pass its `id`"
+" as `previous_response_id` to continue, `GET /v1/responses/{id}` to fetch"
+" it, or `DELETE /v1/responses/{id}` to delete it. Streaming works as for "
+"chat."
 msgstr ""
-"除非你发送 `\"store\": false`，网关会保存响应，因此你可以把它的 `id` 作为 `previous_response_id` "
-"传入以继续对话，用 `GET /v1/responses/{id}` 再次读取它，用 `DELETE /v1/responses/{id}` "
-"删除它。流式的用法与对话接口相同。"
+"除非你发送 `\"store\": false`，响应会被保存：把它的 `id` 作为 `previous_response_id` "
+"传入可继续对话，用 `GET /v1/responses/{id}` 获取，用 `DELETE /v1/responses/{id}` "
+"删除。流式的用法与对话接口相同。"
 
-#: ../user/api.md:159
+#: ../user/api.md:130
 msgid "Anthropic's Messages API"
 msgstr "Anthropic 的 Messages API"
-
-#: ../user/api.md:161
-msgid ""
-"The gateway also serves Anthropic's Messages API, with the same keys and "
-"the same models:"
-msgstr "网关也提供 Anthropic 的 Messages API，使用同样的 key 和同样的模型："
 
 #: ../user/api.md
 msgid "Endpoint"
@@ -276,97 +209,83 @@ msgstr ""
 msgid "Counts a request's input tokens"
 msgstr "统计一个请求的输入 token 数"
 
-#: ../user/api.md:169
-msgid ""
-"With Anthropic's Python SDK, use the `/anthropic` base URL; the SDK adds "
-"`/v1/messages` itself:"
-msgstr ""
-"使用 Anthropic 的 Python SDK 时，用 `/anthropic` 作为 base URL；SDK 会自己加上 "
-"`/v1/messages`："
+#: ../user/api.md:137
+msgid "With Anthropic's Python SDK, use the `/anthropic` base URL:"
+msgstr "使用 Anthropic 的 Python SDK 时，用 `/anthropic` 作为 base URL："
 
-#: ../user/api.md:189
+#: ../user/api.md:156
 msgid ""
-"Ask for the gateway's model ids, as `/v1/models` lists them. Errors on "
-"these endpoints come in Anthropic's shape. To use the gateway from Claude"
-" Code, see [Claude Code Setup](claude-code-setup.md)."
+"Use the gateway's model ids from `/v1/models`. Errors here come in "
+"Anthropic's shape. For Claude Code, see [Claude Code Setup](claude-code-"
+"setup.md)."
 msgstr ""
-"请使用 `/v1/models` 列出的网关模型 id。这些端点的错误采用 Anthropic 的格式。要在 Claude Code "
-"中使用网关，见 [Claude Code 配置](claude-code-setup.md)。"
+"请使用 `/v1/models` 中的网关模型 id。这里的错误采用 Anthropic 的格式。Claude Code 的用法见 [Claude"
+" Code 配置](claude-code-setup.md)。"
 
-#: ../user/api.md:193
+#: ../user/api.md:159
 msgid "What the gateway adds to a response"
 msgstr "网关在响应中附加的信息"
 
-#: ../user/api.md:195
+#: ../user/api.md:161
 msgid ""
-"A response from `/v1/chat/completions`, `/v1/responses` or "
-"`/v1/embeddings` tells you in its `usage` what the request cost and how "
-"much you may still spend, so you don't need to poll a balance endpoint "
-"after each call:"
+"Responses from `/v1/chat/completions`, `/v1/responses` and "
+"`/v1/embeddings` report cost and remaining allowance in `usage`:"
 msgstr ""
-"`/v1/chat/completions`、`/v1/responses` 或 `/v1/embeddings` 的响应会在 `usage` "
-"中告诉你这次请求花了多少、你还能花多少，所以你不必在每次调用后再去查询余额端点："
+"`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 的响应会在 `usage` "
+"中报告费用和剩余额度："
 
-#: ../user/api.md:216
+#: ../user/api.md:181
 msgid ""
-"`cost_usd` is what this request was charged. A free model's is `0`, and "
-"it's missing when the model has no known price."
-msgstr "`cost_usd` 是这次请求的计费金额。免费模型为 `0`；模型价格未知时没有这个字段。"
+"`cost_usd` is this request's charge: `0` for a free model, absent if the "
+"price is unknown."
+msgstr "`cost_usd` 是这次请求的计费金额：免费模型为 `0`，价格未知时没有这个字段。"
 
-#: ../user/api.md:218
+#: ../user/api.md:183
 msgid ""
-"`quota` is your tightest limit after this charge: whichever of your "
-"key's, your project's and your account's daily and monthly limits has the"
-" least left. `scope` says whose limit it is (`key`, `project` or "
-"`account`) and `window` whether it's daily or monthly. An organization's "
-"limit is never shown here."
+"`quota` is the daily or monthly limit of your key, project or account "
+"(`scope`, `window`) with the least left after this charge. Organization "
+"limits never appear."
 msgstr ""
-"`quota` 是计入这次费用后你最紧的那个限额：在 key、项目和账号的每日与每月限额中，剩余最少的那一个。`scope` "
-"表示是谁的限额（`key`、`project` 或 `account`），`window` 表示是每日还是每月。机构的限额从不在这里显示。"
+"`quota` 是这次扣费后剩余最少的那个限额，来自你的 "
+"key、项目或账号的每日或每月限额（`scope`、`window`）。机构的限额不会出现在这里。"
 
-#: ../user/api.md:223
+#: ../user/api.md:186
 msgid ""
-"A chat stream carries both in its usage chunk, and a Responses stream in "
-"its `response.completed` event. Anthropic `/v1/messages` responses don't "
-"carry them."
+"Streams report both in the chat usage chunk or the Responses "
+"`response.completed` event. Anthropic `/v1/messages` responses don't."
 msgstr ""
-"对话的流式响应在其 usage chunk 中带有这两项，Responses 的流式响应则在 `response.completed` "
-"事件中带有。Anthropic `/v1/messages` 的响应不带这些字段。"
+"流式响应在对话的 usage chunk 或 Responses 的 `response.completed` "
+"事件中报告这两项。Anthropic `/v1/messages` 的响应不包含它们。"
 
-#: ../user/api.md:226
+#: ../user/api.md:188
 msgid ""
-"When the gateway keeps its accounts in a currency other than US dollars, "
-"`usage` also has `cost` and `currency`, and `quota` has `quota`, `spent`,"
-" `remaining` and `currency`, in that currency."
+"On a gateway that bills in another currency, `usage` adds `cost` and "
+"`currency`, and `quota` adds `quota`, `spent`, `remaining` and "
+"`currency`."
 msgstr ""
-"当网关以美元以外的货币记账时，`usage` 还会有 `cost` 和 `currency`，`quota` 还会有 "
-"`quota`、`spent`、`remaining` 和 `currency`，金额以该货币表示。"
+"如果网关以其他货币计费，`usage` 会增加 `cost` 和 `currency`，`quota` 会增加 "
+"`quota`、`spent`、`remaining` 和 `currency`。"
 
-#: ../user/api.md:230
-msgid ""
-"Every response also carries an `X-Request-ID` header. When you report a "
-"problem to whoever runs your gateway, include it: it's how they find your"
-" request in their logs."
-msgstr "每个响应还带有 `X-Request-ID` 响应头。向运营你网关的人报告问题时请附上它：他们靠它在日志中找到你的请求。"
+#: ../user/api.md:191
+msgid "Include a response's `X-Request-ID` header when you report a problem."
+msgstr "报告问题时，请附上响应的 `X-Request-ID` 请求头。"
 
-#: ../user/api.md:234
+#: ../user/api.md:193
 msgid "Errors"
 msgstr "错误"
 
-#: ../user/api.md:236
+#: ../user/api.md:195
+#, python-brace-format
 msgid ""
-"On the OpenAI-compatible endpoints, an error is usually a JSON object "
-"whose `error` holds a `message` saying what went wrong and a `code` "
-"repeating the HTTP status. A `429` for a spent quota or budget is the "
-"exception: there `error` is a short string, and `code`, `message` and the"
-" fields described below sit at the top level of the body. An error that "
-"came from the model's provider ends its message with `(request_id: …)`. "
-"The ones you're most likely to see:"
+"OpenAI-compatible endpoints usually return `{\"error\": {\"message\", "
+"\"code\"}}`, with `code` repeating the HTTP status. A `429` for a spent "
+"quota or budget puts a short string in `error` and `code`, `message` and "
+"the fields below at the top level. Errors from the model's provider end "
+"with `(request_id: …)`."
 msgstr ""
-"在兼容 OpenAI 的端点上，错误通常是一个 JSON 对象，其中 `error` 包含说明出错原因的 `message`，以及与 HTTP "
-"状态码相同的 `code`。配额或预算用尽时返回的 `429` 是例外：其中 `error` 是一个简短的字符串，`code`、`message`"
-" 以及下文介绍的字段都位于响应体的顶层。来自模型 provider 的错误，其信息末尾带有 `(request_id: "
-"…)`。你最可能遇到的错误如下："
+"兼容 OpenAI 的端点通常返回 `{\"error\": {\"message\", \"code\"}}`，其中 `code` 与 HTTP"
+" 状态码相同。配额或预算用尽时返回的 `429` 在 `error` 中放一个简短字符串，`code`、`message` "
+"和下文的字段位于顶层。来自模型 provider 的错误以 `(request_id: …)` 结尾。"
 
 #: ../user/api.md
 msgid "Status"
@@ -426,9 +345,9 @@ msgstr ""
 
 #: ../user/api.md
 msgid ""
-"No model has that id, or you may not use it: the gateway answers both the"
-" same way"
-msgstr "没有这个 id 的模型，或者你无权使用它：这两种情况网关的应答相同"
+"No model has that id, or you may not use it. The gateway doesn't "
+"distinguish the two"
+msgstr "没有这个 id 的模型，或者你无权使用它。网关不区分这两种情况"
 
 #: ../user/api.md
 msgid "Pick an id from `GET /v1/models`"
@@ -439,7 +358,7 @@ msgid "`413`"
 msgstr ""
 
 #: ../user/api.md
-msgid "The request body is too large, or holds too many JSON values"
+msgid "The request body is too large, or has too many JSON values"
 msgstr "请求体过大，或包含的 JSON 值过多"
 
 #: ../user/api.md
@@ -479,87 +398,40 @@ msgid "`504`"
 msgstr ""
 
 #: ../user/api.md
-msgid "A request that isn't streamed ran past the gateway's time limit"
+msgid "A non-streamed request ran past the gateway's time limit"
 msgstr "非流式请求超出了网关的时间限制"
 
 #: ../user/api.md
 msgid "Stream it, or ask for less output"
 msgstr "改用流式，或减少要求的输出"
 
-#: ../user/api.md:255
-msgid "A `429` has a `Retry-After` header saying how many seconds to wait:"
-msgstr "`429` 带有 `Retry-After` 响应头，告诉你需要等待多少秒："
+#: ../user/api.md:211
+msgid "A `429` has a `Retry-After` header in seconds."
+msgstr "`429` 带有 `Retry-After` 响应头，单位为秒。"
 
-#: ../user/api.md:257
+#: ../user/api.md:213
 msgid ""
 "**A spent quota or budget** has `code` `budget_exceeded`, with `scope`, "
-"`window`, `reset_at` and a `message` that says which limit it was and how"
-" to get more. Your account's daily quota renews at 00:00 UTC and its "
-"monthly quota on the 1st of the month. A key's or a project's budget is "
-"raised in the console."
+"`window`, `reset_at` and a `message` naming the limit. Account quotas "
+"renew at 00:00 UTC (daily) and on the 1st (monthly); raise key and "
+"project budgets in the console."
 msgstr ""
 "**额度或预算用完**时，`code` 为 `budget_exceeded`，并带有 `scope`、`window`、`reset_at` "
-"以及说明是哪个限额、如何获得更多额度的 `message`。账号的每日额度在 00:00 UTC 重置，每月额度在每月 1 日重置。key "
-"或项目的预算在控制台中提高。"
+"以及说明是哪个限额的 `message`。账号额度在 00:00 UTC（每日）和每月 1 日（每月）重置；key "
+"和项目的预算可以在控制台中提高。"
 
-#: ../user/api.md:262
+#: ../user/api.md:217
 msgid ""
 "**Too many requests at once** has `error.code` "
-"`concurrency_limit_exceeded`. Wait for one of your requests to finish. A "
-"project's limit is shared by all its keys, so a key can get this below "
-"its own limit."
+"`concurrency_limit_exceeded`. Wait for one to finish. A project's keys "
+"share its limit, so a key can hit this below its own."
 msgstr ""
 "**同时请求过多**时，`error.code` 为 "
-"`concurrency_limit_exceeded`。等你的某个请求完成后再试。项目的限制由该项目的所有 key 共享，所以一个 key "
-"即使没到自己的上限，也可能收到这个错误。"
+"`concurrency_limit_exceeded`。等某个请求完成后再试。一个项目的所有 key 共享它的限制，所以一个 key "
+"即使没到自己的上限也可能遇到这个错误。"
 
-#: ../user/api.md:267
-msgid "Where to go next"
-msgstr "接下来读什么"
-
-#: ../user/api.md
-msgid "If you want to"
-msgstr "如果你想"
-
-#: ../user/api.md
-msgid "Read"
-msgstr "请阅读"
-
-#: ../user/api.md
-msgid "Send many requests at once and collect the results later"
-msgstr "一次提交大量请求，稍后再取回结果"
-
-#: ../user/api.md
-msgid "[Batch Inference](batches.md)"
-msgstr "[批量推理](batches.md)"
-
-#: ../user/api.md
-msgid "Use the gateway from Claude Code"
-msgstr "在 Claude Code 中使用网关"
-
-#: ../user/api.md
-msgid "[Claude Code Setup](claude-code-setup.md)"
-msgstr "[Claude Code 配置](claude-code-setup.md)"
-
-#: ../user/api.md
-msgid "Let your application create an API key on a user's account"
-msgstr "让你的应用在用户账号上创建 API key"
-
-#: ../user/api.md
-msgid "[Getting API Keys for Your Application's Users](api-key-authorization.md)"
-msgstr "[为你的应用用户获取 API key](api-key-authorization.md)"
-
-#: ../user/api.md
-msgid "See and manage the members of your organization"
-msgstr "查看和管理你所在机构的成员"
-
-#: ../user/api.md
-msgid "[Managing Your Organization](organizations.md)"
-msgstr "[管理你的机构](organizations.md)"
-
-#: ../user/api.md:276
+#: ../user/api.md:221
 msgid ""
-"The console's **Requests** page shows the requests you've sent, and the "
+"The console's **Requests** page shows what you've sent, and the "
 "[Glossary](../glossary.md) explains the gateway's terms."
-msgstr "控制台的 **Requests** 页面显示你发送过的请求，[术语表](../glossary.md)解释了网关使用的术语。"
-
+msgstr "控制台的 **Requests** 页面显示你发送过的内容，[术语表](../glossary.md)解释了网关使用的术语。"

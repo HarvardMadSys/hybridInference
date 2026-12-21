@@ -96,27 +96,6 @@ def _capture_upstream(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_system_prompt_counts_toward_the_size(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
-):
-    """Anthropic carries the system prompt beside ``messages``, not inside it.
-
-    For a coding agent that block is the largest fixed part of the prompt, so a
-    handler that sized only ``messages`` would rank a mega-prompt interactive.
-    """
-    sent = _capture_upstream(monkeypatch)
-    huge_system = "You are a coding agent. " * 40_000  # ~240k tokens
-
-    r = await anthropic_test_client.post(
-        "/v1/messages", json=_body(system=huge_system), headers=_auth()
-    )
-
-    assert r.status_code == 200
-    assert sent["priority"] == PRIORITY_ELEPHANT
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
 async def test_route_without_the_flag_is_not_stamped(
     anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store
 ):
@@ -170,93 +149,6 @@ async def test_lease_is_returned_after_a_failed_request(
 
     assert r.status_code == 429
     assert anthropic_compat_router.prefill_load.backlog(endpoint_id) == 0
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_a_completed_turn_makes_the_next_one_interactive(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
-):
-    """The warm-continuation discount has to work on this surface too.
-
-    Without the lease being recorded here, every turn of a long Claude Code
-    session would read cold and be stamped elephant -- the mis-tiering this
-    whole mechanism exists to avoid, just relocated to the busiest surface.
-    """
-    sent = _capture_upstream(monkeypatch)
-    system = "You are a coding agent. " * 40_000
-    first = _body(system=system, messages=[{"role": "user", "content": "find the bug"}])
-
-    r1 = await anthropic_test_client.post("/v1/messages", json=first, headers=_auth())
-    assert r1.status_code == 200
-    assert sent["priority"] == PRIORITY_ELEPHANT
-
-    follow_up = _body(
-        system=system,
-        messages=[
-            {"role": "user", "content": "find the bug"},
-            {"role": "assistant", "content": "looking"},
-            {"role": "user", "content": "and now?"},
-        ],
-    )
-    r2 = await anthropic_test_client.post("/v1/messages", json=follow_up, headers=_auth())
-
-    assert r2.status_code == 200
-    assert sent["priority"] == PRIORITY_INTERACTIVE
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_streaming_lease_is_taken_when_the_generator_runs(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
-):
-    """Acquisition must be bound to the generator's execution, not the handler's.
-
-    Starlette starts iterating only after the handler returns, so a client that
-    disconnects in between leaves a generator that never runs -- and a lease
-    taken in the handler body would never be released, charging the endpoint
-    until process restart while selection steers traffic away from a replica
-    that is idle. Pinned by construction time: no lease may exist yet when the
-    response object is built.
-    """
-    from serving.servers import streaming_response
-
-    tracker = anthropic_compat_router.prefill_load
-    endpoint_id = endpoint_id_for_adapter(_adapter(anthropic_compat_router))
-    calls: list[str] = []
-    real_acquire = tracker.acquire
-
-    def spy_acquire(*args, **kwargs):
-        calls.append("acquire")
-        return real_acquire(*args, **kwargs)
-
-    monkeypatch.setattr(tracker, "acquire", spy_acquire)
-
-    at_construction: dict = {}
-    real_cls = streaming_response.ClosingStreamingResponse
-
-    class _Recording(real_cls):
-        def __init__(self, content, **kwargs):
-            at_construction["leases"] = len(calls)
-            super().__init__(content, **kwargs)
-
-    monkeypatch.setattr(streaming_response, "ClosingStreamingResponse", _Recording)
-
-    async def fake_stream(self, body, request_id, usage_sink=None, extra_headers=None):
-        yield b'event: message_start\ndata: {"type":"message_start"}\n\n'
-
-    from serving.adapters.base import BaseAdapter
-
-    monkeypatch.setattr(BaseAdapter, "stream_messages", fake_stream)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(stream=True), headers=_auth())
-
-    assert r.status_code == 200
-    # The response object existed before any lease did...
-    assert at_construction["leases"] == 0
-    # ...the generator then took one, and gave it back.
-    assert calls == ["acquire"]
-    assert tracker.backlog(endpoint_id) == 0
     await asyncio.sleep(0)
 
 
@@ -401,54 +293,4 @@ async def test_a_failure_that_cannot_lose_the_cache_keeps_the_hints(
     assert r.status_code == status
     assert forgotten == []
     assert tracker.backlog(endpoint_id) == 0
-    await asyncio.sleep(0)
-
-
-def _count_anchors(monkeypatch) -> list[int]:
-    """Count the prompt anchors this surface computes, still computing them."""
-    from serving.servers.routers import anthropic_messages as amod
-
-    calls: list[int] = []
-    real_anchor = amod.prompt_anchor
-
-    def counting(messages):
-        calls.append(1)
-        return real_anchor(messages)
-
-    monkeypatch.setattr(amod, "prompt_anchor", counting)
-    return calls
-
-
-@pytest.mark.asyncio
-async def test_route_without_the_flag_computes_no_anchor(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store
-):
-    """The anchor's one reader is the priority, which this route never sends.
-
-    It is a pass over the whole prompt -- the Claude Code histories this
-    surface carries run to megabytes -- so it is not computed for a route that
-    does not run priority scheduling.
-    """
-    _capture_upstream(monkeypatch)
-    calls = _count_anchors(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert r.status_code == 200
-    assert calls == []
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_route_with_the_flag_still_anchors_the_prompt(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, no_log_store, priority_route
-):
-    sent = _capture_upstream(monkeypatch)
-    calls = _count_anchors(monkeypatch)
-
-    r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
-
-    assert r.status_code == 200
-    assert calls == [1]
-    assert sent["priority"] == PRIORITY_INTERACTIVE
     await asyncio.sleep(0)

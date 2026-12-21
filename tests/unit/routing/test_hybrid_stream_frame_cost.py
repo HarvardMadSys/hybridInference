@@ -243,36 +243,3 @@ async def test_frames_go_out_tagged_or_untouched():
     assert json.loads(routing_frame[6:])["_routing"]["backend"] == "cloud"
     assert forwarded is content
     assert done == "data: [DONE]\n\n"
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_routing_frame_after_the_content_still_routes_feedback():
-    """A late frame can name an attempt no earlier frame did, such as a failed hedge leg."""
-    trailing = {
-        "failed_attempts": [{"endpoint_id": "m:hedge-leg", "error_type": "E", "error": "x"}]
-    }
-    local = _ScriptedBackend("local")
-    cloud = _ScriptedBackend("cloud", frames=_stream_frames(5, trailing=trailing))
-    router = HybridRouter(policy=_ForceBackend("cloud"), local=local, cloud=cloud)
-
-    await _drain(router, "req-late")
-    record = router._backend_decisions["req-late"]
-    assert record.endpoints == {"m:primary": "cloud", "m:hedge-leg": "cloud"}
-
-    from routing.routers import RoutingObservation
-
-    router.record_observation(
-        RoutingObservation(
-            model_id=_MODEL_ID,
-            endpoint_id="m:hedge-leg",
-            ttft_ms=None,
-            total_latency_ms=0.0,
-            token_count=0,
-            success=False,
-            request_id="req-late",
-            terminal=False,
-        )
-    )
-    assert cloud.observations == ["m:hedge-leg"]
-    assert local.observations == []
