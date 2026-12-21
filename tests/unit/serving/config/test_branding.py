@@ -46,7 +46,8 @@ def test_branding_written_before_nav_links_existed_still_loads() -> None:
     assert config.links.footer == []
     links = config.public_payload(docs_url="https://docs.example.com")["links"]
     assert links["nav"] == []
-    assert links["footer"] == []
+    # Left out, not [], so an older console's strict `links` schema accepts it.
+    assert "footer" not in links
 
 
 @pytest.mark.parametrize(

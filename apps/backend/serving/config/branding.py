@@ -284,4 +284,9 @@ class BrandingConfig(_BrandingModel):
             **self.links.model_dump(),
             "docs_url": validate_public_https_base_url(docs_url),
         }
+        # A console released before footer links parses `links` strictly, so
+        # an empty list is left out: a gateway upgraded ahead of its console
+        # then breaks only a deployment that has configured footer links.
+        if not self.links.footer:
+            del payload["links"]["footer"]
         return payload
