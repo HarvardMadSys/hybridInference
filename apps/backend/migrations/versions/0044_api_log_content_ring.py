@@ -27,23 +27,33 @@ order, with ``prompt``, ``response``, ``request_payload`` and ``tools`` taken
 from the row when it holds them and rebuilt from the ring otherwise. The prompt
 comes back byte for byte: each message is stored as ``json.dumps`` of itself
 and the view joins them with ``', '`` between brackets, as ``json.dumps`` of the
-list does. Each column is its own subquery on the content row's slot and id,
-so a reader that selects none of them pays nothing, and a single row reads one
-partition. A later revision that adds a column to ``api_logs`` rebuilds the
-view the same way.
+list does. Each column is its own subquery on the content row's slot and id, so a reader
+that selects none of them pays nothing, and a single row reads one partition.
+A later revision that adds a column to ``api_logs`` rebuilds the view the same
+way; removing a column or changing a column's type requires dropping and
+recreating ``api_logs_full`` in the same transaction (``CREATE OR REPLACE VIEW``
+can only append columns) and re-granting ``SELECT`` to any role that had it.
 
-``api_log_content_expire(cutoff)`` removes every day before *cutoff*. A slot
-that holds nothing newer is emptied with ``TRUNCATE``, which writes almost no
-WAL and leaves nothing to vacuum; a slot that also holds a newer day (the ring
-wrapped, after a prune that stalled for a week or more), one a reader is
-using, and the slots of today and tomorrow, which request logging fills, have
-only the old days deleted. The service never calls it: a deployment that
-prunes ``api_logs`` calls it after deleting the rows.
+``api_log_content_expire(cutoff)`` removes every day before *cutoff* (refusing
+a *cutoff* after today UTC). A slot that holds nothing newer is emptied with
+``TRUNCATE``, which writes almost no WAL and leaves nothing to vacuum; a slot
+that also holds a newer day (the ring wrapped, after a prune that stalled for a
+week or more), one a reader is using, and the slots of today and tomorrow UTC,
+which request logging fills, have only the old days deleted (never holding an
+exclusive lock during row-by-row deletion). The service never calls it: a
+deployment that prunes ``api_logs`` calls it in its own short transaction after
+deleting the rows.
 
 Expand only. The release before this one never reads the new objects and keeps
 writing content into ``api_logs``, which the view still returns. Content the
 new release wrote is not in ``api_logs``, so an older release shows none for
-those rows after a rollback.
+those rows after a rollback. Once the content ring holds data, statement-level
+triggers refuse permanent account erasure from an older release (one that does
+not declare ``hybridinference.ring_erasure = 'on'``) so it cannot report
+success while leaving ring content behind. ``user_usage_daily_coverage`` gains
+``content_ring_aware`` (default ``FALSE``) so any completed day an older
+release filled during a rollback is automatically recounted once a ring-aware
+release returns while the day's content is still in the ring.
 
 Revision ID: 0044_api_log_content_ring
 Revises: 0043_keyless_providers
@@ -120,11 +130,95 @@ PARTITIONS: tuple[str, ...] = tuple(
     for slot in range(SLOTS)
 )
 
-#: The content row's own indexes: by day for expiry, by account for erasure.
+#: The content row's own indexes: by day for expiry, by account for erasure,
+#: and partial indexes over rows with a stored ``request_payload`` so sampling
+#: readers (Usage Insights, user portraits) find candidates set-wise without
+#: scanning ``api_logs`` or probing every partition row by row. When full
+#: content storage is off, both partial indexes stay empty.
 INDEXES: tuple[str, ...] = (
     f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_day ON {CONTENT} (day)",
     f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_user ON {CONTENT} (user_key)",
+    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_user "
+    f"ON {CONTENT} (user_key, log_id DESC) WHERE request_payload IS NOT NULL",
+    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_log "
+    f"ON {CONTENT} (log_id DESC) WHERE request_payload IS NOT NULL",
 )
+
+#: Mark whether a completed ``user_usage_daily`` day was counted with access to
+#: the content ring. Older releases omit this column on insert, leaving it
+#: ``FALSE``; when a ring-aware release resumes, any such day that still has
+#: ring-stored tool sets is automatically recounted.
+ROLLUP_COVERAGE_COLUMN = """
+DO $$
+BEGIN
+    IF to_regclass('user_usage_daily_coverage') IS NOT NULL THEN
+        ALTER TABLE user_usage_daily_coverage
+            ADD COLUMN IF NOT EXISTS content_ring_aware BOOLEAN NOT NULL DEFAULT FALSE;
+    END IF;
+END
+$$
+"""
+
+#: Gate permanent account erasure from older releases once the content ring has
+#: data. An older worker's ``hard_delete_user_data`` inserts into
+#: ``erasure_fence`` and then deletes from ``api_logs`` in the same transaction
+#: without setting ``hybridinference.ring_erasure = 'on'`` and without purging
+#: the ring. These statement-level triggers fire once per statement (never per
+#: row), immediately no-op on non-erasure deletes such as daily prune or
+#: clear-errors, allow older erasures while the ring is still empty, and fail
+#: closed once the ring holds content so no tombstone is committed while
+#: identifiable ring data remains.
+ERASURE_GATE_FUNCTIONS: tuple[str, ...] = (
+    """
+CREATE OR REPLACE FUNCTION api_log_ring_mark_erasure_tx() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM set_config('hybridinference.erasure_tx', '1', true);
+    RETURN NULL;
+END
+$$
+""",
+    f"""
+CREATE OR REPLACE FUNCTION api_log_ring_guard_erasure() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('hybridinference.erasure_tx', true) IS DISTINCT FROM '1' THEN
+        RETURN NULL;
+    END IF;
+    IF current_setting('hybridinference.ring_erasure', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    IF EXISTS (SELECT 1 FROM {CONTENT} LIMIT 1)
+       OR EXISTS (SELECT 1 FROM {MESSAGES} LIMIT 1)
+       OR EXISTS (SELECT 1 FROM {TOOL_SETS} LIMIT 1) THEN
+        RAISE EXCEPTION
+            'permanent account deletion requires a release that purges the content ring '
+            '(api_log_content, api_log_messages, api_log_tool_sets)';
+    END IF;
+    RETURN NULL;
+END
+$$
+""",
+)
+
+ERASURE_GATE_TRIGGERS = """
+DO $$
+BEGIN
+    IF to_regclass('erasure_fence') IS NOT NULL THEN
+        CREATE OR REPLACE TRIGGER trg_erasure_fence_mark_ring_tx
+            BEFORE INSERT ON erasure_fence
+            FOR EACH STATEMENT
+            EXECUTE FUNCTION api_log_ring_mark_erasure_tx();
+    END IF;
+    IF to_regclass('api_logs') IS NOT NULL THEN
+        CREATE OR REPLACE TRIGGER trg_api_logs_guard_ring_erasure
+            AFTER DELETE ON api_logs
+            FOR EACH STATEMENT
+            EXECUTE FUNCTION api_log_ring_guard_erasure();
+    END IF;
+END
+$$
+"""
 
 #: The content row of the ``api_logs`` row ``l``: its slot and its id.
 _ROW = 'c.slot = api_log_content_slot(l."timestamp") AND c.log_id = l.id'
@@ -194,15 +288,22 @@ $view$
 )
 
 #: Remove every day before *cutoff*: per slot, ``TRUNCATE`` when nothing newer
-#: is in it, else ``DELETE`` of the old days. ``TRUNCATE`` needs the slot's
-#: three partitions to itself: it waits for them at most
-#: :data:`EXPIRE_LOCK_SECONDS`, never queueing behind a reader (``NOWAIT``,
-#: retried), and deletes instead when a reader keeps them. Under that lock no
-#: writer can add a newer day before the slot is emptied. The slots of today and
-#: tomorrow (UTC), which writers fill or are about to, are only ever deleted
-#: from: a lock on them would hold up every request's log write until the
-#: caller commits. With a window of 14 days or less they hold nothing older
-#: anyway. ``rows`` is the number of requests whose content was removed.
+#: is in it, else ``DELETE`` of the old days. ``cutoff`` must not be after
+#: today UTC (preventing an off-by-one or local-timezone date from truncating
+#: live days). ``TRUNCATE`` needs the slot's three partitions to itself: it
+#: checks for retained days and counts expiring rows *before* taking the lock,
+#: waits for the lock at most :data:`EXPIRE_LOCK_SECONDS` without queueing
+#: behind a reader (``NOWAIT``, retried), re-checks for newer days under the
+#: lock, and rolls back the subtransaction to release the exclusive locks if a
+#: newer day appeared before falling back to ``DELETE``. The slots of today and
+#: tomorrow UTC (computed directly from the UTC date, independent of session
+#: time zone and DST), which writers fill or are about to, are only ever
+#: deleted from. Both live-slot and wrapped-slot fallbacks emit a ``WARNING``
+#: so a misconfigured retention window (> 14 days) or stalled prune shows up in
+#: logs. Call in its own short transaction and commit immediately: readers of
+#: ``api_logs_full`` lock all ring partitions during planning and wait while a
+#: slot's ``ACCESS EXCLUSIVE`` lock is held. ``rows`` is the number of
+#: requests whose content was removed.
 EXPIRE_LOCK_SECONDS = 3
 
 EXPIRE_FUNCTION = f"""
@@ -211,18 +312,30 @@ RETURNS TABLE (slot smallint, action text, rows bigint)
 LANGUAGE plpgsql AS $fn$
 #variable_conflict use_column
 DECLARE
+    today_utc date;
+    today_slot smallint;
+    tomorrow_slot smallint;
     s smallint;
     parts text;
     content_part text;
     has_old boolean;
     has_new boolean;
-    locked boolean;
+    is_live_slot boolean;
+    truncated boolean;
     deadline timestamptz;
     removed bigint;
 BEGIN
     IF cutoff IS NULL THEN
         RAISE EXCEPTION 'api_log_content_expire needs a cutoff day';
     END IF;
+    today_utc := (clock_timestamp() AT TIME ZONE 'UTC')::date;
+    IF cutoff > today_utc THEN
+        RAISE EXCEPTION 'api_log_content_expire cutoff (%) cannot be after today UTC (%)',
+            cutoff, today_utc;
+    END IF;
+    today_slot := ((((today_utc - DATE '1970-01-01') % {SLOTS}) + {SLOTS}) % {SLOTS})::smallint;
+    tomorrow_slot := ((today_slot + 1) % {SLOTS})::smallint;
+
     FOR i IN 0..{SLOTS - 1} LOOP
         s := i;
         content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
@@ -234,28 +347,58 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day < cutoff);
         CONTINUE WHEN NOT has_old;
 
-        locked := false;
-        deadline := clock_timestamp() + interval '{EXPIRE_LOCK_SECONDS} seconds';
-        WHILE s <> api_log_content_slot(now())
-              AND s <> api_log_content_slot(now() + interval '1 day') LOOP
-            BEGIN
-                EXECUTE 'LOCK TABLE ' || parts || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
-                locked := true;
-            EXCEPTION WHEN lock_not_available THEN
-                locked := false;
-            END;
-            EXIT WHEN locked OR clock_timestamp() >= deadline;
-            PERFORM pg_sleep(0.05);
-        END LOOP;
-
+        is_live_slot := (s = today_slot OR s = tomorrow_slot);
         has_new := EXISTS (SELECT 1 FROM {CONTENT} c WHERE c.slot = s AND c.day >= cutoff)
                 OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day >= cutoff)
                 OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
-        IF locked AND NOT has_new THEN
-            EXECUTE format('SELECT count(*) FROM %I', content_part) INTO removed;
-            EXECUTE 'TRUNCATE ' || parts;
+
+        truncated := false;
+        IF NOT is_live_slot AND NOT has_new THEN
+            -- Count before taking ACCESS EXCLUSIVE so view readers are not
+            -- held up while scanning the partition.
+            EXECUTE format('SELECT count(*) FROM %I WHERE day < $1', content_part)
+                INTO removed USING cutoff;
+            deadline := clock_timestamp() + interval '{EXPIRE_LOCK_SECONDS} seconds';
+            LOOP
+                BEGIN
+                    EXECUTE 'LOCK TABLE ' || parts || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+                    has_new := EXISTS (SELECT 1 FROM {CONTENT} c WHERE c.slot = s AND c.day >= cutoff)
+                            OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day >= cutoff)
+                            OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
+                    IF has_new THEN
+                        -- Abort this subtransaction so PostgreSQL releases the
+                        -- exclusive locks before falling back to DELETE.
+                        RAISE EXCEPTION 'slot_wrapped';
+                    END IF;
+                    EXECUTE 'TRUNCATE ' || parts;
+                    truncated := true;
+                    EXIT;
+                EXCEPTION
+                    WHEN lock_not_available THEN
+                        NULL;
+                    WHEN raise_exception THEN
+                        EXIT;
+                END;
+                EXIT WHEN clock_timestamp() >= deadline;
+                PERFORM pg_sleep(0.05);
+            END LOOP;
+        END IF;
+
+        IF truncated THEN
             action := 'truncate';
         ELSE
+            IF is_live_slot THEN
+                RAISE WARNING
+                    'api_log_content_expire: slot % is today or tomorrow UTC '
+                    '(today=%, tomorrow=%); deleting rows before % instead of '
+                    'truncating (keep retention at most % days)',
+                    s, today_slot, tomorrow_slot, cutoff, {SLOTS - 2};
+            ELSIF has_new THEN
+                RAISE WARNING
+                    'api_log_content_expire: slot % also holds days on or after % '
+                    '(the ring wrapped); deleting rows before % instead of truncating',
+                    s, cutoff, cutoff;
+            END IF;
             DELETE FROM {CONTENT} c WHERE c.slot = s AND c.day < cutoff;
             GET DIAGNOSTICS removed = ROW_COUNT;
             DELETE FROM {MESSAGES} m WHERE m.slot = s AND m.day < cutoff;
@@ -290,6 +433,9 @@ STATEMENTS: tuple[str, ...] = (
     *TABLES,
     *PARTITIONS,
     *INDEXES,
+    ROLLUP_COVERAGE_COLUMN,
+    *ERASURE_GATE_FUNCTIONS,
+    ERASURE_GATE_TRIGGERS,
     VIEW,
     EXPIRE_FUNCTION,
     *COMMENTS,

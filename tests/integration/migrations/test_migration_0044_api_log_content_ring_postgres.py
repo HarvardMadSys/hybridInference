@@ -81,6 +81,13 @@ async def test_each_table_is_sixteen_slots_with_its_keys(scratch):
         partitioned_by = await conn.fetchval(
             "SELECT pg_get_partkeydef('api_log_content'::regclass)"
         )
+        ring_aware_col = await conn.fetchrow(
+            "SELECT data_type, is_nullable, column_default "
+            "FROM information_schema.columns "
+            "WHERE table_schema = 'public' "
+            "  AND table_name = 'user_usage_daily_coverage' "
+            "  AND column_name = 'content_ring_aware'"
+        )
 
     for table in TABLES:
         assert [(r["relname"], r["bound"]) for r in bounds[table]] == [
@@ -94,8 +101,17 @@ async def test_each_table_is_sixteen_slots_with_its_keys(scratch):
     assert partitioned_by == "LIST (slot)"
     assert content_indexes == [
         "CREATE INDEX idx_api_log_content_day ON ONLY public.api_log_content USING btree (day)",
+        "CREATE INDEX idx_api_log_content_payload_log ON ONLY public.api_log_content "
+        "USING btree (log_id DESC) WHERE (request_payload IS NOT NULL)",
+        "CREATE INDEX idx_api_log_content_payload_user ON ONLY public.api_log_content "
+        "USING btree (user_key, log_id DESC) WHERE (request_payload IS NOT NULL)",
         "CREATE INDEX idx_api_log_content_user ON ONLY public.api_log_content USING btree (user_key)",
     ]
+    assert dict(ring_aware_col) == {
+        "data_type": "boolean",
+        "is_nullable": "NO",
+        "column_default": "false",
+    }
 
 
 async def test_a_rows_slot_is_its_utc_day_number_modulo_sixteen(scratch):
@@ -155,11 +171,66 @@ async def test_expire_on_an_empty_ring_does_nothing(scratch):
     await mig.upgrade(scratch, REVISION)
 
     async with mig.connected(scratch) as conn:
-        expired = await conn.fetch("SELECT * FROM api_log_content_expire(CURRENT_DATE)")
+        today_utc = await conn.fetchval("SELECT (now() AT TIME ZONE 'UTC')::date")
+        expired = await conn.fetch("SELECT * FROM api_log_content_expire($1)", today_utc)
         with pytest.raises(Exception, match="needs a cutoff day"):
             await conn.fetch("SELECT * FROM api_log_content_expire(NULL)")
+        with pytest.raises(Exception, match="cannot be after today UTC"):
+            await conn.fetch(
+                "SELECT * FROM api_log_content_expire($1)",
+                today_utc + dt.timedelta(days=1),
+            )
 
     assert expired == []
+
+
+async def test_erasure_gate_blocks_older_releases_once_ring_holds_data(scratch):
+    """Older erasers work while the ring is empty, and fail closed once ring content exists."""
+    await mig.upgrade(scratch, REVISION)
+
+    async with mig.connected(scratch) as conn:
+        await conn.execute(_INLINE_ROW, "before-ring", "p", "r", "{}", None)
+        # Before any ring-writing release has written content, an older
+        # worker's hard_delete_user_data (fence + api_logs DELETE) succeeds.
+        async with conn.transaction():
+            await conn.execute("INSERT INTO erasure_fence (account_digest) VALUES ('old-ok')")
+            await conn.execute("DELETE FROM api_logs WHERE user_id = 'u1'")
+
+        # Once the ring holds content, an older worker's erasure fails closed
+        # and rolls back the tombstone so no ring data is left orphaned.
+        await conn.execute(
+            "INSERT INTO api_log_messages (slot, day, user_key, hash, body) "
+            "VALUES (0, DATE '2026-12-07', 'u2', '\\x01'::bytea, '{}')"
+        )
+        with pytest.raises(Exception, match="requires a release that purges the content ring"):
+            async with conn.transaction():
+                await conn.execute(
+                    "INSERT INTO erasure_fence (account_digest) VALUES ('old-blocked')"
+                )
+                await conn.execute("DELETE FROM api_logs WHERE user_id = 'u2'")
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM erasure_fence WHERE account_digest = 'old-blocked'"
+            )
+            == 0
+        )
+
+        # Standalone fence inserts and non-erasure api_logs deletes (such as
+        # daily prune) are unaffected.
+        await conn.execute("INSERT INTO erasure_fence (account_digest) VALUES ('standalone')")
+        await conn.execute("DELETE FROM api_logs WHERE request_id = 'nonexistent'")
+
+        # A ring-aware worker declares hybridinference.ring_erasure = 'on' and succeeds.
+        async with conn.transaction():
+            await conn.execute("SELECT set_config('hybridinference.ring_erasure', 'on', true)")
+            await conn.execute("INSERT INTO erasure_fence (account_digest) VALUES ('new-ok')")
+            await conn.execute("DELETE FROM api_logs WHERE user_id = 'u2'")
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM erasure_fence WHERE account_digest = 'new-ok'"
+            )
+            == 1
+        )
 
 
 async def test_the_revision_can_run_twice(scratch):

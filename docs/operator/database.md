@@ -185,9 +185,14 @@ more than reading `api_logs`, but each content column costs a lookup per row,
 and the prompt one per message.
 
 Permanently deleting an account removes its content and every message and tool
-list stored under it. If you roll back to a release from before the content
-ring, it keeps working on this schema, but it shows no content for the requests
-a newer release logged.
+list stored under it. Once the content ring holds data, permanent account
+deletion must run on a release that knows about the content ring: the database
+refuses deletions from older releases during a rolling upgrade or rollback so
+they can't leave content behind. If you roll back to a release from before the
+content ring, it keeps serving on this schema, but it shows no content for the
+requests a newer release logged (and any daily usage rollups it fills while
+rolled back are recounted automatically once a ring-aware release returns while
+that day's content is still in the ring).
 
 ### Keeping a fixed window of request logs
 
@@ -204,7 +209,12 @@ SELECT * FROM api_log_content_expire((now() AT TIME ZONE 'UTC')::date - 7);  -- 
 ```
 
 Keep at most 14 days, which leaves room for a missed run. Without the call, no
-content ever expires.
+content ever expires. The function rejects a cutoff after today UTC so an
+off-by-one or local-timezone date can't truncate live days. Run
+`api_log_content_expire` in its own short transaction and commit immediately —
+never inside the archive or `api_logs` delete transaction: content queries
+through `api_logs_full` lock every ring partition during planning and wait while
+a slot's `TRUNCATE` lock is held.
 
 The call returns a row for each slot it removed days from, with the action it
 took and the number of requests whose content it removed:
@@ -214,7 +224,9 @@ took and the number of requests whose content it removed:
 - `delete` removes those days' rows one by one. It's used when the slot also
   held a day you keep (because missed runs left content there for 16 days or
   more) or a reader was using it, and always for the slots of today and
-  tomorrow, which request logging is filling.
+  tomorrow UTC, which request logging is filling. Live-slot and wrapped-slot
+  fallbacks emit a PostgreSQL `WARNING` so a window over 14 days or a stalled
+  prune shows up in logs.
 
 ### Which session a request belongs to
 

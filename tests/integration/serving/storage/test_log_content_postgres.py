@@ -15,9 +15,13 @@ import datetime as dt
 import json
 from typing import Any
 
+import asyncpg
 import pytest
 import pytest_asyncio
 
+from serving.admin import user_portraits
+from serving.schemas_admin import UsageInsightsRequest
+from serving.servers.routers.admin import usage_insights
 from serving.storage import user_usage_rollup
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import establish_erasure_fence, fence_account_digest
@@ -81,6 +85,7 @@ async def pool():
             await conn.execute("DELETE FROM api_logs WHERE request_id LIKE 'req-ring-%'")
             await conn.execute(f"TRUNCATE {', '.join(_RING)}")
             await conn.execute("DELETE FROM erasure_fence")
+            await conn.execute("DELETE FROM user_usage_daily WHERE user_id LIKE 'u-ring-%'")
 
     await _wipe()
     try:
@@ -439,7 +444,7 @@ async def test_expire_keeps_the_cutoff_day_and_later(pool):
 
 
 async def test_expire_deletes_when_a_reader_holds_the_slot(pool):
-    """It never waits in line for its lock, so readers never wait behind it."""
+    """Expire uses NOWAIT so it never queues behind an active reader."""
     async with pool.acquire() as conn, pool.acquire() as reader:
         today = await _today(conn)
         old = today - dt.timedelta(days=10)
@@ -457,6 +462,177 @@ async def test_expire_deletes_when_a_reader_holds_the_slot(pool):
 
     assert [tuple(r) for r in expired] == [(_slot(old), "delete", 1)]
     assert left == {table: [] for table in _RING}
+
+
+async def test_expire_rejects_cutoff_after_today_utc(pool):
+    """An off-by-one or local-timezone cutoff ahead of UTC cannot truncate live days."""
+    async with pool.acquire() as conn:
+        today = await _today(conn)
+        yesterday = today - dt.timedelta(days=1)
+        await _place(conn, yesterday, -1)
+
+        with pytest.raises(Exception, match="cannot be after today UTC"):
+            await conn.fetch(
+                "SELECT * FROM api_log_content_expire($1)", today + dt.timedelta(days=1)
+            )
+        left = await _days(conn, "api_log_content")
+
+    assert left == [yesterday]
+
+
+async def test_expire_warns_on_live_and_wrapped_slots_without_holding_exclusive_lock(pool):
+    """Wrapped/live fallbacks emit WARNING and never leave ACCESS EXCLUSIVE held."""
+    warnings: list[str] = []
+
+    def _on_log(_conn: Any, msg: Any) -> None:
+        warnings.append(str(msg))
+
+    async with pool.acquire() as conn:
+        conn.add_log_listener(_on_log)
+        try:
+            today = await _today(conn)
+            wrapped_old = today - dt.timedelta(days=18)
+            wrapped_keep = today - dt.timedelta(days=2)
+            stale_tomorrow = today - dt.timedelta(days=15)
+            await _place(conn, wrapped_old, -1)
+            await _place(conn, wrapped_keep, -2)
+            await _place(conn, stale_tomorrow, -3)
+
+            async with conn.transaction():
+                expired = await conn.fetch(
+                    "SELECT * FROM api_log_content_expire($1) ORDER BY slot",
+                    today - dt.timedelta(days=8),
+                )
+                exclusive_locks = await conn.fetch(
+                    "SELECT c.relname FROM pg_locks l "
+                    "JOIN pg_class c ON c.oid = l.relation "
+                    "WHERE l.pid = pg_backend_pid() "
+                    "  AND l.mode = 'AccessExclusiveLock' "
+                    "  AND c.relname LIKE 'api_log_%'"
+                )
+        finally:
+            conn.remove_log_listener(_on_log)
+
+    assert sorted(tuple(r) for r in expired) == sorted(
+        [(_slot(wrapped_old), "delete", 1), (_slot(stale_tomorrow), "delete", 1)]
+    )
+    assert exclusive_locks == []
+    assert any("ring wrapped" in w for w in warnings)
+    assert any("today or tomorrow UTC" in w for w in warnings)
+
+
+@pytest.mark.parametrize("tz", ["America/New_York", "Asia/Shanghai"])
+async def test_expire_protects_utc_tomorrow_regardless_of_session_timezone(pool, tz):
+    """Session time zone and DST rules never shift which UTC slot is tomorrow's."""
+    async with pool.acquire() as conn:
+        await conn.execute(f"SET TIME ZONE '{tz}'")
+        try:
+            today = await _today(conn)
+            stale_tomorrow = today + dt.timedelta(days=1 - 16)
+            await _place(conn, stale_tomorrow, -1)
+            before = await _filenodes(conn, _slot(stale_tomorrow))
+
+            expired = await conn.fetch(
+                "SELECT * FROM api_log_content_expire($1)", today - dt.timedelta(days=8)
+            )
+            after = await _filenodes(conn, _slot(stale_tomorrow))
+        finally:
+            await conn.execute("RESET TIME ZONE")
+
+    assert [tuple(r) for r in expired] == [(_slot(stale_tomorrow), "delete", 1)]
+    assert after == before
+
+
+async def test_expire_lock_interaction_with_api_logs_full_view_reader(pool):
+    """View readers lock every ring partition during planning, so expire runs best in a short tx."""
+    await _write(
+        _writer(pool, "store"),
+        "view-today",
+        [{"role": "user", "content": "hi"}],
+        {"user_id": "u-ring-a"},
+    )
+    async with pool.acquire() as exp_conn, pool.acquire() as reader_conn:
+        today = await _today(exp_conn)
+        old = today - dt.timedelta(days=10)
+        await _place(exp_conn, old, -1)
+
+        # Direction 1: an open transaction that queried content through
+        # api_logs_full (even for today's row) holds AccessShareLock on every
+        # ring partition, so expire falls back to delete instead of queueing.
+        r_tx = reader_conn.transaction()
+        await r_tx.start()
+        try:
+            assert (
+                await reader_conn.fetchval(
+                    "SELECT prompt FROM api_logs_full WHERE request_id = 'req-ring-view-today'"
+                )
+                is not None
+            )
+            expired = await asyncio.wait_for(
+                exp_conn.fetch("SELECT * FROM api_log_content_expire($1)", today), timeout=30
+            )
+        finally:
+            await r_tx.rollback()
+        assert [tuple(r) for r in expired] == [(_slot(old), "delete", 1)]
+
+        # Direction 2: while an uncommitted expire holds ACCESS EXCLUSIVE on
+        # one truncated old slot, a content read through api_logs_full waits
+        # until expire commits, while a metadata-only read of the view does not.
+        await _place(exp_conn, old, -2)
+        e_tx = exp_conn.transaction()
+        await e_tx.start()
+        try:
+            expired2 = await exp_conn.fetch("SELECT * FROM api_log_content_expire($1)", today)
+            assert [tuple(r) for r in expired2] == [(_slot(old), "truncate", 1)]
+            # Metadata-only read of api_logs_full touches only api_logs.
+            async with reader_conn.transaction():
+                await reader_conn.execute("SET LOCAL lock_timeout = '150ms'")
+                model = await reader_conn.fetchval(
+                    "SELECT model_id FROM api_logs_full WHERE request_id = 'req-ring-view-today'"
+                )
+            assert model == "m"
+            # Content read through api_logs_full needs AccessShareLock on every
+            # partition at plan time, so it waits until expire commits.
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                async with reader_conn.transaction():
+                    await reader_conn.execute("SET LOCAL lock_timeout = '150ms'")
+                    await reader_conn.fetchval(
+                        "SELECT prompt FROM api_logs_full WHERE request_id = 'req-ring-view-today'"
+                    )
+            await e_tx.commit()
+        except BaseException:
+            await e_tx.rollback()
+            raise
+
+        # Once expire commits, the view reader succeeds immediately.
+        prompt = await reader_conn.fetchval(
+            "SELECT prompt FROM api_logs_full WHERE request_id = 'req-ring-view-today'"
+        )
+        assert prompt == '[{"role": "user", "content": "hi"}]'
+
+
+async def test_concurrent_writers_with_overlapping_messages_do_not_deadlock(pool):
+    """Two writers inserting overlapping new messages in opposite orders never deadlock."""
+    store = _writer(pool, "store")
+
+    async def _run(barrier: asyncio.Barrier, req_name: str, prompt: list[dict[str, Any]]) -> None:
+        await barrier.wait()
+        await _write(store, req_name, prompt, {"user_id": "u-ring-conc"})
+
+    for round_idx in range(5):
+        shared = [{"role": "system", "content": f"round-{round_idx}-msg-{k}"} for k in range(8)]
+        prompt_a = [*shared, {"role": "user", "content": f"a-{round_idx}"}]
+        prompt_b = [*reversed(shared), {"role": "user", "content": f"b-{round_idx}"}]
+        barrier = asyncio.Barrier(2)
+
+        await asyncio.gather(
+            _run(barrier, f"conc-a-{round_idx}", prompt_a),
+            _run(barrier, f"conc-b-{round_idx}", prompt_b),
+        )
+        assert (await _full(pool, f"conc-a-{round_idx}"))["prompt"] == json.dumps(prompt_a)
+        assert (await _full(pool, f"conc-b-{round_idx}"))["prompt"] == json.dumps(prompt_b)
+        assert json.loads((await _full(pool, f"conc-a-{round_idx}"))["tools"]) == TOOLS
+        assert json.loads((await _full(pool, f"conc-b-{round_idx}"))["tools"]) == TOOLS
 
 
 async def test_a_row_whose_day_expired_reads_with_no_content(pool):
@@ -577,3 +753,178 @@ async def test_the_ask_question_count_reads_the_tool_list_from_the_ring(pool):
 
     assert metrics["u-ring-a"]["early_requests"] == 1
     assert metrics["u-ring-a"]["early_ask_requests"] == 1
+
+
+async def test_rollup_fill_prunes_to_one_slot_and_repairs_rollback_days(pool):
+    """Completed ring days prune to one slot in _FILL_DAY_SQL and self-heal after rollback."""
+    async with pool.acquire() as conn:
+        settled = await conn.fetchval(f"SELECT {user_usage_rollup.SETTLED_DAY_SQL}")
+        completed_day = settled - dt.timedelta(days=2)
+        at = dt.datetime.combine(completed_day, dt.time(12), dt.UTC)
+        slot = _slot(completed_day)
+
+        # Insert two ring-backed rows on a completed day: one with AskUserQuestion, one without.
+        ask_id = await conn.fetchval(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+            "total_tokens, num_turns, num_user_turns) "
+            "VALUES ('req-ring-rollup-ask', 'm', 'p', 'u-ring-r', $1, 10, 1, 1) RETURNING id",
+            at,
+        )
+        plain_id = await conn.fetchval(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+            "total_tokens, num_turns, num_user_turns) "
+            "VALUES ('req-ring-rollup-plain', 'm', 'p', 'u-ring-r', $1, 10, 1, 1) RETURNING id",
+            at,
+        )
+        ask_tools = json.dumps(TOOLS)
+        plain_tools = json.dumps([{"type": "function", "function": {"name": "Read"}}])
+        for log_id, tools_json in ((ask_id, ask_tools), (plain_id, plain_tools)):
+            th = content_hash(tools_json)
+            await conn.execute(
+                "INSERT INTO api_log_tool_sets (slot, day, user_key, hash, tools) "
+                "VALUES ($1, $2, 'u-ring-r', $3, $4::jsonb) ON CONFLICT DO NOTHING",
+                slot,
+                completed_day,
+                th,
+                tools_json,
+            )
+            await conn.execute(
+                "INSERT INTO api_log_content (slot, day, log_id, user_key, tool_set_hash) "
+                "VALUES ($1, $2, $3, 'u-ring-r', $4)",
+                slot,
+                completed_day,
+                log_id,
+                th,
+            )
+
+        # Simulate an older release filling the day during a rollback: it read
+        # api_logs (tools IS NULL), stored early_ask_requests = 0, and omitted
+        # content_ring_aware (default FALSE) while keeping the same DEFINITION.
+        await conn.execute(
+            "INSERT INTO user_usage_daily "
+            "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
+            "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
+            "VALUES ('u-ring-r', $1, 2, 20, 2, 2, 2, 2, 2, 0)",
+            completed_day,
+        )
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage (day, definition, usage_definition) "
+            "VALUES ($1, $2, $3) "
+            "ON CONFLICT (day) DO UPDATE SET "
+            "definition = EXCLUDED.definition, usage_definition = EXCLUDED.usage_definition, "
+            "content_ring_aware = FALSE",
+            completed_day,
+            user_usage_rollup.DEFINITION,
+            user_usage_rollup.USAGE_DEFINITION,
+        )
+
+        # Live ask-question reads immediately spot the stale coverage and count from the ring.
+        before_fill = await user_usage_rollup.fetch_metrics(
+            conn, ["u-ring-r"], user_usage_rollup.ASK_QUESTION_METRICS
+        )
+        assert before_fill["u-ring-r"] == {"early_requests": 2, "early_ask_requests": 1}
+
+        # Verify _FILL_DAY_SQL touches only the one day's content + tool_sets partitions
+        # and zero message partitions.
+        plan_sql = user_usage_rollup._FILL_DAY_SQL.replace(
+            "$1::date", f"DATE '{completed_day.isoformat()}'"
+        )
+        async with conn.transaction():
+            await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
+            plan = await conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {plan_sql}")
+            await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
+            # Restore stale row before testing fill_days.
+            await conn.execute(
+                "INSERT INTO user_usage_daily "
+                "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
+                "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
+                "VALUES ('u-ring-r', $1, 2, 20, 2, 2, 2, 2, 2, 0)",
+                completed_day,
+            )
+        read = _executed_partitions(json.loads(plan))
+        assert len(read.get("api_log_content", set())) <= 1
+        assert len(read.get("api_log_tool_sets", set())) <= 1
+        assert "api_log_messages" not in read
+
+        # fill_days automatically treats the rollback-filled day as due and repairs it.
+        assert await user_usage_rollup.fill_days(conn, [completed_day]) == 1
+        repaired = await conn.fetchrow(
+            "SELECT d.early_requests, d.early_ask_requests, c.content_ring_aware "
+            "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
+            "WHERE d.user_id = 'u-ring-r' AND d.day = $1",
+            completed_day,
+        )
+        assert dict(repaired) == {
+            "early_requests": 2,
+            "early_ask_requests": 1,
+            "content_ring_aware": True,
+        }
+        # Once marked content_ring_aware = TRUE, it is no longer due.
+        assert await user_usage_rollup.fill_days(conn, [completed_day]) == 0
+        await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", completed_day)
+
+
+async def test_usage_insights_and_portraits_sample_ring_and_inline_rows(pool):
+    """Set-oriented candidate queries find ring and inline payloads and skip privacy rows."""
+    store = _writer(pool, "store")
+    private_store = PostgresLogStore(pool, store_full_prompts=False, fence_secret=_SECRET)
+    await _write(
+        store,
+        "sample-ring",
+        [{"role": "user", "content": "from ring"}],
+        {"user_id": "u-ring-s"},
+    )
+    # Dual-account row keeps its payload inline in api_logs.
+    await _write(
+        store,
+        "sample-inline",
+        [{"role": "user", "content": "from inline"}],
+        {"user_id": "u-ring-s", "credential_owner_id": "u-ring-other"},
+    )
+    # Privacy-mode row has tools in ring but request_payload IS NULL: must not be sampled.
+    await _write(
+        private_store,
+        "sample-private",
+        [{"role": "user", "content": "secret"}],
+        {"user_id": "u-ring-s"},
+    )
+    # Embedding row must be excluded too.
+    await _write(
+        store,
+        "sample-embed",
+        [{"role": "user", "content": "embed text"}],
+        {"user_id": "u-ring-s", "request_type": "embedding"},
+    )
+
+    async with pool.acquire() as conn:
+        today = await _today(conn)
+        user_samples = await usage_insights._fetch_samples(
+            conn, "u-ring-s", UsageInsightsRequest(limit=10)
+        )
+        global_samples = await usage_insights._fetch_samples(
+            conn, None, UsageInsightsRequest(limit=10)
+        )
+        portrait_samples = await user_portraits.day_samples(conn, "u-ring-s", today)
+        # User with only privacy-mode rows gets an empty sample cleanly.
+        await _write(
+            private_store,
+            "sample-priv-only",
+            [{"role": "user", "content": "hidden"}],
+            {"user_id": "u-ring-priv-only"},
+        )
+        empty_user = await usage_insights._fetch_samples(
+            conn, "u-ring-priv-only", UsageInsightsRequest(limit=10)
+        )
+        empty_portrait = await user_portraits.day_samples(conn, "u-ring-priv-only", today)
+
+    assert sorted(m for s in user_samples for m in s["user_messages"]) == [
+        "from inline",
+        "from ring",
+    ]
+    assert {"from inline", "from ring"} <= {m for s in global_samples for m in s["user_messages"]}
+    assert sorted(m for s in portrait_samples for m in s["user_messages"]) == [
+        "from inline",
+        "from ring",
+    ]
+    assert empty_user == []
+    assert empty_portrait == []

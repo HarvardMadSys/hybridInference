@@ -212,30 +212,60 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
     # storage is on), so "payload present" still selects rows that have content —
     # but the *content* now lives in the prompt column, which is why it is
     # selected below and handed to the extractors.
-    _content_filter = (
-        "request_payload IS NOT NULL"
-        " AND (metadata->>'request_type') IS DISTINCT FROM 'embedding'"
-        " AND (metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
+    _row_filter = (
+        "(l.metadata->>'request_type') IS DISTINCT FROM 'embedding'"
+        " AND (l.metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
     )
-    # Two-stage: bound a recent candidate window (the inner query, cheap thanks
-    # to the timestamp index), then draw the random sample from it. The content
-    # is read through api_logs_full, which rebuilds it from the content ring, and
-    # only for the rows drawn: the window itself carries ids alone.
+    # Two-stage, set-oriented candidate selection so we never run correlated
+    # ring subqueries before LIMIT (which would probe all 16 partitions per
+    # scanned row when no payloads are retained). ``ring_pool`` reads the
+    # partial payload indexes on ``api_log_content``; ``inline_pool`` only
+    # checks pre-ring / inline rows newer than the oldest ring candidate once
+    # ``ring_pool`` fills the window. Full content is rebuilt through
+    # ``api_logs_full`` only for the drawn sample.
     if user_id:
         rows = await conn.fetch(
             f"""
+            WITH ring_pool AS (
+                SELECT l.id, l.timestamp
+                FROM api_log_content c
+                JOIN api_logs l ON l.id = c.log_id
+                WHERE c.user_key = $1
+                  AND c.request_payload IS NOT NULL
+                  AND l.user_id = $1
+                  AND {_row_filter}
+                ORDER BY l.timestamp DESC
+                LIMIT $2
+            ),
+            ring_floor AS (
+                SELECT CASE WHEN count(*) >= $2 THEN min(timestamp) END AS min_ts
+                FROM ring_pool
+            ),
+            inline_pool AS (
+                SELECT l.id, l.timestamp
+                FROM api_logs l
+                CROSS JOIN ring_floor rf
+                WHERE l.user_id = $1
+                  AND l.request_payload IS NOT NULL
+                  AND (rf.min_ts IS NULL OR l.timestamp > rf.min_ts OR l.timestamp IS NULL)
+                  AND {_row_filter}
+                ORDER BY l.timestamp DESC
+                LIMIT $2
+            ),
+            pool AS (
+                SELECT id, timestamp FROM (
+                    SELECT id, timestamp FROM ring_pool
+                    UNION
+                    SELECT id, timestamp FROM inline_pool
+                ) combined
+                ORDER BY timestamp DESC
+                LIMIT $2
+            ),
+            drawn AS (
+                SELECT id FROM pool ORDER BY random() LIMIT $3
+            )
             SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
-            FROM (
-                SELECT id FROM (
-                    SELECT id, timestamp
-                    FROM api_logs_full
-                    WHERE user_id = $1 AND {_content_filter}
-                    ORDER BY timestamp DESC
-                    LIMIT $2
-                ) pool
-                ORDER BY random()
-                LIMIT $3
-            ) drawn
+            FROM drawn
             JOIN api_logs_full f ON f.id = drawn.id
             """,
             user_id,
@@ -245,18 +275,46 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
     else:
         rows = await conn.fetch(
             f"""
+            WITH ring_pool AS (
+                SELECT l.id, l.timestamp
+                FROM api_log_content c
+                JOIN api_logs l ON l.id = c.log_id
+                WHERE c.user_key <> ''
+                  AND c.request_payload IS NOT NULL
+                  AND l.user_id IS NOT NULL
+                  AND {_row_filter}
+                ORDER BY c.log_id DESC
+                LIMIT $1
+            ),
+            ring_floor AS (
+                SELECT CASE WHEN count(*) >= $1 THEN min(timestamp) END AS min_ts
+                FROM ring_pool
+            ),
+            inline_pool AS (
+                SELECT l.id, l.timestamp
+                FROM api_logs l
+                CROSS JOIN ring_floor rf
+                WHERE l.user_id IS NOT NULL
+                  AND l.request_payload IS NOT NULL
+                  AND (rf.min_ts IS NULL OR l.timestamp > rf.min_ts OR l.timestamp IS NULL)
+                  AND {_row_filter}
+                ORDER BY l.timestamp DESC
+                LIMIT $1
+            ),
+            pool AS (
+                SELECT id, timestamp FROM (
+                    SELECT id, timestamp FROM ring_pool
+                    UNION
+                    SELECT id, timestamp FROM inline_pool
+                ) combined
+                ORDER BY timestamp DESC
+                LIMIT $1
+            ),
+            drawn AS (
+                SELECT id FROM pool ORDER BY random() LIMIT $2
+            )
             SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
-            FROM (
-                SELECT id FROM (
-                    SELECT id, timestamp
-                    FROM api_logs_full
-                    WHERE user_id IS NOT NULL AND {_content_filter}
-                    ORDER BY timestamp DESC
-                    LIMIT $1
-                ) pool
-                ORDER BY random()
-                LIMIT $2
-            ) drawn
+            FROM drawn
             JOIN api_logs_full f ON f.id = drawn.id
             """,
             _SAMPLE_POOL,

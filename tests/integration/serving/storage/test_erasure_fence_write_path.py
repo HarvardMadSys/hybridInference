@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from serving.storage import log_content
 from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import (
     establish_erasure_fence,
@@ -220,10 +221,12 @@ async def _hard_delete_in_progress(pool: Any, account: str) -> Any:
 
     try:
         await establish_erasure_fence(conn, fence_key=fence_account_digest(account, _SECRET))
+        await conn.execute("SELECT set_config('hybridinference.ring_erasure', 'on', true)")
         await conn.execute(
             "DELETE FROM api_logs WHERE user_id = $1 OR metadata->>'credential_owner_id' = $1",
             account,
         )
+        await log_content.purge_account(conn, account)
         yield _commit
     finally:
         if not committed:

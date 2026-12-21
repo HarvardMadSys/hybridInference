@@ -235,9 +235,28 @@ def _day_start(day_sql: str) -> str:
     return f"(({day_sql})::timestamp AT TIME ZONE 'UTC')"
 
 
-# Days before the settled one that have no coverage row, from the first logged
-# day on. ``MIN(timestamp)`` is one probe of ``idx_api_logs_timestamp``.
-_GAP_DAYS_SQL = f"""
+# A day recorded with ``content_ring_aware = FALSE`` (by an older release during
+# a rollback) is stale for ``early_ask_requests`` if the content ring still
+# holds tool sets for that day: those rows had ``api_logs.tools IS NULL``, so
+# the older release undercounted them. Pre-upgrade and already-expired days have
+# no matching rows in ``api_log_content`` and stay covered without recounting.
+def _ring_stale_sql(coverage_alias: str, day_sql: str) -> str:
+    return (
+        f"(NOT {coverage_alias}.content_ring_aware AND EXISTS ("
+        f"SELECT 1 FROM api_log_content r "
+        f"WHERE r.slot = api_log_content_slot(({day_sql})::timestamp AT TIME ZONE 'UTC') "
+        f"AND r.day = {day_sql} "
+        f"AND r.tool_set_hash IS NOT NULL"
+        f"))"
+    )
+
+
+_ASK_COVERED = f"c.definition = {_CURRENT} AND NOT {_ring_stale_sql('c', 'c.day')}"
+_FILL_COVERED = f"{_USAGE_COVERED} AND NOT {_ring_stale_sql('c', 'c.day')}"
+
+
+def _gap_days_sql(covered: str) -> str:
+    return f"""
 SELECT g.day::date AS day
 FROM generate_series(
     (SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs)::timestamp,
@@ -246,23 +265,35 @@ FROM generate_series(
 ) AS g(day)
 WHERE NOT EXISTS (
     SELECT 1 FROM user_usage_daily_coverage c
-    WHERE c.day = g.day::date AND c.definition = {_CURRENT}
+    WHERE c.day = g.day::date AND {covered}
 )
 """
 
+
+def _gap_runs_from_days_sql(gap_days_sql: str) -> str:
+    return f"""
+SELECT MIN(day) AS first_day, MAX(day) + 1 AS end_day
+FROM (
+    SELECT day, day - (ROW_NUMBER() OVER (ORDER BY day))::int AS run
+    FROM ({gap_days_sql}) gap_days
+) ranked
+GROUP BY run
+"""
+
+
+# Days before the settled one that have no coverage row, from the first logged
+# day on. ``MIN(timestamp)`` is one probe of ``idx_api_logs_timestamp``.
+_GAP_DAYS_SQL = _gap_days_sql(f"c.definition = {_CURRENT}")
 
 # The gap days as runs of consecutive days, ``[first_day, end_day)``: a day
 # minus its rank is the same for every day of one run. Before the first backfill
 # every day is a gap, and one range per user reads far faster than a range per
 # day.
-_GAP_RUNS_SQL = f"""
-SELECT MIN(day) AS first_day, MAX(day) + 1 AS end_day
-FROM (
-    SELECT day, day - (ROW_NUMBER() OVER (ORDER BY day))::int AS run
-    FROM ({_GAP_DAYS_SQL}) gap_days
-) ranked
-GROUP BY run
-"""
+_GAP_RUNS_SQL = _gap_runs_from_days_sql(_GAP_DAYS_SQL)
+
+# For ``early_ask_requests``, days an older release filled during a rollback
+# while ring-stored tool sets exist are counted live until refilled.
+_ASK_GAP_RUNS_SQL = _gap_runs_from_days_sql(_gap_days_sql(_ASK_COVERED))
 
 
 #: The :data:`METRICS` behind each figure of the Users table: its all-time
@@ -305,10 +336,11 @@ def metrics_sql(user_match: str, columns: Iterable[str] | None = None) -> str:
     aggregates = ", ".join(dict(METRICS)[column] for column in wanted)
     # Only the ask-question count reads the tool list, which api_logs_full puts
     # back from the content ring; every other figure reads api_logs itself.
-    source = METRICS_SOURCE if "early_ask_requests" in wanted else "api_logs"
-    return _summed_sql(
-        user_match, wanted, aggregates, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL, source=source
-    )
+    needs_tools = "early_ask_requests" in wanted
+    source = METRICS_SOURCE if needs_tools else "api_logs"
+    covered = _ASK_COVERED if needs_tools else f"c.definition = {_CURRENT}"
+    gap_runs = _ASK_GAP_RUNS_SQL if needs_tools else _GAP_RUNS_SQL
+    return _summed_sql(user_match, wanted, aggregates, covered, gap_runs, source=source)
 
 
 def _summed_sql(
@@ -421,10 +453,59 @@ GROUP BY user_id, day
 # compiling scans that take milliseconds.
 NO_JIT_SQL = "SET LOCAL jit = off"
 
+# Filling one completed UTC day reads ``api_logs`` directly and joins that
+# single day's slot of ``api_log_content`` and ``api_log_tool_sets``. Passing
+# the day's slot as a non-correlated expression lets PostgreSQL prune both
+# tables to one partition at plan time (avoiding locks on all 48 ring
+# partitions) and evaluates the ask-question tool predicate once per distinct
+# tool set rather than twice per request row through ``api_logs_full``.
+_ASK_TOOLS_ARRAY = _text_array(ASK_QUESTION_TOOL_NAMES)
+_FILL_DAY_AGGREGATES = ", ".join(
+    (
+        f"""COUNT(*) FILTER (
+            WHERE l.num_turns <= {ASK_QUESTION_TURN_CAP}
+              AND (
+                  (l.tools IS NOT NULL
+                   AND jsonb_typeof(l.tools) = 'array'
+                   AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(l.tools) AS t
+                       WHERE lower(COALESCE(t->'function'->>'name', t->>'name'))
+                             = ANY({_ASK_TOOLS_ARRAY})
+                   ))
+                  OR (l.tools IS NULL AND COALESCE(dt.is_ask, FALSE))
+              )
+        )"""
+        if column == "early_ask_requests"
+        else expression
+    )
+    for column, expression in METRICS + USAGE_METRICS
+)
+
 _FILL_DAY_SQL = f"""
+WITH day_tools AS (
+    SELECT t.user_key,
+           t.hash,
+           (jsonb_typeof(t.tools) = 'array'
+            AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(t.tools) AS e
+                WHERE lower(COALESCE(e->'function'->>'name', e->>'name'))
+                      = ANY({_ASK_TOOLS_ARRAY})
+            )) AS is_ask
+    FROM api_log_tool_sets t
+    WHERE t.slot = api_log_content_slot({_day_start("$1::date")})
+      AND t.day = $1::date
+)
 INSERT INTO user_usage_daily (user_id, day, {", ".join(_FILL_COLUMNS)})
-SELECT l.user_id, $1::date, {_FILL_AGGREGATES}
-FROM {METRICS_SOURCE} l
+SELECT l.user_id, $1::date, {_FILL_DAY_AGGREGATES}
+FROM api_logs l
+LEFT JOIN api_log_content c
+  ON c.slot = api_log_content_slot({_day_start("$1::date")})
+ AND c.log_id = l.id
+ AND l.tools IS NULL
+ AND l.num_turns <= {ASK_QUESTION_TURN_CAP}
+LEFT JOIN day_tools dt
+  ON dt.user_key = c.user_key
+ AND dt.hash = c.tool_set_hash
 WHERE l.timestamp >= {_day_start("$1::date")}
   AND l.timestamp < {_day_start("$1::date + 1")}
   AND l.user_id IS NOT NULL
@@ -432,39 +513,32 @@ GROUP BY l.user_id
 """
 
 _MARK_FILLED_SQL = f"""
-INSERT INTO user_usage_daily_coverage (day, definition, usage_definition)
-VALUES ($1, {_CURRENT}, {_CURRENT_USAGE})
+INSERT INTO user_usage_daily_coverage (day, definition, usage_definition, content_ring_aware)
+VALUES ($1, {_CURRENT}, {_CURRENT_USAGE}, TRUE)
 ON CONFLICT (day) DO UPDATE SET
     definition = EXCLUDED.definition,
     usage_definition = EXCLUDED.usage_definition,
+    content_ring_aware = TRUE,
     completed_at = NOW()
 """
 
 # Whether *day* still needs filling, decided under the lock: not counted, under
-# both current fingerprints, by another writer meanwhile, and still before the
-# settled day.
+# both current fingerprints (and ring-aware when the ring holds tools for the
+# day), by another writer meanwhile, and still before the settled day.
 _DAY_DUE_SQL = f"""
 SELECT $1::date < {SETTLED_DAY_SQL}
    AND NOT EXISTS (
        SELECT 1 FROM user_usage_daily_coverage c
-       WHERE c.day = $1::date AND {_USAGE_COVERED}
+       WHERE c.day = $1::date AND {_FILL_COVERED}
    )
 """
 
 # The days a backfill fills: before the settled day, from the first logged day
-# on, without a coverage row under both current fingerprints.
-_FILL_GAP_DAYS_SQL = f"""
-SELECT g.day::date AS day
-FROM generate_series(
-    (SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs)::timestamp,
-    ({SETTLED_DAY_SQL} - 1)::timestamp,
-    interval '1 day'
-) AS g(day)
-WHERE NOT EXISTS (
-    SELECT 1 FROM user_usage_daily_coverage c
-    WHERE c.day = g.day::date AND {_USAGE_COVERED}
-)
-"""
+# on, without a current ring-aware coverage row.
+_FILL_GAP_DAYS_SQL = _gap_days_sql(_FILL_COVERED)
+
+# Days the token sums (which never read tool lists) would count live.
+_USAGE_GAP_DAYS_SQL = _gap_days_sql(_USAGE_COVERED)
 
 
 async def fetch_metrics(
@@ -802,8 +876,9 @@ TOKEN_SUMS_MAX_LIVE_DAYS = 7
 # The first logged day, where the days not stored under both fingerprints start.
 _FIRST_LOGGED_DAY = "SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs"
 
-# How many completed days the token sums would count live: those a backfill fills.
-_TOKEN_SUMS_LIVE_DAYS_SQL = f"SELECT count(*) FROM ({_FILL_GAP_DAYS_SQL}) gap_days"
+# How many completed days the token sums would count live: those lacking
+# current usage coverage (independent of tool-list ring coverage).
+_TOKEN_SUMS_LIVE_DAYS_SQL = f"SELECT count(*) FROM ({_USAGE_GAP_DAYS_SQL}) gap_days"
 
 
 def token_sums_sql(user_match: str) -> str:

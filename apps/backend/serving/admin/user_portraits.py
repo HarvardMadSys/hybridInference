@@ -328,25 +328,56 @@ async def day_samples(conn: Any, user_id: str, day: date) -> list[dict[str, Any]
     from serving.servers.routers.admin.usage_insights import _sample_of
 
     start, end = day_window(day)
-    # The content comes from api_logs_full (the content ring), rebuilt for the
-    # rows drawn only: the pool carries ids.
+    # Candidate selection is set-oriented against the single UTC slot for *day*
+    # (via ``idx_api_log_content_payload_user``) plus any inline pre-ring rows,
+    # avoiding correlated ring lookups before LIMIT; full content is rebuilt
+    # through ``api_logs_full`` only for the drawn sample.
     rows = await conn.fetch(
-        f"""
+        """
+        WITH ring_pool AS (
+            SELECT l.id, l.timestamp
+            FROM api_log_content c
+            JOIN api_logs l ON l.id = c.log_id
+            WHERE c.slot = api_log_content_slot($2)
+              AND c.day = ($2 AT TIME ZONE 'UTC')::date
+              AND c.user_key = $1
+              AND c.request_payload IS NOT NULL
+              AND l.user_id = $1 AND l.timestamp >= $2 AND l.timestamp < $3
+              AND (l.metadata->>'request_type') IS DISTINCT FROM 'embedding'
+              AND (l.metadata->>'synthetic_probe') IS DISTINCT FROM 'true'
+            ORDER BY l.timestamp DESC
+            LIMIT $4
+        ),
+        ring_floor AS (
+            SELECT CASE WHEN count(*) >= $4 THEN min(timestamp) END AS min_ts
+            FROM ring_pool
+        ),
+        inline_pool AS (
+            SELECT l.id, l.timestamp
+            FROM api_logs l
+            CROSS JOIN ring_floor rf
+            WHERE l.user_id = $1 AND l.timestamp >= $2 AND l.timestamp < $3
+              AND l.request_payload IS NOT NULL
+              AND (rf.min_ts IS NULL OR l.timestamp > rf.min_ts)
+              AND (l.metadata->>'request_type') IS DISTINCT FROM 'embedding'
+              AND (l.metadata->>'synthetic_probe') IS DISTINCT FROM 'true'
+            ORDER BY l.timestamp DESC
+            LIMIT $4
+        ),
+        pool AS (
+            SELECT id, timestamp FROM (
+                SELECT id, timestamp FROM ring_pool
+                UNION
+                SELECT id, timestamp FROM inline_pool
+            ) combined
+            ORDER BY timestamp DESC
+            LIMIT $4
+        ),
+        drawn AS (
+            SELECT id FROM pool ORDER BY random() LIMIT $5
+        )
         SELECT f.timestamp, f.model_id, f.provider, f.metadata, f.request_payload, f.prompt
-        FROM (
-            SELECT id FROM (
-                SELECT id, timestamp
-                FROM api_logs_full
-                WHERE user_id = $1 AND timestamp >= $2 AND timestamp < $3
-                  AND request_payload IS NOT NULL
-                  AND (metadata->>'request_type') IS DISTINCT FROM 'embedding'
-                  AND {_REAL}
-                ORDER BY timestamp DESC
-                LIMIT $4
-            ) pool
-            ORDER BY random()
-            LIMIT $5
-        ) drawn
+        FROM drawn
         JOIN api_logs_full f ON f.id = drawn.id
         """,
         user_id,
