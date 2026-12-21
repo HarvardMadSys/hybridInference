@@ -83,6 +83,9 @@ const runtimeBrandingSchema = z
         status_url: publicLinkSchema,
         github_url: publicBaseLinkSchema,
         nav: z.array(navLinkSchema),
+        // The gateway always sends footer; the default keeps a console built
+        // with this field working against a gateway released before it.
+        footer: z.array(navLinkSchema).default([]),
       })
       .strict(),
     example: z
@@ -300,6 +303,7 @@ function resolveBranding(input: unknown, displayName: string, supportEmail: stri
     statusUrl: document.links.status_url,
     githubUrl,
     navLinks: document.links.nav,
+    footerLinks: document.links.footer,
     commitUrlBase: githubUrl ? `${githubUrl}/commit` : '',
     contactEmail: supportEmail.trim(),
     exampleApiBase: document.example.api_base.replace(/\/+$/, ''),
