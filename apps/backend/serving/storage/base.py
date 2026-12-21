@@ -2243,6 +2243,28 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def get_user_cost_history(self, user_id: str, days: int = 7) -> list[Row]:
+        """Return daily costs in ascending UTC date order, omitting days without activity."""
+
+    @abstractmethod
+    async def get_bulk_user_cost_history(
+        self, user_ids: list[str], days: int = 7
+    ) -> dict[str, list[Row]]:
+        """Return daily cost histories grouped by user ID."""
+
+    @abstractmethod
+    async def get_users_summary(
+        self,
+        *,
+        top_n: int = 5,
+        anomaly_multiplier: float = 5.0,
+        anomaly_min_today: Decimal | None = None,
+        anomaly_min_history_days: int = 3,
+        near_quota_pct: float = 0.80,
+    ) -> Row:
+        """Summarize pending users, top spenders, spending anomalies and users near quota."""
+
+    @abstractmethod
     async def query_users_at_daily_quota(
         self,
         *,

@@ -48,3 +48,21 @@ def test_method_signatures_match(abc_class: type, impl: type) -> None:
             f"{name}: signature mismatch — "
             f"ABC has {sorted(abc_params)}, impl has {sorted(impl_params)}"
         )
+
+
+def _public_methods(cls: type) -> set[str]:
+    return {
+        name for name, _ in inspect.getmembers(cls, inspect.isroutine) if not name.startswith("_")
+    }
+
+
+def test_postgres_operations_are_declared_on_operational_store() -> None:
+    """Only connection binding and shared spend hooks live outside the store contract."""
+    extra = _public_methods(PostgresOperationalStore) - _public_methods(OperationalStore)
+    assert extra == {"on_connection", "shared_spend_backend", "shared_spend_root"}
+
+
+def test_cached_store_explicitly_handles_every_operational_store_method() -> None:
+    """Default implementations on the ABC must also get an explicit caching decision."""
+    missing = sorted(_public_methods(OperationalStore) - vars(CachedOperationalStore).keys())
+    assert not missing, f"Override or explicitly forward these operations in the cache: {missing}"
