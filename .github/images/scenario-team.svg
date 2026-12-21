@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="240" viewBox="0 0 520 240" role="img" aria-labelledby="team-title team-desc" stroke-linejoin="round" stroke-linecap="round">
+  <title id="team-title">Team deployment scenario</title>
+  <desc id="team-desc">Several users share one GPU server. RouteWise selects one of several cloud APIs for an offloaded request.</desc>
+  <defs>
+    <g id="team-cloud">
+      <path d="M-15 12a10 10 0 0 1-.8-20A15 15 0 0 1 13-7a9.5 9.5 0 0 1 1 19Z" stroke="currentColor" stroke-width="1.8" />
+    </g>
+    <marker id="team-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path fill="#2463c9" d="M0 0 6 3 0 6Z" />
+    </marker>
+    <g id="team-user" stroke="#4d5059" stroke-width="1.7">
+      <path d="M-14 13v-3C-14-2 14-2 14 10v3Z" fill="#ecedf0" />
+      <circle cy="-8" r="7.5" fill="#ffffff" />
+    </g>
+    <pattern id="server-mesh" width="5" height="5" patternUnits="userSpaceOnUse">
+      <rect width="5" height="5" fill="#46474b" />
+      <circle cx="1" cy="1" r="1" fill="#17181b" />
+      <circle cx="3.5" cy="3.5" r="1" fill="#17181b" />
+    </pattern>
+    <g id="gpu-module">
+      <rect width="29" height="35" rx="2.5" fill="#67696f" />
+      <rect x="1.5" y="3" width="26" height="32" rx="2" fill="#7f1424" stroke="#631b2a" />
+      <rect x="1.5" y="8" width="26" height="29" rx="2" fill="#bd4052" stroke="#a51c30" />
+      <path d="M6 11v23m4 0V11m4 0v23m4 0V11m4 0v23" stroke="#e5a3a9" stroke-width="1.2" />
+    </g>
+  </defs>
+  <rect x="0.5" y="0.5" width="519" height="239" rx="12" fill="#ffffff" stroke="#e4e4e7" />
+  <g transform="translate(10, 8)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <g fill="none" stroke="#a51c30" stroke-width="1.9">
+      <path d="M43 52C70 52 59 105 94 105M43 105H94M43 158C70 158 59 105 94 105" />
+    </g>
+    <use href="#team-user" x="22" y="52" />
+    <use href="#team-user" x="22" y="105" />
+    <use href="#team-user" x="22" y="158" />
+
+    <path d="m77 151 69-70 156 21-72 72Z" fill="#e8e8eb" />
+    <path d="m84 111 62.6-66.2 146 19.7v39L230 170l-146-20Z" fill="#313238" stroke="#1f2024" stroke-width="1.6" />
+    <g transform="matrix(1 .135 0 1 84 111)">
+      <rect width="146" height="39" rx="2.5" fill="#27282c" stroke="#1f2024" />
+      <rect x="5" y="5" width="136" height="29" rx="1.5" fill="url(#server-mesh)" stroke="#16171c" />
+      <path d="M39 5v29M74 5v29M109 5v29" stroke="#131416" stroke-width="2" />
+      <rect x="115" y="10" width="21" height="19" rx="1.5" fill="#25262a" />
+      <circle cx="130" cy="15" r="1.8" fill="#aadf91" />
+      <path d="M120 23h11" stroke="#c0c4ca" stroke-width="2" />
+    </g>
+    <g transform="matrix(.68 -.72 0 1 230 130.7)">
+      <rect width="92" height="39" fill="#515258" stroke="#2e3034" stroke-width="1.5" />
+      <path d="M8 12h76M8 17h76M8 22h76M8 27h76" stroke="#303136" stroke-width="2.5" />
+    </g>
+    <g transform="matrix(1 .135 .68 -.72 84 111)">
+      <rect width="146" height="92" rx="2.5" fill="#edeef1" stroke="#35363a" stroke-width="2" />
+      <rect x="4" y="4" width="138" height="84" rx="2" fill="#c4c6ca" stroke="#898a91" stroke-width="1.5" />
+      <use href="#gpu-module" x="9" y="7" />
+      <use href="#gpu-module" x="42" y="7" />
+      <use href="#gpu-module" x="75" y="7" />
+      <use href="#gpu-module" x="108" y="7" />
+      <use href="#gpu-module" x="9" y="48" />
+      <use href="#gpu-module" x="42" y="48" />
+      <use href="#gpu-module" x="75" y="48" />
+      <use href="#gpu-module" x="108" y="48" />
+    </g>
+
+    <path d="M295 105h31" stroke="#2463c9" stroke-width="2.2" stroke-dasharray="4 4" marker-end="url(#team-arrow)" />
+    <path d="M370 105C403 105 391 43 429 43M370 105C403 105 391 167 429 167" fill="none" stroke="#bfc5cf" stroke-width="2" stroke-dasharray="4 5" />
+    <path d="M370 105H429" stroke="#2463c9" stroke-width="2.5" marker-end="url(#team-arrow)" />
+    <g transform="translate(350 105)">
+      <circle r="20" fill="#2463c9" />
+      <path d="M-11 0h5c7 0 5-8 13-8h4M-6 0c7 0 5 8 13 8h4" fill="none" stroke="#ffffff" stroke-width="2.7" />
+      <g fill="#ffffff">
+        <circle cx="-11" r="2.7" />
+        <circle cx="11" cy="-8" r="2.7" />
+        <circle cx="11" cy="8" r="2.7" />
+      </g>
+    </g>
+    <g color="#a6aab2" fill="#f8f8f9">
+      <use href="#team-cloud" x="461" y="45" />
+      <use href="#team-cloud" x="461" y="169" />
+    </g>
+    <use href="#team-cloud" x="461" y="107" color="#2463c9" fill="#eaf1fc" />
+    <path d="m452 105 6 6 11-13" fill="none" stroke="#2463c9" stroke-width="2.6" />
+    <g text-anchor="middle" font-weight="700" font-size="16">
+      <text x="187" y="207" fill="#18181b">Shared GPU server</text>
+      <text x="350" y="149" fill="#2463c9">RouteWise</text>
+    </g>
+  </g>
+</svg>
