@@ -26,6 +26,9 @@ def test_example_branding_is_valid_and_complete() -> None:
     assert [(link.label, link.url) for link in config.links.nav] == [
         ("Example Project", "https://project.example.com")
     ]
+    assert [(link.label, link.url) for link in config.links.footer] == [
+        ("Example Program", "https://program.example.com")
+    ]
     assert config.team == []
     assert config.sponsors == []
 
@@ -33,13 +36,33 @@ def test_example_branding_is_valid_and_complete() -> None:
 def test_branding_written_before_nav_links_existed_still_loads() -> None:
     data = _example()
     del data["links"]["nav"]
+    del data["links"]["footer"]
 
     config = BrandingConfig.model_validate(data)
 
     # The strict model must not turn an added optional field into a validation
     # failure for every distribution that has not adopted it yet.
     assert config.links.nav == []
-    assert config.public_payload(docs_url="https://docs.example.com")["links"]["nav"] == []
+    assert config.links.footer == []
+    links = config.public_payload(docs_url="https://docs.example.com")["links"]
+    assert links["nav"] == []
+    assert links["footer"] == []
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"label": "Example Program", "url": "http://program.example.com"},
+        {"label": "Example Program", "url": ""},
+        {"label": "", "url": "https://program.example.com"},
+    ],
+)
+def test_footer_links_need_a_label_and_a_public_https_url(link: dict[str, str]) -> None:
+    data = _example()
+    data["links"]["footer"] = [link]
+
+    with pytest.raises(ValidationError):
+        BrandingConfig.model_validate(data)
 
 
 def test_public_payload_uses_snake_case_and_omits_absent_team_fields() -> None:

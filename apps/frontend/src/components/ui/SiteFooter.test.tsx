@@ -21,6 +21,7 @@ const configuredBranding = {
   statusUrl: 'https://status.example.test/',
   githubUrl: 'https://github.com/example/repo',
   team: [{ name: 'A', affiliations: [] }],
+  footerLinks: [] as { label: string; url: string }[],
 };
 
 let brandingOverride: Record<string, unknown> = configuredBranding;
@@ -75,6 +76,23 @@ describe('SiteFooter', () => {
     ).toBeTruthy();
     expect(
       statusLink.compareDocumentPosition(termsLink) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('adds distribution footer links after the built-in entries', () => {
+    brandingOverride = {
+      ...configuredBranding,
+      footerLinks: [{ label: 'Example Program', url: 'https://program.example.test/' }],
+    };
+    render(<SiteFooter />);
+
+    const programLink = screen.getByRole('link', { name: 'Example Program' });
+    expect(programLink).toHaveAttribute('href', 'https://program.example.test/');
+    expect(programLink).toHaveAttribute('target', '_blank');
+    expect(programLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(
+      screen.getByRole('link', { name: 'GitHub' }).compareDocumentPosition(programLink) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 

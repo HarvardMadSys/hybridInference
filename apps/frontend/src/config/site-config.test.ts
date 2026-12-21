@@ -260,6 +260,32 @@ describe('resolveRuntimeSiteConfig', () => {
     }
   });
 
+  it('resolves footer links, and none when an older gateway omits them', () => {
+    const footer = [{ label: 'Runtime Program', url: 'https://program.example.test/' }];
+    expect(
+      resolveRuntimeSiteConfig({
+        ...runtimeDocument,
+        branding: { ...runtimeBranding, links: { ...runtimeBranding.links, footer } },
+      }).branding.footerLinks,
+    ).toEqual(footer);
+    expect(resolveRuntimeSiteConfig(runtimeDocument).branding.footerLinks).toEqual([]);
+  });
+
+  it('rejects unusable footer links', () => {
+    for (const footer of [
+      [{ label: 'Runtime Program', url: 'http://program.example.test/' }],
+      [{ label: '', url: 'https://program.example.test/' }],
+      [{ label: 'Runtime Program', url: 'https://program.example.test/', target: '_self' }],
+    ]) {
+      expect(() =>
+        resolveRuntimeSiteConfig({
+          ...runtimeDocument,
+          branding: { ...runtimeBranding, links: { ...runtimeBranding.links, footer } },
+        }),
+      ).toThrow(SiteConfigLoadError);
+    }
+  });
+
   it('rejects unusable nav links', () => {
     for (const nav of [
       [{ label: 'Runtime Project', url: 'javascript:alert(1)' }],
