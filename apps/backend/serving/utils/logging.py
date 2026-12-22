@@ -69,6 +69,13 @@ _STRUCTURED_LOG_KEYS = (
     # depend on.
     "task_name",
     "success",
+    # Outbound email and SMS outcomes (serving.utils.delivery.report_delivery):
+    # the transport and the failure's kind, never the recipient.
+    "delivery_channel",
+    "delivery_provider",
+    "delivery_sent",
+    "delivery_failure",
+    "delivery_reason",
     # Request-log queue health: preserve counts and bounds without adding
     # request payloads to the structured field allowlist.
     "dropped_total",

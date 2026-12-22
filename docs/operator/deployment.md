@@ -486,6 +486,19 @@ skipped under load or with `AUTH_FAILURE_IDENTIFY_CALLER=false`, so a card with
 no account doesn't prove the traffic is external. **Arrived Via Peers** shows
 the sockets that forwarded the addresses. `(capped)` counts are lower bounds.
 
+### When email or SMS stops going out
+
+A failed email or SMS doesn't fail the sign-up, password reset or approval that
+triggered it. `outbound_delivery:<channel>:<provider>`
+(`rules.outbound_delivery`, on by default) pages at once when the provider
+refuses the gateway's settings, such as a revoked API token, and after three
+failures in a row in one backend process otherwise. A bounce or a suppressed
+address never counts. The card gives the reason, the failure count and since
+when. While failures continue it repeats at most hourly; it closes once a
+message goes out and five minutes pass without another failure.
+**Send test email** under **Admin → Settings → Email** shows the same reason on
+demand.
+
 ### Silencing alerts from the dashboard
 
 Two controls in **Admin → Settings → Alerts** quiet alerts without touching
