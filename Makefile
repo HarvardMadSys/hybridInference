@@ -89,6 +89,10 @@ test-all:  ## Run all tests except external (includes db-dependent)
 test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
+# Use the documentation toolchain without replacing the gateway's .venv.
+# CI overrides UV_RUN after installing the same group in its own job.
+docs docs-gettext docs-verify docs-lang: UV_RUN := uv run --isolated --python 3.13 --only-group docs
+
 docs:  ## Build the publishable docs site (every language) into docs/build/html
 	@echo "$(YELLOW)Building docs...$(RESET)"
 	@# Same command and flags as the "Docs Build" CI job and as the published
