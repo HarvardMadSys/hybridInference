@@ -52,7 +52,7 @@ for each request Nimbus offloads.
 ## Quickstart
 
 Try the [live demo](https://demo.hybridinference.org/) in your browser, or
-deploy your own gateway with Docker Compose:
+deploy your own gateway with Docker Compose and GNU Make.
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git

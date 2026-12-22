@@ -2017,6 +2017,7 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
     "DB_NAME": "database connection",
     "DB_USER": "database connection",
     "DB_PASSWORD": "database connection",
+    "DB_PASSWORD_FILE": "database connection",
     "DB_ENABLED": "database connection",
     "LOG_FILE": "process wiring",
     "BACKEND_EXTENSIONS": "process wiring: imports code at boot",

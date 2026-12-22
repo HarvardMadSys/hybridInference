@@ -51,8 +51,8 @@ msgid "The Docker stack"
 msgstr "Docker 服务栈"
 
 #: ../operator/installation.md
-msgid "Docker Engine 24+ and Docker Compose v2+"
-msgstr "Docker Engine 24+ 与 Docker Compose v2+"
+msgid "Docker Engine 24+, Docker Compose v2+ and GNU Make"
+msgstr "Docker Engine 24+、Docker Compose v2+ 和 GNU Make"
 
 #: ../operator/installation.md
 msgid "A source checkout"
@@ -80,15 +80,13 @@ msgstr "请使用 Linux 或 macOS。"
 msgid "Running with Docker"
 msgstr "用 Docker 运行"
 
-#: ../operator/installation.md:25
-msgid ""
-"Fill in `DB_USER` and `DB_PASSWORD` in `.env` (`DB_NAME` is already set; "
-"Compose needs all three). Nothing else goes in `.env`: provider keys, "
-"mail, proxy trust and the rest are set from the console and stored in the"
-" database."
-msgstr ""
-"在 `.env` 中填写 `DB_USER` 和 `DB_PASSWORD`（`DB_NAME` 已经设好；三者缺一 Compose "
-"就不会启动）。`.env` 里不放其他内容：provider key、邮件、代理信任等都在控制台中设置，保存在数据库里。"
+#: ../operator/installation.md
+msgid "On a fresh standalone installation, `make up` starts PostgreSQL and generates a random password in the Docker volume `hybridinference_postgres_login`. It never creates an `.env` file. The web administrator account is created separately in the console."
+msgstr "全新独立部署时，`make up` 会启动 PostgreSQL，并将随机生成的密码保存在 Docker 卷 `hybridinference_postgres_login` 中。启动过程不会创建 `.env` 文件。网页管理员账号在控制台单独创建。"
+
+#: ../operator/installation.md
+msgid "Keep the login volume with your database. If you already use an `.env` file or a distribution, keep its existing connection settings. For a custom login, set `DB_NAME`, `DB_USER` and `DB_PASSWORD` in the environment before the first start and supply the same values on subsequent runs."
+msgstr "请保留数据库及其凭证卷。已经使用 `.env` 文件或发行版的部署应沿用原连接配置。要自定义连接信息，请在首次启动前设置环境变量 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`，后续运行时继续提供相同的值。"
 
 #: ../operator/installation.md:35
 msgid ""
@@ -99,16 +97,9 @@ msgstr ""
 "后端监听 `127.0.0.1:8080`，控制台监听 `127.0.0.1:3001`，Postgres 监听 "
 "`127.0.0.1:5432`；对外开放其中任何一个之前，请先阅读[部署指南](deployment.md)。"
 
-#: ../operator/installation.md:39
-msgid ""
-"Data lives in the volume `hybridinference_postgres_data`, which `docker "
-"compose down -v` doesn't delete ([Resetting the stack](deployment.md"
-"#resetting-the-stack)). After editing `.env`, run `make up`; `make "
-"restart` keeps the old values."
-msgstr ""
-"数据保存在卷 `hybridinference_postgres_data` 中，`docker compose down -v` "
-"不会删除它（[重置服务栈](deployment.md#resetting-the-stack)）。修改 `.env` 后运行 `make "
-"up`；`make restart` 会沿用旧值。"
+#: ../operator/installation.md
+msgid "Data lives in the volume `hybridinference_postgres_data`, which `docker compose down -v` doesn't delete ([Resetting the stack](deployment.md#resetting-the-stack)). For an existing database, see [Changing database credentials](database.md#changing-database-credentials)."
+msgstr "数据保存在卷 `hybridinference_postgres_data` 中，`docker compose down -v` 不会删除它（[重置服务栈](deployment.md#resetting-the-stack)）。已有数据库请参考[修改数据库连接信息](database.md#changing-database-credentials)。"
 
 #: ../operator/installation.md:44
 msgid "First-run setup"
@@ -421,8 +412,8 @@ msgid "`env file ... .env not found`"
 msgstr ""
 
 #: ../operator/installation.md:66
-msgid "`cp .env.example .env` before `make up`"
-msgstr "在 `make up` 之前运行 `cp .env.example .env`"
+msgid "Restore the original environment file if your deployment uses one. A fresh standalone `make up` needs no file."
+msgstr "如果部署依赖环境文件，请恢复原文件。全新独立部署直接运行 `make up` 即可。"
 
 #: ../operator/installation.md:66
 msgid ""

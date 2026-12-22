@@ -7,7 +7,6 @@ restoring the previous image must not run that image's migrations.
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -72,147 +71,112 @@ def test_no_service_runs_or_waits_for_the_migrations():
         assert "migrat" not in str(service.get("depends_on", {})), name
 
 
-def test_fresh_clone_bootstraps_local_env_once_and_renders_compose(tmp_path: Path):
-    """A fresh clone with no .env runs `make up` out of the box without overwriting existing .env."""
-    shutil.copy2(REPO / "Makefile", tmp_path / "Makefile")
-    compose_dir = tmp_path / "deploy" / "docker"
-    compose_dir.mkdir(parents=True)
-    shutil.copy2(
-        REPO / "deploy" / "docker" / "docker-compose.yml", compose_dir / "docker-compose.yml"
-    )
+STANDALONE = "deploy/docker/docker-compose.standalone.yml"
 
-    clean_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"DISTRIBUTION", "BACKEND_ENV_FILE", "COMPOSE_EXTRA_ENV_FILES", "MAKEFLAGS"}
-    }
 
-    # Before .env exists on disk, `make -n up` already passes `--env-file .env` to Compose.
-    dry_run = subprocess.run(
-        ["make", "--no-print-directory", "-n", "up"],
-        cwd=tmp_path,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
+@pytest.fixture
+def fresh_clone(tmp_path):
+    """Exercise Make without connecting to the host's Docker daemon."""
+    shutil.copy2(REPO / "Makefile", tmp_path)
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> commands\n'
+        'if [ "$1" = compose ]; then printf "%s " "$BACKEND_ENV_FILE" "$DB_NAME" "$DB_USER" "${DB_PASSWORD-missing}" >> defaults; fi\n'
     )
-    compose_cmds = [line for line in dry_run.stdout.splitlines() if "docker compose" in line]
-    assert len(compose_cmds) == 3, compose_cmds
-    assert all("--env-file .env" in line for line in compose_cmds), compose_cmds
+    docker.chmod(0o700)
+
+    def run(*args, **env):
+        return subprocess.run(
+            ["make", "--no-print-directory", *args],
+            cwd=tmp_path,
+            env={"PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+
+    return run
+
+
+@pytest.mark.parametrize("target", ["up", "migrate", "build"])
+def test_standalone_uses_docker_login_without_writing_env(tmp_path, fresh_clone, target):
+    fresh_clone("-j2", target)
+    commands = (tmp_path / "commands").read_text()
+    assert "volume inspect hybridinference_postgres_login" in commands
+    assert "--env-file .env" not in commands
+    compose = [line for line in commands.splitlines() if line.startswith("compose ")]
+    assert compose and all(STANDALONE in line for line in compose)
+    assert (
+        tmp_path / "defaults"
+    ).read_text() == "/dev/null hybridinference hybridinference  " * len(compose)
     assert not (tmp_path / ".env").exists()
 
-    # Executing ensure-env creates a private 0600 .env with random DB_PASSWORD.
-    subprocess.run(
-        ["make", "--no-print-directory", "ensure-env"],
-        cwd=tmp_path,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
+
+def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
+    fresh_clone("up", DB_NAME="mydb", DB_USER="myuser", DB_PASSWORD="test-only")
+    assert (tmp_path / "defaults").read_text() == "/dev/null mydb myuser test-only " * 3
+    assert not (tmp_path / ".env").exists()
+
+
+def test_existing_login_and_overlays_do_not_switch_to_the_managed_volume(tmp_path, fresh_clone):
     dotenv = tmp_path / ".env"
-    assert dotenv.exists()
-    assert (dotenv.stat().st_mode & 0o777) == 0o600
-    entries = dict(line.split("=", 1) for line in dotenv.read_text().splitlines() if "=" in line)
-    assert entries["DB_HOST"] == "localhost"
-    assert entries["DB_PORT"] == "5432"
-    assert entries["DB_NAME"] == "hybridinference"
-    assert entries["DB_USER"] == "hybridinference"
-    assert len(entries["DB_PASSWORD"]) == 48
-    int(entries["DB_PASSWORD"], 16)
-
-    # Re-running ensure-env never overwrites an existing .env.
-    original_content = dotenv.read_text()
-    subprocess.run(
-        ["make", "--no-print-directory", "ensure-env"],
-        cwd=tmp_path,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    assert dotenv.read_text() == original_content
-
-    # Named overlays and the teaching example never invent a repo-root .env.
-    overlay_dir = tmp_path / "distributions" / "acme" / "deploy"
-    overlay_dir.mkdir(parents=True)
-    (overlay_dir / "backend.env").write_text("SITE_NAME=Acme\n")
-    example_dir = tmp_path / "distributions" / "example"
-    (example_dir / "deploy").mkdir(parents=True)
-    (example_dir / "deploy" / "backend.env").write_text("SITE_NAME=Example\n")
-    (example_dir / "EXAMPLE_OVERLAY").write_text("teaching artifact\n")
+    dotenv.write_text("DB_NAME=mydb\nDB_USER=myuser\nDB_PASSWORD=test-only\n")
+    previous = dotenv.read_bytes()
+    output = fresh_clone("up")
+    assert "--env-file .env" in output and STANDALONE not in output
+    assert dotenv.read_bytes() == previous
     dotenv.unlink()
+    assert STANDALONE not in fresh_clone("-n", "up", BACKEND_ENV_FILE="custom.env")
+    for name in ("acme", "example"):
+        overlay = tmp_path / "distributions" / name
+        (overlay / "deploy").mkdir(parents=True)
+        (overlay / "deploy/backend.env").write_text("SITE_NAME=Example\n")
+        if name == "example":
+            (overlay / "EXAMPLE_OVERLAY").touch()
+        dry = fresh_clone("-n", "up", f"DISTRIBUTION={name}")
+        assert "--env-file .env" not in dry and STANDALONE not in dry
+    assert not dotenv.exists()
 
-    for selector in ("DISTRIBUTION=acme", "DISTRIBUTION=example"):
-        subprocess.run(
-            ["make", "--no-print-directory", "ensure-env", selector],
-            cwd=tmp_path,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
-        assert not dotenv.exists(), selector
-        overlay_dry = subprocess.run(
-            ["make", "--no-print-directory", "-n", "up", selector],
-            cwd=tmp_path,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
-        assert "--env-file .env" not in overlay_dry.stdout, selector
 
-    # Re-create .env and verify Docker Compose renders both postgres and backend cleanly when available.
-    subprocess.run(
-        ["make", "--no-print-directory", "ensure-env", "DISTRIBUTION=none"],
-        cwd=tmp_path,
-        env=clean_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
-    generated = dict(line.split("=", 1) for line in dotenv.read_text().splitlines() if "=" in line)
-    docker = shutil.which("docker")
-    if docker is not None:
-        compose_ver = subprocess.run(
-            [docker, "compose", "version"], capture_output=True, text=True, timeout=30
+@pytest.mark.skipif(
+    not shutil.which("openssl"), reason="requires the PostgreSQL image's password generator"
+)
+def test_postgres_only_mints_a_login_for_empty_data(tmp_path):
+    """Run the actual entrypoint against temporary volumes with a stub server."""
+    service = yaml.safe_load((REPO / STANDALONE).read_text())["services"]["postgres"]
+    login = tmp_path / "login"
+    data = tmp_path / "data"
+    data.mkdir()
+    login.mkdir()
+    stub = tmp_path / "docker-entrypoint.sh"
+    stub.write_text('#!/bin/sh\ntest "$1" = postgres && test -s "$POSTGRES_PASSWORD_FILE"\n')
+    stub.chmod(0o700)
+    entrypoint = [
+        part.replace("$$", "$").replace("/run/pg-login", str(login))
+        for part in service["entrypoint"]
+    ]
+
+    def run():
+        return subprocess.run(
+            [*entrypoint, "postgres"],
+            env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "PGDATA": str(data)},
+            capture_output=True,
+            timeout=15,
         )
-        if compose_ver.returncode == 0:
-            compose_env = {
-                k: clean_env[k] for k in ("PATH", "HOME", "DOCKER_CONFIG") if k in clean_env
-            }
-            rendered = subprocess.run(
-                [
-                    docker,
-                    "compose",
-                    "-f",
-                    "deploy/docker/docker-compose.yml",
-                    "--env-file",
-                    ".env",
-                    "config",
-                    "--format",
-                    "json",
-                ],
-                cwd=tmp_path,
-                env=compose_env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            services = json.loads(rendered.stdout)["services"]
-            assert services["postgres"]["environment"]["POSTGRES_DB"] == "hybridinference"
-            assert services["postgres"]["environment"]["POSTGRES_USER"] == "hybridinference"
-            assert (
-                services["postgres"]["environment"]["POSTGRES_PASSWORD"] == generated["DB_PASSWORD"]
-            )
-            assert services["backend"]["environment"]["DB_NAME"] == "hybridinference"
-            assert services["backend"]["environment"]["DB_USER"] == "hybridinference"
-            assert services["backend"]["environment"]["DB_PASSWORD"] == generated["DB_PASSWORD"]
+
+    path = login / "password"
+    first = run()
+    assert first.returncode == 0, first.stderr
+    password = path.read_bytes().strip()
+    assert len(password) == 64 and password not in first.stdout + first.stderr
+    assert path.stat().st_mode & 0o777 == 0o600
+    (data / "PG_VERSION").write_text("16")
+    assert run().returncode == 0
+    assert path.read_bytes().strip() == password
+    path.unlink()
+    missing = run()
+    assert missing.returncode != 0 and b"Restore" in missing.stderr
+    assert not path.exists()

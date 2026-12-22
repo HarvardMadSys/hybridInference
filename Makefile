@@ -12,7 +12,7 @@ endif
 	check-all all-with-frontend \
 	test-db-local test-db-local-reset test-db-local-clean test-db-local-down docs docs-gettext docs-translate \
 	docs-lang docs-verify setup-dev clean check all \
-       ensure-env docker-volumes up down restart ps logs build smoke demo-previous \
+       docker-volumes up down restart ps logs build smoke demo-previous \
        demo demo-smoke demo-down demo-reset _require-demo
 
 # Default target
@@ -298,10 +298,16 @@ LOCAL_ENV_ARGS := $(if $(wildcard .env),--env-file .env,)
 # which is the explicit escape hatch documented for a real upstream.
 ifeq ($(_IS_EXAMPLE),yes)
 LOCAL_ENV_ARGS :=
-else ifeq ($(strip $(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_ARGS)$(BACKEND_ENV_FILE)),)
-ifneq ($(filter up migrate build,$(MAKECMDGOALS)),)
-LOCAL_ENV_ARGS := --env-file .env
-endif
+else ifeq ($(strip $(LOCAL_ENV_ARGS)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_FILES)$(BACKEND_ENV_FILE)),)
+# A standalone install has no backend env file. Keep the defaults scoped to
+# Compose targets so tests and source checkouts retain their own environment.
+COMPOSE_FILE_ARGS += -f deploy/docker/docker-compose.standalone.yml
+DB_LOGIN_VOLUME := hybridinference_postgres_login
+_STACK_TARGETS := up build migrate down restart ps logs doctor deploy rollback backup restore-check smoke
+$(_STACK_TARGETS): export BACKEND_ENV_FILE := /dev/null
+$(_STACK_TARGETS): export DB_NAME ?= hybridinference
+$(_STACK_TARGETS): export DB_USER ?= hybridinference
+$(_STACK_TARGETS): export DB_PASSWORD ?=
 endif
 # Each deployment's lifecycle record: the images `make deploy` or `make
 # rollback` last started (images.env), the releases a rollback chooses between
@@ -335,7 +341,7 @@ DEMO_COMPOSE_FILE_ARG := $(if $(DEMO_COMPOSE_FILE),-f $(DEMO_COMPOSE_FILE),)
 # caller's shell. `env` also keeps this usable as full_smoke's argv-based
 # recreate command, where a bare `NAME=value` token would not be executable.
 DEMO_COMPOSE := env COMPOSE_PROFILES= docker compose $(COMPOSE_FILE_ARGS) $(DEMO_COMPOSE_FILE_ARG) $(DISTRIBUTION_ENV_FILES) $(COMPOSE_EXTRA_ENV_ARGS) $(LOCAL_ENV_ARGS)$(if $(ARTIFACT_ENV_ARGS), $(ARTIFACT_ENV_ARGS),)
-DOCKER_VOLUMES := hybridinference_postgres_data
+DOCKER_VOLUMES := hybridinference_postgres_data $(DB_LOGIN_VOLUME)
 # The schema migrations, run with the backend's own service definition so they
 # use the very image (and DB_* settings) the backend is about to start with.
 # A one-off container, never a dependency of `backend`: restoring the previous
@@ -351,16 +357,8 @@ MIGRATE_DB := $(COMPOSE) up -d --no-recreate --wait postgres
 MIGRATE := $(COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 DEMO_MIGRATE := $(DEMO_COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 
-ensure-env:
-ifeq ($(strip $(_IS_EXAMPLE)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_ARGS)$(BACKEND_ENV_FILE)),)
-	@if [ ! -f .env ]; then \
-		python3 -c 'import os, secrets; fd = os.open(".env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.write(fd, f"DB_HOST=localhost\nDB_PORT=5432\nDB_NAME=hybridinference\nDB_USER=hybridinference\nDB_PASSWORD={secrets.token_hex(24)}\n".encode()); os.close(fd)' && \
-		echo "$(GREEN)Created .env with local PostgreSQL credentials.$(RESET)"; \
-	fi
-endif
-
 docker-volumes:  ## Create external Docker volumes required by production compose
-	@for volume in $(DOCKER_VOLUMES); do \
+	@set -e; for volume in $(DOCKER_VOLUMES); do \
 		if ! docker volume inspect "$$volume" >/dev/null 2>&1; then \
 			echo "$(YELLOW)Creating Docker volume $$volume...$(RESET)"; \
 			docker volume create "$$volume" >/dev/null; \
@@ -376,13 +374,13 @@ up:  ## Start all services
 	$(COMPOSE) up -d --wait example-provider
 	$(COMPOSE) up -d --no-deps backend
 else
-up: ensure-env docker-volumes  ## Start all services, after applying the schema migrations
+up: docker-volumes  ## Start all services, after applying the schema migrations
 	$(MIGRATE_DB)
 	$(MIGRATE)
 	$(COMPOSE) up -d
 endif
 
-migrate: ensure-env docker-volumes  ## Apply the schema migrations with the backend image (a deploy runs this first)
+migrate: docker-volumes  ## Apply the schema migrations with the backend image (a deploy runs this first)
 	$(MIGRATE_DB)
 	$(MIGRATE)
 
@@ -517,7 +515,7 @@ else
 	$(COMPOSE) up -d --build --no-deps backend
 endif
 else
-build: _require-source-build ensure-env docker-volumes
+build: _require-source-build docker-volumes
 ifdef s
 	$(COMPOSE) build $(s)
 	$(MIGRATE_DB)

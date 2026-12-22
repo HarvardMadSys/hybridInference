@@ -12,7 +12,7 @@ runtime.
 | Other application documents and settings (`app_config`) | **Admin → Settings** |
 | Providers, credentials, live routes and overrides | **Admin → Routing** (operational store) |
 | [Experiments](experiments.md) and the three settings they share | **Admin → Experiments** |
-| Database connection, host ports and container networking | `.env` and Compose; `.env.example` lists them |
+| Database connection, host ports and container networking | Compose defaults or deployment overrides (see `.env.example`) |
 | Persistent lifecycle options | `.ops.env`, copied from `.ops.env.example` |
 
 A fresh database has no provider or model, and adding a provider key doesn't

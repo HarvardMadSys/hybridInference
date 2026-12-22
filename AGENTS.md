@@ -170,7 +170,7 @@ picking example models or a provider.
 |---|---|
 | Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
 | Provider keys, live routes, weights and model overrides | Admin → Routing and the operational store |
-| Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
+| Database connection and infrastructure wiring | Docker Compose manages the standalone login in a separate volume. Existing deployments can supply `.env`. Persistent lifecycle choices live in `.ops.env`. |
 
 Documents refer to credentials as `${NAME}`, stored as separate secret
 settings. A setting resolves from its database row, then the environment seed,

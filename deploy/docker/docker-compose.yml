@@ -7,7 +7,7 @@
 #   make logs s=backend  Tail logs for a specific service
 #   make build         Rebuild images and restart
 #
-# Or directly:
+# For deployments that provide their own .env:
 #   docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d
 #   docker compose -f deploy/docker/docker-compose.yml --env-file .env --profile admin up -d
 
@@ -65,8 +65,8 @@ services:
     # label is absent rather than guessing from the checkout HEAD.
     labels:
       org.opencontainers.image.revision: ${BUILD_SHA:-}
-    # Production keeps using the repo-root .env. A public, secret-free example
-    # may point BACKEND_ENV_FILE at its checked-in local defaults instead.
+    # Standalone Make targets set BACKEND_ENV_FILE to /dev/null. Existing
+    # deployments keep their .env and examples supply their own defaults.
     env_file: ${BACKEND_ENV_FILE:-../../.env}
     # Most names below are application settings, which live in the database
     # and are edited under Admin > Configuration. These lines carry an overlay's
@@ -257,14 +257,14 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:?DB_NAME must be set in .env file}
       POSTGRES_USER: ${DB_USER:?DB_USER must be set in .env file}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env file}
+      POSTGRES_PASSWORD: ${DB_PASSWORD?Set DB_PASSWORD or use make up for a managed login}
       POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C.UTF-8"
     ports:
       - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 10s
       timeout: 5s
       retries: 5

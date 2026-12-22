@@ -603,9 +603,15 @@ def restore_check(args: argparse.Namespace) -> None:
     dump's, when that server is not running) plus 1 GiB.
     """
     dump_bytes = args.backup.stat().st_size  # a missing dump fails before anything starts
-    image = _compose_config(args.compose)["services"]["postgres"]["image"]
+    config = _compose_config(args.compose)
+    postgres = config["services"]["postgres"]
+    image = postgres["image"]
     name = "gateway-restore-" + uuid.uuid4().hex[:16]
     compose = [*args.compose, "-f", _RESTORE_OVERLAY]
+    if "postgres_login" in config.get("volumes", {}) and not postgres.get("environment", {}).get(
+        "POSTGRES_PASSWORD"
+    ):
+        compose += ["-f", "deploy/docker/docker-compose.restore-standalone.yml"]
     env = {**os.environ, "RESTORE_CHECK_NAME": name, "RESTORE_CHECK_IMAGE": image}
     needed = 2 * max(_database_bytes(args.compose) or 0, dump_bytes) + _GIB
     try:
