@@ -52,11 +52,10 @@ from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
     get_db_pool,
-    get_db_pools,
     get_operational_store,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import require_db_pool
+from serving.servers.routers.admin._common import require_audited_pool, require_db_pool
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -266,7 +265,8 @@ async def write_user_portrait_month(
     user_id: str,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> UserPortraitMonth:
     """Write the account's month summary now, from the period's daily portraits.
 
@@ -274,7 +274,7 @@ async def write_user_portrait_month(
     portraits (not the account's requests); its answer replaces the earlier
     summary. A failed call keeps the earlier one.
     """
-    pool = require_db_pool(db.pool if db else None)
+    pool = require_audited_pool(pool, op_store)
     today = datetime.now(UTC).date()
     async with pool.acquire() as conn:
         try:
@@ -286,7 +286,7 @@ async def write_user_portrait_month(
 
     # Recorded before the call: the portraits go to the model whatever it answers.
     await log_admin_action(
-        db,
+        op_store,
         action="user_portraits_month_summary",
         target=AuditTarget.user(user_id),
         details={
@@ -351,7 +351,8 @@ async def run_user_portraits(
     payload: UserPortraitRunRequest,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> UserPortraitRunStarted:
     """Sweep one day now. Runs in the background; poll the day for progress.
 
@@ -359,7 +360,7 @@ async def run_user_portraits(
     that day without a portrait, or whose attempts failed, are portrayed;
     ``force`` writes the portrayed ones again too.
     """
-    pool = require_db_pool(db.pool if db else None)
+    pool = require_audited_pool(pool, op_store)
     today = datetime.now(UTC).date()
     day = payload.day or today
     if day > today:
@@ -381,7 +382,7 @@ async def run_user_portraits(
         raise HTTPException(409, f"A sweep of {running.isoformat()} is still running.")
 
     await log_admin_action(
-        db,
+        op_store,
         action="user_portraits_run",
         details={"day": day.isoformat(), "force": payload.force},
         actor=actor,

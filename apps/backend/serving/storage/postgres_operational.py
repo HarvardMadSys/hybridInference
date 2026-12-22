@@ -51,6 +51,7 @@ from serving.storage.audit_schema import (
 from serving.storage.base import (
     ADMIN_EMAILS_PROMOTION,
     USER_PREFERENCES_MAX_BYTES,
+    AccountKeyDeleteResult,
     BrowserSignIn,
     CostIncrement,
     CostWriteOutcomeUnknown,
@@ -3309,6 +3310,61 @@ class PostgresOperationalStore(
         old = dict(before)
         del old["id"]
         return old, dict(after)
+
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Serialize self-service key removal with rotation and account quota changes."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _lock_account_keys(conn, account_id)
+            revoked = await conn.fetchrow(
+                """
+                UPDATE api_keys SET status = 'revoked'
+                WHERE account_id = $1 AND key_prefix = $2 AND status = 'active'
+                RETURNING user_id
+                """,
+                account_id,
+                key_prefix,
+            )
+            if revoked is not None:
+                return AccountKeyDeleteResult("revoked", revoked["user_id"] or account_id)
+
+            status = await conn.fetchval(
+                "SELECT status FROM api_keys WHERE account_id = $1 AND key_prefix = $2",
+                account_id,
+                key_prefix,
+            )
+            if status is None:
+                return AccountKeyDeleteResult("not_found")
+            if status != "revoked":
+                return AccountKeyDeleteResult("invalid_status")
+
+            # A revoked key can still carry an administrator's limits for the
+            # next key. Do not discard them while there is no other live key.
+            deleted = await conn.fetchrow(
+                """
+                DELETE FROM api_keys AS k
+                WHERE k.account_id = $1 AND k.key_prefix = $2 AND k.status = 'revoked'
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM api_keys AS live
+                      WHERE live.user_id = k.user_id AND live.status <> 'revoked'
+                    )
+                    OR (
+                      k.quota_monthly_cost_usd IS NULL
+                      AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
+                    )
+                  )
+                RETURNING k.user_id
+                """,
+                account_id,
+                key_prefix,
+                new_key_daily_quota_usd,
+                Decimal(str(quota.DEFAULT_DAILY_QUOTA_USD)),
+            )
+            if deleted is None:
+                return AccountKeyDeleteResult("holds_account_limits")
+            return AccountKeyDeleteResult("deleted", deleted["user_id"] or account_id)
 
     async def rotate_key(
         self,

@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import get_admin_audit_actor, get_db_pools
+from serving.servers.deps import get_admin_audit_actor, get_db_pool, get_operational_store
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
 from tests.fixtures.audit import ADMIN_ACTOR
@@ -56,7 +56,7 @@ def _row(number: int) -> dict[str, Any]:
     }
 
 
-def _slow_db() -> MagicMock:
+def _slow_pool() -> MagicMock:
     """A request log whose every page takes ``PAGE_DELAY`` to come back."""
     pages = iter(
         [[_row(page * PAGE_ROWS + i) for i in range(PAGE_ROWS)] for page in range(PAGES - 1)]
@@ -72,18 +72,19 @@ def _slow_db() -> MagicMock:
     acquired = MagicMock()
     acquired.__aenter__ = AsyncMock(return_value=conn)
     acquired.__aexit__ = AsyncMock(return_value=None)
-    db = MagicMock()
-    db.pool.acquire = MagicMock(return_value=acquired)
-    db.log_admin_action = AsyncMock()
-    return db
+    pool = MagicMock()
+    pool.acquire = MagicMock(return_value=acquired)
+    return pool
 
 
 @pytest.fixture
 def app() -> TimeoutMiddleware:
     application = FastAPI()
-    db = _slow_db()
+    pool = _slow_pool()
+    store = AsyncMock()
     application.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    application.dependency_overrides[get_db_pools] = lambda: db
+    application.dependency_overrides[get_db_pool] = lambda: pool
+    application.dependency_overrides[get_operational_store] = lambda: store
     application.include_router(export.router)
     return TimeoutMiddleware(application, timeout_s=REQUEST_TIMEOUT, stream_timeout_s=30)
 

@@ -8,13 +8,11 @@ in-memory implementation live in :mod:`serving.storage.cache_backend`.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar
 
 from .base import (
-    CostIncrement,
     OperationalStore,
-    ProviderDefinitionRow,
-    ProviderKeyRow,
     ResetRedemption,
     Row,
 )
@@ -24,14 +22,13 @@ from .phone_auth import PHONE_UNBOUND
 from .sso import LINKED
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Coroutine, Sequence
     from datetime import datetime
     from decimal import Decimal
-    from typing import Literal
 
-    from serving.audit import AuditActor, AuditTarget
+    from serving.audit import AuditActor
 
-    from .base import BrowserSignIn, PromotionTrigger, SignupConsent
+    from .base import AccountKeyDeleteResult, BrowserSignIn, PromotionTrigger
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +89,24 @@ def _audit_entry_ttl(row: Row) -> int:
     return max(0, math.floor(remaining))
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _forward(
+    method: Callable[Concatenate[OperationalStore, _P], Coroutine[Any, Any, _R]],
+) -> Callable[Concatenate[CachedOperationalStore, _P], Coroutine[Any, Any, _R]]:
+    """Delegate an uncached operation with the signature from OperationalStore."""
+    name = method.__name__
+
+    # Preserve the signature without copying the ABC's __isabstractmethod__ flag.
+    @wraps(method, updated=())
+    async def forward(self: CachedOperationalStore, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        return await getattr(self._store, name)(*args, **kwargs)
+
+    return forward
+
+
 class CachedOperationalStore(OperationalStore):
     """Transparent caching proxy over any OperationalStore.
 
@@ -101,6 +116,7 @@ class CachedOperationalStore(OperationalStore):
         - get_key_owner_for_audit       (30 s)
         - get_user_by_id                (60 s)
         - session_is_live               (20 s)
+        - get_suspended_organization    (60 s)
         - health_check                  ( 5 s)
 
     Write-through invalidation:
@@ -123,7 +139,7 @@ class CachedOperationalStore(OperationalStore):
     key sets ``account_id`` to the key's ``user_id``, and the baseline
     backfilled older rows the same way.
 
-    Everything else passes straight through.
+    Use ``_forward`` for operations that neither read nor invalidate the cache.
     """
 
     def __init__(self, store: OperationalStore, cache: CacheBackend) -> None:
@@ -202,13 +218,8 @@ class CachedOperationalStore(OperationalStore):
 
     # -- lifecycle (delegated, not cached) -----------------------------------
 
-    async def initialize(self) -> None:
-        """Delegate to wrapped store."""
-        await self._store.initialize()
-
-    async def cleanup(self) -> None:
-        """Delegate to wrapped store."""
-        await self._store.cleanup()
+    initialize = _forward(OperationalStore.initialize)
+    cleanup = _forward(OperationalStore.cleanup)
 
     # -- cached reads --------------------------------------------------------
 
@@ -295,15 +306,9 @@ class CachedOperationalStore(OperationalStore):
             )
         return result
 
-    async def get_auth_context_with_spend(self, key_hash: str) -> Row | None:
-        """Delegate to wrapped store — deliberately not cached.
-
-        The merged row (issue #185) carries the ``user_daily_cost`` spend the
-        quota gate reads on every request; caching it would stale the gate by
-        the auth TTL. One round-trip is also what the identity cache saves on
-        the miss path, so there is nothing left for a cache to buy here.
-        """
-        return await self._store.get_auth_context_with_spend(key_hash)
+    # The merged query (#185) reads spend on every request for the quota gate.
+    # Caching the identity alone saves no round trip here.
+    get_auth_context_with_spend = _forward(OperationalStore.get_auth_context_with_spend)
 
     async def get_auth_context_lightweight(self, key_hash: str) -> Row | None:
         """Return cached lightweight auth context (30 s TTL), generation-fenced."""
@@ -401,9 +406,8 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete(self._user_key(user_id))
         return consented_at
 
-    async def get_research_consent_at(self, user_id: str) -> datetime | None:
-        """Delegate, uncached: it is the read that corrects a cached row."""
-        return await self._store.get_research_consent_at(user_id)
+    # Read through to the store to correct a cached user row.
+    get_research_consent_at = _forward(OperationalStore.get_research_consent_at)
 
     async def delete_user(
         self,
@@ -549,6 +553,18 @@ class CachedOperationalStore(OperationalStore):
         await self._store.revoke_key(user_id, hard_delete=hard_delete)
         await self.invalidate_user_auth_caches(user_id)
 
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Evict the owner's cached identities as soon as the key change commits."""
+        result = await self._store.delete_account_key(
+            account_id, key_prefix, new_key_daily_quota_usd=new_key_daily_quota_usd
+        )
+        if result.key_owner is not None:
+            # Revoked keys are still cached for audit attribution until removed.
+            await self.invalidate_user_auth_caches(result.key_owner)
+        return result
+
     async def rotate_key(
         self,
         account_id: str,
@@ -569,29 +585,15 @@ class CachedOperationalStore(OperationalStore):
         await self.invalidate_user_auth_caches(account_id)
         return rotated
 
-    async def get_key_spend(self, key_id: int) -> tuple[float, float]:
-        """Delegate to wrapped store — never cached, a budget gate reads it."""
-        return await self._store.get_key_spend(key_id)
+    # Budget and quota gates need the current counters and limits.
+    get_key_spend = _forward(OperationalStore.get_key_spend)
+    get_key_spend_amount = _forward(OperationalStore.get_key_spend_amount)
+    count_active_keys = _forward(OperationalStore.count_active_keys)
 
-    async def get_key_spend_amount(self, key_id: int) -> tuple[Decimal, Decimal]:
-        """Delegate to wrapped store — never cached, a budget gate reads it."""
-        return await self._store.get_key_spend_amount(key_id)
-
-    async def count_active_keys(self, user_id: str) -> int:
-        """Delegate to wrapped store."""
-        return await self._store.count_active_keys(user_id)
-
-    async def has_suspended_key(self, user_id: str) -> bool:
-        """Delegate to wrapped store, uncached: an administrator's suspension holds at once."""
-        return await self._store.has_suspended_key(user_id)
-
-    async def has_expired_key(self, user_id: str) -> bool:
-        """Delegate to wrapped store, uncached: an administrator's expiry holds at once."""
-        return await self._store.has_expired_key(user_id)
-
-    async def list_account_keys(self, account_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_account_keys(account_id)
+    # Administrative suspensions and expiry changes must take effect at once.
+    has_suspended_key = _forward(OperationalStore.has_suspended_key)
+    has_expired_key = _forward(OperationalStore.has_expired_key)
+    list_account_keys = _forward(OperationalStore.list_account_keys)
 
     async def create_project(
         self,
@@ -623,17 +625,9 @@ class CachedOperationalStore(OperationalStore):
         await self.invalidate_auth_caches()
         return row
 
-    async def list_projects(self, user_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_projects(user_id)
-
-    async def get_default_project(self, user_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_default_project(user_id)
-
-    async def get_project(self, user_id: str, project_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_project(user_id, project_id)
+    list_projects = _forward(OperationalStore.list_projects)
+    get_default_project = _forward(OperationalStore.get_default_project)
+    get_project = _forward(OperationalStore.get_project)
 
     async def update_project(
         self, user_id: str, project_id: str, changes: dict[str, Any]
@@ -649,29 +643,14 @@ class CachedOperationalStore(OperationalStore):
         await self.invalidate_auth_caches()
         return revoked
 
-    async def get_project_spend(self, project_id: str) -> tuple[float, float]:
-        """Delegate to wrapped store."""
-        return await self._store.get_project_spend(project_id)
+    get_project_spend = _forward(OperationalStore.get_project_spend)
+    get_project_spend_amount = _forward(OperationalStore.get_project_spend_amount)
+    count_project_keys = _forward(OperationalStore.count_project_keys)
+    get_account_budgets = _forward(OperationalStore.get_account_budgets)
+    get_account_budget_amounts = _forward(OperationalStore.get_account_budget_amounts)
 
-    async def get_project_spend_amount(self, project_id: str) -> tuple[Decimal, Decimal]:
-        """Delegate to wrapped store."""
-        return await self._store.get_project_spend_amount(project_id)
-
-    async def count_project_keys(self, project_id: str) -> int:
-        """Delegate to wrapped store."""
-        return await self._store.count_project_keys(project_id)
-
-    async def get_account_budgets(self, user_id: str) -> tuple[float, float | None]:
-        """Delegate to wrapped store."""
-        return await self._store.get_account_budgets(user_id)
-
-    async def get_account_budget_amounts(self, user_id: str) -> tuple[Decimal, Decimal | None]:
-        """Delegate to wrapped store."""
-        return await self._store.get_account_budget_amounts(user_id)
-
-    async def get_account_quota(self, user_id: str) -> Row | None:
-        """Delegate to wrapped store; never cached, so a changed quota holds at once."""
-        return await self._store.get_account_quota(user_id)
+    # A change to the account's quota must take effect at once.
+    get_account_quota = _forward(OperationalStore.get_account_quota)
 
     async def update_key_settings(
         self, account_id: str, key_prefix: str, changes: dict[str, Any]
@@ -684,9 +663,7 @@ class CachedOperationalStore(OperationalStore):
 
     # -- role quotas (invalidate auth caches on bulk write) ------------------
 
-    async def count_active_keys_for_role(self, role: str) -> tuple[int, int]:
-        """Delegate to wrapped store."""
-        return await self._store.count_active_keys_for_role(role)
+    count_active_keys_for_role = _forward(OperationalStore.count_active_keys_for_role)
 
     async def apply_role_quota(self, role: str, quota: Decimal) -> int:
         """Delegate then invalidate auth caches (quota_daily_cost_usd changed for all role rows)."""
@@ -698,175 +675,16 @@ class CachedOperationalStore(OperationalStore):
 
     # -- pure pass-through (no caching, no invalidation) ---------------------
 
-    async def get_user_by_email(self, email: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_by_email(email)
-
-    async def get_user_by_login_name(self, login_name: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_by_login_name(login_name)
-
-    async def create_user(
-        self,
-        *,
-        user_id: str,
-        email: str | None,
-        password_hash: str,
-        user_name: str | None = None,
-        email_verified: bool = False,
-        status: str = "active",
-        signup_reason: str | None = None,
-        login_name: str | None = None,
-        is_service_account: bool = False,
-        signup_consent: SignupConsent | None = None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.create_user(
-            user_id=user_id,
-            email=email,
-            password_hash=password_hash,
-            user_name=user_name,
-            email_verified=email_verified,
-            status=status,
-            signup_reason=signup_reason,
-            login_name=login_name,
-            is_service_account=is_service_account,
-            signup_consent=signup_consent,
-        )
-
-    async def create_service_account(
-        self,
-        *,
-        user_id: str,
-        login_name: str,
-        password_hash: str,
-        user_name: str,
-        role: str,
-        key_hash: str,
-        key_prefix: str,
-        quota_daily_cost_usd: Decimal | float = 1000.0,
-        quota_monthly_cost_usd: Decimal | float | None = None,
-        quota_daily_cost_amount: Decimal | float | None = None,
-        quota_monthly_cost_amount: Decimal | float | None = None,
-        expires_at: datetime | None = None,
-        notes: str | None = None,
-    ) -> Row:
-        """Delegate to wrapped store (a new account has nothing cached to invalidate)."""
-        return await self._store.create_service_account(
-            user_id=user_id,
-            login_name=login_name,
-            password_hash=password_hash,
-            user_name=user_name,
-            role=role,
-            key_hash=key_hash,
-            key_prefix=key_prefix,
-            quota_daily_cost_usd=quota_daily_cost_usd,
-            quota_monthly_cost_usd=quota_monthly_cost_usd,
-            quota_daily_cost_amount=quota_daily_cost_amount,
-            quota_monthly_cost_amount=quota_monthly_cost_amount,
-            expires_at=expires_at,
-            notes=notes,
-        )
-
-    async def get_or_create_setup_code(
-        self,
-        *,
-        marker_key: str,
-        code_key: str,
-        completed_at: str,
-        candidate_code: str,
-    ) -> str | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_or_create_setup_code(
-            marker_key=marker_key,
-            code_key=code_key,
-            completed_at=completed_at,
-            candidate_code=candidate_code,
-        )
-
-    async def create_first_admin(
-        self,
-        *,
-        user_id: str,
-        login_name: str,
-        password_hash: str,
-        user_name: str,
-        marker_key: str,
-        marker_value: str,
-        code_key: str,
-        actor: AuditActor | None = None,
-    ) -> bool:
-        """Delegate to wrapped store (a new user id has nothing cached)."""
-        return await self._store.create_first_admin(
-            user_id=user_id,
-            login_name=login_name,
-            password_hash=password_hash,
-            user_name=user_name,
-            marker_key=marker_key,
-            marker_value=marker_value,
-            code_key=code_key,
-            actor=actor,
-        )
-
-    async def list_user_activity_providers(self, *, days: int = 30) -> list[str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_user_activity_providers(days=days)
-
-    async def get_bulk_user_usage_totals(self, user_ids: list[str]) -> dict[str, Row]:
-        """Delegate to wrapped store."""
-        return await self._store.get_bulk_user_usage_totals(user_ids)
-
-    async def list_users(
-        self,
-        *,
-        status: str | None = None,
-        search: str | None = None,
-        sort_by: Literal[
-            "created",
-            "cost_today",
-            "cost_month",
-            "cost_alltime",
-            "last_login",
-            "requests",
-            "tokens",
-        ] = "created",
-        limit: int = 100,
-        offset: int = 0,
-        min_cost_today: Decimal | None = None,
-        min_cost_month: Decimal | None = None,
-        quota_state: Literal["near", "over", "custom", "default"] | None = None,
-        provider: str | None = None,
-        active_within_hours: int | None = None,
-        anomaly: bool | None = None,
-        include_usage_totals: bool = True,
-        organization_id: str | None = None,
-        tag: str | None = None,
-        role: str | None = None,
-        service_account: bool | None = None,
-    ) -> tuple[int, list[Row], Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_users(
-            status=status,
-            search=search,
-            sort_by=sort_by,
-            limit=limit,
-            offset=offset,
-            min_cost_today=min_cost_today,
-            min_cost_month=min_cost_month,
-            quota_state=quota_state,
-            provider=provider,
-            active_within_hours=active_within_hours,
-            anomaly=anomaly,
-            include_usage_totals=include_usage_totals,
-            organization_id=organization_id,
-            tag=tag,
-            role=role,
-            service_account=service_account,
-        )
-
-    async def update_key_last_used(self, key_id: int) -> None:
-        """Delegate to wrapped store (fire-and-forget, not worth caching)."""
-        await self._store.update_key_last_used(key_id)
+    get_user_by_email = _forward(OperationalStore.get_user_by_email)
+    get_user_by_login_name = _forward(OperationalStore.get_user_by_login_name)
+    create_user = _forward(OperationalStore.create_user)
+    create_service_account = _forward(OperationalStore.create_service_account)
+    get_or_create_setup_code = _forward(OperationalStore.get_or_create_setup_code)
+    create_first_admin = _forward(OperationalStore.create_first_admin)
+    list_user_activity_providers = _forward(OperationalStore.list_user_activity_providers)
+    get_bulk_user_usage_totals = _forward(OperationalStore.get_bulk_user_usage_totals)
+    list_users = _forward(OperationalStore.list_users)
+    update_key_last_used = _forward(OperationalStore.update_key_last_used)
 
     async def create_key(
         self,
@@ -918,59 +736,16 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return row
 
-    async def check_active_key_exists(self, user_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.check_active_key_exists(user_id)
-
-    async def list_keys(
-        self,
-        *,
-        status: str | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> tuple[int, list[Row]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_keys(status=status, limit=limit, offset=offset)
-
-    async def get_key_detail(self, user_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_key_detail(user_id)
-
-    async def get_active_key_by_account(self, account_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_active_key_by_account(account_id)
+    check_active_key_exists = _forward(OperationalStore.check_active_key_exists)
+    list_keys = _forward(OperationalStore.list_keys)
+    get_key_detail = _forward(OperationalStore.get_key_detail)
+    get_active_key_by_account = _forward(OperationalStore.get_active_key_by_account)
 
     # -- sessions (pass-through) ---------------------------------------------
 
-    async def create_session(
-        self,
-        *,
-        session_id: str,
-        user_id: str,
-        refresh_token_hash: str,
-        jti: str,
-        sid: str,
-        expires_at: datetime,
-        password_hash: str | None = None,
-    ) -> bool:
-        """Delegate to wrapped store, which reads the account it checks uncached."""
-        return await self._store.create_session(
-            session_id=session_id,
-            user_id=user_id,
-            refresh_token_hash=refresh_token_hash,
-            jti=jti,
-            sid=sid,
-            expires_at=expires_at,
-            password_hash=password_hash,
-        )
-
-    async def rotate_session(
-        self, session_id: str, *, new_refresh_token_hash: str, new_jti: str
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.rotate_session(
-            session_id, new_refresh_token_hash=new_refresh_token_hash, new_jti=new_jti
-        )
+    # Session creation checks the account against current database state.
+    create_session = _forward(OperationalStore.create_session)
+    rotate_session = _forward(OperationalStore.rotate_session)
 
     async def revoke_session(self, session_id: str) -> str | None:
         """Delegate, then forget the owning account's session liveness.
@@ -1017,17 +792,11 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete(self._user_key(user_id))
         await self.invalidate_user_auth_caches(user_id)
 
-    async def list_user_tags(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_user_tags()
+    list_user_tags = _forward(OperationalStore.list_user_tags)
+    get_user_tag = _forward(OperationalStore.get_user_tag)
 
-    async def get_user_tag(self, name: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_tag(name)
-
-    async def create_user_tag(self, name: str, fields: dict[str, Any]) -> Row | None:
-        """Delegate to wrapped store: a new tag has no members to evict."""
-        return await self._store.create_user_tag(name, fields)
+    # A new tag has no members to evict.
+    create_user_tag = _forward(OperationalStore.create_user_tag)
 
     async def update_user_tag(self, name: str, fields: dict[str, Any]) -> Row | None:
         """Delegate then evict every account's entries: the tag's limits ride them."""
@@ -1043,18 +812,7 @@ class CachedOperationalStore(OperationalStore):
             await self._forget_tag_holders()
         return deleted
 
-    async def list_user_tag_members(
-        self,
-        name: str,
-        *,
-        sources: Sequence[str] | None = None,
-        limit: int = 100,
-        offset: int = 0,
-    ) -> tuple[int, list[Row]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_user_tag_members(
-            name, sources=sources, limit=limit, offset=offset
-        )
+    list_user_tag_members = _forward(OperationalStore.list_user_tag_members)
 
     async def add_user_tag_members(
         self, name: str, user_ids: Sequence[str], *, assigned_by: str | None
@@ -1074,21 +832,9 @@ class CachedOperationalStore(OperationalStore):
             await self._forget_tag_holder(user_id)
         return source
 
-    async def get_user_tag_memberships(self, user_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_tag_memberships(user_id)
-
-    async def get_tags_for_users(self, user_ids: Sequence[str]) -> dict[str, list[str]]:
-        """Delegate to wrapped store."""
-        return await self._store.get_tags_for_users(user_ids)
-
-    async def preview_user_tag_members(
-        self, name: str, *, window_hours: int, min_active_hours: int, limit: int = 200
-    ) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.preview_user_tag_members(
-            name, window_hours=window_hours, min_active_hours=min_active_hours, limit=limit
-        )
+    get_user_tag_memberships = _forward(OperationalStore.get_user_tag_memberships)
+    get_tags_for_users = _forward(OperationalStore.get_tags_for_users)
+    preview_user_tag_members = _forward(OperationalStore.preview_user_tag_members)
 
     async def detect_user_tag_members(self, name: str) -> list[str] | None:
         """Delegate then evict the entries of every account that gained the tag."""
@@ -1104,128 +850,23 @@ class CachedOperationalStore(OperationalStore):
     # given, or an authenticator just removed, counts on the next request in
     # every process, which a cache entry in this one could not promise.
 
-    async def get_two_factor(self, user_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_two_factor(user_id)
-
-    async def set_pending_two_factor(
-        self,
-        user_id: str,
-        pending_secret_encrypted: str,
-        *,
-        sid: str,
-        ttl_seconds: int,
-        attempts: int,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.set_pending_two_factor(
-            user_id, pending_secret_encrypted, sid=sid, ttl_seconds=ttl_seconds, attempts=attempts
-        )
-
-    async def begin_two_factor_setup_attempt(self, user_id: str, sid: str) -> str | None:
-        """Delegate to wrapped store."""
-        return await self._store.begin_two_factor_setup_attempt(user_id, sid)
-
-    async def cancel_pending_two_factor(self, user_id: str, sid: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.cancel_pending_two_factor(user_id, sid)
-
-    async def confirm_two_factor(
-        self,
-        user_id: str,
-        *,
-        pending_secret_encrypted: str,
-        step: int,
-        recovery_code_hashes: Sequence[str],
-        sid: str,
-        environment: str,
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.confirm_two_factor(
-            user_id,
-            pending_secret_encrypted=pending_secret_encrypted,
-            step=step,
-            recovery_code_hashes=recovery_code_hashes,
-            sid=sid,
-            environment=environment,
-        )
-
-    async def begin_two_factor_attempt(
-        self, user_id: str, *, lock_every: int, lock_seconds: int, max_lock_seconds: int
-    ) -> datetime | None:
-        """Delegate to wrapped store."""
-        return await self._store.begin_two_factor_attempt(
-            user_id,
-            lock_every=lock_every,
-            lock_seconds=lock_seconds,
-            max_lock_seconds=max_lock_seconds,
-        )
-
-    async def verify_session_two_factor(
-        self,
-        user_id: str,
-        sid: str,
-        environment: str,
-        *,
-        secret_encrypted: str | None = None,
-        step: int | None = None,
-        recovery_code_hash: str | None = None,
-    ) -> str:
-        """Delegate to wrapped store."""
-        return await self._store.verify_session_two_factor(
-            user_id,
-            sid,
-            environment,
-            secret_encrypted=secret_encrypted,
-            step=step,
-            recovery_code_hash=recovery_code_hash,
-        )
-
-    async def replace_recovery_codes(self, user_id: str, code_hashes: Sequence[str]) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.replace_recovery_codes(user_id, code_hashes)
-
-    async def delete_two_factor(self, user_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_two_factor(user_id)
-
-    async def get_session_two_factor(self, user_id: str, sid: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_session_two_factor(user_id, sid)
+    get_two_factor = _forward(OperationalStore.get_two_factor)
+    set_pending_two_factor = _forward(OperationalStore.set_pending_two_factor)
+    begin_two_factor_setup_attempt = _forward(OperationalStore.begin_two_factor_setup_attempt)
+    cancel_pending_two_factor = _forward(OperationalStore.cancel_pending_two_factor)
+    confirm_two_factor = _forward(OperationalStore.confirm_two_factor)
+    begin_two_factor_attempt = _forward(OperationalStore.begin_two_factor_attempt)
+    verify_session_two_factor = _forward(OperationalStore.verify_session_two_factor)
+    replace_recovery_codes = _forward(OperationalStore.replace_recovery_codes)
+    delete_two_factor = _forward(OperationalStore.delete_two_factor)
+    get_session_two_factor = _forward(OperationalStore.get_session_two_factor)
 
     # -- browser sessions (pass-through) -------------------------------------
 
-    async def create_browser_session(
-        self, *, browser_session_id: str, secret_hash: str, expires_at: datetime
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.create_browser_session(
-            browser_session_id=browser_session_id, secret_hash=secret_hash, expires_at=expires_at
-        )
-
-    async def get_browser_session(self, secret_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_browser_session(secret_hash)
-
-    async def rotate_browser_session(
-        self,
-        browser_session_id: str,
-        *,
-        current_secret_hash: str,
-        new_secret_hash: str,
-        expires_at: datetime | None = None,
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.rotate_browser_session(
-            browser_session_id,
-            current_secret_hash=current_secret_hash,
-            new_secret_hash=new_secret_hash,
-            expires_at=expires_at,
-        )
-
-    async def list_browser_session_accounts(self, browser_session_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_browser_session_accounts(browser_session_id)
+    create_browser_session = _forward(OperationalStore.create_browser_session)
+    get_browser_session = _forward(OperationalStore.get_browser_session)
+    rotate_browser_session = _forward(OperationalStore.rotate_browser_session)
+    list_browser_session_accounts = _forward(OperationalStore.list_browser_session_accounts)
 
     async def attach_browser_session_account(
         self, browser_session_id: str, *, user_id: str, auth_session_id: str
@@ -1259,11 +900,7 @@ class CachedOperationalStore(OperationalStore):
         await self._forget_sessions(user_id)
         return outcome
 
-    async def set_browser_session_active(
-        self, browser_session_id: str, user_id: str | None
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.set_browser_session_active(browser_session_id, user_id)
+    set_browser_session_active = _forward(OperationalStore.set_browser_session_active)
 
     async def detach_browser_session_account(self, browser_session_id: str, user_id: str) -> int:
         """Delegate, then forget the account's session liveness."""
@@ -1286,13 +923,8 @@ class CachedOperationalStore(OperationalStore):
             await self._forget_sessions()
         return accounts
 
-    async def get_user_by_phone(self, phone: str) -> Row | None:
-        """Fetch an account by its canonical phone number."""
-        return await self._store.get_user_by_phone(phone)
-
-    async def create_phone_user(self, **fields: Any) -> bool:
-        """Create a verified phone-only identity, refusing duplicate identifiers."""
-        return await self._store.create_phone_user(**fields)
+    get_user_by_phone = _forward(OperationalStore.get_user_by_phone)
+    create_phone_user = _forward(OperationalStore.create_phone_user)
 
     async def bind_user_phone(self, user_id: str, phone: str) -> bool:
         """Bind a verified phone atomically without replacing or merging identities."""
@@ -1322,21 +954,10 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(user_id)
         return bound
 
-    async def reserve_phone_code(self, **fields: Any) -> int:
-        """Reserve a send within shared quotas and install an inactive challenge."""
-        return await self._store.reserve_phone_code(**fields)
-
-    async def activate_phone_code(self, challenge_id: str) -> bool:
-        """Activate only the challenge acknowledged by the SMS provider."""
-        return await self._store.activate_phone_code(challenge_id)
-
-    async def invalidate_phone_code(self, challenge_id: str) -> None:
-        """Remove a failed delivery without removing another concurrent challenge."""
-        return await self._store.invalidate_phone_code(challenge_id)
-
-    async def consume_phone_code(self, **fields: Any) -> str:
-        """Record bounded attempts and atomically consume a matching challenge once."""
-        return await self._store.consume_phone_code(**fields)
+    reserve_phone_code = _forward(OperationalStore.reserve_phone_code)
+    activate_phone_code = _forward(OperationalStore.activate_phone_code)
+    invalidate_phone_code = _forward(OperationalStore.invalidate_phone_code)
+    consume_phone_code = _forward(OperationalStore.consume_phone_code)
 
     async def create_phone_session(self, **fields: Any) -> bool:
         """Issue a session, timestamp, and success event under an active-owner lock."""
@@ -1345,19 +966,12 @@ class CachedOperationalStore(OperationalStore):
             await self._cache.delete(self._user_key(fields["user_id"]))
         return created
 
-    async def record_phone_login_event(self, **fields: Any) -> None:
-        """Record phone login outcomes without fabricating an email."""
-        await self._store.record_phone_login_event(**fields)
+    record_phone_login_event = _forward(OperationalStore.record_phone_login_event)
 
     # -- single sign-on (never cached) ----------------------------------------
 
-    async def get_user_identity(self, issuer: str, subject: str) -> Row | None:
-        """Fetch the identity an identity provider vouches for, if it is linked."""
-        return await self._store.get_user_identity(issuer, subject)
-
-    async def list_user_identities(self, user_id: str) -> list[Row]:
-        """List an account's linked identities, oldest first."""
-        return await self._store.list_user_identities(user_id)
+    get_user_identity = _forward(OperationalStore.get_user_identity)
+    list_user_identities = _forward(OperationalStore.list_user_identities)
 
     async def link_user_identity(self, **fields: Any) -> str:
         """Link an identity to an active account; say why not when it cannot be.
@@ -1373,49 +987,17 @@ class CachedOperationalStore(OperationalStore):
             await self._cache.delete(self._user_key(fields["user_id"]))
         return outcome
 
-    async def touch_user_identity(self, identity_id: str) -> None:
-        """Record that an identity just signed in."""
-        return await self._store.touch_user_identity(identity_id)
-
-    async def unlink_user_identity(self, **fields: Any) -> str:
-        """Remove one of an account's identities, optionally keeping its last way in."""
-        return await self._store.unlink_user_identity(**fields)
-
-    async def create_sso_user(self, **fields: Any) -> bool:
-        """Create an account for a first single sign-on and link the identity to it."""
-        return await self._store.create_sso_user(**fields)
-
-    async def create_sso_flow(self, **fields: Any) -> None:
-        """Record one redirect to an identity provider."""
-        return await self._store.create_sso_flow(**fields)
-
-    async def consume_sso_flow(self, state_hash: str, **fields: Any) -> Row | None:
-        """Atomically claim an unused, unexpired flow for its provider and its browser."""
-        return await self._store.consume_sso_flow(state_hash, **fields)
-
-    async def mark_sso_reauth_verified(self, state_hash: str) -> None:
-        """Record that a claimed re-authentication flow ended in a fresh sign-in."""
-        return await self._store.mark_sso_reauth_verified(state_hash)
-
-    async def consume_sso_reauth_proof(self, **fields: Any) -> bool:
-        """Spend a recent re-authentication for one account, session and purpose."""
-        return await self._store.consume_sso_reauth_proof(**fields)
-
-    async def create_sso_pending_link(self, **fields: Any) -> None:
-        """Hold an identity until the owner of the account it matched accepts it."""
-        return await self._store.create_sso_pending_link(**fields)
-
-    async def get_sso_pending_link(self, token_hash: str) -> Row | None:
-        """Read a pending link that is still waiting, without claiming it."""
-        return await self._store.get_sso_pending_link(token_hash)
-
-    async def consume_sso_pending_link(self, token_hash: str) -> Row | None:
-        """Atomically claim a pending link."""
-        return await self._store.consume_sso_pending_link(token_hash)
-
-    async def delete_sso_pending_link(self, token_hash: str) -> None:
-        """Drop a pending link its browser declined."""
-        return await self._store.delete_sso_pending_link(token_hash)
+    touch_user_identity = _forward(OperationalStore.touch_user_identity)
+    unlink_user_identity = _forward(OperationalStore.unlink_user_identity)
+    create_sso_user = _forward(OperationalStore.create_sso_user)
+    create_sso_flow = _forward(OperationalStore.create_sso_flow)
+    consume_sso_flow = _forward(OperationalStore.consume_sso_flow)
+    mark_sso_reauth_verified = _forward(OperationalStore.mark_sso_reauth_verified)
+    consume_sso_reauth_proof = _forward(OperationalStore.consume_sso_reauth_proof)
+    create_sso_pending_link = _forward(OperationalStore.create_sso_pending_link)
+    get_sso_pending_link = _forward(OperationalStore.get_sso_pending_link)
+    consume_sso_pending_link = _forward(OperationalStore.consume_sso_pending_link)
+    delete_sso_pending_link = _forward(OperationalStore.delete_sso_pending_link)
 
     # -- organizations -------------------------------------------------------
     #
@@ -1445,17 +1027,9 @@ class CachedOperationalStore(OperationalStore):
         await self._cache.delete_pattern(self._user_key("*"))
         await self._forget_sessions()
 
-    async def get_organization(self, organization_id: str) -> Row | None:
-        """One organization with its member count and the ids of its SSO connections."""
-        return await self._store.get_organization(organization_id)
-
-    async def list_organizations(self, **fields: Any) -> list[Row]:
-        """Every organization, by name, with the usage of a span of UTC days when one is given."""
-        return await self._store.list_organizations(**fields)
-
-    async def list_organization_names(self) -> list[Row]:
-        """Every organization's id and name, by name."""
-        return await self._store.list_organization_names()
+    get_organization = _forward(OperationalStore.get_organization)
+    list_organizations = _forward(OperationalStore.list_organizations)
+    list_organization_names = _forward(OperationalStore.list_organization_names)
 
     async def rename_organization(self, organization_id: str, name: str, **fields: Any) -> str:
         """Give an organization another name, then evict the cached auth entries."""
@@ -1538,9 +1112,7 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_auth_caches()
         return result
 
-    async def get_provider_organization(self, provider_id: str) -> str | None:
-        """The organization an ``SSO_PROVIDERS`` entry belongs to, if any."""
-        return await self._store.get_provider_organization(provider_id)
+    get_provider_organization = _forward(OperationalStore.get_provider_organization)
 
     async def attach_organization_connection(
         self, organization_id: str, provider_id: str, **fields: Any
@@ -1554,21 +1126,9 @@ class CachedOperationalStore(OperationalStore):
             await self._forget_new_members()
         return result
 
-    async def detach_organization_connection(
-        self, organization_id: str, provider_id: str, **fields: Any
-    ) -> bool:
-        """Detach a provider from its organization; the members stay."""
-        return await self._store.detach_organization_connection(
-            organization_id, provider_id, **fields
-        )
-
-    async def get_organization_membership(self, user_id: str) -> Row | None:
-        """The organization an account belongs to and its role there, if any."""
-        return await self._store.get_organization_membership(user_id)
-
-    async def list_organization_member_ids(self, organization_id: str) -> list[str]:
-        """The account of every member of an organization, in no order."""
-        return await self._store.list_organization_member_ids(organization_id)
+    detach_organization_connection = _forward(OperationalStore.detach_organization_connection)
+    get_organization_membership = _forward(OperationalStore.get_organization_membership)
+    list_organization_member_ids = _forward(OperationalStore.list_organization_member_ids)
 
     async def set_organization_member_role(
         self, organization_id: str, user_id: str, role: str, **fields: Any
@@ -1639,75 +1199,21 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(result[1])
         return result
 
-    async def clear_organization_member_removal(self, user_id: str) -> None:
-        """Forget that the organization removed an account."""
-        return await self._store.clear_organization_member_removal(user_id)
-
-    async def get_organization_spend_scope(self, user_id: str) -> Row | None:
-        """The organization of an account as the request path checks it; None for none."""
-        return await self._store.get_organization_spend_scope(user_id)
-
-    async def list_organization_administrators(self, organization_id: str) -> list[Row]:
-        """The members that have the administrator role, by email."""
-        return await self._store.list_organization_administrators(organization_id)
-
-    async def get_organization_month_spend(self, organization_id: str) -> Row:
-        """What the organization's counter holds for this UTC month."""
-        return await self._store.get_organization_month_spend(organization_id)
-
-    async def list_organization_members(
-        self, organization_id: str, **fields: Any
-    ) -> tuple[int, list[Row]]:
-        """One page of members with their usage in a span of UTC days."""
-        return await self._store.list_organization_members(organization_id, **fields)
-
-    async def get_organization_usage(self, organization_id: str, **fields: Any) -> Row:
-        """The organization's totals, series and models in a span of UTC days."""
-        return await self._store.get_organization_usage(organization_id, **fields)
-
-    async def get_organization_request_volume(self, organization_id: str) -> Row:
-        """The requests of the members in the last hour, day, week and month."""
-        return await self._store.get_organization_request_volume(organization_id)
-
-    async def list_organization_requests(self, organization_id: str, **fields: Any) -> list[Row]:
-        """Requests of the organization's members, newest first, without their content."""
-        return await self._store.list_organization_requests(organization_id, **fields)
-
-    async def list_organization_audit(
-        self, organization_id: str, **fields: Any
-    ) -> tuple[int, list[Row]]:
-        """One page of the audit rows that belong to an organization, newest first."""
-        return await self._store.list_organization_audit(organization_id, **fields)
+    clear_organization_member_removal = _forward(OperationalStore.clear_organization_member_removal)
+    get_organization_spend_scope = _forward(OperationalStore.get_organization_spend_scope)
+    list_organization_administrators = _forward(OperationalStore.list_organization_administrators)
+    get_organization_month_spend = _forward(OperationalStore.get_organization_month_spend)
+    list_organization_members = _forward(OperationalStore.list_organization_members)
+    get_organization_usage = _forward(OperationalStore.get_organization_usage)
+    get_organization_request_volume = _forward(OperationalStore.get_organization_request_volume)
+    list_organization_requests = _forward(OperationalStore.list_organization_requests)
+    list_organization_audit = _forward(OperationalStore.list_organization_audit)
 
     # -- login events (pass-through) -----------------------------------------
 
-    async def record_login_event(
-        self,
-        *,
-        email: str,
-        outcome: str,
-        failure_reason: str | None,
-        user_id: str | None,
-        ip: str | None,
-        user_agent: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.record_login_event(
-            email=email,
-            outcome=outcome,
-            failure_reason=failure_reason,
-            user_id=user_id,
-            ip=ip,
-            user_agent=user_agent,
-        )
-
-    async def purge_login_events_older_than(self, days: int) -> int:
-        """Delegate to wrapped store."""
-        return await self._store.purge_login_events_older_than(days)
-
-    async def purge_login_events_for_user(self, user_id: str) -> int:
-        """Delegate to wrapped store."""
-        return await self._store.purge_login_events_for_user(user_id)
+    record_login_event = _forward(OperationalStore.record_login_event)
+    purge_login_events_older_than = _forward(OperationalStore.purge_login_events_older_than)
+    purge_login_events_for_user = _forward(OperationalStore.purge_login_events_for_user)
 
     # -- tokens (pass-through) -----------------------------------------------
 
@@ -1731,13 +1237,8 @@ class CachedOperationalStore(OperationalStore):
             token_hash=token_hash, user_id=user_id, expires_at=expires_at
         )
 
-    async def get_verification_token(self, token_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_verification_token(token_hash)
-
-    async def mark_verification_used(self, token_hash: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_verification_used(token_hash)
+    get_verification_token = _forward(OperationalStore.get_verification_token)
+    mark_verification_used = _forward(OperationalStore.mark_verification_used)
 
     async def mark_user_email_verified(self, user_id: str) -> None:
         """Delegate then invalidate user + auth caches so verification is visible immediately."""
@@ -1747,29 +1248,11 @@ class CachedOperationalStore(OperationalStore):
         # keys, every one of which carries the user's tag.
         await self.invalidate_user_auth_caches(user_id)
 
-    async def delete_user_verification_tokens(self, user_id: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.delete_user_verification_tokens(user_id)
-
-    async def create_reset_token(
-        self, *, token_hash: str, user_id: str, expires_at: datetime
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.create_reset_token(
-            token_hash=token_hash, user_id=user_id, expires_at=expires_at
-        )
-
-    async def get_reset_token(self, token_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_reset_token(token_hash)
-
-    async def mark_reset_used(self, token_hash: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.mark_reset_used(token_hash)
-
-    async def delete_user_reset_tokens(self, user_id: str) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.delete_user_reset_tokens(user_id)
+    delete_user_verification_tokens = _forward(OperationalStore.delete_user_verification_tokens)
+    create_reset_token = _forward(OperationalStore.create_reset_token)
+    get_reset_token = _forward(OperationalStore.get_reset_token)
+    mark_reset_used = _forward(OperationalStore.mark_reset_used)
+    delete_user_reset_tokens = _forward(OperationalStore.delete_user_reset_tokens)
 
     async def set_user_password(
         self, user_id: str, password_hash: str, *, replacing: str | None = None
@@ -1797,84 +1280,23 @@ class CachedOperationalStore(OperationalStore):
     # Single-use codes must not be served from a cache: a cached read would
     # answer "unused" for a code the database has already burned.
 
-    async def create_identity_auth_code(
-        self,
-        *,
-        code_hash: str,
-        user_id: str,
-        client_id: str,
-        redirect_uri: str,
-        code_challenge: str,
-        expires_at: datetime,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.create_identity_auth_code(
-            code_hash=code_hash,
-            user_id=user_id,
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            code_challenge=code_challenge,
-            expires_at=expires_at,
-        )
-
-    async def consume_identity_auth_code(self, code_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.consume_identity_auth_code(code_hash)
+    create_identity_auth_code = _forward(OperationalStore.create_identity_auth_code)
+    consume_identity_auth_code = _forward(OperationalStore.consume_identity_auth_code)
 
     # -- API key authorization codes (never cached) --------------------------
     #
     # Single-use for the same reason as identity codes: a cached "unused"
     # would let a code already exchanged create a second key.
 
-    async def create_api_key_authorization_code(
-        self,
-        *,
-        code_hash: str,
-        user_id: str,
-        callback_url: str,
-        code_challenge: str,
-        expires_at: datetime,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.create_api_key_authorization_code(
-            code_hash=code_hash,
-            user_id=user_id,
-            callback_url=callback_url,
-            code_challenge=code_challenge,
-            expires_at=expires_at,
-        )
-
-    async def consume_api_key_authorization_code(self, code_hash: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.consume_api_key_authorization_code(code_hash)
+    create_api_key_authorization_code = _forward(OperationalStore.create_api_key_authorization_code)
+    consume_api_key_authorization_code = _forward(
+        OperationalStore.consume_api_key_authorization_code
+    )
 
     # -- application accounts (never cached) ---------------------------------
 
-    async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
-        """Delegate to wrapped store."""
-        return await self._store.application_account_user(
-            application=application, handle_hash=handle_hash
-        )
-
-    async def create_application_account(
-        self,
-        *,
-        application: str,
-        handle_hash: str,
-        user_id: str,
-        login_name: str,
-        user_name: str,
-        per_hour: int,
-    ) -> tuple[str, bool]:
-        """Delegate to wrapped store."""
-        return await self._store.create_application_account(
-            application=application,
-            handle_hash=handle_hash,
-            user_id=user_id,
-            login_name=login_name,
-            user_name=user_name,
-            per_hour=per_hour,
-        )
+    application_account_user = _forward(OperationalStore.application_account_user)
+    create_application_account = _forward(OperationalStore.create_application_account)
 
     async def revoke_older_application_keys(
         self, *, user_id: str, application: str, newer_than: int
@@ -1894,91 +1316,21 @@ class CachedOperationalStore(OperationalStore):
     # has already withdrawn, which is the one wrong answer this table exists to
     # prevent.
 
-    async def get_quota_context_for_user(self, user_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.get_quota_context_for_user(user_id)
-
-    async def upsert_agent_grant(
-        self,
-        *,
-        grant_id: str,
-        user_id: str,
-        external_job_id: str,
-        external_attempt_id: str,
-        allowed_models: list[str],
-        expires_at: datetime,
-    ) -> Row:
-        """Delegate to wrapped store."""
-        return await self._store.upsert_agent_grant(
-            grant_id=grant_id,
-            user_id=user_id,
-            external_job_id=external_job_id,
-            external_attempt_id=external_attempt_id,
-            allowed_models=allowed_models,
-            expires_at=expires_at,
-        )
-
-    async def get_agent_grant(self, grant_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_agent_grant(grant_id)
-
-    async def renew_agent_grant(self, grant_id: str, *, expires_at: datetime) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.renew_agent_grant(grant_id, expires_at=expires_at)
-
-    async def revoke_agent_grant(self, grant_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.revoke_agent_grant(grant_id)
+    get_quota_context_for_user = _forward(OperationalStore.get_quota_context_for_user)
+    upsert_agent_grant = _forward(OperationalStore.upsert_agent_grant)
+    get_agent_grant = _forward(OperationalStore.get_agent_grant)
+    renew_agent_grant = _forward(OperationalStore.renew_agent_grant)
+    revoke_agent_grant = _forward(OperationalStore.revoke_agent_grant)
 
     # -- audit (pass-through) ------------------------------------------------
 
-    async def log_admin_action(
-        self,
-        *,
-        action: str,
-        details: dict[str, Any] | None = None,
-        success: bool = True,
-        actor: AuditActor | None = None,
-        target: AuditTarget | None = None,
-        organization_id: str | None = None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.log_admin_action(
-            action=action,
-            details=details,
-            success=success,
-            actor=actor,
-            target=target,
-            organization_id=organization_id,
-        )
-
-    async def list_audit_log(
-        self,
-        *,
-        action: str | None = None,
-        target_user_id: str | None = None,
-        organization_id: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[int, list[Row]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_audit_log(
-            action=action,
-            target_user_id=target_user_id,
-            organization_id=organization_id,
-            limit=limit,
-            offset=offset,
-        )
-
-    async def list_audit_actions(self) -> list[str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_audit_actions()
+    log_admin_action = _forward(OperationalStore.log_admin_action)
+    list_audit_log = _forward(OperationalStore.list_audit_log)
+    list_audit_actions = _forward(OperationalStore.list_audit_actions)
 
     # -- preferences (pass-through) ------------------------------------------
 
-    async def get_user_preferences(self, user_id: str) -> dict[str, Any]:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_preferences(user_id)
+    get_user_preferences = _forward(OperationalStore.get_user_preferences)
 
     async def _invalidate_preferences(self, user_id: str) -> None:
         # The auth contexts carry preferences (disabled models), so every
@@ -2015,497 +1367,86 @@ class CachedOperationalStore(OperationalStore):
         await self._invalidate_preferences(user_id)
         return stored
 
-    async def get_user_avatar(self, user_id: str) -> str | None:
-        """Delegate to wrapped store; portraits are not cached."""
-        return await self._store.get_user_avatar(user_id)
-
-    async def set_user_avatar(self, user_id: str, avatar_data_url: str | None) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_user_avatar(user_id, avatar_data_url)
+    get_user_avatar = _forward(OperationalStore.get_user_avatar)
+    set_user_avatar = _forward(OperationalStore.set_user_avatar)
 
     # -- signup domain allowlist (pass-through) ------------------------------
 
-    async def list_signup_allowed_domains(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_signup_allowed_domains()
-
-    async def add_signup_allowed_domain(
-        self,
-        *,
-        domain: str,
-        is_wildcard: bool,
-        created_by: str | None,
-    ) -> Row:
-        """Delegate to wrapped store."""
-        return await self._store.add_signup_allowed_domain(
-            domain=domain, is_wildcard=is_wildcard, created_by=created_by
-        )
-
-    async def remove_signup_allowed_domain(self, *, domain: str, is_wildcard: bool) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.remove_signup_allowed_domain(
-            domain=domain, is_wildcard=is_wildcard
-        )
-
-    async def signup_allowlist_is_empty(self) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.signup_allowlist_is_empty()
-
-    async def is_signup_domain_allowed(self, email: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.is_signup_domain_allowed(email)
+    list_signup_allowed_domains = _forward(OperationalStore.list_signup_allowed_domains)
+    add_signup_allowed_domain = _forward(OperationalStore.add_signup_allowed_domain)
+    remove_signup_allowed_domain = _forward(OperationalStore.remove_signup_allowed_domain)
+    signup_allowlist_is_empty = _forward(OperationalStore.signup_allowlist_is_empty)
+    is_signup_domain_allowed = _forward(OperationalStore.is_signup_domain_allowed)
 
     # -- site settings (pass-through) -----------------------------------------
 
-    async def get_setting(self, key: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_setting(key)
-
-    async def set_setting(
-        self, key: str, value: str, value_type: str, updated_by: str | None
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_setting(key, value, value_type, updated_by)
-
-    async def set_settings(
-        self, rows: Sequence[tuple[str, str, str]], updated_by: str | None
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_settings(rows, updated_by)
-
-    async def delete_setting(self, key: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_setting(key)
-
-    async def compare_and_set_setting(
-        self,
-        key: str,
-        expected: str | None,
-        value: str,
-        value_type: str,
-        updated_by: str | None,
-    ) -> bool:
-        """Delegate atomic publication without a process-local cache."""
-        return await self._store.compare_and_set_setting(
-            key, expected, value, value_type, updated_by
-        )
-
-    async def insert_setting_within_limits(
-        self,
-        key: str,
-        value: str,
-        value_type: str,
-        updated_by: str | None,
-        limits: Sequence[tuple[str, int]],
-    ) -> bool:
-        """Delegate the atomic insert without a process-local cache."""
-        return await self._store.insert_setting_within_limits(
-            key, value, value_type, updated_by, limits
-        )
-
-    async def list_settings(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_settings()
-
-    async def get_model_visibility_override(self, model_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_model_visibility_override(model_id)
-
-    async def set_model_visibility_override(
-        self,
-        model_id: str,
-        required_role: str,
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_model_visibility_override(model_id, required_role, updated_by)
-
-    async def delete_model_visibility_override(self, model_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_model_visibility_override(model_id)
-
-    async def list_model_visibility_overrides(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_model_visibility_overrides()
-
-    async def list_disabled_providers(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_disabled_providers()
-
-    async def set_provider_disabled(self, provider: str, updated_by: str | None) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_provider_disabled(provider, updated_by)
-
-    async def clear_provider_disabled(self, provider: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.clear_provider_disabled(provider)
-
-    async def get_model_concurrency_exemption(self, model_id: str) -> Row | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_model_concurrency_exemption(model_id)
-
-    async def set_model_concurrency_exemption(
-        self,
-        model_id: str,
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_model_concurrency_exemption(model_id, updated_by)
-
-    async def delete_model_concurrency_exemption(self, model_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_model_concurrency_exemption(model_id)
-
-    async def list_model_concurrency_exemptions(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_model_concurrency_exemptions()
-
-    async def list_weight_overrides_for_model(self, model_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_weight_overrides_for_model(model_id)
-
-    async def list_all_weight_overrides(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_weight_overrides()
-
-    async def upsert_weight_override(
-        self,
-        model_id: str,
-        endpoint_id: str,
-        weight: float,
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.upsert_weight_override(model_id, endpoint_id, weight, updated_by)
-
-    async def delete_weight_override(self, model_id: str, endpoint_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_weight_override(model_id, endpoint_id)
-
-    async def list_route_capability_overrides_for_model(self, model_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_route_capability_overrides_for_model(model_id)
-
-    async def list_all_route_capability_overrides(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_route_capability_overrides()
-
-    async def upsert_route_capability_override(
-        self,
-        model_id: str,
-        route_id: str,
-        capabilities: dict[str, Any],
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.upsert_route_capability_override(
-            model_id, route_id, capabilities, updated_by
-        )
-
-    async def delete_route_capability_override(self, model_id: str, route_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_route_capability_override(model_id, route_id)
-
-    async def list_provider_route_configs_for_model(self, model_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_route_configs_for_model(model_id)
-
-    async def list_all_provider_route_configs(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_provider_route_configs()
-
-    async def upsert_provider_route_config(
-        self,
-        model_id: str,
-        route_id: str,
-        provider: str,
-        openrouter_sort: str | None,
-        base_url: str,
-        api_key_id: str | None,
-        provider_model_id: str,
-        quota_limit: int | None,
-        concurrency_limit: int | None,
-        updated_by: str | None,
-        deployment_type: str | None = None,
-        deployment_type_inferred: bool = False,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.upsert_provider_route_config(
-            model_id,
-            route_id,
-            provider,
-            openrouter_sort,
-            base_url,
-            api_key_id,
-            provider_model_id,
-            quota_limit,
-            concurrency_limit,
-            updated_by,
-            deployment_type=deployment_type,
-            deployment_type_inferred=deployment_type_inferred,
-        )
-
-    async def delete_provider_route_config(self, model_id: str, route_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_route_config(model_id, route_id)
-
-    async def list_provider_route_candidates_for_model(self, model_id: str) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_route_candidates_for_model(model_id)
-
-    async def list_all_provider_route_candidates(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_provider_route_candidates()
-
-    async def upsert_provider_route_candidate(
-        self,
-        model_id: str,
-        route_id: str,
-        route_type: str,
-        provider: str,
-        openrouter_sort: str | None,
-        base_url: str,
-        api_key_id: str | None,
-        provider_model_id: str,
-        quota_limit: int | None,
-        concurrency_limit: int | None,
-        weight: float,
-        pricing: dict[str, str] | None,
-        capabilities: dict[str, Any] | None,
-        updated_by: str | None,
-        deployment_type: str | None = None,
-        endpoint_id: str | None = None,
-        deployment_type_inferred: bool = False,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.upsert_provider_route_candidate(
-            model_id,
-            route_id,
-            route_type,
-            provider,
-            openrouter_sort,
-            base_url,
-            api_key_id,
-            provider_model_id,
-            quota_limit,
-            concurrency_limit,
-            weight,
-            pricing,
-            capabilities,
-            updated_by,
-            deployment_type=deployment_type,
-            endpoint_id=endpoint_id,
-            deployment_type_inferred=deployment_type_inferred,
-        )
-
-    async def update_provider_route_candidate(
-        self,
-        model_id: str,
-        route_id: str,
-        *,
-        expected_updated_at: datetime,
-        provider: str,
-        openrouter_sort: str | None,
-        base_url: str,
-        api_key_id: str | None,
-        provider_model_id: str,
-        quota_limit: int | None,
-        concurrency_limit: int | None,
-        pricing: dict[str, str] | None,
-        deployment_type: str,
-        endpoint_id: str | None,
-        previous_endpoint_id: str,
-        updated_by: str | None,
-        deployment_type_inferred: bool = False,
-    ) -> datetime | None:
-        """Delegate to wrapped store."""
-        return await self._store.update_provider_route_candidate(
-            model_id,
-            route_id,
-            expected_updated_at=expected_updated_at,
-            provider=provider,
-            openrouter_sort=openrouter_sort,
-            base_url=base_url,
-            api_key_id=api_key_id,
-            provider_model_id=provider_model_id,
-            quota_limit=quota_limit,
-            concurrency_limit=concurrency_limit,
-            pricing=pricing,
-            deployment_type=deployment_type,
-            endpoint_id=endpoint_id,
-            previous_endpoint_id=previous_endpoint_id,
-            updated_by=updated_by,
-            deployment_type_inferred=deployment_type_inferred,
-        )
-
-    async def list_all_provider_route_states(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_provider_route_states()
-
-    async def list_all_provider_route_batch_policies(self) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_provider_route_batch_policies()
-
-    async def set_provider_route_batch_policy(
-        self,
-        model_id: str,
-        route_id: str,
-        *,
-        batch_allowed: bool | None,
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_provider_route_batch_policy(
-            model_id, route_id, batch_allowed=batch_allowed, updated_by=updated_by
-        )
-
-    async def set_provider_route_state(
-        self,
-        model_id: str,
-        route_id: str,
-        *,
-        disabled: bool,
-        removed: bool,
-        updated_by: str | None,
-        expected_disabled: bool | None = None,
-        expected_removed: bool | None = None,
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.set_provider_route_state(
-            model_id,
-            route_id,
-            disabled=disabled,
-            removed=removed,
-            updated_by=updated_by,
-            expected_disabled=expected_disabled,
-            expected_removed=expected_removed,
-        )
-
-    async def delete_provider_route_candidate(self, model_id: str, route_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_route_candidate(model_id, route_id)
-
-    async def delete_provider_route_candidate_with_config(
-        self,
-        model_id: str,
-        route_id: str,
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_route_candidate_with_config(model_id, route_id)
-
-    async def delete_runtime_model_state(
-        self,
-        model_id: str,
-        setting_keys: Sequence[str],
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_runtime_model_state(model_id, setting_keys)
-
-    async def insert_routewise_probe_sample(
-        self,
-        *,
-        model_id: str,
-        endpoint_id: str,
-        ttft_ms: float | None,
-        ok: bool,
-        error: str | None,
-        cost_usd: float | None,
-        checked_at: datetime | None = None,
-    ) -> int | None:
-        """Delegate to wrapped store."""
-        return await self._store.insert_routewise_probe_sample(
-            model_id=model_id,
-            endpoint_id=endpoint_id,
-            ttft_ms=ttft_ms,
-            ok=ok,
-            error=error,
-            cost_usd=cost_usd,
-            checked_at=checked_at,
-        )
-
-    async def list_routewise_probe_samples(
-        self,
-        *,
-        model_id: str | None = None,
-        endpoint_id: str | None = None,
-        since: datetime | None = None,
-        after_id: int | None = None,
-        newest_first: bool = False,
-        limit: int = 1000,
-    ) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.list_routewise_probe_samples(
-            model_id=model_id,
-            endpoint_id=endpoint_id,
-            since=since,
-            after_id=after_id,
-            newest_first=newest_first,
-            limit=limit,
-        )
-
-    async def try_acquire_routewise_probe_lease(
-        self,
-        *,
-        lease_key: str,
-        holder_id: str,
-        ttl_sec: float,
-    ) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.try_acquire_routewise_probe_lease(
-            lease_key=lease_key,
-            holder_id=holder_id,
-            ttl_sec=ttl_sec,
-        )
+    get_setting = _forward(OperationalStore.get_setting)
+    set_setting = _forward(OperationalStore.set_setting)
+    set_settings = _forward(OperationalStore.set_settings)
+    delete_setting = _forward(OperationalStore.delete_setting)
+    compare_and_set_setting = _forward(OperationalStore.compare_and_set_setting)
+    insert_setting_within_limits = _forward(OperationalStore.insert_setting_within_limits)
+    list_settings = _forward(OperationalStore.list_settings)
+    get_model_visibility_override = _forward(OperationalStore.get_model_visibility_override)
+    set_model_visibility_override = _forward(OperationalStore.set_model_visibility_override)
+    delete_model_visibility_override = _forward(OperationalStore.delete_model_visibility_override)
+    list_model_visibility_overrides = _forward(OperationalStore.list_model_visibility_overrides)
+    list_disabled_providers = _forward(OperationalStore.list_disabled_providers)
+    set_provider_disabled = _forward(OperationalStore.set_provider_disabled)
+    clear_provider_disabled = _forward(OperationalStore.clear_provider_disabled)
+    get_model_concurrency_exemption = _forward(OperationalStore.get_model_concurrency_exemption)
+    set_model_concurrency_exemption = _forward(OperationalStore.set_model_concurrency_exemption)
+    delete_model_concurrency_exemption = _forward(
+        OperationalStore.delete_model_concurrency_exemption
+    )
+    list_model_concurrency_exemptions = _forward(OperationalStore.list_model_concurrency_exemptions)
+    list_weight_overrides_for_model = _forward(OperationalStore.list_weight_overrides_for_model)
+    list_all_weight_overrides = _forward(OperationalStore.list_all_weight_overrides)
+    upsert_weight_override = _forward(OperationalStore.upsert_weight_override)
+    delete_weight_override = _forward(OperationalStore.delete_weight_override)
+    list_route_capability_overrides_for_model = _forward(
+        OperationalStore.list_route_capability_overrides_for_model
+    )
+    list_all_route_capability_overrides = _forward(
+        OperationalStore.list_all_route_capability_overrides
+    )
+    upsert_route_capability_override = _forward(OperationalStore.upsert_route_capability_override)
+    delete_route_capability_override = _forward(OperationalStore.delete_route_capability_override)
+    list_provider_route_configs_for_model = _forward(
+        OperationalStore.list_provider_route_configs_for_model
+    )
+    list_all_provider_route_configs = _forward(OperationalStore.list_all_provider_route_configs)
+    upsert_provider_route_config = _forward(OperationalStore.upsert_provider_route_config)
+    delete_provider_route_config = _forward(OperationalStore.delete_provider_route_config)
+    list_provider_route_candidates_for_model = _forward(
+        OperationalStore.list_provider_route_candidates_for_model
+    )
+    list_all_provider_route_candidates = _forward(
+        OperationalStore.list_all_provider_route_candidates
+    )
+    upsert_provider_route_candidate = _forward(OperationalStore.upsert_provider_route_candidate)
+    update_provider_route_candidate = _forward(OperationalStore.update_provider_route_candidate)
+    list_all_provider_route_states = _forward(OperationalStore.list_all_provider_route_states)
+    list_all_provider_route_batch_policies = _forward(
+        OperationalStore.list_all_provider_route_batch_policies
+    )
+    set_provider_route_batch_policy = _forward(OperationalStore.set_provider_route_batch_policy)
+    set_provider_route_state = _forward(OperationalStore.set_provider_route_state)
+    delete_provider_route_candidate = _forward(OperationalStore.delete_provider_route_candidate)
+    delete_provider_route_candidate_with_config = _forward(
+        OperationalStore.delete_provider_route_candidate_with_config
+    )
+    delete_runtime_model_state = _forward(OperationalStore.delete_runtime_model_state)
+    insert_routewise_probe_sample = _forward(OperationalStore.insert_routewise_probe_sample)
+    list_routewise_probe_samples = _forward(OperationalStore.list_routewise_probe_samples)
+    try_acquire_routewise_probe_lease = _forward(OperationalStore.try_acquire_routewise_probe_lease)
 
     # -- cost counters (pass-through) ----------------------------------------
 
-    async def increment_user_cost_amount(
-        self,
-        user_id: str,
-        cost: Decimal | float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Delegate the atomic native counter increment to the wrapped store."""
-        return await self._store.increment_user_cost_amount(
-            user_id,
-            cost,
-            day=day,
-            api_key_id=api_key_id,
-            requests=requests,
-            project_id=project_id,
-        )
-
-    async def get_user_cost_today_amount(self, user_id: str) -> Decimal:
-        """Read today's native ledger amount from the wrapped store."""
-        return await self._store.get_user_cost_today_amount(user_id)
-
-    async def get_user_cost_month_amount(self, user_id: str) -> Decimal:
-        """Read this month's native ledger amount from the wrapped store."""
-        return await self._store.get_user_cost_month_amount(user_id)
-
-    async def increment_user_cost(
-        self,
-        user_id: str,
-        cost_usd: float,
-        *,
-        day: str | None = None,
-        api_key_id: int | None = None,
-        requests: int = 1,
-        project_id: str | None = None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        return await self._store.increment_user_cost(
-            user_id,
-            cost_usd,
-            day=day,
-            api_key_id=api_key_id,
-            requests=requests,
-            project_id=project_id,
-        )
+    increment_user_cost_amount = _forward(OperationalStore.increment_user_cost_amount)
+    get_user_cost_today_amount = _forward(OperationalStore.get_user_cost_today_amount)
+    get_user_cost_month_amount = _forward(OperationalStore.get_user_cost_month_amount)
+    increment_user_cost = _forward(OperationalStore.increment_user_cost)
 
     def shared_spend_root(self) -> Any:
         """The wrapped store's shared spend root, or None when it has none.
@@ -2522,233 +1463,55 @@ class CachedOperationalStore(OperationalStore):
         """Whatever the wrapped store applies its batches as."""
         return getattr(self._store, "atomic_cost_increments", False) is True
 
-    async def increment_user_costs(self, increments: Sequence[CostIncrement]) -> None:
-        """Delegate to wrapped store."""
-        await self._store.increment_user_costs(increments)
+    increment_user_costs = _forward(OperationalStore.increment_user_costs)
+    get_user_cost_today = _forward(OperationalStore.get_user_cost_today)
+    get_user_cost_period = _forward(OperationalStore.get_user_cost_period)
 
-    async def get_user_cost_today(self, user_id: str) -> float:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_cost_today(user_id)
-
-    async def get_user_cost_period(self, user_id: str, period: Literal["today", "month"]) -> float:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_cost_period(user_id, period)
-
-    async def query_users_at_daily_quota(
-        self,
-        *,
-        limit: int = 500,
-    ) -> list[tuple[str, str, float, float]]:
-        """Delegate to wrapped store.
-
-        Deliberately uncached, like the threshold query it replaces: the alert
-        job's whole job is to notice the moment a user crosses their cap, and a
-        cached answer would date the alert by the TTL.
-        """
-        return await self._store.query_users_at_daily_quota(limit=limit)
-
-    async def get_batch_usage_amount(
-        self, user_ids: list[str], period: Literal["today", "month"]
-    ) -> dict[str, Decimal]:
-        """Read native batch totals from the wrapped store."""
-        return await self._store.get_batch_usage_amount(user_ids, period)
-
-    async def get_batch_usage(
-        self, user_ids: list[str], period: Literal["today", "month"]
-    ) -> dict[str, float]:
-        """Delegate to wrapped store."""
-        return await self._store.get_batch_usage(user_ids, period)
-
-    async def get_user_cost_history(self, user_id: str, days: int = 7) -> list[Row]:
-        """Delegate to wrapped store."""
-        return await self._store.get_user_cost_history(user_id, days=days)
-
-    async def get_bulk_user_cost_history(
-        self, user_ids: list[str], days: int = 7
-    ) -> dict[str, list[Row]]:
-        """Delegate to wrapped store."""
-        return await self._store.get_bulk_user_cost_history(user_ids, days=days)
-
-    async def get_users_summary(self, **kwargs: Any) -> Row:
-        """Delegate to wrapped store (no caching — admin dashboard endpoint)."""
-        return await self._store.get_users_summary(**kwargs)
+    # Cache hits here would delay alerts when users cross their daily cap.
+    query_users_at_daily_quota = _forward(OperationalStore.query_users_at_daily_quota)
+    get_batch_usage_amount = _forward(OperationalStore.get_batch_usage_amount)
+    get_batch_usage = _forward(OperationalStore.get_batch_usage)
+    get_user_cost_history = _forward(OperationalStore.get_user_cost_history)
+    get_bulk_user_cost_history = _forward(OperationalStore.get_bulk_user_cost_history)
+    get_users_summary = _forward(OperationalStore.get_users_summary)
 
     # -- provider api keys (pass-through) ------------------------------------
 
-    async def add_provider_key(
-        self,
-        *,
-        provider: str,
-        api_key: str,
-        label: str | None,
-        created_by: str | None,
-        key_id: str | None = None,
-        min_role: str = "free",
-    ) -> str:
-        """Delegate to wrapped store."""
-        return await self._store.add_provider_key(
-            provider=provider,
-            api_key=api_key,
-            label=label,
-            created_by=created_by,
-            key_id=key_id,
-            min_role=min_role,
-        )
-
-    async def list_provider_definitions(self) -> list[ProviderDefinitionRow]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_definitions()
-
-    async def get_provider_definition(self, provider: str) -> ProviderDefinitionRow | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_provider_definition(provider)
-
-    async def upsert_provider_definition(
-        self,
-        *,
-        provider: str,
-        display_name: str,
-        adapter_kind: str,
-        default_base_url: str,
-        created_by: str | None,
-        status: str = "active",
-        serves_without_key: bool | None = None,
-    ) -> ProviderDefinitionRow:
-        """Delegate to wrapped store."""
-        return await self._store.upsert_provider_definition(
-            provider=provider,
-            display_name=display_name,
-            adapter_kind=adapter_kind,
-            default_base_url=default_base_url,
-            created_by=created_by,
-            status=status,
-            serves_without_key=serves_without_key,
-        )
-
-    async def delete_provider_definition(self, provider: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_definition(provider)
-
-    async def delete_provider_keys_for_provider(self, provider: str) -> int:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_keys_for_provider(provider)
-
-    async def list_provider_keys(self, provider: str | None = None) -> list[ProviderKeyRow]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_keys(provider)
-
-    async def list_provider_keys_full(
-        self,
-        provider: str,
-        *,
-        exclude_ids: set[str] | None = None,
-    ) -> list[str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_keys_full(provider, exclude_ids=exclude_ids)
-
-    async def list_provider_key_values(self, provider: str) -> dict[str, str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_key_values(provider)
-
-    async def list_provider_key_min_roles(
-        self,
-        provider: str,
-        *,
-        exclude_ids: set[str] | None = None,
-    ) -> dict[str, str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_key_min_roles(provider, exclude_ids=exclude_ids)
-
-    async def get_provider_key_full(self, key_id: str) -> tuple[str, str] | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_provider_key_full(key_id)
-
-    async def get_provider_key_min_role(self, key_id: str) -> str | None:
-        """Delegate to wrapped store."""
-        return await self._store.get_provider_key_min_role(key_id)
-
-    async def set_provider_key_min_role(self, key_id: str, min_role: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.set_provider_key_min_role(key_id, min_role)
-
-    async def set_provider_key_status(self, key_id: str, status: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.set_provider_key_status(key_id, status)
-
-    async def delete_provider_key(self, key_id: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.delete_provider_key(key_id)
-
-    async def disable_provider_env_key(
-        self,
-        *,
-        provider: str,
-        key_hash: str,
-        key_prefix: str,
-        disabled_by: str | None,
-        removed: bool = False,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.disable_provider_env_key(
-            provider=provider,
-            key_hash=key_hash,
-            key_prefix=key_prefix,
-            disabled_by=disabled_by,
-            removed=removed,
-        )
-
-    async def list_disabled_provider_env_key_hashes(self, provider: str) -> set[str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_disabled_provider_env_key_hashes(provider)
-
-    async def list_removed_provider_env_key_hashes(self, provider: str) -> set[str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_removed_provider_env_key_hashes(provider)
-
-    async def list_disabled_provider_env_keys(self, provider: str) -> list[tuple[str, str]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_disabled_provider_env_keys(provider)
-
-    async def enable_provider_env_key(self, provider: str, key_hash: str) -> bool:
-        """Delegate to wrapped store."""
-        return await self._store.enable_provider_env_key(provider, key_hash)
-
-    async def set_provider_env_key_min_role(
-        self,
-        *,
-        provider: str,
-        key_hash: str,
-        key_prefix: str,
-        min_role: str,
-        updated_by: str | None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        await self._store.set_provider_env_key_min_role(
-            provider=provider,
-            key_hash=key_hash,
-            key_prefix=key_prefix,
-            min_role=min_role,
-            updated_by=updated_by,
-        )
-
-    async def list_provider_env_key_min_roles(self, provider: str) -> dict[str, str]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_env_key_min_roles(provider)
-
-    async def list_provider_env_key_reservations(
-        self,
-        provider: str,
-    ) -> list[tuple[str, str, str]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_provider_env_key_reservations(provider)
-
-    async def list_all_disabled_provider_env_keys(self) -> list[tuple[str, str, str]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_disabled_provider_env_keys()
-
-    async def list_all_provider_env_key_reservations(self) -> list[tuple[str, str, str, str]]:
-        """Delegate to wrapped store."""
-        return await self._store.list_all_provider_env_key_reservations()
+    add_provider_key = _forward(OperationalStore.add_provider_key)
+    list_provider_definitions = _forward(OperationalStore.list_provider_definitions)
+    get_provider_definition = _forward(OperationalStore.get_provider_definition)
+    upsert_provider_definition = _forward(OperationalStore.upsert_provider_definition)
+    delete_provider_definition = _forward(OperationalStore.delete_provider_definition)
+    delete_provider_keys_for_provider = _forward(OperationalStore.delete_provider_keys_for_provider)
+    list_provider_keys = _forward(OperationalStore.list_provider_keys)
+    list_provider_keys_full = _forward(OperationalStore.list_provider_keys_full)
+    list_provider_key_values = _forward(OperationalStore.list_provider_key_values)
+    list_provider_key_min_roles = _forward(OperationalStore.list_provider_key_min_roles)
+    get_provider_key_full = _forward(OperationalStore.get_provider_key_full)
+    get_provider_key_min_role = _forward(OperationalStore.get_provider_key_min_role)
+    set_provider_key_min_role = _forward(OperationalStore.set_provider_key_min_role)
+    set_provider_key_status = _forward(OperationalStore.set_provider_key_status)
+    delete_provider_key = _forward(OperationalStore.delete_provider_key)
+    disable_provider_env_key = _forward(OperationalStore.disable_provider_env_key)
+    list_disabled_provider_env_key_hashes = _forward(
+        OperationalStore.list_disabled_provider_env_key_hashes
+    )
+    list_removed_provider_env_key_hashes = _forward(
+        OperationalStore.list_removed_provider_env_key_hashes
+    )
+    list_disabled_provider_env_keys = _forward(OperationalStore.list_disabled_provider_env_keys)
+    enable_provider_env_key = _forward(OperationalStore.enable_provider_env_key)
+    set_provider_env_key_min_role = _forward(OperationalStore.set_provider_env_key_min_role)
+    list_provider_env_key_min_roles = _forward(OperationalStore.list_provider_env_key_min_roles)
+    list_provider_env_key_reservations = _forward(
+        OperationalStore.list_provider_env_key_reservations
+    )
+    list_all_disabled_provider_env_keys = _forward(
+        OperationalStore.list_all_disabled_provider_env_keys
+    )
+    list_all_provider_env_key_reservations = _forward(
+        OperationalStore.list_all_provider_env_key_reservations
+    )
 
 
 __all__ = ["CachedOperationalStore"]

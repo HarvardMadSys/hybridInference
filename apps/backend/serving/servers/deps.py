@@ -198,18 +198,11 @@ async def get_embedding_adapters(
     return services.embedding_adapters or {}
 
 
-async def get_db_pools(
-    services: AppServices = Depends(get_services),
-) -> DatabasePools | None:
-    """Return the pool owner for operations that also audit through it."""
-    return services.db_pools
-
-
 async def get_db_pool(
-    db: DatabasePools | None = Depends(get_db_pools),
+    services: AppServices = Depends(get_services),
 ) -> asyncpg.Pool | None:
     """Return the general pool, leaving each route's no-database response intact."""
-    return db.pool if db is not None else None
+    return services.db_pools.pool if services.db_pools is not None else None
 
 
 async def get_operational_store(

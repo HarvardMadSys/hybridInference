@@ -103,7 +103,7 @@ class _Pool:
 def _app(pool: _Pool, **services: Any) -> FastAPI:
     app = FastAPI(title="Admin request source filter test")
     db_pools = MagicMock(pool=pool.pool)
-    db_pools.log_admin_action = AsyncMock()
+    services.setdefault("operational_store", AsyncMock())
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=FixedRouter(), db_pools=db_pools, **services
     )
