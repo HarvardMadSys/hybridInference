@@ -398,8 +398,9 @@ On a decline, it sends the request to the cloud pool. Chat Completions
 can also fall back on a local failure before output starts. Messages
 only switches pools on a decline.
 
-The example uses an external socket. To control the process from the console,
-see [Managing Nimbus in Admin](#managing-nimbus-in-admin).
+To add a local engine without a gateway restart, follow
+[Managing Nimbus in Admin](#managing-nimbus-in-admin). The example below
+uses a static catalog entry and an external socket.
 
 ```json
 {
@@ -511,18 +512,20 @@ can enforce the format and Nimbus reports `json_formats: true` at
 
 ### Managing Nimbus in Admin
 
-The optional `nimbus-manager` service runs one Nimbus process per SGLang engine.
-Gateway rollouts leave these processes running. External sockets such as
-`/run/nimbus/lease.sock` work without the manager. **Admin → Routing → Nimbus**
-lists external sockets from the catalog as read-only.
+Use **Admin → Routing → Routes** to configure Nimbus for a model. The
+optional `nimbus-manager` service runs one Nimbus process per SGLang engine
+and keeps it running across gateway rollouts. If you run Nimbus yourself,
+skip to **Connect an engine** and use an external socket.
 
 **Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR`
 (default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances.
 Move any external socket using that layout and update its catalog entry first.
 
-**Upgrade all gateway workers before enabling managed routes.** The manager
-and workers must run on one host with the same UID and share the same local
-runtime directory. Every worker must support the file locks used for draining.
+Run the manager and workers on one host with the same UID and local runtime
+directory. During a rolling upgrade, workers that predate the live Nimbus
+settings use the model's cloud pool only for routes added here. Workers with
+the new settings check leases and share the file locks used for draining.
+Wait for the rollout to finish before assessing local traffic.
 
 #### Start the manager
 
@@ -549,38 +552,56 @@ sudo systemctl enable --now hybrid_inference_nimbus_manager.service
 
 #### Connect an engine
 
-1. In **Admin → Routing → Nimbus**, create an instance. Use an HTTP or HTTPS
-   origin reachable from both the gateway and manager, optionally ending in
-   `/v1`. For SGLang on the Docker host, try `http://host.docker.internal:30000`.
-   Managed instances use port `5557` on the engine host for KV events by default.
-   For a different host or port, enter `tcp://host:port`. With
-   `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter the KV endpoint explicitly.
-   Both addresses must then be public.
-2. Supply the calibrated Nimbus profile JSON with a Hugging Face model ID in
-   `name`. For gated tokenizers, store `HF_TOKEN` as a gateway secret setting.
-   Choose a policy and optionally override the profile's SLOs. Drain and stop
-   any external Nimbus for this engine before enabling the managed instance.
-   Wait for **Running**.
-3. In **Routing → Models**, set the local route's admission to `nimbus` and
-   choose **Managed instance**. The editor fills in the engine's `/v1` URL and
-   lease socket. Save the catalog and restart the backend. Switching only the
-   socket on the same endpoint preserves the route ID and its disabled or
-   removed state.
+1. In **Admin → Routing → Routes**, select a model with a working cloud
+   route. Clear any [queue-wait offload](#queue-wait-offload) setting.
+   Choose **Nimbus** under **Routing policy**. In **Local**, click **Add local engine**.
+2. Enter the **SGLang Engine URL** as an HTTP or HTTPS origin, optionally
+   ending in `/v1`. Both the gateway and manager must reach it. For SGLang on
+   the Docker host, try `http://host.docker.internal:30000`.
+3. Choose **Managed process** to upload a profile calibrated for this model,
+   hardware and engine configuration. Set the policy and optional SLO
+   overrides. For **External socket**, enter the absolute path of the lease
+   socket for this exact engine.
+4. Set **Provider model ID** to the name SGLang serves. If needed, enter the
+   stored **API key ID**. The gateway uses these for generation. Nimbus uses
+   the profile's `name` for its tokenizer and probes SGLang independently.
+   Ensure its probes can reach the engine without the gateway's key.
+5. Click **Add engine** and confirm the destination. Saving creates the local
+   route and any managed instance together. Each model supports at most one
+   local Nimbus engine. Turn on **Enabled** and wait for **Running**.
+6. In **Remote**, choose **Fixed** or **RouteWise**. Enter both cloud TTFT
+   estimates in milliseconds, the fixed delay and the delay per input token.
+   The example values are placeholders. Set a maximum cloud input length if
+   needed, then save the routing policy. Workers pick up the change without
+   a backend restart.
 
-**Provider Routes** shows the binding read-only. If a saved override points
-to a different URL, review the route's edits and use **Reset config** before
-binding it. This discards all edits in that override.
+For a managed process, use a Hugging Face model ID in the profile's `name`.
+Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events
+default to port `5557` on the engine host. To override it, enter
+`tcp://host:port`. With `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter
+the KV endpoint explicitly and use public addresses for both connections.
 
-You can edit an instance's engine URL only when no catalog route refers to
-it. This also applies to backup restores. To switch engines, create another
-instance, select it in **Routing → Models**, save the catalog and restart
-the backend.
+Only one managed process can own an engine URL. Drain and stop any external
+Nimbus for the same engine first. To move to another host, turn off
+**Enabled**, wait for **Stopped**, remove the old engine, and add the new
+engine with its own profile. A bound engine's URL is fixed, including during
+backup restores.
+
+The **Enabled** switch starts or drains and stops a managed process (or toggles
+an external socket route). Switching the routing policy back to **Fixed** or
+**RouteWise** leaves the local route inactive while keeping a warm managed
+process running. External processes remain under your control.
 
 #### Stop or restart an instance
 
-Stopping, restarting or changing launch settings drains the instance. New
-requests can use eligible cloud routes. Requests pinned to this engine or
-without an eligible cloud route get a 503. The offload reason is
+The engine card refreshes every five seconds for managed processes and surfaces
+warnings only when ZMQ KV events disconnect, SGLang load polling fails, or
+reported engine load diverges.
+
+Turning off **Enabled**, clicking **Restart**, or changing launch settings
+drains the instance and shows `Draining (N in flight)` until active streams
+finish. New requests can use eligible cloud routes. Requests pinned to this
+engine or without an eligible cloud route get a 503. The offload reason is
 `nimbus_draining` during a drain and `nimbus_disabled` while stopped.
 
 Workers hold a shared lock from before tokenization through the end of each
@@ -589,9 +610,13 @@ even when the active lease count is already zero. Normal drains have no
 timeout. **Force Stop** and **Force Restart** can interrupt active requests.
 Drain instances before stopping the manager service itself.
 
-To delete an instance, unlink all its catalog routes, turn off **Enabled**
-and wait for the manager to report **Stopped**. A backup restore that would
-remove an instance also requires it to be disabled and confirmed stopped.
+Before removing a local engine from an active Nimbus model, switch the routing
+policy to **Fixed** or **RouteWise**. Turn off **Enabled** and wait for
+**Stopped** before removing a managed engine. Removal also deletes the managed
+configuration. Removing an external socket leaves its process running.
+
+A backup must include a model binding for each managed instance. A restore
+that removes an instance requires the same stop confirmation.
 
 ## Reserving upstream keys for a tier
 
@@ -755,6 +780,9 @@ Admin routing endpoints, all requiring admin authentication:
 | `POST` / `DELETE /admin/routing/provider-route-removals/{model_id}/{route_id}` | Delete or restore a registry route in this deployment, leaving the catalog unchanged. |
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
+| `GET /admin/nimbus/instances?model_id={id}` | Read a model's Nimbus settings, managed process status, epoch and revision. |
+| `PUT /admin/nimbus/model?model_id={id}` | Save local engines and the remote policy together. Supply the epoch and revision you read as `expected_epoch` and `expected_revision`. |
+| `POST /admin/nimbus/instances/{id}/start` | Start a managed process. Use `/stop` or `/restart` for the other actions. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one. See [Queue-wait offload](#queue-wait-offload). |
 | `/admin/provider-definitions` | The provider registry: `GET`, `POST` (custom, key optional), `PATCH` / `DELETE .../{provider}`. `POST .../verify` and `POST .../discover` probe a server or list its models without saving. |
 | `/admin/experiments` | Shadow experiments on another route, model or router. See [Experiments](experiments.md). |
@@ -765,8 +793,8 @@ The console tabs behind these are described in
 
 ### Checks and confirmations on route changes
 
-Each `POST` or `PUT` that changes a route has a `...-verifications` twin that
-tests the upstream without saving, and a save runs the same test first. Each
+Provider route edits have a `...-verifications` endpoint that tests the
+upstream without saving. A save runs the same test first. Each
 test, failed or not, is audited as `routing.provider_routes.verify`.
 
 The test sends the provider's stored keys to the route's base URL, so it's only

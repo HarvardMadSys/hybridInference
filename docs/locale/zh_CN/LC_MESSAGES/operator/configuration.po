@@ -550,11 +550,9 @@ msgstr "在这里做什么"
 msgid "**Routes**"
 msgstr "**Routes**"
 
-#: ../operator/configuration.md
-msgid ""
-"Create models, verify routes, edit targets and capabilities, adjust "
-"weights, disable or remove routes"
-msgstr "创建模型、验证路由、编辑目标和能力、调整权重，以及禁用或移除路由"
+#: ../operator/configuration.md:0
+msgid "Create models, verify routes, edit targets and capabilities, adjust weights, disable or remove routes, [manage Nimbus](routing.md#managing-nimbus-in-admin)"
+msgstr "创建模型、验证路由、编辑目标和能力、调整权重、停用或移除路由，以及[管理 Nimbus](routing.md#managing-nimbus-in-admin)"
 
 #: ../operator/configuration.md
 msgid "**Models**"

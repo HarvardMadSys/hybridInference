@@ -33,8 +33,8 @@ function OtherPage() {
 describe('the Routing layout', () => {
   afterEach(cleanup);
 
-  it('opens Nimbus between Providers and Performance', () => {
-    pathname = '/dashboard/admin/routing/nimbus';
+  it('keeps Nimbus on Routes without a separate tab', () => {
+    pathname = '/dashboard/admin/routing/performance';
     render(
       <RoutingLayout>
         <OtherPage />
@@ -45,7 +45,6 @@ describe('the Routing layout', () => {
       'Routes',
       'Models',
       'Providers',
-      'Nimbus',
       'Performance',
     ]);
     expect(links[3]).toHaveAttribute('aria-current', 'page');

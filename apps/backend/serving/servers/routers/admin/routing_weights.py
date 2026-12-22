@@ -22,6 +22,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import nimbus_engine, raw_route_entries
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
 )
@@ -45,16 +46,14 @@ def _is_canonical_model(model_id: str, route) -> bool:
 
 
 def _raw_route_entries(route) -> list[tuple[object, float, str]]:
-    raw_adapters = getattr(route, "raw_adapters", None)
-    if raw_adapters:
-        return raw_adapters
-    return [
-        (adapter, float(weight), endpoint_id_for_adapter(adapter))
-        for adapter, weight in route.adapters
-    ]
+    # Local engines have their own weights. Counting one here could let
+    # the generic editor zero the last cloud route on a Nimbus model.
+    return [entry for entry in raw_route_entries(route) if not nimbus_engine(entry[0])]
 
 
-def _zeroing_refusal(route, effective: dict[str, float], endpoint_id: str) -> str | None:
+def _zeroing_refusal(
+    route, effective: dict[str, float], endpoint_id: str, *, strategy: str = "fixed"
+) -> str | None:
     """Why weights *effective*, written to *endpoint_id*, leave the model nothing to serve.
 
     A lab route (``routing.endpoints.is_lab_route``) serves batch work only, so
@@ -64,11 +63,40 @@ def _zeroing_refusal(route, effective: dict[str, float], endpoint_id: str) -> st
     against every route, so a model whose routes are all lab routes keeps one.
     None when the write leaves the model a route with weight above 0.
     """
+    entries = _raw_route_entries(route)
     lab_ids = {
         adapter_endpoint_id
-        for adapter, _raw_weight, adapter_endpoint_id in _raw_route_entries(route)
+        for adapter, _raw_weight, adapter_endpoint_id in entries
         if is_lab_route(adapter)
     }
+    if strategy == "nimbus":
+        admitted_ids = {
+            adapter_endpoint_id
+            for adapter, _raw_weight, adapter_endpoint_id in entries
+            if getattr(adapter.config, "admission", None) == "nimbus"
+        }
+        if endpoint_id not in lab_ids and endpoint_id not in admitted_ids:
+            if (
+                sum(
+                    weight
+                    for key, weight in effective.items()
+                    if key not in lab_ids and key not in admitted_ids
+                )
+                <= 0
+            ):
+                return "cannot zero all cloud routes for Nimbus model"
+            return None
+        if endpoint_id in admitted_ids:
+            has_runtime_local = any(
+                (eng := nimbus_engine(adapter)) and not eng["disabled"] and eng["weight"] > 0
+                for adapter, _, _ in raw_route_entries(route)
+            )
+            if (
+                not has_runtime_local
+                and sum(weight for key, weight in effective.items() if key in admitted_ids) <= 0
+            ):
+                return "cannot zero all local Nimbus routes for model"
+            return None
     if endpoint_id in lab_ids or not lab_ids:
         if sum(effective.values()) <= 0:
             return "cannot zero all routes for model"
@@ -242,7 +270,10 @@ async def set_route_weight(
         }
         old_override = overrides.get(endpoint_id)
         effective[endpoint_id] = float(payload.weight)
-        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
+        strategy = _strategy_for_model(services, model_id)
+        if (
+            refusal := _zeroing_refusal(route, effective, endpoint_id, strategy=strategy)
+        ) is not None:
             raise HTTPException(status_code=400, detail=refusal)
 
         try:
@@ -299,7 +330,10 @@ async def clear_route_weight(
             for _, raw_weight, adapter_endpoint_id in _raw_route_entries(route)
         }
         effective[endpoint_id] = float(yaml_weight)
-        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
+        strategy = _strategy_for_model(services, model_id)
+        if (
+            refusal := _zeroing_refusal(route, effective, endpoint_id, strategy=strategy)
+        ) is not None:
             raise HTTPException(status_code=400, detail=refusal)
 
         try:

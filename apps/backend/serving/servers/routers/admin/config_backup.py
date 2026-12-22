@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,7 @@ from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
 )
-from serving.config import app_config, nimbus_catalog, nimbus_instances
+from serving.config import app_config, nimbus_catalog, nimbus_instances, nimbus_routes
 from serving.config.experiments import (
     EXPERIMENT_SETTING_PREFIX,
     EXPERIMENT_SETTINGS_KEYS,
@@ -171,6 +172,7 @@ _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
         # Whether batch work goes to lab machines, and their proxies' addresses.
         LAB_MACHINES_SETTING_KEY,
         nimbus_instances.SETTING_KEY,
+        nimbus_routes.SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
         *EXPERIMENT_SETTINGS_KEYS,
     }
@@ -274,9 +276,13 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         return key, None, value_type
     value = item.value
 
-    if key == nimbus_instances.SETTING_KEY:
+    if key in {nimbus_instances.SETTING_KEY, nimbus_routes.SETTING_KEY}:
         try:
-            document = nimbus_instances.decode_document(value)
+            document = (
+                nimbus_instances.decode_document(value)
+                if key == nimbus_instances.SETTING_KEY
+                else nimbus_routes.decode(value)
+            )
         except ValueError as exc:
             raise HTTPException(400, f"{key}: {exc}") from exc
         return key, json.dumps(document, allow_nan=False), "json"
@@ -1448,15 +1454,25 @@ async def _apply_operational_and_batch_stores(
         # Fence every worker that saw the pre-restore database. Even a backup
         # predating Nimbus must supersede the previous manager snapshot.
         nimbus_key = nimbus_instances.SETTING_KEY
-        previous = next((r["value"] for r in current_settings if r["key"] == nimbus_key), None)
-        if previous is not None or nimbus_key in target_settings:
+        previous = {r["key"]: r["value"] for r in current_settings}
+        # External-only route edits use this epoch too, even when the backup
+        # carries no managed process configuration.
+        if any(
+            key in previous or key in target_settings
+            for key in (nimbus_key, nimbus_routes.SETTING_KEY)
+        ):
             desired = nimbus_instances.decode_document(target_settings.get(nimbus_key, (None,))[0])
             epoch = time.time_ns()
-            if previous:
+            if nimbus_key in previous:
                 with contextlib.suppress(ValueError, TypeError, KeyError):
-                    epoch = max(epoch, int(json.loads(previous)["epoch"]) + 1)
+                    epoch = max(epoch, int(json.loads(previous[nimbus_key])["epoch"]) + 1)
             desired["epoch"] = str(epoch)
             target_settings[nimbus_key] = (json.dumps(desired), "json")
+        # Defer runtime Nimbus bindings until after provider_api_keys are rebuilt
+        # in step 3 so deleting and recreating a pinned SGLang key does not fail
+        # the pinned-key deletion guard mid-restore.
+        deferred_nimbus_routes = target_settings.pop(nimbus_routes.SETTING_KEY, None)
+        kept_nimbus_routes = previous.get(nimbus_routes.SETTING_KEY)
         for row in current_settings:
             existing_key = str(row["key"])
             if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
@@ -1512,6 +1528,27 @@ async def _apply_operational_and_batch_stores(
             )
             if k.status == "disabled":
                 await _call_store(op_store, "set_provider_key_status", k.id.strip(), "disabled")
+
+        if deferred_nimbus_routes is not None:
+            nimbus_val, nimbus_vtype = deferred_nimbus_routes
+            if nimbus_val is not None:
+                await _call_store(
+                    op_store,
+                    "set_setting",
+                    nimbus_routes.SETTING_KEY,
+                    nimbus_val,
+                    nimbus_vtype,
+                    admin_id,
+                )
+            elif kept_nimbus_routes is not None:
+                await _call_store(
+                    op_store,
+                    "set_setting",
+                    nimbus_routes.SETTING_KEY,
+                    kept_nimbus_routes,
+                    "json",
+                    admin_id,
+                )
 
         # 3b. The providers the backup records as serving without a key, now
         # that the keys are what it leaves; the store marks one only while it
@@ -1972,32 +2009,74 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     app_config.refresh_health()
 
 
-def _restored_nimbus(payload: ConfigBackupPayload) -> dict:
-    raw = next(
-        (r.value for r in payload.site_settings if r.key.strip() == nimbus_instances.SETTING_KEY),
-        None,
-    )
-    return nimbus_instances.decode_document(raw)
+@dataclass(frozen=True)
+class _NimbusSettings:
+    document: dict
+    models: dict
+
+    @classmethod
+    def decode(cls, settings: dict[str, str | None]) -> _NimbusSettings:
+        return cls(
+            nimbus_instances.decode_document(settings.get(nimbus_instances.SETTING_KEY)),
+            nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY)),
+        )
+
+
+async def _current_nimbus(op_store: Any) -> _NimbusSettings:
+    # One SELECT so a concurrent binding cannot tear the two documents apart.
+    rows = await _call_store(op_store, "list_settings", default=[])
+    try:
+        return _NimbusSettings.decode({r["key"]: r["value"] for r in rows})
+    except ValueError as exc:
+        raise HTTPException(409, "Cannot verify the current Nimbus bindings.") from exc
 
 
 async def _plan_or_refuse(
     payload: ConfigBackupPayload, op_store: Any, services: Any
-) -> tuple[list[str], list[str], dict | None, frozenset[_RouteKey] | None]:
+) -> tuple[list[str], list[str], _NimbusSettings | None, frozenset[_RouteKey] | None]:
     """Plan a restore and retain the Nimbus revision and destinations checked outside the lock."""
     _validate_backup_payload(payload)
-    desired = _restored_nimbus(payload)
-    for spec in desired["instances"].values():
+    settings = {r.key.strip(): r.value for r in payload.site_settings}
+    desired = _NimbusSettings.decode(settings)
+    for spec in desired.document["instances"].values():
         await validate_nimbus_upstreams(spec)
+    try:
+        nimbus_routes.validate_bindings(desired.models, desired.document)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    for model_id, model in desired.models.items():
+        if model["active"]:
+            # An older worker uses only the legacy policy. It must select the
+            # same cloud pool, even if the newer workers choose Nimbus.
+            if (
+                settings.get(MODEL_ROUTER_STRATEGY_SETTING_PREFIX + model_id)
+                != model["remote_strategy"]
+            ):
+                raise HTTPException(422, f"Cloud strategy mismatch for Nimbus model {model_id}")
+            if MODEL_OFFLOAD_ROUTE_SETTING_PREFIX + model_id in settings:
+                raise HTTPException(422, f"Clear the offload route for Nimbus model {model_id}")
+        for engine in model["engines"]:
+            if engine["instance_id"] is None:
+                await _validate_base_url(engine["base_url"])
     checked_routes = await _refuse_private_route_targets(payload, op_store, services)
     try:
         changes, not_restored, _summary = await _restore_plan(payload, op_store)
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
     before = None
-    if f"site_settings:{nimbus_instances.SETTING_KEY}" in changes:
-        before = await nimbus_instances.load_document(op_store)
-        removed = before["instances"].keys() - desired["instances"].keys()
-        await require_nimbus_stopped(before, removed)
+    if any(
+        f"site_settings:{key}" in changes
+        for key in (nimbus_instances.SETTING_KEY, nimbus_routes.SETTING_KEY)
+    ):
+        before = await _current_nimbus(op_store)
+        try:
+            nimbus_routes.validate_transition(
+                before.models, desired.models, before.document, desired.document
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        removed = before.document["instances"].keys() - desired.document["instances"].keys()
+        await require_nimbus_stopped(before.document, removed)
     return changes, not_restored, before, checked_routes
 
 
@@ -2094,12 +2173,21 @@ async def restore_config_backup(
 
     batch_store = getattr(services, "batch_store", None)
     app_config_dicts = _normalized_app_config_rows(payload)
+    desired = _NimbusSettings.decode({r.key.strip(): r.value for r in payload.site_settings})
     admin_user_id = get_admin_user_id(request)
     for row in payload.app_config:
         if row.key == organizations.SITE_CONFIGURATION_KEY:
             await organizations.refuse_turning_off(op_store, row.value)
 
+    # A catalog-only edit can reassign a managed instance or move a model
+    # between catalog and runtime ownership without changing either setting.
+    prior = before_nimbus or desired
+    retained_models = prior.models.keys() & desired.models.keys()
+    retained_instances = prior.document["instances"].keys() & desired.document["instances"].keys()
+    owners_before = None
+
     async def check_plan(transaction: Any, summary: app_config.RestoreSummary) -> None:
+        nonlocal owners_before
         await _check_confirmed_plan(
             transaction,
             summary,
@@ -2115,22 +2203,44 @@ async def restore_config_backup(
             # A concurrent start can change the revision without changing the
             # set of security labels. Never remove a newly started process.
             async with _stores_in(transaction, op_store, batch_store) as (bound, _):
-                if await nimbus_instances.load_document(bound) != before_nimbus:
+                if await _current_nimbus(bound) != before_nimbus:
                     raise HTTPException(409, "Nimbus settings changed. Preview the restore again.")
-            await nimbus_catalog.validate_instance_change(
-                transaction, before_nimbus, _restored_nimbus(payload)
+        if retained_models or retained_instances:
+            owners_before = await nimbus_catalog.static_owners(
+                transaction, retained_models, retained_instances
             )
 
     async def apply_in_transaction(transaction: Any) -> None:
         await nimbus_catalog.validate_restored_bindings(
             transaction,
-            _restored_nimbus(payload),
+            desired.document,
             {(r.model_id, r.route_id): r.base_url for r in payload.provider_route_configs},
         )
+        if owners_before is not None:
+            owners = await nimbus_catalog.static_owners(
+                transaction, retained_models, retained_instances
+            )
+            if owners != owners_before:
+                raise HTTPException(
+                    409, "Cannot reassign a Nimbus model or managed instance during restore."
+                )
         async with _stores_in(transaction, op_store, batch_store) as (tx_op_store, tx_batch):
             await _apply_operational_and_batch_stores(
                 tx_op_store, tx_batch, payload, admin_id, admin_user_id
             )
+        # Validate against the replacement catalog, candidates and overrides,
+        # while a refusal can still roll back the entire restore.
+        if desired.models or desired.document["instances"]:
+            await nimbus_catalog.validate_runtime_write(
+                transaction, desired.models, desired.document, require_bound=True
+            )
+        if before_nimbus is not None:
+            # These JSON rows have no per-model revision trigger. Wake workers
+            # for removals as well as additions, on this same connection.
+            affected = before_nimbus.models.keys() | desired.models.keys()
+            if affected:
+                async with transaction.connection() as conn:
+                    await nimbus_routes.bump(conn, affected)
 
     # Why this process could not load the committed restore, if it could not.
     not_loaded: str | None = None
@@ -2149,6 +2259,8 @@ async def restore_config_backup(
         )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PermissionError as exc:

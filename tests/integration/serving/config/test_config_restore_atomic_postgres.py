@@ -8,18 +8,25 @@ are now written on the transaction's own connection.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException, Request, Response
 
-from serving.config import app_config
+from serving.config import app_config, nimbus_instances, nimbus_routes
 from serving.config.app_config_store import AppConfigStore, ConfigRow
-from serving.schemas_config import ConfigBackupPayload
+from serving.nimbus_manager.contract import lease_path
+from serving.schemas_config import ConfigBackupPayload, ConfigRestoreRequest
 from serving.servers.routers.admin import config_backup
 from serving.storage.batch_store import BatchStore
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
+from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON, nimbus_backup_setting
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -39,10 +46,16 @@ async def stores(monkeypatch, tmp_path):
 
     async def wipe() -> None:
         async with pool.acquire() as conn:
-            await conn.execute("DELETE FROM app_config WHERE key = 'SITE_NAME'")
+            await conn.execute("DELETE FROM app_config WHERE key IN ('SITE_NAME', 'MODEL_CATALOG')")
             await conn.execute("DELETE FROM provider_api_keys WHERE provider = 'itest-restore'")
             await conn.execute(
-                "DELETE FROM site_settings WHERE key IN ('auto_mode_enabled', 'signup_enabled')"
+                "DELETE FROM site_settings WHERE key IN ('auto_mode_enabled', 'signup_enabled', "
+                "'model_required_role:itest-model', 'model_router_strategy:itest-model', $1, $2)",
+                nimbus_routes.SETTING_KEY,
+                nimbus_instances.SETTING_KEY,
+            )
+            await conn.execute(
+                "DELETE FROM provider_route_candidates WHERE model_id = 'itest-model'"
             )
             await conn.execute("DELETE FROM signup_allowed_domains WHERE domain LIKE 'itest-%'")
             await conn.execute("DELETE FROM batch_model_limits WHERE model_id = 'itest-model'")
@@ -312,3 +325,145 @@ async def test_a_restore_refuses_a_route_deleted_after_its_plan(stores, monkeypa
         if row["model_id"] == edit["model_id"]
     ]
     assert state["removed"] is True
+
+
+@pytest.fixture
+def restore_bundle(stores, monkeypatch):
+    _, op_store, batch_store = stores
+    services = SimpleNamespace(batch_store=batch_store)
+    monkeypatch.setattr(config_backup, "_confirm_administrator", AsyncMock())
+    monkeypatch.setattr(config_backup, "log_admin_action", AsyncMock())
+    monkeypatch.setattr(config_backup, "_refresh_live_caches", AsyncMock())
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")
+
+    async def restore(bundle):
+        changes, *_ = await config_backup._plan_or_refuse(bundle, op_store, services)
+        await config_backup.restore_config_backup(
+            Request({"type": "http"}),
+            Response(),
+            ConfigRestoreRequest(**bundle.model_dump(), confirm_security_changes=changes),
+            admin_id="itest",
+            services=services,
+            op_store=op_store,
+        )
+
+    return restore
+
+
+async def test_nimbus_restore_cannot_create_an_unbound_process(stores, restore_bundle):
+    pool, op_store, _ = stores
+    spec = {"engine_url": "http://127.0.0.1:30000", "base_profile_json": NIMBUS_PROFILE_JSON}
+    document = {"epoch": "1", "revision": 1, "instances": {"gpu": spec | {"enabled": True}}}
+    row = {"key": nimbus_instances.SETTING_KEY, "value": json.dumps(document)}
+    before = await _state(pool)
+    with pytest.raises(HTTPException) as exc:
+        await restore_bundle(_payload(site_settings=[row]))
+    assert exc.value.status_code == 422
+    assert "unbound" in exc.value.detail
+    assert await _state(pool) == before
+    assert await op_store.get_setting(nimbus_instances.SETTING_KEY) is None
+
+
+async def test_catalog_only_restore_cannot_reassign_a_managed_process(stores, restore_bundle):
+    pool, op_store, _ = stores
+    spec = {"engine_url": "http://127.0.0.1:30000", "base_profile_json": NIMBUS_PROFILE_JSON}
+    document = {"epoch": "1", "revision": 1, "instances": {"gpu": spec | {"enabled": True}}}
+    route = {
+        "kind": "sglang",
+        "deployment_type": "self_hosted",
+        "base_url": spec["engine_url"] + "/v1",
+        "admission": "nimbus",
+        "admission_lease_socket": lease_path("gpu"),
+    }
+
+    def bundle(model_id, raw):
+        catalog = json.dumps({"models": [{"id": model_id, "route": [route]}]})
+        return _payload(
+            app_config=[{"key": "MODEL_CATALOG", "value": catalog, "source": "admin"}],
+            site_settings=[{"key": nimbus_instances.SETTING_KEY, "value": raw}],
+        )
+
+    await restore_bundle(bundle("one", json.dumps(document)))
+    current = (await op_store.get_setting(nimbus_instances.SETTING_KEY))["value"]
+    with pytest.raises(HTTPException) as exc:
+        await restore_bundle(bundle("two", current))
+    assert exc.value.status_code == 409
+    assert "reassign" in exc.value.detail
+    saved = await pool.fetchval("SELECT value FROM app_config WHERE key = 'MODEL_CATALOG'")
+    assert json.loads(saved)["models"][0]["id"] == "one"
+
+
+async def test_nimbus_restore_rejects_lease_bypass_and_publishes_committed_revisions(
+    stores, restore_bundle
+) -> None:
+    pool, op_store, _ = stores
+
+    async def revision():
+        return await pool.fetchval(
+            "SELECT revision FROM routing_config_revisions WHERE model_id = 'itest-model'"
+        )
+
+    settings = [
+        {"key": "model_required_role:itest-model", "value": "free"},
+        {"key": "model_router_strategy:itest-model", "value": "fixed"},
+    ]
+    cloud = {
+        "model_id": "itest-model",
+        "route_id": "route-cloud",
+        "route_type": "on_demand",
+        "provider": "openai_compat",
+        "provider_model_id": "org/model",
+        "base_url": "https://1.1.1.1/v1",
+        "deployment_type": "provider_api",
+        "pricing": {"prompt": "0", "completion": "0"},
+    }
+    # A legacy worker sees only this candidate. Reject the entire restore if
+    # the candidate would reach the leased engine, even via a different path.
+    target = [*settings, nimbus_backup_setting("itest-model")]
+    bypass = cloud | {"base_url": "http://127.0.0.1:30000/other"}
+    before = await _state(pool)
+    with pytest.raises(HTTPException) as exc:
+        await restore_bundle(_payload(site_settings=target, provider_route_candidates=[bypass]))
+    assert exc.value.status_code in {409, 422}
+    assert await _state(pool) == before
+    assert await revision() is None
+    assert await op_store.get_setting(nimbus_routes.SETTING_KEY) is None
+
+    await restore_bundle(_payload(site_settings=target, provider_route_candidates=[cloud]))
+    first = await revision()
+    assert first > 0
+    assert (await nimbus_routes.load(op_store))["itest-model"]["active"]
+    epoch = (await nimbus_instances.load_document(op_store))["epoch"]
+    assert int(epoch) > 0
+    assert (
+        await pool.fetchval(
+            "SELECT base_url FROM provider_route_candidates WHERE model_id = 'itest-model'"
+        )
+        == cloud["base_url"]
+    )
+
+    # Adding a catalog entry with the same ID would silently move this
+    # runtime binding to the catalog model after the next worker restart.
+    catalog = json.dumps(
+        {
+            "models": [
+                {"id": "itest-model", "provider": "openai_compat", "base_url": cloud["base_url"]}
+            ]
+        }
+    )
+    with pytest.raises(HTTPException) as exc:
+        await restore_bundle(
+            _payload(
+                app_config=[{"key": "MODEL_CATALOG", "value": catalog, "source": "admin"}],
+                site_settings=target,
+                provider_route_candidates=[cloud],
+            )
+        )
+    assert exc.value.status_code == 409
+    assert await revision() == first
+
+    # Restoring a pre-Nimbus backup must also invalidate a previously local model.
+    await restore_bundle(_payload(site_settings=settings, provider_route_candidates=[cloud]))
+    assert await revision() > first
+    assert await nimbus_routes.load(op_store) == {}
+    assert int((await nimbus_instances.load_document(op_store))["epoch"]) > int(epoch)

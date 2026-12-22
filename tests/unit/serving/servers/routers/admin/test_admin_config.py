@@ -43,6 +43,7 @@ from serving.utils.login_rate_limit import reset_login_rate_limit_state
 from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 from tests.fixtures.application_documents import seed_models
+from tests.fixtures.nimbus import nimbus_backup_setting
 
 AUTH = {"Authorization": "Bearer test-admin"}
 
@@ -2321,6 +2322,86 @@ async def test_a_setting_changed_during_the_confirmation_is_not_reverted_unconfi
     }
     op_store.set_setting.assert_not_awaited()
     audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_nimbus_restore_checks_private_external_targets_and_missing_instances(
+    config_client, monkeypatch
+):
+    client, _store, _audit = config_client
+    bundle = await _exported(client)
+    preview = "/admin/config/restore/preview"
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    bundle["site_settings"].append({"key": "model_router_strategy:chat", "value": "fixed"})
+    bundle["site_settings"].append(nimbus_backup_setting())
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "private" in response.text.lower()
+
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")
+    bundle["site_settings"][-1] = nimbus_backup_setting(instance_id="missing")
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    bundle["site_settings"][-1]["value"] = "[]"
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.asyncio
+async def test_nimbus_restore_requires_a_compatible_cloud_policy(config_client):
+    client, _store, _audit = config_client
+    bundle = await _exported(client)
+    strategy = {"key": "model_router_strategy:chat", "value": "routewise"}
+    bundle["site_settings"].extend([strategy, nimbus_backup_setting()])
+    preview = "/admin/config/restore/preview"
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "strategy mismatch" in response.text
+
+    strategy["value"] = "fixed"
+    bundle["site_settings"].append(
+        {"key": "model_offload_route:chat", "value": '{"route_id": "cloud", "wait_seconds": 1}'}
+    )
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "offload route" in response.text
+
+
+@pytest.mark.asyncio
+async def test_nimbus_route_restore_requires_password_and_rechecks_bindings(
+    console_admin, monkeypatch
+):
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    row = nimbus_backup_setting()
+    op_store.list_settings = AsyncMock(return_value=[row])
+    op_store.set_setting = AsyncMock()
+    bundle = await _exported(client)
+    assert row in bundle["site_settings"]
+    bundle["site_settings"] = [
+        {"key": "model_router_strategy:chat", "value": "fixed"},
+        nimbus_backup_setting(weight=0.5),
+    ]
+    restore = "/admin/config/restore"
+    preview = await client.post(restore + "/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert f"site_settings:{row['key']}" in changes
+    bundle.update(confirm_security_changes=changes, password="wrong")
+    assert (await client.post(restore, headers=AUTH, json=bundle)).status_code == 400
+
+    real_restore_rows = app_config.restore_rows
+
+    async def concurrent_edit(*args, **kwargs):
+        row.update(nimbus_backup_setting(weight=0.25))
+        return await real_restore_rows(*args, **kwargs)
+
+    monkeypatch.setattr(app_config, "restore_rows", concurrent_edit)
+    bundle["password"] = ADMIN_PASSWORD
+    response = await client.post(restore, headers=AUTH, json=bundle)
+    assert response.status_code == 409, response.text
+    assert "Nimbus settings changed" in response.json()["detail"]
+    op_store.set_setting.assert_not_awaited()
 
 
 @pytest.mark.asyncio

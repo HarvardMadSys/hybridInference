@@ -2055,11 +2055,21 @@ async def _transact(
     raise AssertionError("unreachable")
 
 
-async def _validate_managed_targets(transaction: AppConfigStore, raw: str) -> None:
+async def _validate_managed_targets(
+    transaction: AppConfigStore,
+    target: Mapping[str, ConfigRow],
+    changed: Iterable[str],
+    updated_by: str,
+) -> None:
+    # A catalog destination may be a whole-value ${SETTING} reference. Check
+    # the proposed snapshot even when only the referenced URL has changed.
+    raw = _resolve(target, "MODEL_CATALOG", _document_entry("MODEL_CATALOG")) or ""
+    if not any(key == "MODEL_CATALOG" or "${" + key + "}" in raw for key in changed):
+        return
     from serving.config.nimbus_catalog import validate_catalog_write
 
     try:
-        await validate_catalog_write(transaction, raw)
+        await validate_catalog_write(transaction, raw, updated_by=updated_by, target=target)
     except ValueError as exc:
         raise ConfigUpdateError(422, str(exc)) from exc
 
@@ -2117,8 +2127,6 @@ async def update(
             if reason is not None:
                 raise ConfigUpdateError(409, reason)
             raw = _stored_form(entry, value)
-            if key == "MODEL_CATALOG":
-                await _validate_managed_targets(transaction, raw)
             # entry.secret already holds the stored flag; a write only adds one.
             marked = key in marking and not entry.secret and entry.origin != "static"
             secret = entry.secret or marked
@@ -2161,10 +2169,12 @@ async def update(
                 )
             flagged.append(key)
             changes.append(ConfigChange(key, True, marked_secret=True, flag_only=True))
-        damage = _damage(rows, {**rows, **{row.key: row for row in pending}}, list(values))
+        target = {**rows, **{row.key: row for row in pending}}
+        damage = _damage(rows, target, list(values))
         if damage is not None:
             raise ConfigUpdateError(400, damage.saving())
         if pending:
+            await _validate_managed_targets(transaction, target, values, updated_by)
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
@@ -2236,8 +2246,7 @@ async def delete(
             if damage is not None:
                 raise ConfigUpdateError(409, damage.resetting())
             new_raw = _resolve(remaining, key, entry)
-            if key == "MODEL_CATALOG" and new_raw:
-                await _validate_managed_targets(transaction, new_raw)
+            await _validate_managed_targets(transaction, remaining, [key], updated_by)
             # As for update: neither a secret row's value nor a document its
             # validator refuses (the stored one, or the environment's that the
             # reset puts back) reaches the audit log.

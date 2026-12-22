@@ -248,6 +248,10 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 
 ## Removing a model
 
+For a model with [managed Nimbus engines](routing.md#managing-nimbus-in-admin),
+stop each process in **Admin → Routing → Routes**, wait for **Stopped**
+and remove the local engines first.
+
 Delete the model's last route in **Admin → Routing**. The model leaves
 `MODEL_CATALOG`, stops serving at once, drops out of other processes at their
 next refresh and isn't registered at the next start. Admin asks you to confirm

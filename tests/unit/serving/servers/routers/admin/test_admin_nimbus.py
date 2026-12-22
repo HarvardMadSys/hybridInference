@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.config import app_config, nimbus_catalog, nimbus_instances
 from serving.nimbus_manager.contract import lease_path
 from serving.nimbus_manager.daemon import Manager
+from serving.schemas_admin import SaveNimbusModelRequest
 from serving.schemas_config import ConfigBackupPayload, ConfigBackupSiteSetting
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import config_backup, nimbus
@@ -35,7 +36,10 @@ async def test_admin_listing_and_reconciliation_over_uds(monkeypatch):
         monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
         monkeypatch.setenv("HF_TOKEN", "hf_test_nimbus")
         assert app_config.security_relevant("HF_TOKEN")
-        store = SimpleNamespace(get_setting=AsyncMock(return_value={"value": json.dumps(DOC)}))
+        row = {"value": json.dumps(DOC)}
+        store = SimpleNamespace(
+            get_setting=AsyncMock(side_effect=lambda key: row if key == KEY else None)
+        )
         monkeypatch.setattr(
             nimbus_catalog,
             "socket_models",
@@ -72,7 +76,7 @@ async def test_admin_listing_and_reconciliation_over_uds(monkeypatch):
                 item = response.json()["instances"][0]
                 assert item["state"] == "stopped"
                 assert item["models"] == ["model"]
-                store.get_setting.return_value = {"value": "invalid"}
+                row["value"] = "invalid"
                 await nimbus_instances.reconcile_manager(store)
                 assert manager.document["revision"] == 7
         finally:
@@ -126,3 +130,144 @@ async def test_public_network_requires_explicit_public_kv_even_on_restore(monkey
                 ConfigBackupPayload(site_settings=[row]), None, None
             )
         assert exc.value.status_code == 422
+
+
+MANAGED = {
+    "base_url": SPEC["engine_url"] + "/v1",
+    "provider_model_id": "sglang-local",
+    "spec": SPEC,
+}
+EXTERNAL = {
+    "base_url": "http://127.0.0.1:31000",
+    "provider_model_id": "sglang-external",
+    "admission_lease_socket": "/tmp/external-nimbus.sock",
+}
+
+
+def _request(engines, **changes):
+    return SaveNimbusModelRequest.model_validate(
+        {
+            "expected_epoch": "0",
+            "expected_revision": 7,
+            "strategy": "nimbus",
+            "remote_strategy": "fixed",
+            "cloud_ttft": {"fixed_ms": 150, "per_input_token_ms": 0.01},
+            "engines": engines,
+            **changes,
+        }
+    )
+
+
+EMPTY = nimbus_instances.decode_document(None)
+
+
+def test_managed_engine_identity_cannot_be_reused_or_reassigned():
+    model, doc = nimbus._model_change("m", _request([MANAGED]), {}, EMPTY)
+    (managed,) = model["engines"]
+    key = managed["instance_id"]
+    assert len(key) == 16 and managed["admission_lease_socket"] == lease_path(key)
+    assert set(doc["instances"]) == {key}
+    ext_model, ext_doc = nimbus._model_change("ext", _request([EXTERNAL]), {"m": model}, doc)
+    (external,) = ext_model["engines"]
+    assert external["instance_id"] is None
+    assert external["base_url"] == "http://127.0.0.1:31000/v1"
+    both = {"m": model, "ext": ext_model}
+    for owner, row in (
+        ("m", managed | {"route_id": None}),
+        ("m", managed | {"instance_id": None}),
+        ("m", managed | {"admission_lease_socket": "/tmp/other.sock"}),
+        ("m", managed | {"base_url": "http://127.0.0.1:2222"}),
+        ("m", managed | {"spec": SPEC | {"engine_url": "http://127.0.0.1:2222"}}),
+        ("ext", external | {"admission_lease_socket": "/tmp/different.sock"}),
+        ("ext", external | {"spec": SPEC}),
+    ):
+        with pytest.raises((ValueError, HTTPException)):
+            nimbus._model_change(owner, _request([row]), both, ext_doc)
+    with pytest.raises(HTTPException, match="Unknown or reassigned"):
+        nimbus._model_change("other", _request([managed]), both, ext_doc)
+
+
+def test_managed_edits_preserve_restart_generation_and_cloud_only_keeps_process():
+    model, before = nimbus._model_change("m", _request([MANAGED]), {}, EMPTY)
+    engine = model["engines"][0]
+    key = engine["instance_id"]
+    before["instances"][key]["restart_generation"] = 8
+    edit = engine | {"weight": 0.5, "spec": SPEC | {"policy": "lazy", "enabled": True}}
+    inactive, after = nimbus._model_change(
+        "m", _request([edit], strategy="fixed"), {"m": model}, before
+    )
+    assert not inactive["active"]
+    assert inactive["engines"][0]["weight"] == 0.5
+    assert after["instances"][key]["restart_generation"] == 8
+    assert after["instances"][key]["enabled"]
+    assert after["instances"][key]["policy"] == "lazy"
+    assert before["instances"][key]["policy"] == "certified_commit"
+    assert after["revision"] == before["revision"] + 1
+    empty, removed = nimbus._model_change(
+        "m", _request([], strategy="routewise", cloud_ttft=None), {"m": inactive}, after
+    )
+    assert not empty["active"] and not removed["instances"]
+
+
+def test_reject_multiple_local_engines_per_model():
+    with pytest.raises(ValueError):
+        _request([MANAGED, EXTERNAL])
+
+
+@pytest.mark.parametrize(
+    "request_data",
+    [
+        _request([MANAGED], cloud_ttft=None),
+        _request([EXTERNAL | {"admission_lease_socket": lease_path("gpu")}]),
+        _request([EXTERNAL | {"admission_lease_socket": None}]),
+        _request([MANAGED | {"spec": SPEC | {"engine_url": "http://localhost:30001"}}]),
+    ],
+)
+def test_reject_missing_ttft_duplicate_engines_or_mismatched_bindings(request_data):
+    with pytest.raises(ValueError):
+        nimbus._model_change("m", request_data, {}, EMPTY)
+
+
+async def test_inline_destination_confirmation_and_metadata_guard():
+    model, doc = nimbus._model_change("m", _request([MANAGED]), {}, EMPTY)
+    assert await nimbus._check_destinations(model, {}, doc, EMPTY)
+    assert not await nimbus._check_destinations(model, model, doc, doc)
+    (managed,) = model["engines"]
+    changed = model | {"engines": [managed | {"api_key_id": "new"}]}
+    assert await nimbus._check_destinations(changed, model, doc, doc)
+    ext_model, ext_doc = nimbus._model_change("ext", _request([EXTERNAL]), {}, EMPTY)
+    (external,) = ext_model["engines"]
+    bad = ext_model | {"engines": [external | {"base_url": "http://169.254.169.254/v1"}]}
+    with pytest.raises(HTTPException) as error:
+        await nimbus._check_destinations(bad, {}, ext_doc, EMPTY)
+    assert error.value.status_code == 422
+
+
+async def test_switching_away_from_nimbus_skips_dns_on_unchanged_dead_engine(monkeypatch):
+    dead_spec = SPEC | {"engine_url": "http://dead-gpu.internal:30000"}
+    dead_managed = MANAGED | {
+        "base_url": "http://dead-gpu.internal:30000",
+        "spec": dead_spec,
+    }
+    model, doc = nimbus._model_change("m", _request([dead_managed]), {}, EMPTY)
+
+    async def fail_dns(url: str) -> None:
+        raise HTTPException(422, f"DNS failed for {url}")
+
+    monkeypatch.setattr(nimbus, "_validate_base_url", fail_dns)
+    # New engine fails DNS check as expected.
+    with pytest.raises(HTTPException, match="DNS failed"):
+        await nimbus._check_destinations(model, {}, doc, EMPTY)
+    # Switching away to Fixed with unchanged engine skips live DNS so failover works.
+    inactive = model | {"active": False}
+    assert not await nimbus._check_destinations(inactive, model, doc, doc)
+    # Changing KV endpoint still revalidates DNS.
+    key = next(iter(doc["instances"]))
+    moved_kv = {
+        **doc,
+        "instances": {
+            key: doc["instances"][key] | {"kv_events_endpoint": "tcp://dead-gpu.internal:5558"}
+        },
+    }
+    with pytest.raises(HTTPException, match="DNS failed"):
+        await nimbus._check_destinations(model, model, moved_kv, doc)

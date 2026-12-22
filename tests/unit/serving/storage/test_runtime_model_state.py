@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from serving.config.app_config_store import CONFIG_WRITE_LOCK_SQL
+from serving.config.nimbus_routes import SETTING_KEY
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
@@ -44,6 +46,11 @@ class _RecordingConnection:
     def transaction(self) -> _RecordingTransaction:
         return _RecordingTransaction(self)
 
+    async def fetchrow(self, sql: str, key: str) -> None:
+        assert self.transaction_active
+        assert self.calls == [(CONFIG_WRITE_LOCK_SQL, ())]
+        assert "site_settings" in sql and key == SETTING_KEY
+
     async def execute(self, sql: str, *params: object) -> str:
         assert self.transaction_active
         self.calls.append((sql, params))
@@ -70,7 +77,7 @@ async def test_postgres_returns_false_when_runtime_candidate_did_not_exist():
     deleted = await store.delete_runtime_model_state("missing-model", ())
 
     assert deleted is False
-    assert len(connection.calls) == 9
+    assert len([sql for sql, _ in connection.calls if sql.startswith("DELETE")]) == 9
     assert connection.calls[-1][1] == ([],)
 
 

@@ -448,14 +448,6 @@ export function duplicateModel(model: JsonObject, taken: readonly string[]): Jso
   return withKey(withKey(copy, 'id', id), 'aliases', undefined);
 }
 
-export function isManagedSocket(socket: string, runtimeDir?: string): boolean {
-  // Until the server supplies its directory, keep potential bindings read-only.
-  const suffix = /\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\/lease\.sock$/.exec(socket);
-  return (
-    !!suffix && (!runtimeDir || socket.slice(0, suffix.index) === runtimeDir.replace(/\/+$/, ''))
-  );
-}
-
 export function validLeaseSocket(path: string): boolean {
   return (
     path.startsWith('/') &&

@@ -2,8 +2,6 @@
 
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { useQuery } from '@tanstack/react-query';
-import { nimbusInstancesQuery } from '@/lib/api/nimbus';
 
 import {
   BUTTON_DANGER,
@@ -41,7 +39,6 @@ import {
   catalogWithModels,
   duplicateModel,
   effectiveRouter,
-  isManagedSocket,
   listAt,
   modelProblems,
   namedInRefusal,
@@ -884,11 +881,6 @@ function RoutesSection({
 }) {
   const routes = routesOf(model);
   const provider = stringAt(model, 'provider');
-  const nimbus = useQuery({
-    ...nimbusInstancesQuery,
-    enabled: routes?.some((route) => route.admission === 'nimbus') ?? false,
-  });
-  const instances = nimbus.data?.instances ?? [];
 
   if (routes === null) {
     // A shorthand model: its one endpoint is on the model itself.
@@ -969,18 +961,6 @@ function RoutesSection({
           const set = (key: string, value: JsonValue | undefined) =>
             setRoute(index, withKey(route, key, value));
           const others = otherRouteKeys(route);
-          const socket = stringAt(route, 'admission_lease_socket');
-          const binding = instances.find((instance) => instance.lease_socket === socket);
-          const managed =
-            route.admission === 'nimbus' &&
-            (!!binding || isManagedSocket(socket, nimbus.data?.runtime_dir));
-          const setSocket = (path: string) => {
-            const instance = instances.find((item) => item.lease_socket === path);
-            const next = withKey(route, 'admission_lease_socket', path || undefined);
-            // Save a managed binding as one edit, including the engine the lease covers.
-            if (instance) next.base_url = `${instance.engine_url}/v1`;
-            setRoute(index, next);
-          };
           return (
             <li key={index} className="rounded-md border border-gray-200 bg-gray-50/60 p-3">
               <div className="mb-2 flex flex-wrap items-center gap-2">
@@ -1017,7 +997,6 @@ function RoutesSection({
                     label="Base URL"
                     mono
                     value={stringAt(route, 'base_url')}
-                    readOnly={managed}
                     placeholder="https://api.example.com/v1"
                     onChange={(value) => set('base_url', value === '' ? undefined : value)}
                   />
@@ -1081,59 +1060,17 @@ function RoutesSection({
                   }}
                 />
                 {route.admission === 'nimbus' ? (
-                  <>
-                    <div>
-                      <label className={LABEL} htmlFor={`${rid}-instance`}>
-                        Managed instance
-                      </label>
-                      <Select
-                        id={`${rid}-instance`}
-                        value={managed ? socket : ''}
-                        onValueChange={setSocket}
-                        className="w-full"
-                        options={[
-                          { value: '', label: 'External socket' },
-                          ...(managed && !binding
-                            ? [
-                                {
-                                  value: socket,
-                                  label: nimbus.isLoading ? 'Loading…' : 'Instance unavailable',
-                                  disabled: true,
-                                },
-                              ]
-                            : []),
-                          ...instances.map((item) => ({
-                            value: item.lease_socket,
-                            label: item.label || item.instance_id,
-                            description: `${item.instance_id} · ${item.engine_url}`,
-                          })),
-                        ]}
-                      />
-                      {nimbus.isError ? (
-                        <p className={HINT}>Could not load managed instances.</p>
-                      ) : null}
-                    </div>
-                    <div className="lg:col-span-2">
-                      <TextInput
-                        id={`${rid}-admission_lease_socket`}
-                        label="Lease socket"
-                        required
-                        mono
-                        readOnly={managed}
-                        value={socket}
-                        invalid={!validLeaseSocket(socket)}
-                        placeholder="/run/external/lease.sock"
-                        hint={
-                          managed
-                            ? binding
-                              ? 'The instance sets both Base URL and Lease socket.'
-                              : 'Choose External socket to replace this binding.'
-                            : 'Use the Nimbus socket for the SGLang engine at Base URL.'
-                        }
-                        onChange={setSocket}
-                      />
-                    </div>
-                  </>
+                  <TextInput
+                    id={`${rid}-admission_lease_socket`}
+                    label="Lease socket"
+                    required
+                    mono
+                    value={stringAt(route, 'admission_lease_socket')}
+                    invalid={!validLeaseSocket(stringAt(route, 'admission_lease_socket'))}
+                    placeholder="/run/nimbus/lease.sock"
+                    hint="Use the Nimbus socket for the SGLang engine at Base URL."
+                    onChange={(value) => set('admission_lease_socket', value || undefined)}
+                  />
                 ) : null}
               </div>
               <div className="mt-2.5">
@@ -1233,7 +1170,6 @@ function TextInput({
   mono = false,
   required = false,
   invalid = false,
-  readOnly = false,
   list,
 }: {
   id: string;
@@ -1245,7 +1181,6 @@ function TextInput({
   mono?: boolean;
   required?: boolean;
   invalid?: boolean;
-  readOnly?: boolean;
   list?: string;
 }) {
   return (
@@ -1259,7 +1194,6 @@ function TextInput({
         type="text"
         value={value}
         list={list}
-        readOnly={readOnly}
         placeholder={placeholder}
         spellCheck={false}
         autoComplete="off"

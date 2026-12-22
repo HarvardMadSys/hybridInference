@@ -14,8 +14,9 @@ from ``routing.yaml``'s ``default_router`` field) is used.
 from __future__ import annotations
 
 import inspect
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from routing.protocols import RouteTableRefreshable
 from routing.routers import ManagedRouter
@@ -23,7 +24,10 @@ from routing.strategies import build_router, validate_router_config
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from routing.dependencies import RouterBuildDependencies
+    from routing.nimbus import NimbusRouter
     from routing.protocols import RouterProtocol
     from routing.routers import FixedRouter
 
@@ -129,6 +133,7 @@ class ModelRouterRegistry:
         self._cache: dict[str, RouterProtocol] = {}
         self._alias_to_model = dict(alias_to_model or {})
         self._router_overrides: dict[str, str] = {}
+        self._nimbus_overrides: dict[str, dict[str, Any]] = {}
         self._router_revisions: dict[str, int] = {}
         self._registry_identity = object()
         self._dependencies = dependencies
@@ -266,18 +271,41 @@ class ModelRouterRegistry:
         configured_name = str(cfg.get("router") or self._default)
         override_name = self._router_overrides.get(canonical_model_id)
         name = override_name or configured_name
+        if name == "nimbus" and canonical_model_id in self._nimbus_overrides:
+            return name, self._nimbus_overrides[canonical_model_id]
         # Router params belong to the configured router. When an admin
         # temporarily switches strategies, do not pass fixed-only params into
         # RouteWise or vice versa.
         params = (cfg.get("router_params") or {}) if name == configured_name else {}
         return str(name), dict(params)
 
-    def validate_router_strategy(self, model_id: str, strategy: str) -> None:
+    def get_nimbus_params(self, model_id: str) -> dict[str, Any] | None:
+        """Return the active Nimbus override or the catalog defaults, including nulls."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        if canonical_model_id in self._nimbus_overrides:
+            return deepcopy(self._nimbus_overrides[canonical_model_id])
+        return self.get_catalog_nimbus_params(model_id)
+
+    def get_catalog_nimbus_params(self, model_id: str) -> dict[str, Any] | None:
+        """Return validated Nimbus catalog defaults regardless of the active strategy."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
+        if (cfg.get("router") or self._default) != "nimbus":
+            return None
+        return validate_router_config(
+            "nimbus", cfg.get("router_params"), dependencies=self._dependencies
+        ).model_dump()
+
+    def validate_router_strategy(
+        self, model_id: str, strategy: str, *, nimbus_params: dict[str, Any] | None = None
+    ) -> None:
         """Validate ``strategy`` for ``model_id`` without constructing it."""
         canonical_model_id = self.canonical_model_id(model_id)
         cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
         configured_name = str(cfg.get("router") or self._default)
         params = (cfg.get("router_params") or {}) if strategy == configured_name else {}
+        if strategy == "nimbus":
+            params = self.get_nimbus_params(model_id) if nimbus_params is None else nimbus_params
         validate_router_config(strategy, params, dependencies=self._dependencies)
 
     def clear_router_override(self, model_id: str) -> None:
@@ -290,6 +318,7 @@ class ModelRouterRegistry:
         """
         canonical_model_id = self.canonical_model_id(model_id)
         self._router_overrides.pop(canonical_model_id, None)
+        self._nimbus_overrides.pop(canonical_model_id, None)
         self._invalidate_router_cache(canonical_model_id)
         self._bump_router_revision(canonical_model_id)
 
@@ -297,10 +326,13 @@ class ModelRouterRegistry:
         self,
         model_id: str,
         strategy: str | None,
+        *,
+        nimbus_params: dict[str, Any] | None = None,
     ) -> RouterStrategyChange:
         """Build a candidate router without changing the active registry state.
 
-        Passing ``None`` or the configured strategy removes the runtime override.
+        Passing ``None`` restores the catalog, including its original parameters.
+        Selecting Nimbus without parameters keeps any active Nimbus override.
         The returned frozen token can be committed only while the canonical
         model's override revision and previous override still match.
         """
@@ -313,14 +345,26 @@ class ModelRouterRegistry:
         previous_router = self.get_router(canonical_model_id)
         previous_strategy = self.get_router_name(canonical_model_id)
 
-        if effective_strategy == previous_strategy:
+        params = (
+            (cfg.get("router_params") or {}) if effective_strategy == configured_strategy else {}
+        )
+        unchanged = effective_strategy == previous_strategy
+        if effective_strategy == "nimbus":
+            catalog_params = self.get_catalog_nimbus_params(model_id)
+            if strategy is None:
+                params = catalog_params
+            elif nimbus_params is None:
+                params = self._nimbus_overrides.get(canonical_model_id, catalog_params)
+            else:
+                params = nimbus_params
+            validated = validate_router_config("nimbus", params, dependencies=self._dependencies)
+            params = validated.model_dump()
+            unchanged = unchanged and cast("NimbusRouter", previous_router).params == validated
+            target_override = None if params == catalog_params else "nimbus"
+
+        if unchanged:
             router = previous_router
         else:
-            params = (
-                (cfg.get("router_params") or {})
-                if effective_strategy == configured_strategy
-                else {}
-            )
             router = self._build_router_for_spec(
                 canonical_model_id=canonical_model_id,
                 requested_model_id=model_id,
@@ -342,8 +386,10 @@ class ModelRouterRegistry:
     def commit_router_strategy_change(
         self,
         change: RouterStrategyChange,
+        *,
+        before_publish: Callable[[], None] | None = None,
     ) -> RouterProtocol:
-        """Atomically publish a prepared router change or reject a stale token."""
+        """Publish a validated change after its synchronous route-table swap succeeds."""
         if change._registry_identity is not self._registry_identity:
             raise ValueError("router strategy change belongs to a different registry")
 
@@ -355,10 +401,19 @@ class ModelRouterRegistry:
                 f"router strategy change is stale for model {canonical_model_id!r}"
             )
 
+        if before_publish is not None:
+            before_publish()
+
         if change.target_override is None:
             self._router_overrides.pop(canonical_model_id, None)
         else:
             self._router_overrides[canonical_model_id] = change.target_override
+        if change.target_override == "nimbus":
+            self._nimbus_overrides[canonical_model_id] = cast(
+                "NimbusRouter", change.router
+            ).params.model_dump()
+        else:
+            self._nimbus_overrides.pop(canonical_model_id, None)
         self._invalidate_router_cache(canonical_model_id)
         self._cache[canonical_model_id] = change.router
         self._bump_router_revision(canonical_model_id)
@@ -373,7 +428,7 @@ class ModelRouterRegistry:
         for canonical_model_id, strategy in self._router_overrides.items():
             cfg = self._configs.get(canonical_model_id, {})
             configured_strategy = str(cfg.get("router") or self._default)
-            if strategy == configured_strategy:
+            if strategy == configured_strategy and canonical_model_id not in self._nimbus_overrides:
                 continue
             if self._cache.get(canonical_model_id) is not router:
                 continue
@@ -433,6 +488,8 @@ class ModelRouterRegistry:
     def nimbus_uses_routewise(self, model_id: str) -> bool:
         """Return whether Nimbus uses RouteWise, even during a strategy override."""
         canonical_model_id = self.canonical_model_id(model_id)
+        if canonical_model_id in self._nimbus_overrides:
+            return self._nimbus_overrides[canonical_model_id]["routewise"] is not None
         cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
         if str(cfg.get("router") or self._default) == "nimbus":
             params = cfg.get("router_params")
@@ -440,18 +497,23 @@ class ModelRouterRegistry:
         return bool(getattr(self._cache.get(canonical_model_id), "uses_cloud_routewise", False))
 
     def get_configured_routewise_params(self, model_id: str) -> dict[str, Any]:
-        """Return the canonical model's catalog RouteWise settings without building a router."""
+        """Return the model's active Nimbus cloud or catalog RouteWise defaults."""
         canonical_model_id = self.canonical_model_id(model_id)
         if not self.has_model(canonical_model_id):
             raise KeyError(f"unknown model: {model_id}")
         cfg = self._configs.get(canonical_model_id, self._configs.get(model_id, {}))
         configured_strategy = str(cfg.get("router") or self._default)
         params = cfg.get("router_params") or {}
-        if configured_strategy == "nimbus":
+        # A fixed cloud pool does not erase the RouteWise defaults needed to
+        # prepare a future RouteWise router before publishing the change.
+        override = self._nimbus_overrides.get(canonical_model_id, {}).get("routewise")
+        if override is not None:
+            params = override
+        elif configured_strategy == "nimbus":
             params = params.get("routewise")
-            if params is None:
-                return {}
         elif configured_strategy != "routewise":
+            return {}
+        if params is None:
             return {}
         validated = validate_router_config(
             "routewise",

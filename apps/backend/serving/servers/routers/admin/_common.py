@@ -282,3 +282,10 @@ def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
         (adapter, float(weight), endpoint_id_for_adapter(adapter))
         for adapter, weight in route.adapters
     ]
+
+
+def nimbus_engine(adapter: Any) -> dict | None:
+    """Return the runtime binding for an adapter owned by the Nimbus model editor."""
+    metadata = getattr(adapter.config, "route_metadata", None) or {}
+    engine = metadata.get("nimbus_engine")
+    return engine if isinstance(engine, dict) else None

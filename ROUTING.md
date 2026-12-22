@@ -96,12 +96,14 @@ With `router: nimbus`, the gateway requests a lease over a Unix socket.
 If Nimbus admits the request, the gateway streams directly from SGLang.
 A decline sends the request to the model's cloud routes.
 
-### 1. Start Nimbus on the gateway host
+For live changes, open **Admin → Routing → Routes**, select a model with a
+working cloud route and choose **Nimbus** under **Routing policy**. Add a
+local engine, enter the cloud timing estimates and save the policy. See
+[Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin)
+for managed processes and external sockets. The steps below cover a static
+catalog configuration.
 
-To start, stop and tune Nimbus in **Admin → Routing → Nimbus**, follow
-[Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin).
-In step 2, select the managed instance in the model editor to fill in the
-engine URL and socket.
+### 1. Start Nimbus on the gateway host
 
 The example below uses an **external socket**. To run Nimbus yourself,
 install `llm-nimbus[server]==0.3.0` in the server environment. Use the

@@ -54,6 +54,20 @@ has the current design.
   the model's cloud routes for `quota` and `concurrency` accounting, hedging,
   probes and per-model RouteWise settings.
 
+### Live Nimbus routes
+
+A model edited in **Routing → Routes** keeps its cloud policy in
+`model_router_strategy:<id>` as `fixed` or `routewise`. The gateway stores
+local routes and cloud timing settings separately in `nimbus_model_routes`,
+and process settings in `nimbus_managed_instances`. A binding change updates
+the settings and the affected model's routing revision in one transaction.
+
+Only workers that understand the local routes attach a `NimbusLeaseGate`.
+Older workers read the cloud policy and cloud candidates during a rollout.
+Keep local destinations out of `provider_route_candidates`. An older worker
+can ignore unfamiliar capability fields and send requests directly to a
+candidate without asking Nimbus.
+
 ### Leaves, pools, and dispatch instructions
 
 A router records its choice in an `EndpointBinding` (endpoint id, model, pool,

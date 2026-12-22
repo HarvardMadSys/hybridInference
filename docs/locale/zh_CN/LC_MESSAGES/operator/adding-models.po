@@ -608,6 +608,10 @@ msgstr "把启动命令、引擎版本、测试结果和日期写进 pull reques
 msgid "Removing a model"
 msgstr "移除模型"
 
+#: ../operator/adding-models.md:251
+msgid "For a model with [managed Nimbus engines](routing.md#managing-nimbus-in-admin), stop each process in **Admin → Routing → Routes**, wait for **Stopped** and remove the local engines first."
+msgstr "若模型使用[托管的 Nimbus 引擎](routing.md#managing-nimbus-in-admin)，请在 **Admin → Routing → Routes** 中逐一停止进程，等待状态变为 **Stopped**，再移除本地引擎。"
+
 #: ../operator/adding-models.md:250
 msgid ""
 "Delete the model's last route in **Admin → Routing**. The model leaves "

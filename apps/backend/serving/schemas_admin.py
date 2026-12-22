@@ -2708,12 +2708,10 @@ class PutLabMachineRequest(BaseModel):
         return validate_lab_machine_status_url(value)
 
 
-class SaveNimbusInstanceRequest(BaseModel):
-    """A full replacement guarded by the version the administrator edited."""
+class NimbusInstanceSpec(BaseModel):
+    """Launch settings for one managed SGLang admission process."""
 
     model_config = ConfigDict(extra="forbid")
-    expected_epoch: str
-    expected_revision: StrictInt
     enabled: StrictBool = False
     label: str = ""
     engine_url: str
@@ -2721,13 +2719,43 @@ class SaveNimbusInstanceRequest(BaseModel):
     policy: str = "certified_commit"
     base_profile_json: str
     slo_override: dict[str, Any] | None = None
+
+
+class SaveNimbusInstanceRequest(NimbusInstanceSpec):
+    """Update a catalog-bound process without moving its engine."""
+
+    expected_epoch: str
+    expected_revision: StrictInt
     password: str | None = Field(default=None, exclude=True, repr=False)
 
 
-class CreateNimbusInstanceRequest(SaveNimbusInstanceRequest):
-    """Only creation accepts an instance id in the body."""
+class NimbusEngineInput(BaseModel):
+    """A local route and, when creating or editing a managed process, its settings."""
 
-    instance_id: str
+    model_config = ConfigDict(extra="forbid")
+    route_id: str | None = None
+    instance_id: str | None = None
+    base_url: str
+    admission_lease_socket: str | None = None
+    provider_model_id: str = Field(min_length=1, max_length=512)
+    api_key_id: str | None = Field(default=None, min_length=1, max_length=128)
+    weight: float = Field(default=1, ge=0, strict=True, allow_inf_nan=False)
+    disabled: StrictBool = False
+    spec: NimbusInstanceSpec | None = None
+
+
+class SaveNimbusModelRequest(BaseModel):
+    """Replace one model's local routes and remote admission settings together."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_epoch: str
+    expected_revision: StrictInt
+    strategy: Literal["fixed", "routewise", "nimbus"]
+    remote_strategy: Literal["fixed", "routewise"]
+    cloud_ttft: dict[str, Any] | None = None
+    cloud_max_input_tokens: StrictInt | None = Field(default=None, ge=1)
+    engines: list[NimbusEngineInput] = Field(max_length=1)
+    password: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class RouteWeightItem(BaseModel):

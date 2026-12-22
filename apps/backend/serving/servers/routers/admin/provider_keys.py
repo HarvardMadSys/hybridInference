@@ -13,7 +13,7 @@ from serving.admin.provider_key_probe import (
     probe_provider_key_with_existing_route,
 )
 from serving.audit import AuditActor, AuditTarget
-from serving.config import app_config
+from serving.config import app_config, nimbus_routes
 from serving.config.settings import ROLE_RANK
 from serving.schemas_admin import (
     AddProviderApiKeyRequest,
@@ -1473,7 +1473,10 @@ async def delete_provider_key(
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
 
-    deleted = await op_store.delete_provider_key(key_id)
+    try:
+        deleted = await op_store.delete_provider_key(key_id)
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not deleted:
         raise HTTPException(404, f"Provider key {key_id!r} not found")
 

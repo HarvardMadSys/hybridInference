@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from serving.config import app_config, documents
+from serving.adapters.upstream_limiter import resolve_deployment_type
+from serving.config import app_config, documents, nimbus_routes
 from serving.nimbus_manager.contract import lease_path, managed_id
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
-    from serving.config.app_config_store import AppConfigStore
+    from serving.config.app_config_store import AppConfigStore, ConfigRow
 
 
 def _routes(catalog: dict) -> Iterator[tuple[dict, dict]]:
@@ -65,8 +67,10 @@ def validate_bindings(
     catalog: dict, document: dict, overrides: dict[tuple[str, str], str] | None = None
 ) -> None:
     """Validate references against the same snapshot as the catalog write."""
-    seen = set()
+    seen, owners = set(), {}
     for model_id, route_id, key, route in _bindings(catalog):
+        if owners.setdefault(key, model_id) != model_id:
+            raise ValueError("Managed Nimbus instances cannot be shared between models")
         if route["admission_lease_socket"] != lease_path(key):
             raise ValueError("Use the canonical managed Nimbus lease socket path")
         if (model_id, route_id) in seen:
@@ -81,23 +85,65 @@ def validate_bindings(
             )
 
 
-async def validate_catalog_write(tx: AppConfigStore, raw: str) -> None:
-    """The app-config transaction serializes this check with instance edits."""
-    catalog = documents.parse(raw)
-    models = {model_id for model_id, *_ in _bindings(catalog)}
-    if not models:
-        return
+async def validate_catalog_write(
+    tx: AppConfigStore,
+    raw: str,
+    *,
+    updated_by: str | None = None,
+    target: Mapping[str, ConfigRow] | None = None,
+) -> None:
+    """Guard both generations of bindings, including reset to an empty catalog."""
     from serving.config.nimbus_instances import SETTING_KEY, decode_document
 
+    catalog = documents.parse(raw)
+    runtime = nimbus_routes.decode(await tx.fetch_setting(nimbus_routes.SETTING_KEY))
+    value = await tx.fetch_setting(SETTING_KEY)
+    bindings = list(_bindings(catalog))
+    if not runtime and not value and not bindings:
+        return
+    old = await _catalog(tx)
+    if runtime:
+        old_ids = {model["id"] for model in old.get("models") or []}
+        new_models = {model["id"]: model for model in catalog.get("models") or []}
+        if (old_ids ^ new_models.keys()) & runtime.keys() or any(
+            (new_models[mid].get("model_type") or "chat") != "chat"
+            for mid in new_models.keys() & runtime.keys()
+        ):
+            raise ValueError("Remove the Nimbus bindings before deleting or renaming the model")
+    document = decode_document(value)
+    await _validate_destinations(tx, catalog, runtime, document, target)
+
+    previous = {(model, key) for model, _, key, _ in _bindings(old)}
+    current = {(model, key) for model, _, key, _ in bindings}
+    unlinked = {key for _, key in previous - current}
+    if unlinked & {key for _, key in current}:
+        raise ValueError("Cannot reassign a managed Nimbus instance to a different model")
+    if not unlinked:
+        return
+    # Legacy catalog-only bindings lose their controls when their route goes
+    # away. Remove the stopped process specification in this transaction too.
+    from serving.servers.routers.admin.nimbus import require_stopped
+
+    if unlinked - document["instances"].keys():
+        raise ValueError("Unknown managed Nimbus instance")
+    try:
+        await require_stopped(document, unlinked)
+    except HTTPException as exc:
+        raise app_config.ConfigUpdateError(exc.status_code, exc.detail) from exc
+    for key in unlinked:
+        del document["instances"][key]
+    document["revision"] += 1
     async with tx.connection() as conn:
-        value = await conn.fetchval("SELECT value FROM site_settings WHERE key = $1", SETTING_KEY)
-        rows = await conn.fetch(
-            "SELECT model_id, route_id, base_url FROM provider_route_configs "
-            "WHERE model_id = ANY($1::text[])",
-            sorted(models),
+        result = await conn.execute(
+            "UPDATE site_settings SET value=$3, updated_at=NOW(), updated_by=$4 "
+            "WHERE key=$1 AND value=$2",
+            SETTING_KEY,
+            value,
+            json.dumps(document, allow_nan=False),
+            updated_by,
         )
-    overrides = {(r["model_id"], r["route_id"]): r["base_url"] for r in rows}
-    validate_bindings(catalog, decode_document(value), overrides)
+        if result != "UPDATE 1":
+            raise app_config.ConfigUpdateError(409, "Nimbus instances changed. Reload first.")
 
 
 async def _catalog(tx: AppConfigStore) -> dict[str, Any]:
@@ -136,20 +182,203 @@ async def validate_instance_change(tx: AppConfigStore, before: dict, after: dict
         raise HTTPException(422, str(exc)) from exc
 
 
+async def _managed_route(
+    tx: AppConfigStore, model_id: str, route_id: str
+) -> tuple[str, str] | None:
+    for model, route, key, spec in _bindings(await _catalog(tx)):
+        if (model, route) == (model_id, route_id):
+            if not spec.get("base_url"):
+                raise ValueError("Missing managed Nimbus destination")
+            return key, spec["base_url"].rstrip("/")
+    return None
+
+
+async def matches_managed_override(
+    tx: AppConfigStore, model_id: str, route_id: str, base_url: str, instance_id: str
+) -> bool:
+    """Allow the storage writer to preserve an existing catalog lease only."""
+    try:
+        return await _managed_route(tx, model_id, route_id) == (instance_id, base_url.rstrip("/"))
+    except ValueError:
+        return False
+
+
 async def validate_override(
     tx: AppConfigStore, model_id: str, route_id: str, base_url: str, instance_id: str | None
 ) -> None:
     """A worker still serving its boot catalog cannot overwrite a new binding."""
     try:
-        catalog = await _catalog(tx)
+        entry = await _managed_route(tx, model_id, route_id)
+        runtime = nimbus_routes.decode(await tx.fetch_setting(nimbus_routes.SETTING_KEY))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    for model, route, key, spec in _bindings(catalog):
-        if (model, route) == (model_id, route_id):
-            if (not instance_id or key == instance_id) and (
-                base_url.rstrip("/") == spec["base_url"].rstrip("/")
-            ):
-                return
-            raise HTTPException(409, "Managed Nimbus route changed. Reload the catalog first.")
+    if runtime and nimbus_routes.address(base_url) in nimbus_routes.engine_addresses(runtime):
+        raise HTTPException(409, "Cannot bypass a runtime Nimbus lease")
+    if entry is not None:
+        key, url = entry
+        if (not instance_id or key == instance_id) and base_url.rstrip("/") == url:
+            return
+        raise HTTPException(409, "Managed Nimbus route changed. Reload the catalog first.")
     if instance_id:
         raise HTTPException(409, "Managed Nimbus route was unlinked. Reload the catalog first.")
+
+
+async def static_owners(
+    tx: AppConfigStore, model_ids: set[str], instance_ids: set[str]
+) -> tuple[set[str], set[tuple[str, str]]]:
+    """Identify catalog models and legacy bindings retained across a restore."""
+    catalog = await _catalog(tx)
+    models = {model["id"] for model in catalog.get("models") or []}
+    owners = {(model, key) for model, _, key, _ in _bindings(catalog) if key in instance_ids}
+    return models & model_ids, owners
+
+
+async def _validate_keys(conn: Any, ids: set[str]) -> None:
+    from serving.adapters import dynamic_keys
+
+    if not ids:
+        return
+    rows = await conn.fetch(
+        "SELECT id FROM provider_api_keys WHERE provider='sglang' AND id=ANY($1::text[])",
+        sorted(ids),
+    )
+    known = {row["id"] for row in rows}
+    known.update(dynamic_keys.env_key_id(key) for key in dynamic_keys.env_key_candidates("sglang"))
+    if not ids <= known:
+        raise ValueError("Nimbus engine references an unknown SGLang API key")
+
+
+async def _validate_destinations(
+    tx: AppConfigStore,
+    catalog: dict,
+    models: dict,
+    document: dict,
+    target: Mapping[str, ConfigRow] | None = None,
+) -> None:
+    """Check both old-worker route sources on the same snapshot as the write."""
+    from serving.config.app_config_registry import static_entry
+    from serving.config.settings import VALID_ROLES
+    from serving.servers.registry import _template_var
+
+    engines = [e for data in models.values() for e in data["engines"]]
+    routes = {e["route_id"] for e in engines}
+    sockets = {e["admission_lease_socket"] for e in engines}
+    addresses = nimbus_routes.engine_addresses(models)
+    managed = {
+        nimbus_routes.address(spec["engine_url"]): lease_path(key)
+        for key, spec in document["instances"].items()
+    }
+    static = {model["id"]: model for model in catalog.get("models") or []}
+    cloud, declared = set(), set()
+
+    def check_route(route_id, base_url, socket=None):
+        address = nimbus_routes.address(base_url) if base_url else None
+        if address in managed and managed[address] != socket:
+            raise ValueError("Cannot bypass a managed Nimbus lease")
+        if route_id in routes or socket in sockets or address in addresses:
+            raise ValueError("A runtime Nimbus engine conflicts with an existing route or override")
+
+    for model_id, model in static.items():
+        if any(alias in models for alias in model.get("aliases") or []):
+            raise ValueError("Nimbus bindings require the canonical model ID")
+        for route in model.get("route") or [{}]:
+            url = route.get("base_url") or model.get("base_url")
+            if (ref := _template_var(url)) is not None:
+                if target is None:
+                    target = await tx.fetch_all()
+                url = app_config._resolve(target, ref, static_entry(ref))
+            metadata = dict(model.get("route_metadata") or {})
+            metadata.update(route.get("route_metadata") or {})
+            leased = route.get("admission") == "nimbus"
+            socket = route.get("admission_lease_socket") if leased else None
+            check_route(metadata.get("route_id"), url, socket)
+            if leased:
+                declared.add(model_id)
+            elif (
+                resolve_deployment_type(
+                    route.get("deployment_type") or model.get("deployment_type"), url
+                )
+                == "provider_api"
+            ):
+                cloud.add(model_id)
+
+    async with tx.connection() as conn:
+        rows = await conn.fetch(
+            """SELECT model_id, route_id, base_url, deployment_type, TRUE AS candidate
+                 FROM provider_route_candidates
+               UNION ALL
+               SELECT model_id, route_id, base_url, deployment_type, FALSE AS candidate
+                 FROM provider_route_configs"""
+        )
+        overrides = {
+            (row["model_id"], row["route_id"]): row["base_url"]
+            for row in rows
+            if not row["candidate"]
+        }
+        validate_bindings(catalog, document, overrides)
+        # An exact override of a legacy admission route retains its lease.
+        # Runtime candidates, by contrast, have no lease in an old worker.
+        legacy = {(m, r): lease_path(key) for m, r, key, _ in _bindings(catalog)}
+        for row in rows:
+            socket = None if row["candidate"] else legacy.get((row["model_id"], row["route_id"]))
+            check_route(row["route_id"], row["base_url"], socket)
+            if (
+                row["candidate"]
+                and resolve_deployment_type(row["deployment_type"], row["base_url"])
+                == "provider_api"
+            ):
+                cloud.add(row["model_id"])
+        if not models:
+            return
+        await _validate_keys(conn, {e["api_key_id"] for e in engines if e["api_key_id"]})
+        keys = [
+            prefix + model_id
+            for model_id in models
+            for prefix in ("model_required_role:", "model_router_strategy:", "offload_route:")
+        ]
+        settings = {
+            row["key"]: row["value"]
+            for row in await conn.fetch(
+                "SELECT key, value FROM site_settings WHERE key=ANY($1::text[])", keys
+            )
+        }
+    for model_id, data in models.items():
+        strategy = settings.get(f"model_router_strategy:{model_id}")
+        if model_id not in static and (
+            settings.get(f"model_required_role:{model_id}") not in VALID_ROLES
+            or strategy not in ("fixed", "routewise")
+        ):
+            raise ValueError("Remove the Nimbus bindings before deleting or renaming the model")
+        if strategy not in (None, "fixed", "routewise"):
+            raise ValueError("A runtime Nimbus model needs a compatible cloud strategy")
+        if data["active"] and f"offload_route:{model_id}" in settings:
+            raise ValueError("Clear the offload route before enabling Nimbus")
+        if model_id not in cloud:
+            raise ValueError("Nimbus requires a cloud route beside the local engines")
+        if model_id in declared and data["engines"]:
+            raise ValueError("Nimbus supports at most one local engine per model")
+        if (
+            data["active"]
+            and model_id not in declared
+            and not any(not e["disabled"] and e["weight"] > 0 for e in data["engines"])
+        ):
+            raise ValueError("Nimbus requires at least one enabled local engine")
+
+
+async def validate_runtime_write(
+    tx: AppConfigStore, models: dict, document: dict, *, require_bound: bool = False
+) -> None:
+    """Check model and process documents before committing an edit or restore."""
+    try:
+        nimbus_routes.validate_bindings(models, document)
+        if not models and not (require_bound and document["instances"]):
+            return
+        catalog = await _catalog(tx)
+        if require_bound:
+            bound = {key for _, _, key, _ in _bindings(catalog)}
+            bound.update(e["instance_id"] for data in models.values() for e in data["engines"])
+            if document["instances"].keys() - bound:
+                raise ValueError("Cannot restore an unbound managed Nimbus instance")
+        await _validate_destinations(tx, catalog, models, document)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc

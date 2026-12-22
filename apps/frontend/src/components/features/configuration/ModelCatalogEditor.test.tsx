@@ -2,33 +2,13 @@
 import '@testing-library/jest-dom/vitest';
 import { useState } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { QueryProvider } from '@/components/providers/QueryProvider';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ConfigEntry } from '@/lib/api/config';
-import { nimbusInstancesQuery } from '@/lib/api/nimbus';
 import { chooseValue, openOptions } from '@/test-utils/select';
 
 import { ConfigEntryField } from './ConfigEntryField';
 import { buildPatch, type ConfigDraft } from './configDrafts';
-
-vi.mock('@/lib/api/nimbus', () => ({
-  nimbusInstancesQuery: {
-    queryKey: ['nimbus'],
-    retry: false,
-    queryFn: vi.fn(async () => ({
-      runtime_dir: '/srv/nimbus+run',
-      instances: [
-        {
-          instance_id: 'gpu-a',
-          label: 'GPU A',
-          engine_url: 'http://gpu-a:30000',
-          lease_socket: '/srv/nimbus+run/gpu-a/lease.sock',
-        },
-      ],
-    })),
-  },
-}));
 
 const CATALOG = {
   models: [
@@ -124,14 +104,12 @@ function renderCatalog(
 ) {
   latest = undefined;
   return render(
-    <QueryProvider>
-      <Harness
-        entry={entry}
-        serverError={serverError}
-        defaultRouter={defaultRouter}
-        linkToRoutes={linkToRoutes}
-      />
-    </QueryProvider>,
+    <Harness
+      entry={entry}
+      serverError={serverError}
+      defaultRouter={defaultRouter}
+      linkToRoutes={linkToRoutes}
+    />,
   );
 }
 
@@ -403,67 +381,6 @@ describe('the model catalog editor', () => {
       values: { MODEL_CATALOG: expect.any(String) },
       errors: {},
     });
-  });
-
-  it('binds the engine URL and socket together and unlocks both in external mode', async () => {
-    renderCatalog();
-    const a = card('chat-a');
-    enableNimbus(a);
-    const select = a.getByLabelText('Managed instance');
-    const list = within(openOptions(select));
-    fireEvent.click(await list.findByRole('option', { name: /GPU A/ }));
-    const url = a.getAllByLabelText('Base URL')[0];
-    const socket = a.getByLabelText('Lease socket *');
-    expect(url).toHaveAttribute('readonly');
-    expect(socket).toHaveAttribute('readonly');
-    expect(draftDocument().models[0].route[0]).toMatchObject({
-      base_url: 'http://gpu-a:30000/v1',
-      admission_lease_socket: '/srv/nimbus+run/gpu-a/lease.sock',
-    });
-    chooseValue(select, '');
-    expect(url).not.toHaveAttribute('readonly');
-    expect(socket).not.toHaveAttribute('readonly');
-    expect(socket).toHaveValue('');
-    expect(latest).toMatchObject({ error: expect.stringContaining('Lease socket') });
-    type(a, 'Lease socket *', '/run/external.sock');
-    expect(latest).not.toHaveProperty('error');
-  });
-
-  function showNimbusBinding(socket: string) {
-    const route = {
-      kind: 'sglang',
-      deployment_type: 'self_hosted',
-      base_url: 'http://gpu:30000/v1',
-      admission: 'nimbus',
-      admission_lease_socket: socket,
-    };
-    renderCatalog(catalogEntry({ models: [{ id: 'm', route: [route] }] }));
-    return card('m');
-  }
-
-  it('keeps potential custom bindings read-only while loading and if discovery fails', async () => {
-    vi.mocked(nimbusInstancesQuery.queryFn).mockRejectedValueOnce(new Error('Unavailable'));
-    const a = showNimbusBinding('/srv/nimbus+run/gpu/lease.sock');
-    const url = a.getByLabelText('Base URL');
-    const socket = a.getByLabelText('Lease socket *');
-    expect(url).toHaveAttribute('readonly');
-    expect(socket).toHaveAttribute('readonly');
-    await a.findByText('Could not load managed instances.');
-    expect(url).toHaveAttribute('readonly');
-    expect(socket).toHaveAttribute('readonly');
-    chooseValue(a.getByLabelText('Managed instance'), '');
-    expect(socket).not.toHaveAttribute('readonly');
-  });
-
-  it('reserves only the configured runtime directory even for missing instances', async () => {
-    const a = showNimbusBinding('/srv/nimbus+run/missing/lease.sock');
-    await a.findByText('Instance unavailable');
-    const socket = a.getByLabelText('Lease socket *');
-    expect(socket).toHaveAttribute('readonly');
-    chooseValue(a.getByLabelText('Managed instance'), '');
-    type(a, 'Lease socket *', '/run/nimbus/gpu-a/lease.sock');
-    expect(socket).not.toHaveAttribute('readonly');
-    expect(a.getByLabelText('Base URL')).not.toHaveAttribute('readonly');
   });
 
   it('removes the socket and JSON format flag together when admission is disabled', () => {

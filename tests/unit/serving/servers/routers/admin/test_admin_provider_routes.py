@@ -527,6 +527,7 @@ async def test_provider_override_respects_latest_managed_binding(
     catalog = {"models": [{"id": model_id, "route": [bound]}]}
     tx = MagicMock()
     tx.transaction.return_value.__aenter__.return_value = tx
+    tx.fetch_setting = AsyncMock(return_value=None)
     tx.fetch_all = AsyncMock(
         return_value={"MODEL_CATALOG": ConfigRow("MODEL_CATALOG", json.dumps(catalog))}
     )

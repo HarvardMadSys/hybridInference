@@ -98,7 +98,7 @@ async def gateway(url, cloud):
         await AsyncHTTPClient.shared().close()
 
 
-async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES):
+async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES, cloud_only=False):
     output, routing = [], {}
     options = RoutingRequestOptions(pin_provider="local") if pin else None
     async for frame in router.stream_chat_completion(
@@ -109,7 +109,7 @@ async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES
         chunk = json.loads(frame.removeprefix("data: "))
         routing.update(chunk.get("_routing") or {})
         output.extend(choice["delta"].get("content", "") for choice in chunk.get("choices", []))
-    assert "".join(output) == ("C" if offload else "L") * tokens, (output, routing)
+    assert "".join(output) == ("C" if offload or cloud_only else "L") * tokens, (output, routing)
     assert routing.get("offload") == offload, routing
 
 
@@ -174,6 +174,57 @@ async def rolling(client, doc, pub, cloud):
     assert result["pid"] == pid and result["restart_count"] == 0, result
     assert result["router_state"]["cache_mirror"]["pages"] > 0, result
     print(f"PASS rolling upgrade: PID {pid}, cache retained, 3 completed streams", flush=True)
+
+
+async def inline_switch(client, url, cloud):
+    """Exercise the actual model reconciler against a warm SGLang lease server."""
+    from routing.model_router_registry import ModelRouterRegistry
+    from serving.servers.deps import AppServices, model_router_transition_lock
+    from serving.servers.routers.admin.provider_routes import (
+        StoredModelRoutes,
+        reconcile_model_from_store,
+    )
+
+    pid = (await state(client, "running"))["pid"]
+    fixed = FixedRouter()
+    remote = adapter(cloud, False, 4096)
+    fixed.register_route(MODEL, [(remote, 1)])
+    registry = ModelRouterRegistry(
+        models_config={MODEL: {"router": "fixed"}}, shared_fixed_router=fixed
+    )
+    services = AppServices(router=fixed, model_router_registry=registry)
+    engine = {
+        "route_id": "nimbus-0000000000000001",
+        "instance_id": ID,
+        "base_url": url + "/v1",
+        "provider_model_id": MODEL,
+        "api_key_id": None,
+        "admission_lease_socket": lease_path(ID),
+        "weight": 1.0,
+        "disabled": False,
+    }
+    try:
+        for active in (True, False, True):
+            model = {
+                "active": active,
+                "remote_strategy": "fixed",
+                "engines": [engine],
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0},
+                "cloud_max_input_tokens": 128,
+            }
+            rows = StoredModelRoutes([], {}, [], strategy="fixed", nimbus=model)
+            async with model_router_transition_lock(services, MODEL):
+                await reconcile_model_from_store(services, None, MODEL, rows)
+            await stream(registry.get_router(MODEL), cloud_only=not active)
+            assert (await state(client, "running"))["pid"] == pid
+            if not active:
+                assert fixed.routes[MODEL].adapters == [(remote, 1)]
+    finally:
+        for router in services.managed_routers:
+            await router.stop()
+        await close_nimbus_lease_clients()
+        await AsyncHTTPClient.shared().close()
+    print("PASS inline routing: Nimbus → Fixed → Nimbus, local/cloud/local, same PID", flush=True)
 
 
 async def restart(client, doc, router, force):
@@ -340,6 +391,7 @@ async def run(root, pub):
                 await asyncio.sleep(0.05)
             await reconcile(client, doc)
             await rolling(client, doc, pub, cloud)
+            await inline_switch(client, first, cloud)
             async with gateway(first, cloud) as router:
                 await restart(client, doc, router, False)
                 assert not aborted

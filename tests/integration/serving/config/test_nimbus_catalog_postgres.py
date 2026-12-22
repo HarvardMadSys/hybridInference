@@ -72,3 +72,69 @@ async def test_catalog_and_override_writes_refuse_mismatches_in_both_orders():
             )
             assert tuple(row) == (engine + "/v1", 42)
             assert (await store.fetch_all())["MODEL_CATALOG"].value == catalog
+
+
+async def test_nimbus_revision_and_legacy_unlink_are_transactional(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from serving.config import nimbus_routes
+    from serving.servers.routers.admin import nimbus
+
+    doc = {
+        "instances": {
+            "gpu": {
+                "engine_url": "http://localhost:8001",
+                "base_profile_json": NIMBUS_PROFILE_JSON,
+                "enabled": False,
+            }
+        },
+        "epoch": "0",
+        "revision": 1,
+    }
+    route = {
+        "kind": "sglang",
+        "deployment_type": "self_hosted",
+        "admission": "nimbus",
+        "admission_lease_socket": lease_path("gpu"),
+        "base_url": "http://localhost:8001/v1",
+    }
+    catalog = json.dumps({"models": [{"id": "one", "route": [route]}]})
+    state = {"epoch": "0", "revision": 1, "instances": {"gpu": {"state": "stopped"}}}
+    monkeypatch.setattr(nimbus, "manager_state", AsyncMock(return_value=state))
+    async with mig.scratch_database() as database:
+        await mig.upgrade(database)
+        async with mig.connected(database) as conn:
+            store = AppConfigStore(conn)
+            await conn.execute(
+                "INSERT INTO site_settings (key, value, value_type) VALUES ($1, $2, 'json')",
+                SETTING_KEY,
+                json.dumps(doc),
+            )
+            await store.write([ConfigRow("MODEL_CATALOG", catalog)])
+            query = "SELECT revision FROM config_source_revisions WHERE source='routing'"
+            before = await conn.fetchval(query)
+            with pytest.raises(RuntimeError, match="rollback"):
+                async with store.transaction() as tx:
+                    await nimbus_routes.bump(conn, {"one", "two"})
+                    await nimbus_catalog.validate_catalog_write(tx, "")
+                    raise RuntimeError("rollback")
+            assert await conn.fetchval(query) == before
+            assert json.loads(await store.fetch_setting(SETTING_KEY)) == doc
+            async with store.transaction() as tx:
+                await nimbus_routes.bump(conn, set())
+                await nimbus_routes.bump(conn, {"one", "two"})
+                await nimbus_catalog.validate_catalog_write(tx, "")
+                await tx.write([ConfigRow("MODEL_CATALOG", "{}")])
+            assert await conn.fetchval(query) == before + 1
+            rows = await conn.fetch(
+                "SELECT model_id, revision FROM routing_config_revisions WHERE model_id IN ('one','two')"
+            )
+            assert {r["model_id"]: r["revision"] for r in rows} == {
+                "one": before + 1,
+                "two": before + 1,
+            }
+            assert json.loads(await store.fetch_setting(SETTING_KEY)) == {
+                "instances": {},
+                "revision": 2,
+                "epoch": "0",
+            }
