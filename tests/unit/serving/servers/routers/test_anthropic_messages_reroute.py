@@ -9,9 +9,15 @@ untouched.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 import pytest
 import pytest_asyncio
 
+from serving.adapters import OpenAICompatAdapter
+from serving.adapters.dispatch_watch import report_sent
+from serving.stream import done_sentinel
 from tests.fixtures.completions import _wait_for_db_log_kwargs
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
@@ -49,7 +55,6 @@ async def reroute_client(mock_db_pools, mock_operational_store, mock_log_store):
     from fastapi import FastAPI, Header, HTTPException
 
     from routing.routers import FixedRouter
-    from serving.adapters import OpenAICompatAdapter
     from serving.adapters.base import ModelConfig
     from serving.servers.auth import verify_api_key
     from serving.servers.concurrency import enforce_user_concurrency
@@ -197,20 +202,45 @@ async def test_a_rerouted_call_logs_what_was_asked_for_beside_what_served_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    "ends",
+    [None, RuntimeError("down"), asyncio.CancelledError()],
+    ids=["served", "failed", "cancelled"],
+)
 async def test_a_catalog_alias_logs_the_model_behind_it(
-    reroute_client, mock_log_store, monkeypatch
+    reroute_client, mock_log_store, monkeypatch, stream, ends
 ):
-    _patch_upstream(monkeypatch)
+    """On every way a request can end, since each writes its row in its own place."""
+
+    async def chat_completion(self, messages, **params):
+        report_sent()
+        if ends is not None:
+            raise ends
+        return self.format_response(content="ok", model=self.config.id)
+
+    async def stream_chat_completion(self, messages, **params):
+        report_sent()
+        yield self.format_stream_chunk(model=self.config.id, content="ok")
+        if ends is not None:
+            raise ends
+        yield done_sentinel()
+
+    monkeypatch.setattr(OpenAICompatAdapter, "chat_completion", chat_completion)
+    monkeypatch.setattr(OpenAICompatAdapter, "stream_chat_completion", stream_chat_completion)
     body = {
         "model": REASONING_ALIAS,
         "max_tokens": 4000,
         "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
     }
-    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
+    # A cancellation comes out of the in-process transport.
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await reroute_client.post("/v1/messages", json=body, headers=_auth())
 
     row = await _wait_for_db_log_kwargs(mock_log_store)
     assert row is not None
+    assert (row["status_code"] == 502) == isinstance(ends, RuntimeError)
     assert (row["model_id"], row["served_model_id"]) == (REASONING_ALIAS, REASONING_MODEL)
 
 
@@ -271,7 +301,6 @@ async def test_the_reroute_target_holds_the_prompt_to_its_offload_routes_max_inp
     from routing.endpoints import endpoint_id_for_adapter
     from routing.offload import OffloadPolicy
     from routing.routers import FixedRouter
-    from serving.adapters import OpenAICompatAdapter
     from serving.adapters.base import ModelConfig
     from serving.servers.routers import anthropic_messages
 
