@@ -62,6 +62,7 @@ Create Date: 2026-12-12
 
 from __future__ import annotations
 
+import sqlalchemy as sa
 from alembic import op
 
 revision = "0044_api_log_content_ring"
@@ -97,6 +98,7 @@ TABLES: tuple[str, ...] = (
         slot SMALLINT NOT NULL,
         day DATE NOT NULL,
         log_id BIGINT NOT NULL,
+        logged_at TIMESTAMPTZ,
         user_key TEXT NOT NULL,
         prompt_hashes BYTEA[],
         prompt_text TEXT,
@@ -105,6 +107,7 @@ TABLES: tuple[str, ...] = (
         request_payload JSONB,
         PRIMARY KEY (slot, log_id)
     ) PARTITION BY LIST (slot)""",
+    f"ALTER TABLE {CONTENT} ADD COLUMN IF NOT EXISTS logged_at TIMESTAMPTZ",
     f"""CREATE TABLE IF NOT EXISTS {MESSAGES} (
         slot SMALLINT NOT NULL,
         day DATE NOT NULL,
@@ -131,18 +134,43 @@ PARTITIONS: tuple[str, ...] = tuple(
 )
 
 #: The content row's own indexes: by day for expiry, by account for erasure,
-#: and partial indexes over rows with a stored ``request_payload`` so sampling
-#: readers (Usage Insights, user portraits) find candidates set-wise without
-#: scanning ``api_logs`` or probing every partition row by row. When full
-#: content storage is off, both partial indexes stay empty.
+#: and timestamp-ordered partial indexes over rows with a stored
+#: ``request_payload`` so sampling readers (Usage Insights, user portraits)
+#: draw the most recent candidates by timestamp set-wise without probing every
+#: partition row by row. When full content storage is off, both partial indexes
+#: stay empty.
 INDEXES: tuple[str, ...] = (
+    f"DROP INDEX IF EXISTS idx_{CONTENT}_payload_user",
+    f"DROP INDEX IF EXISTS idx_{CONTENT}_payload_log",
     f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_day ON {CONTENT} (day)",
     f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_user ON {CONTENT} (user_key)",
-    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_user "
-    f"ON {CONTENT} (user_key, log_id DESC) WHERE request_payload IS NOT NULL",
-    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_log "
-    f"ON {CONTENT} (log_id DESC) WHERE request_payload IS NOT NULL",
+    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_user_ts "
+    f"ON {CONTENT} (user_key, logged_at DESC) WHERE request_payload IS NOT NULL",
+    f"CREATE INDEX IF NOT EXISTS idx_{CONTENT}_payload_ts "
+    f"ON {CONTENT} (logged_at DESC) WHERE request_payload IS NOT NULL AND user_key <> ''",
 )
+
+#: Zero-write-cost partial indexes on ``api_logs`` for legacy/inline rows that
+#: still carry ``request_payload`` directly on the table (built ``CONCURRENTLY``
+#: outside the revision's transaction, as in ``0010_storage_indexes``). New ring
+#: writes leave ``api_logs.request_payload`` NULL so they never touch these
+#: indexes, and once pre-upgrade rows age out both shrink to a single empty page
+#: so sampling queries never scan ``api_logs``.
+CONCURRENT_INDEXES: dict[str, str] = {
+    "idx_api_logs_inline_payload_ts": (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_logs_inline_payload_ts "
+        "ON api_logs (timestamp DESC) "
+        "WHERE request_payload IS NOT NULL AND user_id IS NOT NULL"
+    ),
+    "idx_api_logs_inline_payload_user_ts": (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_api_logs_inline_payload_user_ts "
+        "ON api_logs (user_id, timestamp DESC) "
+        "WHERE request_payload IS NOT NULL"
+    ),
+}
+
+#: Whether the index *name* exists but was left invalid by an interrupted build.
+INVALID_INDEX_SQL = "SELECT NOT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:name)"
 
 #: Mark whether a completed ``user_usage_daily`` day was counted with access to
 #: the content ring. Older releases omit this column on insert, leaving it
@@ -315,15 +343,25 @@ DECLARE
     today_utc date;
     today_slot smallint;
     tomorrow_slot smallint;
+    db_oid oid;
     s smallint;
-    parts text;
     content_part text;
+    messages_part text;
+    tools_part text;
+    parts text;
     has_old boolean;
     has_new boolean;
     is_live_slot boolean;
-    truncated boolean;
+    slot_busy boolean;
+    any_busy boolean;
+    all_locked boolean;
+    failed_slot smallint;
+    failed_wrapped boolean;
     deadline timestamptz;
+    grace_deadline timestamptz;
     removed bigint;
+    states text[] := array_fill('skip'::text, ARRAY[{SLOTS}]);
+    counts bigint[] := array_fill(0::bigint, ARRAY[{SLOTS}]);
 BEGIN
     IF cutoff IS NULL THEN
         RAISE EXCEPTION 'api_log_content_expire needs a cutoff day';
@@ -335,13 +373,13 @@ BEGIN
     END IF;
     today_slot := ((((today_utc - DATE '1970-01-01') % {SLOTS}) + {SLOTS}) % {SLOTS})::smallint;
     tomorrow_slot := ((today_slot + 1) % {SLOTS})::smallint;
+    SELECT oid INTO db_oid FROM pg_database WHERE datname = current_database();
 
+    -- Phase 1: Classify every slot, pre-count TRUNCATE candidates, and finish
+    -- all known DELETE slots (today/tomorrow UTC and wrapped slots) while zero
+    -- ACCESS EXCLUSIVE locks are held.
     FOR i IN 0..{SLOTS - 1} LOOP
         s := i;
-        content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
-        parts := format('%I, %I, %I', content_part,
-                        format('{MESSAGES}_s%s', lpad(s::text, 2, '0')),
-                        format('{TOOL_SETS}_s%s', lpad(s::text, 2, '0')));
         has_old := EXISTS (SELECT 1 FROM {CONTENT} c WHERE c.slot = s AND c.day < cutoff)
                 OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day < cutoff)
                 OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day < cutoff);
@@ -352,48 +390,14 @@ BEGIN
                 OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day >= cutoff)
                 OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
 
-        truncated := false;
-        IF NOT is_live_slot AND NOT has_new THEN
-            -- Count before taking ACCESS EXCLUSIVE so view readers are not
-            -- held up while scanning the partition.
-            EXECUTE format('SELECT count(*) FROM %I WHERE day < $1', content_part)
-                INTO removed USING cutoff;
-            deadline := clock_timestamp() + interval '{EXPIRE_LOCK_SECONDS} seconds';
-            LOOP
-                BEGIN
-                    EXECUTE 'LOCK TABLE ' || parts || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
-                    has_new := EXISTS (SELECT 1 FROM {CONTENT} c WHERE c.slot = s AND c.day >= cutoff)
-                            OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day >= cutoff)
-                            OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
-                    IF has_new THEN
-                        -- Abort this subtransaction so PostgreSQL releases the
-                        -- exclusive locks before falling back to DELETE.
-                        RAISE EXCEPTION 'slot_wrapped';
-                    END IF;
-                    EXECUTE 'TRUNCATE ' || parts;
-                    truncated := true;
-                    EXIT;
-                EXCEPTION
-                    WHEN lock_not_available THEN
-                        NULL;
-                    WHEN raise_exception THEN
-                        EXIT;
-                END;
-                EXIT WHEN clock_timestamp() >= deadline;
-                PERFORM pg_sleep(0.05);
-            END LOOP;
-        END IF;
-
-        IF truncated THEN
-            action := 'truncate';
-        ELSE
+        IF is_live_slot OR has_new THEN
             IF is_live_slot THEN
                 RAISE WARNING
                     'api_log_content_expire: slot % is today or tomorrow UTC '
                     '(today=%, tomorrow=%); deleting rows before % instead of '
                     'truncating (keep retention at most % days)',
                     s, today_slot, tomorrow_slot, cutoff, {SLOTS - 2};
-            ELSIF has_new THEN
+            ELSE
                 RAISE WARNING
                     'api_log_content_expire: slot % also holds days on or after % '
                     '(the ring wrapped); deleting rows before % instead of truncating',
@@ -403,11 +407,160 @@ BEGIN
             GET DIAGNOSTICS removed = ROW_COUNT;
             DELETE FROM {MESSAGES} m WHERE m.slot = s AND m.day < cutoff;
             DELETE FROM {TOOL_SETS} t WHERE t.slot = s AND t.day < cutoff;
-            action := 'delete';
+            states[s + 1] := 'done_delete';
+            counts[s + 1] := removed;
+        ELSE
+            content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
+            EXECUTE format('SELECT count(*) FROM %I WHERE day < $1', content_part)
+                INTO removed USING cutoff;
+            states[s + 1] := 'cand';
+            counts[s + 1] := removed;
         END IF;
-        slot := s;
-        rows := removed;
-        RETURN NEXT;
+    END LOOP;
+
+    -- Phase 2: Wait up to EXPIRE_LOCK_SECONDS for readers on TRUNCATE
+    -- candidates to finish while holding ZERO ACCESS EXCLUSIVE locks, so view
+    -- readers on today's data are never stalled behind an already-truncated
+    -- slot. Any candidate still held by a reader at the deadline is deleted
+    -- from here, still with zero exclusive locks held.
+    IF 'cand' = ANY(states) THEN
+        deadline := clock_timestamp() + interval '{EXPIRE_LOCK_SECONDS} seconds';
+        LOOP
+            any_busy := false;
+            FOR i IN 0..{SLOTS - 1} LOOP
+                CONTINUE WHEN states[i + 1] <> 'cand';
+                content_part := format('{CONTENT}_s%s', lpad(i::text, 2, '0'));
+                messages_part := format('{MESSAGES}_s%s', lpad(i::text, 2, '0'));
+                tools_part := format('{TOOL_SETS}_s%s', lpad(i::text, 2, '0'));
+                IF EXISTS (
+                    SELECT 1 FROM pg_locks l
+                    WHERE (l.database = db_oid OR l.database = 0)
+                      AND l.pid <> pg_backend_pid()
+                      AND l.relation IN (
+                          to_regclass(content_part),
+                          to_regclass(messages_part),
+                          to_regclass(tools_part)
+                      )
+                ) THEN
+                    any_busy := true;
+                END IF;
+            END LOOP;
+            EXIT WHEN NOT any_busy OR clock_timestamp() >= deadline;
+            PERFORM pg_sleep(0.05);
+        END LOOP;
+
+        IF any_busy THEN
+            FOR i IN 0..{SLOTS - 1} LOOP
+                CONTINUE WHEN states[i + 1] <> 'cand';
+                s := i;
+                content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
+                messages_part := format('{MESSAGES}_s%s', lpad(s::text, 2, '0'));
+                tools_part := format('{TOOL_SETS}_s%s', lpad(s::text, 2, '0'));
+                slot_busy := EXISTS (
+                    SELECT 1 FROM pg_locks l
+                    WHERE (l.database = db_oid OR l.database = 0)
+                      AND l.pid <> pg_backend_pid()
+                      AND l.relation IN (
+                          to_regclass(content_part),
+                          to_regclass(messages_part),
+                          to_regclass(tools_part)
+                      )
+                );
+                IF slot_busy THEN
+                    DELETE FROM {CONTENT} c WHERE c.slot = s AND c.day < cutoff;
+                    GET DIAGNOSTICS removed = ROW_COUNT;
+                    DELETE FROM {MESSAGES} m WHERE m.slot = s AND m.day < cutoff;
+                    DELETE FROM {TOOL_SETS} t WHERE t.slot = s AND t.day < cutoff;
+                    states[s + 1] := 'done_delete';
+                    counts[s + 1] := removed;
+                END IF;
+            END LOOP;
+        END IF;
+    END IF;
+
+    -- Phase 3: Lock and TRUNCATE all remaining clean candidates together with
+    -- NOWAIT (never sleeping or deleting while any exclusive lock is held). If
+    -- a transient reader or new day races this step, the subtransaction rolls
+    -- back every exclusive lock first before retrying briefly or deleting.
+    grace_deadline := clock_timestamp() + interval '0.25 seconds';
+    LOOP
+        EXIT WHEN NOT ('cand' = ANY(states));
+        all_locked := false;
+        failed_slot := -1;
+        failed_wrapped := false;
+
+        BEGIN
+            FOR i IN 0..{SLOTS - 1} LOOP
+                CONTINUE WHEN states[i + 1] <> 'cand';
+                s := i;
+                failed_slot := s;
+                content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
+                messages_part := format('{MESSAGES}_s%s', lpad(s::text, 2, '0'));
+                tools_part := format('{TOOL_SETS}_s%s', lpad(s::text, 2, '0'));
+                parts := format('%I, %I, %I', content_part, messages_part, tools_part);
+
+                EXECUTE 'LOCK TABLE ' || parts || ' IN ACCESS EXCLUSIVE MODE NOWAIT';
+                has_new := EXISTS (SELECT 1 FROM {CONTENT} c WHERE c.slot = s AND c.day >= cutoff)
+                        OR EXISTS (SELECT 1 FROM {MESSAGES} m WHERE m.slot = s AND m.day >= cutoff)
+                        OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
+                IF has_new THEN
+                    failed_wrapped := true;
+                    RAISE EXCEPTION 'slot_wrapped';
+                END IF;
+            END LOOP;
+
+            FOR i IN 0..{SLOTS - 1} LOOP
+                CONTINUE WHEN states[i + 1] <> 'cand';
+                s := i;
+                content_part := format('{CONTENT}_s%s', lpad(s::text, 2, '0'));
+                messages_part := format('{MESSAGES}_s%s', lpad(s::text, 2, '0'));
+                tools_part := format('{TOOL_SETS}_s%s', lpad(s::text, 2, '0'));
+                parts := format('%I, %I, %I', content_part, messages_part, tools_part);
+                EXECUTE 'TRUNCATE ' || parts;
+                states[i + 1] := 'done_truncate';
+            END LOOP;
+            all_locked := true;
+        EXCEPTION
+            WHEN lock_not_available THEN
+                NULL;
+            WHEN raise_exception THEN
+                NULL;
+        END;
+
+        EXIT WHEN all_locked;
+
+        IF NOT failed_wrapped AND clock_timestamp() < grace_deadline THEN
+            PERFORM pg_sleep(0.02);
+            CONTINUE;
+        END IF;
+
+        s := failed_slot;
+        IF failed_wrapped THEN
+            RAISE WARNING
+                'api_log_content_expire: slot % also holds days on or after % '
+                '(the ring wrapped); deleting rows before % instead of truncating',
+                s, cutoff, cutoff;
+        END IF;
+        DELETE FROM {CONTENT} c WHERE c.slot = s AND c.day < cutoff;
+        GET DIAGNOSTICS removed = ROW_COUNT;
+        DELETE FROM {MESSAGES} m WHERE m.slot = s AND m.day < cutoff;
+        DELETE FROM {TOOL_SETS} t WHERE t.slot = s AND t.day < cutoff;
+        states[s + 1] := 'done_delete';
+        counts[s + 1] := removed;
+    END LOOP;
+
+    FOR i IN 0..{SLOTS - 1} LOOP
+        IF states[i + 1] = 'done_truncate' THEN
+            slot := i;
+            action := 'truncate';
+            rows := counts[i + 1];
+            RETURN NEXT;
+        ELSIF states[i + 1] = 'done_delete' THEN
+            slot := i;
+            action := 'delete';
+            rows := counts[i + 1];
+            RETURN NEXT;
+        END IF;
     END LOOP;
 END
 $fn$
@@ -443,9 +596,21 @@ STATEMENTS: tuple[str, ...] = (
 
 
 def upgrade() -> None:
-    """Add the ring's tables, its view and its two functions."""
+    """Add the ring's tables, its view, its functions and the concurrent partial indexes."""
     for statement in STATEMENTS:
         op.execute(statement)
+    bind = op.get_bind()
+    invalid = [
+        name
+        for name in CONCURRENT_INDEXES
+        if bind.execute(sa.text(INVALID_INDEX_SQL), {"name": name}).scalar()
+    ]
+    # CONCURRENTLY cannot run inside a transaction block.
+    with op.get_context().autocommit_block():
+        for name in invalid:
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+        for statement in CONCURRENT_INDEXES.values():
+            op.execute(statement)
 
 
 def downgrade() -> None:

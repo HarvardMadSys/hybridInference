@@ -191,8 +191,8 @@ refuses deletions from older releases during a rolling upgrade or rollback so
 they can't leave content behind. If you roll back to a release from before the
 content ring, it keeps serving on this schema, but it shows no content for the
 requests a newer release logged (and any daily usage rollups it fills while
-rolled back are recounted automatically once a ring-aware release returns while
-that day's content is still in the ring).
+rolled back have their ask-question count repaired in place once a ring-aware
+release returns while that day's logs and ring content are still complete).
 
 ### Keeping a fixed window of request logs
 

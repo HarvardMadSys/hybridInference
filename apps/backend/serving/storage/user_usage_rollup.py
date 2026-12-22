@@ -236,18 +236,40 @@ def _day_start(day_sql: str) -> str:
 
 
 # A day recorded with ``content_ring_aware = FALSE`` (by an older release during
-# a rollback) is stale for ``early_ask_requests`` if the content ring still
-# holds tool sets for that day: those rows had ``api_logs.tools IS NULL``, so
-# the older release undercounted them. Pre-upgrade and already-expired days have
-# no matching rows in ``api_log_content`` and stay covered without recounting.
+# a rollback) is repairable for ``early_ask_requests`` only when the content
+# ring still holds tool sets for that day *and* ``api_logs`` still holds every
+# counted row of that day. Timestamp-based archive/prune jobs can delete part of
+# a UTC day from ``api_logs`` while the day's ring slot has not expired yet;
+# checking per-user row counts against ``user_usage_daily.request_count`` keeps
+# partially pruned days intact instead of recounting over incomplete logs.
+def _day_raw_complete_sql(day_sql: str) -> str:
+    start, end = _day_start(day_sql), _day_start(f"({day_sql} + 1)")
+    return (
+        f"NOT EXISTS ("
+        f"SELECT 1 "
+        f"FROM (SELECT user_id, request_count FROM user_usage_daily WHERE day = {day_sql}) stored "
+        f"FULL OUTER JOIN ("
+        f"SELECT raw.user_id, COUNT(*) AS n "
+        f"FROM api_logs raw "
+        f"WHERE raw.timestamp >= {start} AND raw.timestamp < {end} "
+        f"AND raw.user_id IS NOT NULL "
+        f"GROUP BY raw.user_id"
+        f") live USING (user_id) "
+        f"WHERE COALESCE(stored.request_count, 0) <> COALESCE(live.n, 0)"
+        f")"
+    )
+
+
 def _ring_stale_sql(coverage_alias: str, day_sql: str) -> str:
     return (
-        f"(NOT {coverage_alias}.content_ring_aware AND EXISTS ("
+        f"(NOT {coverage_alias}.content_ring_aware "
+        f"AND EXISTS ("
         f"SELECT 1 FROM api_log_content r "
-        f"WHERE r.slot = api_log_content_slot(({day_sql})::timestamp AT TIME ZONE 'UTC') "
+        f"WHERE r.slot = api_log_content_slot({_day_start(day_sql)}) "
         f"AND r.day = {day_sql} "
         f"AND r.tool_set_hash IS NOT NULL"
-        f"))"
+        f") "
+        f"AND {_day_raw_complete_sql(day_sql)})"
     )
 
 
@@ -522,9 +544,74 @@ ON CONFLICT (day) DO UPDATE SET
     completed_at = NOW()
 """
 
+# True when *day* lacks current (definition, usage_definition) coverage and must
+# be filled from scratch; False when it is already covered and only needs an
+# incremental repair of ``early_ask_requests`` from the content ring.
+_DAY_NEEDS_FULL_FILL_SQL = f"""
+SELECT NOT EXISTS (
+    SELECT 1 FROM user_usage_daily_coverage c
+    WHERE c.day = $1::date AND {_USAGE_COVERED}
+)
+"""
+
+# Incremental repair for a day an older release filled during a rollback: adds
+# only the ring-stored ask-question count (rows where ``api_logs.tools IS NULL``)
+# onto ``early_ask_requests``, never deleting or overwriting ``request_count``,
+# ``total_tokens``, ``cost_usd`` or any other column.
+_REPAIR_RING_ASK_SQL = f"""
+WITH day_tools AS (
+    SELECT t.user_key,
+           t.hash,
+           (jsonb_typeof(t.tools) = 'array'
+            AND EXISTS (
+                SELECT 1 FROM jsonb_array_elements(t.tools) AS e
+                WHERE lower(COALESCE(e->'function'->>'name', e->>'name'))
+                      = ANY({_ASK_TOOLS_ARRAY})
+            )) AS is_ask
+    FROM api_log_tool_sets t
+    WHERE t.slot = api_log_content_slot({_day_start("$1::date")})
+      AND t.day = $1::date
+),
+ring_deltas AS (
+    SELECT l.user_id,
+           COUNT(*)::bigint AS ring_ask_requests
+    FROM api_logs l
+    JOIN api_log_content c
+      ON c.slot = api_log_content_slot({_day_start("$1::date")})
+     AND c.log_id = l.id
+    JOIN day_tools dt
+      ON dt.user_key = c.user_key
+     AND dt.hash = c.tool_set_hash
+    WHERE l.timestamp >= {_day_start("$1::date")}
+      AND l.timestamp < {_day_start("$1::date + 1")}
+      AND l.user_id IS NOT NULL
+      AND l.tools IS NULL
+      AND l.num_turns <= {ASK_QUESTION_TURN_CAP}
+      AND dt.is_ask
+    GROUP BY l.user_id
+)
+UPDATE user_usage_daily d
+SET early_ask_requests = LEAST(
+        d.early_requests,
+        d.early_ask_requests + ring_deltas.ring_ask_requests
+    )
+FROM ring_deltas
+WHERE d.day = $1::date
+  AND d.user_id = ring_deltas.user_id
+"""
+
+_MARK_RING_AWARE_SQL = f"""
+UPDATE user_usage_daily_coverage
+SET content_ring_aware = TRUE,
+    completed_at = NOW()
+WHERE day = $1::date
+  AND definition = {_CURRENT}
+  AND usage_definition = {_CURRENT_USAGE}
+"""
+
 # Whether *day* still needs filling, decided under the lock: not counted, under
-# both current fingerprints (and ring-aware when the ring holds tools for the
-# day), by another writer meanwhile, and still before the settled day.
+# both current fingerprints (and ring-aware when the ring holds tools for a
+# complete day), by another writer meanwhile, and still before the settled day.
 _DAY_DUE_SQL = f"""
 SELECT $1::date < {SETTLED_DAY_SQL}
    AND NOT EXISTS (
@@ -1111,20 +1198,27 @@ async def fill_days(conn: asyncpg.Connection, days: Iterable[date]) -> int:
 
 
 async def _fill_day(conn: asyncpg.Connection, day: date) -> int:
-    """Fill one day, in a transaction of its own; 1 if it wrote it, 0 if it was not due."""
+    """Fill or ring-repair one day, in a transaction of its own; 1 if it wrote it, 0 if not due."""
     timeout = FILL_DAY_TIMEOUT_SEC
     async with conn.transaction():
         await conn.execute(NO_JIT_SQL)
         await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY, timeout=timeout)
         if not await conn.fetchval(_DAY_DUE_SQL, day):
             return 0
-        # Rows without a current coverage row are left over from an
-        # invalidation or were counted under an earlier definition. One probe
-        # of idx_user_usage_daily_day (0007_storage_indexes), not a read of
-        # the whole table for each day refilled.
-        await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", day, timeout=timeout)
-        await conn.execute(_FILL_DAY_SQL, day, timeout=timeout)
-        await conn.execute(_MARK_FILLED_SQL, day)
+        if await conn.fetchval(_DAY_NEEDS_FULL_FILL_SQL, day):
+            # Rows without a current coverage row are left over from an
+            # invalidation or were counted under an earlier definition. One
+            # probe of idx_user_usage_daily_day (0010_storage_indexes), not a
+            # read of the whole table for each day refilled.
+            await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", day, timeout=timeout)
+            await conn.execute(_FILL_DAY_SQL, day, timeout=timeout)
+            await conn.execute(_MARK_FILLED_SQL, day)
+        else:
+            # Already covered under current definitions during a rollback, with
+            # verified complete raw api_logs rows: update early_ask_requests in
+            # place without touching request_count, total_tokens or cost.
+            await conn.execute(_REPAIR_RING_ASK_SQL, day, timeout=timeout)
+            await conn.execute(_MARK_RING_AWARE_SQL, day)
     return 1
 
 

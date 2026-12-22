@@ -232,7 +232,7 @@ def ring_ctes(first: int) -> str:
     ) = (f"${first + offset}" for offset in range(RING_PARAM_COUNT))
     return f""",
 ring_row AS (
-    SELECT id AS log_id, api_log_content_slot(logged_at) AS slot,
+    SELECT id AS log_id, logged_at, api_log_content_slot(logged_at) AS slot,
            (logged_at AT TIME ZONE 'UTC')::date AS day
     FROM inserted
 ),
@@ -252,15 +252,15 @@ ring_tool_set AS (
 ),
 ring_content AS (
     INSERT INTO api_log_content (
-        slot, day, log_id, user_key, prompt_hashes, prompt_text,
+        slot, day, log_id, logged_at, user_key, prompt_hashes, prompt_text,
         tool_set_hash, response, request_payload
     )
-    SELECT r.slot, r.day, r.log_id, {user_key}::text, {prompt_hashes}::bytea[],
+    SELECT r.slot, r.day, r.log_id, r.logged_at, {user_key}::text, {prompt_hashes}::bytea[],
            {prompt_text}::text, {tool_set_hash}::bytea, {response}::text,
            {request_payload}::jsonb
     FROM ring_row r
     ON CONFLICT (slot, log_id) DO UPDATE SET
-        day = EXCLUDED.day, user_key = EXCLUDED.user_key,
+        day = EXCLUDED.day, logged_at = EXCLUDED.logged_at, user_key = EXCLUDED.user_key,
         prompt_hashes = EXCLUDED.prompt_hashes, prompt_text = EXCLUDED.prompt_text,
         tool_set_hash = EXCLUDED.tool_set_hash, response = EXCLUDED.response,
         request_payload = EXCLUDED.request_payload

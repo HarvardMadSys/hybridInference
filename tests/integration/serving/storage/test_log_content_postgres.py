@@ -606,6 +606,60 @@ async def test_expire_lock_interaction_with_api_logs_full_view_reader(pool):
         assert prompt == '[{"role": "user", "content": "hi"}]'
 
 
+async def test_multi_slot_expire_does_not_hold_exclusive_locks_across_reader_waits(pool):
+    """While slot B waits 3 s on a reader and falls back to DELETE, slot A's lock is not held yet."""
+    await _write(
+        _writer(pool), "multi-today", [{"role": "user", "content": "fast"}], {"user_id": "u-ring-a"}
+    )
+    async with (
+        pool.acquire() as holder_conn,
+        pool.acquire() as expire_conn,
+        pool.acquire() as today_reader_conn,
+    ):
+        today = await _today(expire_conn)
+        # Ensure slot_a < slot_b in 0..15 iteration order so slot_a is visited first.
+        d1, d2 = today - dt.timedelta(days=10), today - dt.timedelta(days=9)
+        day_a, day_b = (d1, d2) if _slot(d1) < _slot(d2) else (d2, d1)
+        await _place(expire_conn, day_a, -11)
+        await _place(expire_conn, day_b, -12)
+
+        h_tx = holder_conn.transaction()
+        await h_tx.start()
+        try:
+            # Connection 1 holds a read lock on the later slot_b, forcing expire into its 3 s wait.
+            await holder_conn.fetchval(f"SELECT count(*) FROM api_log_messages_s{_slot(day_b):02d}")
+
+            expire_task = asyncio.create_task(
+                expire_conn.fetch(
+                    "SELECT * FROM api_log_content_expire($1) ORDER BY slot",
+                    today - dt.timedelta(days=8),
+                )
+            )
+            # Let expire enter Phase 2's 3 s wait loop after classifying slot_a.
+            await asyncio.sleep(0.3)
+            assert not expire_task.done()
+
+            # Connection 3 reads today's content through api_logs_full: must not stall 3 s!
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            today_prompt = await today_reader_conn.fetchval(
+                "SELECT prompt FROM api_logs_full WHERE request_id = 'req-ring-multi-today'"
+            )
+            elapsed = loop.time() - t0
+            assert today_prompt == '[{"role": "user", "content": "fast"}]'
+            assert elapsed < 0.5, (
+                f"today's view read stalled {elapsed:.3f}s behind multi-slot expire"
+            )
+
+            expired = await asyncio.wait_for(expire_task, timeout=15)
+        finally:
+            await h_tx.rollback()
+
+    assert sorted(tuple(r) for r in expired) == sorted(
+        [(_slot(day_a), "truncate", 1), (_slot(day_b), "delete", 1)]
+    )
+
+
 async def test_concurrent_writers_with_overlapping_messages_do_not_deadlock(pool):
     """Two writers inserting overlapping new messages in opposite orders never deadlock."""
     store = _writer(pool, "store")
@@ -795,11 +849,13 @@ async def test_rollup_fill_prunes_to_one_slot_and_repairs_rollback_days(pool):
         # Simulate an older release filling the day during a rollback: it read
         # api_logs (tools IS NULL), stored early_ask_requests = 0, and omitted
         # content_ring_aware (default FALSE) while keeping the same DEFINITION.
+        # Put a distinct total_tokens value (999) to prove incremental repair
+        # updates early_ask_requests in place without overwriting other columns.
         await conn.execute(
             "INSERT INTO user_usage_daily "
             "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
             "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
-            "VALUES ('u-ring-r', $1, 2, 20, 2, 2, 2, 2, 2, 0)",
+            "VALUES ('u-ring-r', $1, 2, 999, 2, 2, 2, 2, 2, 0)",
             completed_day,
         )
         await conn.execute(
@@ -813,50 +869,140 @@ async def test_rollup_fill_prunes_to_one_slot_and_repairs_rollback_days(pool):
             user_usage_rollup.USAGE_DEFINITION,
         )
 
-        # Live ask-question reads immediately spot the stale coverage and count from the ring.
-        before_fill = await user_usage_rollup.fetch_metrics(
-            conn, ["u-ring-r"], user_usage_rollup.ASK_QUESTION_METRICS
-        )
-        assert before_fill["u-ring-r"] == {"early_requests": 2, "early_ask_requests": 1}
+        try:
+            # Live ask-question reads immediately spot the stale coverage and count from the ring.
+            before_fill = await user_usage_rollup.fetch_metrics(
+                conn, ["u-ring-r"], user_usage_rollup.ASK_QUESTION_METRICS
+            )
+            assert before_fill["u-ring-r"] == {"early_requests": 2, "early_ask_requests": 1}
 
-        # Verify _FILL_DAY_SQL touches only the one day's content + tool_sets partitions
-        # and zero message partitions.
-        plan_sql = user_usage_rollup._FILL_DAY_SQL.replace(
-            "$1::date", f"DATE '{completed_day.isoformat()}'"
-        )
-        async with conn.transaction():
-            await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
-            plan = await conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {plan_sql}")
-            await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
-            # Restore stale row before testing fill_days.
-            await conn.execute(
-                "INSERT INTO user_usage_daily "
-                "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
-                "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
-                "VALUES ('u-ring-r', $1, 2, 20, 2, 2, 2, 2, 2, 0)",
+            # Verify _FILL_DAY_SQL touches only the one day's content + tool_sets partitions
+            # and zero message partitions.
+            plan_sql = user_usage_rollup._FILL_DAY_SQL.replace(
+                "$1::date", f"DATE '{completed_day.isoformat()}'"
+            )
+            async with conn.transaction():
+                await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
+                plan = await conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {plan_sql}")
+                await conn.execute("DELETE FROM user_usage_daily WHERE day = $1", completed_day)
+                await conn.execute(
+                    "INSERT INTO user_usage_daily "
+                    "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
+                    "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
+                    "VALUES ('u-ring-r', $1, 2, 999, 2, 2, 2, 2, 2, 0)",
+                    completed_day,
+                )
+            read = _executed_partitions(json.loads(plan))
+            assert len(read.get("api_log_content", set())) <= 1
+            assert len(read.get("api_log_tool_sets", set())) <= 1
+            assert "api_log_messages" not in read
+
+            # fill_days repairs early_ask_requests incrementally without touching total_tokens.
+            assert await user_usage_rollup.fill_days(conn, [completed_day]) == 1
+            repaired = await conn.fetchrow(
+                "SELECT d.request_count, d.total_tokens, d.early_requests, "
+                "d.early_ask_requests, c.content_ring_aware "
+                "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
+                "WHERE d.user_id = 'u-ring-r' AND d.day = $1",
                 completed_day,
             )
-        read = _executed_partitions(json.loads(plan))
-        assert len(read.get("api_log_content", set())) <= 1
-        assert len(read.get("api_log_tool_sets", set())) <= 1
-        assert "api_log_messages" not in read
+            assert dict(repaired) == {
+                "request_count": 2,
+                "total_tokens": 999,
+                "early_requests": 2,
+                "early_ask_requests": 1,
+                "content_ring_aware": True,
+            }
+            # Once marked content_ring_aware = TRUE, it is no longer due.
+            assert await user_usage_rollup.fill_days(conn, [completed_day]) == 0
+        finally:
+            await conn.execute(
+                "DELETE FROM user_usage_daily_coverage WHERE day = $1", completed_day
+            )
 
-        # fill_days automatically treats the rollback-filled day as due and repairs it.
-        assert await user_usage_rollup.fill_days(conn, [completed_day]) == 1
-        repaired = await conn.fetchrow(
-            "SELECT d.early_requests, d.early_ask_requests, c.content_ring_aware "
-            "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
-            "WHERE d.user_id = 'u-ring-r' AND d.day = $1",
-            completed_day,
+
+async def test_rollup_protects_partially_pruned_rollback_day_from_data_loss(pool):
+    """If timestamp-based pruning removed half a day's api_logs rows, repair preserves stored totals."""
+    async with pool.acquire() as conn:
+        settled = await conn.fetchval(f"SELECT {user_usage_rollup.SETTLED_DAY_SQL}")
+        partial_day = settled - dt.timedelta(days=3)
+        slot = _slot(partial_day)
+        morning = dt.datetime.combine(partial_day, dt.time(8), dt.UTC)
+        evening = dt.datetime.combine(partial_day, dt.time(18), dt.UTC)
+
+        # Morning row was already deleted from api_logs by a timestamp prune,
+        # while evening row remains in api_logs and BOTH remain in the ring.
+        evening_id = await conn.fetchval(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+            "total_tokens, num_turns, num_user_turns) "
+            "VALUES ('req-ring-partial-eve', 'm', 'p', 'u-ring-p', $1, 500, 1, 1) RETURNING id",
+            evening,
         )
-        assert dict(repaired) == {
-            "early_requests": 2,
-            "early_ask_requests": 1,
-            "content_ring_aware": True,
-        }
-        # Once marked content_ring_aware = TRUE, it is no longer due.
-        assert await user_usage_rollup.fill_days(conn, [completed_day]) == 0
-        await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", completed_day)
+        ask_tools = json.dumps(TOOLS)
+        th = content_hash(ask_tools)
+        await conn.execute(
+            "INSERT INTO api_log_tool_sets (slot, day, user_key, hash, tools) "
+            "VALUES ($1, $2, 'u-ring-p', $3, $4::jsonb) ON CONFLICT DO NOTHING",
+            slot,
+            partial_day,
+            th,
+            ask_tools,
+        )
+        for log_id, logged_at in ((-999, morning), (evening_id, evening)):
+            await conn.execute(
+                "INSERT INTO api_log_content (slot, day, log_id, logged_at, user_key, tool_set_hash) "
+                "VALUES ($1, $2, $3, $4, 'u-ring-p', $5)",
+                slot,
+                partial_day,
+                log_id,
+                logged_at,
+                th,
+            )
+
+        # Stored rollup captured the full day before pruning (2 requests, 1000 tokens).
+        await conn.execute(
+            "INSERT INTO user_usage_daily "
+            "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
+            "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
+            "VALUES ('u-ring-p', $1, 2, 1000, 2, 2, 2, 2, 2, 0)",
+            partial_day,
+        )
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage "
+            "(day, definition, usage_definition, content_ring_aware) "
+            "VALUES ($1, $2, $3, FALSE) "
+            "ON CONFLICT (day) DO UPDATE SET "
+            "definition = EXCLUDED.definition, usage_definition = EXCLUDED.usage_definition, "
+            "content_ring_aware = FALSE",
+            partial_day,
+            user_usage_rollup.DEFINITION,
+            user_usage_rollup.USAGE_DEFINITION,
+        )
+
+        try:
+            # Repair refuses to overwrite the incomplete day and leaves content_ring_aware FALSE.
+            assert await user_usage_rollup.fill_days(conn, [partial_day]) == 0
+            stored = await conn.fetchrow(
+                "SELECT d.request_count, d.total_tokens, d.early_requests, "
+                "d.early_ask_requests, c.content_ring_aware "
+                "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
+                "WHERE d.user_id = 'u-ring-p' AND d.day = $1",
+                partial_day,
+            )
+            assert dict(stored) == {
+                "request_count": 2,
+                "total_tokens": 1000,
+                "early_requests": 2,
+                "early_ask_requests": 0,
+                "content_ring_aware": False,
+            }
+            # Live metrics also keep the stored full-day totals intact.
+            live = await user_usage_rollup.fetch_metrics(conn, ["u-ring-p"])
+            assert live["u-ring-p"]["request_count"] == 2
+            assert live["u-ring-p"]["total_tokens"] == 1000
+            assert live["u-ring-p"]["early_requests"] == 2
+        finally:
+            await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", partial_day)
 
 
 async def test_usage_insights_and_portraits_sample_ring_and_inline_rows(pool):
@@ -923,3 +1069,70 @@ async def test_usage_insights_and_portraits_sample_ring_and_inline_rows(pool):
     ]
     assert empty_user == []
     assert empty_portrait == []
+
+
+async def test_sampling_orders_by_timestamp_and_uses_inline_partial_index(pool, monkeypatch):
+    """Out-of-order id vs timestamp still draws the newest timestamp, with zero inline Seq Scan."""
+    store = _writer(pool)
+    await _write(
+        store,
+        "older-id-newer-ts",
+        [{"role": "user", "content": "newest"}],
+        {"user_id": "u-ring-ts"},
+    )
+    await _write(
+        store, "newer-id-older-ts", [{"role": "user", "content": "older"}], {"user_id": "u-ring-ts"}
+    )
+
+    async with pool.acquire() as conn:
+        today = await _today(conn)
+        first_id = await conn.fetchval(
+            "SELECT id FROM api_logs WHERE request_id = 'req-ring-older-id-newer-ts'"
+        )
+        second_id = await conn.fetchval(
+            "SELECT id FROM api_logs WHERE request_id = 'req-ring-newer-id-older-ts'"
+        )
+        assert first_id < second_id
+        # Give the smaller id a newer timestamp than the larger id on the same UTC day.
+        t_new = dt.datetime.combine(today, dt.time(12, 5), dt.UTC)
+        t_old = dt.datetime.combine(today, dt.time(11, 55), dt.UTC)
+        for row_id, ts in ((first_id, t_new), (second_id, t_old)):
+            await conn.execute("UPDATE api_logs SET timestamp = $1 WHERE id = $2", ts, row_id)
+            await conn.execute(
+                "UPDATE api_log_content SET logged_at = $1, day = $2 WHERE log_id = $3",
+                ts,
+                today,
+                row_id,
+            )
+
+        # Cap _SAMPLE_POOL to 1 so only the single newest candidate enters the pool.
+        monkeypatch.setattr(usage_insights, "_SAMPLE_POOL", 1)
+        global_draw = await usage_insights._fetch_samples(conn, None, UsageInsightsRequest(limit=1))
+        user_draw = await usage_insights._fetch_samples(
+            conn, "u-ring-ts", UsageInsightsRequest(limit=1)
+        )
+
+        # Insert enough ring-only rows on api_logs so table size exceeds single-page
+        # seqscan threshold, analyze, and verify default planner uses the partial
+        # inline index with 0 rows scanned (no enable_seqscan=off override).
+        await conn.execute(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, metadata) "
+            "SELECT 'req-ring-bulk-' || g, 'm', 'p', 'u-ring-ts', $1, "
+            "       jsonb_build_object('pad', repeat('x', 200)) "
+            "FROM generate_series(1, 500) AS g",
+            t_old,
+        )
+        await conn.execute("ANALYZE api_logs")
+        inline_plan_raw = await conn.fetchval(
+            "EXPLAIN (ANALYZE, FORMAT JSON) "
+            "SELECT l.id, l.timestamp FROM api_logs l "
+            "WHERE l.user_id IS NOT NULL AND l.request_payload IS NOT NULL "
+            "ORDER BY l.timestamp DESC LIMIT 5000"
+        )
+
+    assert [m for s in global_draw for m in s["user_messages"]] == ["newest"]
+    assert [m for s in user_draw for m in s["user_messages"]] == ["newest"]
+    inline_plan = json.loads(inline_plan_raw)[0]["Plan"]
+    plan_text = json.dumps(inline_plan)
+    assert "idx_api_logs_inline_payload_ts" in plan_text
+    assert "Seq Scan" not in plan_text

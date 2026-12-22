@@ -78,6 +78,13 @@ async def test_each_table_is_sixteen_slots_with_its_keys(scratch):
             "SELECT array_agg(indexdef ORDER BY indexname) FROM pg_indexes "
             "WHERE tablename = 'api_log_content' AND indexname LIKE 'idx_%'"
         )
+        inline_indexes = await conn.fetch(
+            "SELECT c.relname, i.indisvalid "
+            "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname IN ("
+            "  'idx_api_logs_inline_payload_ts', 'idx_api_logs_inline_payload_user_ts'"
+            ") ORDER BY c.relname"
+        )
         partitioned_by = await conn.fetchval(
             "SELECT pg_get_partkeydef('api_log_content'::regclass)"
         )
@@ -101,11 +108,15 @@ async def test_each_table_is_sixteen_slots_with_its_keys(scratch):
     assert partitioned_by == "LIST (slot)"
     assert content_indexes == [
         "CREATE INDEX idx_api_log_content_day ON ONLY public.api_log_content USING btree (day)",
-        "CREATE INDEX idx_api_log_content_payload_log ON ONLY public.api_log_content "
-        "USING btree (log_id DESC) WHERE (request_payload IS NOT NULL)",
-        "CREATE INDEX idx_api_log_content_payload_user ON ONLY public.api_log_content "
-        "USING btree (user_key, log_id DESC) WHERE (request_payload IS NOT NULL)",
+        "CREATE INDEX idx_api_log_content_payload_ts ON ONLY public.api_log_content "
+        "USING btree (logged_at DESC) WHERE ((request_payload IS NOT NULL) AND (user_key <> ''::text))",
+        "CREATE INDEX idx_api_log_content_payload_user_ts ON ONLY public.api_log_content "
+        "USING btree (user_key, logged_at DESC) WHERE (request_payload IS NOT NULL)",
         "CREATE INDEX idx_api_log_content_user ON ONLY public.api_log_content USING btree (user_key)",
+    ]
+    assert [(r["relname"], r["indisvalid"]) for r in inline_indexes] == [
+        ("idx_api_logs_inline_payload_ts", True),
+        ("idx_api_logs_inline_payload_user_ts", True),
     ]
     assert dict(ring_aware_col) == {
         "data_type": "boolean",

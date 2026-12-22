@@ -220,10 +220,11 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
     # Two-stage, set-oriented candidate selection so we never run correlated
     # ring subqueries before LIMIT (which would probe all 16 partitions per
     # scanned row when no payloads are retained). ``ring_pool`` reads the
-    # partial payload indexes on ``api_log_content``; ``inline_pool`` only
-    # checks pre-ring / inline rows newer than the oldest ring candidate once
-    # ``ring_pool`` fills the window. Full content is rebuilt through
-    # ``api_logs_full`` only for the drawn sample.
+    # timestamp-ordered partial payload indexes on ``api_log_content``;
+    # ``inline_pool`` reads the zero-write-cost partial inline-payload indexes
+    # on ``api_logs`` (an empty single-page index scan once pre-ring rows age
+    # out). Full content is rebuilt through ``api_logs_full`` only for the
+    # drawn sample.
     if user_id:
         rows = await conn.fetch(
             f"""
@@ -235,20 +236,14 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
                   AND c.request_payload IS NOT NULL
                   AND l.user_id = $1
                   AND {_row_filter}
-                ORDER BY l.timestamp DESC
+                ORDER BY c.logged_at DESC
                 LIMIT $2
-            ),
-            ring_floor AS (
-                SELECT CASE WHEN count(*) >= $2 THEN min(timestamp) END AS min_ts
-                FROM ring_pool
             ),
             inline_pool AS (
                 SELECT l.id, l.timestamp
                 FROM api_logs l
-                CROSS JOIN ring_floor rf
                 WHERE l.user_id = $1
                   AND l.request_payload IS NOT NULL
-                  AND (rf.min_ts IS NULL OR l.timestamp > rf.min_ts OR l.timestamp IS NULL)
                   AND {_row_filter}
                 ORDER BY l.timestamp DESC
                 LIMIT $2
@@ -284,20 +279,14 @@ async def _fetch_samples(conn, user_id: str | None, payload: UsageInsightsReques
                   AND c.request_payload IS NOT NULL
                   AND l.user_id IS NOT NULL
                   AND {_row_filter}
-                ORDER BY c.log_id DESC
+                ORDER BY c.logged_at DESC
                 LIMIT $1
-            ),
-            ring_floor AS (
-                SELECT CASE WHEN count(*) >= $1 THEN min(timestamp) END AS min_ts
-                FROM ring_pool
             ),
             inline_pool AS (
                 SELECT l.id, l.timestamp
                 FROM api_logs l
-                CROSS JOIN ring_floor rf
                 WHERE l.user_id IS NOT NULL
                   AND l.request_payload IS NOT NULL
-                  AND (rf.min_ts IS NULL OR l.timestamp > rf.min_ts OR l.timestamp IS NULL)
                   AND {_row_filter}
                 ORDER BY l.timestamp DESC
                 LIMIT $1
