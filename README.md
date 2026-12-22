@@ -52,7 +52,7 @@ for each request Nimbus offloads.
 ## Quickstart
 
 Try the [live demo](https://demo.hybridinference.org/) in your browser, or
-deploy your own gateway with Docker Compose and GNU Make.
+start your own gateway with Docker:
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git
@@ -60,15 +60,12 @@ cd hybridInference
 make up
 ```
 
-Open `http://localhost:3001` and enter the one-time setup code
-shown in your terminal to create your administrator account.
+1. Open `http://localhost:3001` and enter the setup code printed in your terminal to create an admin account.
+2. In **Admin → Routing**, connect a local GPU server or cloud provider and create a model.
+3. In **API Keys**, create a key and point your client at `http://localhost:8080/v1`.
 
-In **Admin → Routing**, connect a local model server or a cloud provider.
-Create a gateway API key under **API Keys** and point your OpenAI-compatible
-client to `http://localhost:8080/v1`.
-
-To combine local GPUs and cloud APIs with Nimbus and RouteWise, follow the
-[hybrid inference tutorial](https://www.hybridinference.org/tutorial/#local).
+To configure Nimbus and RouteWise, follow the
+[hybrid inference tutorial](https://www.hybridinference.org/tutorial/).
 
 ## Features
 
