@@ -8,17 +8,31 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
+import { cloneElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { getNimbusModel, saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
+import {
+  getNimbusDecisions,
+  getNimbusModel,
+  saveNimbusModel,
+  type NimbusInstances,
+} from '@/lib/api/nimbus';
 import { ProviderRoutesTab } from './ProviderRoutesTab';
+
+// JSDOM has no layout. Give Recharts a fixed viewport in place of ResizeObserver.
+vi.mock('recharts', async (original) => ({
+  ...(await original<typeof import('recharts')>()),
+  ResponsiveContainer: ({ children }: { children: React.ReactElement }) =>
+    cloneElement(children, { width: 640, height: 210 }),
+}));
 
 vi.mock('@/lib/api/nimbus', async (original) => ({
   ...(await original<typeof import('@/lib/api/nimbus')>()),
   getNimbusModel: vi.fn(),
+  getNimbusDecisions: vi.fn(),
   saveNimbusModel: vi.fn(),
 }));
 
@@ -479,6 +493,54 @@ describe('ProviderRoutesTab', () => {
       render(<ProviderRoutesTab />);
     };
 
+    it('loads Nimbus traffic on expansion, changes the window and resets on model change', async () => {
+      const empty = {
+        model_id: 'minimax-fast',
+        range: '7d' as const,
+        bucket_seconds: 21600,
+        local: 0,
+        remote: 0,
+        buckets: [],
+      };
+      vi.mocked(getNimbusDecisions)
+        .mockResolvedValueOnce({
+          ...empty,
+          range: '24h',
+          bucket_seconds: 3600,
+          local: 96,
+          remote: 4,
+          buckets: [{ bucket_start: new Date().toISOString(), local: 96, remote: 4 }],
+        })
+        .mockResolvedValueOnce(empty)
+        .mockRejectedValueOnce(new Error('Statistics unavailable'));
+      showRoutes([
+        fixedLocal,
+        fixedRemote,
+        { ...fixedLocal, model_id: 'qwen3-8b', route_id: 'engine-b', endpoint_id: 'engine-b' },
+      ]);
+      const local = within(await screen.findByTestId('nimbus-local-card'));
+      const toggle = local.getByRole('button', { name: 'Nimbus decisions' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(getNimbusDecisions).not.toHaveBeenCalled();
+      fireEvent.click(toggle);
+      expect(await local.findByText('100 requests · 96.0% Local · 4.0% Remote')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenCalledWith('minimax-fast', '24h');
+      const panel = within(local.getByRole('region', { name: 'Nimbus decisions' }));
+      expect(panel.getByText('Local')).toBeVisible();
+      expect(panel.getByText('Remote')).toBeVisible();
+      expect(panel.queryByText(/SLO|committed|admitted|declined/i)).toBeNull();
+      fireEvent.click(panel.getByRole('button', { name: '7d' }));
+      expect(await panel.findByText('No Nimbus decisions in this window.')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenLastCalledWith('minimax-fast', '7d');
+      expect(panel.queryByText(/96.0% Local/)).toBeNull();
+      chooseValue(screen.getByLabelText('Selected model'), 'qwen3-8b');
+      const next = await screen.findByRole('button', { name: 'Nimbus decisions', expanded: false });
+      expect(getNimbusDecisions).toHaveBeenCalledTimes(2);
+      fireEvent.click(next);
+      expect(await screen.findByText('Statistics unavailable')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenLastCalledWith('qwen3-8b', '24h');
+    });
+
     const cardHeaders = (card: HTMLElement) =>
       Array.from(
         within(card).getByText('Actions').parentElement!.children,
@@ -679,6 +741,7 @@ describe('ProviderRoutesTab', () => {
       await screen.findByText('Inactive while policy is Fixed');
       expect(getNimbusModel).toHaveBeenCalledWith('minimax-fast');
       chooseValue(screen.getByLabelText('Routing policy'), 'nimbus');
+      expect(screen.queryByRole('button', { name: 'Nimbus decisions' })).toBeNull();
       const fixed = screen.getByLabelText('Cloud TTFT fixed (ms)');
       const perToken = screen.getByLabelText('Cloud TTFT per input token (ms)');
       expect(fixed).toHaveValue(null);
@@ -883,6 +946,11 @@ describe('ProviderRoutesTab', () => {
       expect(quotaRow.getByText('of 5,000 today')).toBeInTheDocument();
 
       fireEvent.click(within(remoteCard).getByRole('button', { name: /RouteWise decisions/i }));
+      expect(screen.getByRole('button', { name: 'Nimbus decisions' })).toHaveAttribute(
+        'aria-expanded',
+        'false',
+      );
+      expect(getNimbusDecisions).not.toHaveBeenCalled();
       expect(await within(remoteCard).findByTestId('routewise-quota-summary')).toHaveTextContent(
         '4,877 left / 5,000',
       );

@@ -67,6 +67,8 @@ import { writeEach } from '@/components/features/admin/confirm/writeEach';
 import { ROUTING_MODELS_PATH } from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
+import { DecisionDisclosure } from './DecisionTimeline';
+import { NimbusDecisionsPanel } from './NimbusDecisionsPanel';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -874,7 +876,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
   const [offloadRoutes, setOffloadRoutes] = useState<OffloadRoute[]>([]);
   const [offloadQueue, setOffloadQueue] = useState<OffloadQueueInfo | null>(null);
   const [offloadLoadError, setOffloadLoadError] = useState<string | null>(null);
-  const [nimbusDecisionsOpen, setNimbusDecisionsOpen] = useState(false);
 
   // Loaded on its own so a failure here costs the offload panel, not the whole
   // routes table. Refreshed after the edits that can change whether a stored
@@ -2241,7 +2242,6 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     setWeightsError(null);
     setDraftConcurrencyLimits({});
     setConcurrencyErrors({});
-    setNimbusDecisionsOpen(false);
   };
 
   // Both weighted Nimbus pools share one draft. An invalid draft counts as a
@@ -3329,6 +3329,14 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
                 </div>
               </>
             )}
+            {isNimbus && (
+              <DecisionDisclosure
+                key={`nimbus-decisions-${selectedModel}`}
+                title="Nimbus decisions"
+              >
+                <NimbusDecisionsPanel modelId={selectedModel} />
+              </DecisionDisclosure>
+            )}
           </section>
 
           {nimbusUsesRoutewise && nimbusShowLocalWeights && (
@@ -3410,30 +3418,16 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
             )}
 
             {nimbusUsesRoutewise && (
-              <div className="border-t border-gray-100">
-                <button
-                  type="button"
-                  aria-expanded={nimbusDecisionsOpen}
-                  onClick={() => setNimbusDecisionsOpen((open) => !open)}
-                  className="flex w-full items-center justify-between gap-2 bg-gray-50/70 px-4 py-2.5 text-left text-[13px] font-medium text-gray-800 transition hover:bg-gray-50"
-                >
-                  <span className="flex items-center gap-2">
-                    <span aria-hidden className="text-[11px] text-gray-400">
-                      {nimbusDecisionsOpen ? '▾' : '▸'}
-                    </span>
-                    <span>RouteWise decisions</span>
-                  </span>
-                </button>
-                {nimbusDecisionsOpen && (
-                  <div className="border-t border-gray-100">
-                    <RoutewiseDecisionsPanel
-                      modelId={selectedModel}
-                      quotaRoutes={selectedQuotaRoutes}
-                      embedded
-                    />
-                  </div>
-                )}
-              </div>
+              <DecisionDisclosure
+                key={`routewise-decisions-${selectedModel}`}
+                title="RouteWise decisions"
+              >
+                <RoutewiseDecisionsPanel
+                  modelId={selectedModel}
+                  quotaRoutes={selectedQuotaRoutes}
+                  embedded
+                />
+              </DecisionDisclosure>
             )}
           </section>
         </div>

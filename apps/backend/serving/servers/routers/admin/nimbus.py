@@ -1,9 +1,10 @@
 """Configure SGLang admission processes without tying them to gateway workers."""
 
 import json
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config, nimbus_catalog, nimbus_routes
@@ -19,17 +20,24 @@ from serving.nimbus_manager.contract import (
     runtime_dir,
     validate_document,
 )
-from serving.schemas_admin import SaveNimbusInstanceRequest, SaveNimbusModelRequest
+from serving.schemas_admin import (
+    NimbusDecisionBucket,
+    NimbusDecisionsResponse,
+    SaveNimbusInstanceRequest,
+    SaveNimbusModelRequest,
+)
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     AppServices,
     get_admin_audit_actor,
+    get_db_pool,
     get_operational_store,
     get_services,
     model_router_transition_lock,
     verify_admin_access,
 )
 from serving.servers.routers.admin import provider_routes
+from serving.servers.routers.admin._common import DECISIONS_RANGE_SECONDS, require_db_pool
 from serving.servers.routers.admin.provider_routes import _validate_base_url
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
@@ -69,6 +77,55 @@ async def _settings(store, op_store, strategy_key: str | None) -> dict[str, str]
             "SELECT key, value FROM site_settings WHERE key = ANY($1::text[])", keys
         )
     return {row["key"]: row["value"] for row in rows}
+
+
+@router.get("/decisions")
+async def get_nimbus_decisions(
+    model_id: str = Query(min_length=1),
+    range: Literal["24h", "7d", "30d"] = "24h",
+    _admin: str = Depends(verify_admin_access),
+    pool=Depends(get_db_pool),
+) -> NimbusDecisionsResponse:
+    """Count successful requests once, by the pool Nimbus actually used.
+
+    Use the destination recorded at dispatch. Neither today's route membership
+    nor an offload attempt tells us which pool served a historical request.
+    Alias requests also carry the canonical model that owned the decision.
+    """
+    pool = require_db_pool(pool)
+    window_seconds, bucket_seconds = DECISIONS_RANGE_SECONDS[range]
+    rows = await pool.fetch(
+        """
+        SELECT to_timestamp(floor(extract(epoch FROM timestamp) / $3::int) * $3::int)
+                   AS bucket_start,
+               COUNT(*) FILTER (WHERE metadata->'nimbus'->>'destination' = 'local') AS local,
+               COUNT(*) FILTER (WHERE metadata->'nimbus'->>'destination' = 'remote') AS remote
+        FROM api_logs
+        WHERE metadata ? 'nimbus'
+          AND COALESCE(metadata->'nimbus'->>'model_id', model_id) = $1
+          AND timestamp >= NOW() - ($2::int * interval '1 second')
+          AND timestamp <= NOW()
+          AND status_code BETWEEN 200 AND 299
+          AND error IS NULL
+          AND (metadata->>'synthetic_probe') IS DISTINCT FROM 'true'
+          AND (metadata->>'empty_completion') IS DISTINCT FROM 'true'
+          AND metadata->'nimbus'->>'destination' IN ('local', 'remote')
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        model_id,
+        window_seconds,
+        bucket_seconds,
+    )
+    buckets = [NimbusDecisionBucket(**row) for row in rows]
+    return NimbusDecisionsResponse(
+        model_id=model_id,
+        range=range,
+        bucket_seconds=bucket_seconds,
+        local=sum(bucket.local for bucket in buckets),
+        remote=sum(bucket.remote for bucket in buckets),
+        buckets=buckets,
+    )
 
 
 @router.get("/instances")

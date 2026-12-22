@@ -20,27 +20,23 @@ import type {
   RoutewiseDecisionsResponse,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import {
+  AXIS_TICK,
+  DecisionRangeButtons,
+  fillDecisionBuckets,
+  fmtBucketLabel,
+  GRID_STROKE,
+  LEGEND_STYLE,
+  RANGE_WINDOW_SECONDS,
+  TOOLTIP_STYLE,
+  xTickInterval,
+} from './DecisionTimeline';
 
 interface RoutewiseDecisionsPanelProps {
   modelId: string;
   quotaRoutes?: ProviderRoute[];
   embedded?: boolean;
 }
-
-const RANGES: { key: RoutewiseDecisionsRange; label: string }[] = [
-  { key: '24h', label: '24h' },
-  { key: '7d', label: '7d' },
-  { key: '30d', label: '30d' },
-];
-
-// Full window span (seconds) per range, used to zero-fill bucket gaps so the
-// x-axis always covers the whole window even when the backend returns only the
-// non-empty buckets.
-const RANGE_WINDOW_SECONDS: Record<RoutewiseDecisionsRange, number> = {
-  '24h': 24 * 3600,
-  '7d': 7 * 24 * 3600,
-  '30d': 30 * 24 * 3600,
-};
 
 const DISTRIBUTION_COLORS = [
   '#2563eb',
@@ -56,19 +52,6 @@ const DISTRIBUTION_COLORS = [
   '#dc2626',
   '#a855f7',
 ] as const;
-
-const AXIS_TICK = { fontSize: 11, fill: '#6b7280' } as const;
-const LEGEND_STYLE = { fontSize: 11, color: '#6b7280' } as const;
-const GRID_STROKE = '#e5e7eb';
-
-const TOOLTIP_STYLE = {
-  fontSize: 12,
-  borderRadius: 8,
-  border: '1px solid #e5e7eb',
-  boxShadow: '0 1px 3px rgba(0,0,0,0.08)',
-  background: '#fff',
-  padding: '6px 8px',
-} as const;
 
 // Order is the legend order.
 const TIER_ORDER = ['on_demand', 'quota', 'concurrency'] as const;
@@ -86,44 +69,23 @@ const HEDGE_SEGMENTS = [
   { key: 'hedged_backup_won', label: 'hedged · backup won', color: '#f28e2b' },
 ] as const;
 
-// Client-side zero-fill: the backend returns only non-empty buckets, so a
-// window with one burst of traffic would otherwise render a single bar
-// spanning the whole chart. Generates the complete epoch-aligned series
-// (matching the backend's to_timestamp(floor(epoch/bucket)*bucket) alignment)
-// from the window start through now, merging server buckets in and filling
-// gaps with zero buckets.
 export function fillBucketGaps(
   buckets: RoutewiseDecisionBucket[],
   bucketSeconds: number,
   windowSeconds: number,
   nowMs: number,
-): RoutewiseDecisionBucket[] {
-  if (!Number.isFinite(bucketSeconds) || bucketSeconds <= 0) return buckets;
-  const byStart = new Map<number, RoutewiseDecisionBucket>();
-  for (const bucket of buckets) {
-    const epochMs = Date.parse(bucket.bucket_start);
-    if (Number.isNaN(epochMs)) continue;
-    byStart.set(Math.floor(epochMs / 1000 / bucketSeconds) * bucketSeconds, bucket);
-  }
-  const nowSec = Math.floor(nowMs / 1000);
-  const startSec = Math.floor((nowSec - windowSeconds) / bucketSeconds) * bucketSeconds;
-  const filled: RoutewiseDecisionBucket[] = [];
-  for (let t = startSec; t <= nowSec; t += bucketSeconds) {
-    filled.push(
-      byStart.get(t) ?? {
-        bucket_start: new Date(t * 1000).toISOString(),
-        counts: {},
-        hedge: { not_hedged: 0, hedged_primary_won: 0, hedged_backup_won: 0 },
-      },
-    );
-  }
-  return filled;
-}
-
-// With a zero-filled axis of ~24-30 categories, showing every tick label turns
-// the axis to mush; aim for roughly six labels.
-function xTickInterval(categoryCount: number): number {
-  return Math.max(0, Math.ceil(categoryCount / 6) - 1);
+) {
+  return fillDecisionBuckets<RoutewiseDecisionBucket>(
+    buckets,
+    bucketSeconds,
+    windowSeconds,
+    nowMs,
+    (bucket_start) => ({
+      bucket_start,
+      counts: {},
+      hedge: { not_hedged: 0, hedged_primary_won: 0, hedged_backup_won: 0 },
+    }),
+  );
 }
 
 function shortEndpoint(modelId: string, endpoint: string): string {
@@ -156,17 +118,6 @@ function distributionColorForEndpoint(endpoint: string, usedColors: Set<string>)
 
 function tierLabel(type: string): string {
   return TIER_META[type]?.label ?? type;
-}
-
-function fmtBucketLabel(iso: string, range: RoutewiseDecisionsRange): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  if (range === '24h') {
-    return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-  }
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${mm}-${dd}`;
 }
 
 function fmtPct(count: number, total: number): string {
@@ -414,22 +365,7 @@ export function RoutewiseDecisionsPanel({
           <h2 className="text-[14px] font-semibold text-gray-900">RouteWise decisions</h2>
         )}
         <div className="flex items-center gap-2">
-          <div className="flex gap-1">
-            {RANGES.map(({ key, label }) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setRange(key)}
-                className={`rounded-md px-3 py-1.5 text-[12px] font-medium transition ${
-                  range === key
-                    ? 'bg-gray-900 text-white'
-                    : 'text-gray-500 hover:bg-gray-100 hover:text-gray-900'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <DecisionRangeButtons range={range} onChange={setRange} />
           <button
             type="button"
             disabled={!modelId || loading}

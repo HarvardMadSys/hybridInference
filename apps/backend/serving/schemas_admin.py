@@ -2345,6 +2345,25 @@ class RoutewiseHedgeSummary(BaseModel):
     median_hedge_delay_ms: float | None = None
 
 
+class NimbusDecisionBucket(BaseModel):
+    """Successful Nimbus requests by final destination in one time bucket."""
+
+    bucket_start: datetime
+    local: int
+    remote: int
+
+
+class NimbusDecisionsResponse(BaseModel):
+    """Final destinations for one model, with empty time buckets omitted."""
+
+    model_id: str
+    range: Literal["24h", "7d", "30d"]
+    bucket_seconds: int
+    local: int
+    remote: int
+    buckets: list[NimbusDecisionBucket]
+
+
 class RoutewiseDecisionBucketHedge(BaseModel):
     """Hedge outcome counts over all routewise rows in one time bucket.
 
@@ -3944,6 +3963,8 @@ __all__ = [
     "ListUsersResponse",
     "ModelOffloadRouteResponse",
     "ModelVisibilityItem",
+    "NimbusDecisionBucket",
+    "NimbusDecisionsResponse",
     "OffloadRouteItem",
     "OpenRouterProviderOption",
     "ProbeProviderDefinitionRequest",

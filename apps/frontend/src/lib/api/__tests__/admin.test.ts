@@ -52,6 +52,7 @@ import {
   updateExperimentSettings,
 } from '../admin';
 import type { RuntimeModelCapabilities, SaveExperimentPayload } from '../admin';
+import { getNimbusDecisions } from '../nimbus';
 import { setAccessToken } from '../client';
 
 const ROUTE_CAPABILITIES: RuntimeModelCapabilities = {
@@ -1668,6 +1669,25 @@ describe('routewise settings client', () => {
       idle_only: false,
     });
   });
+});
+
+it('requests Nimbus decisions with the encoded model and time range', async () => {
+  const data = {
+    model_id: 'zai/glm + test',
+    range: '30d',
+    bucket_seconds: 86400,
+    local: 0,
+    remote: 0,
+    buckets: [],
+  };
+  fetchMock.mockResolvedValueOnce(Response.json(data));
+  expect(await getNimbusDecisions(data.model_id, '30d')).toEqual(data);
+  const [url, init] = fetchMock.mock.calls[0];
+  const parsed = new URL(String(url), 'http://console.test');
+  expect(parsed.pathname).toMatch(/\/admin\/nimbus\/decisions$/);
+  expect(parsed.searchParams.get('model_id')).toBe(data.model_id);
+  expect(parsed.searchParams.get('range')).toBe('30d');
+  expect(init.headers.get('Authorization')).toMatch(/^Bearer /);
 });
 
 describe('routewise decisions client', () => {

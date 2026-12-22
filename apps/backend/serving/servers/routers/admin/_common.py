@@ -22,6 +22,14 @@ if TYPE_CHECKING:
     from serving.storage.base import OperationalStore
 
 
+# Nimbus and RouteWise use the same lookback windows and bucket widths, in seconds.
+DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
+    "24h": (86_400, 3_600),
+    "7d": (604_800, 21_600),
+    "30d": (2_592_000, 86_400),
+}
+
+
 def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
     """Enforce the admin analytics routes' existing missing-database response."""
     if pool is None:

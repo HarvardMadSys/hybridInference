@@ -261,6 +261,8 @@ class _Step:
     sends, and on the response or the error it ends with.
 
     Attributes:
+        decision: The pool chosen for this step, recorded on its frames and
+            reply. A refusal that dispatches no pool has no decision.
         after_local: Whether the local step ran before this one, which makes this
             step a new attempt.
         earlier: The failed attempts of the step before this one.
@@ -268,6 +270,7 @@ class _Step:
             None when it did not.
     """
 
+    decision: dict[str, str] | None = None
     after_local: bool = False
     earlier: tuple[dict[str, Any], ...] = ()
     offload: str | None = None
@@ -292,6 +295,7 @@ class _Step:
 
     def stamp(self, routing: dict[str, Any]) -> None:
         """Restate this step's history on a routing frame its pool sent."""
+        routing["nimbus"] = self.decision
         self.mark(routing)
         if self.earlier and routing.get("fallback"):
             existing = routing.get("failed_attempts")
@@ -309,6 +313,7 @@ class _Step:
             response["_routing"] = routing
         if self.after_local:
             routing["fallback"] = True
+        routing["nimbus"] = self.decision
         self.mark(routing)
         tag_backend(response, backend)
         return response
@@ -406,6 +411,17 @@ class NimbusRouter:
     def model_id(self) -> str | None:
         """Return the one model this router serves, once attached."""
         return self._model_id
+
+    def decision_metadata(self, model_id: str, *, local: bool) -> dict[str, str]:
+        """Name the serving pool and, for a logged alias, its owner at dispatch.
+
+        Both chat and Messages keep registry aliases in the log's model_id.
+        The attached router owns the canonical id even if the alias later moves.
+        """
+        decision = {"destination": "local" if local else "remote"}
+        if self._model_id is not None and self._model_id != model_id:
+            decision["model_id"] = self._model_id
+        return decision
 
     @property
     def uses_cloud_routewise(self) -> bool:
@@ -826,7 +842,7 @@ class NimbusRouter:
         """Return the process's decline of this request, when the local step ended in one."""
         return next((exc for exc in ledger.unsent if isinstance(exc, EngineDeclined)), None)
 
-    def _cloud_step(self, ledger: AttemptLedger, plan: _Plan) -> _Step:
+    def _cloud_step(self, model_id: str, ledger: AttemptLedger, plan: _Plan) -> _Step:
         """Return the cloud step of a request the local step did not serve.
 
         Its reason is the process's own when it declined the request,
@@ -847,6 +863,7 @@ class NimbusRouter:
         else:
             reason = None
         return _Step(
+            decision=self.decision_metadata(model_id, local=False),
             after_local=plan.local is not None,
             earlier=tuple(ledger.attempts),
             offload=reason,
@@ -1020,7 +1037,7 @@ class NimbusRouter:
                 left_unsent=_declined if may_decline else None,
             )
 
-        step = _Step()
+        step = _Step(decision=self.decision_metadata(model_id, local=True))
         if plan.local is not None:
             with req_ctx.push(**admission_context(plan.terms)):
                 response = await run(local_pool, _LOCAL, plan.local, may_decline=True)
@@ -1029,7 +1046,7 @@ class NimbusRouter:
         ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
         cloud = None if ended else self._cloud_options(model_id, plan)
         if cloud is not None:
-            step = self._cloud_step(ledger, plan)
+            step = self._cloud_step(model_id, ledger, plan)
             self._log_offload(model_id, plan, step, ledger)
             response = await run(cloud_pool, _CLOUD, cloud, may_decline=False)
             if response is not None:
@@ -1104,7 +1121,7 @@ class NimbusRouter:
                 )
             )
 
-        step = _Step()
+        step = _Step(decision=self.decision_metadata(model_id, local=True))
         if plan.local is not None:
             outcome = StreamOutcome()
             # Pushed around the whole step, as the shared router pushes its own
@@ -1120,7 +1137,7 @@ class NimbusRouter:
         ended = bool(ledger.errors) and ledger.refusals_end_plan(model_id)
         cloud = None if ended else self._cloud_options(model_id, plan)
         if cloud is not None:
-            step = self._cloud_step(ledger, plan)
+            step = self._cloud_step(model_id, ledger, plan)
             self._log_offload(model_id, plan, step, ledger)
             outcome = StreamOutcome()
             async with run(cloud_pool, _CLOUD, cloud, outcome, step, may_decline=False) as chunks:
