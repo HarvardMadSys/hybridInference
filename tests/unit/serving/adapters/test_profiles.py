@@ -9,6 +9,7 @@ import pytest
 from serving.adapters.profiles import (
     _DEFAULT_STREAM_IDLE_TIMEOUT_S,
     ProviderProfile,
+    drop_reasoning_only_turns,
     get_stream_idle_timeout_seconds,
     normalize_messages_for_profile,
     normalize_tools_for_profile,
@@ -310,3 +311,68 @@ def test_licensing_does_not_invent_a_zero_without_a_details_key() -> None:
     info = normalize_usage_default(usage, null_cache_details_means_miss=True)
 
     assert info.cache_read_reported is False
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-only assistant turns: Cohere's own models (#2137)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "upstream_model",
+    [
+        "CohereLabs/c4ai-command-a-03-2025",
+        "CohereLabs/c4ai-command-a-03-2025:cohere",
+        "cohere/command-a",
+        "c4ai-aya-expanse-32b",
+        "command-r-plus",
+        "command-r7b-12-2024",
+        "command-a",
+    ],
+)
+def test_reasoning_only_turn_is_dropped_for_a_cohere_model(upstream_model: str) -> None:
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "reasoning_content": "Let me think."},
+        {"role": "user", "content": "Go on."},
+    ]
+    original = copy.deepcopy(messages)
+
+    assert drop_reasoning_only_turns(upstream_model, messages) == [messages[0], messages[2]]
+    assert messages == original
+
+
+@pytest.mark.parametrize(
+    "upstream_model",
+    [
+        "deepseek-ai/DeepSeek-V4-Flash:cohere",
+        "Qwen/Qwen3-0.6B",
+        "my-command-model",
+        "acme/command-line-coder",
+        "coherent-labs/foo-7b",
+    ],
+)
+def test_reasoning_only_turn_is_kept_for_other_models(upstream_model: str) -> None:
+    """Also for another vendor's model that Cohere serves, which takes the turn."""
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "reasoning_content": "Let me think."},
+        {"role": "user", "content": "Go on."},
+    ]
+    assert drop_reasoning_only_turns(upstream_model, messages) == messages
+
+
+def test_cohere_model_keeps_turns_with_an_answer_or_a_tool_call() -> None:
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hello.", "reasoning_content": "Greet."},
+        {"role": "user", "content": "read it"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Read first.",
+            "tool_calls": [_tool_call("a")],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "text"},
+    ]
+    assert drop_reasoning_only_turns("cohere/command-a", messages) == messages

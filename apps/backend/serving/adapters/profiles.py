@@ -7,6 +7,7 @@ format. Names are chosen to grow into a fuller framework later.
 from __future__ import annotations
 
 import math
+import re
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -209,6 +210,43 @@ def normalize_messages_for_profile(
     if profile != ProviderProfile.MINIMAX or not messages:
         return messages
     return _enforce_minimax_tool_adjacency(messages)
+
+
+# Cohere's own models by upstream name: ``CohereLabs/c4ai-command-a-03-2025``,
+# ``cohere/command-a``, ``command-r-plus``. Matched at the start of the name or
+# of a path segment, so a provider suffix (``DeepSeek-V4-Flash:cohere``) is not
+# one: another vendor's model that Cohere serves takes an empty turn.
+_COHERE_MODEL_RE = re.compile(
+    r"(?:^|/)(?:cohere(?:labs|forai)?[/._-]|c4ai-|command-(?:a|r7b|r|light|nightly)(?:[-:.]|$))",
+    re.IGNORECASE,
+)
+
+
+def drop_reasoning_only_turns(
+    upstream_model: str, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop assistant turns holding only reasoning, for Cohere's own models.
+
+    A reply cut off while thinking comes back as an assistant message with
+    empty content and ``reasoning_content``. Cohere was reported to refuse it
+    ("must have non-empty content or tool calls", #2137), and the client sends
+    it again with every later turn. Other upstreams read it, so this goes by
+    the model asked for, not by the profile, which names the provider.
+
+    Copy-on-write: the input list and its messages are never mutated.
+    """
+    if not _COHERE_MODEL_RE.search(upstream_model):
+        return messages
+    return [
+        msg
+        for msg in messages
+        if not (
+            msg.get("role") == "assistant"
+            and msg.get("reasoning_content")
+            and not msg.get("content")
+            and not msg.get("tool_calls")
+        )
+    ]
 
 
 def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -51,6 +51,7 @@ from .processors import get_processor
 from .profiles import (
     ProviderProfile,
     default_chat_path,
+    drop_reasoning_only_turns,
     extract_tool_calls_for_profile,
     filter_response_format,
     filter_sampling_params,
@@ -894,6 +895,7 @@ class OpenAICompatAdapter(BaseAdapter):
         messages = merge_leading_system_messages(messages)
         messages = move_tool_media(messages)
         messages = normalize_messages_for_profile(self._usage_profile, messages)
+        messages = drop_reasoning_only_turns(self._get_model_identifier(), messages)
         messages = _sanitize_tool_call_arguments(
             messages,
             endpoint_id=getattr(self.config, "endpoint_id", None) or self.config.provider,
