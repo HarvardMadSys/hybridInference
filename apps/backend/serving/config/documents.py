@@ -18,6 +18,7 @@ cookies counted: a key there named like a cookie is not refused
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -202,23 +203,34 @@ class _ObjectPairs(list[tuple[str, Any]]):
     """Raw JSON object ``(key, value)`` pairs, preserving duplicate keys for credential scans."""
 
 
-def _parse_pairs(text: str) -> tuple[_ObjectPairs, bool]:
-    """Parse *text* preserving every ``(key, value)`` pair, and report whether keys repeated."""
+def _parse_document_and_duplicates(text: str) -> tuple[dict[str, Any], bool]:
+    """Parse *text* into a JSON object in one pass, noting whether any object repeated a key."""
+    if not text.strip():
+        return {}, False
     duplicates = False
 
-    def hook(pairs: list[tuple[str, Any]]) -> _ObjectPairs:
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         nonlocal duplicates
-        if len({key for key, _ in pairs}) != len(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
             duplicates = True
-        return _ObjectPairs(pairs)
+        return result
 
     try:
-        value = json.loads(text, object_pairs_hook=hook) if text.strip() else _ObjectPairs()
+        value = json.loads(text, object_pairs_hook=hook)
     except (ValueError, TypeError):
         raise DocumentError("must be a valid JSON object") from None
-    if not isinstance(value, _ObjectPairs):
+    if not isinstance(value, dict):
         raise DocumentError("must be a JSON object")
     return value, duplicates
+
+
+def _parse_pairs(text: str) -> _ObjectPairs:
+    """Parse *text* preserving every ``(key, value)`` pair when duplicate keys exist."""
+    value = json.loads(text, object_pairs_hook=_ObjectPairs) if text.strip() else _ObjectPairs()
+    if not isinstance(value, _ObjectPairs):
+        raise DocumentError("must be a JSON object")
+    return value
 
 
 def _credentials(
@@ -310,15 +322,21 @@ def _cookies_inline(key: str, text: str | None) -> tuple[Any, list[str], bool]:
     if kind is None or kind in ("distribution", "branding") or not (text or "").strip():
         return None, [], False
     try:
-        pairs, duplicates = _parse_pairs(text or "")
-        value = parse(text or "")
+        value, duplicates = _parse_document_and_duplicates(text or "")
     except DocumentError:
         return None, [], False
-    raw_found: list[str] = []
-    _scan_inline_cookies(pairs, raw_found)
     scrubbed_found: list[str] = []
     scrubbed = _without_inline_cookies(value, scrubbed_found)
-    return scrubbed, raw_found or scrubbed_found, duplicates
+    if not duplicates:
+        return scrubbed, scrubbed_found, False
+    raw_found: list[str] = []
+    _scan_inline_cookies(_parse_pairs(text or ""), raw_found)
+    return scrubbed, raw_found or scrubbed_found, True
+
+
+@functools.lru_cache(maxsize=64)
+def _inline_cookies_cached(key: str, text: str) -> tuple[str, ...]:
+    return tuple(_cookies_inline(key, text)[1])
 
 
 def inline_cookies(key: str, text: str | None) -> tuple[str, ...]:
@@ -328,7 +346,9 @@ def inline_cookies(key: str, text: str | None) -> tuple[str, ...]:
     ``cookie``), typed in rather than referenced as ``${NAME}``. Never a value.
     Empty for any other setting, and for a document that holds none.
     """
-    return tuple(_cookies_inline(key, text)[1])
+    if not text:
+        return ()
+    return _inline_cookies_cached(key, text)
 
 
 def inline_cookie_problem(key: str, text: str | None) -> str | None:
@@ -340,6 +360,7 @@ def inline_cookie_problem(key: str, text: str | None) -> str | None:
     return _INLINE.format(path=found[0]) + more
 
 
+@functools.lru_cache(maxsize=64)
 def withhold_inline_cookies(key: str, text: str) -> str:
     """*text*, the document stored as *key*, with each cookie or shadowed duplicate key withheld.
 
@@ -351,6 +372,28 @@ def withhold_inline_cookies(key: str, text: str) -> str:
     if value is None:
         return text
     return encode(value) if (found or duplicates) else text
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_catalog_entry_problem(
+    text: str,
+    default_router: str | None,
+    _adapter_kinds: frozenset[str],
+    _processor_names: frozenset[str],
+) -> str | None:
+    try:
+        value = parse(text)
+    except DocumentError:
+        return None
+    from serving.servers.registry import catalog_entry_problems
+
+    problems = catalog_entry_problems(value, default_router=default_router)
+    if not problems:
+        return None
+    shown = list(problems[:_REASONS_SHOWN])
+    if len(problems) > _REASONS_SHOWN:
+        shown.append(f"{len(problems) - _REASONS_SHOWN} more")
+    return "; ".join(shown)
 
 
 def catalog_entry_problem(
@@ -365,19 +408,27 @@ def catalog_entry_problem(
     """
     if key != "MODEL_CATALOG" or not (text or "").strip():
         return None
-    try:
-        value = parse(text or "")
-    except DocumentError:
-        return None
-    from serving.servers.registry import catalog_entry_problems
+    from serving.adapters.processors import _PROCESSOR_MAP
+    from serving.servers.registry import ADAPTER_FACTORIES
 
-    problems = catalog_entry_problems(value, default_router=default_router)
-    if not problems:
-        return None
-    shown = list(problems[:_REASONS_SHOWN])
-    if len(problems) > _REASONS_SHOWN:
-        shown.append(f"{len(problems) - _REASONS_SHOWN} more")
-    return "; ".join(shown)
+    return _cached_catalog_entry_problem(
+        text or "",
+        default_router,
+        frozenset(ADAPTER_FACTORIES),
+        frozenset(_PROCESSOR_MAP),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_catalog_in_force_error(text: str) -> str | None:
+    try:
+        value, duplicates = _parse_document_and_duplicates(text)
+        if duplicates:
+            _credentials(_parse_pairs(text), in_force=True)
+        check("models", value, in_force=True)
+    except DocumentError as exc:
+        return str(exc)
+    return None
 
 
 def validate(key: str, text: str, *, in_force: bool = False) -> None:
@@ -393,13 +444,18 @@ def validate(key: str, text: str, *, in_force: bool = False) -> None:
         DocumentError: Naming where the problem is and what kind it is, never
             a value from the document, so Admin can show the message as it is.
     """
+    if key == "MODEL_CATALOG" and in_force:
+        problem = _cached_catalog_in_force_error(text)
+        if problem is not None:
+            raise DocumentError(problem)
+        return
     kind = KEY_KINDS[key]
-    pairs, _ = _parse_pairs(text)
-    if kind not in ("distribution", "branding"):
-        _credentials(pairs, in_force=in_force)
-    check(kind, parse(text), in_force=in_force)
-    if kind == "distribution" and pairs:
-        _credentials(pairs, references=False)
+    value, duplicates = _parse_document_and_duplicates(text)
+    if duplicates and kind not in ("distribution", "branding"):
+        _credentials(_parse_pairs(text), in_force=in_force)
+    check(kind, value, in_force=in_force)
+    if duplicates and kind == "distribution":
+        _credentials(_parse_pairs(text), references=False)
 
 
 def check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:

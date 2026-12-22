@@ -12,6 +12,7 @@ from serving.config import app_config
 from serving.config.documents import (
     WITHHELD_COOKIE,
     DocumentError,
+    catalog_entry_problem,
     get,
     inline_cookies,
     resolve_credentials,
@@ -19,7 +20,7 @@ from serving.config.documents import (
     validate,
     withhold_inline_cookies,
 )
-from serving.servers.registry import register_from_models_document
+from serving.servers.registry import ADAPTER_FACTORIES, register_from_models_document
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
 
@@ -367,3 +368,55 @@ async def test_migrated_nested_credentials_reach_the_adapter_without_changing_me
     register_from_models_document(router, document)
     body = router.routes["nested"].adapters[0][0].config.extra_body
     assert body == {"custom_token": "legacy-private-token", "literal": "${LITERAL}"}
+
+
+def test_shadowed_duplicate_keys_are_refused_and_withheld():
+    shadowed_secret = '{"models": [], "extra": {"api_key": "sk-plain", "api_key": "${API_KEY}"}}'
+    with pytest.raises(DocumentError, match="/extra/api_key must reference"):
+        validate("MODEL_CATALOG", shadowed_secret)
+    with pytest.raises(DocumentError, match="/extra/api_key must reference"):
+        validate("MODEL_CATALOG", shadowed_secret, in_force=True)
+
+    shadowed_cookie = (
+        '{"models": [], "session_cookies": {"chat": "sid=raw", "chat": "${CHAT_COOKIE}"}}'
+    )
+    assert inline_cookies("MODEL_CATALOG", shadowed_cookie) == ("/session_cookies/chat",)
+    shown = withhold_inline_cookies("MODEL_CATALOG", shadowed_cookie)
+    assert "sid=raw" not in shown
+    assert shown.count('"chat"') == 1
+
+
+def test_catalog_entry_problem_cache_tracks_default_router_and_adapters(monkeypatch):
+    inherited = json.dumps(
+        {
+            "models": [
+                {
+                    "id": "demo",
+                    "name": "Demo",
+                    "provider": "vllm",
+                    "base_url": "http://localhost:9/v1",
+                    "router_params": {"not_a_fixed_param": True},
+                }
+            ]
+        }
+    )
+    assert catalog_entry_problem("MODEL_CATALOG", inherited, default_router=None) is None
+    assert "router_params" in (
+        catalog_entry_problem("MODEL_CATALOG", inherited, default_router="fixed") or ""
+    )
+
+    custom_kind = json.dumps(
+        {
+            "models": [
+                {
+                    "id": "ext",
+                    "name": "Ext",
+                    "provider": "ephemeral-test-adapter",
+                    "base_url": "http://localhost:9/v1",
+                }
+            ]
+        }
+    )
+    assert "no adapter kind" in (catalog_entry_problem("MODEL_CATALOG", custom_kind) or "")
+    monkeypatch.setitem(ADAPTER_FACTORIES, "ephemeral-test-adapter", lambda config: None)
+    assert catalog_entry_problem("MODEL_CATALOG", custom_kind) is None
