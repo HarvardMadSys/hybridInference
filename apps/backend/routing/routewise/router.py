@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -205,7 +205,7 @@ class _ProbeConcurrencyGate:
 
     def __init__(self) -> None:
         self._active = 0
-        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._waiters: OrderedDict[asyncio.Future[None], None] = OrderedDict()
 
     @property
     def limit(self) -> int:
@@ -231,7 +231,7 @@ class _ProbeConcurrencyGate:
             self._active += 1
             return
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._waiters.append(waiter)
+        self._waiters[waiter] = None
         try:
             await waiter
         except asyncio.CancelledError:
@@ -242,8 +242,7 @@ class _ProbeConcurrencyGate:
                 # ends probing altogether.
                 self._release()
             else:
-                with contextlib.suppress(ValueError):
-                    self._waiters.remove(waiter)
+                self._waiters.pop(waiter, None)
             raise
 
     def _release(self) -> None:
@@ -265,7 +264,7 @@ class _ProbeConcurrencyGate:
         self._active = max(self._active - 1, 0)
         limit = self.limit
         while self._waiters and self._active < limit:
-            waiter = self._waiters.popleft()
+            waiter, _ = self._waiters.popitem(last=False)
             if waiter.done():
                 continue
             self._active += 1

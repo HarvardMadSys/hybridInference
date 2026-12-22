@@ -633,3 +633,69 @@ def test_total_outage_converges_on_a_fully_muted_pool(monkeypatch):
     assert pool._keys[1].cooldown_until > fake_now[0]
     with pytest.raises(KeyPoolExhausted):
         pool.acquire("user-B")
+
+
+def test_affinity_cap_and_overwrite_preserve_expiry_order(monkeypatch):
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    monkeypatch.setattr(pool, "MAX_AFFINITY_ENTRIES", 3)
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    pool.acquire("u1", role="free")
+    fake_now[0] += 10.0
+    pool.acquire("u2", role="free")
+    fake_now[0] += 10.0
+    pool.acquire("u3", role="free")
+
+    # Overwriting u1 in acquire_with (role mismatch drops bound) must move u1 to the tail
+    # so u2 becomes the oldest entry both for LRU capping and head-based TTL sweeping.
+    fake_now[0] += 10.0
+    result = pool.acquire_with("u1", lambda _k: "ok", role="pro")
+    assert result is not None
+
+    pool.acquire("u4", role="free")
+    assert list(pool._affinity) == ["u3", "u1", "u4"]
+
+    # Advance past u3's expiry (1020 + 300 = 1320) while u1/u4 remain live (1330).
+    fake_now[0] = 1325.0
+    pool.acquire("u5", role="free")
+    assert "u3" not in pool._affinity
+    assert list(pool._affinity) == ["u1", "u4", "u5"]
+
+
+def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypatch):
+    """Both acquire paths sample monotonic time under the lock and sweep only from the head."""
+    from collections import OrderedDict
+
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    fake_now = [1000.0]
+    sampled_under_lock: list[bool] = []
+
+    def locked_monotonic() -> float:
+        sampled_under_lock.append(pool._lock.locked())
+        return fake_now[0]
+
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", locked_monotonic)
+    pool.acquire("u0")
+    pool.acquire_with("u1", lambda _k: "ok")
+    assert sampled_under_lock == [True, True]
+
+    # Spy on _affinity.items() iteration steps past SWEEP_THRESHOLD to confirm O(1) head peeking.
+    iter_steps = 0
+
+    class _CountingOrderedDict(OrderedDict):
+        def items(self):
+            def _gen():
+                nonlocal iter_steps
+                for item in super(_CountingOrderedDict, self).items():
+                    iter_steps += 1
+                    yield item
+
+            return _gen()
+
+    pool._affinity = _CountingOrderedDict(pool._affinity)
+    for i in range(2, pool.SWEEP_THRESHOLD + 500):
+        pool.acquire(f"user-{i}")
+    assert pool.affinity_count() == pool.SWEEP_THRESHOLD + 500
+    # Each acquire peeks only the single live head entry (1 step per call, never O(N)).
+    assert iter_steps == pool.SWEEP_THRESHOLD + 498
