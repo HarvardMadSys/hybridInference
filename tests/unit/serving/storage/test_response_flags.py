@@ -117,6 +117,12 @@ def test_a_success_without_output_is_an_empty_completion(response: dict[str, Any
     assert _flags(response, status_code=499) == {}
 
 
+def test_redacted_thinking_is_output() -> None:
+    redacted = {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4a"}
+
+    assert _flags(_anthropic(redacted, stop="max_tokens")) == {}
+
+
 @pytest.mark.parametrize(
     "response",
     [
@@ -138,7 +144,16 @@ _NAMED = {"type": "function", "function": {"name": "f"}}
 
 
 @pytest.mark.parametrize(
-    "tool_choice", ["required", "any", _NAMED, {"type": "any"}, {"type": "tool", "name": "f"}]
+    "tool_choice",
+    [
+        "required",
+        "any",
+        _NAMED,
+        {"type": "any"},
+        {"type": "tool", "name": "f"},
+        {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": []}},
+        {"type": "allowed_tools", "mode": "required", "tools": []},
+    ],
 )
 def test_a_demanded_tool_call_that_did_not_come_is_flagged(tool_choice: Any) -> None:
     expected = {"output_flags": ["missing_tool_call"]}
@@ -152,7 +167,17 @@ def test_a_demanded_tool_call_that_did_not_come_is_flagged(tool_choice: Any) -> 
     assert _flags(_chat(text, tool_calls=[_call()]), tool_choice=tool_choice) == {}
 
 
-@pytest.mark.parametrize("tool_choice", [None, "auto", "none", {"type": "auto"}, {"type": ["any"]}])
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        None,
+        "auto",
+        "none",
+        {"type": "auto"},
+        {"type": ["any"]},
+        {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}},
+    ],
+)
 def test_a_tool_left_unused_by_choice_is_not_flagged(tool_choice: Any) -> None:
     assert _flags(_chat("No tool needed."), tool_choice=tool_choice) == {}
 

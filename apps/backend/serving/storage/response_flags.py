@@ -109,7 +109,8 @@ def _read_output(response: Any) -> tuple[list[str], bool, str] | None:
                 # A string only when the call was cut off or malformed.
                 texts.append(block.get("input"))
             else:
-                texts += [block.get("thinking"), block.get("text")]
+                # ``data``: the ciphertext of redacted thinking, output all the same.
+                texts += [block.get("thinking"), block.get("text"), block.get("data")]
     else:
         return None
     texts = [text for text in texts if isinstance(text, str) and text]
@@ -119,7 +120,13 @@ def _read_output(response: Any) -> tuple[list[str], bool, str] | None:
 def _forces_tool_call(tool_choice: Any) -> bool:
     if isinstance(tool_choice, str):
         return tool_choice in _FORCING_MODES
-    kind = tool_choice.get("type") if isinstance(tool_choice, dict) else None
+    if not isinstance(tool_choice, dict):
+        return False
+    kind = tool_choice.get("type")
+    if kind == "allowed_tools":
+        # The mode is inside on chat completions, beside the type on Responses.
+        allowed = tool_choice.get("allowed_tools")
+        return (allowed if isinstance(allowed, dict) else tool_choice).get("mode") == "required"
     return isinstance(kind, str) and kind in _FORCING_TYPES
 
 
