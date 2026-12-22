@@ -69,24 +69,26 @@ To configure Nimbus and RouteWise, follow the
 
 ## Features
 
-- **API compatibility.** Use OpenAI Chat Completions, Completions, Responses,
-  Embeddings and Batch, or Anthropic Messages.
-- **Shared GPUs.** Connect vLLM, SGLang or Ollama on dedicated servers, lab
-  workstations or GPUs allocated through Slurm. Clients keep the same model
-  name as GPU allocations change.
-- **Per-model routing.** The default `fixed` router supports weighted traffic
-  splits and session affinity. You can also use RouteWise, Nimbus or both.
-- **Failover.** Before streaming starts, the default router can retry a failed
-  request on another endpoint serving the same model.
-- **Team access and budgets.** Configure SSO, model access and per-user
-  concurrency limits in the admin console. Set budgets per account, project
-  or API key. The gateway reserves each request's estimated cost until it finishes.
-- **Batch inference.** Run offline jobs on spare capacity. As interactive
-  traffic grows, the scheduler starts fewer batch requests.
-- **Request logs.** See the endpoint, time to first token, token counts and
-  cost for each request. Prompt and response logging is off by default.
-- **Shadow experiments.** Compare latency, cost and success rates across engines
-  or routers on a sample of live requests. Users see only the original response.
+- **Unified API.** Access local models and cloud APIs through a single endpoint
+  compatible with OpenAI and Anthropic SDKs, Claude Code, and other AI
+  applications.
+- **Hybrid inference.** Combine local GPU servers with cloud APIs. Nimbus and
+  RouteWise optimize latency and cost across local and cloud resources.
+- **Batch inference.** Use spare GPU capacity for offline workloads such as
+  large-scale evaluations. Batch requests yield to interactive traffic.
+- **Access and budgets.** Manage users, teams, and organizations with SSO,
+  model access controls, concurrency limits, and spending limits per account,
+  project, or API key.
+- **Centralized management.** Manage models, providers, credentials, and
+  routing policies through the admin console. Users can create API keys, track
+  usage, and interact with models through the web console.
+- **Full-stack observability.** Track request logs, routing decisions, latency,
+  cost, and usage analytics in the admin console. Monitor inference engine
+  throughput, KV-cache utilization, GPU utilization, and power consumption with
+  OpenInfra.
+- **Shadow experiments.** Evaluate new models, inference engines, and routing
+  algorithms on sampled production traffic without changing the responses users
+  receive.
 
 ## Trusted by Industry and Research
 
