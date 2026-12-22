@@ -1960,3 +1960,61 @@ def test_stream_translator_survives_an_unreadable_usage_chunk():
     assert t.usage["input_tokens"] == 0
     assert t.usage["output_tokens"] == 7
     assert b"message_stop" in out
+
+
+# ---------------------------------------------------------------------------
+# Issue #876 P6: a stop-sequence hit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("message", "finish_reason", "expected"),
+    [
+        ({"content": "y"}, "stop", ("stop_sequence", "END")),
+        # A cut-off reply, or one with a tool to run, stays what it is.
+        ({"content": "y"}, "length", ("max_tokens", None)),
+        (
+            {"tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            "stop",
+            ("tool_use", None),
+        ),
+    ],
+    ids=["text", "length", "tool-call"],
+)
+def test_response_stop_sequence_hit(message, finish_reason, expected):
+    from serving.adapters.anthropic_translator import openai_response_to_anthropic
+
+    resp = {
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "_matched_stop": "END",
+    }
+
+    out = openai_response_to_anthropic(resp, model="m", stop_sequences=["END"])
+
+    assert (out["stop_reason"], out["stop_sequence"]) == expected
+    assert "_matched_stop" not in out
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "stop_sequences", "expected"),
+    [
+        ("stop", ["END"], ("stop_sequence", "END")),
+        ("stop", ["OTHER"], ("end_turn", None)),
+        ("stop", None, ("end_turn", None)),
+        ("length", ["END"], ("max_tokens", None)),
+        ("tool_calls", ["END"], ("tool_use", None)),
+    ],
+)
+def test_stream_stop_sequence_hit(finish_reason, stop_sequences, expected):
+    t = OpenAIToAnthropicStreamTranslator(model="m", stop_sequences=stop_sequences)
+    final = {
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        "_matched_stop": "END",
+    }
+    raw = list(t.feed(_openai_chunk({"content": "y"})))
+    raw += t.feed(f"data: {_json.dumps(final)}\n\n".encode())
+    raw += t.finalize()
+
+    [delta] = [data["delta"] for name, data in _events(raw) if name == "message_delta"]
+
+    assert (delta["stop_reason"], delta["stop_sequence"]) == expected
