@@ -24,7 +24,7 @@ services:
     environment:
       POSTGRES_DB: ${DB_NAME:?DB_NAME must be set in .env file}
       POSTGRES_USER: ${DB_USER:?DB_USER must be set in .env file}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set in .env file}
+      POSTGRES_PASSWORD: ${DB_PASSWORD?Set DB_PASSWORD or use make up for a managed login}
       POSTGRES_INITDB_ARGS: "-E UTF8 --locale=C.UTF-8"
     volumes:
       - restore_check_data:/var/lib/postgresql/data

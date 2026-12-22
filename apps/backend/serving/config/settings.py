@@ -6,15 +6,18 @@ All environment variables are centralized here for easy tracking and testing.
 
 import ipaddress
 import logging
+import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     Field,
     ValidationError,
@@ -103,6 +106,20 @@ def cors_origin_problem(origin: str) -> str | None:
     )
 
 
+def _database_password(value: str) -> str:
+    """Read the standalone stack's mounted secret for all database clients."""
+    path = os.environ.get("DB_PASSWORD_FILE")
+    if value or not path:
+        return value
+    password = Path(path).read_text(encoding="utf-8").rstrip("\n")
+    if not password:
+        raise ValueError("Empty DB_PASSWORD_FILE")
+    return password
+
+
+_DatabasePassword = Annotated[str, AfterValidator(_database_password)]
+
+
 class Settings(BaseSettings):
     """Application settings with validation and type safety."""
 
@@ -111,7 +128,7 @@ class Settings(BaseSettings):
     db_port: int = 5432
     db_name: str = "hybridinference"
     db_user: str = "postgres"
-    db_password: str = ""
+    db_password: _DatabasePassword = ""
 
     # Database privacy settings
     # Default False: prompt, response and request payload are not stored at all
@@ -884,7 +901,7 @@ class DatabaseSettings(BaseSettings):
     db_port: int = Settings.model_fields["db_port"].default
     db_name: str = Settings.model_fields["db_name"].default
     db_user: str = Settings.model_fields["db_user"].default
-    db_password: str = Settings.model_fields["db_password"].default
+    db_password: _DatabasePassword = Settings.model_fields["db_password"].default
 
     # Read like ``Settings``: the same ``.env`` file and case rules.
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")

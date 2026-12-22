@@ -51,70 +51,51 @@ for each request Nimbus offloads.
 
 ## Quickstart
 
-### With Docker
-
-Run the gateway with a simulated provider. You need Git, GNU Make, Python
-3.11–3.13 and Docker with Compose v2. No GPU or API key is required.
+Try the [live demo](https://demo.hybridinference.org/) in your browser, or
+start your own gateway with Docker:
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git
 cd hybridInference
-make up DISTRIBUTION=example
-make smoke DISTRIBUTION=example
+make up
 ```
 
-`EXAMPLE_SMOKE_OK` means the gateway routed a chat request and received the
-expected reply. Run `make down DISTRIBUTION=example` to stop.
+1. Open `http://localhost:3001` and enter the setup code printed in your terminal to create an admin account.
+2. In **Admin → Routing**, connect a local GPU server or cloud provider and create a model.
+3. In **API Keys**, create a key and point your client at `http://localhost:8080/v1`.
 
-### Without Docker
-
-Set `OPENROUTER_API_KEY` in your shell, then run the following commands
-from the repository root with `uv`. The gateway listens on localhost with
-authentication and the database disabled.
-
-```bash
-uv sync
-PYTHONPATH=apps/backend \
-  MODEL_CATALOG="$(cat config/examples/models.openrouter.json)" \
-  ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
-  DB_ENABLED=false USER_AUTH_ENABLED=false \
-  uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
-```
-
-In another terminal, send a test request. OpenRouter may charge for it.
-
-```bash
-curl localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"llama-3.1-8b","messages":[{"role":"user","content":"Hello"}]}'
-```
+To configure Nimbus and RouteWise, follow the
+[hybrid inference tutorial](https://www.hybridinference.org/tutorial/).
 
 ## Features
 
-- **API compatibility.** Use OpenAI Chat Completions, Completions, Responses,
-  Embeddings and Batch, or Anthropic Messages.
-- **Shared GPUs.** Connect vLLM, SGLang or Ollama on dedicated servers, lab
-  workstations or GPUs allocated through Slurm. Clients keep the same model
-  name as GPU allocations change.
-- **Per-model routing.** The default `fixed` router supports weighted traffic
-  splits and session affinity. You can also use RouteWise, Nimbus or both.
-- **Failover.** Before streaming starts, the default router can retry a failed
-  request on another endpoint serving the same model.
-- **Team access and budgets.** Configure SSO, model access and per-user
-  concurrency limits in the admin console. Set budgets per account, project
-  or API key. The gateway reserves each request's estimated cost until it finishes.
-- **Batch inference.** Run offline jobs on spare capacity. As interactive
-  traffic grows, the scheduler starts fewer batch requests.
-- **Request logs.** See the endpoint, time to first token, token counts and
-  cost for each request. Prompt and response logging is off by default.
-- **Shadow experiments.** Compare latency, cost and success rates across engines
-  or routers on a sample of live requests. Users see only the original response.
+- **Unified API.** Access local models and cloud APIs through a single endpoint
+  compatible with OpenAI and Anthropic SDKs, Claude Code, and other AI
+  applications.
+- **Hybrid inference.** Combine local GPU servers with cloud APIs. Nimbus and
+  RouteWise optimize latency and cost across local and cloud resources.
+- **Batch inference.** Use spare GPU capacity for offline workloads such as
+  large-scale evaluations. Batch requests yield to interactive traffic.
+- **Access and budgets.** Manage users, teams, and organizations with SSO,
+  model access controls, concurrency limits, and spending limits per account,
+  project, or API key.
+- **Centralized management.** Manage models, providers, credentials, and
+  routing policies through the admin console. Users can create API keys, track
+  usage, and interact with models through the web console.
+- **Full-stack observability.** Track request logs, routing decisions, latency,
+  cost, and usage analytics in the admin console. Monitor inference engine
+  throughput, KV-cache utilization, GPU utilization, and power consumption with
+  OpenInfra.
+- **Shadow experiments.** Evaluate new models, inference engines, and routing
+  algorithms on sampled production traffic without changing the responses users
+  receive.
 
 ## Trusted by Industry and Research
 
 <p>
-  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" alt="FreeInference at Harvard SEAS" /></a>
-  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
+  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
+  &nbsp;
+  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
 </p>
 
 Harvard SEAS and Tencent SSV use HybridInference to run public inference
@@ -122,9 +103,10 @@ services for research and education.
 
 ## Citation
 
-If you use [RouteWise](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)
-or [Nimbus](https://arxiv.org/abs/2612.26123) in your research, please cite
-the corresponding paper.
+If you use HybridInference, RouteWise or Nimbus in your research, please cite:
+
+- *[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)* (EuroSys '27)
+- *[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*
 
 ```bibtex
 @inproceedings{tian2027routewise,

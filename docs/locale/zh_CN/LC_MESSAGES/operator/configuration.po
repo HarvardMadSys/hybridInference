@@ -73,8 +73,8 @@ msgid "Database connection, host ports and container networking"
 msgstr "数据库连接、主机端口和容器网络"
 
 #: ../operator/configuration.md
-msgid "`.env` and Compose; `.env.example` lists them"
-msgstr "`.env` 和 Compose；`.env.example` 列出了这些项"
+msgid "Compose defaults or deployment overrides (see `.env.example`)"
+msgstr "Compose 默认值或自定义部署配置（见 `.env.example`）"
 
 #: ../operator/configuration.md
 msgid "Persistent lifecycle options"

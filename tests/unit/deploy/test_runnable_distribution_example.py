@@ -93,8 +93,12 @@ def test_manifest_only_reference_has_no_dangling_config_paths() -> None:
     assert not any(reference.paths.model_dump().values())
 
     readme = (REPO / "README.md").read_text()
-    assert "make up DISTRIBUTION=example" in readme
-    assert "make smoke DISTRIBUTION=example" in readme
+    assert "cp .env.example .env" not in readme
+    assert "make up" in readme
+
+    tutorial = (REPO / "docs" / "operator" / "router-tutorial.md").read_text()
+    assert "make up DISTRIBUTION=example" in tutorial
+    assert "make smoke DISTRIBUTION=example" in tutorial
 
 
 def test_example_registry_loads_with_its_fake_upstream_env(

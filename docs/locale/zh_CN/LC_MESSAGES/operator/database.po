@@ -41,8 +41,8 @@ msgid "Connection settings"
 msgstr "连接设置"
 
 #: ../operator/database.md:11
-msgid "Set these in `.env` or the process environment:"
-msgstr "在 `.env` 或进程环境中设置这些变量："
+msgid "These are the application defaults. The standalone Docker stack supplies its own login automatically."
+msgstr "下表列出应用默认值。独立部署的 Docker 服务栈会自动提供数据库连接信息。"
 
 #: ../operator/database.md
 msgid "Variable"
@@ -103,8 +103,8 @@ msgid "`hybridinference`"
 msgstr ""
 
 #: ../operator/database.md
-msgid "Required by Compose (`DB_NAME must be set in .env file`)"
-msgstr "Compose 必需（`DB_NAME must be set in .env file`）"
+msgid "Defaults to `hybridinference` in the standalone stack"
+msgstr "独立部署默认为 `hybridinference`"
 
 #: ../operator/database.md
 msgid "`DB_USER`"
@@ -115,8 +115,8 @@ msgid "`postgres`"
 msgstr ""
 
 #: ../operator/database.md
-msgid "Required by Compose"
-msgstr "Compose 必需"
+msgid "Supplied by the standalone stack"
+msgstr "由独立部署的服务栈提供"
 
 #: ../operator/database.md
 msgid "`DB_PASSWORD`"
@@ -1025,3 +1025,19 @@ msgstr ""
 "每个新请求都会重新读取这些文件。以只读方式为 uid 1000 挂载（控制台不以 root 运行），例如属组 1000、权限 `0440`，或 "
 "Kubernetes 的 `fsGroup: 1000`，放在同一个 Secret projection "
 "中让它们一起更新，并与网关协调证书轮换。网关本身必须强制 mTLS 并限制访问：控制台的检查保护不了暴露在别处的 pgAdmin。"
+
+#: ../operator/database.md
+msgid "Changing database credentials"
+msgstr "修改数据库连接信息"
+
+#: ../operator/database.md
+msgid "The standalone stack uses `hybridinference` for the database and user by default. PostgreSQL creates that user as a superuser on first initialization. Only the database container can write the password volume. The gateway and migrations read the password through `DB_PASSWORD_FILE`. A nonempty `DB_PASSWORD` takes precedence."
+msgstr "独立部署时，数据库名和用户名都默认为 `hybridinference`。PostgreSQL 首次初始化时将此账号创建为超级用户。只有数据库容器可以写入密码卷。网关和迁移进程通过 `DB_PASSWORD_FILE` 读取密码。非空的 `DB_PASSWORD` 优先。"
+
+#: ../operator/database.md
+msgid "Back up the database and protect the login volume before changing credentials. Stop the gateway and disconnect other clients. To rename the database, connect to another database and run `ALTER DATABASE old_db RENAME TO new_db`. To rename the user, connect as a different superuser and run `ALTER ROLE old_user RENAME TO new_user`. Substitute your actual names. Use `\\password new_user` in psql to change the password."
+msgstr "修改凭证前请备份数据库并妥善保管凭证卷。停止网关并断开其他客户端。要改库名，请连接到另一个数据库并执行 `ALTER DATABASE old_db RENAME TO new_db`。要改用户名，请用另一个超级用户连接并执行 `ALTER ROLE old_user RENAME TO new_user`。请替换为实际名称。改密码时，在 psql 中执行 `\\password new_user`。"
+
+#: ../operator/database.md
+msgid "Verify the new login and run `make up` with the updated settings. Supply them on every subsequent run. Changing environment variables alone cannot rename a database or reset its password. If the login volume goes missing, restore it or supply the original credentials. The stack refuses to generate a new password for existing data."
+msgstr "验证新凭证后，每次运行都要提供更新后的连接信息，再执行 `make up`。仅修改环境变量无法重命名数据库或重置密码。凭证卷丢失时，请恢复该卷或提供原凭证。已有数据时，服务栈会拒绝生成新密码。"
