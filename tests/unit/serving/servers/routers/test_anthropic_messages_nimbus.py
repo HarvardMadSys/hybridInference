@@ -1,9 +1,8 @@
-"""A nimbus model on /v1/messages: the admission process beside its engine first, the cloud once it declines.
+"""A Nimbus model on /v1/messages offloads a request once on a lease decline.
 
-This surface picks its own adapter, so it asks the model's nimbus router where
-(``NimbusRouter.surface_plan``) and tells the process what the router would. A
-request the process declines reached no engine, so it is served once more by the
-cloud, which writes the only log row, with the process's own reason.
+The Messages surface picks its own adapter using NimbusRouter.surface_plan.
+A decline reaches no local engine, so the cloud serves the request and writes
+the only log row, including Nimbus's reason for declining.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 MODEL = "qwen-local"
-PROCESS_URL = "http://localhost:18000/v1"
+ENGINE_URL = "http://localhost:18000/v1"
 PRICING = {"prompt": "0.6", "completion": "2.2", "image": "0", "request": "0"}
 CLOUD_TTFT = {"fixed_ms": 400, "per_input_token_ms": 0.1}
 TOOL = {"name": "read", "description": "Read a file", "input_schema": {"type": "object"}}
@@ -140,7 +139,13 @@ class _Route(BaseAdapter):
 @pytest.fixture
 def process() -> _Route:
     return _Route(
-        "engine", PROCESS_URL, f"{MODEL}:local-18000", admission="nimbus", supports_tools=True
+        "engine",
+        ENGINE_URL,
+        f"{MODEL}:local-18000",
+        admission="nimbus",
+        deployment_type="self_hosted",
+        admission_lease_socket="/run/nimbus/test.sock",
+        supports_tools=True,
     )
 
 
@@ -312,7 +317,7 @@ async def test_tools_the_model_may_choose_to_call_go_to_the_process(
 async def test_a_request_with_an_image_goes_to_a_cloud_route_that_reads_one(
     anthropic_test_client, nimbus, process, cloud, logged
 ):
-    # The process serves text only, so the request goes straight to the cloud
+    # The leased engine serves text only, so the request goes straight to the cloud
     # route that reads images, as one no local route can take.
     cloud.config.input_modalities = ["text", "image"]
     image = {

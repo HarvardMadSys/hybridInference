@@ -165,23 +165,10 @@ class UpstreamQueueWaitExpired(UpstreamSaturated):
 
 
 class EngineDeclined(UpstreamSaturated):
-    """The admission process beside a self-hosted engine declined the request.
+    """Nimbus declined the lease before the gateway sent anything to the engine.
 
-    Raised by the OpenAI-compatible adapter for a route that declares such a
-    process (``ModelConfig.admission``) when it answers with its decline
-    instead of a response: it judged that the engine cannot serve the request
-    in time, and sent the engine nothing. The sibling of
-    :class:`UpstreamQueueWaitExpired`, with the engine's line kept by that
-    process instead of by this gateway, and a subclass for the same reason:
-    the request reached no engine, so every ``UpstreamSaturated`` reader (the
-    breaker exemption, the attempt telemetry) must treat it that way. It is
-    raised once the route has answered, never by
-    :meth:`UpstreamConcurrencyLimiter.acquire`, so it does not pass through
-    the adapter's rotation to another key.
-
-    Like its base it carries no ``status`` / ``status_code`` / ``code``: the
-    409 the process answered with is its own protocol, not a verdict on the
-    request, and a caller that surfaces this error chooses the status.
+    Handle this as saturation for breaker and attempt accounting. A decline
+    bypasses API key rotation and carries no HTTP status of its own.
 
     Attributes:
         decision: The process's reason, such as ``declined_at_cutoff``.

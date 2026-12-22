@@ -972,14 +972,16 @@ msgid "`admission`"
 msgstr "`admission`"
 
 #: ../operator/adding-models.md
-msgid ""
-"Route-only. `\"nimbus\"`: a Nimbus router in admission-only mode answers "
-"at this endpoint in the engine's place, and its 409 with a `nimbus` "
-"object in the body is a decline (the request reached no engine), not an "
-"upstream error"
-msgstr ""
-"仅限路由。`\"nimbus\"`：以仅准入模式运行的 Nimbus 路由器在该端点代替引擎应答，它返回的、请求体中带有 `nimbus` 对象的"
-" 409 被视为退回（请求没有到达引擎），而不是上游错误"
+msgid "Route-only. Set `\"nimbus\"` to require a lease before sending a request directly to SGLang. Set `base_url` to SGLang's `/v1` endpoint and supply `admission_lease_socket`. See [Nimbus admission](routing.md#nimbus-admission)"
+msgstr "仅限路由。设为 `\"nimbus\"` 后，网关要先取得租约才能将请求直接发给 SGLang。将 `base_url` 指向 SGLang 的 `/v1` 端点，并填写 `admission_lease_socket`。详见 [Nimbus 准入](routing.md#nimbus-admission)"
+
+#: ../operator/adding-models.md
+msgid "`admission_lease_socket`"
+msgstr "`admission_lease_socket`"
+
+#: ../operator/adding-models.md
+msgid "Absolute Unix socket path for the Nimbus process managing this engine. Required and only valid with `admission: \"nimbus\"`"
+msgstr "管理该引擎的 Nimbus 进程所用的 Unix 套接字绝对路径。仅当 `admission: \"nimbus\"` 时可用且必填"
 
 #: ../operator/adding-models.md
 msgid "`route_metadata`"
@@ -1394,12 +1396,12 @@ msgstr "`deployment_type`"
 msgid ""
 "Admission class: `self_hosted` (an engine you run, also on a LAN) or "
 "`provider_api` (provider-key concurrency, even through a loopback proxy)."
-" When omitted in the catalog, boot infers `self_hosted` for loopback and "
+" Nimbus admission routes require explicit `self_hosted`. For other routes that omit the field, boot infers `self_hosted` for loopback and "
 "Docker-host addresses and `provider_api` otherwise. See [Outbound "
 "concurrency](routing.md#outbound-concurrency)"
 msgstr ""
 "准入类别：`self_hosted`（你运行的引擎，也包括局域网上的）或 `provider_api`（provider key "
-"并发，即使经过回环代理）。在模型目录中省略时，启动时对回环和 Docker 宿主机地址推断为 `self_hosted`，其他推断为 "
+"并发，即使经过回环代理）。Nimbus 准入路由须显式设置 `self_hosted`。其他路由省略时，启动时对回环和 Docker 宿主机地址推断为 `self_hosted`，其他推断为 "
 "`provider_api`。见[出站并发](routing.md#outbound-concurrency)"
 
 #: ../operator/adding-models.md

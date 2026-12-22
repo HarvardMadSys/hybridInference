@@ -7,7 +7,7 @@ or let RouteWise select a cloud provider when Nimbus declines a request.
 - [Start RouteWise](#start-routewise): pick a provider for each request by
   price and measured latency. The demo runs on your machine in a minute, with
   no account, database or key.
-- [Enable Nimbus](#enable-nimbus): let an admission process beside your engine
+- [Enable Nimbus](#enable-nimbus): let an admission process for your engine
   decide which requests it serves, and send the rest to the cloud.
 
 The [routing guide](docs/operator/routing.md) is the full reference for both.
@@ -92,31 +92,36 @@ and the [routing guide](docs/operator/routing.md#routewise) explains them.
 
 ## Enable Nimbus
 
-With `fixed` and `routewise`, the gateway decides where a request goes. With
-`router: nimbus`, a Nimbus admission process that runs beside your engine
-decides instead. It lets the engine serve each request or declines it with a
-409. The gateway sends declined requests, and those that fail locally before
-any output, to the model's cloud routes once. The process owns the engine's
-queue, so the gateway doesn't queue these requests.
+With `router: nimbus`, the gateway requests a lease over a Unix socket.
+If Nimbus admits the request, the gateway streams directly from SGLang.
+A decline sends the request to the model's cloud routes.
 
-You need:
+### 1. Start Nimbus on the gateway host
 
-- a self-hosted engine for the model, such as SGLang, serving text;
-- a Nimbus router in admission-only mode (`nimbus --admission-only`) on the
-  same machine, one process per engine;
-- at least one cloud route for the same model, with its key stored as a
-  [secret setting](docs/operator/configuration.md).
+Install `llm-nimbus[server]==0.3.0` in the server environment. Use the
+profile for your SGLang engine and a socket directory the gateway can access.
 
-### 1. Put the process in front of the engine
+```sh
+python -m llm_nimbus.server --engine sglang \
+  --engine-url http://127.0.0.1:30000 --profile /path/to/profile.json \
+  --lease-socket /run/nimbus/lease.sock
+```
 
-Start the admission process beside the engine and note the address it listens
-on. Make sure only the process can reach the engine: the gateway can't detect
-a route that bypasses it.
+All workers serving the same engine must share one Nimbus process, including
+during rolling updates. SGLang can run remotely. The
+[routing guide](docs/operator/routing.md#nimbus-admission) covers cache
+events, the Nimbus management endpoint and changes to `--policy` in 0.3.0.
 
 ### 2. Give the model `router: nimbus`
 
-Add the model, or change an existing one, in **Admin → Routing → Models**. The
-first route's `base_url` is the admission process, not the engine:
+In **Admin → Routing → Models**, configure the SGLang route and a cloud
+route for the same model. Store the cloud key as a
+[secret setting](docs/operator/configuration.md).
+
+**Upgrading from the HTTP proxy?** The gateway now requires leases. In one
+catalog edit, replace the proxy `base_url` with SGLang's `/v1` URL and set
+`admission_lease_socket` to the matching Nimbus socket path. There is no
+automatic migration.
 
 ```json
 {
@@ -131,9 +136,10 @@ first route's `base_url` is the admission process, not the engine:
       "route": [
         {
           "kind": "sglang",
-          "base_url": "http://127.0.0.1:8001/v1",
+          "base_url": "http://127.0.0.1:30000/v1",
           "deployment_type": "self_hosted",
-          "admission": "nimbus"
+          "admission": "nimbus",
+          "admission_lease_socket": "/run/nimbus/lease.sock"
         },
         {
           "kind": "openai_compat",
@@ -175,8 +181,9 @@ The model editor's **Remote router** setting controls `router_params.routewise`.
 Catalog changes apply after a backend restart. Check the model before restarting.
 
 - Configure at least one route with `admission: "nimbus"` and one cloud route.
-- Each admission route must be self-hosted (`deployment_type: self_hosted`,
-  or inferred at boot), text-only and `on_demand`.
+- Each admission route must serve text-only chat with `provider_type: on_demand`,
+  `deployment_type: self_hosted`, `kind: sglang` or `kind: openai_compat`,
+  and an absolute path in `admission_lease_socket`.
 - All other routes must be cloud routes with addresses distinct from the
   admission routes.
 

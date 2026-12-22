@@ -440,9 +440,10 @@ models:
                     "route": [
                         {
                             "kind": "sglang",
-                            "base_url": "https://admission.example/v1",
+                            "base_url": "https://engine.example/v1",
                             "deployment_type": "self_hosted",
                             "admission": "nimbus",
+                            "admission_lease_socket": "/run/nimbus/test.sock",
                         },
                         {
                             "kind": "openai_compat",

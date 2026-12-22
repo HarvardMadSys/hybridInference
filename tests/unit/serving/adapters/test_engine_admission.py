@@ -1,32 +1,19 @@
-"""What the gateway tells an engine's admission process about a request.
-
-Four headers, read from the request context as the adapter sends: how long the
-request has been here, the cloud's first-token time, the caller's session and
-the gateway's id for the request. They go to a route that declared the process
-and to no other, and the held time counts from the moment the outermost
-middleware saw the request.
-"""
+"""Admission terms, dispatch timestamps and logs for the Nimbus lease client."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
-from unittest.mock import MagicMock
 
 import pytest
 
-from serving.adapters.base import ModelConfig
 from serving.adapters.engine_admission import (
-    ELAPSED_HEADER,
-    REMOTE_TTFT_FIXED_HEADER,
-    REMOTE_TTFT_HEADER,
-    REMOTE_TTFT_PER_TOKEN_HEADER,
     AdmissionTerms,
     admission_context,
-    admission_headers,
+    admission_lease_fields,
+    admission_session,
 )
-from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
 
@@ -38,45 +25,30 @@ def _clean_context():
     req_ctx.set({})
 
 
-def _adapter(*, admission: str | None, **config) -> OpenAICompatAdapter:
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="qwen-local",
-            name="Qwen local",
-            provider="sglang",
-            base_url="http://mock.local/v1",
-            provider_model_id="qwen-local",
-            admission=admission,
-            **config,
-        )
-    )
-    adapter.http = MagicMock()
-    return adapter
-
-
 def test_the_held_time_counts_from_when_the_request_arrived():
     with req_ctx.push(**{req_ctx.REQUEST_RECEIVED: 100.0}):
-        assert admission_headers(now=100.25)[ELAPSED_HEADER] == "250.000"
+        assert admission_lease_fields(now=100.25)["elapsed_ms"] == 250.0
         # A clock that read earlier than the arrival is no negative duration.
-        assert admission_headers(now=99.0)[ELAPSED_HEADER] == "0.000"
+        assert admission_lease_fields(now=99.0)["elapsed_ms"] == 0.0
 
 
 def test_no_cloud_route_is_said_as_inf():
     with req_ctx.push(**admission_context(AdmissionTerms(remote_ttft_ms=math.inf))):
-        assert admission_headers() == {REMOTE_TTFT_HEADER: "inf"}
+        assert admission_lease_fields() == {"remote_ttft_ms": math.inf}
 
 
 @pytest.mark.parametrize("value", ["", "   ", "line\nbreak", "café", "x" * 129, 7, None])
 def test_an_id_a_header_cannot_carry_is_left_out(value):
     terms = AdmissionTerms(remote_ttft_ms=1.0, session_id=value, request_id=value)
     with req_ctx.push(**admission_context(terms)):
-        assert admission_headers() == {REMOTE_TTFT_HEADER: "1.000"}
+        assert admission_lease_fields() == {"remote_ttft_ms": 1.0}
+        assert admission_session() is None
 
 
 @pytest.mark.parametrize("remote_ttft_ms", [math.nan, -1.0])
 def test_a_cloud_time_that_is_no_duration_is_left_out(remote_ttft_ms):
     with req_ctx.push(**admission_context(AdmissionTerms(remote_ttft_ms=remote_ttft_ms))):
-        assert admission_headers() == {}
+        assert admission_lease_fields() == {}
 
 
 def _printed(caplog: pytest.LogCaptureFixture) -> tuple[str, dict]:
@@ -97,17 +69,18 @@ def test_a_dispatch_is_logged_with_what_the_process_was_told(caplog):
         caplog.at_level(logging.INFO, logger="serving.adapters.engine_admission"),
         req_ctx.push(**admission_context(terms), **{req_ctx.REQUEST_RECEIVED: 10.0}),
     ):
-        headers = admission_headers(now=10.004)
+        fields = admission_lease_fields(now=10.004)
 
     plain, as_json = _printed(caplog)
     told = {
         "request_id": "req-9",
         "session_id": "sess-1",
-        "elapsed_ms": float(headers[ELAPSED_HEADER]),
-        "remote_ttft_ms": float(headers[REMOTE_TTFT_HEADER]),
+        "elapsed_ms": fields["elapsed_ms"],
+        "remote_ttft_ms": fields["remote_ttft_ms"],
         "estimated_prompt_tokens": 2500,
     }
-    assert told["elapsed_ms"] == 4.0 and told["remote_ttft_ms"] == 412.346
+    assert told["elapsed_ms"] == pytest.approx(4.0)
+    assert told["remote_ttft_ms"] == 412.3456
     for key, value in told.items():
         assert as_json[key] == value
         assert f"{key}={json.dumps(value)}" in plain
@@ -136,11 +109,11 @@ LINE = {"remote_ttft_fixed_ms": 767.9, "remote_ttft_per_token_ms": 0.040561}
 )
 def test_no_line_is_sent_that_the_process_could_not_count(terms):
     with req_ctx.push(**admission_context(terms)):
-        headers = admission_headers()
+        fields = admission_lease_fields()
 
-    assert REMOTE_TTFT_HEADER in headers
-    assert REMOTE_TTFT_FIXED_HEADER not in headers
-    assert REMOTE_TTFT_PER_TOKEN_HEADER not in headers
+    assert "remote_ttft_ms" in fields
+    assert "remote_ttft_fixed_ms" not in fields
+    assert "remote_ttft_per_token_ms" not in fields
 
 
 def test_a_dispatch_is_logged_with_the_line_it_was_sent(caplog):
@@ -149,7 +122,7 @@ def test_a_dispatch_is_logged_with_the_line_it_was_sent(caplog):
         caplog.at_level(logging.INFO, logger="serving.adapters.engine_admission"),
         req_ctx.push(**admission_context(terms)),
     ):
-        admission_headers()
+        admission_lease_fields()
 
     plain, as_json = _printed(caplog)
     for key, value in LINE.items():
@@ -162,14 +135,24 @@ def test_a_dispatch_sent_no_line_is_logged_without_one(caplog):
         caplog.at_level(logging.INFO, logger="serving.adapters.engine_admission"),
         req_ctx.push(**admission_context(AdmissionTerms(remote_ttft_ms=500.0))),
     ):
-        admission_headers()
+        admission_lease_fields()
 
     plain, as_json = _printed(caplog)
     for key in LINE:
         assert as_json[key] is None and key not in plain
 
 
-def test_a_configured_header_cannot_stand_in_for_the_requests_own():
-    adapter = _adapter(admission="nimbus", extra_headers={REMOTE_TTFT_HEADER: "0"})
-    with req_ctx.push(**admission_context(AdmissionTerms(remote_ttft_ms=500.0))):
-        assert adapter._build_headers()[REMOTE_TTFT_HEADER] == "500.000"
+def test_the_session_is_the_same_on_both_transports():
+    terms = AdmissionTerms(350.0, session_id=" session ", request_id=" req ")
+    with req_ctx.push(**admission_context(terms)):
+        fields = admission_lease_fields()
+        assert admission_session() == fields["session_id"] == "session"
+        assert fields["caller_request_id"] == "req"
+
+
+def test_pinned_dispatch_has_no_cloud_cutoff_and_logs_valid_json(caplog):
+    with caplog.at_level(logging.INFO, logger="serving.adapters.engine_admission"):
+        assert admission_lease_fields() == {"remote_ttft_ms": math.inf}
+        assert admission_session() is None
+    _, logged = _printed(caplog)
+    assert logged["remote_ttft_ms"] == "inf"

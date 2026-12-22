@@ -180,6 +180,19 @@ async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure)
 
 
 @pytest.mark.unit
+async def test_single_attempt_stream_does_not_replay_a_grant_on_disconnect(monkeypatch):
+    client = AsyncHTTPClient.shared()
+    ensure, cms = _fake_session_with_script(["disconnect", []])
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
+
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        await anext(
+            client.stream_post("http://example/sse", json={"rid": "one"}, single_attempt=True)
+        )
+    assert len(cms) == 1
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_stream_post_does_not_retry_on_connect_error(monkeypatch):
     """A ClientConnectorError (DNS / refused / TLS on a *fresh* connection) is

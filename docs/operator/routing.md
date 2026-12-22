@@ -44,7 +44,7 @@ Set a model's router in `router:`; otherwise it uses `default_router` from
 |---|---|
 | `fixed` (default) | Weighted random choice with fallback. Its only effective setting is `router_params.hybrid_composition` (default `false`), the experimental [hybrid composition](../developer/routing-internals.md#hybrid-composition) |
 | `routewise` | Cost- and latency-aware choice; see [RouteWise](#routewise) |
-| `nimbus` | An admission process beside the engine accepts or declines each request, and cloud routes take the rest; see [Nimbus admission](#nimbus-admission) |
+| `nimbus` | Nimbus decides whether SGLang can serve a request. The gateway sends declined requests to the cloud. See [Nimbus admission](#nimbus-admission) |
 
 Strategy settings go in `router_params:`. Admin refuses a catalog with an
 unknown `router:` or `router_params:` key; a stored one registers no models. An
@@ -208,7 +208,7 @@ only outbound admission and the hybrid composition's local/cloud split:
 |---|---|
 | `self_hosted` | an engine you operate, including on a LAN or cluster DNS |
 | `provider_api` | a provider account, even behind a loopback proxy |
-| omitted in catalog | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
+| omitted in catalog (invalid for Nimbus admission routes) | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -392,11 +392,11 @@ models with no override or `router_params:` value.
 
 ## Nimbus admission
 
-Use `router: nimbus` when a Nimbus admission process runs beside the engine.
-The process lets the engine serve each request or declines it with a 409.
-Declined requests, and those that fail locally before any output, go to the
-cloud routes once. The process owns the engine's queue, so the gateway doesn't
-queue these routes.
+With `router: nimbus`, the gateway requests a lease over a Unix socket.
+If Nimbus grants the lease, the gateway streams directly from SGLang.
+On a decline, it sends the request to the cloud pool. Chat Completions
+can also fall back on a local failure before output starts. Messages
+only switches pools on a decline.
 
 ```json
 {
@@ -411,9 +411,10 @@ queue these routes.
       "route": [
         {
           "kind": "sglang",
-          "base_url": "http://127.0.0.1:8001/v1",
+          "base_url": "http://127.0.0.1:30000/v1",
           "deployment_type": "self_hosted",
-          "admission": "nimbus"
+          "admission": "nimbus",
+          "admission_lease_socket": "/run/nimbus/lease.sock"
         },
         {
           "kind": "openai_compat",
@@ -427,7 +428,35 @@ queue these routes.
 }
 ```
 
-The first route's `base_url` is the admission process, not the engine.
+Run Nimbus 0.3.0 on the gateway host with `--engine sglang`,
+`--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
+`--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to
+the same socket, including old and new instances during a rolling update.
+Only one Nimbus process can manage a given engine's queue.
+
+Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`,
+rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`.
+If you used `fcfs`, `greedy` or `all_remote`, review the
+[Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)
+before restarting. Those policies were removed.
+
+SGLang can run on another host. Use its address in both `--engine-url` and
+`base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event
+address advertised by SGLang, set `--kv-events-endpoint` to a reachable
+ZeroMQ endpoint. For `GET /router/state`, use Nimbus's separate HTTP listener
+(`--listen`, default `127.0.0.1:8000`).
+
+The socket must belong to the Nimbus process managing that exact SGLang
+endpoint. Match the engine model, tokenizer and chat template. The gateway
+sends the conversation to Nimbus for admission and to SGLang for generation.
+A lease frame can carry at most 16 MiB. Set an explicit output limit for
+comparable runs. Without a limit the direct route uses SGLang's default.
+
+**Migrating from the HTTP proxy** requires a manual catalog update. In one
+edit, point `base_url` at SGLang's `/v1` endpoint and add the corresponding
+`admission_lease_socket`. The gateway rejects `admission: "nimbus"` routes
+without a socket path. If the socket is unavailable, the gateway never
+bypasses admission to reach SGLang.
 
 | `router_params` | Default | Meaning |
 |---|---|---|
@@ -460,13 +489,14 @@ budget and cutoff margin.
 The router validates the following requirements at startup.
 
 - Configure at least one route with `admission: "nimbus"` and one cloud route.
-- Each admission route must be self-hosted (`deployment_type: self_hosted`,
-  or inferred at boot), text-only and `on_demand`.
+- Each admission route must serve text-only chat with `provider_type: on_demand`,
+  `deployment_type: self_hosted`, `kind: sglang` or `kind: openai_compat`,
+  and an absolute path in `admission_lease_socket`.
 - All other routes must be cloud routes with addresses distinct from the
   admission routes.
 
-Make sure only the process can reach the engine: the gateway can't detect a
-route that bypasses it.
+Keep all traffic to the engine under the same Nimbus process. A route
+that bypasses admission invalidates its view of the queue.
 
 These requests go straight to the cloud routes:
 
@@ -477,10 +507,9 @@ These requests go straight to the cloud routes:
 
 JSON `response_format` requests (`json_object`, or `json_schema` with a `name`
 and `schema`) can use a route with `admission_json_formats: true`, which needs
-the model's `supports_structured_output`. Set it only once the process's
-`/router/state` reports `json_formats: true` (an engine that enforces the
-format, such as SGLang with a grammar backend); older processes reject the
-format with a 400. See the
+the model's `supports_structured_output`. Enable it only after SGLang
+can enforce the format and Nimbus reports `json_formats: true` at
+`/router/state`. See the
 [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
 
 ## Reserving upstream keys for a tier

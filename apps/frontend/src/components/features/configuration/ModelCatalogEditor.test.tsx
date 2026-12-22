@@ -124,6 +124,12 @@ const type = (scope: ReturnType<typeof card>, label: string, value: string) =>
 /** The first route's weight: a number field every route row has. */
 const firstWeight = (scope: ReturnType<typeof card>) => scope.getAllByLabelText('Weight')[0];
 
+function enableNimbus(scope: ReturnType<typeof card>) {
+  fireEvent.change(scope.getAllByLabelText('Adapter kind')[0], { target: { value: 'sglang' } });
+  chooseValue(scope.getAllByLabelText('Deployment')[0], 'self_hosted');
+  chooseValue(scope.getAllByLabelText('Admission')[0], 'nimbus');
+}
+
 afterEach(() => cleanup());
 
 describe('the model catalog editor', () => {
@@ -364,7 +370,8 @@ describe('the model catalog editor', () => {
     chooseValue(a.getByLabelText('Router'), 'nimbus');
     type(a, 'Cloud TTFT fixed (ms)', '250');
     type(a, 'Cloud TTFT per token (ms)', '0.04');
-    chooseValue(a.getAllByLabelText('Admission')[0], 'nimbus');
+    enableNimbus(a);
+    type(a, 'Lease socket *', '/run/nimbus/lease.sock');
     fireEvent.click(a.getByRole('button', { name: /Advanced/ }));
     type(a, 'Other model settings as JSON', '{');
     expect(latest).toMatchObject({ error: expect.stringContaining('Advanced JSON') });
@@ -374,6 +381,25 @@ describe('the model catalog editor', () => {
       values: { MODEL_CATALOG: expect.any(String) },
       errors: {},
     });
+  });
+
+  it('removes the socket and JSON format flag together when admission is disabled', () => {
+    const route = { kind: 'sglang', deployment_type: 'self_hosted', weight: 1 };
+    const local = {
+      ...route,
+      admission: 'nimbus',
+      admission_lease_socket: '/run/nimbus/lease.sock',
+      admission_json_formats: true,
+    };
+    renderCatalog(
+      catalogEntry({ models: [{ id: 'm', supports_structured_output: true, route: [local] }] }),
+    );
+    const a = card('m');
+    expect(a.getByLabelText('Lease socket *')).toHaveValue('/run/nimbus/lease.sock');
+    chooseValue(a.getByLabelText('Admission'), '');
+    expect(a.queryByLabelText(/Lease socket/)).not.toBeInTheDocument();
+    expect(draftDocument().models[0].route).toEqual([route]);
+    expect(latest).not.toHaveProperty('error');
   });
 
   it('edits Nimbus router fields, route admission, reshapes RouteWise params, and clears errors on switch', () => {
@@ -405,8 +431,10 @@ describe('the model catalog editor', () => {
     type(a, 'Cloud TTFT fixed (ms)', '250');
     type(a, 'Cloud TTFT per token (ms)', '0.04');
     type(a, 'Cloud max input tokens', '131072');
-    const admissionSelects = a.getAllByLabelText('Admission');
-    chooseValue(admissionSelects[0], 'nimbus');
+    expect(a.queryByLabelText(/Lease socket/)).not.toBeInTheDocument();
+    enableNimbus(a);
+    expect(latest).toMatchObject({ error: expect.stringContaining('Lease socket') });
+    type(a, 'Lease socket *', '/run/nimbus/lease.sock');
 
     expect(latest).not.toHaveProperty('error');
     const nimbusModel = draftDocument().models[0];
@@ -417,6 +445,7 @@ describe('the model catalog editor', () => {
       cloud_max_input_tokens: 131072,
     });
     expect(nimbusModel.route[0].admission).toBe('nimbus');
+    expect(nimbusModel.route[0].admission_lease_socket).toBe('/run/nimbus/lease.sock');
     expect(nimbusModel.route[1].admission).toBeUndefined();
     expect(a.getByText('nimbus admission')).toBeInTheDocument();
     // admission is a form field, not shown under "kept as is".

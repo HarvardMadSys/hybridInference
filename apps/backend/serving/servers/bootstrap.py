@@ -25,6 +25,7 @@ from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
+from serving.adapters.nimbus_lease import close_nimbus_lease_clients
 from serving.auto_mode import AutoMode, auto_mode_from_document
 from serving.batch.model_limits import BatchModelLimits
 from serving.config import app_config, live as live_config
@@ -2504,6 +2505,9 @@ async def shutdown(services: AppServices) -> None:
     # above has stopped, so it waits for sends still in flight, writes its open
     # buckets and drains within its budget. Its pool is its own.
     await alert_history_runtime.stop_runtime()
+
+    with contextlib.suppress(Exception):
+        await close_nimbus_lease_clients()
 
     # Close shared HTTP client
     with contextlib.suppress(Exception):
