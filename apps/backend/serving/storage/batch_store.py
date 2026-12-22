@@ -2346,6 +2346,23 @@ class BatchStore:
             )
         return [row["model_id"] for row in rows]
 
+    async def has_queued_items(self, model_id: str) -> bool:
+        """Whether any item of *model_id* is queued, due now or later.
+
+        Read right after a claim, so the items just claimed are not counted: it
+        says whether the model has batch work left besides them. An item waiting
+        for a retry, or in a paused batch, counts, so the answer errs toward
+        more work.
+        """
+        async with self._pool.acquire() as conn:
+            return bool(
+                await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM batch_items "
+                    "WHERE model_id = $1 AND status = 'queued')",
+                    model_id,
+                )
+            )
+
     async def claim_items(
         self,
         *,

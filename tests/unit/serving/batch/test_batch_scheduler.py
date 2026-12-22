@@ -145,6 +145,10 @@ class FakeStore:
             }
         )
 
+    async def has_queued_items(self, model_id):
+        self.calls["has_queued_items"] += 1
+        return self.count("queued", model_id) > 0
+
     async def claim_items(
         self,
         *,
@@ -488,6 +492,42 @@ async def test_runs_no_more_than_the_models_cap(worker, dispatch):
     gate.set()
     await until(lambda: store.count("completed") == 6)
     assert dispatch.peak["m1"] == 3
+
+
+async def test_each_attempt_says_whether_its_models_items_were_still_queued(worker, dispatch):
+    """An on-demand route's proxy stops the model's GPU job when its batch work has
+    run out: the claims that leave items behind say so, and the last says not."""
+    store = FakeStore()
+    store.add(5)
+    gate = dispatch.hold("m1")
+    scheduler = worker(store, caps={"m1": 3})
+
+    scheduler.start()
+    await until(lambda: dispatch.running["m1"] == 3)
+    assert [call["more_queued"] for call in dispatch.calls] == [True, True, True]
+    gate.set()
+    await until(lambda: store.count("completed") == 5)
+
+    flags = [call["more_queued"] for call in dispatch.calls]
+    # The claims after the first take the rest as slots free, and the last of
+    # them leaves nothing queued.
+    assert len(flags) == 5 and flags[-1] is False
+
+
+async def test_an_attempt_says_nothing_when_the_store_cannot_tell(worker, dispatch, caplog):
+    class BlindStore(FakeStore):
+        async def has_queued_items(self, model_id):
+            raise ConnectionError("database went away")
+
+    store = BlindStore()
+    store.add(2)
+    scheduler = worker(store, caps={"m1": 2})
+
+    scheduler.start()
+    await until(lambda: store.count("completed") == 2)
+
+    assert [call["more_queued"] for call in dispatch.calls] == [None, None]
+    assert "could not tell whether model m1 has items queued" in caplog.text
 
 
 async def test_yield_can_be_turned_off(worker, dispatch, settings):

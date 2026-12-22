@@ -58,6 +58,14 @@ PRICING_SNAPSHOT = "pricing_snapshot"
 # background reader task that consumes the upstream stream.
 UPSTREAM_PRIORITY = "upstream_priority"
 
+# req_ctx key holding, for a batch item's attempt, whether other items of its
+# model were still queued when the item was claimed (``True``/``False``), or
+# absent outside a batch. The batch dispatch seeds it with the attempt's scope,
+# and the OpenAI-compatible adapter sends it to on-demand routes as
+# ``X-FI-Batch-Queued``, so the proxy in front of an on-demand GPU job can tell
+# when the model's batch work has run out and the job can stop.
+BATCH_MORE_QUEUED = "batch_more_queued"
+
 # req_ctx key holding the ``time.monotonic()`` deadline by which this dispatch
 # must hold an outbound concurrency slot, or ``None`` for no deadline of its own.
 # FixedRouter pushes it around each dispatch -- a deadline on an attempt it could
@@ -215,6 +223,9 @@ REQUEST_SCOPED_KEYS = (
     CONCEALED_MODEL,
     # Batch-only; cleared anyway so no later scope on a task could inherit it.
     ANTHROPIC_VERSION,
+    # Batch-only as well: a leftover value would mark an interactive request on
+    # the same task as batch work to an on-demand proxy.
+    BATCH_MORE_QUEUED,
 )
 
 
