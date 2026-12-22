@@ -226,6 +226,71 @@ def test_max_age_capped_expired_pin_is_reclaimed_before_evicting_live_pin(monkey
 
 
 @pytest.mark.unit
+def test_hot_reloaded_shorter_max_age_reclaims_new_expired_pin_before_live_eviction(monkeypatch):
+    """Lowering AFFINITY_MAX_AGE_SECONDS at runtime must still index shorter-lived new pins."""
+    import routing.routers as rr
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(rr.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(rr, "AFFINITY_MAX_ENTRIES", 5)
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    r.register_route("m", [(a, 1.0)])
+
+    for uid in ("u1", "u2", "u3", "u4"):
+        r._record_affinity_and_return("m", a, uid)
+
+    # Hot-reload max-age from 24h down to 10s, then fill to the 5-entry cap.
+    monkeypatch.setattr(rr, "AFFINITY_MAX_AGE_SECONDS", 10.0)
+    r._record_affinity_and_return("m", a, "u_short")
+    assert len(r._affinity) == 5
+
+    # 11s later: u_short has expired while u1..u4 still have ~289s of TTL remaining.
+    fake_now[0] += 11.0
+    r._record_affinity_and_return("m", a, "u_new")
+
+    assert ("u_short", "m") not in r._affinity
+    assert set(r._affinity) == {("u1", "m"), ("u2", "m"), ("u3", "m"), ("u4", "m"), ("u_new", "m")}
+
+
+@pytest.mark.unit
+def test_early_expiry_heap_is_compacted_under_drop_churn(monkeypatch):
+    """Dropping short-max-age pins repeatedly must not let stale heap entries grow unboundedly."""
+    import routing.routers as rr
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(rr.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(rr, "AFFINITY_MAX_AGE_SECONDS", 60.0)
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    r.register_route("m", [(a, 1.0)])
+
+    # Case 1: full churn leaving zero active pins clears the heap completely.
+    for i in range(5000):
+        uid = f"ephemeral-{i}"
+        req_ctx.set({"affinity_key": uid})
+        r._record_affinity_and_return("m", a, uid)
+        assert r._select_adapter("m") is a
+        r._drop_affinity("m")
+
+    assert len(r._affinity) == 0
+    assert len(r._early_affinity_tracked) == 0
+    assert len(r._early_affinity_expiries) == 0
+
+    # Case 2: churn alongside persistent live short-max-age pins stays bounded by compaction.
+    for i in range(10):
+        r._record_affinity_and_return("m", a, f"keep-{i}")
+    for i in range(5000):
+        uid = f"churn-{i}"
+        req_ctx.set({"affinity_key": uid})
+        r._record_affinity_and_return("m", a, uid)
+        r._drop_affinity("m")
+
+    assert len(r._early_affinity_tracked) == 10
+    assert len(r._early_affinity_expiries) <= r._EARLY_EXPIRY_COMPACT_MIN
+
+
+@pytest.mark.unit
 def test_affinity_writes_above_threshold_avoid_per_request_full_scan(monkeypatch):
     import routing.routers as rr
 
