@@ -167,14 +167,18 @@ def _body(model: str, **extra):
     ],
 )
 async def test_the_effort_is_dropped_and_the_turn_still_runs(
-    effort_client, monkeypatch, model, extra
+    effort_client, monkeypatch, caplog, model, extra
 ):
     captured = _patch_upstream(monkeypatch)
 
-    r = await effort_client.post("/v1/messages", json=_body(model, **extra), headers=_auth())
+    with caplog.at_level("INFO"):
+        r = await effort_client.post("/v1/messages", json=_body(model, **extra), headers=_auth())
 
     assert r.status_code == 200
     assert "reasoning_effort" not in captured["json"]
+    # Said once per drop, and not as a warning: it is the documented outcome.
+    levels = [rec.levelname for rec in caplog.records if "Dropped reasoning effort" in rec.message]
+    assert levels == (["INFO"] if extra else [])
 
 
 @pytest.mark.asyncio

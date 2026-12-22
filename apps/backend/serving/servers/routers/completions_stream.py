@@ -477,9 +477,8 @@ class StreamSession:
         self._usage_data: dict[str, Any] | None = None
         # The current attempt's ``_routing`` dicts (raw), merged in arrival order
         # so a later block overrides an earlier one key by key; ``None`` until
-        # the first chunk that exposes one. Kept around because the success-path
-        # finalizer takes a different code branch when this is unset. Merged
-        # rather than replaced: the router's block for an attempt carries
+        # the first chunk that exposes one. Kept for the request log's metadata.
+        # Merged rather than replaced: the router's block for an attempt carries
         # ``fallback`` / ``failed_attempts`` / ``offload``, and an adapter that
         # ends its stream with a ``_routing`` block of its own (openai_compat
         # does) would otherwise drop them from the request log.
@@ -494,7 +493,11 @@ class StreamSession:
         # reasoning set the count (``_hidden_reasoning_floor``); NO_FLOOR when
         # the stream was billed for its output without one.
         self._output_floor: OutputFloor = NO_FLOOR
-        self._provider_from_ctx: str | None = None
+        # Whether an upstream took this stream: a ``_routing`` block named it, or
+        # the request context did (``_adopt_provider_from_ctx``). The one
+        # condition the stream is quoted, charged and priced in its log row on,
+        # all from ``_routing``, so the row and the spend ledger agree.
+        self._upstream_named = False
         # Upstream label resolved on the failure path, exposed for the caller
         # (see ``error_provider``). ``None`` until this stream fails.
         self._error_provider: str | None = None
@@ -687,7 +690,7 @@ class StreamSession:
 
                     chunk = item
                     self._chunk_count += 1
-                    self._capture_provider_from_ctx_once()
+                    self._adopt_provider_from_ctx()
 
                     if self._chunk_count <= 10 or self._chunk_count % 10 == 0:
                         logger.debug(
@@ -739,6 +742,7 @@ class StreamSession:
                                 ):
                                     merged_adapter_routing.pop("pricing", None)
                                 self._adapter_routing = merged_adapter_routing
+                                self._upstream_named = True
                                 self._routing = merge_adapter_routing(
                                     self._routing, result.routing_info
                                 )
@@ -975,19 +979,22 @@ class StreamSession:
 
     # -- internal: per-chunk handlers ---------------------------------------
 
-    def _capture_provider_from_ctx_once(self) -> None:
-        """Lift provider from request context on first chunk (fallback path).
+    def _adopt_provider_from_ctx(self) -> None:
+        """Take the provider from the request context until a ``_routing`` block names one.
 
-        When the adapter never emits a ``_routing`` block, the provider is
-        still discoverable via the request-context contextvar populated by
-        the routing layer.
+        Every router announces each attempt in a ``_routing`` block, ahead of
+        the adapter's own chunks, so this serves only a stream driven without
+        one whose caller put the provider in the request context. It goes into
+        ``_routing``, where a block that names a provider overrides it.
         """
-        if self._provider_from_ctx is not None:
+        if self._upstream_named:
             return
-        ctx = req_ctx.get()
-        if ctx and "provider" in ctx:
-            self._provider_from_ctx = ctx["provider"]
-            logger.debug(f"Extracted provider from context: {self._provider_from_ctx}")
+        provider = req_ctx.get().get(req_ctx.PROVIDER)
+        if not provider or provider == req_ctx.ROUTER_PROVIDER_SENTINEL:
+            return
+        self._routing = dataclasses.replace(self._routing, provider=provider)
+        self._upstream_named = True
+        logger.debug(f"Extracted provider from context: {provider}")
 
     def _record_ttft_from_delta(self, chunk_json: dict[str, Any]) -> None:
         """Record TTFT on the first delta carrying any meaningful field."""
@@ -1115,14 +1122,14 @@ class StreamSession:
         the routing then, in the usage block :meth:`_build_response_for_db`
         builds. So this quotes exactly that, now: the same amount, unless the
         upstream reports usage again later. None when nothing would be charged
-        yet (no attempt has surfaced its routing) or the price is unknown.
+        yet (no upstream took the stream) or the price is unknown.
 
         Never raises: a quote that fails is left out of the chunk, which must
         not turn the stream into a failure.
         """
         try:
             usage = self._usage_for_db()
-            if not self._adapter_routing or usage is None:
+            if not self._upstream_named or usage is None:
                 return None
             return self._cost_tracker.quote(routing=self._routing, usage=usage)
         except Exception:
@@ -1199,9 +1206,10 @@ class StreamSession:
 
         provider = "router"
         pricing: dict[str, str] | None = None
-        if self._adapter_routing:
+        if self._upstream_named:
             provider = self._routing.provider or "router"
             pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
+        if self._adapter_routing:
             # Strip upstream_cost_usd from metadata JSONB; the dedicated column
             # api_logs.upstream_cost_usd is the canonical store. Avoids leaking the
             # internal cost into any future admin route that returns raw metadata.
@@ -1211,12 +1219,6 @@ class StreamSession:
             self._metadata.update(
                 {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
             )
-        elif self._provider_from_ctx:
-            provider = self._provider_from_ctx
-            pricing = self._pricing_lookup.raw_dict_for_routing(
-                dataclasses.replace(self._routing, provider=provider)
-            )
-            logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
         # CostTracker (same fire-and-forget semantics as before; populates
@@ -1226,7 +1228,7 @@ class StreamSession:
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge
         # (``_quoted_charge``): the same usage, on the same routing.
-        if self._adapter_routing:
+        if self._upstream_named:
             self._routing = await self._cost_tracker.schedule_increment(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
@@ -1329,11 +1331,11 @@ class StreamSession:
         # req_ctx push scope has already been reset here, so a genuine upstream
         # failure would otherwise be misattributed to the "router" sentinel and
         # hidden from the provider-performance aggregations. When the exception
-        # carried no routing block, fall back to the provider captured mid-stream
-        # (before the scope was reset), mirroring _finalize_success.
+        # carried no routing block, fall back to the provider the stream itself
+        # named, as _finalize_success and _finalize_cancelled log it.
         provider_for_error = _provider_for_error(exc_routing)
         if provider_for_error == "router":
-            provider_for_error = self._provider_from_ctx or self._routing.provider or "router"
+            provider_for_error = self._routing.provider or "router"
         # Expose the label as well as logging it as a value below: the buffered
         # caller, and the SSE handler for a failure before the commit, relay this
         # failure's status to the client and need the attribution in req_ctx,
@@ -1479,14 +1481,14 @@ class StreamSession:
         """Charge a cut-off stream for what it used; return ``(usage, estimated)``.
 
         Billed only once the router chose the endpoint and began the attempt
-        -- the same condition the success path bills on (``_adapter_routing``,
-        which carries the price) -- and only while that attempt has left the
-        gateway (``DispatchRecord.sent``). Before that the client was waiting
-        on the gateway (a remote image, an outbound slot, a local engine's
-        queue) and no upstream was asked for anything. Never raises: billing
-        must not cost the request its log row.
+        -- the same condition the success path bills on (``_upstream_named``) --
+        and only while that attempt has left the gateway
+        (``DispatchRecord.sent``). Before that the client was waiting on the
+        gateway (a remote image, an outbound slot, a local engine's queue) and
+        no upstream was asked for anything. Never raises: billing must not cost
+        the request its log row.
         """
-        if not self._adapter_routing or not self._dispatch.sent:
+        if not self._upstream_named or not self._dispatch.sent:
             return None, False
         try:
             usage, estimated = self._cancelled_usage()
@@ -1561,18 +1563,19 @@ class StreamSession:
         if not self._log_store or self._suppress_synthetic_logging:
             return
 
-        provider = self._provider_from_ctx or self._routing.provider or "router"
+        # The provider that was billed: after a fallback, the one that took over.
+        provider = self._routing.provider or "router"
         metadata_for_log: dict[str, Any] = dict(self._metadata)
         pricing: dict[str, str] | None = None
+        # The price billed above, so the row's cost_usd matches the charge.
+        if billed_usage is not None:
+            pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         if self._adapter_routing:
             metadata_for_log.update(
                 json_safe(
                     {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
                 )
             )
-            # The price billed above, so the row's cost_usd matches the charge.
-            if billed_usage is not None:
-                pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         metadata_for_log["terminal_state"] = terminal_state
         self._ttft.annotate(metadata_for_log)
         if usage_estimated:

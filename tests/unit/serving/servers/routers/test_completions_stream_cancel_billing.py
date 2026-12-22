@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,6 +37,7 @@ from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import StreamSession
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.utils import calculate_cost
+from serving.utils import context as req_ctx
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
 )
@@ -51,13 +53,15 @@ MESSAGES = [
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
 
 
-def _routing_chunk() -> str:
+def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
     routing = {
-        "provider": "openai",
-        "base_url": "https://api.openai.example/v1",
-        "endpoint_id": "m:openai-api",
+        "provider": provider,
+        "base_url": f"https://api.{provider}.example/v1",
+        "endpoint_id": f"m:{provider}-api",
         "pricing": PRICING,
     }
+    if fallback:
+        routing["fallback"] = True
     return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
 
 
@@ -111,11 +115,17 @@ class _Clock:
 class _Harness:
     """A session over a real CostTracker, whose store records every increment."""
 
-    def __init__(self, *, timed_out: bool = False, probe: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timed_out: bool = False,
+        probe: bool = False,
+        routes: dict[str, Any] | None = None,
+    ) -> None:
         self.op_store = MagicMock()
         self.op_store.increment_user_cost = AsyncMock()
         self.tracker = CostTracker(
-            op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes={}))
+            op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes=routes or {}))
         )
         self.logger = MagicMock(spec=CompletionsLogger)
         self.session = StreamSession(
@@ -216,6 +226,45 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
     assert row["pricing"] == PRICING
     assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
     assert row["upstream_cost_usd"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_stream_only_the_context_names_is_billed_as_its_row_says():
+    """No ``_routing`` block, the provider in the request context (issue #1826)."""
+    config = SimpleNamespace(
+        provider="deepseek",
+        base_url="https://api.deepseek.example/v1",
+        endpoint_id="m:deepseek-api",
+        pricing=PRICING,
+    )
+    route = SimpleNamespace(adapters=[(SimpleNamespace(config=config), 1.0)])
+    harness = _Harness(routes={"m": route})
+    with req_ctx.push(provider="deepseek"):
+        await harness.run_then_cancel([report_sent, _delta_chunk({"content": "partial answer"})])
+
+    row = harness.row()
+    assert row["provider"] == "deepseek"
+    cost = calculate_cost(row["usage"], row["pricing"])
+    assert cost
+    assert [charge[1] for charge in await harness.charged()] == [pytest.approx(cost)]
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_after_a_fallback_names_the_provider_billed():
+    """The row named the first upstream while the one that took over was billed."""
+    harness = _Harness()
+    await harness.run_then_cancel(
+        [
+            _routing_chunk("openai"),
+            _routing_chunk("deepseek", fallback=True),
+            _delta_chunk({"content": "partial answer"}),
+        ]
+    )
+
+    assert len(await harness.charged()) == 1
+    row = harness.row()
+    assert row["provider"] == "deepseek"
+    assert row["metadata"]["endpoint_id"] == "m:deepseek-api"
 
 
 ANSWER = "No program can decide, for every program"

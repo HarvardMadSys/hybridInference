@@ -219,3 +219,14 @@ def test_sanitize_response_passthrough_preserves_reasoning_content():
     result = sanitize_response(dict(response), SerializerMode.REASONING_PASSTHROUGH)
     message = result.response_json["choices"][0]["message"]
     assert message["reasoning_content"] == "thinking..."
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", list(SerializerMode))
+def test_sanitize_strips_the_matched_stop(mode: SerializerMode):
+    """The Messages translator's stop string never reaches a chat client."""
+    chunk = {"choices": [{"delta": {}, "finish_reason": "stop"}], "_matched_stop": "END"}
+    response = {"choices": [{"message": {"content": "hi"}}], "_matched_stop": "END"}
+
+    assert "_matched_stop" not in sanitize_chunk(chunk, mode).chunk_json
+    assert "_matched_stop" not in sanitize_response(response, mode).response_json
