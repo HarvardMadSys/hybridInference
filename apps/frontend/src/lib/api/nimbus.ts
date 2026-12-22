@@ -42,7 +42,7 @@ export interface NimbusInstance extends NimbusSpec {
     kv_in_use?: number;
     kv_capacity?: number;
     cache_mirror?: { kind?: string; subscribed?: boolean };
-    engine_sync?: { enabled?: boolean; last_poll_ok?: boolean | null; load_apart?: boolean };
+    engine_sync?: { enabled?: boolean; last_poll_ok?: boolean | null; load_apart?: number };
   } | null;
 }
 

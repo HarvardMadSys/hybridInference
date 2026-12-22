@@ -218,7 +218,7 @@ describe('Nimbus management', () => {
       'silent when ZMQ is subscribed and load_apart is below threshold',
       {
         cache_mirror: { kind: 'zmq', subscribed: true },
-        engine_sync: { enabled: true, last_poll_ok: true, load_apart: 1 },
+        engine_sync: { enabled: true, last_poll_ok: true, load_apart: 39 },
       },
       null,
     ],
@@ -256,6 +256,13 @@ describe('Nimbus management', () => {
     } else {
       expect(screen.getByText(expected)).toBeVisible();
     }
+  });
+
+  it('disables the managed engine switch when its process status is unavailable', async () => {
+    snapshot.instances = [];
+    show();
+    await screen.findByText('Process status unavailable');
+    expect(screen.getByRole('switch', { name: 'Enabled' })).toBeDisabled();
   });
 
   it('keeps external sockets available if the manager is offline', async () => {
@@ -546,11 +553,13 @@ describe('Nimbus management', () => {
     };
     await client.invalidateQueries({ queryKey: ['admin', 'nimbus', 'instances', 'example/model'] });
     await screen.findByRole('heading', { name: 'Newer' });
+    snapshot = { ...snapshot, revision: 2, instances: [{ ...instance, label: 'Latest' }] };
     request.mockResolvedValueOnce(
       Response.json({ detail: 'Nimbus settings changed.' }, { status: 409 }),
     );
     fireEvent.click(button('Save changes'));
     expect(await screen.findByRole('alert')).toHaveTextContent('Nimbus settings changed.');
+    expect(await screen.findByRole('heading', { name: 'Latest' })).toBeVisible();
     expect(screen.getByLabelText('Engine name')).toHaveValue('GPU One');
     expect(writes()[0][1]).toBe(savePath);
     expect(writes()[0][2]?.method).toBe('PUT');

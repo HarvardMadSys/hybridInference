@@ -144,11 +144,7 @@ function HealthNotices({ instance }: { instance: NimbusInstance }) {
     if (sync?.enabled) {
       if (sync.last_poll_ok === false) {
         warnings.push('SGLang load polling (/v1/loads) failed; check engine connectivity.');
-      } else if (
-        typeof sync.load_apart === 'number'
-          ? sync.load_apart >= LOAD_APART_POLLS
-          : Boolean(sync.load_apart)
-      ) {
+      } else if ((sync.load_apart ?? 0) >= LOAD_APART_POLLS) {
         warnings.push('SGLang engine load disagrees with Nimbus active request tracking.');
       }
     }
@@ -266,7 +262,7 @@ export function NimbusLocalEngines({
           if (err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED') {
             challenge = true;
           } else {
-            if (err instanceof APIError && err.status === 409) void query.refetch();
+            if (err instanceof APIError && err.statusCode === 409) void query.refetch();
             throw new Error(conflictMessage(err) ?? getErrorMessage(err));
           }
         }
@@ -437,7 +433,7 @@ export function NimbusLocalEngines({
                 </label>
               ) : (
                 <label className="inline-flex items-center gap-2 whitespace-nowrap text-[12px] text-gray-500">
-                  <Switch checked={false} disabled /> Enabled
+                  <Switch checked={false} disabled onCheckedChange={() => undefined} /> Enabled
                 </label>
               )}
             </div>
