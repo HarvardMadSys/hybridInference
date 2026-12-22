@@ -8,17 +8,21 @@ import logging
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 
+from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import (
     _is_caller_error,
     _TTFTTracker,
     _unparseable_tool_call_arguments,
 )
+from serving.servers.routers.routing_info import RoutingInfo
+from serving.storage.utils import calculate_cost
+from serving.utils import context as req_ctx
 from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.completions import (
     _make_session,
@@ -931,6 +935,97 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
     charged = session._cost_tracker.schedule_increment.await_args.kwargs
     assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
     assert (last_quote["prompt_tokens"], last_quote["completion_tokens"]) == (7, 3)
+
+
+# -- the log row and the spend ledger agree on what a stream cost (#1826) ---------------
+
+_USAGE = {"prompt_tokens": 1200, "completion_tokens": 30, "total_tokens": 1230}
+_PRICES = {
+    "openai": {"prompt": "10", "completion": "40"},
+    "deepseek": {"prompt": "2", "completion": "8"},
+    "unpriced": None,
+}
+
+
+def _priced_routes(model: str) -> dict[str, Any]:
+    """A route table serving *model* from each provider of ``_PRICES``."""
+    adapters = [
+        (
+            SimpleNamespace(
+                config=SimpleNamespace(
+                    provider=provider,
+                    base_url=f"https://api.{provider}.example/v1",
+                    endpoint_id=f"{provider}:api:443",
+                    pricing=pricing,
+                )
+            ),
+            1.0,
+        )
+        for provider, pricing in _PRICES.items()
+    ]
+    return {model: SimpleNamespace(adapters=adapters)}
+
+
+@pytest.mark.parametrize(
+    ("in_context", "announced", "served_by"),
+    [
+        ("deepseek", None, "deepseek"),
+        ("deepseek", "openai", "openai"),
+        ("unpriced", None, "unpriced"),
+        ("router", None, "router"),
+        (None, None, "router"),
+    ],
+    ids=["context-only", "block-over-context", "unpriced", "sentinel", "nobody-named"],
+)
+async def test_the_row_the_ledger_and_the_quote_state_one_cost(in_context, announced, served_by):
+    """Whoever named the upstream, a ``_routing`` block or the request context alone.
+
+    A context-only stream used to log a priced row that the ledger never saw.
+    """
+    op_store = MagicMock()
+    op_store.increment_user_cost = AsyncMock()
+    pricing = PricingLookup(router=SimpleNamespace(routes=_priced_routes("m")))
+    tracker = CostTracker(op_store=op_store, pricing=pricing)
+    session = _make_session(
+        cost_tracker=tracker,
+        pricing_lookup=pricing,
+        routing=RoutingInfo(request_id="rid-1", model="m"),
+    )
+    chunks = [_content_chunk("m", "hi", finish="stop"), _usage_chunk("m", _USAGE)]
+    if announced:
+        chunks.insert(0, _routing_chunk(announced))
+
+    with req_ctx.push(**({"provider": in_context} if in_context else {})):
+        out = await _consume(session.stream(_aiter(chunks)))
+    for task in list(tracker._background_tasks):
+        await task
+
+    expected = calculate_cost(_USAGE, _PRICES.get(served_by))
+    row = session._completions_logger.schedule_log.call_args.args[1]
+    assert row["provider"] == served_by
+    assert calculate_cost(row["usage"], row["pricing"]) == expected
+    charged = [call.args[1] for call in op_store.increment_user_cost.call_args_list]
+    assert charged == ([] if expected is None else [pytest.approx(expected)])
+    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    assert usage.get("cost_usd") == (None if expected is None else pytest.approx(expected))
+
+
+async def test_a_failure_nobody_attributed_names_the_attempt_that_took_over():
+    """After a fallback, the error row names the last upstream, not the first."""
+
+    async def _fails_after_a_fallback() -> AsyncIterator[str]:
+        yield _routing_chunk("openai")
+        yield _routing_chunk("deepseek", fallback=True)
+        exc = RuntimeError("boom")
+        exc._routing = {"provider": "router"}  # type: ignore[attr-defined]
+        raise exc
+
+    session = _make_session()
+    await _consume(session.stream(_fails_after_a_fallback()))
+
+    assert session.error_provider == "deepseek"
+    row = session._completions_logger.schedule_log.call_args.args[1]
+    assert row["provider"] == "deepseek"
 
 
 # ---------------------------------------------------------------------------
