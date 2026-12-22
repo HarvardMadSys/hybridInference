@@ -61,6 +61,7 @@ import {
   withNimbusCloudTtftField,
   withNimbusRemoteRouter,
   withRouter,
+  type Catalog,
   type NimbusRemoteRouter,
 } from './modelCatalog';
 import { NOT_A_LOGIN_FIELD } from './notALoginField';
@@ -224,6 +225,7 @@ export function ModelCatalogEditor({
       </div>
       {shown === 'models' && catalog !== null ? (
         <CatalogForm
+          catalog={catalog}
           entry={entry}
           draft={draft}
           onChange={onChange}
@@ -242,6 +244,7 @@ export function ModelCatalogEditor({
 }
 
 function CatalogForm({
+  catalog,
   entry,
   draft,
   onChange,
@@ -252,6 +255,7 @@ function CatalogForm({
   defaultRouter,
   linkToRoutes,
 }: {
+  catalog: Catalog;
   entry: ConfigEntry;
   draft: ConfigDraft | undefined;
   onChange: (key: string, draft: ConfigDraft | undefined) => void;
@@ -264,9 +268,6 @@ function CatalogForm({
 }) {
   const listId = useId();
   const savedText = String(currentInput(entry, undefined));
-  const text = String(currentInput(entry, draft));
-  // The form is only shown for a text that parses.
-  const catalog = useMemo(() => parseCatalog(text) ?? { document: {}, models: [] }, [text]);
   const { models } = catalog;
 
   const [session, setSession] = useState<Session>(() => ({
@@ -312,7 +313,8 @@ function CatalogForm({
   /** Report the catalog these models make, with every complaint the form has. */
   const commit = (next: JsonObject[], uids: string[], errors: Record<string, string>) => {
     const document = catalogWithModels(catalog, next);
-    const formProblems = Object.values(modelProblems(next, defaultRouter)).flat();
+    const perModel = next === models ? problems : modelProblems(next, defaultRouter);
+    const formProblems = Object.values(perModel).flat();
     const fieldProblems = Object.values(errors);
     const all = [...formProblems, ...fieldProblems];
     let nextDraft: ConfigDraft | undefined;

@@ -539,7 +539,17 @@ def _validator_problem(exc: BaseException) -> str:
     return reason
 
 
-def _environ_value(key: str, entry: ConfigEntry | None) -> str | None:
+def _folded_environ() -> dict[str, str]:
+    """Snapshot case-folded environment variables once for bulk reads; first match wins."""
+    folded: dict[str, str] = {}
+    for name, candidate in os.environ.items():
+        folded.setdefault(name.lower(), candidate)
+    return folded
+
+
+def _environ_value(
+    key: str, entry: ConfigEntry | None, *, folded_env: Mapping[str, str] | None = None
+) -> str | None:
     """Return *key*'s environment value as the code that reads it would find it.
 
     ``Settings`` matches variable names case-insensitively, so a lower-case
@@ -551,18 +561,26 @@ def _environ_value(key: str, entry: ConfigEntry | None) -> str | None:
     if value is not None or entry is None or entry.field is None:
         return value
     folded = key.lower()
+    if folded_env is not None:
+        return folded_env.get(folded)
     for name, candidate in os.environ.items():
         if name.lower() == folded:
             return candidate
     return None
 
 
-def _resolve(rows: Mapping[str, ConfigRow], key: str, entry: ConfigEntry | None) -> str | None:
+def _resolve(
+    rows: Mapping[str, ConfigRow],
+    key: str,
+    entry: ConfigEntry | None,
+    *,
+    folded_env: Mapping[str, str] | None = None,
+) -> str | None:
     """Resolve *key* against *rows*, then the environment, then the default."""
     row = rows.get(key)
     if row is not None:
         return row.value
-    value = _environ_value(key, entry)
+    value = _environ_value(key, entry, folded_env=folded_env)
     if value is not None:
         return value
     return entry.default if entry is not None else None
@@ -579,7 +597,16 @@ def _refusal(key: str, entry: ConfigEntry | None) -> str | None:
     return problem
 
 
-def _in_force_raw(key: str, entry: ConfigEntry | None) -> tuple[str | None, str]:
+_UNSET = object()
+
+
+def _in_force_raw(
+    key: str,
+    entry: ConfigEntry | None,
+    *,
+    refusal: object = _UNSET,
+    folded_env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str]:
     """Return the value configured for *key* and its source: database, environment or default.
 
     A stored row that cannot apply is passed over, and so is an environment
@@ -587,9 +614,10 @@ def _in_force_raw(key: str, entry: ConfigEntry | None) -> tuple[str | None, str]
     its own is reported as it is: the gateway does not start on it.)
     """
     row = _STATE.rows.get(key)
-    if row is not None and _refusal(key, entry) is None:
+    row_refusal = _refusal(key, entry) if refusal is _UNSET else refusal
+    if row is not None and row_refusal is None:
         return row.value, "database"
-    value = _environ_value(key, entry)
+    value = _environ_value(key, entry, folded_env=folded_env)
     if (
         value is not None
         and key not in _STATE.environment_aside
@@ -1053,7 +1081,9 @@ def _group_managed(key: str) -> bool:
     return group is not None and group.owns(_STATE.contracts)
 
 
-def _restart_pending(key: str, entry: ConfigEntry) -> bool:
+def _restart_pending(
+    key: str, entry: ConfigEntry, *, folded_env: Mapping[str, str] | None = None
+) -> bool:
     if _group_managed(key):
         # Applied live; the group's own status says whether it has.
         return False
@@ -1064,9 +1094,11 @@ def _restart_pending(key: str, entry: ConfigEntry) -> bool:
         booted = published if published is not None else entry.default
         booted_set = published is not None
     else:
-        booted = _resolve(_STATE.boot_rows, key, entry)
-        booted_set = key in _STATE.boot_rows or _environ_value(key, entry) is not None
-    current = _resolve(_STATE.rows, key, entry)
+        booted = _resolve(_STATE.boot_rows, key, entry, folded_env=folded_env)
+        booted_set = (
+            key in _STATE.boot_rows or _environ_value(key, entry, folded_env=folded_env) is not None
+        )
+    current = _resolve(_STATE.rows, key, entry, folded_env=folded_env)
     if _comparable(entry, booted) != _comparable(entry, current):
         return True
     if registry.managed_group(key) is None:
@@ -1074,26 +1106,32 @@ def _restart_pending(key: str, entry: ConfigEntry) -> bool:
     # A group's key serves its caller's default while unset (config_value), so
     # setting it to the registered default, or resetting it, changes what a
     # restart serves even though the typed value is the same.
-    current_set = key in _STATE.rows or _environ_value(key, entry) is not None
+    current_set = (
+        key in _STATE.rows or _environ_value(key, entry, folded_env=folded_env) is not None
+    )
     return booted_set != current_set
 
 
-def _compute_health() -> ConfigHealth:
+def _compute_health(*, folded_env: Mapping[str, str] | None = None) -> ConfigHealth:
+    folded = _folded_environ() if folded_env is None else folded_env
     context = _requirement_context()
     missing: list[str] = []
     pending: list[str] = []
     for key, entry in _STATE.entries.items():
-        if entry.is_required(context) and not _configured(key).strip():
+        if (
+            entry.is_required(context)
+            and not (_in_force_raw(key, entry, folded_env=folded)[0] or "").strip()
+        ):
             missing.append(key)
-        if entry.restart_required and _restart_pending(key, entry):
+        if entry.restart_required and _restart_pending(key, entry, folded_env=folded):
             pending.append(key)
     return ConfigHealth(missing=tuple(missing), pending_restart=tuple(pending))
 
 
-def refresh_health() -> ConfigHealth:
+def refresh_health(*, folded_env: Mapping[str, str] | None = None) -> ConfigHealth:
     """Recompute :func:`get_config_health`, e.g. after a runtime setting changed."""
     try:
-        _STATE.health = _compute_health()
+        _STATE.health = _compute_health(folded_env=folded_env)
     except Exception:
         logger.warning("Configuration health check failed", exc_info=True)
     return _STATE.health
@@ -2356,15 +2394,17 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     from serving.config.documents import KEY_KINDS, withhold_inline_cookies
 
     state = _STATE
-    health = refresh_health()
+    folded_env = _folded_environ()
+    health = refresh_health(folded_env=folded_env)
     context = _requirement_context()
     missing = set(health.missing)
     pending = set(health.pending_restart)
     entries: list[dict[str, Any]] = []
     for key, entry in state.entries.items():
         row = state.rows.get(key)
-        raw, source = _in_force_raw(key, entry)
-        invalid = _refusal(key, entry) or (
+        refusal = _refusal(key, entry)
+        raw, source = _in_force_raw(key, entry, refusal=refusal, folded_env=folded_env)
+        invalid = refusal or (
             _catalog_entry_problem(key, raw, state.rows) if source != "default" else None
         )
         if (
@@ -2386,7 +2426,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
         # A reset row stores no value but still records who reset the setting
         # and when; the console offers "Mark as secret" on it by that stamp.
         stamped = row if row is not None else state.resets.get(key)
-        environ_value = _environ_value(key, entry)
+        environ_value = _environ_value(key, entry, folded_env=folded_env)
         secret = entry.secret or (row is not None and row.secret)
         # A cookie a document holds inline is a credential the page never gets.
         shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
