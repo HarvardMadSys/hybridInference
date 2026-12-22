@@ -39,8 +39,8 @@ _PROSE = " ".join(_WORDS)
 
 @pytest.mark.parametrize(
     "unit",
-    ["!", "the ", "\n", _PARAGRAPH, _PROSE[:2000]],
-    ids=["character", "word", "newline", "paragraph", "page"],
+    ["!", "the ", "\n", _PARAGRAPH, _PROSE[:2000], "b" + "a" * 999],
+    ids=["character", "word", "newline", "paragraph", "page", "loop-within-the-unit"],
 )
 def test_output_that_ends_in_a_loop_is_flagged(unit: str) -> None:
     looping = "Here is the plan. " + unit * (20_000 // len(unit))

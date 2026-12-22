@@ -125,17 +125,24 @@ def _forces_tool_call(tool_choice: Any) -> bool:
 
 def _ends_in_loop(text: str) -> bool:
     """Whether *text* ends in one unit repeated back to back."""
-    if len(text) < _MIN_LOOP_CHARS:
-        return False
     # Backwards, so the end comes first: ``find`` stays linear on repetitive
     # text, which ``rfind`` does not.
     tail = text[-_TAIL_CHARS:][::-1]
-    window = _MIN_LOOP_CHARS - _MIN_LOOP_CHARS // _MIN_REPEATS
-    unit = tail.find(tail[:window], 1, window + _MAX_UNIT_CHARS)
-    if unit < 0:
-        return False
-    run = max(_MIN_LOOP_CHARS, _MIN_REPEATS * unit)
-    return len(tail) >= run and tail[unit:run] == tail[: run - unit]
+    shortest, longest = 1, _MIN_LOOP_CHARS // _MIN_REPEATS
+    while shortest <= _MAX_UNIT_CHARS:
+        # What a loop of any unit this long has in common with itself one unit
+        # on. It spans over three such units, so in a loop the first match is a
+        # unit of it: a longer one can't hide behind the repeats inside it.
+        window = max(_MIN_LOOP_CHARS - longest, (_MIN_REPEATS - 1) * shortest)
+        if len(tail) < window + shortest:
+            return False
+        unit = tail.find(tail[:window], shortest, longest + window)
+        if unit > 0:
+            run = max(_MIN_LOOP_CHARS, _MIN_REPEATS * unit)
+            if len(tail) >= run and tail[unit:run] == tail[: run - unit]:
+                return True
+        shortest, longest = longest + 1, min(2 * longest, _MAX_UNIT_CHARS)
+    return False
 
 
 def _is_garbled(text: str) -> bool:
