@@ -60,7 +60,7 @@ cd hybridInference
 make up
 ```
 
-Open [localhost:3001](http://localhost:3001) and enter the one-time setup code
+Open `http://localhost:3001` and enter the one-time setup code
 shown in your terminal to create your administrator account.
 
 In **Admin → Routing**, connect a local model server or a cloud provider.
