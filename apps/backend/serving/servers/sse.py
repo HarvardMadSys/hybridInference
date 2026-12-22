@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 from dataclasses import dataclass
+from typing import Literal
 
 #: The longest frame, in characters, the parser holds while it waits for the
 #: blank line that ends it. Generous: one frame can carry a whole tool call
@@ -28,7 +29,7 @@ class SSEFrameTooLarge(ValueError):
         self.messages: tuple[SSEMessage, ...] = tuple(messages)
 
 
-@dataclass
+@dataclass(slots=True)
 class SSEMessage:
     """Represents a single SSE frame."""
 
@@ -40,7 +41,28 @@ class SSEMessage:
 class SSEParser:
     """Incremental parser for Server-Sent Events streams."""
 
-    def __init__(self, *, max_frame_chars: int = MAX_FRAME_CHARS) -> None:
+    __slots__ = (
+        "_decoder",
+        "_discard_ended_with_nl",
+        "_discarding",
+        "_max_frame_chars",
+        "_on_frame_too_large",
+        "_oversized_frames_dropped",
+        "_pending",
+        "_pending_chars",
+        "_pending_cr",
+    )
+
+    def __init__(
+        self,
+        *,
+        max_frame_chars: int = MAX_FRAME_CHARS,
+        on_frame_too_large: Literal["raise", "discard"] = "raise",
+    ) -> None:
+        if on_frame_too_large not in ("raise", "discard"):
+            raise ValueError(
+                f"on_frame_too_large must be 'raise' or 'discard', got {on_frame_too_large!r}"
+            )
         # ``errors="replace"``, not the default strict mode: one malformed byte
         # must not cost the whole read. The strict decoder raises for the entire
         # chunk, and the only thing a caller can do with that is drop all 4 KiB
@@ -60,13 +82,19 @@ class SSEParser:
         self._pending_chars = 0
         self._pending_cr: str = ""
         self._max_frame_chars = max_frame_chars
+        self._on_frame_too_large = on_frame_too_large
+        self._discarding = False
+        self._discard_ended_with_nl = False
+        self._oversized_frames_dropped = 0
 
     def feed(self, chunk: bytes) -> list[SSEMessage]:
         """Feed raw bytes and yield complete SSE messages when available.
 
         Raises:
-            SSEFrameTooLarge: The frame being received passed ``max_frame_chars``
-                without its closing blank line.
+            SSEFrameTooLarge: In ``raise`` mode (the default), the frame being
+                received passed ``max_frame_chars`` without its closing blank
+                line. In ``discard`` mode the partial frame is dropped and
+                parsing resumes after the next blank line.
         """
         decoded = self._decoder.decode(chunk, final=False)
 
@@ -75,32 +103,55 @@ class SSEParser:
         # '\n'); hold back a trailing CR so the split pair rejoins and the frame
         # boundary isn't missed. A lone CR is only ever a line terminator in SSE,
         # so mapping it to LF is spec-safe.
-        data = self._pending_cr + decoded
-        self._pending_cr = ""
-        if data.endswith("\r"):
-            self._pending_cr = "\r"
-            data = data[:-1]
-        data = data.replace("\r\n", "\n").replace("\r", "\n")
+        if self._pending_cr:
+            data = self._pending_cr + decoded
+            self._pending_cr = ""
+        else:
+            data = decoded
+        if "\r" in data:
+            if data.endswith("\r"):
+                self._pending_cr = "\r"
+                data = data[:-1]
+            if "\r" in data:
+                data = data.replace("\r\n", "\n").replace("\r", "\n")
 
         messages: list[SSEMessage] = []
+        if not data:
+            return messages
+
         pos = 0
+        if self._discarding:
+            if self._discard_ended_with_nl and data[0] == "\n":
+                self._discarding = False
+                self._discard_ended_with_nl = False
+                pos = 1
+            else:
+                end = data.find("\n\n")
+                if end < 0:
+                    self._discard_ended_with_nl = data[-1] == "\n"
+                    return messages
+                self._discarding = False
+                self._discard_ended_with_nl = False
+                pos = end + 2
+
         # The blank line can straddle two reads: the held frame ends with the
         # LF of its last line, and this read starts with the empty line's LF.
-        if data.startswith("\n") and self._pending and self._pending[-1].endswith("\n"):
-            self._add_frame(self._take_pending()[:-1], messages)
-            pos = 1
+        if self._pending:
+            if data[0] == "\n" and self._pending[-1][-1] == "\n":
+                self._add_frame(self._take_pending()[:-1], messages)
+                pos = 1
+            else:
+                end = data.find("\n\n", pos)
+                if end < 0:
+                    return self._append_pending(data, messages)
+                self._add_frame(self._take_pending() + data[pos:end], messages)
+                pos = end + 2
+
         while (end := data.find("\n\n", pos)) >= 0:
-            self._add_frame(self._take_pending() + data[pos:end], messages)
+            self._add_frame(data[pos:end], messages)
             pos = end + 2
         if pos < len(data):
-            rest = data[pos:]
-            self._pending.append(rest)
-            self._pending_chars += len(rest)
-            if self._pending_chars > self._max_frame_chars:
-                raise SSEFrameTooLarge(
-                    f"upstream SSE frame exceeded {self._max_frame_chars} characters without ending",
-                    messages=messages,
-                )
+            return self._append_pending(data[pos:], messages)
         return messages
 
     @property
@@ -110,11 +161,9 @@ class SSEParser:
         return bool(buffered)
 
     @property
-    def trailing_eol_bytes(self) -> bytes:
-        """Return any pending line-ending bytes at the end of the unfinished frame."""
-        nl = b"\n" if self._pending and self._pending[-1].endswith("\n") else b""
-        cr = b"\r" if self._pending_cr else b""
-        return nl + cr
+    def oversized_frames_dropped(self) -> int:
+        """Number of unterminated frames discarded in ``discard`` mode."""
+        return self._oversized_frames_dropped
 
     def flush(self) -> list[SSEMessage]:
         """Return the frame the end of the body left unterminated.
@@ -139,30 +188,74 @@ class SSEParser:
         metadata, not a frame a consumer can act on. Idempotent -- a second call
         returns nothing.
         """
-        residue = self._take_pending()
+        if self._discarding:
+            self._discarding = False
+            self._discard_ended_with_nl = False
+            self._pending_cr = ""
+            self._decoder.reset()
+            return []
+        residue = self._take_pending() if self._pending else ""
         if self._pending_cr:
             # A held-back trailing CR is itself a line terminator (see feed).
             residue += "\n"
         self._pending_cr = ""
-        if not residue.strip():
+        self._decoder.reset()
+        if not residue or residue.isspace():
             return []
-        message = self._parse_frame(residue)
+        message = self._parse_normalized_frame(residue)
         return [message] if message.data else []
+
+    def _append_pending(self, rest: str, messages: list[SSEMessage]) -> list[SSEMessage]:
+        self._pending_chars += len(rest)
+        if self._pending_chars > self._max_frame_chars:
+            if self._on_frame_too_large == "discard":
+                self._oversized_frames_dropped += 1
+                self._pending.clear()
+                self._pending_chars = 0
+                self._discarding = True
+                self._discard_ended_with_nl = rest[-1] == "\n"
+                return messages
+            self._pending.append(rest)
+            raise SSEFrameTooLarge(
+                f"upstream SSE frame exceeded {self._max_frame_chars} characters without ending",
+                messages=messages,
+            )
+        self._pending.append(rest)
+        return messages
 
     def _take_pending(self) -> str:
         """Return the held frame text, joined, and start a new frame."""
-        text = "".join(self._pending)
-        self._pending = []
+        text = self._pending[0] if len(self._pending) == 1 else "".join(self._pending)
+        self._pending.clear()
         self._pending_chars = 0
         return text
 
     def _add_frame(self, frame: str, messages: list[SSEMessage]) -> None:
-        if frame.strip():
-            messages.append(self._parse_frame(frame))
+        if frame and not frame.isspace():
+            messages.append(self._parse_normalized_frame(frame))
 
     @staticmethod
-    def _parse_frame(frame: str) -> SSEMessage:
-        data_lines: list[str] = []
+    def _parse_normalized_frame(frame: str) -> SSEMessage:
+        """Parse an LF-normalized frame without allocating temporary lists on common shapes."""
+        nl = frame.find("\n")
+        if nl < 0:
+            if frame.startswith("data:"):
+                return SSEMessage(data=frame[5:].lstrip())
+            if frame.startswith("event:"):
+                return SSEMessage(data="", event=frame[6:].lstrip())
+            if frame.startswith("id:"):
+                return SSEMessage(data="", id=frame[3:].lstrip())
+            return SSEMessage(data="")
+
+        if (
+            frame.startswith("event:")
+            and frame.startswith("data:", nl + 1)
+            and frame.find("\n", nl + 1) < 0
+        ):
+            return SSEMessage(data=frame[nl + 6 :].lstrip(), event=frame[6:nl].lstrip())
+
+        data_first: str | None = None
+        data_lines: list[str] | None = None
         event: str | None = None
         msg_id: str | None = None
 
@@ -170,15 +263,58 @@ class SSEParser:
         # only line ends SSE knows. ``str.splitlines`` would also break on
         # U+2028, U+2029 and U+0085, which JSON carries raw inside strings, and
         # cut the payload in two.
-        for raw_line in frame.split("\n"):
-            line = raw_line.rstrip("\r")
-            if line.startswith(":"):
+        for line in frame.split("\n"):
+            if not line or line[0] == ":":
                 continue
             if line.startswith("data:"):
-                data_lines.append(line[5:].lstrip())
+                value = line[5:].lstrip()
+                if data_first is None:
+                    data_first = value
+                elif data_lines is None:
+                    data_lines = [data_first, value]
+                else:
+                    data_lines.append(value)
             elif line.startswith("event:"):
                 event = line[6:].lstrip()
             elif line.startswith("id:"):
                 msg_id = line[3:].lstrip()
 
-        return SSEMessage(data="\n".join(data_lines), event=event, id=msg_id)
+        if data_lines is not None:
+            data = "\n".join(data_lines)
+        elif data_first is not None:
+            data = data_first
+        else:
+            data = ""
+        return SSEMessage(data=data, event=event, id=msg_id)
+
+    @staticmethod
+    def _parse_frame(frame: str) -> SSEMessage:
+        if "\r" not in frame:
+            return SSEParser._parse_normalized_frame(frame)
+        data_first: str | None = None
+        data_lines: list[str] | None = None
+        event: str | None = None
+        msg_id: str | None = None
+        for raw_line in frame.split("\n"):
+            line = raw_line.rstrip("\r")
+            if not line or line[0] == ":":
+                continue
+            if line.startswith("data:"):
+                value = line[5:].lstrip()
+                if data_first is None:
+                    data_first = value
+                elif data_lines is None:
+                    data_lines = [data_first, value]
+                else:
+                    data_lines.append(value)
+            elif line.startswith("event:"):
+                event = line[6:].lstrip()
+            elif line.startswith("id:"):
+                msg_id = line[3:].lstrip()
+        if data_lines is not None:
+            data = "\n".join(data_lines)
+        elif data_first is not None:
+            data = data_first
+        else:
+            data = ""
+        return SSEMessage(data=data, event=event, id=msg_id)

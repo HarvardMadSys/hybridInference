@@ -21,7 +21,6 @@ import asyncio
 import contextlib
 import gc
 import json
-import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -147,7 +146,7 @@ from serving.servers.routers.routing_refusal import (
     unsupported_modality_refusal,
 )
 from serving.servers.routewise_compat import RouteWiseRouter
-from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
+from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.bounded_log import bound_rejected_log_payload
@@ -2459,76 +2458,41 @@ def _finalize_cancelled_message(
 
 
 _SSE_MAX_FRAME_CHARS = MAX_FRAME_CHARS
-# Two consecutive SSE line endings (CRLF, lone CR, or LF). ``\r(?!\n)`` keeps
-# a single CRLF indivisible so the regex cannot backtrack and split ``\r\n``
-# into ``\r`` + ``\n``.
-_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)")
 
 
 class _MessagesSSEParser:
     """Incremental SSE framing for ``/v1/messages`` stream accounting.
 
-    Wraps the shared linear-time :class:`SSEParser` so batched chunks, split
-    CRLF/UTF-8 sequences and large frames (such as buffered tool-call
-    arguments past 64 KiB) are parsed without quadratic rescanning or silent
-    truncation, while keeping accounting best-effort: an unterminated frame
-    past ``max_frame_chars`` is dropped until the next blank line rather than
-    disrupting the forwarded client stream.
+    Delegates framing and oversized-frame recovery to the shared linear-time
+    :class:`SSEParser` in ``discard`` mode so batched chunks, split CRLF/UTF-8
+    sequences and large frames (such as buffered tool-call arguments past
+    64 KiB) are parsed cleanly while keeping accounting best-effort.
     """
 
-    __slots__ = (
-        "_drop_tail",
-        "_dropping_oversized",
-        "_max_frame_chars",
-        "_oversized_dropped",
-        "_parser",
-    )
+    __slots__ = ("_max_frame_chars", "_oversized_logged", "_parser")
 
     def __init__(self, *, max_frame_chars: int = _SSE_MAX_FRAME_CHARS) -> None:
         self._max_frame_chars = max_frame_chars
-        self._parser = SSEParser(max_frame_chars=max_frame_chars)
-        self._oversized_dropped = False
-        self._dropping_oversized = False
-        self._drop_tail = b""
+        self._oversized_logged = False
+        self._parser = SSEParser(
+            max_frame_chars=max_frame_chars,
+            on_frame_too_large="discard",
+        )
 
     def feed(self, raw: bytes) -> list[tuple[str, str]]:
         """Feed *raw* bytes and return complete ``(event_type, data)`` pairs."""
-        events: list[tuple[str, str]] = []
-        pending = raw
-        while pending:
-            if self._dropping_oversized:
-                rest = self._consume_oversized(pending)
-                if rest is None:
-                    break
-                self._dropping_oversized = False
-                self._drop_tail = b""
-                pending = rest
-                continue
-            try:
-                messages = self._parser.feed(pending)
-            except SSEFrameTooLarge as exc:
-                events.extend(self._to_events(exc.messages))
-                if not self._oversized_dropped:
-                    self._oversized_dropped = True
-                    logger.warning(
-                        "Messages SSE accounting frame exceeded %d chars without ending; "
-                        "dropping oversized partial frame",
-                        self._max_frame_chars,
-                    )
-                self._drop_tail = self._parser.trailing_eol_bytes
-                self._dropping_oversized = True
-                self._parser = SSEParser(max_frame_chars=self._max_frame_chars)
-                break
-            events.extend(self._to_events(messages))
-            break
-        return events
+        messages = self._parser.feed(raw)
+        if self._parser.oversized_frames_dropped and not self._oversized_logged:
+            self._oversized_logged = True
+            logger.warning(
+                "Messages SSE accounting frame exceeded %d chars without ending; "
+                "dropping oversized partial frame",
+                self._max_frame_chars,
+            )
+        return self._to_events(messages)
 
     def flush(self) -> list[tuple[str, str]]:
         """Flush any unterminated trailing event on a clean end of body."""
-        if self._dropping_oversized:
-            self._dropping_oversized = False
-            self._drop_tail = b""
-            return []
         if self._parser.has_incomplete_utf8:
             # The stream ended mid-multibyte UTF-8 sequence, so the trailing
             # frame on the wire is genuinely truncated and must not be credited
@@ -2537,40 +2501,18 @@ class _MessagesSSEParser:
             return []
         return self._to_events(self._parser.flush())
 
-    def _consume_oversized(self, raw: bytes) -> bytes | None:
-        """Discard *raw* until the next SSE blank line; return trailing bytes or None."""
-        combined = self._drop_tail + raw
-        if combined.endswith(b"\r"):
-            held_cr = b"\r"
-            scan = combined[:-1]
-        else:
-            held_cr = b""
-            scan = combined
-        match = _SSE_BLANK_LINE_RE.search(scan)
-        if match is not None:
-            return combined[match.end() :]
-        if scan.endswith(b"\r\n"):
-            self._drop_tail = b"\r\n" + held_cr
-        elif scan.endswith(b"\n"):
-            self._drop_tail = b"\n" + held_cr
-        elif scan.endswith(b"\r"):
-            self._drop_tail = b"\r" + held_cr
-        else:
-            self._drop_tail = held_cr
-        return None
-
     @staticmethod
     def _to_events(messages: list[SSEMessage] | tuple[SSEMessage, ...]) -> list[tuple[str, str]]:
         events: list[tuple[str, str]] = []
         for message in messages:
-            if not message.data:
+            data = message.data
+            if not data:
                 continue
-            event_type = (message.event or "").strip()
-            data = (
-                "\n".join(line.strip() for line in message.data.split("\n"))
-                if "\n" in message.data
-                else message.data.rstrip()
-            )
+            event_type = message.event.strip() if message.event else ""
+            if "\n" in data:
+                data = "\n".join(line.strip() for line in data.split("\n"))
+            else:
+                data = data.rstrip()
             events.append((event_type, data))
         return events
 
