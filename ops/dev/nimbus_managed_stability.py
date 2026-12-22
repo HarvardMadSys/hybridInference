@@ -24,6 +24,8 @@ import aiohttp
 import zmq
 from aiohttp import web
 from llm_nimbus import SLO, Profile, Provider, StepModel
+from llm_nimbus.manager.client import ManagerClient
+from llm_nimbus.manager.contract import lease_path, runtime_dir
 from nimbus_lease_bench import MODEL, adapter, provider_app, warm_prefix
 
 from routing.protocols import RoutingRequestOptions
@@ -31,7 +33,6 @@ from routing.routers import AllCircuitsOpenError, FixedRouter
 from routing.strategies import build_router
 from serving.adapters.nimbus_lease import close_nimbus_lease_clients, engine_lease
 from serving.http import AsyncHTTPClient
-from serving.nimbus_manager.contract import lease_path, runtime_dir
 from serving.servers.routers.routing_refusal import routing_refusal
 
 ID = "demo"
@@ -113,25 +114,17 @@ async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES
     assert routing.get("offload") == offload, routing
 
 
-def manager():
-    return aiohttp.ClientSession(
-        base_url="http://localhost",
-        connector=aiohttp.UnixConnector(path=str(runtime_dir() / "manager.sock")),
-    )
-
-
 async def reconcile(client, document, force_pid=None):
-    params = {"force_id": ID, "force_pid": str(force_pid)} if force_pid else {}
-    async with client.put("/v1/reconcile", json=document, params=params) as response:
-        assert response.status == 200, await response.text()
-        return (await response.json())["instances"][ID]
+    result = await client.reconcile(
+        document, force_id=ID if force_pid else None, force_pid=force_pid
+    )
+    return result["instances"][ID]
 
 
 async def state(client, status, check=lambda item: True):
     async with asyncio.timeout(40):
         while True:
-            async with client.get("/v1/state", raise_for_status=True) as response:
-                result = (await response.json())["instances"][ID]
+            result = (await client.state())["instances"][ID]
             if (
                 result["state"] == status
                 and (status != "running" or result["router_state"])
@@ -142,10 +135,8 @@ async def state(client, status, check=lambda item: True):
 
 
 async def old_worker(document, cloud):
-    async with (
-        manager() as client,
-        gateway(document["instances"][ID]["engine_url"], cloud) as router,
-    ):
+    client = ManagerClient()
+    async with gateway(document["instances"][ID]["engine_url"], cloud) as router:
         await reconcile(client, document)
         await asyncio.gather(stream(router, 96), reconcile(client, document))
 
@@ -385,7 +376,8 @@ async def run(root, pub):
                 }
             },
         }
-        async with process("-m", "serving.nimbus_manager") as daemon, manager() as client:
+        async with process("-m", "llm_nimbus.manager") as daemon:
+            client = ManagerClient()
             while not (runtime_dir() / "manager.sock").is_socket():
                 assert daemon.returncode is None
                 await asyncio.sleep(0.05)

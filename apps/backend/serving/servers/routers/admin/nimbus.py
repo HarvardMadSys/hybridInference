@@ -5,6 +5,13 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from llm_nimbus.manager.contract import (
+    lease_path,
+    managed_id,
+    normalize_engine_url,
+    runtime_dir,
+    validate_document,
+)
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config, nimbus_catalog, nimbus_routes
@@ -12,13 +19,6 @@ from serving.config.nimbus_instances import (
     SETTING_KEY,
     decode_document,
     manager_state,
-)
-from serving.nimbus_manager.contract import (
-    lease_path,
-    managed_id,
-    normalize_engine_url,
-    runtime_dir,
-    validate_document,
 )
 from serving.schemas_admin import (
     NimbusDecisionBucket,

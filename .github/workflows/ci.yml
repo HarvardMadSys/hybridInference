@@ -1518,8 +1518,6 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    outputs:
-      manager: ${{ steps.manager.outputs.publish }}
     if: always()
     runs-on: ${{ (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "chameleon"]') }}
     needs:
@@ -1566,21 +1564,6 @@ jobs:
             --event-name "${EVENT_NAME}" \
             --classification-json "${CLASSIFICATION_JSON}" \
             --job-results-json "${JOB_RESULTS_JSON}"
-
-      # Publish the manager separately. A main dispatch also allows a rebuild
-      # for a base-image refresh or a retry of a failed release.
-      - name: Check Nimbus manager build inputs
-        id: manager
-        if: github.ref == 'refs/heads/main'
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]] || ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- \
-              apps/backend/serving/nimbus_manager deploy/docker/Dockerfile.nimbus-manager \
-              deploy/docker/uv-requirements.txt pyproject.toml uv.lock .dockerignore; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
 
   # ---- Backend image publishing -------------------------------------------
   # Images are built and published only for releases. A maintainer releases
@@ -1654,8 +1637,7 @@ jobs:
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
-      - &isolated-login
-        name: Keep the registry login in this job's own Docker config
+      - name: Keep the registry login in this job's own Docker config
         # See "Credentials" above publish-backend-arm64 in ci.yml.
         run: |
           set -euo pipefail
@@ -1668,28 +1650,24 @@ jobs:
           fi
           echo "DOCKER_CONFIG=${docker_config}" >> "${GITHUB_ENV}"
 
-      - &release-checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # Full fetch avoids the intermittent unresolved-delta failures seen
           # with shallow clones on the self-hosted runner pool.
           fetch-depth: 0
           persist-credentials: false
 
-      - &release-config
-        name: Isolate the Buildx config per job
+      - name: Isolate the Buildx config per job
         run: echo "BUILDX_CONFIG=${RUNNER_TEMP}/buildx" >> "${GITHUB_ENV}"
 
-      - &release-buildx
-        name: Set up Docker Buildx
+      - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           # A buildx the action must install is downloaded, never restored
           # from the Actions cache (see "Provenance" above).
           cache-binary: false
 
-      - &release-login
-        name: Log in to GHCR
+      - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
@@ -1716,8 +1694,7 @@ jobs:
           # "Provenance" above).
           no-cache: true
 
-      - &release-logout
-        name: Remove the registry login
+      - name: Remove the registry login
         if: always()
         run: rm -f "${RUNNER_TEMP}/docker-config/config.json"
 
@@ -1844,12 +1821,11 @@ jobs:
       - name: Stitch and tag the multi-arch manifest
         id: stitch
         env:
-          IMAGE: ghcr.io/harvardmadsys/hybridinference-backend
           ARM_DIGEST: ${{ needs.publish-backend-arm64.outputs.digest }}
           AMD_DIGEST: ${{ needs.publish-backend-amd64.outputs.digest }}
-        run: &release-index |
+        run: |
           set -euo pipefail
-          img="$IMAGE"
+          img="ghcr.io/harvardmadsys/hybridinference-backend"
           short="${GITHUB_SHA:0:8}"
           if [ -z "${ARM_DIGEST}" ] || [ -z "${AMD_DIGEST}" ]; then
             echo "::error title=Missing arch digest::arm64='${ARM_DIGEST}' amd64='${AMD_DIGEST}' — an arch job succeeded without a digest"
@@ -2167,79 +2143,3 @@ jobs:
       - name: Remove the registry login
         if: always()
         run: rm -f "${RUNNER_TEMP}/docker-config/config.json"
-
-  # A manager can serve several gateway releases. Its image is an independent
-  # pin, produced only on main when the manager's build inputs change.
-  publish-nimbus-manager-arm64:
-    name: Publish Nimbus manager (arm64)
-    if: &publish-manager ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.ci-gate.outputs.manager == 'true' }}
-    needs: [ci-gate]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    permissions: &manager-permissions
-      contents: read
-      packages: write
-    outputs: &manager-outputs
-      digest: ${{ steps.push.outputs.digest }}
-    steps: &manager-build
-      - *isolated-login
-      - *release-checkout
-      - *release-config
-      - *release-buildx
-      - *release-login
-      - name: Build and push by native digest
-        id: push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.nimbus-manager
-          outputs: type=image,name=ghcr.io/harvardmadsys/hybridinference-nimbus-manager,name-canonical=true,push-by-digest=true,push=true
-          labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          no-cache: true
-      - *release-logout
-
-  publish-nimbus-manager-amd64:
-    name: Publish Nimbus manager (amd64)
-    if: *publish-manager
-    needs: [ci-gate]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions: *manager-permissions
-    outputs: *manager-outputs
-    steps: *manager-build
-
-  publish-nimbus-manager:
-    name: Publish Nimbus manager
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && needs.publish-nimbus-manager-arm64.result == 'success' && needs.publish-nimbus-manager-amd64.result == 'success' }}
-    needs: [ci-gate, publish-nimbus-manager-arm64, publish-nimbus-manager-amd64]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    steps:
-      - *isolated-login
-      - *release-config
-      - *release-buildx
-      - *release-login
-      - name: Stitch and tag the multi-arch manifest
-        id: stitch
-        env:
-          IMAGE: ghcr.io/harvardmadsys/hybridinference-nimbus-manager
-          ARM_DIGEST: ${{ needs.publish-nimbus-manager-arm64.outputs.digest }}
-          AMD_DIGEST: ${{ needs.publish-nimbus-manager-amd64.outputs.digest }}
-        run: *release-index
-      - name: Sign the manager's build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ghcr.io/harvardmadsys/hybridinference-nimbus-manager
-          subject-digest: ${{ steps.stitch.outputs.digest }}
-      - name: Record the independent pin
-        env:
-          DIGEST: ${{ steps.stitch.outputs.digest }}
-        run: echo "ghcr.io/harvardmadsys/hybridinference-nimbus-manager@${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
-      - *release-logout

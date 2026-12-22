@@ -10,10 +10,10 @@ import pytest
 from aiohttp import web
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from llm_nimbus.manager.contract import lease_path
+from llm_nimbus.manager.daemon import Manager
 
 from serving.config import app_config, nimbus_catalog, nimbus_instances
-from serving.nimbus_manager.contract import lease_path
-from serving.nimbus_manager.daemon import Manager
 from serving.schemas_admin import SaveNimbusModelRequest
 from serving.schemas_config import ConfigBackupPayload, ConfigBackupSiteSetting
 from serving.servers.deps import AppServices

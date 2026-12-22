@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from fastapi import HTTPException, Request
+from llm_nimbus.manager.contract import lease_path
 
 from routing.model_router_registry import ModelRouterRegistry, StaleRouterStrategyChangeError
 from routing.routers import FixedRouter
@@ -30,7 +31,6 @@ from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
 from serving.model_effort_capabilities import model_effort_domain
-from serving.nimbus_manager.contract import lease_path
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.deps import AppServices, verify_admin_access

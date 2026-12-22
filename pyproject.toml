@@ -18,7 +18,7 @@ dependencies = [
     "alembic>=1.16.0",
     "sqlalchemy[asyncio]>=2.0.0",
     "fastapi>=0.110.0",
-    "llm-nimbus>=0.3.0,<0.4",
+    "llm-nimbus[client]>=0.4.0,<0.5",
     "msgspec>=0.18",
     "llm-routewise>=0.2.0",
     "markdown-it-py>=3.0.0",
@@ -43,7 +43,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-nimbus-manager = ["llm-nimbus[server]>=0.3.0,<0.4"]
+nimbus-manager = ["llm-nimbus[manager]>=0.4.0,<0.5"]
+
+# Preview only. Remove this source and refresh uv.lock against PyPI before merging.
+[tool.uv.sources]
+llm-nimbus = { url = "https://github.com/HarvardMadSys/Nimbus/archive/59421e7667968ad9a78d659295770b46ac165965563f5e4bf85152c2cec34215.tar.gz" }
 
 [tool.setuptools.packages.find]
 where = ["apps/backend"]

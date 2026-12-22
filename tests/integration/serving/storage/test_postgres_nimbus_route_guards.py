@@ -7,10 +7,10 @@ import json
 
 import pytest
 import pytest_asyncio
+from llm_nimbus.manager.contract import lease_path
 
 from serving.config import nimbus_instances, nimbus_routes
 from serving.config.app_config_store import AppConfigStore, ConfigRow
-from serving.nimbus_manager.contract import lease_path
 from serving.storage.pools import SingleConnectionPool
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig

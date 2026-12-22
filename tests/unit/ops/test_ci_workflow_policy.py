@@ -36,9 +36,6 @@ PUBLISH_JOBS = (
     "publish-console-arm64",
     "publish-console-amd64",
     "publish-console",
-    "publish-nimbus-manager-arm64",
-    "publish-nimbus-manager-amd64",
-    "publish-nimbus-manager",
 )
 
 
@@ -120,7 +117,7 @@ def test_images_are_published_only_for_releases(job_name: str) -> None:
     assert "pull_request" not in condition
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_publish_stitch_requires_both_native_halves(image: str) -> None:
     """The sha-<sha> tag is the completeness signal; only the stitch mints it.
 
@@ -133,56 +130,6 @@ def test_publish_stitch_requires_both_native_halves(image: str) -> None:
     assert set(job["needs"]) == {"ci-gate", f"publish-{image}-arm64", f"publish-{image}-amd64"}
     assert f"needs.publish-{image}-arm64.result == 'success'" in job["if"]
     assert f"needs.publish-{image}-amd64.result == 'success'" in job["if"]
-
-
-def test_manager_release_tracks_its_inputs_separately(tmp_path: Path) -> None:
-    jobs = _workflow("ci.yml")["jobs"]
-    step = next(step for step in jobs["ci-gate"]["steps"] if step.get("id") == "manager")
-    for arch in ("arm64", "amd64"):
-        job = jobs[f"publish-nimbus-manager-{arch}"]
-        assert "needs.ci-gate.outputs.manager == 'true'" in job["if"]
-        push = next(s for s in job["steps"] if s.get("id") == "push")
-        assert push["with"]["file"] == "deploy/docker/Dockerfile.nimbus-manager"
-        assert "hybridinference-nimbus-manager," in push["with"]["outputs"]
-
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
-
-    git("init", "-q")
-    before = ""
-    for path, publish in [
-        ("README.md", True),
-        ("apps/backend/serving/servers/app.py", False),
-        ("apps/backend/serving/nimbus_manager/daemon.py", True),
-        ("uv.lock", True),
-        ("deploy/docker/Dockerfile.nimbus-manager", True),
-    ]:
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.touch()
-        git("add", path)
-        git(
-            "-c",
-            "user.name=CI",
-            "-c",
-            "user.email=ci@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        )
-        head = git("rev-parse", "HEAD")
-        output = tmp_path / "output"
-        output.write_text("")
-        subprocess.run(
-            ["bash", "-c", step["run"]],
-            cwd=tmp_path,
-            check=True,
-            env=dict(os.environ, BEFORE=before, GITHUB_SHA=head, GITHUB_OUTPUT=str(output)),
-        )
-        assert (output.read_text().strip() == "publish=true") == publish
-        before = head
 
 
 def test_a_later_release_queues_behind_an_earlier_release_publish() -> None:
@@ -211,7 +158,7 @@ def test_restore_drill_orders_releases_by_tag_name() -> None:
     assert "for prefix in sha dev" in drill
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     """Release images carry sha-<sha>.
 
@@ -226,7 +173,7 @@ def test_published_images_are_tagged_by_commit_not_branch(image: str) -> None:
     assert "dev-" not in stitch["run"]
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_a_release_run_never_adopts_an_image_already_under_its_tag(image: str) -> None:
     """Every release run builds both halves from source and tags its own build.
 
@@ -287,7 +234,6 @@ docker() {
 """
     env = {key: value for key, value in os.environ.items() if key != "BASH_ENV"}
     env.update(
-        IMAGE=stitch["env"].get("IMAGE", ""),
         CALLS=str(calls),
         GITHUB_OUTPUT=str(output),
         GITHUB_SHA=STITCHED_SHA,
@@ -313,7 +259,7 @@ STITCHED_INDEX = (
 )
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     """A tag already there is moved to this run's build, with a warning.
 
@@ -334,7 +280,7 @@ def test_the_stitch_replaces_a_tag_it_finds(tmp_path: Path, image: str) -> None:
     assert output == f"digest={STITCHED_INDEX}\n"
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     tmp_path: Path, image: str
 ) -> None:
@@ -352,7 +298,7 @@ def test_the_stitch_signs_the_index_it_pushed_not_the_tag_read_back(
     )
 
 
-@pytest.mark.parametrize("image", ["backend", "console", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend", "console"])
 def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> None:
     """A revision label is whatever its builder wrote; a signature says who built it.
 
@@ -360,7 +306,7 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
     workflow, the ref and the commit, which a consumer checks with
     ``gh attestation verify --signer-workflow
     HarvardMadSys/hybridInference/.github/workflows/ci.yml --source-ref
-    refs/heads/main``. Only the three stitches may sign.
+    refs/heads/main``. Only the two stitches may sign.
     """
     workflow = _workflow("ci.yml")
     job = workflow["jobs"][f"publish-{image}"]
@@ -382,7 +328,7 @@ def test_the_stitch_signs_the_provenance_of_the_index_it_tags(image: str) -> Non
         for name, other in workflow["jobs"].items()
         if {"id-token", "attestations"} & set(other.get("permissions") or {})
     )
-    assert signers == ["publish-backend", "publish-console", "publish-nimbus-manager"]
+    assert signers == ["publish-backend", "publish-console"]
 
 
 def test_release_images_are_built_and_signed_on_hosted_runners() -> None:
@@ -475,7 +421,7 @@ def test_release_images_are_built_without_any_cache() -> None:
             if action == "docker/build-push-action":
                 builds += 1
     # One build per native half of each image.
-    assert builds == 6
+    assert builds == 4
 
 
 def test_console_candidate_build_has_no_distribution_identity_inputs() -> None:
@@ -536,7 +482,7 @@ def test_publish_builds_are_native_never_emulated() -> None:
             platforms = str((step.get("with") or {}).get("platforms", ""))
             assert "," not in platforms, f"{workflow}:{name}: emulated multi-platform build"
     jobs = _workflow("ci.yml")["jobs"]
-    for image in ("backend", "console", "nimbus-manager"):
+    for image in ("backend", "console"):
         assert jobs[f"publish-{image}-arm64"]["runs-on"] == "ubuntu-24.04-arm"
         assert jobs[f"publish-{image}-amd64"]["runs-on"] == "ubuntu-latest"
     diagnostic = _workflow("build-candidates.yml")["jobs"]["build"]["runs-on"]

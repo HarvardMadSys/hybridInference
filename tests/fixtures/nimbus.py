@@ -19,8 +19,9 @@ def nimbus_backup_setting(
     """A runtime Nimbus setting for an external or managed SGLang engine."""
     import json
 
+    from llm_nimbus.manager.contract import lease_path
+
     from serving.config.nimbus_routes import SETTING_KEY
-    from serving.nimbus_manager.contract import lease_path
 
     engine = {
         "route_id": "nimbus-0123456789abcdef",
