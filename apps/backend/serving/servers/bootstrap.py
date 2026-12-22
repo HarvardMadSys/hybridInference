@@ -130,15 +130,30 @@ class _EffectiveRouteRefreshState:
 async def _reload_effective_route_state(
     resolver: Any,
     model_router_registry: ModelRouterRegistry | None,
-    refresh_state: _EffectiveRouteRefreshState,
+    refresh_state: _EffectiveRouteRefreshState | None = None,
 ) -> bool:
     """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
+    if refresh_state is None:
+        refresh_state = getattr(resolver, "_effective_refresh_state", None)
+        if refresh_state is None:
+            refresh_state = _EffectiveRouteRefreshState()
+            with contextlib.suppress(AttributeError):
+                resolver._effective_refresh_state = refresh_state
     refresh_state.rebuild_pending = bool(await resolver.load_all()) or refresh_state.rebuild_pending
     if refresh_state.rebuild_pending:
         rebuild_cached_routewise_routers(model_router_registry)
         refresh_state.rebuild_pending = False
         return True
     return False
+
+
+async def reload_effective_route_resolvers(services: Any) -> None:
+    """Reload weight and route-state resolvers using their shared RouteWise rebuild state."""
+    registry = getattr(services, "model_router_registry", None)
+    for attr in ("weight_override_resolver", "route_state_resolver"):
+        resolver = getattr(services, attr, None)
+        if callable(getattr(resolver, "load_all", None)):
+            await _reload_effective_route_state(resolver, registry)
 
 
 def _collect_routewise_routers(
@@ -274,7 +289,13 @@ async def _run_effective_route_refresh(
     failure_message: str,
 ) -> None:
     """Periodically reload an effective-route resolver and report weight divergence."""
-    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
+    refresh_state = getattr(resolver, "_effective_refresh_state", None)
+    if refresh_state is None:
+        refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
+        with contextlib.suppress(AttributeError):
+            resolver._effective_refresh_state = refresh_state
+    elif rebuild_pending:
+        refresh_state.rebuild_pending = True
 
     async def _step() -> None:
         changed = await _reload_effective_route_state(
@@ -350,7 +371,11 @@ async def _refresh_route_state_snapshots(
     same pass drop a config model the stored catalog no longer lists, which
     is how a model removed on another process leaves this one.
     """
-    refresh_state = _EffectiveRouteRefreshState()
+    refresh_state = getattr(resolver, "_effective_refresh_state", None)
+    if refresh_state is None:
+        refresh_state = _EffectiveRouteRefreshState()
+        with contextlib.suppress(AttributeError):
+            resolver._effective_refresh_state = refresh_state
     while True:
         await asyncio.sleep(interval_seconds)
         try:

@@ -87,42 +87,21 @@ def _committed_strategy(
     return provider_routes._strategy_for_model(services, model_id)
 
 
-async def _sync_worker_for_validation(
+def _committed_uses_routewise(
     services: AppServices,
-    op_store,
     model_id: str,
-    current_strategy: str | None,
-    target_strategy: str,
-    remote_strategy: str,
-) -> None:
-    """Bring a lagging worker to the committed routing and weight state before validation."""
+    entries: dict,
+    stored_strategy: str | None,
+) -> bool:
+    """Check whether the committed PostgreSQL state already dispatches via RouteWise."""
+    entry = entries.get(model_id)
+    if entry is not None and entry["active"]:
+        return entry["remote_strategy"] == "routewise"
+    if stored_strategy in ("fixed", "routewise"):
+        return stored_strategy == "routewise"
     if getattr(services, "router", None) is None:
-        return
-    if (sync := getattr(services, "routing_sync", None)) is not None:
-        await sync.refresh()
-        if model_id in sync.failed:
-            raise HTTPException(409, _CONFLICT)
-    if target_strategy == "routewise" or (
-        target_strategy == "nimbus" and remote_strategy == "routewise"
-    ):
-        weight_resolver = getattr(services, "weight_override_resolver", None)
-        load_all = getattr(weight_resolver, "load_all", None)
-        if callable(load_all):
-            await load_all()
-    if (
-        current_strategy is not None
-        and op_store is not None
-        and model_id in services.router.routes
-        and provider_routes._strategy_for_model(services, model_id) != current_strategy
-    ):
-        async with model_router_transition_lock(services, model_id):
-            if provider_routes._strategy_for_model(services, model_id) != current_strategy:
-                stored = await provider_routes.read_stored_model_routes(op_store)
-                await provider_routes.reconcile_model_from_store(
-                    services, op_store, model_id, stored.get(model_id)
-                )
-        if provider_routes._strategy_for_model(services, model_id) != current_strategy:
-            raise HTTPException(409, _CONFLICT)
+        return False
+    return provider_routes._currently_uses_routewise(services, model_id)
 
 
 @router.get("/instances")
@@ -475,10 +454,15 @@ async def save_model(
     store, settings, before = await writer.snapshot(
         payload.expected_epoch, payload.expected_revision, key
     )
+    from serving.config.routing_sync import PROVIDERS
+    from serving.servers.bootstrap import reload_effective_route_resolvers
+
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
-    current_strategy = _committed_strategy(services, model_id, models, settings.get(key))
+    stored_strategy = settings.get(key)
+    current_strategy = _committed_strategy(services, model_id, models, stored_strategy)
     if current_strategy is not None and payload.expected_strategy != current_strategy:
         raise HTTPException(409, _CONFLICT)
+    already_routewise = _committed_uses_routewise(services, model_id, models, stored_strategy)
     old_model = models.get(model_id, {})
     try:
         model, doc = _model_change(model_id, payload, models, before)
@@ -489,22 +473,16 @@ async def save_model(
         await ask_then_confirm_administrator(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
-    await _sync_worker_for_validation(
-        services,
-        writer.store,
-        model_id,
-        current_strategy,
-        payload.strategy,
-        payload.remote_strategy,
-    )
+    if getattr(services, "router", None) is not None:
+        await reload_effective_route_resolvers(services)
+        if (sync := getattr(services, "routing_sync", None)) is not None:
+            await sync.refresh()
+            if PROVIDERS in sync.failed or sync.version is None:
+                raise HTTPException(503, "Routing synchronization failed; retry.")
+            if model_id in (sync.failed - sync.unresolved):
+                raise HTTPException(409, _CONFLICT)
 
     async with model_router_transition_lock(services, model_id):
-        if (
-            current_strategy is not None
-            and getattr(services, "router", None) is not None
-            and provider_routes._strategy_for_model(services, model_id) != current_strategy
-        ):
-            raise HTTPException(409, _CONFLICT)
         await provider_routes.validate_nimbus_model(
             services,
             writer.store,
@@ -512,6 +490,7 @@ async def save_model(
             model,
             payload.strategy,
             previous_engines=old_model.get("engines", ()),
+            already_routewise=already_routewise,
         )
         async with store.transaction() as tx, tx.connection() as conn:
             bound = await writer.publish(conn, settings.get(SETTING_KEY), doc)

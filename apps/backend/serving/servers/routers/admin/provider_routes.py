@@ -9720,6 +9720,7 @@ async def _append_nimbus_engines(
     *,
     restoring: bool,
     previous_engines: Sequence[Mapping[str, Any]] = (),
+    unresolved: list[tuple[str, HTTPException]] | None = None,
 ) -> None:
     """Add only active lease-gated engines. Inactive engines never enter any probe pool."""
     current = {
@@ -9743,26 +9744,34 @@ async def _append_nimbus_engines(
             if enabled:
                 entries.append(existing)
             continue
-        candidate = await _prepare_route_candidate(
-            services,
-            op_store,
-            model_id=model_id,
-            route_type="on_demand",
-            upstream_provider="sglang",
-            openrouter_sort=None,
-            base_url=engine["base_url"],
-            api_key_id=engine["api_key_id"],
-            provider_model_id=engine["provider_model_id"],
-            quota_limit=None,
-            concurrency_limit=None,
-            weight=engine["weight"] or 1,
-            deployment_type="self_hosted",
-            strategy="nimbus",
-            identity_entries=_identity_entries(route, entries),
-            nimbus_engine=engine,
-            restoring=restoring,
-            rebuilt=restoring,
-        )
+        try:
+            candidate = await _prepare_route_candidate(
+                services,
+                op_store,
+                model_id=model_id,
+                route_type="on_demand",
+                upstream_provider="sglang",
+                openrouter_sort=None,
+                base_url=engine["base_url"],
+                api_key_id=engine["api_key_id"],
+                provider_model_id=engine["provider_model_id"],
+                quota_limit=None,
+                concurrency_limit=None,
+                weight=engine["weight"] or 1,
+                deployment_type="self_hosted",
+                strategy="nimbus",
+                identity_entries=_identity_entries(route, entries),
+                nimbus_engine=engine,
+                restoring=restoring,
+                rebuilt=restoring,
+            )
+        except _BaseUrlNotResolved as exc:
+            if unresolved is None:
+                raise
+            unresolved.append((engine["route_id"], exc))
+            if existing and enabled:
+                entries.append(existing)
+            continue
         if enabled:
             entries.append((candidate.adapter, candidate.weight, candidate.endpoint_id))
             prepared.append(candidate)
@@ -9776,6 +9785,7 @@ async def validate_nimbus_model(
     strategy: str,
     *,
     previous_engines: Sequence[Mapping[str, Any]] = (),
+    already_routewise: bool | None = None,
 ) -> None:
     """Check the complete proposed table before committing either settings document."""
     from routing.nimbus import NimbusRoutingError
@@ -9819,7 +9829,12 @@ async def validate_nimbus_model(
         )
     params = _nimbus_params(services, model_id, model) if strategy == "nimbus" else None
     remote_rw = params is not None and params["routewise"] is not None
-    if (strategy == "routewise" or remote_rw) and not _currently_uses_routewise(services, model_id):
+    currently_rw = (
+        _currently_uses_routewise(services, model_id)
+        if already_routewise is None
+        else already_routewise
+    )
+    if (strategy == "routewise" or remote_rw) and not currently_rw:
         routewise_entries = (
             [row for row in entries if row[0].config.admission != "nimbus"]
             if strategy == "nimbus"
@@ -10086,16 +10101,39 @@ async def _reconcile_live_model(
     registry = services.model_router_registry
     if active:
         await _append_nimbus_engines(
-            services, op_store, model_id, route, active, entries, prepared, restoring=True
+            services,
+            op_store,
+            model_id,
+            route,
+            active,
+            entries,
+            prepared,
+            restoring=True,
+            unresolved=unresolved,
         )
-        params = _nimbus_params(services, model_id, active)
-        registry = _require_model_router_registry(services)
-        strategy_change = (
-            "nimbus"
-            if registry.get_router_name(model_id) != "nimbus"
-            or registry.get_nimbus_params(model_id) != params
-            else None
-        )
+        if any(adapter.config.admission == "nimbus" for adapter, _, _ in entries):
+            params = _nimbus_params(services, model_id, active)
+            registry = _require_model_router_registry(services)
+            strategy_change = (
+                "nimbus"
+                if registry.get_router_name(model_id) != "nimbus"
+                or registry.get_nimbus_params(model_id) != params
+                else None
+            )
+        else:
+            # The local engine host does not resolve yet on this worker: apply the
+            # cloud leg now and retry the local engine on the next refresh.
+            cloud_strategy = stored.strategy or active["remote_strategy"]
+            if cloud_strategy == "routewise" and not _stored_strategy_applies(
+                services, model_id, cloud_strategy
+            ):
+                cloud_strategy = "fixed"
+            active = None
+            strategy_change = (
+                cloud_strategy
+                if registry is not None and registry.get_router_name(model_id) != cloud_strategy
+                else None
+            )
     elif (
         strategy_change is None
         and registry is not None

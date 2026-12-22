@@ -13,8 +13,11 @@ from serving.config import app_config, live, nimbus_routes
 from serving.config.app_config_store import AppConfigStore
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
+from serving.config.weight_overrides import WeightOverrideResolver
+from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import nimbus, provider_definitions, provider_routes
+from serving.servers.routewise_compat import routewise_router_for
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
@@ -57,18 +60,23 @@ async def _seed(store):
     await provider_registry.apply_provider_definitions_at_boot(store)
 
 
-async def _worker(pool, store):
+async def _worker(pool, store, *, expect_applied: bool = True):
     router = FixedRouter()
+    weight_resolver = WeightOverrideResolver(store)
+    await weight_resolver.load_all()
+    router.weight_override_resolver = weight_resolver
     services = AppServices(
         router=router,
         model_router_registry=ModelRouterRegistry(models_config={}, shared_fixed_router=router),
         operational_store=store,
+        weight_override_resolver=weight_resolver,
     )
     await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
     await provider_routes.apply_persisted_provider_route_candidates(services, store)
     services.routing_sync = RoutingSynchronizer(services, pool)
     await services.routing_sync.refresh()
-    assert services.routing_sync.state == "applied"
+    if expect_applied:
+        assert services.routing_sync.state == "applied"
     assert MODEL in router.routes
     return services
 
@@ -274,3 +282,227 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         assert key in await dynamic_keys._list_route_bound_db_key_ids(store)
         with pytest.raises(nimbus_routes.NimbusRouteConflict):
             await store.delete_provider_key(key)
+
+
+async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, monkeypatch):
+    processes, store, pool = workers
+    worker_a, worker_b = processes
+    primary_ep = f"{MODEL}:local-9001"
+    peer_route = f"{MODEL}:peer-9002"
+    await store.upsert_provider_route_candidate(
+        MODEL,
+        peer_route,
+        "on_demand",
+        PROVIDER,
+        None,
+        "http://127.0.0.1:9002/v1",
+        None,
+        MODEL,
+        None,
+        None,
+        1.0,
+        {"prompt": "0", "completion": "0"},
+        None,
+        None,
+        deployment_type="provider_api",
+    )
+    await store.set_setting(f"model_router_strategy:{MODEL}", "routewise", "str", None)
+    await nimbus_routes.bump(pool, {MODEL})
+    for w in (worker_a, worker_b):
+        await w.routing_sync.refresh()
+
+    rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+    assert rw_a is not None
+    both_eps = frozenset({primary_ep, peer_route})
+    assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == both_eps
+
+    app = FastAPI()
+    app.include_router(nimbus.router)
+    app.state.services = worker_a
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer test-admin"},
+    ) as client:
+        # 1a. Worker B zeroes peer_route; a FAILING Nimbus edit on Worker A must still
+        # rebuild RouteWise so subsequent periodic ticks never leave peer_route selectable.
+        await store.upsert_weight_override(MODEL, peer_route, 0.0, None)
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        failed_save = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "routewise",
+                "strategy": "nimbus",
+                "remote_strategy": "routewise",
+                "cloud_ttft": None,
+                "engines": [],
+            },
+        )
+        assert failed_save.status_code == 422
+        await _reload_effective_route_state(
+            worker_a.weight_override_resolver, worker_a.model_router_registry
+        )
+        rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+        assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({primary_ep})
+
+        # 1b. Restore peer_route=1.0, then zero primary_ep on Worker B and run a SUCCEEDING
+        # Nimbus edit on Worker A; primary_ep must likewise be excluded from RouteWise.
+        await store.delete_weight_override(MODEL, peer_route)
+        await _reload_effective_route_state(
+            worker_a.weight_override_resolver, worker_a.model_router_registry
+        )
+        await store.upsert_weight_override(MODEL, primary_ep, 0.0, None)
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        ok_save = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "routewise",
+                "strategy": "routewise",
+                "remote_strategy": "routewise",
+                "cloud_ttft": None,
+                "engines": [],
+            },
+        )
+        assert ok_save.status_code == 200, ok_save.text
+        await _reload_effective_route_state(
+            worker_a.weight_override_resolver, worker_a.model_router_registry
+        )
+        rw_a = routewise_router_for(worker_a.model_router_registry.get_router(MODEL))
+        assert rw_a.feasible_endpoints(MODEL, both_eps, prompt_tokens=16) == frozenset({peer_route})
+        await store.delete_weight_override(MODEL, primary_ep)
+        await _reload_effective_route_state(
+            worker_a.weight_override_resolver, worker_a.model_router_registry
+        )
+
+        # 2. Save an active Nimbus model whose local host later breaks DNS; an uncached
+        # worker must still allow Nimbus -> Fixed (200) and Nimbus -> RouteWise (200 when
+        # equal weights, 422 when 99:1 canary weights).
+        dead_url = "http://dead-gpu.internal:30000/v1"
+        real_validate = provider_routes._validate_base_url
+        dns_broken = False
+
+        async def fake_validate(url: str, **kwargs) -> str:
+            if "dead-gpu.internal" in url:
+                if dns_broken:
+                    raise provider_routes._BaseUrlNotResolved(
+                        status_code=422, detail="base_url host could not be resolved"
+                    )
+                return url.rstrip("/")
+            return await real_validate(url, **kwargs)
+
+        monkeypatch.setattr(provider_routes, "_validate_base_url", fake_validate)
+        monkeypatch.setattr(nimbus, "_validate_base_url", fake_validate)
+
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        enter = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": snap["strategy"],
+                "strategy": "nimbus",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+                "engines": [
+                    {
+                        "base_url": dead_url,
+                        "provider_model_id": "org/model",
+                        "admission_lease_socket": "/tmp/external-dead-dns.sock",
+                    }
+                ],
+            },
+        )
+        assert enter.status_code == 200, enter.text
+        saved_engines = (await nimbus_routes.load(store))[MODEL]["engines"]
+
+        # Break DNS and set 99:1 cloud weights, then spawn an uncached worker_c.
+        dns_broken = True
+        await store.upsert_weight_override(MODEL, peer_route, 0.01, None)
+        worker_c = await _worker(pool, store, expect_applied=False)
+        processes.append(worker_c)
+        assert MODEL in worker_c.routing_sync.unresolved
+        app.state.services = worker_c
+
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        assert snap["strategy"] == "nimbus"
+        blocked_rw = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "nimbus",
+                "strategy": "routewise",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+                "engines": saved_engines,
+            },
+        )
+        assert blocked_rw.status_code == 422
+        assert "routewise does not split traffic by route weight" in blocked_rw.text
+
+        exit_fixed = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "nimbus",
+                "strategy": "fixed",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+                "engines": saved_engines,
+            },
+        )
+        assert exit_fixed.status_code == 200, exit_fixed.text
+        assert worker_c.model_router_registry.get_router_name(MODEL) == "fixed"
+
+        # Equalize cloud weights, re-enter Nimbus while DNS works, then break DNS again
+        # and verify Nimbus -> RouteWise succeeds (200) on a fresh uncached worker_d.
+        await store.delete_weight_override(MODEL, peer_route)
+        dns_broken = False
+        app.state.services = worker_a
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        reenter = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "fixed",
+                "strategy": "nimbus",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+                "engines": saved_engines,
+            },
+        )
+        assert reenter.status_code == 200, reenter.text
+
+        dns_broken = True
+        worker_d = await _worker(pool, store, expect_applied=False)
+        processes.append(worker_d)
+        assert MODEL in worker_d.routing_sync.unresolved
+        app.state.services = worker_d
+        snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        exit_rw = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                "expected_epoch": snap["epoch"],
+                "expected_revision": snap["revision"],
+                "expected_strategy": "nimbus",
+                "strategy": "routewise",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 100, "per_input_token_ms": 0.04},
+                "engines": saved_engines,
+            },
+        )
+        assert exit_rw.status_code == 200, exit_rw.text
+        assert worker_d.model_router_registry.get_router_name(MODEL) == "routewise"
