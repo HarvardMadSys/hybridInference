@@ -23,6 +23,7 @@ from routing.dependencies import RouterBuildDependencies
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
+from routing.nimbus import NimbusRoutingError
 from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
 from serving.adapters.nimbus_lease import close_nimbus_lease_clients
@@ -32,7 +33,12 @@ from serving.config import app_config, live as live_config
 from serving.config.app_config_store import AppConfigStore, connect as connect_app_config
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
-from serving.config.documents import check as check_document, get as get_document
+from serving.config.documents import (
+    catalog_entry_problem,
+    check as check_document,
+    describe_validation_error,
+    get as get_document,
+)
 from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
 from serving.config.lab_machines import LabMachineResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
@@ -79,7 +85,7 @@ from serving.utils.logging import get_logger, setup_logging
 
 from .concurrency import UserConcurrencyLimiter
 from .deps import AppServices, database_enabled
-from .model_availability import record_skipped_models
+from .model_availability import record_skipped_model, record_skipped_models
 from .registry import (
     ModelLoadReport,
     ModelRegistrationInfo,
@@ -952,18 +958,17 @@ async def _init_router_and_models(
     *,
     shared_db_key_providers: frozenset[str] | None = None,
 ) -> tuple[dict, list[ModelRegistrationInfo]]:
-    """Register the models of the Admin/database catalog: all of them, or none.
+    """Register the valid models of the Admin/database catalog without failing startup.
 
     Supports hybrid mode where a single model can have multiple adapters
     (e.g., local VLLM and remote API) for failover and load balancing.
 
     A stored catalog never stops startup: Admin, where it is corrected, runs
     in this process, so a catalog every worker refused to start on would lock
-    the administrator out with it. One that cannot be read or registered
-    registers nothing instead -- an ERROR names the model and what is wrong,
-    and the console asks an administrator to configure the deployment. Never
-    a part of it: that would drop the models after the bad entry, and the
-    RouteWise settings of those before it, without a word.
+    the administrator out with it. A catalog whose top-level JSON or credential
+    rules fail registers nothing; individual invalid model entries are logged
+    and skipped so every remaining valid model and its router settings keep
+    serving while an administrator fixes or removes the broken entry.
 
     *shared_db_key_providers* is :func:`_shared_db_key_providers`, passed to
     the registry so a route left with no key at all is not registered.
@@ -979,18 +984,19 @@ async def _init_router_and_models(
         # Admin's check, for a catalog that did not pass through Admin: one
         # that holds an inline credential, say, is not served either. A cookie
         # typed inline before cookies counted as credentials still is; Admin
-        # refuses to save one.
+        # refuses to save one. Individual invalid model entries are isolated
+        # per model by register_from_models_document below.
         check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,
             embedding_adapters=embedding_adapters,
             continue_on_missing_env=True,
+            skip_invalid_entries=True,
             report=load_report,
             shared_db_key_providers=shared_db_key_providers,
         )
     except Exception as exc:
-        # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
             "The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
@@ -1001,7 +1007,9 @@ async def _init_router_and_models(
     if registered:
         logger.info(f"Registered {registered} routes from the database route catalog")
     elif not load_report.skipped_models:
-        problem = app_config.validation_problem("MODEL_CATALOG")
+        problem = app_config.validation_problem("MODEL_CATALOG") or catalog_entry_problem(
+            "MODEL_CATALOG", app_config.config_value("MODEL_CATALOG")
+        )
         logger.error(
             "The database route catalog has no models"
             + (f" (the stored one cannot be used: {problem})" if problem else "")
@@ -1536,19 +1544,59 @@ async def initialize() -> AppServices:
     model_router_transition_locks: dict[str, asyncio.Lock] = {}
 
     # Eagerly construct routers for every known model so config errors
-    # (bad strategy name, bad router_params) surface at boot, not on the
-    # first request. Fail-fast per-model: a bad config for one model must
-    # not silently disable the registry for all models.
+    # (bad strategy name, bad router_params, missing required routes after env
+    # expansion) surface at boot, not on the first request. Isolate per-model
+    # configuration errors so one broken model cannot take down the gateway or
+    # fall back to FixedRouter: unregister that model and record it as skipped.
+    from pydantic import ValidationError
+
+    valid_model_infos: list[ModelRegistrationInfo] = []
     for info in model_infos:
         try:
             model_router_registry.get_router(info.model_id)
             for alias in info.aliases:
                 model_router_registry.get_router(alias)
+        except (ValueError, NimbusRoutingError) as exc:
+            reason = (
+                describe_validation_error(exc)
+                if isinstance(exc, ValidationError)
+                else app_config._validator_problem(exc)
+            )
+            logger.error(
+                "Skipping model %r because its router could not be initialized: %s",
+                info.model_id,
+                reason,
+            )
+            # Embeddings dispatch outside the chat route table. Remove both
+            # the adapter and its gate, respecting aliases owned by a sibling.
+            for name in (info.model_id, *info.aliases):
+                if (chat := router.routes.get(name)) and chat.canonical_model_id == info.model_id:
+                    router.routes.pop(name)
+                if (
+                    gate := router.embedding_routes.get(name)
+                ) and gate.canonical_model_id == info.model_id:
+                    router.embedding_routes.pop(name)
+                    embedding_adapters.pop(name, None)
+            models_config.pop(info.model_id, None)
+            for alias in info.aliases:
+                if alias_to_model.get(alias) == info.model_id:
+                    models_config.pop(alias, None)
+                    alias_to_model.pop(alias, None)
+            unregister = getattr(model_router_registry, "unregister_model", None)
+            if callable(unregister):
+                unregister(info.model_id)
+            record_skipped_model(info.model_id, info.aliases)
+            app_config.record_router_failure(
+                info.model_id, nimbus=isinstance(exc, NimbusRoutingError)
+            )
+            continue
         except Exception as exc:
             logger.error(
                 f"ModelRouterRegistry initialization failed for model '{info.model_id}': {exc}"
             )
             raise
+        valid_model_infos.append(info)
+    model_infos = valid_model_infos
     rw_models = [
         i.model_id
         for i in model_infos

@@ -401,6 +401,15 @@ export function hasStoredValue(entry: ConfigEntry): boolean {
   return entry.updated_at != null && (entry.source === 'database' || entry.invalid != null);
 }
 
+/** The editor received a fallback, so an ordinary edit would replace an unseen catalog. */
+export function catalogWithheld(entry: ConfigEntry): boolean {
+  return (
+    entry.key === 'MODEL_CATALOG' &&
+    Boolean(entry.invalid) &&
+    (entry.source === 'default' || (entry.source === 'environment' && hasStoredValue(entry)))
+  );
+}
+
 /**
  * Whether "Mark as secret" applies: a variable from a configuration file, a
  * numbered provider key or a custom one (a built-in setting's flag is fixed)

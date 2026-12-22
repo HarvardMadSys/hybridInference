@@ -118,7 +118,7 @@ def test_optional_missing_env_does_not_hide_invalid_path(tmp_path, monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid_kind", ["type", "missing-env", "model-level"])
-async def test_bootstrap_does_not_serve_partial_registry_on_invalid_path(
+async def test_bootstrap_skips_invalid_path_model_and_serves_valid_embeddings(
     tmp_path, monkeypatch, caplog, invalid_kind
 ):
     monkeypatch.delenv(_PATH_ENV, raising=False)
@@ -139,7 +139,10 @@ async def test_bootstrap_does_not_serve_partial_registry_on_invalid_path(
     monkeypatch.setattr(bootstrap, "get_document", lambda _: yaml.safe_load(path.read_text()))
     router = FixedRouter()
 
-    # Neither the models before the bad entry nor a stopped startup: nothing.
-    assert await bootstrap._init_router_and_models(router) == ({}, [])
-    assert router.embedding_routes == {}
+    embedding, infos = await bootstrap._init_router_and_models(router)
+    assert set(embedding) == {"valid-before", "valid-after"}
+    assert [info.model_id for info in infos] == ["valid-before", "valid-after"]
+    assert set(router.embedding_routes) == {"valid-before", "valid-after"}
+    assert "invalid-middle" not in embedding
+    assert "invalid-middle" not in router.embedding_routes
     assert "invalid-middle" in caplog.text

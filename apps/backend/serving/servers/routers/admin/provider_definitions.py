@@ -185,7 +185,10 @@ def _provider_spec_from_route_kind(
     kind: str,
     model_provider: str | None,
 ) -> tuple[str, str]:
-    base_kind, _pinned_provider = parse_openrouter_kind(kind)
+    try:
+        base_kind, _pinned_provider = parse_openrouter_kind(kind)
+    except ValueError:
+        base_kind = kind
     if base_kind == "openrouter":
         return ("openrouter", "openrouter")
     if base_kind == "openai_compat" and model_provider:
@@ -381,6 +384,7 @@ def _merge_config_provider_spec(
 
 def _configured_provider_specs() -> dict[str, ConfigProviderSpec]:
     from serving.config.documents import get as get_document
+    from serving.servers.registry import RegistryConfigError, check_model_entry
 
     data = get_document("models")
     models = data.get("models") if isinstance(data, dict) else []
@@ -390,6 +394,10 @@ def _configured_provider_specs() -> dict[str, ConfigProviderSpec]:
     specs: dict[str, ConfigProviderSpec] = {}
     for model in models:
         if not isinstance(model, dict):
+            continue
+        try:
+            check_model_entry(model)
+        except RegistryConfigError:
             continue
         model_id = str(model.get("id") or "").strip()
         raw_model_provider = str(model.get("provider") or "").strip()
@@ -435,7 +443,10 @@ def _configured_provider_specs() -> dict[str, ConfigProviderSpec]:
             # Without a label of its own, a route whose metadata names a
             # different upstream belongs to that upstream, as it does at runtime;
             # a pinned OpenRouter route stays OpenRouter's whatever it names.
-            _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
+            try:
+                _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
+            except ValueError:
+                pinned_provider = None
             owner = None if is_relabelled or pinned_provider else _declared_route_owner(route)
             if owner == provider:
                 owner = None
@@ -495,7 +506,10 @@ def _route_provider_slug(
     route_label = str(route.get("provider") or "").strip()
     if route_label:
         return route_label
-    _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
+    try:
+        _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
+    except ValueError:
+        pinned_provider = None
     if not pinned_provider:
         owner = _declared_route_owner(route)
         if owner is not None and owner != provider:

@@ -93,13 +93,14 @@ msgstr "Nimbus 判断 SGLang 能否接单，网关将被拒的请求转给云端
 #: ../operator/routing.md:49
 msgid ""
 "Strategy settings go in `router_params:`. Admin refuses a catalog with an"
-" unknown `router:` or `router_params:` key; a stored one registers no "
-"models. An unknown `default_router` is refused too. "
-"`ENABLE_ROUTEWISE=true` makes `routewise` the default when "
-"`default_router` is `fixed`. Aliases share their model's router."
+" unknown `router:` or `router_params:` key; a stored invalid model entry "
+"is skipped while valid models continue to register. An unknown "
+"`default_router` is refused too. `ENABLE_ROUTEWISE=true` makes "
+"`routewise` the default when `default_router` is `fixed`. Aliases share "
+"their model's router."
 msgstr ""
 "策略设置放在 `router_params:` 中。Admin 拒绝带有未知 `router:` 或 `router_params:` "
-"键的目录；已保存的这类目录不注册任何模型。未知的 `default_router` 同样会被拒绝。`default_router` 为 "
+"键的目录；已保存目录中的非法模型条目会被单独跳过，其余合法模型照常注册。未知的 `default_router` 同样会被拒绝。`default_router` 为 "
 "`fixed` 时，`ENABLE_ROUTEWISE=true` 会把默认值改为 `routewise`。别名与其模型共用 router。"
 
 #: ../operator/routing.md:55

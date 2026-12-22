@@ -461,6 +461,19 @@ class ModelRouterRegistry:
             if target == canonical_model_id:
                 self._cache.pop(alias, None)
 
+    def unregister_model(self, model_id: str) -> None:
+        """Remove a skipped model and its aliases from cached routers and config."""
+        canonical_model_id = self.canonical_model_id(model_id)
+        self._invalidate_router_cache(canonical_model_id)
+        self._configs.pop(canonical_model_id, None)
+        self._router_overrides.pop(canonical_model_id, None)
+        self._nimbus_overrides.pop(canonical_model_id, None)
+        self._router_revisions.pop(canonical_model_id, None)
+        for alias, target in list(self._alias_to_model.items()):
+            if target == canonical_model_id:
+                self._configs.pop(alias, None)
+                self._alias_to_model.pop(alias, None)
+
     def _bump_router_revision(self, canonical_model_id: str) -> None:
         """Fence any router strategy changes prepared against older state."""
         self._router_revisions[canonical_model_id] = (

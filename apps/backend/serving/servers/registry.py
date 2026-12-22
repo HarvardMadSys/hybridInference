@@ -466,7 +466,7 @@ def _json_type(value: object) -> str:
     return type(value).__name__
 
 
-def check_models_document(data: Any) -> list[Any]:
+def check_models_document(data: Any, *, in_force: bool = False) -> list[Any]:
     """Check a whole catalog the way :func:`check_model_entry` checks one entry.
 
     Keys other than ``models`` are left to their own readers (``auto``) or
@@ -474,11 +474,17 @@ def check_models_document(data: Any) -> list[Any]:
     keeps its anchor blocks. A name claimed by two models is registration's to
     warn about, not a reason to refuse the catalog.
 
+    With *in_force*, only the top-level document shape is required so an
+    already-stored catalog with one outdated entry keeps serving its valid
+    models and remains editable in Admin; writes keep ``in_force=False`` and
+    refuse any invalid entry.
+
     Returns:
         The model entries; an absent or null ``models`` is an empty catalog.
 
     Raises:
-        RegistryConfigError: The first entry registration would refuse.
+        RegistryConfigError: The catalog shape (or, unless *in_force*, the first
+            model entry) is not one registration accepts.
     """
     if not isinstance(data, dict):
         raise RegistryConfigError("the model catalog must be an object")
@@ -487,9 +493,31 @@ def check_models_document(data: Any) -> list[Any]:
         return []
     if not isinstance(models, list):
         raise RegistryConfigError("models must be a list")
-    for index, model in enumerate(models):
-        check_model_entry(model, index=index)
+    if not in_force:
+        for index, model in enumerate(models):
+            check_model_entry(model, index=index)
     return models
+
+
+def catalog_entry_problems(data: Any, *, default_router: str | None = None) -> list[str]:
+    """Return every per-model validation problem in *data*, in declaration order."""
+    if not isinstance(data, dict):
+        return ["the model catalog must be an object"]
+    models = data.get("models")
+    if models is None:
+        return []
+    if not isinstance(models, list):
+        return ["models must be a list"]
+    problems: list[str] = []
+    for index, model in enumerate(models):
+        try:
+            # Resolve inherited params only with the policy from the same snapshot.
+            if default_router and isinstance(model, dict) and model.get("router") is None:
+                model = {**model, "router": default_router}
+            check_model_entry(model, index=index)
+        except RegistryConfigError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def check_model_entry(model: Any, *, index: int = 0) -> None:
@@ -550,16 +578,30 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
     _check_lab_machine(model, model.get("route_metadata"), where)
     if model.get("router") is not None:
         _check_router(model["router"], model.get("router_params"), where)
+    elif model.get("router_params") is not None and not isinstance(model["router_params"], dict):
+        raise RegistryConfigError(f"router_params must be an object ({where})")
     routes = model.get("route")
     if not routes:
         # Registration gives a model without a route list one route of the
         # kind its provider names.
         _check_route(model, {}, where)
-        return
-    if not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
+        routes = []
+    elif not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
         raise RegistryConfigError(f"route must be a list of objects ({where})")
     for number, route in enumerate(routes, start=1):
         _check_route(model, route, f"{where}, route {number}")
+    if model.get("router") == "nimbus":
+        # Static Nimbus is built before runtime bindings are replayed. Check
+        # both pools here and let attach_route_table recheck after expansion.
+        if not any(route.get("admission") == "nimbus" for route in routes):
+            raise RegistryConfigError(
+                f'router: nimbus needs a route with admission: "nimbus" ({where})'
+            )
+        if not any(
+            route.get("admission") is None and route.get("deployment_type") != "self_hosted"
+            for route in routes
+        ):
+            raise RegistryConfigError(f"router: nimbus needs a cloud route ({where})")
 
 
 def _check_router(name: Any, params: Any, where: str) -> None:
@@ -721,6 +763,11 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             raise RegistryConfigError(
                 f"processor must be one of: {', '.join(sorted(_PROCESSOR_MAP))} ({where})"
             )
+    currency = (
+        route["pricing_currency"] if "pricing_currency" in route else model.get("pricing_currency")
+    )
+    if currency is not None and currency not in ("USD", "CNY"):
+        raise RegistryConfigError(f"pricing_currency must be USD or CNY ({where})")
     schedule = (
         route["pricing_schedule"] if "pricing_schedule" in route else model.get("pricing_schedule")
     )
@@ -1181,18 +1228,21 @@ def register_from_models_document(
     embedding_adapters: dict[str, Any] | None = None,
     *,
     continue_on_missing_env: bool = False,
+    skip_invalid_entries: bool = False,
     report: ModelLoadReport | None = None,
     origin: str = "Admin model catalog",
     shared_db_key_providers: Collection[str] | None = None,
 ) -> tuple[int, list[ModelRegistrationInfo]]:
     """Register a database model document through the existing adapter boundary.
 
-    All of it or none of it. Every entry is checked (:func:`check_model_entry`)
-    and every adapter built before anything reaches *router*,
-    *embedding_adapters* or the provider-key registry, so an entry that cannot
-    register leaves them as they were instead of serving the models listed
-    before it. A model whose setting is unset is skipped instead, when
-    *continue_on_missing_env* allows.
+    By default (*skip_invalid_entries* false), registration is all or nothing:
+    every entry is checked (:func:`check_model_entry`) and every adapter built
+    before anything reaches *router*, *embedding_adapters* or the provider-key
+    registry, so an entry that cannot register leaves them as they were. When
+    *skip_invalid_entries* is true (startup loading an already-stored catalog),
+    invalid entries are logged and skipped individually so remaining valid
+    models and their router settings still load. A model whose setting is unset
+    is skipped instead, when *continue_on_missing_env* allows.
 
     *shared_db_key_providers* names the providers that hold active Keys-tab
     keys ``dynamic_keys.apply_db_keys_at_boot`` will inject into catalog routes
@@ -1203,15 +1253,15 @@ def register_from_models_document(
     the boot injection to fill.
 
     Raises:
-        RegistryConfigError: An entry cannot be registered; the message names
-            the model.
+        RegistryConfigError: The catalog shape is invalid, or an entry cannot be
+            registered and *skip_invalid_entries* is false.
         MissingEnvBackedKeyError: A setting a model needs is unset, and
             *continue_on_missing_env* is false.
     """
-    models: list[dict[str, Any]] = check_models_document(data)
+    models: list[dict[str, Any]] = check_models_document(data, in_force=skip_invalid_entries)
     count = 0
     model_infos: list[ModelRegistrationInfo] = []
-    # What registration writes, applied only once every model is built.
+    # What registration writes, applied only once every valid model is built.
     registrations: list[Callable[[], None]] = []
     # A model whose credential is unset is skipped, one warning per model, deep
     # in the log. Someone following the quickstart sees only an empty
@@ -1224,8 +1274,11 @@ def register_from_models_document(
     # second model to claim a name silently wins and the first one's alias
     # resolves to somebody else's model — with nothing anywhere saying so.
     alias_owner: dict[str, str] = {}
-    for m in models:
+    for index, m in enumerate(models):
         try:
+            if skip_invalid_entries:
+                check_model_entry(m, index=index)
+
             # ${VAR} expansion for base_url/api_key in both top-level and route
             # entries: the database-backed setting, then the environment, then
             # the setting's registered default (resolve_reference).
@@ -1877,18 +1930,46 @@ def register_from_models_document(
                     str(alias) for alias in (m.get("aliases") or [])
                 ]
             continue
-        except RegistryConfigError:
-            raise
+        except RegistryConfigError as exc:
+            if not skip_invalid_entries:
+                raise
+            logger.error("Skipping invalid model entry in %s: %s", origin, exc)
+            if report is not None and isinstance(m, dict):
+                raw_id = m.get("id")
+                if isinstance(raw_id, str) and raw_id.strip():
+                    raw_aliases = m.get("aliases")
+                    aliases = (
+                        [alias for alias in raw_aliases if isinstance(alias, str) and alias.strip()]
+                        if isinstance(raw_aliases, list)
+                        else []
+                    )
+                    report.skipped_models[raw_id] = aliases
+            continue
         except Exception as exc:
             # An adapter that would not build (a backend extension's factory,
             # say): name the model, as a refused entry is named.
-            raise RegistryConfigError(
-                f"model {m.get('id')!r} could not be registered: {exc!r}"
-            ) from exc
+            raw_id = m.get("id") if isinstance(m, dict) else None
+            wrapped = RegistryConfigError(f"model {raw_id!r} could not be registered: {exc!r}")
+            if not skip_invalid_entries:
+                raise wrapped from exc
+            logger.error("Skipping invalid model entry in %s: %s", origin, wrapped)
+            if report is not None and isinstance(raw_id, str) and raw_id.strip():
+                raw_aliases = m.get("aliases") if isinstance(m, dict) else None
+                aliases = (
+                    [alias for alias in raw_aliases if isinstance(alias, str) and alias.strip()]
+                    if isinstance(raw_aliases, list)
+                    else []
+                )
+                report.skipped_models[raw_id] = aliases
+            continue
 
-    # Every model is built: only now does anything reach the router.
+    # Every valid model is built: only now does anything reach the router.
     for register in registrations:
         register()
+    if report is not None and report.skipped_models:
+        served_ids = {info.model_id for info in model_infos}
+        for served_id in served_ids:
+            report.skipped_models.pop(served_id, None)
 
     if report is not None:
         report.unset_env_vars.update(unset_env_vars)

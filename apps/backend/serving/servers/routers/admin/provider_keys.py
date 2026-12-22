@@ -663,7 +663,10 @@ def _catalog_models_left_keyless(cleared: set[str]) -> _StrandedRoutes:
         for model in models if isinstance(models, list) else []:
             if not isinstance(model, dict):
                 continue
-            for route in model.get("route") or [{}]:
+            raw_routes = model.get("route")
+            if raw_routes is not None and not isinstance(raw_routes, list):
+                continue
+            for route in raw_routes or [{}]:
                 if not isinstance(route, dict) or route.get("optional"):
                     continue
                 refs = route.get("api_keys")

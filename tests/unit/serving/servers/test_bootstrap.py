@@ -458,6 +458,45 @@ models:
         assert canonical._health_registry is services.router._health_registry
 
     @pytest.mark.asyncio
+    async def test_router_failure_removes_embedding_dispatch_and_gate(self, mock_env, monkeypatch):
+        from routing.model_router_registry import ModelRouterRegistry
+        from serving.config import app_config
+
+        models = [
+            {
+                "id": name,
+                "aliases": [name + "-alias"],
+                "type": "embedding",
+                "provider": "vllm",
+                "base_url": "http://localhost:9/v1",
+            }
+            for name in ("bad", "good")
+        ]
+        monkeypatch.setenv("MODEL_CATALOG", json.dumps({"models": models}))
+        original = ModelRouterRegistry.get_router
+
+        def fail_one(registry, model_id):
+            if model_id == "bad":
+                raise ValueError("private adapter details")
+            return original(registry, model_id)
+
+        monkeypatch.setattr(ModelRouterRegistry, "get_router", fail_one)
+        with patch.object(bootstrap, "_init_db_pools", return_value=None):
+            services = await bootstrap.initialize()
+            try:
+                assert set(services.embedding_adapters) == {"good", "good-alias"}
+                assert set(services.router.embedding_routes) == {"good", "good-alias"}
+                for name in ("bad", "bad-alias"):
+                    assert not services.model_router_registry.has_model(name)
+                entry = next(
+                    e for e in app_config.describe()["entries"] if e["key"] == "MODEL_CATALOG"
+                )
+                assert "model 'bad'" in entry["invalid"]
+                assert "private adapter details" not in entry["invalid"]
+            finally:
+                await bootstrap.shutdown(services)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("remote_strategy", ["fixed", "routewise"])
     async def test_nimbus_manages_remote_pool_through_its_owner(
         self, mock_env, monkeypatch, remote_strategy

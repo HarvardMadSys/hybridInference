@@ -236,16 +236,10 @@ def _bootstrap_model(model_id: str, **route_extra: object) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid_kind", ["quoted-false", "null", "model-level"])
-async def test_bootstrap_registers_nothing_from_a_catalog_with_a_malformed_declaration(
+async def test_bootstrap_skips_a_malformed_declaration_and_serves_valid_models_around_it(
     tmp_path, monkeypatch, caplog, invalid_kind
 ):
-    """A malformed flag must not serve only the models before it, nor stop startup.
-
-    Registration once ended at the first entry it refused, leaving the gateway
-    running with every later model missing and one WARNING; then startup
-    stopped, which also locked out Admin, where the catalog is corrected. Now
-    nothing of the catalog registers, and an ERROR names the model.
-    """
+    """A malformed flag skips only its own model without dropping later models or stopping boot."""
     from serving.servers import bootstrap
 
     if invalid_kind == "model-level":
@@ -264,8 +258,11 @@ async def test_bootstrap_registers_nothing_from_a_catalog_with_a_malformed_decla
     monkeypatch.setattr(bootstrap, "get_document", lambda _: document)
     router = FixedRouter()
 
-    assert await bootstrap._init_router_and_models(router) == ({}, [])
+    embedding, infos = await bootstrap._init_router_and_models(router)
 
-    assert router.routes == {}
+    assert embedding == {}
+    assert [info.model_id for info in infos] == ["valid-before", "valid-after"]
+    assert set(router.routes) == {"valid-before", "valid-after"}
+    assert "invalid-middle" not in router.routes
     assert "invalid-middle" in caplog.text
     assert any(record.levelname == "ERROR" for record in caplog.records)
