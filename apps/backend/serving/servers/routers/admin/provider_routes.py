@@ -9,6 +9,7 @@ import re
 import socket
 import time
 from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
+from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -21,7 +22,7 @@ from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_fo
 from routing.model_router_registry import StaleRouterStrategyChangeError
 from routing.model_selection import is_auto_model_id
 from routing.protocols import RouteTableRefreshable
-from routing.routers import ManagedRouter
+from routing.routers import FixedRouter, ManagedRouter
 from serving.accounting import USD, get_accounting_policy
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.adapters.openrouter import openrouter_attribution_headers
@@ -114,6 +115,7 @@ from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
     confirm_administrator,
 )
+from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.servers.routewise_compat import (
     EnvelopeNotCalibratedError,
     apply_routewise_settings_to_router,
@@ -445,14 +447,6 @@ def _nimbus_uses_routewise(services: AppServices, model_id: str) -> bool:
     return registry is not None and registry.nimbus_uses_routewise(model_id)
 
 
-def _currently_uses_routewise(services: AppServices, model_id: str) -> bool:
-    """Return whether the model's active live router already dispatches via RouteWise."""
-    current = _strategy_for_model(services, model_id)
-    if current == "routewise":
-        return True
-    return current == "nimbus" and _nimbus_uses_routewise(services, model_id)
-
-
 def _remote_strategy_for_model(
     services: AppServices, model_id: str, strategy: str
 ) -> Literal["fixed", "routewise"] | None:
@@ -613,6 +607,8 @@ def _validate_model_router_strategy(
 def _routes_routewise_would_take_in_full(
     services: AppServices,
     model_id: str,
+    *,
+    cloud_only: bool = False,
 ) -> list[tuple[str, float]]:
     """Return each route weighted above 0 but below the model's heaviest route.
 
@@ -632,6 +628,8 @@ def _routes_routewise_would_take_in_full(
         (endpoint_id_for_adapter(adapter), float(weight))
         for adapter, weight in adapters
         if float(weight) > 0
+        and not _nimbus_engine(adapter)
+        and not (cloud_only and getattr(adapter.config, "admission", None) == "nimbus")
     ]
     if not weighted:
         return []
@@ -643,8 +641,13 @@ def _routes_routewise_would_take_in_full(
     ]
 
 
-def _refuse_routewise_over_weighted_routes(
-    services: AppServices, model_id: str, *, check_current_router: bool = True
+def _guard_strategy_switch(
+    services: AppServices,
+    model_id: str,
+    strategy: str,
+    snapshot: StrategySnapshot | None,
+    *,
+    remote_routewise: bool,
 ) -> None:
     """Refuse switching a model to RouteWise while its route weights mean something.
 
@@ -662,14 +665,35 @@ def _refuse_routewise_over_weighted_routes(
     restart; RouteWise logs those weightings instead. A model already on
     RouteWise is not switched, so it is not refused either.
     """
-    registry = services.model_router_registry
     if (
-        check_current_router
-        and registry is not None
-        and registry.get_router_name(model_id) == "routewise"
+        snapshot is not None
+        and strategy != "fixed"
+        and offload_route_setting_key(model_id) in snapshot.settings
     ):
+        raise HTTPException(422, "Clear the offload route before switching strategy")
+    if strategy != "routewise" and not (strategy == "nimbus" and remote_routewise):
         return
-    lighter = _routes_routewise_would_take_in_full(services, model_id)
+    if snapshot is None:
+        current = _strategy_for_model(services, model_id)
+        current_remote = _nimbus_uses_routewise(services, model_id)
+    else:
+        entry = nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)).get(model_id)
+        if entry and entry["active"]:
+            current = "nimbus"
+            current_remote = entry["remote_strategy"] == "routewise"
+        else:
+            current = snapshot.settings.get(
+                _model_strategy_setting_key(model_id),
+                _configured_strategy_for_model(services, model_id),
+            )
+            current_remote = _nimbus_uses_routewise(services, model_id)
+    # Switching from Nimbus to standalone RouteWise may expose static local
+    # routes to RouteWise for the first time. Check their weights too.
+    if current == "routewise" or (current == "nimbus" and strategy == "nimbus" and current_remote):
+        return
+    lighter = _routes_routewise_would_take_in_full(
+        services, model_id, cloud_only=strategy == "nimbus"
+    )
     if not lighter:
         return
     named = ", ".join(
@@ -798,7 +822,13 @@ async def _retire_previous_managed_router(
 
 
 def _with_route_entries(
-    services, route, entries, build: Callable[[], _T], *, nimbus_local_pending: bool = False
+    services,
+    route,
+    entries,
+    build: Callable[[], _T],
+    *,
+    nimbus_local_pending: bool = False,
+    validation_view: AppServices | None = None,
 ) -> _T:
     """Build against prospective entries under the same lock as FixedRouter reads.
 
@@ -821,9 +851,23 @@ def _with_route_entries(
         # A newly staged Nimbus model needs both scoped pools to see this table
         # during synchronous preparation, before the async start and commit.
         route.published = True
+        # A new candidate can start probing before persistence. Its initial
+        # pool needs the same exclusions as the validated entries. Restore
+        # the live resolvers under the route lock before yielding control.
+        saved = {}
         try:
+            if validation_view is not None:
+                for attr in (
+                    "weight_override_resolver",
+                    "route_state_resolver",
+                    "disabled_provider_resolver",
+                ):
+                    saved[attr] = getattr(services.router, attr)
+                    setattr(services.router, attr, getattr(validation_view.router, attr))
             return build()
         finally:
+            for attr, resolver in saved.items():
+                setattr(services.router, attr, resolver)
             route.raw_adapters, route.adapters = previous
             route.nimbus_local_pending = was_pending
             route.published = was_published
@@ -842,6 +886,7 @@ async def _apply_model_router_strategy_locked(
     on_commit: Callable[[], None] | None = None,
     after_commit: Callable[[], Awaitable[None]] | None = None,
     staged_entries: list[tuple[object, float, str]] | None = None,
+    validation_view: AppServices | None = None,
     nimbus_params: dict | None = None,
     nimbus_local_pending: bool = False,
 ) -> None:
@@ -851,7 +896,7 @@ async def _apply_model_router_strategy_locked(
 
     def prepare():
         canonical, _ = _validate_model_router_strategy(
-            services, model_id, strategy, nimbus_params=nimbus_params
+            validation_view or services, model_id, strategy, nimbus_params=nimbus_params
         )
         if nimbus_params is None:
             return registry.prepare_router_strategy_change(canonical, strategy)
@@ -862,7 +907,12 @@ async def _apply_model_router_strategy_locked(
     if staged_entries is not None:
         registry.get_router(model_id)  # Cache the old router against its own table.
     change = _with_route_entries(
-        services, route, staged_entries, prepare, nimbus_local_pending=nimbus_local_pending
+        services,
+        route,
+        staged_entries,
+        prepare,
+        nimbus_local_pending=nimbus_local_pending,
+        validation_view=validation_view,
     )
     canonical_model_id = route.adapters[0][0].config.id
     candidate = change.router
@@ -6048,93 +6098,72 @@ async def update_provider_route_strategy(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    canonical_model_id, route = _validate_model_router_strategy(
-        services,
-        model_id,
-        payload.strategy,
-    )
-    if payload.strategy == "routewise":
-        _refuse_routewise_over_weighted_routes(services, canonical_model_id)
-    elif (
-        payload.strategy == "nimbus"
-        and _nimbus_uses_routewise(services, canonical_model_id)
-        and not _currently_uses_routewise(services, canonical_model_id)
+    store = app_config.attached_store()
+    snapshot = await StrategySnapshot.read(store, op_store, model_id) if store is not None else None
+    if snapshot and model_id in nimbus_routes.decode(
+        snapshot.settings.get(nimbus_routes.SETTING_KEY)
     ):
-        _with_route_entries(
-            services,
-            route,
-            [
-                row
-                for row in _raw_route_entries(route)
-                if not _nimbus_engine(row[0]) and row[0].config.admission != "nimbus"
-            ],
-            lambda: _refuse_routewise_over_weighted_routes(
-                services, canonical_model_id, check_current_router=False
-            ),
-        )
-    strategy_key = _model_strategy_setting_key(canonical_model_id)
+        raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
+    route = _validate_canonical_route(services, model_id)
+    strategy_key = _model_strategy_setting_key(model_id)
     previous_setting: Any = None
     previous_setting_loaded = False
+    written_revision = None
 
-    async def persist_strategy() -> None:
+    async def write_strategy(bound) -> None:
         nonlocal previous_setting, previous_setting_loaded
-        store = app_config.attached_store()
-        if any(_nimbus_engine(a) for a, _, _ in _raw_route_entries(route)):
-            raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
-        if store is not None:
-            async with store.transaction() as tx, tx.connection() as conn:
-                if model_id in nimbus_routes.decode(
-                    await tx.fetch_setting(nimbus_routes.SETTING_KEY)
-                ):
-                    raise HTTPException(
-                        409, "Change this model's strategy with its Nimbus settings"
-                    )
-                bound = op_store.on_connection(conn)
-                previous_setting = await bound.get_setting(strategy_key)
-                previous_setting_loaded = True
-                if payload.strategy not in MODEL_ROUTER_STRATEGIES:
-                    await bound.delete_setting(strategy_key)
-                    return
-                await bound.set_setting(
-                    strategy_key,
-                    payload.strategy,
-                    "string",
-                    admin_id,
-                )
-            return
-        previous_setting = await op_store.get_setting(strategy_key)
+        previous_setting = await bound.get_setting(strategy_key)
         previous_setting_loaded = True
         if payload.strategy not in MODEL_ROUTER_STRATEGIES:
-            await op_store.delete_setting(strategy_key)
-            return
-        await op_store.set_setting(
-            strategy_key,
-            payload.strategy,
-            "string",
-            admin_id,
-        )
+            await bound.delete_setting(strategy_key)
+        else:
+            await bound.set_setting(strategy_key, payload.strategy, "string", admin_id)
 
-    async def restore_strategy() -> None:
-        if not previous_setting_loaded:
+    async def persist_strategy() -> None:
+        nonlocal written_revision
+        if any(_nimbus_engine(a) for a, _, _ in _raw_route_entries(route)):
+            raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
+        if store is None:
+            await write_strategy(op_store)
             return
+        async with store.transaction() as tx, tx.connection() as conn:
+            await snapshot.lock_for_write(conn)
+            if model_id in nimbus_routes.decode(await tx.fetch_setting(nimbus_routes.SETTING_KEY)):
+                raise HTTPException(409, "Change this model's strategy with its Nimbus settings")
+            await write_strategy(op_store.on_connection(conn))
+            written_revision = await snapshot.model_revision(conn)
+        await _reload_committed_exclusions(services)
+
+    async def restore_previous(bound) -> None:
         if previous_setting is None:
-            await op_store.delete_setting(strategy_key)
+            await bound.delete_setting(strategy_key)
             return
-        await op_store.set_setting(
+        await bound.set_setting(
             strategy_key,
             str(previous_setting["value"]),
             str(previous_setting.get("value_type") or "string"),
             previous_setting.get("updated_by"),
         )
 
+    async def restore_strategy() -> None:
+        if not previous_setting_loaded:
+            return
+        if store is None:
+            await restore_previous(op_store)
+        elif written_revision is not None:
+            # A newer edit owns the strategy now, even if it wrote the same value.
+            async with store.transaction() as tx, tx.connection() as conn:
+                if await snapshot.model_revision(conn, lock=True) == written_revision:
+                    await restore_previous(op_store.on_connection(conn))
+
     async def audit_strategy_update() -> None:
         await log_admin_action(
             op_store,
             action="routing.provider_routes.strategy.update",
             actor=actor,
-            target=AuditTarget.model(canonical_model_id),
+            target=AuditTarget.model(model_id),
             details={
-                "model_id": canonical_model_id,
+                "model_id": model_id,
                 "strategy": payload.strategy,
             },
         )
@@ -6142,28 +6171,77 @@ async def update_provider_route_strategy(
     # Candidate startup proves the target is serviceable before persistence.
     # Persistence and live publication then complete as one serialized,
     # cancellation-deferred step so DB and in-process state cannot reorder.
-    await _apply_model_router_strategy(
-        services,
-        canonical_model_id,
-        payload.strategy,
-        before_commit=persist_strategy,
-        rollback_before_commit=restore_strategy,
-        after_commit=audit_strategy_update,
-    )
+    def guard(view: AppServices) -> None:
+        _guard_strategy_switch(
+            view,
+            model_id,
+            payload.strategy,
+            snapshot,
+            remote_routewise=payload.strategy == "nimbus"
+            and _nimbus_uses_routewise(view, model_id),
+        )
 
-    override_rows = await op_store.list_provider_route_configs_for_model(canonical_model_id)
-    strategy = _strategy_for_model(services, canonical_model_id)
+    if snapshot is None:
+        _validate_model_router_strategy(services, model_id, payload.strategy)
+        guard(services)
+        await _apply_model_router_strategy(
+            services,
+            model_id,
+            payload.strategy,
+            before_commit=persist_strategy,
+            rollback_before_commit=restore_strategy,
+            after_commit=audit_strategy_update,
+        )
+    else:
+        async with model_router_transition_lock(services, model_id):
+            route = _validate_canonical_route(services, model_id)
+            view, prepared = await _strategy_view(services, op_store, snapshot)
+            guard(view)
+            entries = _raw_route_entries(view.router.routes[model_id])
+
+            def publish() -> None:
+                # The preview recorded the baseline on a private copy. Keep
+                # the live catalog identity before installing runtime entries.
+                _baseline_route_entries(route)
+                _publish_reconciled_entries(
+                    services,
+                    route,
+                    entries,
+                    capability_overrides=_capability_overrides_by_model(snapshot.capabilities).get(
+                        model_id, {}
+                    ),
+                    required_role=snapshot.settings.get(_model_required_role_setting_key(model_id))
+                    if _is_runtime_created_route(route)
+                    else None,
+                    prepared=prepared,
+                    refresh=False,
+                )
+
+            await _apply_model_router_strategy_locked(
+                services,
+                model_id,
+                payload.strategy,
+                before_commit=persist_strategy,
+                rollback_before_commit=restore_strategy,
+                after_commit=audit_strategy_update,
+                on_commit=publish,
+                staged_entries=entries,
+                validation_view=view,
+            )
+
+    override_rows = await op_store.list_provider_route_configs_for_model(model_id)
+    strategy = _strategy_for_model(services, model_id)
     return ListProviderRoutesResponse(
-        model_id=canonical_model_id,
+        model_id=model_id,
         strategy=strategy,
-        remote_strategy=_remote_strategy_for_model(services, canonical_model_id, strategy),
-        configured_strategy=_configured_strategy_for_model(services, canonical_model_id),
+        remote_strategy=_remote_strategy_for_model(services, model_id, strategy),
+        configured_strategy=_configured_strategy_for_model(services, model_id),
         provider_options=await _route_provider_options(op_store),
         openrouter_provider_options=_openrouter_provider_options(services),
         routes=await _build_routes_for_model(
             services,
             op_store,
-            model_id=canonical_model_id,
+            model_id=model_id,
             route=route,
             overrides=_rows_by_route_id(override_rows),
         ),
@@ -9819,6 +9897,85 @@ async def _append_nimbus_engines(
             prepared.append(candidate)
 
 
+async def _strategy_view(
+    services: AppServices, op_store, snapshot: StrategySnapshot
+) -> tuple[AppServices, list[PreparedRouteCandidate | PreparedRouteUpdate]]:
+    """Prepare this model's committed routes privately, outside the database transaction."""
+    model_id = snapshot.model_id
+    route = services.router.routes.get(model_id)
+    if route is not None:
+        route = copy(_validate_canonical_route(services, model_id))
+    elif not snapshot.candidates:
+        raise HTTPException(404, f"Unknown model: {model_id}")
+    runtime = route is None or _is_runtime_created_route(route)
+    strategy = snapshot.settings.get(_model_strategy_setting_key(model_id))
+    if runtime and (
+        strategy not in MODEL_ROUTER_STRATEGIES
+        or snapshot.settings.get(_model_required_role_setting_key(model_id)) not in VALID_ROLES
+    ):
+        raise HTTPException(409, "Model changed. Reload before saving.")
+    table = FixedRouter(
+        health_registry=services.router.endpoint_health_registry,
+        weight_override_resolver=snapshot.weights,
+        route_state_resolver=snapshot.states,
+        disabled_provider_resolver=snapshot.providers,
+    )
+    view = replace(
+        services,
+        router=table,
+        model_router_registry=_require_model_router_registry(services).for_validation(table),
+        weight_override_resolver=snapshot.weights,
+        route_state_resolver=snapshot.states,
+        disabled_provider_resolver=snapshot.providers,
+        offload_route_resolver=None,
+    )
+    stored = StoredModelRoutes(
+        sorted(snapshot.candidates, key=_candidate_restore_sort_key), snapshot.configs, []
+    )
+    try:
+        if route is None:
+            # This worker may not have installed a newly created runtime
+            # model yet. Seed only the private table, without registering keys.
+            first = stored.candidates[0]
+            seed = await _prepare_model_route_candidate(
+                view,
+                op_store,
+                **_candidate_row_args(first),
+                pricing=first.get("pricing"),
+                strategy=strategy,
+                restoring=True,
+                rebuilt=True,
+            )
+            table.register_route(model_id, [(seed.adapter, seed.weight)])
+            route = table.routes[model_id]
+            setattr(route, BASELINE_ENTRIES_ATTR, [])
+        else:
+            table.routes[model_id] = route
+        entries, prepared, unresolved = await _prepare_stored_entries(
+            view,
+            op_store,
+            model_id,
+            route,
+            stored,
+            runtime=runtime,
+            strategy=strategy or _configured_strategy_for_model(view, model_id),
+            strict=True,
+        )
+        if unresolved:
+            raise _RoutesNotResolved(model_id, unresolved)
+    except Exception as exc:
+        logger.warning("Could not prepare stored routes for model=%s", model_id, exc_info=True)
+        raise HTTPException(503, "Could not verify all cloud routes. Retry.") from exc
+    if not entries:
+        raise HTTPException(409, "Keep an enabled cloud route")
+    # Only the route container is private. Do not change the capabilities
+    # or key bindings of any adapter reused from the live table.
+    route.raw_adapters = entries
+    route.adapters = [(adapter, weight) for adapter, weight, _ in entries]
+    route.nimbus_local_pending = False
+    return view, prepared
+
+
 async def validate_nimbus_model(
     services,
     op_store,
@@ -9827,13 +9984,15 @@ async def validate_nimbus_model(
     strategy: str,
     *,
     previous_engines: Sequence[Mapping[str, Any]] = (),
-    already_routewise: bool | None = None,
+    snapshot: StrategySnapshot | None = None,
 ) -> None:
     """Check the complete proposed table before committing either settings document."""
     from routing.nimbus import NimbusRoutingError
 
+    live_routes = services.router.routes
+    if snapshot is not None:
+        services, _ = await _strategy_view(services, op_store, snapshot)
     route = _validate_canonical_route(services, model_id)
-    registry = _require_model_router_registry(services)
     if route.adapters[0][0].config.model_type != "chat":
         raise HTTPException(status_code=422, detail="Nimbus requires a chat model")
     proposed_sockets = {
@@ -9841,7 +10000,7 @@ async def validate_nimbus_model(
         for engine in model["engines"]
     }
     if proposed_sockets:
-        for other_id, other_route in services.router.routes.items():
+        for other_id, other_route in live_routes.items():
             if not _is_canonical_model(other_id, other_route):
                 continue
             for adapter, _, _ in [
@@ -9862,6 +10021,7 @@ async def validate_nimbus_model(
                             status_code=409,
                             detail="A live route already targets this engine without its Nimbus lease",
                         )
+    registry = _require_model_router_registry(services)
     registry.get_router(model_id)
     entries = [row for row in _raw_route_entries(route) if not _nimbus_engine(row[0])]
     if model["engines"] and any(a.config.admission == "nimbus" for a, _, _ in entries):
@@ -9871,30 +10031,12 @@ async def validate_nimbus_model(
         )
     params = _nimbus_params(services, model_id, model) if strategy == "nimbus" else None
     remote_rw = params is not None and params["routewise"] is not None
-    currently_rw = (
-        _currently_uses_routewise(services, model_id)
-        if already_routewise is None
-        else already_routewise
-    )
-    if (strategy == "routewise" or remote_rw) and not currently_rw:
-        routewise_entries = (
-            [row for row in entries if row[0].config.admission != "nimbus"]
-            if strategy == "nimbus"
-            else entries
-        )
-        _with_route_entries(
-            services,
-            route,
-            routewise_entries,
-            lambda: _refuse_routewise_over_weighted_routes(
-                services, model_id, check_current_router=False
-            ),
-        )
+    _guard_strategy_switch(services, model_id, strategy, snapshot, remote_routewise=remote_rw)
     await _append_nimbus_engines(
         services,
         op_store,
         model_id,
-        route,
+        live_routes.get(model_id, route),
         model,
         entries,
         [],
@@ -9919,6 +10061,15 @@ async def validate_nimbus_model(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+async def _reload_committed_exclusions(services) -> None:
+    from serving.servers.bootstrap import reload_effective_route_resolvers
+
+    try:
+        await reload_effective_route_resolvers(services)
+    except Exception as exc:
+        raise HTTPException(503, "Could not apply route weights and exclusions. Retry.") from exc
+
+
 async def refresh_nimbus_model(services, op_store, model_id: str) -> None:
     """Apply the committed model through the same reconciler as every other worker."""
     sync = getattr(services, "routing_sync", None)
@@ -9931,33 +10082,22 @@ async def refresh_nimbus_model(services, op_store, model_id: str) -> None:
         await reconcile_model_from_store(services, op_store, model_id, stored.get(model_id))
 
 
-async def _reconcile_live_model(
+async def _prepare_stored_entries(
     services,
     op_store,
-    model_id: str,
+    model_id,
     route,
-    stored: StoredModelRoutes,
+    stored,
     *,
     runtime: bool,
-    on_install: Callable[[], None] | None = None,
-) -> None:
-    """Reconcile a model this process serves: keep what matches, rebuild what changed."""
-    # The ordinary strategy key remains a valid cloud-only commit marker for
-    # older workers. Never store a local candidate in their route tables.
-    active = stored.nimbus if stored.nimbus and stored.nimbus["active"] else None
-    strategy_change = _stored_strategy_change(services, model_id, stored.strategy)
-    if (
-        not active
-        and strategy_change == "routewise"
-        and not _stored_strategy_applies(services, model_id, strategy_change)
-    ):
-        # Routes are built for the strategy they will serve under.
-        strategy_change = None
-    strategy = (
-        active["remote_strategy"]
-        if active
-        else strategy_change or _strategy_for_model(services, model_id)
-    )
+    strategy: str,
+    strict: bool = False,
+):
+    """Build the catalog and database routes without publishing adapters or starting a router.
+
+    Background reconciliation can skip an unbuildable row and retry DNS failures.
+    A strategy switch must validate the entire pool, including any missing canary.
+    """
     live = _raw_route_entries(route)
     live_ids = [_route_id_for_entry(adapter, endpoint_id) for adapter, _w, endpoint_id in live]
     live_by_id = dict(zip(live_ids, live, strict=True))
@@ -10064,7 +10204,7 @@ async def _reconcile_live_model(
                 candidate_entries[route_id] = current
             continue
         except Exception as exc:
-            if not _is_unbuildable_route(exc):
+            if strict or not _is_unbuildable_route(exc):
                 raise
             logger.warning(
                 "Failed to apply provider route candidate for model=%s route_id=%s: %s",
@@ -10113,7 +10253,7 @@ async def _reconcile_live_model(
             config_entries[route_id] = current if kept else baseline_entry
             continue
         except Exception as exc:
-            if not _is_unbuildable_route(exc):
+            if strict or not _is_unbuildable_route(exc):
                 raise
             logger.warning(
                 "Failed to apply provider route config for model=%s route_id=%s: %s",
@@ -10138,6 +10278,40 @@ async def _reconcile_live_model(
         for row in stored.candidates
         if str(row["route_id"]) in candidate_entries and str(row["route_id"]) not in live_by_id
     ]
+    return entries, prepared, unresolved
+
+
+async def _reconcile_live_model(
+    services,
+    op_store,
+    model_id: str,
+    route,
+    stored: StoredModelRoutes,
+    *,
+    runtime: bool,
+    on_install: Callable[[], None] | None = None,
+) -> None:
+    """Reconcile a model this process serves: keep what matches, rebuild what changed."""
+    # The ordinary strategy key remains a valid cloud-only commit marker for
+    # older workers. Never store a local candidate in their route tables.
+    active = stored.nimbus if stored.nimbus and stored.nimbus["active"] else None
+    strategy_change = _stored_strategy_change(services, model_id, stored.strategy)
+    if (
+        not active
+        and strategy_change == "routewise"
+        and not _stored_strategy_applies(services, model_id, strategy_change)
+    ):
+        # Routes are built for the strategy they will serve under.
+        strategy_change = None
+    strategy = (
+        active["remote_strategy"]
+        if active
+        else strategy_change or _strategy_for_model(services, model_id)
+    )
+    live = _raw_route_entries(route)
+    entries, prepared, unresolved = await _prepare_stored_entries(
+        services, op_store, model_id, route, stored, runtime=runtime, strategy=strategy
+    )
     if runtime and not entries:
         # No stored route builds: boot would not install the model either.
         await _retire_runtime_model(services, model_id, route)

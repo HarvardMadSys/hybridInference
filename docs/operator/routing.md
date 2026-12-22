@@ -793,6 +793,13 @@ The console tabs behind these are described in
 
 ### Checks and confirmations on route changes
 
+The strategy and Nimbus model endpoints check the same committed routes,
+weights and exclusions. When switching to RouteWise, unequal positive
+weights in its candidate pool return `422`. For Nimbus this check covers
+only the cloud pool. If another edit changes the model or shared provider
+configuration during validation, the save returns `409`. Reload the model
+and review the changes before saving again.
+
 Provider route edits have a `...-verifications` endpoint that tests the
 upstream without saving. A save runs the same test first. Each
 test, failed or not, is audited as `routing.provider_routes.verify`.

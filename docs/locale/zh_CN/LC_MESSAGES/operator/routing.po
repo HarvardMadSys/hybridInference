@@ -1859,6 +1859,10 @@ msgstr ""
 msgid "Checks and confirmations on route changes"
 msgstr "修改路由时的测试与确认"
 
+#: ../operator/routing.md:796
+msgid "The strategy and Nimbus model endpoints check the same committed routes, weights and exclusions. When switching to RouteWise, unequal positive weights in its candidate pool return `422`. For Nimbus this check covers only the cloud pool. If another edit changes the model or shared provider configuration during validation, the save returns `409`. Reload the model and review the changes before saving again."
+msgstr "策略和 Nimbus 模型两个接口都按数据库中已提交的路由、权重和禁用状态进行校验。切换到 RouteWise 时，如果候选池中各路由的正权重不一致，接口会返回 `422`。Nimbus 只检查云端候选池。如果校验期间有其他人修改了该模型或共享的服务商配置，保存会返回 `409`。请重新加载模型，核对变更后再保存。"
+
 #: ../operator/routing.md:794
 msgid "Provider route edits have a `...-verifications` endpoint that tests the upstream without saving. A save runs the same test first. Each test, failed or not, is audited as `routing.provider_routes.verify`."
 msgstr "编辑服务商路由时，可通过 `...-verifications` 端点测试上游，无需保存。保存时系统也会先做同样的测试。无论测试成败，系统都会记录 `routing.provider_routes.verify` 审计事件。"

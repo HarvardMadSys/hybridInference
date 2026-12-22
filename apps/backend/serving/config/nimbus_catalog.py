@@ -9,6 +9,10 @@ from fastapi import HTTPException
 
 from serving.adapters.upstream_limiter import resolve_deployment_type
 from serving.config import app_config, documents, nimbus_routes
+from serving.config.offload_routes import (
+    MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
+    offload_route_setting_key,
+)
 from serving.nimbus_manager.contract import lease_path, managed_id
 
 if TYPE_CHECKING:
@@ -334,7 +338,11 @@ async def _validate_destinations(
         keys = [
             prefix + model_id
             for model_id in models
-            for prefix in ("model_required_role:", "model_router_strategy:", "offload_route:")
+            for prefix in (
+                "model_required_role:",
+                "model_router_strategy:",
+                MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
+            )
         ]
         settings = {
             row["key"]: row["value"]
@@ -351,7 +359,7 @@ async def _validate_destinations(
             raise ValueError("Remove the Nimbus bindings before deleting or renaming the model")
         if strategy not in (None, "fixed", "routewise"):
             raise ValueError("A runtime Nimbus model needs a compatible cloud strategy")
-        if data["active"] and f"offload_route:{model_id}" in settings:
+        if data["active"] and offload_route_setting_key(model_id) in settings:
             raise ValueError("Clear the offload route before enabling Nimbus")
         if model_id not in cloud:
             raise ValueError("Nimbus requires a cloud route beside the local engines")

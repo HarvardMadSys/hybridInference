@@ -108,14 +108,11 @@ class RoutingSynchronizer:
             scope |= observed.keys()
         return scope
 
-    async def refresh(
-        self, *, model_id: str | None = None, allow_pending_nimbus: bool = False
-    ) -> bool:
+    async def refresh(self, *, model_id: str | None = None) -> bool:
         """Apply a snapshot and report whether this pass synchronized the requested model.
 
         A previous version says nothing about a failed read or an edit deferred
-        during this pass. A Nimbus edit can repair or drop a missing local engine
-        if the cloud routes used for validation were all reconciled.
+        during this pass.
         """
         from serving.adapters import dynamic_keys
 
@@ -174,7 +171,7 @@ class RoutingSynchronizer:
                 return not failed and not deferred
             if PROVIDERS in failed or model_id in deferred:
                 return False
-            return model_id not in failed or (allow_pending_nimbus and model_id in unresolved)
+            return model_id not in failed
 
     async def _apply(
         self,
@@ -197,6 +194,7 @@ class RoutingSynchronizer:
         subset of failed models waiting only on local Nimbus DNS.
         """
         from serving.adapters import dynamic_keys, provider_registry
+        from serving.servers.bootstrap import reload_effective_route_resolvers
         from serving.servers.routers.admin.provider_definitions import (
             _config_managed_provider_names,
             _configured_provider_specs,
@@ -233,6 +231,9 @@ class RoutingSynchronizer:
         stored = None
         if models and PROVIDERS not in failed:
             try:
+                # A new strategy must not overtake the exclusions that
+                # allowed it. Failure defers the models but not key revocation.
+                await reload_effective_route_resolvers(self.services)
                 stored = await read_stored_model_routes(store)
             except Exception:
                 logger.warning("Routing rows could not be read; retrying", exc_info=True)

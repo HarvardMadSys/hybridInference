@@ -158,8 +158,11 @@ async def _reload_effective_route_state(
 
 
 async def reload_effective_route_resolvers(services: Any) -> None:
-    """Refresh all the weights and exclusions used to validate a routing change."""
+    """Apply committed weights and exclusions before publishing new route tables."""
     registry = getattr(services, "model_router_registry", None)
+    offload = getattr(services, "offload_route_resolver", None)
+    if offload is not None:
+        await offload.load_all()
     for attr in ("weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"):
         resolver = getattr(services, attr, None)
         if callable(getattr(resolver, "load_all", None)):

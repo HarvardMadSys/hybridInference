@@ -150,6 +150,16 @@ class ModelRouterRegistry:
             raise ValueError("shared FixedRouter must use RouterBuildDependencies.health_registry")
         self._shared_fixed = fixed_router
 
+    def for_validation(self, table: FixedRouter) -> ModelRouterRegistry:
+        """Use catalog defaults with an isolated route table and no live overrides or owners."""
+        return ModelRouterRegistry(
+            self._configs,
+            self._default,
+            self._alias_to_model,
+            self._dependencies,
+            shared_fixed_router=table,
+        )
+
     def set_hybrid_router_factory(self, factory: HybridRouterFactory) -> None:
         """Attach the hybrid composition hook after construction.
 

@@ -16,7 +16,7 @@ from serving.servers.routers.admin import nimbus, provider_routes
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
-from tests.fixtures import postgres
+from tests.fixtures import migrations as mig, postgres
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
@@ -34,12 +34,20 @@ def version(revision):
     return {"expected_epoch": "0", "expected_revision": revision}
 
 
-async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
+@pytest.fixture
+async def database():
+    """Include the routing source revision seeded by the migrations."""
+    async with mig.scratch_database() as db:
+        await mig.upgrade(db)
+        yield db
+
+
+async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path, database):
     monkeypatch.setenv("NIMBUS_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
     get_settings.cache_clear()
-    pool = await postgres.create_pool(min_size=1, max_size=4)
-    app_config.attach(AppConfigStore(pool))
+    pool = await postgres.create_pool(database=database, min_size=1, max_size=4)
+    monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
     store = CachedOperationalStore(PostgresOperationalStore(pool), InMemoryCache())
     app = FastAPI()
     app.include_router(nimbus.router)
@@ -59,15 +67,6 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
     refresh = AsyncMock()
     monkeypatch.setattr(provider_routes, "refresh_nimbus_model", refresh)
 
-    async def cleanup():
-        for key in (SETTING_KEY, nimbus_routes.SETTING_KEY, STRATEGY_KEY):
-            await store.delete_setting(key)
-        await pool.execute(
-            "DELETE FROM admin_audit_log WHERE target_id IN ($1, $2)", SETTING_KEY, MODEL_ID
-        )
-        await pool.execute("DELETE FROM routing_config_revisions WHERE model_id=$1", MODEL_ID)
-
-    await cleanup()
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             assert (await client.get(BASE)).status_code == 401
@@ -216,6 +215,5 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
             assert await nimbus_routes.load(store) == {}
             assert (await store.get_setting(STRATEGY_KEY))["value"] == "fixed"
     finally:
-        await cleanup()
         await pool.close()
         get_settings.cache_clear()

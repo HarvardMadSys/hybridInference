@@ -32,6 +32,7 @@ from serving.servers.deps import (
 from serving.servers.routers.admin import provider_routes
 from serving.servers.routers.admin.provider_routes import _validate_base_url
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
+from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.utils.admin_upstreams import private_upstreams_allowed
 
 router = APIRouter(prefix="/admin/nimbus", tags=["admin"])
@@ -84,24 +85,7 @@ def _committed_strategy(
         return stored_strategy
     if getattr(services, "router", None) is None:
         return None
-    return provider_routes._strategy_for_model(services, model_id)
-
-
-def _committed_uses_routewise(
-    services: AppServices,
-    model_id: str,
-    entries: dict,
-    stored_strategy: str | None,
-) -> bool:
-    """Check whether the committed PostgreSQL state already dispatches via RouteWise."""
-    entry = entries.get(model_id)
-    if entry is not None and entry["active"]:
-        return entry["remote_strategy"] == "routewise"
-    if stored_strategy in ("fixed", "routewise"):
-        return stored_strategy == "routewise"
-    if getattr(services, "router", None) is None:
-        return False
-    return provider_routes._currently_uses_routewise(services, model_id)
+    return provider_routes._configured_strategy_for_model(services, model_id)
 
 
 @router.get("/instances")
@@ -211,18 +195,20 @@ class _Writer:
         self.actor = actor
         self.store = op_store
 
-    async def snapshot(
-        self, expected_epoch: str, expected_revision: int, strategy_key: str | None = None
-    ):
-        """Read the shared version used by model edits and by process controls."""
+    def config_store(self):
+        """Require one transactional configuration store for every Nimbus write."""
         store = app_config.attached_store()
         if self.store is None or store is None:
             raise HTTPException(503, "Nimbus configuration needs a database.")
-        settings = await _settings(store, self.store, strategy_key)
+        return store
+
+    @staticmethod
+    def check_version(settings: dict, expected_epoch: str, expected_revision: int) -> dict:
+        """Check the shared version used by model edits and process controls."""
         before = decode_document(settings.get(SETTING_KEY))
         if (expected_epoch, expected_revision) != (before["epoch"], before["revision"]):
             raise HTTPException(409, _CONFLICT)
-        return store, settings, before
+        return before
 
     async def publish(self, conn, raw: str | None, doc: dict):
         """Fence changes from any worker on the same version, including stop/restart."""
@@ -245,7 +231,9 @@ class _Writer:
         force_pid: int | None = None,
     ) -> dict:
         """Validate bindings and commit the document and audit entry together, then notify."""
-        store, settings, before = await self.snapshot(expected_epoch, expected_revision)
+        store = self.config_store()
+        settings = await _settings(store, self.store, None)
+        before = self.check_version(settings, expected_epoch, expected_revision)
         instances = before["instances"].copy()
         if key not in instances:
             raise HTTPException(404, "Unknown managed Nimbus instance.")
@@ -451,17 +439,15 @@ async def save_model(
 ) -> dict:
     """Commit process settings, routes, cloud strategy, revision and audit as one edit."""
     key = provider_routes._model_strategy_setting_key(model_id)
-    store, settings, before = await writer.snapshot(
-        payload.expected_epoch, payload.expected_revision, key
-    )
-    from serving.servers.bootstrap import reload_effective_route_resolvers
-
+    store = writer.config_store()
+    snapshot = await StrategySnapshot.read(store, writer.store, model_id)
+    settings = snapshot.settings
+    before = writer.check_version(settings, payload.expected_epoch, payload.expected_revision)
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
     stored_strategy = settings.get(key)
     current_strategy = _committed_strategy(services, model_id, models, stored_strategy)
     if current_strategy is not None and payload.expected_strategy != current_strategy:
         raise HTTPException(409, _CONFLICT)
-    already_routewise = _committed_uses_routewise(services, model_id, models, stored_strategy)
     old_model = models.get(model_id, {})
     try:
         model, doc = _model_change(model_id, payload, models, before)
@@ -472,19 +458,6 @@ async def save_model(
         await ask_then_confirm_administrator(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
-    if getattr(services, "router", None) is not None:
-        try:
-            await reload_effective_route_resolvers(services)
-        except Exception as exc:
-            raise HTTPException(
-                503, "Could not refresh route weights and exclusions. Retry."
-            ) from exc
-        sync = getattr(services, "routing_sync", None)
-        if sync is not None and not await sync.refresh(
-            model_id=model_id, allow_pending_nimbus=current_strategy == "nimbus"
-        ):
-            raise HTTPException(503, "Could not synchronize cloud routes. Retry.")
-
     async with model_router_transition_lock(services, model_id):
         await provider_routes.validate_nimbus_model(
             services,
@@ -493,9 +466,10 @@ async def save_model(
             model,
             payload.strategy,
             previous_engines=old_model.get("engines", ()),
-            already_routewise=already_routewise,
+            snapshot=snapshot,
         )
         async with store.transaction() as tx, tx.connection() as conn:
+            await snapshot.lock_for_write(conn)
             bound = await writer.publish(conn, settings.get(SETTING_KEY), doc)
             if await tx.fetch_setting(nimbus_routes.SETTING_KEY) != settings.get(
                 nimbus_routes.SETTING_KEY
