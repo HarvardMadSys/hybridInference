@@ -969,6 +969,12 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         one_time=True,
     ),
     ConfigEntry(
+        "HF_TOKEN",
+        "providers",
+        "Hugging Face token for gated tokenizers on managed Nimbus instances.",
+        secret=True,
+    ),
+    ConfigEntry(
         "LOCAL_API_KEY",
         "providers",
         "Shared secret for the local inference proxies. Also the documentation "

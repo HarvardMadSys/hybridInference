@@ -418,6 +418,31 @@ async def test_only_decline_is_an_offload_and_one_grant_never_retries_the_engine
         assert "offload" not in result["_routing"]
 
 
+@pytest.mark.parametrize("status", [401, 429])
+async def test_failed_key_is_muted_for_the_next_grant_without_replaying_the_first(status):
+    sent = []
+
+    async def generate(**kwargs):
+        sent.append(kwargs["headers"]["Authorization"])
+        if len(sent) == 1:
+            raise aiohttp.ClientResponseError(MagicMock(), (), status=status)
+        yield _frame({"content": "ok"}, 1, "stop")
+        yield "data: [DONE]"
+
+    async with _engine(api_keys=["first-key", "second-key"]) as (engine, events):
+        engine.http = MagicMock(stream_post=generate)
+        with pytest.raises(aiohttp.ClientResponseError) as exc:
+            await engine.chat_completion(ASK)
+        assert exc.value.status == status
+        assert sent == ["Bearer first-key"]
+        await engine.chat_completion(ASK)
+
+    assert sent == ["Bearer first-key", "Bearer second-key"]
+    assert sum(isinstance(e, leases.Acquire) for e in events) == 2
+    assert sum(isinstance(e, leases.Sent) for e in events) == 2
+    assert isinstance(events[-1], leases.Complete)
+
+
 async def test_tool_calls_streamed_in_pieces_come_back_whole():
     async def generate(**kwargs):
         assert kwargs["json"]["stream"] is True

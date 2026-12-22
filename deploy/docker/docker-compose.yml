@@ -141,6 +141,8 @@ services:
       # Trusted deployment extension code and assets stay outside the neutral
       # image. Application documents are read from the database.
       - ../../distributions:/app/distributions:ro
+      # Gateways connect to the sockets and read markers. Only the manager writes them.
+      - nimbus_run:/run/nimbus:ro
       - ../../var/data:/app/var/data          # credentials, GeoIP data and OpenInfra archives (read-write)
     ports:
       - "${BACKEND_HOST:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
@@ -161,6 +163,28 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - hybridinference
+
+  # Start independently of the backend so a gateway rollout keeps active leases.
+  nimbus-manager:
+    profiles: ["nimbus"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.nimbus-manager
+    restart: unless-stopped
+    init: true
+    logging: *logging
+    stop_grace_period: 30s
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - nimbus_run:/run/nimbus
+      - nimbus_cache:/app/var/data/huggingface
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     networks:
       - hybridinference
 
@@ -352,6 +376,11 @@ services:
       - admin
 
 volumes:
+  nimbus_run:
+    # Set one shared name if the old and new gateways have different project names.
+    name: ${NIMBUS_RUN_VOLUME:-${COMPOSE_PROJECT_NAME}_nimbus_run}
+  nimbus_cache:
+    driver: local
   postgres_data:
     external: true
     name: hybridinference_postgres_data

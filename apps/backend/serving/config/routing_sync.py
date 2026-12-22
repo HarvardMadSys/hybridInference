@@ -41,6 +41,8 @@ class RoutingSynchronizer:
     checked: revisions.SourceVersion | None = None
     # Models (and PROVIDERS) the last refresh could not apply: retried by the next.
     failed: set[str] = field(default_factory=set)
+    # Only local Nimbus DNS is pending. The entire cloud pool was reconciled.
+    unresolved: set[str] = field(default_factory=set)
     # Providers whose definitions a refresh removed while a route here still
     # used them: each refresh that applies a change unregisters those no route
     # uses any more.
@@ -106,8 +108,12 @@ class RoutingSynchronizer:
             scope |= observed.keys()
         return scope
 
-    async def refresh(self) -> None:
-        """Apply a coherent database snapshot, one model at a time."""
+    async def refresh(self, *, model_id: str | None = None) -> bool:
+        """Apply a snapshot and report whether this pass synchronized the requested model.
+
+        A previous version says nothing about a failed read or an edit deferred
+        during this pass.
+        """
         from serving.adapters import dynamic_keys
 
         async with self._lock:
@@ -138,28 +144,34 @@ class RoutingSynchronizer:
                     if not scope:
                         self.version = checked
                         self._report("applied")
-                        return
+                        return True
                     self._report("applying")
                     store = self.services.operational_store.on_connection(conn)
-                    failed, deferred = await self._apply(
+                    failed, deferred, unresolved = await self._apply(
                         store, observed, scope, keyless_registered_by=keyless_mark
                     )
             except Exception:
                 self._report("failed", error="routing_apply_failed")
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
-                return
+                return False
             for key in scope - failed - deferred:
                 if key in observed:
                     self.applied[key] = observed[key]
                 else:
                     self.applied.pop(key, None)
             self.failed = failed
+            self.unresolved = unresolved
             self._reported &= failed
             self.version = checked
             if failed:
                 self._report("failed", error="routing_apply_failed")
             else:
                 self._report("applying" if deferred else "applied")
+            if model_id is None:
+                return not failed and not deferred
+            if PROVIDERS in failed or model_id in deferred:
+                return False
+            return model_id not in failed
 
     async def _apply(
         self,
@@ -168,7 +180,7 @@ class RoutingSynchronizer:
         scope: set[str],
         *,
         keyless_registered_by: int | None = None,
-    ) -> tuple[set[str], set[str]]:
+    ) -> tuple[set[str], set[str], set[str]]:
         """Apply provider definitions, each model in *scope* on its own, then credentials.
 
         Providers whose definitions went are unregistered once the models are
@@ -177,22 +189,26 @@ class RoutingSynchronizer:
         *keyless_registered_by* is the key-less registration mark taken before
         this snapshot (``dynamic_keys.keyless_registration_mark``).
 
-        Returns the keys that failed, to retry, and the models left to the next
-        refresh because they changed after this snapshot was taken.
+        Returns the keys that failed, to retry, the models left to the next
+        refresh because they changed after this snapshot was taken, and the
+        subset of failed models waiting only on local Nimbus DNS.
         """
         from serving.adapters import dynamic_keys, provider_registry
+        from serving.servers.bootstrap import reload_effective_route_resolvers
         from serving.servers.routers.admin.provider_definitions import (
             _config_managed_provider_names,
             _configured_provider_specs,
             config_route_provider_labels,
         )
         from serving.servers.routers.admin.provider_routes import (
+            _RoutesNotResolved,
             read_stored_model_routes,
             reconcile_model_from_store,
         )
 
         failed: set[str] = set()
         deferred: set[str] = set()
+        unresolved: set[str] = set()
         models = sorted(scope - {PROVIDERS})
         undefined: set[str] = set()
         if PROVIDERS in scope:
@@ -215,6 +231,9 @@ class RoutingSynchronizer:
         stored = None
         if models and PROVIDERS not in failed:
             try:
+                # A new strategy must not overtake the exclusions that
+                # allowed it. Failure defers the models but not key revocation.
+                await reload_effective_route_resolvers(self.services)
                 stored = await read_stored_model_routes(store)
             except Exception:
                 logger.warning("Routing rows could not be read; retrying", exc_info=True)
@@ -234,6 +253,8 @@ class RoutingSynchronizer:
                     )
             except Exception as exc:
                 failed.add(model_id)
+                if isinstance(exc, _RoutesNotResolved) and exc.nimbus_only:
+                    unresolved.add(model_id)
                 if model_id in self._reported:
                     logger.warning(
                         "Routing configuration for model=%s still could not be applied; "
@@ -261,7 +282,7 @@ class RoutingSynchronizer:
         except Exception:
             failed.add(PROVIDERS)
             logger.warning("Provider key refresh failed; retrying", exc_info=True)
-        return failed, deferred
+        return failed, deferred, unresolved
 
     def _forget_undefined_providers(self, undefined: set[str]) -> None:
         """Unregister the providers whose definitions went, once no route here uses them.

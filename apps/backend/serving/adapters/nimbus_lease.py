@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+import fcntl
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import Context
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -13,12 +15,13 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from serving.http import STREAM_SOCK_CONNECT_TIMEOUT_S
+from serving.nimbus_manager.contract import managed_id
 
 from .engine_admission import admission_lease_fields
 from .upstream_limiter import EngineDeclined
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
 _CHAT = ("messages", "tools", "tool_choice", "chat_template_kwargs", "reasoning_effort")
 
@@ -60,6 +63,35 @@ async def close_nimbus_lease_clients() -> None:
     await asyncio.gather(*(client.close() for client in clients))
 
 
+@contextmanager
+def _managed_gate(path: str, url: str) -> Iterator[str | None]:
+    # A shared lock spans the pre-lease tokenizer gap as well as the stream.
+    # A worker crash closes the descriptor, so draining never needs a timeout.
+    if managed_id(path) is None:
+        yield None
+        return
+    directory = Path(path).parent
+    with ExitStack() as stack:
+        try:
+            gate = stack.enter_context((directory / "gate.lock").open("rb"))
+            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with suppress(FileNotFoundError):
+                reason = (directory / "bypass").read_text()
+                if reason not in ("nimbus_draining", "nimbus_disabled"):
+                    raise ValueError("Invalid Nimbus gate")
+                raise EngineDeclined(reason)
+            # Check the actual running generation, even on a worker whose
+            # catalog snapshot has not caught up with an engine move.
+            boot_id, engine = (directory / "binding").read_text().splitlines()
+            if not boot_id or str(URL(url).origin()) != engine:
+                raise aiohttp.ClientConnectionError("Nimbus managed engine_url mismatch")
+        except BlockingIOError as exc:
+            raise EngineDeclined("nimbus_draining") from exc
+        except (OSError, ValueError) as exc:
+            raise aiohttp.ClientConnectionError("Nimbus managed instance unavailable") from exc
+        yield boot_id
+
+
 @asynccontextmanager
 async def engine_lease(
     path: str | None, payload: dict[str, Any], url: str, *, timeout: float | None
@@ -67,6 +99,15 @@ async def engine_lease(
     """Admit the same templated chat sent to SGLang and abort any unfinished stream."""
     if not path:
         raise ValueError("Nimbus admission requires a lease socket")
+    with _managed_gate(path, url) as boot_id:
+        async with _acquire(path, payload, url, timeout, boot_id) as grant:
+            yield grant
+
+
+@asynccontextmanager
+async def _acquire(
+    path: str, payload: dict[str, Any], url: str, timeout: float | None, boot_id: str | None
+) -> AsyncIterator[ClientLease]:
     # A route's extra_body must not replace the prompt or fork a single grant.
     for key in ("input_ids", "prompt", "input_embeds", "prompt_embeds", "n", "best_of", "rid"):
         payload.pop(key, None)
@@ -76,6 +117,9 @@ async def engine_lease(
     limit = payload.get("max_tokens", alias)
     try:
         client = await _client(path)
+        # A force restart can replace the socket while this worker connects.
+        if boot_id is not None and client.hello.boot_id != boot_id:
+            raise aiohttp.ClientConnectionError("Nimbus managed process changed")
         # A deployment can cap the wait for the first reply. By default
         # admission can queue longer than the socket connect timeout.
         async with asyncio.timeout(timeout):

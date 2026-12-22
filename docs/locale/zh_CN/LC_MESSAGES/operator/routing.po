@@ -843,13 +843,8 @@ msgid ""
 msgstr "`/v1/messages`：只有在没有其他合格路由时才使用卸载路由；"
 
 #: ../operator/routing.md:259
-msgid ""
-"`routewise` models and models with `hybrid_composition: true`. The admin "
-"API refuses an offload route on either, or switching a model that has one"
-" to `routewise`; older stored policies show as inactive."
-msgstr ""
-"`routewise` 模型，以及设置了 `hybrid_composition: true` 的模型。管理 API "
-"拒绝为它们设置卸载路由，也拒绝把已有卸载路由的模型切换到 `routewise`；之前保存的策略显示为未生效。"
+msgid "models using `routewise`, `nimbus` or `hybrid_composition: true`. Offload requires the shared Fixed router, even when Nimbus uses Fixed for cloud traffic. Clear the offload route before switching to RouteWise or Nimbus. If routing changes during an offload edit, the API returns `409`. Reload the model before trying again."
+msgstr "使用 `routewise`、`nimbus` 或 `hybrid_composition: true` 的模型。卸载功能只适用于共享的 Fixed 路由器。即使 Nimbus 的云端使用 Fixed，也无法设置卸载路由。切换到 RouteWise 或 Nimbus 前，请先清除卸载路由。如果在编辑卸载路由期间路由配置发生变化，接口会返回 `409`。请重新加载模型后再试。"
 
 #: ../operator/routing.md:263
 msgid "Engine waits"
@@ -1134,6 +1129,10 @@ msgstr "Nimbus 准入"
 msgid "With `router: nimbus`, the gateway requests a lease over a Unix socket. If Nimbus grants the lease, the gateway streams directly from SGLang. On a decline, it sends the request to the cloud pool. Chat Completions can also fall back on a local failure before output starts. Messages only switches pools on a decline."
 msgstr "使用 `router: nimbus` 时，网关通过 Unix 套接字申请租约。Nimbus 授予租约后，网关直接从 SGLang 读取响应流。若 Nimbus 拒单，网关将请求交给云端池。Chat Completions 在本地开始输出前发生故障时也可以回退。Messages 仅在准入进程拒单时切换到云端池。"
 
+#: ../operator/routing.md:401
+msgid "To add a local engine without a gateway restart, follow [Managing Nimbus in Admin](#managing-nimbus-in-admin). The example below uses a static catalog entry and an external socket."
+msgstr "如需在网关运行期间添加本地引擎，请参阅[在管理后台管理 Nimbus](#managing-nimbus-in-admin)。以下示例使用静态模型目录和外部套接字。"
+
 #: ../operator/routing.md:431
 msgid "Run Nimbus 0.3.0 on the gateway host with `--engine sglang`, `--engine-url http://127.0.0.1:30000`, the engine's `--profile` and `--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to the same socket, including old and new instances during a rolling update. Only one Nimbus process can manage a given engine's queue."
 msgstr "在网关主机上运行 Nimbus 0.3.0，指定 `--engine sglang`、`--engine-url http://127.0.0.1:30000`、引擎对应的 `--profile` 和 `--lease-socket /run/nimbus/lease.sock`。所有网关工作进程都要能访问同一个套接字，包括滚动更新期间的新旧实例。每台引擎的队列只能由一个 Nimbus 进程管理。"
@@ -1287,6 +1286,98 @@ msgstr "该路由不接受的非文本 `response_format`。"
 #: ../operator/routing.md:496
 msgid "JSON `response_format` requests (`json_object`, or `json_schema` with a `name` and `schema`) can use a route with `admission_json_formats: true`, which needs the model's `supports_structured_output`. Enable it only after SGLang can enforce the format and Nimbus reports `json_formats: true` at `/router/state`. See the [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)."
 msgstr "JSON `response_format` 请求（`json_object` 或带 `name` 和 `schema` 的 `json_schema`）可以使用设置了 `admission_json_formats: true` 的路由，这要求模型启用 `supports_structured_output`。请确认 SGLang 能约束输出格式，且 Nimbus 的 `/router/state` 报告 `json_formats: true` 后再启用。详见 [Nimbus 准入设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md)。"
+
+#: ../operator/routing.md:512
+msgid "Managing Nimbus in Admin"
+msgstr "在管理台托管 Nimbus"
+
+#: ../operator/routing.md:515
+msgid "Use **Admin → Routing → Routes** to configure Nimbus for a model. The optional `nimbus-manager` service runs one Nimbus process per SGLang engine and keeps it running across gateway rollouts. If you run Nimbus yourself, skip to **Connect an engine** and use an external socket."
+msgstr "在 **Admin → Routing → Routes** 中为模型配置 Nimbus。可选的 `nimbus-manager` 服务为每台 SGLang 引擎托管一个 Nimbus 进程，网关滚动升级期间进程会继续运行。若自行运行 Nimbus，可直接跳至**接入引擎**，使用外部套接字。"
+
+#: ../operator/routing.md:519
+msgid "**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR` (default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances. Move any external socket using that layout and update its catalog entry first."
+msgstr "**升级前**请检查套接字路径。`NIMBUS_RUNTIME_DIR`（默认为 `/run/nimbus`）下的 `<id>/lease.sock` 专供托管实例使用。若已有外部套接字使用这种路径，请先迁移套接字并更新对应的模型目录条目。"
+
+#: ../operator/routing.md:524
+msgid "Run the manager and workers on one host with the same UID and local runtime directory. During a rolling upgrade, workers that predate the live Nimbus settings use the model's cloud pool only for routes added here. Workers with the new settings check leases and share the file locks used for draining. Wait until all workers have upgraded and applied the policy before relying on its cloud input limit."
+msgstr "请将管理服务和所有工作进程部署在同一台主机上，使用相同的 UID 和本地运行目录。滚动升级期间，对于在此添加的路由，尚不支持实时 Nimbus 配置的旧工作进程只会使用模型的云端池。新工作进程会检查租约，并共享排空请求所用的文件锁。只有所有工作进程均完成升级并应用该策略后，才能确保云端输入上限在所有进程上生效。"
+
+#: ../operator/routing.md:527
+msgid "Start the manager"
+msgstr "启动管理服务"
+
+#: ../operator/routing.md:529
+msgid "With Docker Compose, recreate existing backend containers during the upgrade to mount `nimbus_run` read-only. For rollouts across Compose projects, set `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single manager from the repository root."
+msgstr "使用 Docker Compose 时，请在升级时重建现有后端容器，以只读方式挂载 `nimbus_run`。如果滚动升级涉及两个 Compose 项目，请在两份 `.env` 中为 `NIMBUS_RUN_VOLUME` 设置相同的卷名。在仓库根目录运行以下命令，只启动一个管理服务实例。"
+
+#: ../operator/routing.md:539
+msgid "With systemd, run these commands from `/srv/hybridInference`. The supplied unit runs as `hybridinference` and creates `/run/nimbus`."
+msgstr "使用 systemd 时，在 `/srv/hybridInference` 下运行以下命令。随仓库提供的服务单元以 `hybridinference` 用户运行，并创建 `/run/nimbus`。"
+
+#: ../operator/routing.md:550
+msgid "Connect an engine"
+msgstr "接入引擎"
+
+#: ../operator/routing.md:555
+msgid "In **Admin → Routing → Routes**, select a model with a working cloud route. Clear any [queue-wait offload](#queue-wait-offload) setting. Choose **Nimbus** under **Routing policy**. In **Local**, click **Add local engine**."
+msgstr "在 **Admin → Routing → Routes** 中选择已有可用云端路由的模型。若设置过[排队超时分流](#queue-wait-offload)，请先清除该设置。将 **Routing policy** 设为 **Nimbus**，在 **Local** 区域点击 **Add local engine**。"
+
+#: ../operator/routing.md:558
+msgid "Enter the **SGLang Engine URL** as an HTTP or HTTPS origin, optionally ending in `/v1`. Both the gateway and manager must reach it. For SGLang on the Docker host, try `http://host.docker.internal:30000`."
+msgstr "在 **SGLang Engine URL** 中填写 HTTP 或 HTTPS 服务地址，末尾可带 `/v1`。网关和管理服务都必须能访问此地址。如果 SGLang 运行在 Docker 宿主机上，可尝试 `http://host.docker.internal:30000`。"
+
+#: ../operator/routing.md:561
+msgid "Choose **Managed process** to upload a profile calibrated for this model, hardware and engine configuration. Set the policy and optional SLO overrides. For **External socket**, enter the absolute path of the lease socket for this exact engine."
+msgstr "选择 **Managed process** 后，上传针对该模型、硬件和引擎配置标定的 Profile，选择策略，按需覆盖 SLO。若选择 **External socket**，请填写管理这台引擎的租约套接字绝对路径。"
+
+#: ../operator/routing.md:565
+msgid "Set **Provider model ID** to the name SGLang serves. If needed, enter the stored **API key ID**. The gateway uses these for generation. Nimbus uses the profile's `name` for its tokenizer and probes SGLang independently. Ensure its probes can reach the engine without the gateway's key."
+msgstr "在 **Provider model ID** 中填写 SGLang 对外提供的模型名。需要鉴权时，在 **API key ID** 中填写已存储的密钥 ID。网关用这两项配置发起生成请求。Nimbus 使用 Profile 的 `name` 加载分词器，并独立探测 SGLang。请确保探测请求在没有网关密钥的情况下也能访问引擎。"
+
+#: ../operator/routing.md:569
+msgid "Click **Add engine** and confirm the destination. Saving creates the local route and any managed instance together. Each model supports at most one local Nimbus engine. Turn on **Enabled** and wait for **Running**."
+msgstr "点击 **Add engine** 并确认目标地址。保存时会一并创建本地路由和对应的托管实例。每个模型最多支持绑定一个本地 Nimbus 引擎。请开启 **Enabled**，等待状态变为 **Running**。"
+
+#: ../operator/routing.md:572
+msgid "In **Remote**, choose **Fixed** or **RouteWise**. Enter both cloud TTFT estimates in milliseconds, the fixed delay and the delay per input token. The example values are placeholders. Set a maximum cloud input length if needed, then save the routing policy. Workers pick up the change without a backend restart."
+msgstr "在 **Remote** 中选择 **Fixed** 或 **RouteWise**。填写云端首 token 延迟（TTFT）的两项估计值，即固定延迟和每个输入 token 带来的延迟，均以毫秒为单位。表单示例值仅为占位提示。按需设置云端输入长度上限，再保存路由策略。工作进程会自动应用更改，无需重启后端。"
+
+#: ../operator/routing.md:578
+msgid "For a managed process, use a Hugging Face model ID in the profile's `name`. Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events default to port `5557` on the engine host. To override it, enter `tcp://host:port`. With `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter the KV endpoint explicitly and use public addresses for both connections."
+msgstr "托管进程使用的 Profile 应在 `name` 中填写 Hugging Face 模型 ID。若分词器需要授权，请将 `HF_TOKEN` 存为网关密钥设置。KV 事件默认使用引擎主机的 `5557` 端口。若需修改，请填写 `tcp://host:port`。当 `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0` 时，必须显式填写 KV 端点，两个连接都必须使用公网地址。"
+
+#: ../operator/routing.md:584
+msgid "Only one managed process can own an engine URL. Drain and stop any external Nimbus for the same engine first. To move to another host, turn off **Enabled**, wait for **Stopped**, remove the old engine, and add the new engine with its own profile. A bound engine's URL is fixed, including during backup restores."
+msgstr "每个引擎地址只能由一个托管进程管理。若该引擎已有外部 Nimbus，请先将其排空并停止。要更换主机，请先关闭 **Enabled**，等待状态变为 **Stopped** 后移除旧引擎，再添加带对应 Profile 的新引擎。已绑定的引擎地址不可修改，恢复备份时也遵循这项限制。"
+
+#: ../operator/routing.md:590
+msgid "The **Enabled** switch starts or drains and stops a managed process (or toggles an external socket route). Switching the routing policy back to **Fixed** or **RouteWise** leaves the local route inactive while keeping a warm managed process running. External processes remain under your control."
+msgstr "**Enabled** 开关用于启动或排空并停止托管进程（对外部套接字则是启用或停用该路由）。将路由策略切回 **Fixed** 或 **RouteWise** 会使本地路由暂停接收流量，同时保留已预热的托管进程继续运行。外部进程仍由你自行管理。"
+
+#: ../operator/routing.md:596
+msgid "Stop or restart an instance"
+msgstr "停止或重启实例"
+
+#: ../operator/routing.md:598
+msgid "The engine card refreshes every five seconds for managed processes and surfaces warnings only when ZMQ KV events disconnect, SGLang load polling fails, or reported engine load diverges."
+msgstr "托管进程的引擎卡片每五秒刷新一次，仅在 ZMQ KV 事件断连、SGLang 负载轮询失败或上报的引擎负载持续偏离时显示告警提示。"
+
+#: ../operator/routing.md:602
+msgid "Turning off **Enabled**, clicking **Restart**, or changing launch settings drains the instance and shows `Draining (N in flight)` until active streams finish. New requests can use eligible cloud routes. Requests pinned to this engine or without an eligible cloud route get a 503. The offload reason is `nimbus_draining` during a drain and `nimbus_disabled` while stopped."
+msgstr "关闭 **Enabled**、点击 **Restart** 或修改启动参数时，实例会先进入排空状态并显示 `Draining (N in flight)`，直到在途响应流结束。新请求可以转到符合条件的云端路由。锁定该引擎或没有可用云端路由的请求会收到 503。排空期间转云的原因为 `nimbus_draining`，停用后为 `nimbus_disabled`。"
+
+#: ../operator/routing.md:608
+msgid "Workers hold a shared lock from before tokenization through the end of each stream. The manager waits for an exclusive lock and an idle Nimbus router, even when the active lease count is already zero. Normal drains have no timeout. **Force Stop** and **Force Restart** can interrupt active requests. Drain instances before stopping the manager service itself."
+msgstr "工作进程在分词前取得共享锁，直至响应流结束才释放。即使当前租约数已为零，管理服务仍会等到能取得独占锁且 Nimbus 路由器空闲时才继续。正常排空没有超时限制。**Force Stop** 和 **Force Restart** 可能中断正在处理的请求。停止管理服务本身前，请先排空各实例。"
+
+#: ../operator/routing.md:614
+msgid "Before removing a local engine from an active Nimbus model, switch the routing policy to **Fixed** or **RouteWise**. Turn off **Enabled** and wait for **Stopped** before removing a managed engine. Removal also deletes the managed configuration. Removing an external socket leaves its process running."
+msgstr "从启用中的 Nimbus 模型移除本地引擎前，请先将路由策略切换到 **Fixed** 或 **RouteWise**。移除托管引擎时，先关闭 **Enabled**，等到状态变为 **Stopped** 后再移除。对应的托管配置也会一并删除。移除外部套接字不会停止对应进程。"
+
+#: ../operator/routing.md:616
+msgid "A backup must include a model binding for each managed instance. A restore that removes an instance requires the same stop confirmation. Each worker applies the model's routes and Nimbus policy together. If SGLang is disabled or its hostname cannot be resolved, the cloud input limit still applies. If the worker cannot enforce that limit, new requests for the model receive a 503 until the worker can apply the policy."
+msgstr "备份中每个托管实例都必须有绑定的模型。恢复备份时若需移除实例，也要先确认该实例已停止。每个工作进程会同时应用模型的路由和 Nimbus 策略。即使 SGLang 被禁用或其主机名无法解析，云端输入上限仍然有效。如果工作进程无法执行此限制，该模型的新请求将收到 503，直到策略成功应用。"
 
 #: ../operator/routing.md:468
 msgid "Reserving upstream keys for a tier"
@@ -1694,6 +1785,30 @@ msgstr ""
 msgid "Switch a model's router."
 msgstr "切换模型的 router。"
 
+#: ../operator/routing.md:0
+msgid "`GET /admin/nimbus/instances?model_id={id}`"
+msgstr ""
+
+#: ../operator/routing.md:0
+msgid "Read a model's Nimbus settings, current strategy, managed process status, epoch and revision."
+msgstr "读取模型的 Nimbus 设置、当前策略、托管进程状态、配置时期（epoch）和修订号（revision）。"
+
+#: ../operator/routing.md:0
+msgid "`PUT /admin/nimbus/model?model_id={id}`"
+msgstr ""
+
+#: ../operator/routing.md:0
+msgid "Save local engines and the remote policy together. Supply the epoch, revision and strategy you read as `expected_epoch`, `expected_revision` and `expected_strategy`."
+msgstr "同时保存本地引擎和云端策略。将读取的 epoch、revision 和当前策略分别填入 `expected_epoch`、`expected_revision` 和 `expected_strategy`。"
+
+#: ../operator/routing.md:0
+msgid "`POST /admin/nimbus/instances/{id}/start`"
+msgstr ""
+
+#: ../operator/routing.md:0
+msgid "Start a managed process. Use `/stop` or `/restart` for the other actions."
+msgstr "启动托管进程。停止或重启时，将路径末尾改为 `/stop` 或 `/restart`。"
+
 #: ../operator/routing.md
 msgid "`GET /admin/routing/offload-routes`"
 msgstr ""
@@ -1754,16 +1869,13 @@ msgstr ""
 msgid "Checks and confirmations on route changes"
 msgstr "修改路由时的测试与确认"
 
-#: ../operator/routing.md:640
-msgid ""
-"Each `POST` or `PUT` that changes a route has a `...-verifications` twin "
-"that tests the upstream without saving, and a save runs the same test "
-"first. Each test, failed or not, is audited as "
-"`routing.provider_routes.verify`."
-msgstr ""
-"每个修改路由的 `POST` 或 `PUT` 都有一个 `...-verifications` "
-"孪生端点，只测试上游而不保存；保存时也会先运行同样的测试。每次测试，无论失败与否，都会作为 "
-"`routing.provider_routes.verify` 记入审计日志。"
+#: ../operator/routing.md:796
+msgid "The strategy and Nimbus model endpoints check the same committed routes, weights and exclusions. When switching to RouteWise, unequal positive weights in its candidate pool return `422`. For Nimbus this check covers only the cloud pool. If another edit changes the model or shared provider configuration during validation, the save returns `409`. Reload the model and review the changes before saving again."
+msgstr "策略和 Nimbus 模型两个接口都按数据库中已提交的路由、权重和禁用状态进行校验。切换到 RouteWise 时，如果候选池中各路由的正权重不一致，接口会返回 `422`。Nimbus 只检查云端候选池。如果校验期间有其他人修改了该模型或共享的服务商配置，保存会返回 `409`。请重新加载模型，核对变更后再保存。"
+
+#: ../operator/routing.md:794
+msgid "Provider route edits have a `...-verifications` endpoint that tests the upstream without saving. A save runs the same test first. Each test, failed or not, is audited as `routing.provider_routes.verify`."
+msgstr "编辑服务商路由时，可通过 `...-verifications` 端点测试上游，无需保存。保存时系统也会先做同样的测试。无论测试成败，系统都会记录 `routing.provider_routes.verify` 审计事件。"
 
 #: ../operator/routing.md:644
 msgid ""

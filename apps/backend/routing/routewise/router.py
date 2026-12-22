@@ -1833,6 +1833,11 @@ class RouteWiseRouter:
         modality_refused: set[str] | None = None,
     ) -> list[FeasibleProviderCandidate]:
         model_id = self.canonical_model_id(model_id)
+        # Our cached candidates can predate a newly committed policy. Check
+        # the live table before using them, even when a rebuild failed.
+        check = getattr(self.route_table, "check_dispatch_allowed", None)
+        if check is not None:
+            check(model_id)
         entries = self.route_candidates.get(model_id)
         if entries is None:
             raise ValueError(f"RouteWiseRouter has no route for model '{model_id}'")

@@ -578,6 +578,11 @@ def configured_value(key: str, default: str | None = None) -> str | None:
     return value if value is not None else default
 
 
+async def transaction_document(transaction: AppConfigStore, key: str) -> str:
+    """Resolve a document inside a write transaction, including an environment seed."""
+    return _resolve(await transaction.fetch_all(), key, _document_entry(key)) or ""
+
+
 def _configured(key: str) -> str:
     """Return the value currently configured for *key*, or ""."""
     return _in_force_raw(key, _STATE.entries.get(key))[0] or ""
@@ -2050,6 +2055,25 @@ async def _transact(
     raise AssertionError("unreachable")
 
 
+async def _validate_managed_targets(
+    transaction: AppConfigStore,
+    target: Mapping[str, ConfigRow],
+    changed: Iterable[str],
+    updated_by: str,
+) -> None:
+    # A catalog destination may be a whole-value ${SETTING} reference. Check
+    # the proposed snapshot even when only the referenced URL has changed.
+    raw = _resolve(target, "MODEL_CATALOG", _document_entry("MODEL_CATALOG")) or ""
+    if not any(key == "MODEL_CATALOG" or "${" + key + "}" in raw for key in changed):
+        return
+    from serving.config.nimbus_catalog import validate_catalog_write
+
+    try:
+        await validate_catalog_write(transaction, raw, updated_by=updated_by, target=target)
+    except ValueError as exc:
+        raise ConfigUpdateError(422, str(exc)) from exc
+
+
 async def update(
     values: Mapping[str, Any],
     new_secrets: Mapping[str, bool] | None = None,
@@ -2145,10 +2169,12 @@ async def update(
                 )
             flagged.append(key)
             changes.append(ConfigChange(key, True, marked_secret=True, flag_only=True))
-        damage = _damage(rows, {**rows, **{row.key: row for row in pending}}, list(values))
+        target = {**rows, **{row.key: row for row in pending}}
+        damage = _damage(rows, target, list(values))
         if damage is not None:
             raise ConfigUpdateError(400, damage.saving())
         if pending:
+            await _validate_managed_targets(transaction, target, values, updated_by)
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
@@ -2220,6 +2246,7 @@ async def delete(
             if damage is not None:
                 raise ConfigUpdateError(409, damage.resetting())
             new_raw = _resolve(remaining, key, entry)
+            await _validate_managed_targets(transaction, remaining, [key], updated_by)
             # As for update: neither a secret row's value nor a document its
             # validator refuses (the stored one, or the environment's that the
             # reset puts back) reaches the audit log.

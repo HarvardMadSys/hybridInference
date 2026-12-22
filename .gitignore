@@ -30,6 +30,7 @@ docs/gettext/
 # Environments
 .env
 .venv
+.venv-nimbus
 env/
 venv/
 

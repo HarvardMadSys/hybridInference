@@ -33,6 +33,25 @@ function OtherPage() {
 describe('the Routing layout', () => {
   afterEach(cleanup);
 
+  it('keeps Nimbus on Routes without a separate tab', () => {
+    pathname = '/dashboard/admin/routing/performance';
+    render(
+      <RoutingLayout>
+        <OtherPage />
+      </RoutingLayout>,
+    );
+    const links = screen.getAllByRole('link');
+    expect(links.map((link) => link.textContent)).toEqual([
+      'Routes',
+      'Models',
+      'Providers',
+      'Performance',
+    ]);
+    expect(links[3]).toHaveAttribute('aria-current', 'page');
+    expect(links[3]).toHaveAttribute('href', pathname);
+    pathname = '/dashboard/admin/routing/providers';
+  });
+
   it('keeps the provider Keys shows while its pages come and go', () => {
     const { rerender } = render(
       <RoutingLayout>

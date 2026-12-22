@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from serving.audit import AuditActor, AuditTarget
+from serving.config import app_config, nimbus_routes
 from serving.schemas_admin import (
     ListAllRouteWeightsResponse,
     ListRouteWeightsResponse,
@@ -22,6 +23,9 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin import provider_routes
+from serving.servers.routers.admin._common import nimbus_engine, raw_route_entries
+from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
 )
@@ -45,35 +49,53 @@ def _is_canonical_model(model_id: str, route) -> bool:
 
 
 def _raw_route_entries(route) -> list[tuple[object, float, str]]:
-    raw_adapters = getattr(route, "raw_adapters", None)
-    if raw_adapters:
-        return raw_adapters
-    return [
-        (adapter, float(weight), endpoint_id_for_adapter(adapter))
-        for adapter, weight in route.adapters
-    ]
+    # Local engines have their own weights. Counting one here could let
+    # the generic editor zero the last cloud route on a Nimbus model.
+    return [entry for entry in raw_route_entries(route) if not nimbus_engine(entry[0])]
 
 
-def _zeroing_refusal(route, effective: dict[str, float], endpoint_id: str) -> str | None:
-    """Why weights *effective*, written to *endpoint_id*, leave the model nothing to serve.
+def _zeroing_refusal(
+    router, model_id: str, endpoint_id: str, overrides: dict[str, float], strategy: str
+) -> str | None:
+    """Check the remaining routes when this endpoint's weight becomes zero.
 
-    A lab route (``routing.endpoints.is_lab_route``) serves batch work only, so
-    its weight serves no interactive request. A write to an interactive route
-    is checked against the interactive routes alone: counting a lab route
-    would let it zero the model's last one. A write to a lab route is checked
-    against every route, so a model whose routes are all lab routes keeps one.
-    None when the write leaves the model a route with weight above 0.
+    The router excludes disabled providers and disabled or removed routes
+    even if their configured weights are positive. Batch-only lab routes
+    cannot keep an interactive pool alive.
     """
-    lab_ids = {
-        adapter_endpoint_id
-        for adapter, _raw_weight, adapter_endpoint_id in _raw_route_entries(route)
-        if is_lab_route(adapter)
+    route = router.routes[model_id]
+    entries = _raw_route_entries(route)
+    remaining = {
+        key
+        for adapter, raw_weight, key in entries
+        if key != endpoint_id
+        and overrides.get(key, raw_weight) > 0
+        and not router.route_admin_exclusion(model_id, adapter)
     }
-    if endpoint_id in lab_ids or not lab_ids:
-        if sum(effective.values()) <= 0:
-            return "cannot zero all routes for model"
+    lab_ids = {key for adapter, _, key in entries if is_lab_route(adapter)}
+    if strategy == "nimbus" and endpoint_id not in lab_ids:
+        admitted_ids = {
+            key
+            for adapter, _, key in entries
+            if getattr(adapter.config, "admission", None) == "nimbus"
+        }
+        interactive = remaining - lab_ids
+        if endpoint_id not in admitted_ids:
+            if not interactive - admitted_ids:
+                return "cannot zero all cloud routes for Nimbus model"
+        elif not interactive & admitted_ids and not any(
+            (eng := nimbus_engine(adapter))
+            and not eng["disabled"]
+            and eng["weight"] > 0
+            and not router.route_admin_exclusion(model_id, adapter)
+            for adapter, _, _ in raw_route_entries(route)
+        ):
+            return "cannot zero all local Nimbus routes for model"
         return None
-    if sum(weight for key, weight in effective.items() if key not in lab_ids) <= 0:
+    if endpoint_id in lab_ids or not lab_ids:
+        if not remaining:
+            return "cannot zero all routes for model"
+    elif not remaining - lab_ids:
         return "cannot zero all interactive routes for model: its lab routes serve batch work only"
     return None
 
@@ -231,50 +253,9 @@ async def set_route_weight(
     if payload.weight < 0:
         raise HTTPException(status_code=400, detail="weight must be >= 0")
 
-    model_id, _endpoint_id, _route = _split_model_endpoint_path(services, model_endpoint_path)
-    async with model_router_transition_lock(services, model_id):
-        model_id, endpoint_id, route = _split_model_endpoint_path(services, model_endpoint_path)
-        adapter, yaml_weight, endpoint_id = _entry_for_endpoint(route, endpoint_id)
-        overrides = await _overrides_for_model(op_store, model_id)
-        effective = {
-            adapter_endpoint_id: float(overrides.get(adapter_endpoint_id, raw_weight))
-            for _, raw_weight, adapter_endpoint_id in _raw_route_entries(route)
-        }
-        old_override = overrides.get(endpoint_id)
-        effective[endpoint_id] = float(payload.weight)
-        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
-            raise HTTPException(status_code=400, detail=refusal)
-
-        try:
-            await op_store.upsert_weight_override(
-                model_id, endpoint_id, float(payload.weight), admin_id
-            )
-        except BaseException:
-            # The write may have committed before the transport failed. Drop
-            # the whole synchronous snapshot instead of routing on stale data.
-            _clear_weight_override_model_snapshot(services, model_id)
-            raise
-        _set_weight_override_snapshot(services, model_id, endpoint_id, float(payload.weight))
-        _rebuild_routewise_routers(services)
-        await log_admin_action(
-            op_store,
-            action="routing.weights.update",
-            actor=actor,
-            target=AuditTarget.model(model_id),
-            details={
-                "model_id": model_id,
-                "endpoint_id": endpoint_id,
-                "old_override_weight": old_override,
-                "new_override_weight": float(payload.weight),
-            },
-        )
-        return _route_row(
-            model_id,
-            _strategy_for_model(services, model_id),
-            adapter,
-            yaml_weight,
-            float(payload.weight),
-        )
+    return await _change_route_weight(
+        services, op_store, actor, model_endpoint_path, float(payload.weight), admin_id
+    )
 
 
 @router.delete("/routing/weights/{model_endpoint_path:path}", response_model=RouteWeightItem)
@@ -288,42 +269,85 @@ async def clear_route_weight(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
 
-    model_id, _endpoint_id, _route = _split_model_endpoint_path(services, model_endpoint_path)
+    return await _change_route_weight(services, op_store, actor, model_endpoint_path, None)
+
+
+async def _change_route_weight(
+    services,
+    op_store,
+    actor: AuditActor,
+    model_endpoint_path: str,
+    weight: float | None,
+    admin_id: str | None = None,
+) -> RouteWeightItem:
+    """Validate either edit against one route snapshot and fence it through commit."""
+    model_id, endpoint_id, _ = _split_model_endpoint_path(services, model_endpoint_path)
     async with model_router_transition_lock(services, model_id):
-        model_id, endpoint_id, route = _split_model_endpoint_path(services, model_endpoint_path)
+        store = app_config.attached_store()
+        if store is None and services.routing_sync is not None:
+            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
+        snapshot = None
+        if store is None:
+            view = services
+            route = _validate_canonical_route(services, model_id)
+            strategy = _strategy_for_model(services, model_id)
+            overrides = await _overrides_for_model(op_store, model_id)
+        else:
+            snapshot = await StrategySnapshot.read(store, op_store, model_id)
+            view, _ = await provider_routes._strategy_view(services, op_store, snapshot)
+            route = view.router.routes[model_id]
+            strategy = provider_routes.committed_model_strategy(
+                services,
+                model_id,
+                nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+                snapshot.settings.get(provider_routes._model_strategy_setting_key(model_id)),
+            )
+            overrides = snapshot.weights.get_snapshot_for_model(model_id)
         adapter, yaml_weight, endpoint_id = _entry_for_endpoint(route, endpoint_id)
-        overrides = await _overrides_for_model(op_store, model_id)
         old_override = overrides.get(endpoint_id)
-        effective = {
-            adapter_endpoint_id: float(overrides.get(adapter_endpoint_id, raw_weight))
-            for _, raw_weight, adapter_endpoint_id in _raw_route_entries(route)
-        }
-        effective[endpoint_id] = float(yaml_weight)
-        if (refusal := _zeroing_refusal(route, effective, endpoint_id)) is not None:
-            raise HTTPException(status_code=400, detail=refusal)
+        if (weight if weight is not None else yaml_weight) == 0:
+            refusal = _zeroing_refusal(view.router, model_id, endpoint_id, overrides, strategy)
+            if refusal:
+                raise HTTPException(status_code=400, detail=refusal)
+
+        async def write(bound):
+            if weight is None:
+                await bound.delete_weight_override(model_id, endpoint_id)
+            else:
+                await bound.upsert_weight_override(model_id, endpoint_id, weight, admin_id)
 
         try:
-            await op_store.delete_weight_override(model_id, endpoint_id)
+            if snapshot is None:
+                await write(op_store)
+            else:
+                async with store.transaction() as tx, tx.connection() as conn:
+                    await snapshot.lock_for_write(conn)
+                    await write(op_store.on_connection(conn))
+        except HTTPException:
+            # A revision conflict refused the edit before any write.
+            raise
         except BaseException:
+            # The write may have committed before the transport failed. Drop
+            # the whole synchronous snapshot instead of routing on stale data.
             _clear_weight_override_model_snapshot(services, model_id)
             raise
-        _clear_weight_override_snapshot(services, model_id, endpoint_id)
+
+        details = {
+            "model_id": model_id,
+            "endpoint_id": endpoint_id,
+            "old_override_weight": old_override,
+        }
+        if weight is None:
+            _clear_weight_override_snapshot(services, model_id, endpoint_id)
+        else:
+            _set_weight_override_snapshot(services, model_id, endpoint_id, weight)
+            details["new_override_weight"] = weight
         _rebuild_routewise_routers(services)
         await log_admin_action(
             op_store,
-            action="routing.weights.clear",
+            action="routing.weights.clear" if weight is None else "routing.weights.update",
             actor=actor,
             target=AuditTarget.model(model_id),
-            details={
-                "model_id": model_id,
-                "endpoint_id": endpoint_id,
-                "old_override_weight": old_override,
-            },
+            details=details,
         )
-        return _route_row(
-            model_id,
-            _strategy_for_model(services, model_id),
-            adapter,
-            yaml_weight,
-            None,
-        )
+        return _route_row(model_id, strategy, adapter, yaml_weight, weight)

@@ -167,7 +167,7 @@ and availability apply on top of it without editing it.
 
 | Part | What you do there |
 |---|---|
-| **Routes** | Create models, verify routes, edit targets and capabilities, adjust weights, disable or remove routes |
+| **Routes** | Create models, verify routes, edit targets and capabilities, adjust weights, disable or remove routes, [manage Nimbus](routing.md#managing-nimbus-in-admin) |
 | **Models** | Edit the catalog and its overrides: required role, and whether the model counts toward the per-user concurrency limit |
 | **Providers** | Set up providers |
 | **Performance** | Latency, errors, cache hits and throughput per model and provider |

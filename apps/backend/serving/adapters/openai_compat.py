@@ -1361,13 +1361,13 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
                 return
             except aiohttp.ClientResponseError as e:
-                # Status error — raised by the client before any response body
-                # byte is read, so re-issuing the request on another key is safe.
+                # A single-use Nimbus grant cannot rotate after a POST. Tell
+                # the pool to cool down a failed key for the next grant instead.
                 slot.release(status_code=e.status)
-                outcome = self._key_pool.release(lease, status_code=e.status, tried=tried)
+                outcome = self._key_pool.release(
+                    lease, status_code=e.status, tried=() if grant is not None else tried
+                )
                 if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
-                    # Nothing to rotate to: request-scoped error, or a transient
-                    # error on the last usable key — propagate.
                     raise
                 # Rotated off this key (muted only if it was the last one this
                 # caller could have used); open on the next.
