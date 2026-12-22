@@ -626,6 +626,8 @@ class OpenAICompatAdapter(BaseAdapter):
     #: ``_apply_supported_passthrough_params`` forwards it, translated on a
     #: route with a ``reasoning_effort_map``.
     forwards_reasoning_effort = True
+    #: ``_apply_supported_passthrough_params`` forwards it.
+    forwards_logprob_token_ids = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -799,7 +801,9 @@ class OpenAICompatAdapter(BaseAdapter):
             "presence_penalty",
             # Self-hosted vLLM/sglang return them; most hosted APIs do not, so
             # only models whose supported_params declare them send them.
-            # logprob_token_ids is vLLM's alone.
+            # logprob_token_ids is vLLM's alone, and a chat request that
+            # carries it never reaches a route that would drop it here
+            # (serving.adapters.base.logprob_token_ids_refusal).
             "logprobs",
             "top_logprobs",
             "logprob_token_ids",

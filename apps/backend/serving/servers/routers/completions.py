@@ -23,8 +23,10 @@ from routing.routers import (
     ProviderPinError,
     TargetUnavailableError,
     UnsupportedInputModalityError,
+    adapter_in_endpoint_scope,
 )
 from routing.telemetry import is_uncharged_failure
+from serving.adapters.base import logprob_token_ids_refusal
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import (
@@ -1582,6 +1584,50 @@ async def execute_chat(
                 status_code=503, detail=batch_route_paused_message(model)
             ) from BatchRoutesPaused(model)
         raise HTTPException(status_code=400, detail=batch_route_refusal(model))
+
+    # Pre-flight: refuse ``logprob_token_ids`` a route could drop, before routing
+    # and before a stream commits its 200. A route that does not take the field
+    # drops it and answers with ordinary logprobs, which a client cannot tell
+    # from the ones it asked for. No router narrows its candidates by the field,
+    # so every route that may serve the request must take it: the item's batch
+    # range for a batch item, and every route but the lab routes otherwise.
+    # Weight, circuit and admin state do not narrow it: they change by the
+    # minute, as for the batch range. An empty list asks for nothing, as the
+    # schema reads it, so dropping one loses nothing and it is not refused.
+    if payload.logprob_token_ids and route_config is not None:
+        logprob_refusal = logprob_token_ids_refusal(
+            model,
+            (
+                adapter
+                for adapter, _ in route_config.adapters
+                if (
+                    adapter_in_endpoint_scope(adapter, batch_scope)
+                    if ctx.batch is not None
+                    else not is_lab_route(adapter)
+                )
+            ),
+        )
+        if logprob_refusal is not None:
+            if log_store and not suppress_synthetic_logging:
+                completions_logger.schedule_log(
+                    request_id,
+                    {
+                        "request_id": request_id,
+                        "model_id": model,
+                        "provider": "router",
+                        "prompt": messages,
+                        "response": None,
+                        "usage": None,
+                        "latency_ms": int((time.time() - start_time) * 1000),
+                        "status_code": 400,
+                        "error": logprob_refusal,
+                        "params": early_params,
+                        "metadata": metadata,
+                        "pricing": None,
+                        "request_payload": body,
+                    },
+                )
+            raise HTTPException(status_code=400, detail=logprob_refusal)
 
     # Per-model routing strategy via ModelRouterRegistry. Pinned requests still
     # bypass RouteWise, but both selected routers now share one execution call
