@@ -1031,3 +1031,61 @@ async def test_messages_nimbus_fixed_cancel(monkeypatch, sent, fallback, timeout
     assert op.increment_user_cost.await_args.args[1] == pytest.approx(
         row["usage"]["prompt_tokens"] * 2 / 1_000_000
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_routed_dispatcher_reports_a_stop_sequence_hit(stream: bool) -> None:
+    """The routed path hands the translator the caller's stop sequences (issue #876 P6)."""
+    representative, _calls = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:one",
+        pin=None,
+        prompt_price="0",
+        completion_price="0",
+        served_subprovider="One",
+        upstream_cost=0.0,
+        reply_text="unused",
+    )
+
+    class _Router:
+        async def chat_completion(self, model: str, messages: Any, **params: Any) -> dict:
+            assert params["stop"] == ["END"]
+            message = {"role": "assistant", "content": "hi"}
+            return {
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                "_matched_stop": "END",
+            }
+
+        async def stream_chat_completion(self, model: str, messages: Any, **params: Any) -> Any:
+            assert params["stop"] == ["END"]
+            final = {
+                "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
+                "_matched_stop": "END",
+            }
+            yield f"data: {json.dumps(final)}\n\n"
+
+    dispatcher = anthropic_messages._RoutedMessagesDispatcher(
+        router=_Router(),  # type: ignore[arg-type]
+        canonical=MODEL,
+        representative_adapter=representative,
+        modalities=frozenset(),
+    )
+    body = {
+        "model": MODEL,
+        "max_tokens": 16,
+        "stop_sequences": ["END"],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    if stream:
+        raw = b"".join([c async for c in dispatcher.stream_messages(body, request_id="r1")])
+        events = [
+            json.loads(line[len(b"data: ") :])
+            for line in raw.split(b"\n")
+            if line.startswith(b"data: ")
+        ]
+        [out] = [event["delta"] for event in events if event["type"] == "message_delta"]
+    else:
+        out = await dispatcher.messages(body, request_id="r1")
+
+    assert (out["stop_reason"], out["stop_sequence"]) == ("stop_sequence", "END")

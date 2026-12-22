@@ -820,7 +820,9 @@ class _RoutedMessagesDispatcher:
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
                 usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
             raise
-        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        resp = openai_response_to_anthropic(
+            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
+        )
         if usage_sink is not None and isinstance(oai_resp, dict):
             upstream_usage = oai_resp.get("usage")
             if isinstance(upstream_usage, dict) and upstream_usage:
@@ -853,7 +855,9 @@ class _RoutedMessagesDispatcher:
         if usage_sink is not None:
             usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
         translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""), input_tokens_estimate=input_estimate
+            model=body.get("model", ""),
+            input_tokens_estimate=input_estimate,
+            stop_sequences=body.get("stop_sequences"),
         )
         upstream = self.router.stream_chat_completion(self.canonical, oai_messages, **oai_params)
         async with contextlib.aclosing(upstream) as upstream_iter:
@@ -1422,8 +1426,9 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 # `supported_params` lists it (openai_compat). What was missing is the
 # translation and, more importantly, the domain check: the accepted values are
 # per-model (glm-5.3 takes low/high/max and has no medium), so a value this
-# model never declared is dropped here with a warning rather than sent upstream
-# to become a 400 nobody can trace back to a CLI flag.
+# model never declared is dropped here, and logged, rather than sent upstream
+# to become a 400 nobody can trace back to a CLI flag. The line is INFO: the
+# drop is the documented outcome, and a client can repeat it on every request.
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
@@ -1478,14 +1483,14 @@ def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> N
         body["reasoning_effort"] = effort
         return
     if not contract.forwards:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} does not support reasoning_effort"
         )
         return
     declared = contract.levels or ()
     if effort not in declared:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} declares {sorted(declared)}"
         )
