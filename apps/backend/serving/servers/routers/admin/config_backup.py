@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,7 @@ from serving.auth.signup_policy import (
     invalidate_allowlist_cache,
     invalidate_signup_policy_cache,
 )
-from serving.config import app_config
+from serving.config import app_config, nimbus_catalog, nimbus_instances, nimbus_routes
 from serving.config.experiments import (
     EXPERIMENT_SETTING_PREFIX,
     EXPERIMENT_SETTINGS_KEYS,
@@ -71,6 +72,10 @@ from serving.audit import AuditActor, AuditTarget
 from serving.config.settings import VALID_ROLES
 from serving.observability import alert_mutes
 from serving.observability.alert_snooze import SNOOZE_SETTING_KEY, init_alert_snooze
+from serving.observability.alert_types import (
+    ADMIN_ACTIVITY_ALERT_TYPES,
+    ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
+)
 from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (
     ConfigBackupAppConfigRow,
@@ -105,18 +110,28 @@ from serving.servers.deps import (
 )
 from serving.servers.registry import normalize_legacy_catalog_deployment_types
 from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.routers.admin.nimbus import (
+    require_stopped as require_nimbus_stopped,
+    validate_upstreams as validate_nimbus_upstreams,
+)
 from serving.servers.routers.admin.provider_definitions import (
     PROVIDER_SLUG_RE,
     _config_managed_provider_names,
     _configured_provider_specs,
     config_route_provider_labels,
+    warn_of_custom_providers_under_reserved_names,
 )
 from serving.servers.routers.admin.provider_routes import (
     MODEL_REQUIRED_ROLE_SETTING_PREFIX,
     MODEL_ROUTER_STRATEGIES,
     MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
+    _BaseUrlNotResolved,
+    _catalog_route_destination,
     _normalize_runtime_model_capabilities,
     _normalize_runtime_model_pricing,
+    _PrivateUpstreamRefused,
+    _same_route_destination,
+    _validate_base_url,
     reconcile_live_routes_from_store,
 )
 from serving.servers.routers.admin.reauthentication import confirm_administrator
@@ -125,6 +140,7 @@ from serving.servers.routers.admin.usage_insights import (
     _SETTING_MODEL as USAGE_INSIGHTS_MODEL,
 )
 from serving.setup_state import SETUP_CODE_KEY, SETUP_MARKER_KEY
+from serving.utils.admin_upstreams import ALLOW_PRIVATE_KEY, private_upstreams_allowed
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -155,6 +171,8 @@ _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
         SNOOZE_SETTING_KEY,
         # Whether batch work goes to lab machines, and their proxies' addresses.
         LAB_MACHINES_SETTING_KEY,
+        nimbus_instances.SETTING_KEY,
+        nimbus_routes.SETTING_KEY,
         *_SECRET_SITE_SETTING_KEYS,
         *EXPERIMENT_SETTINGS_KEYS,
     }
@@ -258,6 +276,17 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         return key, None, value_type
     value = item.value
 
+    if key in {nimbus_instances.SETTING_KEY, nimbus_routes.SETTING_KEY}:
+        try:
+            document = (
+                nimbus_instances.decode_document(value)
+                if key == nimbus_instances.SETTING_KEY
+                else nimbus_routes.decode(value)
+            )
+        except ValueError as exc:
+            raise HTTPException(400, f"{key}: {exc}") from exc
+        return key, json.dumps(document, allow_nan=False), "json"
+
     if key in RUNTIME_SETTINGS_REGISTRY:
         try:
             expected_type = _validate_runtime_setting_string(key, value)
@@ -337,9 +366,20 @@ def _validate_site_setting(item: ConfigBackupSiteSetting) -> tuple[str, str | No
         if not alert_type:
             raise HTTPException(status_code=400, detail=f"invalid alert mute key: {key!r}")
         try:
-            alert_mutes.decode_mute_until(value)
+            until = alert_mutes.decode_mute_until(value)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"{key}: {exc}") from exc
+        # Held to what ``PUT /admin/alerts/mutes/{type}`` allows, with a minute
+        # for clocks that disagree: the administrator-activity alerts are muted
+        # for at most a day, and never until unmuted.
+        if alert_type in ADMIN_ACTIVITY_ALERT_TYPES and (
+            until is None or until > time.time() + ADMIN_ACTIVITY_MAX_MUTE_SECONDS + 60
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: the administrator-activity alerts are muted for at most "
+                f"{ADMIN_ACTIVITY_MAX_MUTE_SECONDS // 3600} hours, and not until unmuted",
+            )
         return key, value, alert_mutes.MUTE_VALUE_TYPE
 
     if key == SNOOZE_SETTING_KEY:
@@ -557,6 +597,7 @@ async def _build_backup(
                 adapter_kind=defn.adapter_kind,
                 default_base_url=defn.default_base_url,
                 status="disabled" if defn.status == "disabled" else "active",
+                serves_without_key=getattr(defn, "serves_without_key", None) is True,
             )
         )
     provider_definitions.sort(key=lambda item: item.provider)
@@ -981,6 +1022,188 @@ def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_ty
     )
 
 
+async def _changed_route_targets(
+    payload: ConfigBackupPayload, op_store: Any
+) -> list[tuple[str, Any]]:
+    """The routes of *payload* whose target differs from the stored row, each with its table.
+
+    A route the deployment does not have counts as changed
+    (:func:`_route_target_changed`).
+    """
+    changed: list[tuple[str, Any]] = []
+    for domain, method, routes, allow_none_deployment_type in (
+        (
+            "provider_route_candidates",
+            "list_all_provider_route_candidates",
+            payload.provider_route_candidates,
+            False,
+        ),
+        (
+            # A route override without a deployment type keeps the route's own.
+            "provider_route_configs",
+            "list_all_provider_route_configs",
+            payload.provider_route_configs,
+            True,
+        ),
+    ):
+        current_routes = {
+            (str(row["model_id"]), str(row["route_id"])): row
+            for row in await _call_store(op_store, method, default=[])
+        }
+        changed += [
+            (domain, route)
+            for route in routes
+            if _route_target_changed(
+                current_routes.get((route.model_id, route.route_id)),
+                route,
+                allow_none_deployment_type=allow_none_deployment_type,
+            )
+        ]
+    return changed
+
+
+async def _moved_routes(
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> list[tuple[str, Any]]:
+    """The routes *payload* would send somewhere they do not go now, each with its table.
+
+    Admin checks an edit's Base URL only when the route moves to another
+    provider or Base URL (``provider_routes._prepare_route_update``). A route
+    stays put when the bundle gives it the provider and Base URL of its stored
+    row, or those of its catalog route. A deleted route that the restore brings
+    back goes nowhere now, so for it only its catalog route counts.
+    """
+    deleted = {
+        (str(row["model_id"]), str(row["route_id"]))
+        for row in await _call_store(op_store, "list_all_provider_route_states", default=[])
+        if row.get("removed")
+    }
+    brought_back = deleted - {
+        (s.model_id, s.route_id) for s in payload.provider_route_states if s.removed
+    }
+    moved: list[tuple[str, Any]] = []
+    for domain, method, routes in (
+        (
+            "provider_route_candidates",
+            "list_all_provider_route_candidates",
+            payload.provider_route_candidates,
+        ),
+        (
+            "provider_route_configs",
+            "list_all_provider_route_configs",
+            payload.provider_route_configs,
+        ),
+    ):
+        stored = {
+            (str(row["model_id"]), str(row["route_id"])): row
+            for row in await _call_store(op_store, method, default=[])
+        }
+        for route in routes:
+            key = (route.model_id, route.route_id)
+            row = stored.get(key)
+            if (
+                row is not None
+                and key not in brought_back
+                and _same_route_destination(
+                    route.provider,
+                    route.base_url,
+                    str(row.get("provider") or ""),
+                    str(row.get("base_url") or ""),
+                )
+            ):
+                continue
+            catalog = (
+                _catalog_route_destination(services, route.model_id, route.route_id)
+                if domain == "provider_route_configs"
+                else None
+            )
+            if catalog is not None and _same_route_destination(
+                route.provider, route.base_url, *catalog
+            ):
+                continue
+            moved.append((domain, route))
+    return moved
+
+
+def _route_label(domain: str, route: Any) -> str:
+    return f"{domain}:{route.model_id}/{route.route_id}"
+
+
+#: A bundle's route by table, model id and route id. Its label is not enough
+#: to tell two routes apart: a model or route id may hold a "/".
+_RouteKey = tuple[str, str, str]
+
+
+def _route_key(domain: str, route: Any) -> _RouteKey:
+    return (domain, route.model_id, route.route_id)
+
+
+async def _refuse_private_route_targets(
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> frozenset[_RouteKey] | None:
+    """Refuse a restore that points a route at a private address while the switch is off.
+
+    With ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` off, Admin refuses a route
+    on a private, loopback or link-local address, and a host that does not
+    resolve, since nothing then shows it is not one. A restore is held to the
+    same rule for each route it would send somewhere new (:func:`_moved_routes`):
+    a route it adds, moves, or brings back from deletion. A route that keeps
+    its destination comes back as it is, the way every process keeps serving
+    routes saved before the switch was turned off. Every backend process builds
+    a restored row without this check, so it is made here, before anything is
+    written.
+
+    Returns:
+        The routes checked (:func:`_route_key`), for the restore transaction
+        to compare with what it would then move; None when the switch allows
+        private addresses and nothing was checked.
+
+    Raises:
+        HTTPException: 422 naming the route; nothing is restored.
+    """
+    if private_upstreams_allowed():
+        return None
+    moved = await _moved_routes(payload, op_store, services)
+    for domain, route in moved:
+        try:
+            await _validate_base_url(route.base_url)
+        except (_PrivateUpstreamRefused, _BaseUrlNotResolved) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Nothing was restored: while {ALLOW_PRIVATE_KEY}=0, a restore may not add, "
+                    f"bring back or move the route {_route_label(domain, route)} onto this "
+                    f"Base URL: {exc.detail}"
+                ),
+            ) from None
+        except HTTPException:
+            # Refused whatever the switch says: no process builds it, the
+            # same as with the switch on.
+            continue
+    return frozenset(_route_key(domain, route) for domain, route in moved)
+
+
+async def _unchecked_moved_routes(
+    payload: ConfigBackupPayload,
+    op_store: Any,
+    services: Any,
+    checked: frozenset[_RouteKey] | None,
+) -> list[str]:
+    """The routes *payload* would now move whose Base URL was not checked, as sorted labels.
+
+    Run in the restore transaction, so it looks nothing up: a route deleted,
+    or moved elsewhere, since :func:`_refuse_private_route_targets` checked the
+    bundle is named for the restore to be previewed again.
+    """
+    if private_upstreams_allowed():
+        return []
+    return sorted(
+        _route_label(domain, route)
+        for domain, route in await _moved_routes(payload, op_store, services)
+        if checked is None or _route_key(domain, route) not in checked
+    )
+
+
 async def _restore_plan(
     payload: ConfigBackupPayload, op_store: Any
 ) -> tuple[list[str], list[str], app_config.RestoreSummary]:
@@ -997,6 +1220,21 @@ async def _restore_plan(
     summary = await app_config.preview_restore_rows(_normalized_app_config_rows(payload))
     changes, not_restored = await _restore_labels(payload, op_store, summary)
     return changes, not_restored, summary
+
+
+def _restored_without_key(payload: ConfigBackupPayload) -> set[str]:
+    """The providers a restore of *payload* leaves serving without a key.
+
+    Those it records as created without one and never given one since. A
+    provider the backup lists any key for, even one whose value it withholds,
+    was given a key, so it comes back needing one: never without its key.
+    """
+    with_keys = {k.provider.strip() for k in payload.provider_keys}
+    return {
+        d.provider.strip()
+        for d in payload.provider_definitions
+        if d.serves_without_key and d.provider.strip() not in with_keys
+    }
 
 
 async def _restore_labels(
@@ -1062,12 +1300,19 @@ async def _restore_labels(
         defn.provider: defn
         for defn in await _call_store(op_store, "list_provider_definitions", default=[])
     }
+    keyless = _restored_without_key(payload)
     for d in payload.provider_definitions:
         current = current_defs.get(d.provider.strip())
         if (
             current is None
             or current.default_base_url != d.default_base_url.strip()
             or current.adapter_kind != (d.adapter_kind.strip() or "openai_compat")
+            # Its routes would start sending requests without a key, where they
+            # now refuse for want of one.
+            or (
+                d.provider.strip() in keyless
+                and getattr(current, "serves_without_key", None) is not True
+            )
         ):
             changes.add(f"provider_definitions:{d.provider.strip()}")
 
@@ -1094,32 +1339,8 @@ async def _restore_labels(
         if full is None or full[1] != k.api_key:
             changes.add(label)
 
-    for domain, method, routes, allow_none_deployment_type in (
-        (
-            "provider_route_candidates",
-            "list_all_provider_route_candidates",
-            payload.provider_route_candidates,
-            False,
-        ),
-        (
-            # A route override without a deployment type keeps the route's own.
-            "provider_route_configs",
-            "list_all_provider_route_configs",
-            payload.provider_route_configs,
-            True,
-        ),
-    ):
-        current_routes = {
-            (str(row["model_id"]), str(row["route_id"])): row
-            for row in await _call_store(op_store, method, default=[])
-        }
-        for route in routes:
-            if _route_target_changed(
-                current_routes.get((route.model_id, route.route_id)),
-                route,
-                allow_none_deployment_type=allow_none_deployment_type,
-            ):
-                changes.add(f"{domain}:{route.model_id}/{route.route_id}")
+    for domain, route in await _changed_route_targets(payload, op_store):
+        changes.add(f"{domain}:{route.model_id}/{route.route_id}")
 
     current_domains = {
         (str(row["domain"]), bool(row.get("is_wildcard", False)))
@@ -1174,6 +1395,8 @@ async def _check_confirmed_plan(
     op_store: Any,
     batch_store: Any,
     confirmed: list[str],
+    services: Any,
+    checked_routes: frozenset[_RouteKey] | None,
 ) -> None:
     """Refuse a restore whose security-relevant changes are no longer *confirmed*.
 
@@ -1181,7 +1404,9 @@ async def _check_confirmed_plan(
     restore transaction; another administrator's change since -- a setting the
     bundle would now overwrite -- must not be reverted unconfirmed. So the plan
     is made again under the transaction's write lock (*summary*), the other
-    tables read on its connection, before anything is written.
+    tables read on its connection, before anything is written. So is the set
+    of routes the bundle would send somewhere new, which must hold no route
+    whose Base URL was not checked (*checked_routes*).
 
     Raises:
         app_config.ConfigUpdateError: 409 when the changes differ; nothing is
@@ -1189,6 +1414,7 @@ async def _check_confirmed_plan(
     """
     async with _stores_in(transaction, op_store, batch_store) as (tx_op_store, _tx_batch):
         now, _not_restored = await _restore_labels(payload, tx_op_store, summary)
+        unchecked = await _unchecked_moved_routes(payload, tx_op_store, services, checked_routes)
     if now != confirmed:
         moved = sorted(set(now) ^ set(confirmed))
         raise app_config.ConfigUpdateError(
@@ -1196,6 +1422,13 @@ async def _check_confirmed_plan(
             "The configuration changed while this backup was being restored, so it would no "
             f"longer change exactly what was confirmed ({', '.join(moved)}). Nothing was "
             "restored: preview the restore again.",
+        )
+    if unchecked:
+        raise app_config.ConfigUpdateError(
+            409,
+            "The configuration changed while this backup was being restored, so it would now "
+            f"send routes to a Base URL that was not checked ({', '.join(unchecked)}). Nothing "
+            "was restored: preview the restore again.",
         )
 
 
@@ -1218,6 +1451,28 @@ async def _apply_operational_and_batch_stores(
                 _validate_site_setting(s) for s in _restorable_site_settings(payload)
             )
         }
+        # Fence every worker that saw the pre-restore database. Even a backup
+        # predating Nimbus must supersede the previous manager snapshot.
+        nimbus_key = nimbus_instances.SETTING_KEY
+        previous = {r["key"]: r["value"] for r in current_settings}
+        # External-only route edits use this epoch too, even when the backup
+        # carries no managed process configuration.
+        if any(
+            key in previous or key in target_settings
+            for key in (nimbus_key, nimbus_routes.SETTING_KEY)
+        ):
+            desired = nimbus_instances.decode_document(target_settings.get(nimbus_key, (None,))[0])
+            epoch = time.time_ns()
+            if nimbus_key in previous:
+                with contextlib.suppress(ValueError, TypeError, KeyError):
+                    epoch = max(epoch, int(json.loads(previous[nimbus_key])["epoch"]) + 1)
+            desired["epoch"] = str(epoch)
+            target_settings[nimbus_key] = (json.dumps(desired), "json")
+        # Defer runtime Nimbus bindings until after provider_api_keys are rebuilt
+        # in step 3 so deleting and recreating a pinned SGLang key does not fail
+        # the pinned-key deletion guard mid-restore.
+        deferred_nimbus_routes = target_settings.pop(nimbus_routes.SETTING_KEY, None)
+        kept_nimbus_routes = previous.get(nimbus_routes.SETTING_KEY)
         for row in current_settings:
             existing_key = str(row["key"])
             if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
@@ -1231,7 +1486,8 @@ async def _apply_operational_and_batch_stores(
                 continue
             await _call_store(op_store, "set_setting", key, val, vtype, admin_id)
 
-        # 2. provider_definitions
+        # 2. provider_definitions. Each needs a key until step 3b: the keys
+        # this deployment has now are still there to be replaced.
         current_defs = await _call_store(op_store, "list_provider_definitions", default=[])
         target_defs = {d.provider.strip(): d for d in payload.provider_definitions}
         for defn in current_defs:
@@ -1247,6 +1503,7 @@ async def _apply_operational_and_batch_stores(
                 default_base_url=d.default_base_url.strip(),
                 created_by=admin_id,
                 status=d.status,
+                serves_without_key=False,
             )
 
         # 3. provider_api_keys. A key whose value the backup withholds keeps
@@ -1271,6 +1528,44 @@ async def _apply_operational_and_batch_stores(
             )
             if k.status == "disabled":
                 await _call_store(op_store, "set_provider_key_status", k.id.strip(), "disabled")
+
+        if deferred_nimbus_routes is not None:
+            nimbus_val, nimbus_vtype = deferred_nimbus_routes
+            if nimbus_val is not None:
+                await _call_store(
+                    op_store,
+                    "set_setting",
+                    nimbus_routes.SETTING_KEY,
+                    nimbus_val,
+                    nimbus_vtype,
+                    admin_id,
+                )
+            elif kept_nimbus_routes is not None:
+                await _call_store(
+                    op_store,
+                    "set_setting",
+                    nimbus_routes.SETTING_KEY,
+                    kept_nimbus_routes,
+                    "json",
+                    admin_id,
+                )
+
+        # 3b. The providers the backup records as serving without a key, now
+        # that the keys are what it leaves; the store marks one only while it
+        # has no key row.
+        for provider in sorted(_restored_without_key(payload)):
+            d = target_defs[provider]
+            await _call_store(
+                op_store,
+                "upsert_provider_definition",
+                provider=provider,
+                display_name=d.display_name.strip(),
+                adapter_kind=d.adapter_kind.strip() or "openai_compat",
+                default_base_url=d.default_base_url.strip(),
+                created_by=admin_id,
+                status=d.status,
+                serves_without_key=True,
+            )
 
         # 4. disabled_provider_env_keys
         current_disabled_env = await _call_store(
@@ -1607,6 +1902,7 @@ def _has_async_method(store: Any, method_name: str) -> bool:
 
 async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     """Refresh in-memory resolvers, key pools, and route tables after a restore."""
+    await nimbus_instances.reconcile_manager(op_store)
     rt = getattr(services, "runtime_settings", None)
     if rt is not None:
         try:
@@ -1636,6 +1932,9 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
                     reserved_providers=_config_managed_provider_names(config_specs),
                     config_label_providers=config_route_provider_labels(config_specs),
                 )
+                # A backup taken before a name was reserved can hold a custom
+                # provider under it.
+                warn_of_custom_providers_under_reserved_names()
             except Exception:
                 logger.warning(
                     "Failed to refresh provider definitions after restore", exc_info=True
@@ -1681,11 +1980,14 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     if experiment_resolver is not None:
         await _call_store(experiment_resolver, "load_all")
 
+    route_error = None
     if op_store is not None and getattr(services, "router", None) is not None:
         try:
             await reconcile_live_routes_from_store(services, op_store)
-        except Exception:
-            logger.warning("Failed to reconcile live routes after restore", exc_info=True)
+        except Exception as exc:
+            # Finish refreshing keys and invalidating caches before reporting
+            # the committed but incompletely applied restore to the operator.
+            route_error = exc
         if _has_async_method(op_store, "list_provider_key_min_roles"):
             try:
                 await dynamic_keys.load_min_role_declarations(op_store)
@@ -1708,16 +2010,79 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
         batch_limits.invalidate()
 
     app_config.refresh_health()
+    if route_error is not None:
+        raise route_error
+
+
+@dataclass(frozen=True)
+class _NimbusSettings:
+    document: dict
+    models: dict
+
+    @classmethod
+    def decode(cls, settings: dict[str, str | None]) -> _NimbusSettings:
+        return cls(
+            nimbus_instances.decode_document(settings.get(nimbus_instances.SETTING_KEY)),
+            nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY)),
+        )
+
+
+async def _current_nimbus(op_store: Any) -> _NimbusSettings:
+    # One SELECT so a concurrent binding cannot tear the two documents apart.
+    rows = await _call_store(op_store, "list_settings", default=[])
+    try:
+        return _NimbusSettings.decode({r["key"]: r["value"] for r in rows})
+    except ValueError as exc:
+        raise HTTPException(409, "Cannot verify the current Nimbus bindings.") from exc
 
 
 async def _plan_or_refuse(
-    payload: ConfigBackupPayload, op_store: Any
-) -> tuple[list[str], list[str], app_config.RestoreSummary]:
+    payload: ConfigBackupPayload, op_store: Any, services: Any
+) -> tuple[list[str], list[str], _NimbusSettings | None, frozenset[_RouteKey] | None]:
+    """Plan a restore and retain the Nimbus revision and destinations checked outside the lock."""
     _validate_backup_payload(payload)
+    settings = {r.key.strip(): r.value for r in payload.site_settings}
+    desired = _NimbusSettings.decode(settings)
+    for spec in desired.document["instances"].values():
+        await validate_nimbus_upstreams(spec)
     try:
-        return await _restore_plan(payload, op_store)
+        nimbus_routes.validate_bindings(desired.models, desired.document)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    for model_id, model in desired.models.items():
+        if model["active"]:
+            # An older worker uses only the legacy policy. It must select the
+            # same cloud pool, even if the newer workers choose Nimbus.
+            if (
+                settings.get(MODEL_ROUTER_STRATEGY_SETTING_PREFIX + model_id)
+                != model["remote_strategy"]
+            ):
+                raise HTTPException(422, f"Cloud strategy mismatch for Nimbus model {model_id}")
+            if MODEL_OFFLOAD_ROUTE_SETTING_PREFIX + model_id in settings:
+                raise HTTPException(422, f"Clear the offload route for Nimbus model {model_id}")
+        for engine in model["engines"]:
+            if engine["instance_id"] is None:
+                await _validate_base_url(engine["base_url"])
+    checked_routes = await _refuse_private_route_targets(payload, op_store, services)
+    try:
+        changes, not_restored, _summary = await _restore_plan(payload, op_store)
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    before = None
+    if any(
+        f"site_settings:{key}" in changes
+        for key in (nimbus_instances.SETTING_KEY, nimbus_routes.SETTING_KEY)
+    ):
+        before = await _current_nimbus(op_store)
+        try:
+            nimbus_routes.validate_transition(
+                before.models, desired.models, before.document, desired.document
+            )
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        removed = before.document["instances"].keys() - desired.document["instances"].keys()
+        await require_nimbus_stopped(before.document, removed)
+    return changes, not_restored, before, checked_routes
 
 
 # A bundle can be large, so the two restore routes keep the general body limit
@@ -1737,6 +2102,7 @@ async def preview_config_restore(
     response: Response,
     payload: ConfigBackupPayload = Depends(_bundle_body),
     admin_id: str = Depends(verify_admin_access),
+    services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ConfigRestorePreview:
     """Say what restoring *payload* would change, writing nothing.
@@ -1747,7 +2113,9 @@ async def preview_config_restore(
     deployment has no value for.
     """
     response.headers["Cache-Control"] = "no-store"
-    security_changes, not_restored, _summary = await _plan_or_refuse(payload, op_store)
+    security_changes, not_restored, _before, _checked = await _plan_or_refuse(
+        payload, op_store, services
+    )
     return ConfigRestorePreview(
         security_changes=security_changes, secrets_not_restored=not_restored
     )
@@ -1774,7 +2142,11 @@ async def restore_config_backup(
     ``confirm_security_changes`` set to exactly that list, and the signed-in
     administrator's ``password``. The list is checked again here, so a
     configuration that changed since the preview is refused with 409 rather
-    than changed past what was confirmed.
+    than changed past what was confirmed. While
+    ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off, a bundle that adds,
+    brings back or moves a route off its saved row onto a private address is
+    refused (:func:`_refuse_private_route_targets`), and one that would send a
+    route somewhere unchecked by the time it is written is refused with 409.
 
     Every table is written in the ``app_config`` transaction, on its
     connection, so a failure anywhere rolls all of it back: nothing is
@@ -1788,7 +2160,9 @@ async def restore_config_backup(
     """
     response.headers["Cache-Control"] = "no-store"
 
-    security_changes, not_restored, _summary = await _plan_or_refuse(payload, op_store)
+    security_changes, not_restored, before_nimbus, checked_routes = await _plan_or_refuse(
+        payload, op_store, services
+    )
     if security_changes:
         confirmed = payload.confirm_security_changes
         if confirmed is None or sorted(set(confirmed)) != security_changes:
@@ -1804,12 +2178,21 @@ async def restore_config_backup(
 
     batch_store = getattr(services, "batch_store", None)
     app_config_dicts = _normalized_app_config_rows(payload)
+    desired = _NimbusSettings.decode({r.key.strip(): r.value for r in payload.site_settings})
     admin_user_id = get_admin_user_id(request)
     for row in payload.app_config:
         if row.key == organizations.SITE_CONFIGURATION_KEY:
             await organizations.refuse_turning_off(op_store, row.value)
 
+    # A catalog-only edit can reassign a managed instance or move a model
+    # between catalog and runtime ownership without changing either setting.
+    prior = before_nimbus or desired
+    retained_models = prior.models.keys() & desired.models.keys()
+    retained_instances = prior.document["instances"].keys() & desired.document["instances"].keys()
+    owners_before = None
+
     async def check_plan(transaction: Any, summary: app_config.RestoreSummary) -> None:
+        nonlocal owners_before
         await _check_confirmed_plan(
             transaction,
             summary,
@@ -1817,13 +2200,52 @@ async def restore_config_backup(
             op_store=op_store,
             batch_store=batch_store,
             confirmed=security_changes,
+            services=services,
+            checked_routes=checked_routes,
         )
 
+        if before_nimbus is not None:
+            # A concurrent start can change the revision without changing the
+            # set of security labels. Never remove a newly started process.
+            async with _stores_in(transaction, op_store, batch_store) as (bound, _):
+                if await _current_nimbus(bound) != before_nimbus:
+                    raise HTTPException(409, "Nimbus settings changed. Preview the restore again.")
+        if retained_models or retained_instances:
+            owners_before = await nimbus_catalog.static_owners(
+                transaction, retained_models, retained_instances
+            )
+
     async def apply_in_transaction(transaction: Any) -> None:
+        await nimbus_catalog.validate_restored_bindings(
+            transaction,
+            desired.document,
+            {(r.model_id, r.route_id): r.base_url for r in payload.provider_route_configs},
+        )
+        if owners_before is not None:
+            owners = await nimbus_catalog.static_owners(
+                transaction, retained_models, retained_instances
+            )
+            if owners != owners_before:
+                raise HTTPException(
+                    409, "Cannot reassign a Nimbus model or managed instance during restore."
+                )
         async with _stores_in(transaction, op_store, batch_store) as (tx_op_store, tx_batch):
             await _apply_operational_and_batch_stores(
                 tx_op_store, tx_batch, payload, admin_id, admin_user_id
             )
+        # Validate against the replacement catalog, candidates and overrides,
+        # while a refusal can still roll back the entire restore.
+        if desired.models or desired.document["instances"]:
+            await nimbus_catalog.validate_runtime_write(
+                transaction, desired.models, desired.document, require_bound=True
+            )
+        if before_nimbus is not None:
+            # These JSON rows have no per-model revision trigger. Wake workers
+            # for removals as well as additions, on this same connection.
+            affected = before_nimbus.models.keys() | desired.models.keys()
+            if affected:
+                async with transaction.connection() as conn:
+                    await nimbus_routes.bump(conn, affected)
 
     # Why this process could not load the committed restore, if it could not.
     not_loaded: str | None = None
@@ -1842,6 +2264,8 @@ async def restore_config_backup(
         )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PermissionError as exc:

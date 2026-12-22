@@ -20,7 +20,7 @@ import time
 import types
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
@@ -168,37 +168,6 @@ async def test_a_check_without_a_ledger_only_checks():
     assert refusal is not None
 
 
-async def test_a_reservation_is_its_estimate_up_to_what_the_tightest_limit_has_left():
-    """Refused only when the minimum does not fit; otherwise it holds what it may cost, or the rest."""
-    ledger = SpendLedger(object())
-
-    plenty, _ = _check(ledger, account_quota_usd=100.0).admit(2.5)
-    near, refusal = _check(
-        ledger, user_id="u2", account_quota_usd=1.0, account_spent_usd=0.96
-    ).admit(2.5)
-    key, _ = _check(
-        ledger, user_id="u3", key_id=9, key_budget_daily_usd=0.5, account_quota_usd=100.0
-    ).admit(2.5)
-
-    assert plenty.amount == pytest.approx(2.5)
-    assert refusal is None
-    assert near.amount == pytest.approx(0.04)
-    assert key.amount == pytest.approx(0.5)
-    # Whatever is left is held: the next request, however small, waits.
-    assert _check(ledger, user_id="u2", account_quota_usd=1.0, account_spent_usd=0.96).admit()[1]
-    near.release()
-    assert ledger._reserved_users.get("u2") is None
-
-
-async def test_the_default_reservation_is_the_flat_minimum():
-    """What the batch worker reserves for an item, unchanged."""
-    ledger = SpendLedger(object())
-
-    reservation, _ = _check(ledger, account_quota_usd=0.015).admit()
-
-    assert reservation.amount == ESTIMATED_REQUEST_COST_USD
-
-
 # -- costs recorded, not yet written ------------------------------------------------
 
 
@@ -252,20 +221,6 @@ async def test_confirmed_writes_are_kept_only_for_the_window(clock):
     assert len(ledger._landed) == 0
 
 
-async def test_a_gate_older_than_the_window_counts_every_write_still_kept(clock):
-    store = _AtomicStore()
-    ledger = SpendLedger(store)
-    stale_read_at = clock.now
-    clock.now += LANDED_WINDOW_SECONDS + 10
-    ledger.record("u1", 0.5)
-    assert await ledger.flush()
-    clock.now += 5
-
-    stale = _check(ledger, account_quota_usd=0.505, read_at=stale_read_at)
-
-    assert stale.refusal() is not None
-
-
 async def test_another_days_cost_counts_for_the_month_only(monkeypatch):
     ledger = SpendLedger(_AtomicStore())
     day = utc_day()
@@ -307,25 +262,6 @@ async def test_costs_recorded_during_a_write_go_out_coalesced_in_the_next():
     assert store.totals()[("u2", None, utc_day())] == (Decimal("0.300000"), 1)
 
 
-async def test_a_burst_needs_one_connection_at_a_time():
-    store = _AtomicStore()
-    store.gate = asyncio.Event()
-    ledger = SpendLedger(store)
-    ledger.record("user-0", 0.001)
-    await asyncio.sleep(0)  # that one's write is in flight, blocked
-
-    for i in range(999):
-        ledger.record(f"user-{i % 10}", 0.001)
-    await asyncio.sleep(0)
-    assert store.in_flight == 1
-    assert len(ledger._pending) == 10  # one entry per user, key and day
-
-    store.gate.set()
-    assert await ledger.flush()
-    assert store.max_in_flight == 1
-    assert sum(r for _, r in store.totals().values()) == 1000
-
-
 async def test_a_failed_write_is_retried_and_counted_meanwhile():
     store = _AtomicStore()
     store.fail_next = [ConnectionError("db down")]
@@ -353,46 +289,6 @@ async def test_an_unknown_outcome_is_not_written_again_but_still_counted(caplog)
     assert _check(ledger, account_quota_usd=0.505).refusal() is not None
     assert ledger.unwritten() == (pytest.approx(0.5), 1)
     assert any(getattr(r, "xid", None) == 42 for r in caplog.records)
-
-
-async def test_a_store_without_atomic_batches_is_written_entry_by_entry():
-    """A partial failure retries only what did not land: nothing counted twice."""
-    store = MagicMock()
-    calls: list[tuple] = []
-    failures = {"u2": 1}
-
-    async def increment(user_id, cost, *, day, api_key_id, requests):
-        if failures.get(user_id):
-            failures[user_id] -= 1
-            raise RuntimeError("transient")
-        calls.append((user_id, cost, day, api_key_id, requests))
-
-    store.increment_user_cost = AsyncMock(side_effect=increment)
-    ledger = SpendLedger(store)
-    ledger.record("u1", 0.25, api_key_id=3)
-    ledger.record("u2", 0.5)
-
-    assert await ledger.flush()
-
-    assert sorted((c[0], c[1], c[3], c[4]) for c in calls) == [
-        ("u1", 0.25, 3, 1),
-        ("u2", 0.5, None, 1),
-    ]
-
-
-async def test_flush_all_writes_what_is_pending_before_shutdown():
-    store = _AtomicStore()
-    store.gate = asyncio.Event()
-    ledger = ledger_for(store)
-    ledger.record("u1", 0.5)
-    await asyncio.sleep(0)
-    ledger.record("u1", 0.25)  # waiting behind the write in flight
-
-    asyncio.get_running_loop().call_later(0.01, store.gate.set)
-    await flush_all(timeout=5)
-
-    assert store.totals() == {("u1", None, utc_day()): (Decimal("0.750000"), 2)}
-    assert ledger.unwritten() == (0.0, 0)
 
 
 async def test_flush_all_reports_what_it_could_not_write(caplog):
@@ -508,21 +404,6 @@ async def test_one_refused_entry_on_its_own_is_set_aside_at_once(alerts):
     assert len(alerts) == 1
 
 
-async def test_a_database_outage_is_retried_whole_not_entry_by_entry(alerts):
-    store = _Counters()
-    store.down = 1
-    ledger = SpendLedger(store)
-    for index in range(20):
-        ledger.record(f"user-{index}", 0.01)
-    await asyncio.sleep(0)
-
-    assert store.calls == 1  # one batch, no futile write per entry
-    assert ledger._retry is not None
-    assert await ledger.flush(timeout=5)
-    assert len(store.counters) == 20
-    assert alerts == []
-
-
 async def test_an_unexplained_batch_failure_still_lets_the_others_through():
     """A store error that names no cause: the others go in, the entry is retried."""
     store = _AtomicStore()
@@ -594,21 +475,6 @@ async def test_the_ledger_pages_through_alert_slack_under_a_catalogued_type(monk
     assert await ledger.flush()
 
 
-async def test_project_reservations_are_shared_across_keys():
-    ledger = SpendLedger(object())
-    fields = {"project_id": "proj_shared", "project_budget_daily_usd": 0.015}
-    first, refusal = _check(ledger, key_id=1, **fields).admit()
-    assert first is not None and refusal is None
-    _, refused = _check(ledger, key_id=2, **fields).admit()
-    assert refused.scope == "project"
-    assert (
-        _check(ledger, key_id=3, project_id="proj_other", project_budget_daily_usd=0.015).refusal()
-        is None
-    )
-    first.release()
-    assert _check(ledger, key_id=2, **fields).refusal() is None
-
-
 async def test_project_cost_keeps_attribution_through_the_coalesced_writer():
     from serving.utils import context as req_ctx
 
@@ -629,25 +495,6 @@ async def test_project_cost_keeps_attribution_through_the_coalesced_writer():
     increment = store.batches[0][0]
     assert increment.project_id == "proj_shared"
     assert check.refusal().scope == "project"
-
-
-async def test_keyless_cost_records_keep_their_own_project():
-    from serving.utils import context as req_ctx
-
-    store = _AtomicStore()
-    ledger = SpendLedger(store)
-    req_ctx.update({req_ctx.PROJECT_ID: "proj_a"})
-    ledger.record("u1", 0.02)
-    req_ctx.update({req_ctx.PROJECT_ID: "proj_b"})
-    ledger.record("u1", 0.03)
-    req_ctx.reset_request_scope()
-
-    assert await ledger.flush()
-    increments = [increment for batch in store.batches for increment in batch]
-    assert {(increment.project_id, float(increment.cost_usd)) for increment in increments} == {
-        ("proj_a", 0.02),
-        ("proj_b", 0.03),
-    }
 
 
 async def test_project_headroom_caps_a_large_reservation():

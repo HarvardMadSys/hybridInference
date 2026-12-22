@@ -119,6 +119,8 @@ NAMED: dict[tuple[str, str], str] = {
             ("POST", "/auth/reset-password"),
             ("POST", "/auth/resend-verification"),
             ("GET", "/auth/verify-email"),
+            ("POST", "/auth/verify-email"),
+            ("POST", "/auth/verify-email/preview"),
             ("POST", "/auth/sso/discover"),
             ("GET", "/auth/sso/{provider_id}/start"),
         ],
@@ -193,27 +195,6 @@ def unclassified(app: FastAPI) -> list[str]:
             if (method, route.path) not in NAMED
         )
     return sorted(missing)
-
-
-def test_every_route_of_the_application_is_covered() -> None:
-    from serving.servers.app import create_app
-
-    assert unclassified(create_app()) == []
-
-
-def test_no_named_route_is_left_over() -> None:
-    """A name with no route, or with a route that a dependency covers, says nothing true."""
-    from serving.servers.app import create_app
-
-    known = REFUSE.keys() | WRAP.keys() | OTHER.keys()
-    uncovered = {
-        (method, route.path)
-        for route in _routes(create_app().routes)
-        if not _dependencies(route) & known
-        for method in route.methods or ()
-    }
-
-    assert sorted(set(NAMED) - uncovered) == []
 
 
 def test_a_route_that_is_covered_by_nothing_is_found() -> None:

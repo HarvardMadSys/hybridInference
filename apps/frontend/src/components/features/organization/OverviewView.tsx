@@ -246,7 +246,7 @@ export function OverviewView() {
             model_id: model.model_id,
             input_tokens: model.prompt_tokens,
             output_tokens: model.completion_tokens,
-            cached_tokens: model.cached_tokens ?? 0,
+            cached_tokens: model.cached_tokens,
             request_count: model.requests,
           }))}
           formatCount={(value) => fmt.number(value)}

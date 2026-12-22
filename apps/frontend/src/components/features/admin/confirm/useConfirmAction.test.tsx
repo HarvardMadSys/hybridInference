@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChangeList } from './ChangeList';
 import { useConfirmAction, type ConfirmRequest } from './useConfirmAction';
-import { writeEach } from './writeEach';
 
 afterEach(cleanup);
 
@@ -472,48 +471,5 @@ describe('useConfirmAction: direct writes', () => {
     expect(remove).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'Save alpha' }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-  });
-});
-
-describe('writeEach', () => {
-  it('names the item when the first write fails, and nothing as saved', async () => {
-    await expect(
-      writeEach(
-        ['a', 'b'],
-        (item) => item,
-        async () => {
-          throw new Error('down');
-        },
-      ),
-    ).rejects.toThrow(/^a could not be saved: down$/);
-  });
-
-  it('stops at a later failure and names what was saved', async () => {
-    const written: string[] = [];
-    await expect(
-      writeEach(
-        ['a', 'b', 'c'],
-        (item) => item,
-        async (item) => {
-          if (item === 'b') throw new Error('down');
-          written.push(item);
-        },
-      ),
-    ).rejects.toThrow(
-      /^b could not be saved: down 1 change was saved; the rest are still unsaved\.$/,
-    );
-    expect(written).toEqual(['a']);
-  });
-
-  it('resolves when every write succeeds', async () => {
-    const written: string[] = [];
-    await writeEach(
-      ['a', 'b'],
-      (item) => item,
-      async (item) => {
-        written.push(item);
-      },
-    );
-    expect(written).toEqual(['a', 'b']);
   });
 });

@@ -41,7 +41,6 @@ vi.mock('@/site-ui/module', () => ({
 import { SiteDocument } from './SiteDocument';
 
 const ACCOUNT_PAGES = ['/login', '/signup', '/forgot-password', '/reset-password', '/verify-email'];
-const CONSOLE_PAGES = ['/dashboard', '/dashboard/admin', '/team', '/chat', '/authorize', '/nope'];
 
 /** A module that renders every public route it can. */
 function exportEverything() {
@@ -86,14 +85,6 @@ describe('the document language, as the server renders it', () => {
     }
   });
 
-  it('is English on every console route, whatever the module renders', () => {
-    exportEverything();
-
-    for (const path of CONSOLE_PAGES) {
-      expect(serverLanguage(path), path).toBe('en');
-    }
-  });
-
   it('is English on a public route whose export the module does not supply', () => {
     // A landing page alone: the account pages and the terms are the console's.
     module_.value = { Landing: () => null, AuthFrame: null, legalText: null };
@@ -111,33 +102,6 @@ describe('the document language, as the server renders it', () => {
     module_.value = { Landing: null, AuthFrame: null, legalText: {} };
     expect(serverLanguage('/terms')).toBe('fr');
     expect(serverLanguage('/signup')).toBe('en');
-  });
-
-  it('is English everywhere when the module declares no language, or there is none', () => {
-    exportEverything();
-    expect(serverLanguage('/', '')).toBe('en');
-
-    exportNothing();
-    for (const path of ['/', '/login', '/terms', '/dashboard']) {
-      expect(serverLanguage(path), path).toBe('en');
-    }
-  });
-});
-
-describe("the document language, for a reader who chose the console's language", () => {
-  it("is the reader's on every console route, and on a module route with no fixed language", () => {
-    exportEverything();
-    for (const path of CONSOLE_PAGES) {
-      expect(serverLanguage(path, 'fr', 'zh-CN'), path).toBe('zh-CN');
-    }
-    for (const path of ['/', ...ACCOUNT_PAGES, '/terms']) {
-      expect(serverLanguage(path, '', 'zh-CN'), path).toBe('zh-CN');
-    }
-  });
-
-  it("stays the module's on a route the module writes in its fixed language", () => {
-    exportEverything();
-    expect(serverLanguage('/login', 'fr', 'zh-CN')).toBe('fr');
   });
 });
 

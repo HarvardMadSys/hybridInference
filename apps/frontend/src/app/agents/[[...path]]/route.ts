@@ -1,5 +1,11 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
+import {
+  guardProxiedAppHeaders,
+  onThisOrigin,
+  pointsAtHost,
+  staysUnderPrefix,
+} from '@/lib/utils/proxiedAppResponse';
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
@@ -68,11 +74,45 @@ function joinTarget(base: URL, pathname: string, search: string): URL {
   return target;
 }
 
+/**
+ * Control-plane routes that only a Cloud Agent server (a Host) calls:
+ * registration, heartbeats, claims and each job's calls. A Host reaches them
+ * through its own tunnel to the control plane, never through this proxy, so
+ * the console refuses them as Cloud Agent's own edge does.
+ */
+const HOST_ONLY_API_PATH = /^\/v1\/agent\/(?:worker|host|hosts)(?:\/|$)/;
+
+/**
+ * Whether the control plane would route this path to a Host-only route.
+ *
+ * `nextUrl.pathname` keeps percent-escapes, and the control plane decodes the
+ * path once before it routes, so `%77orker` or `worker%2Fclaim` would reach a
+ * worker route. Each escape is decoded on its own, so a malformed one elsewhere
+ * cannot stop the rest from being decoded. The path is also checked with
+ * backslashes read as slashes and empty, `.` and `..` segments resolved. That
+ * is done by hand: parsed as a URL, a decoded `?` or `#` would end the path
+ * and a leading `\` would turn it into a host.
+ */
+function isHostOnlyApiPath(apiPath: string): boolean {
+  const decoded = apiPath.replace(/%([0-9a-f]{2})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  const segments: string[] = [];
+  for (const segment of decoded.replace(/\\/g, '/').split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
+  }
+  const normalized = `/${segments.join('/')}`;
+  return [decoded, normalized].some((path) => HOST_ONLY_API_PATH.test(path));
+}
+
 function routeTarget(request: NextRequest, targets: RuntimeTargets): RouteTarget | null {
   const { pathname } = request.nextUrl;
 
   if (pathname === API_PREFIX || pathname.startsWith(`${API_PREFIX}/`)) {
     const suffix = pathname.slice(API_PREFIX.length) || '/';
+    if (isHostOnlyApiPath(suffix)) return null;
     return {
       base: targets.api,
       publicPrefix: API_PREFIX,
@@ -193,7 +233,7 @@ function foldInternalRedirect(
   }
 
   // Either service may redirect to the other, and a service may name itself on
-  // a different internal port. None of those Docker addresses may reach a
+  // a different internal port. None of those Docker addresses resolve in a
   // browser, so fold every known target back through its public prefix.
   const target = redirectTarget(redirect, selected, targets);
   if (!target) return null;
@@ -203,11 +243,21 @@ function foldInternalRedirect(
     target.publicPrefix === API_PREFIX
       ? `${API_PREFIX}${upstreamPath === '/' ? '/' : upstreamPath}`
       : upstreamPath;
-  return `${publicPath || '/'}${redirect.search}${redirect.hash}`;
+  const rest = `${redirect.search}${redirect.hash}`;
+  // A path under that prefix replaces the Location as it is. Resolved, a
+  // Location such as `/agents/..//evil.example/` would fold to
+  // `//evil.example/`, which a browser reads as another site: see
+  // staysUnderPrefix. Outside the prefix, a relative Location is left alone,
+  // and resolves on the console's origin; one that names an internal host
+  // becomes a path on that origin, its leading slashes made one, so the
+  // browser is shown neither that name nor another site.
+  if (staysUnderPrefix(publicPath, target.publicPrefix)) return `${publicPath}${rest}`;
+  return pointsAtHost(location, redirect.hostname) ? `${onThisOrigin(publicPath)}${rest}` : null;
 }
 
 function responseHeaders(
   upstream: Response,
+  publicPath: string,
   upstreamRequestUrl: URL,
   target: RouteTarget,
   targets: RuntimeTargets,
@@ -242,6 +292,9 @@ function responseHeaders(
     if (folded) headers.set('location', folded);
   }
 
+  // What the agent serves runs with the console session's authority. A service
+  // worker it serves stays under the prefix of the service that served it.
+  guardProxiedAppHeaders(headers, publicPath, target.publicPrefix);
   return headers;
 }
 
@@ -280,7 +333,7 @@ async function handle(request: NextRequest): Promise<Response> {
 
   return new NextResponse(upstream.body, {
     status: upstream.status,
-    headers: responseHeaders(upstream, url, target, targets),
+    headers: responseHeaders(upstream, request.nextUrl.pathname, url, target, targets),
   });
 }
 

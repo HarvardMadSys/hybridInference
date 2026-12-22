@@ -41,12 +41,13 @@ from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     AppServices,
     get_admin_audit_actor,
-    get_db_logger,
+    get_db_pool,
     get_operational_store,
     get_services,
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import DECISIONS_RANGE_SECONDS, require_db_pool
 from serving.servers.routewise_compat import RouteWiseRouter, routewise_router_for
 from serving.utils.logging import get_logger
 
@@ -54,13 +55,6 @@ router = APIRouter(prefix="/admin/routewise")
 logger = get_logger(__name__)
 
 ROUTEWISE_KEYS = ROUTEWISE_SETTING_KEYS
-
-# Maps each decisions range to its (lookback window, time-bucket) size in seconds.
-DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
-    "24h": (86_400, 3_600),
-    "7d": (604_800, 21_600),
-    "30d": (2_592_000, 86_400),
-}
 
 # The endpoint that actually served a request. A hedge backup win is served by
 # ``backup_provider`` (its tier in ``backup_provider_type``); every other request
@@ -232,9 +226,11 @@ def _routewise_routers(
         owner = registry.get_router(active_model_id)
         router_obj = routewise_router_for(owner)
         if router_obj is None:
-            raise TypeError(
-                f"{strategy} strategy returned {type(owner).__name__} for model {active_model_id!r}"
-            )
+            if strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False):
+                raise TypeError(
+                    f"{strategy} strategy returned {type(owner).__name__} for model {active_model_id!r}"
+                )
+            continue
         if id(router_obj) in seen:
             continue
         routers.append(router_obj)
@@ -629,7 +625,7 @@ async def get_routewise_decisions_endpoint(
     model_id: str,
     range: Literal["24h", "7d", "30d"] = "24h",
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> RoutewiseDecisionsResponse:
     """Aggregate a model's RouteWise routing decisions over a lookback window.
 
@@ -650,18 +646,17 @@ async def get_routewise_decisions_endpoint(
         model_id: Canonical model id to aggregate (exact match, required).
         range: Lookback window, one of ``"24h"``, ``"7d"``, ``"30d"``.
         _admin_id: Injected admin identity from the auth dependency.
-        db_logger: Injected database logger providing the connection pool.
+        pool: General database connection pool.
 
     Returns:
         The aggregated decision counts, LP status mix, per-endpoint selection
         share, window hedge KPIs, and per-bucket selection and hedge counts.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     window_seconds, bucket_seconds = DECISIONS_RANGE_SECONDS[range]
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         counts_row = await conn.fetchrow(
             f"""
             SELECT

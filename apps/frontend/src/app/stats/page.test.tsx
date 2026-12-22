@@ -126,29 +126,6 @@ describe('StatsPage', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders the headline figures and their breakdowns', async () => {
-    mockFetch({ json: async () => stats });
-    render(<StatsPage />);
-
-    expect(await screen.findByText('832B')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
-      'Example Inference usage stats',
-    );
-    expect(screen.getByText('83')).toBeInTheDocument();
-    expect(screen.getByText('23')).toBeInTheDocument();
-    expect(screen.getByText('157')).toBeInTheDocument();
-    expect(screen.getByText('Approved users').nextElementSibling).toHaveTextContent('1,466');
-    expect(screen.getByText('Waiting list').nextElementSibling).toHaveTextContent('1,066');
-    expect(screen.getAllByText('United States').length).toBeGreaterThan(0);
-    expect(screen.getByText('Hermes Agent')).toBeInTheDocument();
-    // Chat apps are listed apart from the agent table.
-    expect(screen.queryByRole('cell', { name: 'Cherry Studio' })).not.toBeInTheDocument();
-    expect(screen.getByText(/1 chat app \(Cherry Studio\)/)).toBeInTheDocument();
-    // Small account counts are withheld, not shown as numbers.
-    expect(screen.getAllByText('<3').length).toBe(2);
-    expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/public-stats$/), expect.anything());
-  });
-
   it('counts everything recorded in the tiles and the window in the charts', async () => {
     const allTime: NonNullable<PublicStats['all_time']> = {
       since: '2026-03-02',
@@ -196,10 +173,13 @@ describe('StatsPage', () => {
         .map((r) => r.firstChild?.textContent);
     expect(names()).toEqual(['glm-5.1', 'minimax-m3', 'Other models']);
     expect(body.getByRole('cell', { name: '600B' })).toBeInTheDocument();
+    // The rows are a table to assistive technology, named by their heading.
+    expect(body.getByRole('table', { name: 'Tokens per day, by model' })).toBeInTheDocument();
 
     fireEvent.click(body.getByRole('button', { name: 'Requests' }));
     expect(names()).toEqual(['minimax-m3', 'glm-5.1', 'Other models']);
     expect(body.getByRole('cell', { name: '6M' })).toBeInTheDocument();
+    expect(body.getByRole('table', { name: 'Requests per day, by model' })).toBeInTheDocument();
 
     fireEvent.focus(body.getByRole('img', { name: /^glm-5\.1, requests per day/ }));
     expect(body.getByRole('status')).toHaveTextContent('1 request');
@@ -210,12 +190,53 @@ describe('StatsPage', () => {
     expect(screen.queryByText('Other models')).not.toBeInTheDocument();
   });
 
-  it('leaves out traffic by model for snapshots made before it was counted', async () => {
+  it('dashes the way to a partial week, and says so beside each weekly chart', async () => {
     mockFetch({ json: async () => stats });
     render(<StatsPage />);
+    // Countries, languages and agents each have a weekly chart.
+    expect(await screen.findAllByText('Partial week')).toHaveLength(3);
+    cleanup();
+
+    mockFetch({
+      json: async () => ({ ...stats, first_week_partial: false, last_week_partial: false }),
+    });
+    render(<StatsPage />);
     expect(await screen.findByText('832B')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Traffic by model' })).not.toBeInTheDocument();
-    expect(screen.queryByText('Models.')).not.toBeInTheDocument();
+    expect(screen.queryByText('Partial week')).not.toBeInTheDocument();
+  });
+
+  it('lists the top languages, and the rest on request', async () => {
+    const codes = [
+      'en',
+      'zh',
+      'ru',
+      'es',
+      'pt',
+      'ja',
+      'de',
+      'fr',
+      'ko',
+      'vi',
+      'id',
+      'it',
+      'pl',
+      'tr',
+    ];
+    const items = codes.map((code, i) => ({ code, accounts: 400 - i }));
+    mockFetch({ json: async () => ({ ...stats, languages: { ...stats.languages, items } }) });
+    render(<StatsPage />);
+
+    const toggle = await screen.findByRole('button', { name: 'Show all 14 languages' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const list = within(document.getElementById('stats-languages-list') as HTMLElement);
+    expect(list.getAllByRole('listitem')).toHaveLength(12);
+    expect(list.queryByText('Turkish')).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(list.getAllByRole('listitem')).toHaveLength(14);
+    expect(list.getByText('Turkish')).toBeInTheDocument();
+    expect(toggle).toHaveAccessibleName('Show the top 12');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
   });
 
   it('says so when the deployment does not publish stats', async () => {
@@ -226,8 +247,9 @@ describe('StatsPage', () => {
 
   it('reports a failed load without breaking the page', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
-    render(<StatsPage />);
+    const { container } = render(<StatsPage />);
     expect(await screen.findByText(/could not be loaded/)).toBeInTheDocument();
+    expect(container.querySelector('.animate-pulse')).toBeNull();
   });
 
   it('leaves out account tiles for snapshots made before they were counted', async () => {
@@ -263,7 +285,21 @@ describe('StatsPage, for a reader who chose Chinese', () => {
   });
 
   it('writes every section, number and name in Chinese', async () => {
-    mockFetch({ json: async () => ({ ...stats, models }) });
+    // More languages than the list shows, and country counts that start late,
+    // so the toggle and the start date are written too.
+    const codes = ['en', 'zh', 'ru', 'es', 'pt', 'ja', 'de', 'fr', 'ko', 'vi', 'id', 'it', 'pl'];
+    const languages = {
+      ...stats.languages,
+      items: codes.map((code, i) => ({ code, accounts: 400 - i })),
+    };
+    mockFetch({
+      json: async () => ({
+        ...stats,
+        models,
+        languages,
+        countries: { ...stats.countries, since: '2026-08-02' },
+      }),
+    });
     render(
       <LocaleProvider locale="zh-CN" catalog={zhCN as Catalog} moduleLocale="">
         <StatsContent />
@@ -286,6 +322,15 @@ describe('StatsPage, for a reader who chose Chinese', () => {
     expect(screen.getAllByText('美国').length).toBeGreaterThan(0);
     expect(screen.getByText('已通过的用户').nextElementSibling).toHaveTextContent('1,466');
     expect(screen.getByText('其他模型')).toBeInTheDocument();
+    // Chinese sentences join without a space between them.
+    expect(
+      screen.getByText(
+        '请求来自 6 个大洲的 83 个国家和地区。国家和地区的统计从 2026年8月2日 开始。',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('不完整的一周')).toHaveLength(3);
+    expect(screen.getByText('没有请求')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '显示全部 13 种语言' })).toBeInTheDocument();
 
     // No sentence escaped translation: runs of three or more English words
     // with no Chinese in them. Product and model names are shorter than that.

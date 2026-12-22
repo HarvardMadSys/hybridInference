@@ -28,6 +28,13 @@ The embeddings recognized:
 A zone (``fe80::1%eth0``) is dropped before anything else: ``ipaddress`` counts
 it in equality, so a scoped address would not match the plain one, while the
 kernel connects both to the same host.
+
+``is_global`` is also not the whole answer for IPv6 itself. It counts the
+deprecated site-local ``fec0::/10`` (RFC 3879) as global, an address a site's
+own routers still deliver inside the site, and, depending on the release, the
+special-purpose blocks the IANA registry marks not globally reachable that the
+interpreter predates. :data:`NOT_GLOBAL_IPV6` refuses them explicitly, as the
+client-address resolver's snapshot (:mod:`serving.utils.request_ip`) does.
 """
 
 from __future__ import annotations
@@ -44,6 +51,17 @@ NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
 
 #: The prefixes that carry an IPv4 address in their last 32 bits.
 _LAST_32_BITS = (IPV4_COMPATIBLE, IPV4_TRANSLATED, NAT64_WELL_KNOWN)
+
+#: IPv6 ranges that are not public whatever ``is_global`` says of them: the
+#: deprecated site-local block, which CPython counts as global, and the
+#: special-purpose blocks the IANA registry marks not globally reachable that
+#: some releases do (the dummy prefix, documentation, SRv6 segment ids).
+NOT_GLOBAL_IPV6 = (
+    ipaddress.ip_network("fec0::/10"),  # site-local (RFC 3879)
+    ipaddress.ip_network("100:0:0:1::/64"),  # dummy prefix (RFC 9780)
+    ipaddress.ip_network("3fff::/20"),  # documentation (RFC 9637)
+    ipaddress.ip_network("5f00::/16"),  # SRv6 segment ids (RFC 9602)
+)
 
 #: The RFC 6052 §2.2 prefix lengths a NAT64 prefix inside ``64:ff9b:1::/48`` may
 #: have (it is at least /48), with the bytes of the address that hold the IPv4
@@ -120,8 +138,9 @@ def is_public_unicast(address: str | IPAddress) -> bool:
     IPv4 carried in IPv6 is judged as the IPv4 address it reaches (every
     candidate of it must be public). Teredo and local-use NAT64 are refused
     outright: the first tunnels through a relay the gateway does not choose,
-    and the second is, by definition, a private translator's. Anything that is
-    not an IP address is not public.
+    and the second is, by definition, a private translator's. So are
+    site-local addresses and the other ranges of :data:`NOT_GLOBAL_IPV6`.
+    Anything that is not an IP address is not public.
     """
     try:
         ip = parse_ip(address)
@@ -137,4 +156,6 @@ def is_public_unicast(address: str | IPAddress) -> bool:
 
 
 def _is_public(ip: IPAddress) -> bool:
+    if any(ip in network for network in NOT_GLOBAL_IPV6):
+        return False
     return ip.is_global and not ip.is_multicast

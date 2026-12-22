@@ -1,0 +1,2408 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-22 09:43-0500\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../operator/deployment.md:1
+msgid "Deployment Guide"
+msgstr "部署指南"
+
+#: ../operator/deployment.md:3
+msgid ""
+"How to expose, run, upgrade and recover a stack that already starts. If "
+"yours doesn't start yet, begin with [Installation](installation.md"
+"#running-with-docker)."
+msgstr ""
+"本指南讲已经能启动的服务栈如何对外提供访问、运行、升级和恢复。如果你的服务栈还启动不起来，请先看[安装](installation.md"
+"#running-with-docker)。"
+
+#: ../operator/deployment.md:6
+msgid "What the stack is"
+msgstr "服务栈的组成"
+
+#: ../operator/deployment.md:8
+msgid "`make up` starts three containers from `deploy/docker/docker-compose.yml`:"
+msgstr "`make up` 会按 `deploy/docker/docker-compose.yml` 启动三个容器："
+
+#: ../operator/deployment.md:10
+msgid "Service"
+msgstr "服务"
+
+#: ../operator/deployment.md:10
+msgid "Image / build"
+msgstr "镜像 / 构建"
+
+#: ../operator/deployment.md:10
+msgid "Published on"
+msgstr "发布地址"
+
+#: ../operator/deployment.md:12
+msgid "`backend`"
+msgstr ""
+
+#: ../operator/deployment.md:12
+msgid "built from `deploy/docker/Dockerfile.backend`"
+msgstr "由 `deploy/docker/Dockerfile.backend` 构建"
+
+#: ../operator/deployment.md:12
+#, python-brace-format
+msgid "`${BACKEND_HOST:-127.0.0.1}:${BACKEND_PORT:-8080}`"
+msgstr ""
+
+#: ../operator/deployment.md:13
+msgid "`frontend`"
+msgstr ""
+
+#: ../operator/deployment.md:13
+msgid "built from `deploy/docker/Dockerfile.frontend`"
+msgstr "由 `deploy/docker/Dockerfile.frontend` 构建"
+
+#: ../operator/deployment.md:13
+#, python-brace-format
+msgid "`${FRONTEND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3001}`"
+msgstr "`${FRONTEND_HOST:-127.0.0.1}:${FRONTEND_PORT:-3001}`"
+
+#: ../operator/deployment.md:14
+msgid "`postgres`"
+msgstr ""
+
+#: ../operator/deployment.md:14
+msgid "`postgres:16.16`"
+msgstr ""
+
+#: ../operator/deployment.md:14
+#, python-brace-format
+msgid "`127.0.0.1:${DB_PORT:-5432}`"
+msgstr ""
+
+#: ../operator/deployment.md:16
+msgid ""
+"On their shared `hybridinference` network the backend reaches the "
+"database as `postgres:5432`. Under Compose, `DB_PORT` sets only the host "
+"port and `DB_HOST` is ignored (it matters only for a backend started from"
+" source). The optional `pgadmin` service needs the `admin` profile; see "
+"[pgAdmin](database.md#optional-pgadmin)."
+msgstr ""
+"在它们共用的 `hybridinference` 网络中，后端通过 `postgres:5432` 访问数据库。在 Compose "
+"下，`DB_PORT` 只设置主机一侧的端口，`DB_HOST` 会被忽略（它只对从源码启动的后端有意义）。可选的 `pgadmin` "
+"服务需要启用 `admin` profile；见 [pgAdmin](database.md#optional-pgadmin)。"
+
+#: ../operator/deployment.md:22
+msgid "Reaching the stack"
+msgstr "访问服务栈"
+
+#: ../operator/deployment.md:24
+msgid "Keeping it private: an SSH tunnel"
+msgstr "不对外暴露：SSH 隧道"
+
+#: ../operator/deployment.md:26
+msgid "A staging or scratch instance can keep the loopback defaults:"
+msgstr "staging 或临时实例可以保留回环地址的默认设置："
+
+#: ../operator/deployment.md:38
+msgid ""
+"Then open `http://localhost:3001`. Keep the local end on `localhost` or "
+"`127.0.0.1`: the refresh cookie is `Secure` by default (`COOKIE_SECURE`),"
+" which browsers accept only over HTTPS or loopback. Port 8080 is needed "
+"because the console calls the API at the `NEXT_PUBLIC_API_BASE` built "
+"into its image (`http://localhost:8080`; changing it means rebuilding the"
+" frontend). The default `CORS_ALLOWED_ORIGINS` already covers ports "
+"3000–3002 on `localhost` and `127.0.0.1`, and HTTPS on 8443."
+msgstr ""
+"然后打开 `http://localhost:3001`。本地这一端要用 `localhost` 或 `127.0.0.1`：刷新 cookie "
+"默认带 `Secure` 标志（`COOKIE_SECURE`），浏览器只在 HTTPS 或回环地址上接受它。需要转发 8080 "
+"端口，是因为控制台通过构建进镜像的 "
+"`NEXT_PUBLIC_API_BASE`（`http://localhost:8080`；修改它需要重新构建前端）调用 API。默认的 "
+"`CORS_ALLOWED_ORIGINS` 已经包含 `localhost` 和 `127.0.0.1` 上的 3000–3002 端口，以及 "
+"8443 端口上的 HTTPS。"
+
+#: ../operator/deployment.md:46
+msgid "Putting it on the public internet"
+msgstr "把它放到公网上"
+
+#: ../operator/deployment.md:48
+msgid ""
+"The stack doesn't terminate TLS and ships no reverse-proxy configuration."
+" Point your own proxy at `127.0.0.1:3001` (console) or `127.0.0.1:8080` "
+"(gateway) from the host, or at `frontend:3001` / `backend:8080` from a "
+"container on the same Docker network."
+msgstr ""
+"服务栈不终结 TLS，也不提供反向代理配置。代理在主机上时，让它指向 `127.0.0.1:3001`（控制台）或 "
+"`127.0.0.1:8080`（网关）；代理是同一 Docker 网络中的容器时，指向 `frontend:3001` / "
+"`backend:8080`。"
+
+#: ../operator/deployment.md:53
+msgid ""
+"For a proxy on another machine, set `FRONTEND_HOST` in `.env` to an "
+"interface it can reach (`0.0.0.0` for all IPv4), allow only that proxy, "
+"and run `make up`. The console's port exposes the API too, since the "
+"console forwards it ([The public path table](../developer/public-path-"
+"table.md)). Set `BACKEND_HOST` only for direct gateway access. Older "
+"releases bound the console to `0.0.0.0`; if you relied on that, set "
+"`FRONTEND_HOST` before upgrading."
+msgstr ""
+"如果代理在另一台机器上，在 `.env` 中把 `FRONTEND_HOST` 设为它能访问到的网卡地址（`0.0.0.0` 表示所有 IPv4 "
+"网卡），只允许该代理访问，然后运行 `make up`。控制台会转发 API，所以它的端口也暴露了 "
+"API（[公开路径表](../developer/public-path-table.md)）。只有需要直接访问网关时才设置 "
+"`BACKEND_HOST`。旧版本把控制台绑定在 `0.0.0.0` 上；如果你依赖这一点，升级前先设置 `FRONTEND_HOST`。"
+
+#: ../operator/deployment.md:60
+msgid ""
+"List only origins you control in `CORS_ALLOWED_ORIGINS`, each in full "
+"(such as `https://console.example.com`): a page on a listed origin can "
+"call the API with the user's cookies and read the responses. The gateway "
+"refuses `*` and `null`, which earlier releases accepted. A stored one is "
+"ignored with a warning; one in the environment stops the gateway from "
+"starting."
+msgstr ""
+"`CORS_ALLOWED_ORIGINS` 中只列出你控制的源，每个都写完整（例如 "
+"`https://console.example.com`）：列表中某个源上的页面可以带着用户的 cookie 调用 API "
+"并读取响应。网关拒绝早期版本接受的 `*` 和 `null`。数据库中存储的这类值会被忽略并给出警告；环境变量中出现这类值时，网关无法启动。"
+
+#: ../operator/deployment.md:66
+msgid "What your proxy still has to do"
+msgstr "代理仍然要负责的事"
+
+#: ../operator/deployment.md:68
+msgid ""
+"Nothing inside the stack does these. With no proxy in front (say, a "
+"tunnel daemon connecting straight to `127.0.0.1:3001`) you silently go "
+"without them."
+msgstr "服务栈内部不做这些事。前面没有代理时（比如隧道守护进程直连 `127.0.0.1:3001`），这些保护都不存在，而且没有任何警告。"
+
+#: ../operator/deployment.md:71
+msgid "Protection"
+msgstr "防护项"
+
+#: ../operator/deployment.md:71
+msgid "What a proxy in front typically does"
+msgstr "前置代理通常做什么"
+
+#: ../operator/deployment.md:73
+msgid "Next.js Server Action guard"
+msgstr "Next.js Server Action 防护"
+
+#: ../operator/deployment.md:73
+#, python-brace-format
+msgid ""
+"Refuse requests with a `Next-Action` header (`if ($http_next_action) { "
+"return 403; }`), so only the console can invoke its server actions"
+msgstr ""
+"拒绝带 `Next-Action` 请求头的请求（`if ($http_next_action) { return 403; "
+"}`），让只有控制台能调用它的 server action"
+
+#: ../operator/deployment.md:74
+msgid "Request body cap on `/v1/`"
+msgstr "`/v1/` 的请求体大小上限"
+
+#: ../operator/deployment.md:74
+msgid ""
+"Bound request bodies (commonly `client_max_body_size 50m`). The gateway "
+"itself refuses bodies over `REQUEST_MAX_BODY_MB` (32 MiB)"
+msgstr ""
+"限制请求体大小（常见的是 `client_max_body_size 50m`）。网关自己会拒绝超过 "
+"`REQUEST_MAX_BODY_MB`（32 MiB）的请求体"
+
+#: ../operator/deployment.md:75
+msgid "`X-Forwarded-For` rewriting"
+msgstr "`X-Forwarded-For` 重写"
+
+#: ../operator/deployment.md:75
+msgid ""
+"Overwrite a client-supplied chain, so only hops the proxy added reach the"
+" gateway"
+msgstr "覆盖客户端提供的链条，只让代理自己添加的跳到达网关"
+
+#: ../operator/deployment.md:76
+msgid "`Strict-Transport-Security`"
+msgstr "`Strict-Transport-Security`"
+
+#: ../operator/deployment.md:76
+msgid ""
+"Send `Strict-Transport-Security: max-age=31536000; includeSubDomains` on "
+"every HTTPS response, so browsers stop making plain-HTTP requests that "
+"anyone on the path could answer with site cookies ([Cookies another host "
+"can set](#cookies-another-host-can-set))"
+msgstr ""
+"在每个 HTTPS 响应中发送 `Strict-Transport-Security: max-age=31536000; "
+"includeSubDomains`，让浏览器不再发出明文 HTTP 请求，免得网络路径上的任何人用站点 cookie 应答（[其他主机能设置的 "
+"cookie](#cookies-another-host-can-set)）"
+
+#: ../operator/deployment.md:78
+msgid ""
+"The gateway trusts forwarded headers only from proxies you authorize and "
+"never rewrites them; see [Trusted proxies and client IPs](trusted-"
+"proxies-and-client-ips.md)."
+msgstr ""
+"网关只信任你授权的代理发来的转发请求头，并且从不改写它们；见[可信代理与客户端 IP](trusted-proxies-and-client-"
+"ips.md)。"
+
+#: ../operator/deployment.md:81
+msgid "Cookies another host can set"
+msgstr "其他主机能设置的 cookie"
+
+#: ../operator/deployment.md:83
+msgid ""
+"Browsers send the console every cookie set for its host or any parent "
+"domain, so another host of the site, or anyone answering a plain-HTTP "
+"request, can plant one. The session cookie (`REFRESH_TOKEN_COOKIE_NAME`, "
+"default `refresh_token`) therefore gets the strongest prefix the settings"
+" allow:"
+msgstr ""
+"浏览器会把为控制台所在主机及其任一上级域设置的所有 cookie 都发给控制台，所以同一站点的其他主机，或者任何能应答明文 HTTP "
+"请求的人，都能种下 cookie。因此会话 cookie（`REFRESH_TOKEN_COOKIE_NAME`，默认 "
+"`refresh_token`）会加上设置所允许的最强前缀："
+
+#: ../operator/deployment.md:88
+msgid "Settings"
+msgstr "设置项"
+
+#: ../operator/deployment.md:88
+msgid "Session cookie"
+msgstr "会话 cookie"
+
+#: ../operator/deployment.md:88
+msgid "Who else can set it"
+msgstr "还有谁能设置它"
+
+#: ../operator/deployment.md:90
+msgid "`COOKIE_SECURE` on, `COOKIE_DOMAIN` empty (the default)"
+msgstr "`COOKIE_SECURE` 开启，`COOKIE_DOMAIN` 为空（默认）"
+
+#: ../operator/deployment.md:90
+msgid "`__Host-refresh_token`"
+msgstr "`__Host-refresh_token`"
+
+#: ../operator/deployment.md:90
+msgid ""
+"Nobody: a browser accepts a `__Host-` cookie only from its own host, over"
+" HTTPS, on `/` and without a `Domain`"
+msgstr "没有：浏览器只接受来自其所属主机、经 HTTPS 设置、路径为 `/` 且不带 `Domain` 的 `__Host-` cookie"
+
+#: ../operator/deployment.md:91
+msgid "`COOKIE_SECURE` on, `COOKIE_DOMAIN` set"
+msgstr "`COOKIE_SECURE` 开启，设置了 `COOKIE_DOMAIN`"
+
+#: ../operator/deployment.md:91
+msgid "`__Secure-refresh_token`, for that domain"
+msgstr "`__Secure-refresh_token`，作用于该域名"
+
+#: ../operator/deployment.md:91
+msgid "Every host of the site, over HTTPS"
+msgstr "站点的每个主机，经 HTTPS"
+
+#: ../operator/deployment.md:92
+msgid "`COOKIE_SECURE` off"
+msgstr "`COOKIE_SECURE` 关闭"
+
+#: ../operator/deployment.md:92
+msgid "`refresh_token`"
+msgstr "`refresh_token`"
+
+#: ../operator/deployment.md:92
+msgid "Every host of the site, and anyone who answers a plain-HTTP request"
+msgstr "站点的每个主机，以及能应答明文 HTTP 请求的任何人"
+
+#: ../operator/deployment.md:94
+msgid ""
+"Compose passes the setting to the console too, which strips the cookie "
+"from requests to the apps it relays."
+msgstr "Compose 也会把这个设置传给控制台，控制台会从转发给其他应用的请求中去掉这个 cookie。"
+
+#: ../operator/deployment.md:96
+msgid ""
+"If you write a prefix yourself, the gateway won't start with `__Host-` "
+"unless `COOKIE_SECURE` is on and `COOKIE_DOMAIN` empty, or with "
+"`__Secure-` unless `COOKIE_SECURE` is on."
+msgstr ""
+"如果你自己写了前缀：名字带 `__Host-` 时，除非 `COOKIE_SECURE` 开启且 `COOKIE_DOMAIN` "
+"为空，网关不会启动；名字带 `__Secure-` 时，除非 `COOKIE_SECURE` 开启，网关也不会启动。"
+
+#: ../operator/deployment.md:99
+msgid ""
+"**Every browser is signed out once** when an upgrade renames the cookie "
+"(as it does for the default behind HTTPS) and whenever you change "
+"`COOKIE_SECURE` or `COOKIE_DOMAIN` in **Admin → Settings → Sign-in & "
+"security**. The gateway never reads the old name or a cookie sent twice. "
+"A setting written with `__Secure-` also renames the device cookie from "
+"`__Secure-<name>_device` to `<name>_device`."
+msgstr ""
+"**所有浏览器都会被登出一次**：升级改变 cookie 名字时（HTTPS 后面的默认值就会改名），以及你在 **Admin → "
+"Settings → Sign-in & security** 中修改 `COOKIE_SECURE` 或 `COOKIE_DOMAIN` "
+"时。网关从不读取旧名字的 cookie，也不读取重复发送的 cookie。设置中写了 `__Secure-` 时，设备 cookie 也会从 "
+"`__Secure-<name>_device` 改名为 `<name>_device`。"
+
+#: ../operator/deployment.md:105
+msgid ""
+"Without a `__Host-` name, a request that sends the session cookie twice "
+"gets a 401 with `error.type` `session_cookie_repeated`, and every copy is"
+" expired."
+msgstr ""
+"名字不带 `__Host-` 时，发送两次会话 cookie 的请求会得到 401，其 `error.type` 为 "
+"`session_cookie_repeated`，每一份副本都会被设为过期。"
+
+#: ../operator/deployment.md:108
+msgid ""
+"Another host of the site can still sign a browser out by planting a "
+"second copy, or sign a cookieless browser in to an account of its "
+"choosing, where the user's next actions (creating an API key, sending a "
+"request) land. Planted copies set `Partitioned`, or nameless with a value"
+" starting `<cookie name>=`, can't be expired by the gateway; current "
+"browsers refuse both under a `__Host-` name. The device cookie ([The "
+"first admin account](#the-first-admin-account)) lives on `/auth`, where "
+"`__Host-` isn't allowed. Its entries are signed, so a planted copy can't "
+"make a browser recognized, but it can replace the browser's own entries "
+"and put its other accounts under the shared sign-in limits. Single sign-"
+"on cookies take the session cookie's prefix (step 6 of [Connect a "
+"provider](sso.md#connect-a-provider))."
+msgstr ""
+"同一站点的其他主机仍可以种下第二份副本把浏览器登出，或者让没有 cookie 的浏览器登录到它选定的账号，用户接下来的操作（创建 API "
+"key、发送请求）都会落到这个账号上。设置了 `Partitioned` 的副本，或者没有名字、值以 `<cookie name>=` "
+"开头的副本，网关无法使其过期；当前的浏览器在 `__Host-` 名字下会拒绝这两种副本。设备 cookie（[第一个管理员账号](#the-"
+"first-admin-account)）位于 `/auth`，这个路径不允许 "
+"`__Host-`。它的条目带有签名，种下的副本不能让浏览器被识别，但可以取代浏览器自己的条目，让该浏览器上的其他账号受共享登录限制的约束。单点登录"
+" cookie 使用会话 cookie 的前缀（[接入 provider](sso.md#connect-a-provider) 的第 6 步）。"
+
+#: ../operator/deployment.md:120
+msgid "Sign-in requests from other pages"
+msgstr "来自其他页面的登录请求"
+
+#: ../operator/deployment.md:122
+msgid ""
+"A form or `no-cors` fetch from any page of the site reaches the console "
+"with the session cookie, CORS or not. So the gateway refuses state-"
+"changing requests under `/auth` (any method but `GET`, `HEAD`, `OPTIONS`)"
+" unless the browser's headers show the console sent them:"
+msgstr ""
+"同一站点任何页面上的表单或 `no-cors` fetch 都会带着会话 cookie 到达控制台，与 CORS 无关。所以对于 `/auth` "
+"下改变状态的请求（`GET`、`HEAD`、`OPTIONS` 以外的任何方法），除非浏览器的请求头表明它来自控制台，网关都会拒绝："
+
+#: ../operator/deployment.md:127
+msgid "`Sec-Fetch-Site: same-origin` or `none` passes."
+msgstr "`Sec-Fetch-Site: same-origin` 或 `none` 放行。"
+
+#: ../operator/deployment.md:128
+msgid ""
+"Other `Sec-Fetch-Site` values need a trusted `Origin`: `FRONTEND_URL`'s, "
+"`BASE_URL`'s or one in `CORS_ALLOWED_ORIGINS` (never `*` or `null`)."
+msgstr ""
+"其他 `Sec-Fetch-Site` 值需要受信任的 `Origin`：`FRONTEND_URL` 或 `BASE_URL` 的源，或 "
+"`CORS_ALLOWED_ORIGINS` 中的一项（从不包括 `*` 或 `null`）。"
+
+#: ../operator/deployment.md:130
+msgid ""
+"Without `Sec-Fetch-Site`, a trusted `Origin` or the request's own host "
+"passes (over HTTPS while `COOKIE_SECURE` is on)."
+msgstr ""
+"没有 `Sec-Fetch-Site` 时，`Origin` 受信任或等于请求自身的主机即放行（`COOKIE_SECURE` 开启时还要求 "
+"HTTPS）。"
+
+#: ../operator/deployment.md:132
+msgid "A request with neither header (a server or script) passes."
+msgstr "两个请求头都没有的请求（来自服务器或脚本）放行。"
+
+#: ../operator/deployment.md:134
+msgid ""
+"Refusals get a 403 with `error.type` `cross_origin_request`, and the "
+"`Origin` is logged. A console that calls the gateway on another host "
+"(`NEXT_PUBLIC_API_BASE`) passes if its address is `FRONTEND_URL` or in "
+"`CORS_ALLOWED_ORIGINS`. The guard covers only `/auth`; the apps relayed "
+"on the console's origin, `/agents` and `/pgadmin`, pass as `same-origin` "
+"and must protect themselves."
+msgstr ""
+"被拒绝的请求得到 403，其 `error.type` 为 `cross_origin_request`，网关会记录该 "
+"`Origin`。在另一个主机上调用网关的控制台（`NEXT_PUBLIC_API_BASE`），只要它的地址是 `FRONTEND_URL` "
+"或在 `CORS_ALLOWED_ORIGINS` 中就会放行。这道检查只覆盖 `/auth`；控制台在自己的源上转发的应用 `/agents` "
+"和 `/pgadmin` 作为 `same-origin` 放行，必须自己做防护。"
+
+#: ../operator/deployment.md:141
+msgid "Splitting inference traffic at the entry"
+msgstr "在入口分流推理流量"
+
+#: ../operator/deployment.md:143
+msgid ""
+"By default every request goes through the console, so restarting or "
+"releasing the console cuts long streams. An entry that routes by path (an"
+" Ingress rule, a tunnel's path routing, a load balancer) can instead send"
+" the `entry_split` paths of the public path manifest, `/v1` and "
+"`/anthropic`, straight to the gateway. No entry configuration ships for "
+"this. To undo it, remove the two rules: the console still forwards both "
+"prefixes, provided the gateway still trusts it and its stop grace period "
+"is unchanged. A gateway release still gives open requests 5 seconds after"
+" the stop signal."
+msgstr ""
+"默认情况下所有请求都经过控制台，所以重启或发布控制台会打断长流式请求。能按路径路由的入口（Ingress "
+"规则、隧道的路径路由、负载均衡器）可以改为把公开路径清单中的 `entry_split` 路径 `/v1` 和 `/anthropic` "
+"直接发给网关。仓库不提供这种入口配置。要撤销，删掉这两条规则即可：只要网关仍信任控制台、其停止宽限期没有改变，控制台仍会转发这两个前缀。网关发布时，打开的请求在停止信号之后仍有"
+" 5 秒。"
+
+#: ../operator/deployment.md:152
+msgid "The entry must meet these conditions on the split paths:"
+msgstr "在分流的路径上，入口必须满足以下条件："
+
+#: ../operator/deployment.md:154
+msgid "#"
+msgstr ""
+
+#: ../operator/deployment.md:154
+msgid "Condition"
+msgstr "条件"
+
+#: ../operator/deployment.md:156
+msgid "E1"
+msgstr ""
+
+#: ../operator/deployment.md:156
+#, python-format
+msgid ""
+"Only paths equal to `/v1` or `/anthropic`, or starting with `/v1/` or "
+"`/anthropic/`, go to the gateway, matched after resolving `.`, `..` and "
+"percent-encoding (`/v1/%2e%2e/openapi.json` is not under `/v1`)"
+msgstr ""
+"只有等于 `/v1` 或 `/anthropic`、或以 `/v1/` 或 `/anthropic/` 开头的路径发给网关，并且先解析 "
+"`.`、`..` 和百分号编码再匹配（`/v1/%2e%2e/openapi.json` 不在 `/v1` 之下）"
+
+#: ../operator/deployment.md:157
+msgid "E2"
+msgstr ""
+
+#: ../operator/deployment.md:157
+msgid ""
+"No response buffering, and no reading a whole request body before "
+"forwarding"
+msgstr "不缓冲响应，也不把请求体整份读完再转发"
+
+#: ../operator/deployment.md:158
+msgid "E3"
+msgstr ""
+
+#: ../operator/deployment.md:158
+msgid ""
+"Idle timeout longer than the gateway's `REQUEST_TIMEOUT_SECONDS`; any "
+"total-duration limit at least `STREAM_REQUEST_TIMEOUT_SECONDS`. Streams "
+"send a keepalive every 15 seconds"
+msgstr ""
+"空闲超时长于网关的 `REQUEST_TIMEOUT_SECONDS`；对总时长的任何限制不短于 "
+"`STREAM_REQUEST_TIMEOUT_SECONDS`。流式响应每 15 秒发送一次 keepalive"
+
+#: ../operator/deployment.md:159
+msgid "E4"
+msgstr ""
+
+#: ../operator/deployment.md:159
+msgid ""
+"Body limit no lower than the gateway's own, file uploads under `/v1` "
+"included"
+msgstr "请求体大小限制不低于网关自己的限制，包括 `/v1` 下的文件上传"
+
+#: ../operator/deployment.md:160
+msgid "E5"
+msgstr ""
+
+#: ../operator/deployment.md:160
+msgid "A client disconnect closes the request to the gateway"
+msgstr "客户端断开时，关闭到网关的请求"
+
+#: ../operator/deployment.md:161
+msgid "E6"
+msgstr ""
+
+#: ../operator/deployment.md:161
+msgid ""
+"It overwrites the client's forwarding header (`X-Forwarded-For` or `CF-"
+"Connecting-IP`)"
+msgstr "覆盖客户端送来的转发头（`X-Forwarded-For` 或 `CF-Connecting-IP`）"
+
+#: ../operator/deployment.md:162
+msgid "E7"
+msgstr ""
+
+#: ../operator/deployment.md:162
+msgid "Only the entry and the console can reach the gateway's port"
+msgstr "只有入口和控制台能访问网关的端口"
+
+#: ../operator/deployment.md:163
+msgid "E8"
+msgstr ""
+
+#: ../operator/deployment.md:163
+msgid ""
+"It never resends a `POST` that reached the gateway; retrying a connection"
+" that failed to open is fine"
+msgstr "从不重发已经到达网关的 `POST`；连接没能建立时重试没有问题"
+
+#: ../operator/deployment.md:164
+msgid "E9"
+msgstr ""
+
+#: ../operator/deployment.md:164
+msgid ""
+"Removing an instance from rotation stops new requests but keeps open "
+"connections; see [Handing traffic to a new gateway process](#handing-"
+"traffic-to-a-new-gateway-process)"
+msgstr ""
+"把实例移出轮换时，停止发送新请求，但保留已打开的连接；见[把流量交给新的网关进程](#handing-traffic-to-a-new-"
+"gateway-process)"
+
+#: ../operator/deployment.md:166
+msgid ""
+"Split responses lack the console's `X-Frame-Options` and `Referrer-"
+"Policy` (the gateway sends `X-Content-Type-Options: nosniff` itself), and"
+" a `502`, `503` or `504` has the entry's body instead of the console's "
+"OpenAI-shaped JSON. `peer_ip` in the gateway request log shows which way "
+"a request came."
+msgstr ""
+"分流后的响应没有控制台的 `X-Frame-Options` 和 `Referrer-Policy`（网关自己会发送 `X-Content-"
+"Type-Options: nosniff`），`502`、`503` 或 `504` 的响应体来自入口，而不是控制台那种 OpenAI 格式的 "
+"JSON。网关请求日志中的 `peer_ip` 显示请求走的是哪条路。"
+
+#: ../operator/deployment.md:171
+msgid "Client addresses with the entry in front"
+msgstr "入口在前面时的客户端地址"
+
+#: ../operator/deployment.md:173
+msgid ""
+"Client addresses must resolve as before, even with the console stopped, "
+"without trusting more: keep `TRUST_PROXY_HEADERS` on, don't trust a "
+"network that hosts other workloads, and don't accept `unknown` addresses."
+" With static trust, keep the console's entry and add the entry's exact "
+"peer address to `TRUSTED_PROXIES` (for `X-Forwarded-For`) or "
+"`TRUSTED_CLOUDFLARE_NETWORKS` (for Cloudflare). Behind a loopback port "
+"mapping every process on the host shares one address; fix that first. "
+"Kubernetes proxy discovery doesn't support the split: an entry outside "
+"the discovered Service resolves to `unknown`, and with the frontend "
+"stopped `/health/ready` returns `503 proxy_discovery_unavailable`. Keep "
+"the console's forwarding there."
+msgstr ""
+"客户端地址必须像以前一样解析，即使控制台已停止，也不能多信任任何东西：保持 `TRUST_PROXY_HEADERS` "
+"开启，不要信任承载其他工作负载的网络，不要接受 `unknown` 地址。使用静态信任时，保留控制台那一项，再把入口的确切对端地址加入 "
+"`TRUSTED_PROXIES`（`X-Forwarded-For`）或 "
+"`TRUSTED_CLOUDFLARE_NETWORKS`（Cloudflare）。在回环端口映射之后，主机上的所有进程共用一个地址；先解决这个问题。Kubernetes"
+" 代理发现不支持分流：位于发现的 Service 之外的入口会解析为 `unknown`，前端停止时 `/health/ready` 返回 "
+"`503 proxy_discovery_unavailable`。在那里请保留由控制台转发。"
+
+#: ../operator/deployment.md:184
+msgid "Checking an entry split with the probe"
+msgstr "用探针检查入口分流"
+
+#: ../operator/deployment.md:186
+#, python-format
+msgid ""
+"`ops/dev/entry_split_probe.py` tests inference through the address your "
+"clients use, with or without the split, and never retries. It runs long "
+"streams on `/v1/chat/completions`, `/v1/responses` and "
+"`/anthropic/v1/messages` (frame timing, end marker, usage report), fixed-"
+"rate short requests on the same paths, and boundary checks from `deploy"
+"/public-paths.json`: split prefixes reach the gateway, `/docs` and "
+"`/v1/%2e%2e/openapi.json` don't respond, and a missing key gets `401`."
+msgstr ""
+"`ops/dev/entry_split_probe.py` 通过客户端使用的地址测试推理，分流与否都适用，并且从不重试。它在 "
+"`/v1/chat/completions`、`/v1/responses` 和 `/anthropic/v1/messages` "
+"上运行长流式请求（检查帧时间、结束标记和用量报告），以固定速率在同样的路径上发送短请求，并依据 `deploy/public-"
+"paths.json` 做边界检查：分流前缀能到达网关，`/docs` 和 `/v1/%2e%2e/openapi.json` 没有响应，缺少 "
+"key 时得到 `401`。"
+
+#: ../operator/deployment.md:194
+msgid ""
+"Point the long streams at a synthetic upstream such as the example's fake"
+" provider (`distributions/example/fixtures/fake-openai-"
+"provider/server.py`); with `--stream-frames 600 --frame-interval-ms 100`,"
+" a buffering entry shows up as bursts:"
+msgstr ""
+"让长流式请求指向一个合成上游，例如示例中的假 provider（`distributions/example/fixtures/fake-"
+"openai-provider/server.py`）；使用 `--stream-frames 600 --frame-interval-ms "
+"100` 时，会缓冲的入口表现为帧成批到达："
+
+#: ../operator/deployment.md:205
+msgid ""
+"It reads the key from the variable named by `--api-key-env` (default "
+"`PROBE_API_KEY`) and exits `0` only if nothing failed. With the split in "
+"place, nothing may fail while you release, restart or stop the console. "
+"Run against the gateway's own port, it reports `/docs` reachable (hence "
+"E7)."
+msgstr ""
+"它从 `--api-key-env` 指定的变量读取 key（默认 `PROBE_API_KEY`），只有没有任何失败时退出码才是 "
+"`0`。分流到位后，在发布、重启或停止控制台期间不允许有任何失败。如果指向网关自己的端口，它会报告 `/docs` 可访问（因此有 E7）。"
+
+#: ../operator/deployment.md:210
+msgid "Everyday operations"
+msgstr "日常运维"
+
+#: ../operator/deployment.md:212
+msgid "Run these from the repository root:"
+msgstr "在仓库根目录运行以下命令："
+
+#: ../operator/deployment.md:227
+msgid ""
+"`make up` and `make build` create the external volume "
+"`hybridinference_postgres_data` if needed and migrate with the backend "
+"image before starting; `make restart` migrates nothing. Pass profiles on "
+"the command line, which outranks every env file: `make up "
+"COMPOSE_PROFILES=admin` (comma-separated). For lasting host-local choices"
+" such as profiles and `PGADMIN_PUBLISH`, copy `.ops.env.example` to "
+"`.ops.env` and uncomment what you need."
+msgstr ""
+"`make up` 和 `make build` 会在需要时创建外部卷 "
+"`hybridinference_postgres_data`，并在启动前用后端镜像执行迁移；`make restart` "
+"不执行任何迁移。在命令行上指定 profile，命令行的优先级高于所有 env 文件：`make up "
+"COMPOSE_PROFILES=admin`（逗号分隔）。要长期保留本机的选择（例如 profile 和 "
+"`PGADMIN_PUBLISH`），把 `.ops.env.example` 复制为 `.ops.env`，再取消注释需要的项。"
+
+#: ../operator/deployment.md:235
+msgid "Diagnostics, deployment and recovery"
+msgstr "诊断、部署与恢复"
+
+#: ../operator/deployment.md:246
+msgid ""
+"Set `GATEWAY_API_KEY` for authenticated inference checks. `make smoke` "
+"runs the distribution's own `smoke.py` if it has one."
+msgstr "为需要认证的推理检查设置 `GATEWAY_API_KEY`。如果发行版自带 `smoke.py`，`make smoke` 会运行它。"
+
+#: ../operator/deployment.md:248
+msgid ""
+"`make deploy` records what's running, pulls the pinned images, migrates "
+"with the new backend image, switches over and runs the acceptance smoke. "
+"Any failure after the switch, interruption included, restores the "
+"previous images and re-runs acceptance on them."
+msgstr ""
+"`make deploy` "
+"会记录正在运行的内容，拉取固定的镜像，用新的后端镜像执行迁移，然后切换并运行验收冒烟测试。切换之后的任何失败（包括被中断）都会恢复旧镜像，并在旧镜像上再次运行验收。"
+
+#: ../operator/deployment.md:252
+msgid ""
+"`make rollback` starts the recorded previous images without running their"
+" migrations."
+msgstr "`make rollback` 启动记录下的旧镜像，不运行它们的迁移。"
+
+#: ../operator/deployment.md:254
+msgid ""
+"The record lives in `.ops/<distribution>/` (`.ops/none/` without a "
+"distribution, under a `COMPOSE_PROJECT_NAME` subdirectory if the shell "
+"sets it): `images.env` pins the images, `previous.json` and "
+"`current.json` describe the releases, written only once a release is "
+"accepted. While `images.env` exists, `make up`, `make migrate` and the "
+"other lifecycle commands use the pinned images and `make build` refuses; "
+"delete it to return to source builds."
+msgstr ""
+"记录保存在 `.ops/<distribution>/` 中（没有发行版时为 `.ops/none/`；shell 设置了 "
+"`COMPOSE_PROJECT_NAME` 时还会再加一层以它命名的子目录）：`images.env` 固定镜像，`previous.json`"
+" 和 `current.json` 描述各个发布版本，只在版本通过验收后才写入。`images.env` 存在期间，`make up`、`make"
+" migrate` 和其他生命周期命令都使用固定的镜像，`make build` 会拒绝执行；删除它即可回到从源码构建。"
+
+#: ../operator/deployment.md:261
+msgid ""
+"`make backup` writes `.ops/<distribution>/gateway.dump` unless you set "
+"`BACKUP`. The dump contains every stored secret: keep it private and copy"
+" it off the host. [Backup](database.md#backup) covers `make restore-"
+"check`."
+msgstr ""
+"不设置 `BACKUP` 时，`make backup` 写到 "
+"`.ops/<distribution>/gateway.dump`。转储包含所有已存储的密钥：请妥善保管，并复制到主机之外。`make "
+"restore-check` 见[备份](database.md#backup)。"
+
+#: ../operator/deployment.md:265
+msgid "Handing traffic to a new gateway process"
+msgstr "把流量交给新的网关进程"
+
+#: ../operator/deployment.md:267
+msgid ""
+"A release can run a new gateway process beside the old one, drain the old"
+" one, and stop it once nothing is left, losing no request, log row or "
+"cost. (A plain stop signal still gives open requests five seconds.)"
+msgstr "发布时可以在旧网关进程旁边运行一个新进程，排空旧进程，等它没有剩余工作时再停止，不丢失任何请求、日志行或费用。（单纯的停止信号仍给打开的请求五秒。）"
+
+#: ../operator/deployment.md:271
+msgid ""
+"The handoff routes exist only if the process has `HANDOFF_TOKEN`, a "
+"random value of 32+ characters, in its environment; otherwise they return"
+" 404. They live under `/internal/handoff`, which neither the console nor "
+"an entry forwards. Call each process at its own address with "
+"`Authorization: Bearer <HANDOFF_TOKEN>`. Don't use the administrator "
+"token, which is read-only for changes wherever administrators need a "
+"second factor."
+msgstr ""
+"只有进程环境中有 `HANDOFF_TOKEN`（至少 32 个字符的随机值）时，交接路由才存在；否则它们返回 404。这些路由位于 "
+"`/internal/handoff` 下，控制台和入口都不会转发。用 `Authorization: Bearer "
+"<HANDOFF_TOKEN>` 在每个进程自己的地址上调用。不要用管理员令牌：在要求管理员第二重验证的部署中，它对修改是只读的。"
+
+#: ../operator/deployment.md:278
+msgid "Call"
+msgstr "调用"
+
+#: ../operator/deployment.md:278
+msgid "What it does"
+msgstr "作用"
+
+#: ../operator/deployment.md:280
+msgid "`GET /internal/handoff`"
+msgstr "`GET /internal/handoff`"
+
+#: ../operator/deployment.md:280
+msgid ""
+"The state (`serving`, `draining` or `sealed`), the work under way, "
+"`blocking` (why a seal would fail now) and `idle`"
+msgstr "状态（`serving`、`draining` 或 `sealed`）、正在进行的工作、`blocking`（封口此刻会失败的原因）和 `idle`"
+
+#: ../operator/deployment.md:281
+msgid "`POST /internal/handoff/drain`"
+msgstr "`POST /internal/handoff/drain`"
+
+#: ../operator/deployment.md:281
+msgid "Begins draining"
+msgstr "开始排空"
+
+#: ../operator/deployment.md:282
+msgid "`POST /internal/handoff/seal`"
+msgstr "`POST /internal/handoff/seal`"
+
+#: ../operator/deployment.md:282
+msgid ""
+"Seals if nothing is left (200); otherwise returns 409 with `blocking` and"
+" keeps draining"
+msgstr "没有剩余工作时封口（200）；否则返回 409 和 `blocking`，并继续排空"
+
+#: ../operator/deployment.md:283
+msgid "`POST /internal/handoff/resume`"
+msgstr "`POST /internal/handoff/resume`"
+
+#: ../operator/deployment.md:283
+msgid "Serves normally again, from draining or sealed; this abandons a release"
+msgstr "从排空或封口状态恢复正常服务；这会放弃本次发布"
+
+#: ../operator/deployment.md:285
+msgid "A release runs in this order:"
+msgstr "发布按这个顺序进行："
+
+#: ../operator/deployment.md:287
+msgid ""
+"Start the new process and accept it: `/health/ready` returns 200 and it "
+"serves the acceptance requests."
+msgstr "启动新进程并验收：`/health/ready` 返回 200，并且能处理验收请求。"
+
+#: ../operator/deployment.md:289
+msgid "Take the old process out of the entry's rotation (E9)."
+msgstr "把旧进程从入口的分配中摘掉（E9）。"
+
+#: ../operator/deployment.md:290
+msgid "Drain the old process."
+msgstr "让旧进程开始排空。"
+
+#: ../operator/deployment.md:291
+msgid "Call seal until it returns 200. Polling never holds a drain open."
+msgstr "反复调用 seal，直到返回 200。轮询从不会让排空无法结束。"
+
+#: ../operator/deployment.md:292
+msgid "Stop the old process."
+msgstr "停止旧进程。"
+
+#: ../operator/deployment.md:294
+msgid ""
+"If the seal takes longer than expected (a request can run up to "
+"`STREAM_REQUEST_TIMEOUT_SECONDS`, an hour by default), don't stop the "
+"process. Record the release as unfinished and read `blocking`. To abandon"
+" the release, resume the old process and remove the new one."
+msgstr ""
+"如果封口耗时超出预期（请求最长可以运行 "
+"`STREAM_REQUEST_TIMEOUT_SECONDS`，默认一小时），不要停止进程。把发布记为未完成，并查看 "
+"`blocking`。要放弃发布，恢复旧进程并移除新进程。"
+
+#: ../operator/deployment.md:299
+msgid ""
+"A draining process still serves whatever reaches it, but `/health/ready` "
+"returns 503 `\"reason\": \"draining\"` (`/health` stays 200), responses "
+"carry `Connection: close`, idle connections close after five seconds, "
+"batch items and scheduled jobs are left to the other process, and "
+"[experiment](experiments.md) shadows stop (running ones are cancelled "
+"after five seconds)."
+msgstr ""
+"排空中的进程仍会处理到达它的请求，但 `/health/ready` 返回 503 `\"reason\": "
+"\"draining\"`（`/health` 仍为 200），响应带 `Connection: "
+"close`，空闲连接五秒后关闭，批处理条目和定时任务留给另一个进程，[实验](experiments.md)的影子请求停止（正在运行的五秒后取消）。"
+
+#: ../operator/deployment.md:306
+msgid "`blocking`"
+msgstr "`blocking`"
+
+#: ../operator/deployment.md:306
+msgid "What is left"
+msgstr "还剩什么"
+
+#: ../operator/deployment.md:308
+msgid "`requests_in_flight`"
+msgstr "`requests_in_flight`"
+
+#: ../operator/deployment.md:308
+msgid "A request in progress, streams included"
+msgstr "一个进行中的请求，包括流式请求"
+
+#: ../operator/deployment.md:309
+msgid "`connections_open`"
+msgstr "`connections_open`"
+
+#: ../operator/deployment.md:309
+msgid "An open client connection, apart from the release's own calls and probes"
+msgstr "一个打开的客户端连接，发布自身的调用和探活除外"
+
+#: ../operator/deployment.md:310
+msgid "`background_writes`"
+msgstr "`background_writes`"
+
+#: ../operator/deployment.md:310
+msgid ""
+"Work a request left behind, such as a cost increment or an alert being "
+"sent"
+msgstr "请求留下的工作，例如一次费用累加或一条正在发送的告警"
+
+#: ../operator/deployment.md:311
+msgid "`request_log_unwritten`"
+msgstr "`request_log_unwritten`"
+
+#: ../operator/deployment.md:311
+msgid "Request-log rows queued or being written"
+msgstr "排队或正在写入的请求日志行"
+
+#: ../operator/deployment.md:312
+msgid "`request_log_lost`"
+msgstr "`request_log_lost`"
+
+#: ../operator/deployment.md:312
+msgid ""
+"A request-log row dropped or failed since the process started. Never "
+"clears"
+msgstr "进程启动以来有请求日志行被丢弃或写入失败。不会消除"
+
+#: ../operator/deployment.md:313
+msgid "`stream_close_abandoned`"
+msgstr "`stream_close_abandoned`"
+
+#: ../operator/deployment.md:313
+msgid ""
+"A stream close cut short after ten seconds; its billing or logging may be"
+" incomplete. Never clears"
+msgstr "某个流的关闭在十秒后被中断，它的计费或日志可能不完整。不会消除"
+
+#: ../operator/deployment.md:314
+msgid "`batch_work_running`"
+msgstr "`batch_work_running`"
+
+#: ../operator/deployment.md:314
+msgid "A batch item, validation, sealing, delivery or sweep still running here"
+msgstr "本进程中仍在运行的批处理条目、校验、封口、投递或清扫"
+
+#: ../operator/deployment.md:315
+msgid "`experiments_unwritten`"
+msgstr "`experiments_unwritten`"
+
+#: ../operator/deployment.md:315
+msgid ""
+"An experiment shadow still running here, or a result row not yet written "
+"(dropped rows don't count)"
+msgstr "本进程中仍在运行的实验影子请求，或尚未写入的结果行（已丢弃的行不计入）"
+
+#: ../operator/deployment.md:316
+msgid "`scheduled_jobs_running`"
+msgstr "`scheduled_jobs_running`"
+
+#: ../operator/deployment.md:316
+msgid "A scheduled job, or a broadcast still sending"
+msgstr "一个定时任务，或一封仍在发送的群发邮件"
+
+#: ../operator/deployment.md:317
+msgid "`spend_unwritten`"
+msgstr "`spend_unwritten`"
+
+#: ../operator/deployment.md:317
+msgid ""
+"A cost not yet added to the counters, or, in the shared spend mode, a "
+"reservation not yet settled"
+msgstr "一笔尚未计入计数器的费用，或在共享花费模式下一笔尚未结算的预留"
+
+#: ../operator/deployment.md:318
+msgid "`spend_unconfirmed`"
+msgstr "`spend_unconfirmed`"
+
+#: ../operator/deployment.md:318
+msgid ""
+"A cost waiting won't confirm: refused by the counters, a write with "
+"unknown outcome, or, in the shared spend mode, a quarantined reservation "
+"or refused increment. Never clears"
+msgstr "一笔等待也无法确认的费用：被计数器拒绝、写入结果未知，或在共享花费模式下被隔离的预留或被拒绝的累加。不会消除"
+
+#: ../operator/deployment.md:320
+msgid ""
+"A reason that never clears keeps the process draining for life: keep it, "
+"record the status and reconcile before stopping it. You can't force a "
+"seal, and clearing the records isn't reconciling. An empty `blocking` "
+"also means every recorded cost is confirmed (each ledger in `spend` "
+"reports `confirmed`)."
+msgstr ""
+"出现不会消除的原因时，进程会一直处于排空状态：保留它，记录状态，对账之后再停止。封口无法强制执行，清除记录也不等于对账。`blocking` "
+"为空同时表示所有记录的费用都已确认（`spend` 中的每个账本都报告 `confirmed`）。"
+
+#: ../operator/deployment.md:325
+msgid ""
+"Sealing is atomic. Afterwards every request gets 503 `instance_sealed` "
+"before any upstream call and is counted in `requests.refused_after_seal`;"
+" any such refusal means the handover wasn't clean. At shutdown the "
+"process logs `handoff_state_at_shutdown`."
+msgstr ""
+"封口是原子操作。此后每个请求在任何上游调用之前就得到 503 `instance_sealed`，并计入 "
+"`requests.refused_after_seal`；出现任何这种拒绝都说明交接不干净。关闭时，进程会记录 "
+"`handoff_state_at_shutdown`。"
+
+#: ../operator/deployment.md:330
+msgid ""
+"Run one uvicorn worker per instance; with several workers on one port, or"
+" under gunicorn, drain and seal return 409. While two processes overlap, "
+"each enforces per-user concurrency, login rate limits and auth blocks "
+"separately (a user can briefly get double concurrency). Budgets are "
+"shared only in the shared spend mode, switched on with every process "
+"stopped."
+msgstr ""
+"每个实例只运行一个 uvicorn worker；同一端口上有多个 worker，或运行在 gunicorn 下时，drain 和 seal 返回"
+" "
+"409。两个进程并行期间，各自独立执行每用户并发限制、登录频率限制和认证封禁（一个用户可能短暂拥有两倍并发）。只有在共享花费模式下预算才是共享的，该模式需在所有进程停止时开启。"
+
+#: ../operator/deployment.md:336
+msgid "What a change actually requires"
+msgstr "改动之后到底要做什么"
+
+#: ../operator/deployment.md:338
+msgid "You changed"
+msgstr "你改了什么"
+
+#: ../operator/deployment.md:338
+msgid "Do this"
+msgstr "该怎么做"
+
+#: ../operator/deployment.md:340
+msgid "A setting in **Admin → Settings**"
+msgstr "**Admin → Settings** 中的设置项"
+
+#: ../operator/deployment.md:340
+msgid ""
+"Nothing, unless marked **Restart required**: then **Restart backend**, or"
+" `make restart s=backend`"
+msgstr ""
+"什么都不用做，除非它标有 **Restart required**：这时选择 **Restart backend**，或运行 `make "
+"restart s=backend`"
+
+#: ../operator/deployment.md:341
+msgid ""
+"A value in `.env` that stays in the environment: the database connection,"
+" ports, console values"
+msgstr "`.env` 中留在环境变量里的值：数据库连接、端口、控制台的值"
+
+#: ../operator/deployment.md:341
+msgid ""
+"`make up`. Containers read `env_file` only when created, so `docker "
+"compose restart` keeps the old values"
+msgstr "`make up`。容器只在创建时读取 `env_file`，所以 `docker compose restart` 会保留旧值"
+
+#: ../operator/deployment.md:342
+msgid "Any other value in `.env`"
+msgstr "`.env` 里的其他值"
+
+#: ../operator/deployment.md:342
+msgid ""
+"Nothing, once the database has the setting; change it in Admin (see "
+"[Upgrading a deployment that kept its settings in `.env`](#upgrading-a"
+"-deployment-that-kept-its-settings-in-env))"
+msgstr ""
+"数据库中已有该设置项后不会有任何效果；请在 Admin 中修改（见[升级把设置放在 `.env` 里的部署](#upgrading-a"
+"-deployment-that-kept-its-settings-in-env)）"
+
+#: ../operator/deployment.md:343
+msgid "The model catalog, routing policy or alert rules"
+msgstr "模型目录、路由策略或告警规则"
+
+#: ../operator/deployment.md:343
+msgid "Follow the **Restart required** marker; no rebuild"
+msgstr "按 **Restart required** 标记操作；无需重新构建"
+
+#: ../operator/deployment.md:344
+msgid "Site configuration or branding"
+msgstr "站点配置或品牌"
+
+#: ../operator/deployment.md:344
+msgid ""
+"Applies when settings refresh; no rebuild or restart. The console reads "
+"it from `/site-config` at runtime and is neutral without a "
+"`SITE_BRANDING` document"
+msgstr ""
+"设置刷新时生效，无需重新构建或重启。控制台在运行时从 `/site-config` 读取它；没有 `SITE_BRANDING` "
+"文档时，控制台是中性的"
+
+#: ../operator/deployment.md:345
+msgid "A file in the mounted site-assets directory"
+msgstr "挂载的 site-assets 目录中的文件"
+
+#: ../operator/deployment.md:345
+msgid "Replace the file in the deployment overlay; no rebuild"
+msgstr "替换部署 overlay 中的文件；无需重新构建"
+
+#: ../operator/deployment.md:346
+msgid "`AGENT_WEB_INTERNAL_URL` or `AGENT_CONTROL_PLANE_INTERNAL_URL`"
+msgstr "`AGENT_WEB_INTERNAL_URL` 或 `AGENT_CONTROL_PLANE_INTERNAL_URL`"
+
+#: ../operator/deployment.md:346
+msgid "`make up`; the console reads them at runtime"
+msgstr "`make up`；控制台在运行时读取它们"
+
+#: ../operator/deployment.md:347
+msgid "A build-time `NEXT_PUBLIC_*` value"
+msgstr "构建时的 `NEXT_PUBLIC_*` 值"
+
+#: ../operator/deployment.md:347
+msgid "`make build s=frontend`; it is compiled into the browser bundle"
+msgstr "`make build s=frontend`；它会被编译进浏览器包"
+
+#: ../operator/deployment.md:348
+msgid "Backend or frontend source"
+msgstr "后端或前端的源码"
+
+#: ../operator/deployment.md:348
+msgid "`make build`, or `make build s=<service>`"
+msgstr "`make build`，或 `make build s=<service>`"
+
+#: ../operator/deployment.md:350
+msgid "Configuration"
+msgstr "配置"
+
+#: ../operator/deployment.md:352
+msgid ""
+"The standalone stack manages its database login in Docker. Existing "
+"deployments can keep their connection and container settings in `.env`. "
+"Manage models, routing, alert rules and branding in Admin ([Settings "
+"stored in the database](configuration.md#settings-stored-in-the-"
+"database)). Remove the retired `*_CONFIG_PATH`, "
+"`DISTRIBUTION_CONFIG_PATH` and `DISTRIBUTION_CONFIG_MODE` variables and "
+"their files. The backend ignores them and warns at startup."
+msgstr ""
+"独立部署时，Docker 管理数据库凭证。现有部署可以保留 `.env` "
+"中的连接和容器配置。请在管理后台管理模型、路由、告警规则和品牌（[存储在数据库中的设置项](configuration.md#settings-"
+"stored-in-the-database)）。请删除已停用的 "
+"`*_CONFIG_PATH`、`DISTRIBUTION_CONFIG_PATH`、`DISTRIBUTION_CONFIG_MODE` "
+"变量及其文件。后端会忽略它们并在启动时发出警告。"
+
+#: ../operator/deployment.md:360
+msgid "Upgrading a deployment that kept its settings in `.env`"
+msgstr "升级一个把设置项放在 `.env` 里的部署"
+
+#: ../operator/deployment.md:362
+msgid ""
+"On first start the new backend copies every setting with a value in its "
+"environment (`.env`, an overlay's `deploy/*.env`, the Compose "
+"passthroughs) into the database and logs `Imported N setting(s) from the "
+"environment into the database`. That includes `JWT_SECRET_KEY` and "
+"`API_KEY_SECRET`, so sessions and API keys keep working and the setup "
+"page doesn't appear."
+msgstr ""
+"新后端首次启动时，会把环境中（`.env`、overlay 的 `deploy/*.env`、Compose "
+"传入的值）每个有值的设置项复制到数据库，并记录 `Imported N setting(s) from the environment into "
+"the database`。其中包括 `JWT_SECRET_KEY` 和 `API_KEY_SECRET`，所以会话和 API key "
+"照常可用，也不会出现设置页面。"
+
+#: ../operator/deployment.md:369
+msgid ""
+"After that the database wins and Admin marks the setting **Environment "
+"ignored**. Delete the lines when convenient, but keep a copy of `.env` "
+"until rollback is off the table: older releases read only the "
+"environment. The log warns about what it doesn't copy:"
+msgstr ""
+"此后以数据库为准，Admin 会把该设置项标为 **Environment ignored**。方便时删掉这些行，但在不再可能回滚之前保留一份 "
+"`.env`：旧版本只从环境变量读取设置。日志会对没有复制的内容发出警告："
+
+#: ../operator/deployment.md:374
+msgid ""
+"A value that conflicts with a stored setting, such as `TRUST_X_REAL_IP=1`"
+" while the stored `TRUST_PROXY_HEADERS` is off; the stored value wins. "
+"Check proxy trust after upgrading: Compose passes `TRUST_PROXY_HEADERS` "
+"with a default of `0`, so a stored `0` overrides a `1` in `.env` "
+"([Trusted Proxies and Client IPs](trusted-proxies-and-client-ips.md))."
+msgstr ""
+"与已存储设置项冲突的值，例如已存储的 `TRUST_PROXY_HEADERS` 为关闭时的 "
+"`TRUST_X_REAL_IP=1`；以存储的值为准。升级后请检查代理信任：Compose 传入的 `TRUST_PROXY_HEADERS` "
+"默认为 `0`，所以存储的 `0` 会覆盖 `.env` 中的 `1`（[可信代理与客户端 IP](trusted-proxies-and-"
+"client-ips.md)）。"
+
+#: ../operator/deployment.md:379
+msgid ""
+"`ERASURE_FENCE_SECRET`, once the erasure fence uses `API_KEY_SECRET`. "
+"Remove it: while it's set, the backend won't start "
+"([Database](database.md#secrets-for-deleting-accounts))."
+msgstr ""
+"`ERASURE_FENCE_SECRET`，在擦除栅栏改用 `API_KEY_SECRET` "
+"之后。请删除它：只要它还设置着，后端就不会启动（[数据库](database.md#secrets-for-deleting-"
+"accounts)）。"
+
+#: ../operator/deployment.md:383
+msgid ""
+"The Compose passthroughs' defaults are imported too, so a new deployment "
+"starts with the default `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`, "
+"`SITE_NAME` and mail sender."
+msgstr ""
+"Compose 传入项的默认值也会被导入，所以新部署一开始使用默认的 "
+"`FRONTEND_URL`、`CORS_ALLOWED_ORIGINS`、`SITE_NAME` 和邮件发件人。"
+
+#: ../operator/deployment.md:387
+msgid "Local inference servers"
+msgstr "本地推理服务器"
+
+#: ../operator/deployment.md:389
+msgid ""
+"The backend container reaches the host at `host.docker.internal` (mapped "
+"with `extra_hosts: host.docker.internal:host-gateway`). The gateway never"
+" rewrites provider URLs, so put that address in the route; a backend "
+"running on the host itself uses `localhost`. See [Adding a New Local "
+"Model](add-local-model.md)."
+msgstr ""
+"后端容器通过 `host.docker.internal` 访问主机（由 `extra_hosts: host.docker.internal"
+":host-gateway` 映射）。网关从不改写 provider URL，所以在路由中写这个地址；直接运行在主机上的后端使用 "
+"`localhost`。见[添加新的本地模型](add-local-model.md)。"
+
+#: ../operator/deployment.md:405
+msgid "Health checks"
+msgstr "健康检查"
+
+#: ../operator/deployment.md:407
+#, python-brace-format
+msgid ""
+"Anyone can call `/health` and `/health/ready` and gets the status code "
+"and `{\"status\": ...}`. An administrator's credential (a console token "
+"or `ADMIN_TOKEN`) adds the reason, the process `instance`, the route "
+"count and each store's state:"
+msgstr ""
+"任何人都可以调用 `/health` 和 `/health/ready`，得到状态码和 `{\"status\": "
+"...}`。使用管理员凭据（控制台令牌或 `ADMIN_TOKEN`）时，还会得到原因、进程的 `instance`、路由数量和每个存储的状态："
+
+#: ../operator/deployment.md:430
+msgid "Endpoint"
+msgstr "端点"
+
+#: ../operator/deployment.md:430
+msgid "Returns 503 when"
+msgstr "返回 503 的情况"
+
+#: ../operator/deployment.md:432
+msgid "`/health`"
+msgstr ""
+
+#: ../operator/deployment.md:432
+msgid ""
+"Every configured store is down, or the database was unreachable at "
+"startup (`database_unavailable_at_startup`). One store down gives "
+"`\"status\": \"degraded\"` with 200, so the container `HEALTHCHECK` won't"
+" kill a backend that still serves"
+msgstr ""
+"所有已配置的存储都不可用，或者数据库在启动时无法连接（`database_unavailable_at_startup`）。只有一个存储不可用时返回"
+" 200 和 `\"status\": \"degraded\"`，这样容器的 `HEALTHCHECK` 不会杀掉仍在服务的后端"
+
+#: ../operator/deployment.md:433
+msgid "`/health/ready`"
+msgstr ""
+
+#: ../operator/deployment.md:433
+msgid ""
+"Any configured store is down, the process is draining, or Kubernetes "
+"proxy discovery has no fresh proxy set. Use it for readiness"
+msgstr "任一已配置的存储不可用、进程正在排空，或 Kubernetes 代理发现没有新鲜的代理集合。用它做就绪检查"
+
+#: ../operator/deployment.md:434
+msgid "`/health/deep`"
+msgstr ""
+
+#: ../operator/deployment.md:434
+msgid "Every configured store is down. It also reports each endpoint's health"
+msgstr "所有已配置的存储都不可用。它还会报告每个端点的健康状况"
+
+#: ../operator/deployment.md:436
+msgid ""
+"With `DB_ENABLED=false`, `database_configured` is `false` and the status "
+"is `healthy`."
+msgstr "`DB_ENABLED=false` 时，`database_configured` 为 `false`，状态为 `healthy`。"
+
+#: ../operator/deployment.md:439
+msgid "Marking monitor traffic"
+msgstr "给监控流量打标记"
+
+#: ../operator/deployment.md:441
+msgid ""
+"`X-Probe: synthetic` on a monitor's inference requests keeps them out of "
+"`api_logs`, the dashboards and RouteWise's learning, records no routing "
+"observation, and adds an `X-Provider` response header naming the backend "
+"that served it. It works only from an authenticated API key with the "
+"internal or admin role. It never affects billing or exempts a monitor "
+"from the [auth-failure blocklist](#a-monitor-or-service-account-is-"
+"suddenly-getting-429s). To log marked requests anyway, turn on the "
+"`log_synthetic_probes` runtime setting."
+msgstr ""
+"在监控程序的推理请求上发送 `X-Probe: synthetic`，让它们不进入 `api_logs`、仪表盘和 RouteWise "
+"的学习，不记录路由观测，并添加一个 `X-Provider` 响应头，写明处理它的后端。只有具备 internal 或 admin "
+"角色、经过认证的 API key 才能使用它。它从不影响计费，也不会让监控程序免于[认证失败封禁](#a-monitor-or-service-"
+"account-is-suddenly-getting-429s)。如果仍要记录带标记的请求，开启运行时设置 "
+"`log_synthetic_probes`。"
+
+#: ../operator/deployment.md:450
+msgid "Alerting"
+msgstr "告警"
+
+#: ../operator/deployment.md:452
+msgid ""
+"Alerts go to one Slack or WeCom (企业微信) group webhook, set in the "
+"**Alerts** section of **Admin → Settings → Alerts** (**Notification "
+"channel**; **None** turns notifications off). Saved URLs are write-only."
+msgstr ""
+"告警发送到一个 Slack 或企业微信群 webhook，在 **Admin → Settings → Alerts** 的 **Alerts**"
+" 部分中设置（**Notification channel**；选择 **None** 关闭通知）。已保存的 URL 只能写入。"
+
+#: ../operator/deployment.md:456 ../operator/deployment.md:627
+msgid "Setting"
+msgstr "设置项"
+
+#: ../operator/deployment.md:456
+msgid "Value"
+msgstr "取值"
+
+#: ../operator/deployment.md:458
+msgid "`ALERTS_ENABLED`"
+msgstr ""
+
+#: ../operator/deployment.md:458
+msgid "Turns the in-process engine on; applies after a backend restart"
+msgstr "开启进程内告警引擎；重启后端后生效"
+
+#: ../operator/deployment.md:459
+msgid "`SLACK_ALERTS_WEBHOOK_URL`"
+msgstr ""
+
+#: ../operator/deployment.md:459
+msgid "Dedicated Slack webhook; falls back to `SLACK_WEBHOOK_URL` when empty"
+msgstr "专用的 Slack webhook；为空时回退到 `SLACK_WEBHOOK_URL`"
+
+#: ../operator/deployment.md:460
+msgid "`SLACK_WEBHOOK_URL`"
+msgstr "`SLACK_WEBHOOK_URL`"
+
+#: ../operator/deployment.md:460
+msgid "Slack fallback; also enables the failed-request detector"
+msgstr "Slack 回退地址；同时启用失败请求检测器"
+
+#: ../operator/deployment.md:461
+msgid "`WECOM_ALERTS_WEBHOOK_URL`"
+msgstr "`WECOM_ALERTS_WEBHOOK_URL`"
+
+#: ../operator/deployment.md:461
+msgid "WeCom group webhook; also enables the failed-request detector"
+msgstr "企业微信群 webhook；同时启用失败请求检测器"
+
+#: ../operator/deployment.md:463
+msgid ""
+"Slack and WeCom are mutually exclusive. Webhook changes apply after a "
+"backend restart, or within about ten seconds once the `alerts.runtime` "
+"live group is active ([Settings that apply without a "
+"restart](configuration.md#settings-that-apply-without-a-restart)). **Send"
+" test notification** saves nothing, and a URL typed there must be the "
+"platform's official HTTPS endpoint (`hooks.slack.com`, `hooks.slack-"
+"gov.com` or `qyapi.weixin.qq.com/cgi-bin/webhook/send`) so an admin "
+"session can't make the server call arbitrary addresses. A saved HTTPS URL"
+" may point elsewhere, such as a Slack-compatible Mattermost."
+msgstr ""
+"Slack 和企业微信只能二选一。webhook 的修改在重启后端后生效，或者在 `alerts.runtime` "
+"实时组启用后约十秒内生效（[无需重启即可生效的设置项](configuration.md#settings-that-apply-"
+"without-a-restart)）。**Send test notification** 不保存任何内容，在那里输入的 URL "
+"必须是该平台的官方 HTTPS 端点（`hooks.slack.com`、`hooks.slack-gov.com` 或 "
+"`qyapi.weixin.qq.com/cgi-bin/webhook/send`），这样管理员会话就不能让服务器访问任意地址。已保存的 "
+"HTTPS URL 可以指向别处，例如兼容 Slack 的 Mattermost。"
+
+#: ../operator/deployment.md:472
+msgid ""
+"Rules and thresholds live in the `ALERT_RULES` document (**Advanced** in "
+"the same page); empty means built-in thresholds, and changes need a "
+"restart. `rules.auth_failure_spike` is off by default (bad keys are "
+"background noise) and `rules.auth_ip_blocked` is on (the blocked source "
+"is sometimes your own monitor)."
+msgstr ""
+"规则和阈值保存在 `ALERT_RULES` 文档中（同一页面的 "
+"**Advanced**）；为空表示使用内置阈值，修改需要重启。`rules.auth_failure_spike` 默认关闭（错误的 key "
+"是背景噪声），`rules.auth_ip_blocked` 默认开启（被封禁的来源有时就是你自己的监控程序）。"
+
+#: ../operator/deployment.md:478
+msgid "What an auth alert tells you"
+msgstr "认证告警里有什么"
+
+#: ../operator/deployment.md:480
+msgid ""
+"An auth-failure card lists the sources and distinct address count, the "
+"key prefixes tried and why each failed, and the paths hit; the recovery "
+"card summarizes the incident. **Known Accounts** lists accounts whose "
+"issued keys were refused, with `credential_state` (`revoked`, `expired`, "
+"`user_suspended`), usually a stale monitor or CI credential. That lookup "
+"is skipped under load or with `AUTH_FAILURE_IDENTIFY_CALLER=false`, so a "
+"card with no account doesn't prove the traffic is external. **Arrived Via"
+" Peers** shows the sockets that forwarded the addresses. `(capped)` "
+"counts are lower bounds."
+msgstr ""
+"认证失败卡片列出来源和不同地址的数量、尝试过的 key 前缀及各自失败的原因，以及访问的路径；恢复卡片汇总整个事件。**Known "
+"Accounts** 列出已签发的 key 被拒绝的账号，并附上 "
+"`credential_state`（`revoked`、`expired`、`user_suspended`），通常是过期的监控或 CI "
+"凭据。负载高时或设置 `AUTH_FAILURE_IDENTIFY_CALLER=false` "
+"时会跳过这项查询，所以卡片上没有账号并不能证明流量来自外部。**Arrived Via Peers** 显示转发这些地址的套接字。标有 "
+"`(capped)` 的计数是下限。"
+
+#: ../operator/deployment.md:489
+msgid "When email or SMS stops going out"
+msgstr "邮件或短信发不出去时"
+
+#: ../operator/deployment.md:491
+msgid ""
+"A failed email or SMS doesn't fail the sign-up, password reset or "
+"approval that triggered it. `outbound_delivery:<channel>:<provider>` "
+"(`rules.outbound_delivery`, on by default) pages at once when the "
+"provider refuses the gateway's settings, such as a revoked API token, and"
+" after three failures in a row in one backend process otherwise. A bounce"
+" or a suppressed address never counts. The card gives the reason, the "
+"failure count and since when. While failures continue it repeats at most "
+"hourly; it closes once a message goes out and five minutes pass without "
+"another failure. **Send test email** under **Admin → Settings → Email** "
+"shows the same reason on demand."
+msgstr ""
+"邮件或短信发送失败，不会让触发它的注册、密码重置或审批失败。`outbound_delivery:<channel>:<provider>`"
+"（`rules.outbound_delivery`，默认开启）在服务商拒绝网关的设置（例如 API token 已被吊销）时立即告警；其他情况下，"
+"同一后端进程内连续失败三次后告警。退信或被抑制的地址从不计入。告警卡片给出原因、失败次数和起始时间。"
+"失败持续期间，告警最多每小时重复一次；有消息发出、且五分钟内没有再次失败后，告警关闭。"
+"**Admin → Settings → Email** 中的 **Send test email** 可以随时显示同样的原因。"
+
+#: ../operator/deployment.md:502
+msgid "Silencing alerts from the dashboard"
+msgstr "在仪表盘中静音告警"
+
+#: ../operator/deployment.md:504
+msgid ""
+"Two controls in **Admin → Settings → Alerts** quiet alerts without "
+"touching `ALERT_RULES`. **Alert Notifications** snoozes everything except"
+" the two administrator-activity types for up to 24 hours (the admin API "
+"allows seven days). **Alert Types** mutes one type, such as "
+"`auth_ip_blocked`, for an hour, a day, a week or indefinitely; the "
+"administrator-activity types take at most a day, confirmed by the signed-"
+"in administrator. Mutes reach every process within seconds. An incident "
+"that opens while muted or snoozed closes without a recovery message; one "
+"posted earlier still gets its recovery."
+msgstr ""
+"**Admin → Settings → Alerts** 中有两个控件可以让告警安静下来，无需改动 `ALERT_RULES`。**Alert "
+"Notifications** 暂停除两种管理员活动类型之外的所有告警，最长 24 小时（管理 API 允许七天）。**Alert Types**"
+" 将某一类型（例如 "
+"`auth_ip_blocked`）静音一小时、一天、一周或无限期；管理员活动类型最多一天，并需已登录的管理员确认。静音几秒内就会到达每个进程。在静音或暂停期间开始的事件结束时不发送恢复消息；之前已发出的事件仍会收到恢复消息。"
+
+#: ../operator/deployment.md:513
+msgid "Administrator activity"
+msgstr "管理员活动"
+
+#: ../operator/deployment.md:515
+msgid ""
+"Every hour the backend reports what administrators (admin-role accounts; "
+"internal accounts can't open Admin) did, in up to two separately mutable "
+"cards:"
+msgstr "后端每小时报告一次管理员（admin 角色的账号；internal 账号无法打开 Admin）的操作，最多发送两张可以分别静音的卡片："
+
+#: ../operator/deployment.md:518
+msgid ""
+"**Administrator access from a new address** (`admin_new_address`): a "
+"sign-in, failed sign-in or session action from an address the account "
+"hadn't used in 30 days, or the admin token acting from a new address. A "
+"session acting from an address the account never signed in from is "
+"flagged, as a stolen cookie would."
+msgstr ""
+"**Administrator access from a new address**（`admin_new_address`）：从该账号 30 "
+"天内没有用过的地址登录、登录失败或执行会话操作，或者管理员令牌从新地址执行操作。会话从该账号从未登录过的地址执行操作时会被标注，因为被盗的 "
+"cookie 就是这样。"
+
+#: ../operator/deployment.md:523
+msgid ""
+"**Dangerous administrator actions** (`admin_dangerous_action`), including"
+" refused attempts:"
+msgstr "**Dangerous administrator actions**（`admin_dangerous_action`），包括被拒绝的尝试："
+
+#: ../operator/deployment.md:526
+msgid ""
+"Accounts and keys: deleting an account; removing its authenticator, "
+"mobile number or single sign-on identity; service-account creation or key"
+" rotation; revealing an API key."
+msgstr "账号和 key：删除账号；移除其身份验证器、手机号或单点登录身份；创建服务账号或轮换其 key；显示 API key。"
+
+#: ../operator/deployment.md:529
+msgid ""
+"Data: exporting request logs, reading batch prompts, downloading or "
+"restoring a configuration backup."
+msgstr "数据：导出请求日志，读取批处理提示词，下载或恢复配置备份。"
+
+#: ../operator/deployment.md:531
+msgid ""
+"Providers and models: provider key or definition changes, creating or "
+"removing a model, adding or retargeting a route."
+msgstr "provider 和模型：修改 provider key 或 provider 定义，创建或删除模型，添加路由或改变路由目标。"
+
+#: ../operator/deployment.md:533
+msgid ""
+"Operations: muting or snoozing alerts, purging sign-in records, lifting "
+"an auth-failure block, restarting the backend."
+msgstr "运维：将告警静音或暂停，清除登录记录，解除认证失败封禁，重启后端。"
+
+#: ../operator/deployment.md:535
+msgid ""
+"Roles: granting admin or internal, removing admin, suspending an "
+"administrator, reactivating, resuming or approving an admin or internal "
+"account, `ADMIN_EMAILS` promotions."
+msgstr ""
+"角色：授予 admin 或 internal，移除 admin，停用管理员，重新激活、恢复或批准 admin 或 internal "
+"账号，`ADMIN_EMAILS` 提权。"
+
+#: ../operator/deployment.md:538
+msgid "Experiments: starting or widening one, enabling them or raising limits."
+msgstr "实验：启动实验或扩大其范围，开启实验或提高上限。"
+
+#: ../operator/deployment.md:539
+msgid ""
+"Settings: alert routing, sign-in and sign-up policy, client-address "
+"trust, and any secret."
+msgstr "设置项：告警去向、登录和注册策略、客户端地址信任，以及任何机密设置项。"
+
+#: ../operator/deployment.md:541
+msgid ""
+"An administrator's own sign-in: authenticator, recovery-code, single "
+"sign-on, email or mobile changes."
+msgstr "管理员自己的登录方式：修改身份验证器、恢复码、单点登录、邮箱或手机号。"
+
+#: ../operator/deployment.md:544
+msgid ""
+"An address is an IPv4 address or an IPv6 /64. A card lists up to 20 "
+"findings (who, what, from where, when) and counts the rest. Each finding "
+"is reported once: a delivered card writes an `admin_activity.alerted` "
+"audit row, and the next check, on any replica, starts there. Findings "
+"from a refused card or a muted type wait for a later card, and snoozing "
+"doesn't hold them. A mute lasts at most 24 hours and needs the signed-in "
+"administrator's confirmation, which `ADMIN_TOKEN` can't give. Cards list "
+"the last seven days and count anything older. The first check covers the "
+"preceding hour and writes an `admin_activity.started` row."
+msgstr ""
+"地址指一个 IPv4 地址或一个 IPv6 /64。每张卡片最多列出 20 "
+"条发现（谁、做了什么、从哪里、何时），其余的只计数。每条发现只报告一次：送达的卡片会写入一行 `admin_activity.alerted` "
+"审计记录，下一次检查（无论在哪个副本上）从那里开始。被拒绝的卡片或被静音类型中的发现会等待之后的卡片，暂停不会扣留它们。静音最长 24 "
+"小时，并需已登录的管理员确认，`ADMIN_TOKEN` 无法确认。卡片列出最近七天的内容，更早的只计数。第一次检查覆盖之前一小时，并写入一行 "
+"`admin_activity.started`。"
+
+#: ../operator/deployment.md:554
+msgid ""
+"The check is idle with no notification channel, and an action with no "
+"recorded client address is never new ([Trusted Proxies and Client IPs"
+"](trusted-proxies-and-client-ips.md)). In `ALERT_RULES`, "
+"`admin_activity.enabled: false` turns it off and "
+"`admin_activity.lookback_days` (default 30, range 1–365) sets how long an"
+" address stays known; both apply after a restart:"
+msgstr ""
+"没有通知渠道时，这项检查不运行；没有记录客户端地址的操作从不算作新地址（[可信代理与客户端 IP](trusted-proxies-and-"
+"client-ips.md)）。在 `ALERT_RULES` 中，`admin_activity.enabled: false` "
+"关闭检查，`admin_activity.lookback_days`（默认 30，范围 "
+"1–365）设定地址保持为已知的时长；两者都在重启后生效："
+
+#: ../operator/deployment.md:565
+msgid "Daily alert report"
+msgstr "每日告警报告"
+
+#: ../operator/deployment.md:567
+msgid ""
+"Three kinds of alert can wait, as they mostly concern a provider or a "
+"caller, so the backend counts them in one **Daily alert report** card "
+"(`daily_alert_report`) instead of paging:"
+msgstr ""
+"有三类告警可以稍后处理，因为它们大多与某个 provider 或调用方有关，所以后端不逐条发送，而是计入一张 **Daily alert "
+"report** 卡片（`daily_alert_report`）："
+
+#: ../operator/deployment.md:571
+msgid ""
+"**Concurrency**: a provider circuit opened because the upstream refused "
+"too many concurrent requests (`concurrency_limit_exceeded`, \"Too many "
+"concurrent requests\")."
+msgstr ""
+"**Concurrency**：上游因并发请求过多而拒绝，导致 provider "
+"熔断器打开（`concurrency_limit_exceeded`、\"Too many concurrent requests\"）。"
+
+#: ../operator/deployment.md:574
+msgid ""
+"**Credential**: an upstream rejected the gateway's credential "
+"(`upstream_auth`); a circuit opened because the key was invalid, expired "
+"or revoked or the account ran out of balance (\"Insufficient balance\", "
+"\"Please recharge\", `insufficient_quota`); or key-pool exhaustion bursts"
+" (`key_pool_exhaustion_burst`), whether keys are muted or a route has "
+"none left."
+msgstr ""
+"**Credential**：上游拒绝了网关的凭据（`upstream_auth`）；熔断器因 key "
+"无效、过期或被吊销，或账户余额耗尽而打开（\"Insufficient balance\"、\"Please "
+"recharge\"、`insufficient_quota`）；或者 key "
+"池耗尽突发（`key_pool_exhaustion_burst`），无论是 key 被静默，还是某条路由已没有 key。"
+
+#: ../operator/deployment.md:580
+msgid ""
+"**Client error**: bursts of client errors relayed from upstreams "
+"(`client_error_burst`), which bypass the breaker and are mostly malformed"
+" requests from a caller."
+msgstr ""
+"**Client "
+"error**：上游转回的客户端错误突发（`client_error_burst`），它们绕过熔断器，大多是某个调用方发送的格式错误的请求。"
+
+#: ../operator/deployment.md:584
+msgid ""
+"Everything else pages as before. An incident whose firings were all held "
+"closes without a recovery message. Once a day (13:23 UTC by default) one "
+"replica sends the card from alert history, even on a quiet day, with "
+"counts for the other alert types too. A delivered report writes a "
+"`daily_alert_report.sent` audit row where the next one starts; a refused "
+"one is covered by the next, for up to seven days. Muting "
+"`daily_alert_report` stops the card but held alerts stay in history. With"
+" [alert history](alert-history.md) off (`ALERT_HISTORY_ENABLED=false`) or"
+" the report off, nothing is held."
+msgstr ""
+"其他告警照常逐条发送。若一个事件的所有告警都被扣留，它关闭时不发送恢复消息。每天一次（默认 13:23 "
+"UTC），由一个副本根据告警历史发送卡片，即使当天平静无事也会发送，并附上其他告警类型的计数。送达的报告会写入一行 "
+"`daily_alert_report.sent` 审计记录，下一份报告从那里开始；被拒绝的报告由下一份覆盖，最多七天。静音 "
+"`daily_alert_report` 会停止卡片，但扣留的告警仍保留在历史中。关闭[告警历史](alert-"
+"history.md)（`ALERT_HISTORY_ENABLED=false`）或关闭报告时，不会扣留任何告警。"
+
+#: ../operator/deployment.md:594
+msgid ""
+"In `ALERT_RULES` (after a restart), `daily_report.enabled: false` turns "
+"it off, `daily_report.hour_utc` (0–23) moves it, and "
+"`daily_report.report_only` lists the held categories; an empty list pages"
+" everything and keeps the report."
+msgstr ""
+"在 `ALERT_RULES` 中（重启后生效），`daily_report.enabled: false` "
+"关闭报告，`daily_report.hour_utc`（0–23）调整发送时间，`daily_report.report_only` "
+"列出扣留的类别；空列表会逐条发送所有告警，同时保留报告。"
+
+#: ../operator/deployment.md:602
+msgid "The first admin account"
+msgstr "第一个管理员账号"
+
+#: ../operator/deployment.md:604
+msgid ""
+"Until the first administrator exists, the backend refuses every sign-up, "
+"by email or phone."
+msgstr "在第一个管理员创建之前，后端拒绝所有注册，无论通过邮箱还是手机号。"
+
+#: ../operator/deployment.md:607
+msgid ""
+"Read the setup code from the backend log. It survives restarts until "
+"setup completes and is logged at every start, whatever `LOG_LEVEL` is:"
+msgstr "从后端日志中读取设置码。在设置完成之前，它跨重启保持不变，并且无论 `LOG_LEVEL` 如何，每次启动都会打印："
+
+#: ../operator/deployment.md:614
+msgid "Open the console; every page redirects to `/setup` until you're done."
+msgstr "打开控制台；设置完成之前，每个页面都会跳转到 `/setup`。"
+
+#: ../operator/deployment.md:615
+msgid ""
+"Enter the code and choose a username and password. This administrator has"
+" no email and signs in by username; it can add one later in **Account "
+"Settings → Email Address** once mail works."
+msgstr ""
+"输入设置码，选择用户名和密码。这个管理员没有邮箱，用用户名登录；邮件可用后，可以在 **Account Settings → Email "
+"Address** 中添加邮箱。"
+
+#: ../operator/deployment.md:619
+msgid ""
+"Anyone who can read the backend log or the database can create this "
+"account, so keep both private. Wrong codes are limited to ten per client "
+"address per 15 minutes, but the right code always works. Afterwards you "
+"can close signup with the `signup_enabled` runtime setting."
+msgstr ""
+"能读取后端日志或数据库的人就能创建这个账号，所以两者都要保密。错误的设置码每个客户端地址每 15 "
+"分钟最多十次，但正确的设置码总能通过。之后可以用运行时设置 `signup_enabled` 关闭注册。"
+
+#: ../operator/deployment.md:624
+msgid ""
+"**Choose a username that's hard to guess.** `admin` is the first name "
+"anyone tries, and attempts count before the password is checked:"
+msgstr "**选一个难以猜到的用户名。** `admin` 是任何人都会最先尝试的用户名，而尝试次数在检查密码之前就会计数："
+
+#: ../operator/deployment.md:627
+msgid "Limit"
+msgstr "限制"
+
+#: ../operator/deployment.md:627
+msgid "Default"
+msgstr "默认值"
+
+#: ../operator/deployment.md:629
+msgid "Per username from one address"
+msgstr "同一地址、同一用户名"
+
+#: ../operator/deployment.md:629
+msgid "5 in 15 minutes"
+msgstr "所有地址、同一用户名"
+
+#: ../operator/deployment.md:629
+msgid "`LOGIN_RATE_LIMIT_PER_15MIN`"
+msgstr ""
+
+#: ../operator/deployment.md:630
+msgid "Per username from all addresses"
+msgstr "同一地址"
+
+#: ../operator/deployment.md:630
+msgid "50 in 15 minutes"
+msgstr "15 分钟 5 次"
+
+#: ../operator/deployment.md:630
+msgid "`LOGIN_ACCOUNT_RATE_LIMIT_PER_15MIN`"
+msgstr ""
+
+#: ../operator/deployment.md:631
+msgid "Per address"
+msgstr "15 分钟 50 次"
+
+#: ../operator/deployment.md:631
+msgid "20 in an hour"
+msgstr "1 小时 20 次"
+
+#: ../operator/deployment.md:631
+msgid "`LOGIN_RATE_LIMIT_PER_HOUR_PER_IP`"
+msgstr ""
+
+#: ../operator/deployment.md:633
+msgid ""
+"A browser that signed in to the account before has a device cookie "
+"(`<REFRESH_TOKEN_COOKIE_NAME>_device` without any `__Host-` or "
+"`__Secure-` prefix, valid 180 days, invalidated by changing "
+"`JWT_SECRET_KEY`) and five attempts per 15 minutes of its own, so others'"
+" guesses can't lock it out. Other browsers share their address's limits, "
+"and behind the bundled console every browser has the same address unless "
+"the gateway trusts your edge's header ([Behind the console](trusted-"
+"proxies-and-client-ips.md#behind-the-console))."
+msgstr ""
+"曾经登录过该账号的浏览器持有一个设备 cookie（`<REFRESH_TOKEN_COOKIE_NAME>_device`，不带任何 "
+"`__Host-` 或 `__Secure-` 前缀，有效期 180 天，更改 `JWT_SECRET_KEY` 会使其失效），每 15 "
+"分钟有自己的五次尝试，别人的猜测不会把它锁住。其他浏览器共享其所在地址的限额；在自带的控制台后面，除非网关信任你边缘节点的请求头，所有浏览器的地址都相同（[在控制台之后"
+"](trusted-proxies-and-client-ips.md#behind-the-console)）。"
+
+#: ../operator/deployment.md:641
+msgid ""
+"The recovery tools below need no sign-in, and `ADMIN_TOKEN`, if set, "
+"still reaches the admin API."
+msgstr "下面的恢复工具都不需要登录；设置了 `ADMIN_TOKEN` 时，它仍能访问管理 API。"
+
+#: ../operator/deployment.md:644
+msgid "Creating an administrator without the browser"
+msgstr "不用浏览器创建管理员"
+
+#: ../operator/deployment.md:646
+msgid ""
+"Once the migrations have run, from the repository root in the project "
+"environment (`source .venv/bin/activate` after `make setup-dev`):"
+msgstr "迁移执行之后，在仓库根目录、项目环境中（`make setup-dev` 之后执行 `source .venv/bin/activate`）运行："
+
+#: ../operator/deployment.md:653
+msgid ""
+"It creates an account with `role='admin'`, `status='active'` and "
+"`email_verified=TRUE` (completing first-run setup), or promotes the "
+"existing account with that address after you retype it (`--yes` skips "
+"that). It reads `DB_*` from `.env` and prompts for the password unless "
+"you pass `--password`. A promoted account keeps its owner's password, so "
+"unverified or inactive accounts (such as one awaiting approval) are "
+"refused; pass `--promote-unverified` only for an account you know is "
+"yours."
+msgstr ""
+"它创建一个 `role='admin'`、`status='active'`、`email_verified=TRUE` "
+"的账号（同时完成首次运行设置），或者在你重新输入地址后提升使用该地址的现有账号（`--yes` 跳过这一步）。它从 `.env` 读取 "
+"`DB_*`，不传 `--password` "
+"时会提示输入密码。被提升的账号保留其主人的密码，所以未验证或未激活的账号（例如等待审批的账号）会被拒绝；只有确定账号属于你时才传 "
+"`--promote-unverified`。"
+
+#: ../operator/deployment.md:661
+msgid "Resetting a forgotten password"
+msgstr "重置忘记的密码"
+
+#: ../operator/deployment.md:663
+msgid "The setup administrator has no email, so reset it on the host:"
+msgstr "设置时创建的管理员没有邮箱，所以要在主机上重置它的密码："
+
+#: ../operator/deployment.md:669
+msgid ""
+"It reads only the `DB_*` settings, asks for the password twice "
+"(`--generate` prints a strong one), signs the account out everywhere, and"
+" also accepts an email address. From a source checkout, run `uv run "
+"python -m serving.auth.reset_password <username>` at the repository root;"
+" on a database whose migrations haven't run, give the email instead."
+msgstr ""
+"它只读取 `DB_*` 设置，要求输入两次密码（`--generate` "
+"会打印一个强密码），让该账号在所有地方退出登录，也接受邮箱地址。在源码检出中，在仓库根目录运行 `uv run python -m "
+"serving.auth.reset_password <username>`；数据库尚未执行迁移时，请改用邮箱。"
+
+#: ../operator/deployment.md:675
+msgid "Undoing a setting that breaks sign-in"
+msgstr "撤销导致无法登录的设置"
+
+#: ../operator/deployment.md:677
+msgid ""
+"Neither `.env` nor the console can fix a setting that stops sign-in. "
+"Reset it from the command line:"
+msgstr "如果某个设置项导致无法登录，`.env` 和控制台都修复不了。请在命令行中重置："
+
+#: ../operator/deployment.md:684
+msgid ""
+"`list`, `get KEY`, `set KEY VALUE` and `reset KEY` validate like Admin "
+"and never print secrets. Pass a secret on standard input with `set KEY "
+"--value-file -` to keep it out of the process list and shell history "
+"([Without the console](configuration.md#without-the-console)). Changes "
+"apply within about ten seconds, or after a restart for **Restart "
+"required** settings."
+msgstr ""
+"`list`、`get KEY`、`set KEY VALUE` 和 `reset KEY` 与 Admin 一样校验，并且从不打印密钥。用 "
+"`set KEY --value-file -` 从标准输入传入密钥，使它不出现在进程列表和 shell "
+"历史中（[不用控制台](configuration.md#without-the-console)）。修改大约十秒内生效；标有 **Restart"
+" required** 的设置项在重启后生效。"
+
+#: ../operator/deployment.md:690
+msgid "Promoting accounts with `ADMIN_EMAILS`"
+msgstr "用 `ADMIN_EMAILS` 提升账号"
+
+#: ../operator/deployment.md:692
+msgid ""
+"`ADMIN_EMAILS` (**Security** in **Admin → Settings → Sign-in & "
+"security**) promotes the account with a listed address to administrator; "
+"the first administrator doesn't need it. Promotion happens at sign-in, "
+"token refresh and gateway restart, only while the account still has the "
+"default `free` role and a verified address, in one write that re-checks "
+"the account (a role, address or authenticator change made meanwhile "
+"wins). Each promotion writes an `admin_emails.promote` audit row (system "
+"actor, the account as target, the address, and the trigger `sign_in`, "
+"`token` for a refresh or account switch, or `startup`) and shows up as a "
+"[dangerous action](#administrator-activity). Permanently deleting the "
+"account keeps the row without the address."
+msgstr ""
+"`ADMIN_EMAILS`（**Admin → Settings → Sign-in & security** 中的 "
+"**Security**）会把地址在列表中的账号提升为管理员；第一个管理员不需要它。提升发生在登录、刷新令牌和网关重启时，只在账号仍是默认的 "
+"`free` 角色且地址已验证时进行，并在一次重新检查账号的写入中完成（期间对角色、地址或身份验证器的修改优先）。每次提升都会写入一行 "
+"`admin_emails.promote` 审计记录（系统作为操作者、该账号作为目标、地址，以及触发方式 "
+"`sign_in`、刷新令牌或切换账号时的 `token`，或 `startup`），并作为[危险操作](#administrator-"
+"activity)报告。永久删除账号后，这一行会保留，但去掉地址。"
+
+#: ../operator/deployment.md:703
+msgid "Taking the role away"
+msgstr "收回角色"
+
+#: ../operator/deployment.md:705
+msgid ""
+"While its address is listed, an account above `free` can't be lowered to "
+"`free`, since `ADMIN_EMAILS` would promote it again once it qualifies "
+"(verified address, plus an authenticator where "
+"`ADMIN_TWO_FACTOR_REQUIRED` requires one). The 409 comes before any "
+"confirmation is checked, so no password or code is spent."
+msgstr ""
+"地址仍在列表中时，高于 `free` 的账号不能被降为 `free`，因为一旦它符合条件（地址已验证，并在 "
+"`ADMIN_TWO_FACTOR_REQUIRED` 要求时拥有身份验证器），`ADMIN_EMAILS` 就会再次提升它。409 "
+"在检查任何确认之前返回，所以不会消耗密码或验证码。"
+
+#: ../operator/deployment.md:711
+msgid ""
+"To remove an administrator for good, delete the address from "
+"`ADMIN_EMAILS` first, then change the role once that applies (about ten "
+"seconds)."
+msgstr "要永久移除管理员，先从 `ADMIN_EMAILS` 中删除该地址，等它生效后（大约十秒）再修改角色。"
+
+#: ../operator/deployment.md:713
+msgid ""
+"To contain a compromised administrator now, suspend the account, which "
+"revokes its sessions and API keys. Send the suspension alone: a request "
+"that also lowers the role to `free` is refused whole and suspends "
+"nothing."
+msgstr ""
+"要立即控制已被攻破的管理员，请停用该账号，这会撤销它的会话和 API key。单独发送停用请求：同时把角色降为 `free` "
+"的请求会被整体拒绝，账号也不会被停用。"
+
+#: ../operator/deployment.md:717
+msgid "Roles other than `free` stay as you set them."
+msgstr "`free` 以外的角色保持你设定的样子。"
+
+#: ../operator/deployment.md:719
+msgid "Verified addresses"
+msgstr "已验证的地址"
+
+#: ../operator/deployment.md:721
+msgid ""
+"An address is verified when its owner opens the mailed link and presses "
+"**Verify this address**, or confirms it in **Account Settings → Email "
+"Address**; merely opening the link (as a mail scanner does) verifies "
+"nothing, though `GET /auth/verify-email` still verifies sign-up links for"
+" clients that call it. The console describes a link with `POST /auth"
+"/verify-email/preview`, which changes nothing, and verifies it with `POST"
+" /auth/verify-email`. Accounts made by single sign-on or "
+"`ops/admin/create_admin.py` start verified; sign-up never marks an "
+"address verified. With `signup_require_email_verification` off, accounts "
+"sign in unverified and **Account Settings** offers to send the link."
+msgstr ""
+"地址的主人打开邮件中的链接并按下 **Verify this address**，或在 **Account Settings → Email "
+"Address** 中确认后，地址即已验证；只打开链接（邮件扫描程序就是这样）不会验证任何东西，不过 `GET /auth/verify-"
+"email` 仍会为调用它的客户端验证注册链接。控制台用 `POST /auth/verify-email/preview` "
+"描述链接（不做任何更改），再用 `POST /auth/verify-email` 完成验证。由单点登录或 "
+"`ops/admin/create_admin.py` "
+"创建的账号一开始就已验证；注册从不把地址标为已验证。`signup_require_email_verification` "
+"关闭时，账号无需验证即可登录，**Account Settings** 会提供发送链接的选项。"
+
+#: ../operator/deployment.md:732
+msgid ""
+"Verification is on by default and needs working mail: `SMTP_HOST`, "
+"`SMTP_USER` and `SMTP_PASSWORD` with `EMAIL_PROVIDER=smtp`, or "
+"`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_EMAIL_API_TOKEN` with "
+"`cloudflare`. There's no default mail service ([Email and SMS delivery "
+"providers](configuration.md#email-and-sms-delivery-providers)). "
+"`ADMIN_EMAILS` is also the default recipient list for signup approval "
+"mail, unless `SIGNUP_NOTIFY_EMAILS` is set."
+msgstr ""
+"验证默认开启，并且需要可用的邮件服务：`EMAIL_PROVIDER=smtp` 时需要 `SMTP_HOST`、`SMTP_USER` 和 "
+"`SMTP_PASSWORD`，`cloudflare` 时需要 `CLOUDFLARE_ACCOUNT_ID` 和 "
+"`CLOUDFLARE_EMAIL_API_TOKEN`。没有默认的邮件服务（[邮件与短信发送服务](configuration.md"
+"#email-and-sms-delivery-providers)）。除非设置了 "
+"`SIGNUP_NOTIFY_EMAILS`，`ADMIN_EMAILS` 也是注册审批邮件的默认收件人列表。"
+
+#: ../operator/deployment.md:740
+msgid "Giving a new administrator an account"
+msgstr "给新管理员一个账号"
+
+#: ../operator/deployment.md:742
+msgid ""
+"Public sign-up refuses a listed address as if another account had it; "
+"otherwise a stranger could pick the password and the real owner would "
+"promote that account by verifying. Instead, create the account with "
+"`ops/admin/create_admin.py`, have the owner sign up and verify before you"
+" list the address, or grant the role in **Admin → Users**."
+msgstr ""
+"公开注册会拒绝列表中的地址，就像它已被其他账号占用一样；否则陌生人可以先设定密码，而真正的主人验证地址时就会提升那个账号。可以改用 "
+"`ops/admin/create_admin.py` 创建账号，让主人先注册并验证再列出地址，或者在 **Admin → Users** "
+"中授予角色。"
+
+#: ../operator/deployment.md:748
+msgid ""
+"With `ADMIN_TWO_FACTOR_REQUIRED` on, a listed account is promoted only at"
+" the first sign-in or refresh after it adds an authenticator; until then "
+"**Account Settings** says administrator access is off. Anyone with the "
+"password could add theirs first, so have the owner enroll at "
+"`/dashboard/settings#two-factor` before you list the address."
+msgstr ""
+"开启 `ADMIN_TWO_FACTOR_REQUIRED` "
+"时，列表中的账号只在添加身份验证器之后的第一次登录或刷新时被提升；在此之前，**Account Settings** "
+"显示管理员权限未开启。知道密码的人可能抢先添加自己的身份验证器，所以先让主人在 `/dashboard/settings#two-factor` "
+"完成登记，再列出地址。"
+
+#: ../operator/deployment.md:754
+msgid "Adding an address to an existing account"
+msgstr "给现有账号添加地址"
+
+#: ../operator/deployment.md:756
+msgid ""
+"**Account Settings → Email Address** (`POST /auth/email/bind`) mails a "
+"link to the new address. Opening it adds nothing: the page shows which "
+"account asked, and only that account, signed in, can confirm (`POST "
+"/auth/email/bind/confirm`)."
+msgstr ""
+"**Account Settings → Email Address**（`POST "
+"/auth/email/bind`）会给新地址发一封带链接的邮件。打开链接不会添加任何东西：页面显示是哪个账号提出的请求，只有该账号在登录状态下才能确认（`POST"
+" /auth/email/bind/confirm`）。"
+
+#: ../operator/deployment.md:761
+msgid ""
+"An account without the `admin` role can't add a listed address this way, "
+"since whoever asks chose its password. The request, or a confirmation "
+"after the address was listed, is refused as if another account had it. "
+"Grant the role in **Admin → Users** instead."
+msgstr ""
+"没有 `admin` "
+"角色的账号不能用这种方式添加列表中的地址，因为发起请求的人自己设定了它的密码。这样的请求，或者在地址被列出之后的确认，会被拒绝，就像地址已被其他账号占用一样。请改为在"
+" **Admin → Users** 中授予角色。"
+
+#: ../operator/deployment.md:765
+msgid ""
+"Before listing an address an account already has, check in **Admin → "
+"Users** whose it is: the role goes to whichever account has it, as soon "
+"as it's verified, whoever asked for the link. List it only once that "
+"account verified it and you know it's the owner's."
+msgstr ""
+"在列出一个已经属于某个账号的地址之前，先在 **Admin → Users** "
+"中确认它属于谁：地址一经验证，角色就授予持有它的账号，无论链接是谁请求的。只有在该账号已验证这个地址、并且你确认账号属于地址的主人之后，才列出它。"
+
+#: ../operator/deployment.md:769
+msgid ""
+"Limits: three links an hour per inbox (`+tag` and Gmail dot variants "
+"count as one), five per account, and ten per client address shared with "
+"password-reset and verification mail. Any signed-in account can use up an"
+" inbox's three and block its owner for the hour. Requests count before "
+"the address is looked up, so refusals don't reveal whether it's taken. An"
+" address another account has, or a listed one, gets no mail and its owner"
+" isn't told."
+msgstr ""
+"限额：每个收件箱每小时三个链接（`+tag` 和 Gmail "
+"加点的写法都算同一个），每个账号五个，每个客户端地址十个，与密码重置和验证邮件共享。任何已登录的账号都可以用完某个收件箱的三次额度，让其主人在这一小时内无法添加。请求在查找地址之前就会计数，所以拒绝不会透露地址是否已被占用。其他账号持有的地址或列表中的地址不会收到邮件，其主人也不会得到通知。"
+
+#: ../operator/deployment.md:776
+msgid "Addresses that earlier releases marked verified"
+msgstr "早期版本标为已验证的地址"
+
+#: ../operator/deployment.md:778
+msgid ""
+"Earlier releases marked addresses verified at sign-up whenever "
+"verification was off, so **Admin → Users** may show unproven addresses as"
+" verified. Before listing such an address, make its owner prove it again "
+"via the link in **Account Settings**:"
+msgstr ""
+"早期版本在验证关闭时会在注册时把地址标为已验证，所以 **Admin → Users** "
+"可能把未经证明的地址显示为已验证。列出这样的地址之前，让其主人通过 **Account Settings** 中的链接重新证明："
+
+#: ../operator/deployment.md:787
+msgid ""
+"Turning `signup_require_email_verification` on blocks every unverified "
+"account, including ones from when it was off, until the owner follows "
+"such a link. Turn it on only with working mail."
+msgstr ""
+"开启 `signup_require_email_verification` "
+"会让每个未验证的账号（包括关闭期间注册的账号）在主人打开这样的链接之前都无法使用。只在邮件服务可用时开启它。"
+
+#: ../operator/deployment.md:791
+msgid "Requiring two-factor authentication of administrators"
+msgstr "要求管理员使用双重验证"
+
+#: ../operator/deployment.md:793
+msgid ""
+"Any account can add a TOTP authenticator in **Settings → Two-Factor "
+"Authentication**, get ten recovery codes (shown once), and then confirm "
+"lasting changes such as raising a role, minting a key for another account"
+" or exporting secrets with a six-digit code. "
+"`ADMIN_TWO_FACTOR_REQUIRED=true` in `.env` (environment only, so no admin"
+" session can turn it off) makes one a condition of admin access:"
+msgstr ""
+"任何账号都可以在 **Settings → Two-Factor Authentication** 中添加 TOTP "
+"身份验证器，得到十个恢复码（只显示一次），之后用六位数验证码确认持久性的修改，例如提升角色、为其他账号生成 key 或导出密钥。在 `.env` "
+"中设置 "
+"`ADMIN_TWO_FACTOR_REQUIRED=true`（只能通过环境变量设置，所以任何管理员会话都无法关闭它）后，身份验证器成为管理员权限的前提："
+
+#: ../operator/deployment.md:800
+msgid ""
+"a console session reaches the Admin API and pgAdmin only after a code, "
+"and again in a different kind of client;"
+msgstr "控制台会话只有在提供验证码后才能访问 Admin API 和 pgAdmin，换到另一种客户端时还要再次提供；"
+
+#: ../operator/deployment.md:802
+msgid ""
+"an administrator without one has no admin access, and only an account "
+"with one can be given `admin` in **Admin → Users** or by `ADMIN_EMAILS`, "
+"or be approved, reactivated or resumed while holding it "
+"(`ops/admin/create_admin.py`, run on the host, doesn't check);"
+msgstr ""
+"没有身份验证器的管理员没有管理员权限，只有拥有身份验证器的账号才能在 **Admin → Users** 中或通过 `ADMIN_EMAILS` "
+"被授予 `admin`，或在拥有该角色时被批准、重新激活或恢复（在主机上运行的 `ops/admin/create_admin.py` "
+"不做这项检查）；"
+
+#: ../operator/deployment.md:806
+msgid ""
+"`ADMIN_TOKEN` becomes read-only, so move automation that writes with it "
+"first."
+msgstr "`ADMIN_TOKEN` 变为只读，所以先迁移用它写入的自动化任务。"
+
+#: ../operator/deployment.md:809
+msgid ""
+"Enroll administrators first: until an account has one, anyone with its "
+"password can enroll theirs. **Admin → Users** shows who has one and "
+"removes a lost one. `TWO_FACTOR_STEP_UP_MINUTES` (default 10) is how long"
+" a code keeps confirming changes."
+msgstr ""
+"先让管理员完成登记：账号添加身份验证器之前，任何知道其密码的人都能登记自己的。**Admin → Users** "
+"显示谁有身份验证器，并可以移除丢失的。`TWO_FACTOR_STEP_UP_MINUTES`（默认 10）是验证码可以持续确认修改的时长。"
+
+#: ../operator/deployment.md:815
+#, python-brace-format
+msgid ""
+"An administrator who loses both the device and the recovery codes cannot "
+"reach the Admin API. Another administrator removes the authenticator in "
+"**Admin → Users** (`POST /admin/users/{user_id}/two-factor/reset`). If "
+"there is no other administrator, delete it in the database and add a new "
+"one with the account's password:"
+msgstr ""
+"同时丢失设备和恢复码的管理员无法访问 Admin API。另一位管理员可以在 **Admin → Users** 中移除其身份验证器（`POST "
+"/admin/users/{user_id}/two-"
+"factor/reset`）。如果没有其他管理员，就在数据库中删除它，再用该账号的密码添加新的："
+
+#: ../operator/deployment.md:824
+msgid "Database"
+msgstr "数据库"
+
+#: ../operator/deployment.md:826
+msgid ""
+"PostgreSQL runs in the `postgres` service, with data in the volume "
+"`hybridinference_postgres_data`. [Database](database.md) covers the "
+"schema, backups and pgAdmin."
+msgstr ""
+"PostgreSQL 运行在 `postgres` 服务中，数据保存在卷 `hybridinference_postgres_data` "
+"里。schema、备份和 pgAdmin 见[数据库](database.md)。"
+
+#: ../operator/deployment.md:830
+msgid "Applying schema migrations"
+msgstr "执行表结构迁移"
+
+#: ../operator/deployment.md:832
+msgid ""
+"Migrate with the image you're about to start while the old one still "
+"serves, and start the new one only if that succeeds:"
+msgstr "在旧版本仍在服务时，用即将启动的镜像执行迁移，成功后再启动新版本："
+
+#: ../operator/deployment.md:835
+msgid "Deployment"
+msgstr "部署方式"
+
+#: ../operator/deployment.md:835
+msgid "The step"
+msgstr "这一步怎么做"
+
+#: ../operator/deployment.md:837
+msgid "The bundled Compose stack"
+msgstr "自带的 Compose 栈"
+
+#: ../operator/deployment.md:837
+msgid "`make migrate`; `make up` and `make build` run it for you"
+msgstr "`make migrate`；`make up` 和 `make build` 会替你执行"
+
+#: ../operator/deployment.md:838
+msgid "Pinned images (`make deploy`)"
+msgstr "固定镜像（`make deploy`）"
+
+#: ../operator/deployment.md:838
+msgid ""
+"`make deploy` runs it before switching over; `make rollback` never runs "
+"an older image's migrations"
+msgstr "`make deploy` 会在切换之前执行这一步；`make rollback` 从不执行旧镜像的迁移"
+
+#: ../operator/deployment.md:839
+msgid "A systemd unit (`deploy/systemd/`)"
+msgstr "systemd 服务单元（`deploy/systemd/`）"
+
+#: ../operator/deployment.md:839
+msgid ""
+"`.venv/bin/python -m migrations upgrade` in the unit's working directory,"
+" with its environment, before `systemctl restart`"
+msgstr ""
+"在 `systemctl restart` 之前，在单元的工作目录里、用它的环境执行 `.venv/bin/python -m "
+"migrations upgrade`"
+
+#: ../operator/deployment.md:841
+msgid "In your own deploy script:"
+msgstr "在你自己的部署脚本中："
+
+#: ../operator/deployment.md:843
+msgid ""
+"Migrate with the same image, by digest, that you start. Images with "
+"versioned migrations have the label "
+"`org.hybridinference.schema.migrations=alembic`."
+msgstr ""
+"用将要启动的同一个镜像（按摘要）执行迁移。带版本化迁移的镜像有 "
+"`org.hybridinference.schema.migrations=alembic` 标签。"
+
+#: ../operator/deployment.md:845
+msgid ""
+"Once the database has a compatibility floor (`python -m migrations "
+"status`), never start an unlabelled backend image, even to roll back: it "
+"ignores the floor and creates its own tables. `make rollback` and a "
+"failed `make deploy`'s restore refuse them."
+msgstr ""
+"数据库有了兼容下限之后（`python -m migrations "
+"status`），不要启动没有标签的后端镜像，回滚也不行：它会忽略兼容下限并自己建表。`make rollback` 和 `make "
+"deploy` 失败后的恢复都会拒绝这样的镜像。"
+
+#: ../operator/deployment.md:849
+msgid ""
+"Use a one-off container with `--no-deps`, after checking the database is "
+"up, or Compose may recreate the database. If the backend pins an "
+"`ipv4_address`, give migrations their own service (same image and `DB_*`,"
+" only the database network, a profile so `up` skips it), or Docker fails "
+"with `Address already in use`."
+msgstr ""
+"确认数据库已启动后，使用带 `--no-deps` 的一次性容器，否则 Compose 可能会重建数据库。如果后端固定了 "
+"`ipv4_address`，请给迁移单独定义一个服务（相同镜像和 `DB_*`，只接入数据库网络，放在一个 profile 中让 `up` "
+"跳过它），否则 Docker 会以 `Address already in use` 失败。"
+
+#: ../operator/deployment.md:854
+msgid ""
+"If the script comes in on stdin (`ssh host bash -s`), run the one-off "
+"with `</dev/null`: `compose run` reads stdin even with `-T` and swallows "
+"the rest."
+msgstr ""
+"如果脚本通过 stdin 传入（`ssh host bash -s`），运行一次性容器时加上 `</dev/null`：`compose run`"
+" 即使加了 `-T` 也会读取 stdin，吞掉脚本的剩余部分。"
+
+#: ../operator/deployment.md:856
+msgid ""
+"Don't migrate on every start (a `service_completed_successfully` "
+"dependency, an init container); every restart would wait on table locks."
+msgstr "不要在每次启动时都执行迁移（`service_completed_successfully` 依赖、init 容器）；每次重启都会等待表锁。"
+
+#: ../operator/deployment.md:858
+msgid ""
+"If the step fails, stop. Exit status 75 means a lock wasn't available in "
+"time; retry later."
+msgstr "这一步失败时就停下来。退出码 75 表示没能及时拿到锁；稍后重试。"
+
+#: ../operator/deployment.md:861
+msgid ""
+"The backend won't start on an unmigrated database, so get this step "
+"working before the first labelled image arrives."
+msgstr "后端不会在未迁移的数据库上启动，所以在第一个带标签的镜像到来之前，先让这一步跑通。"
+
+#: ../operator/deployment.md:864
+msgid "Troubleshooting"
+msgstr "故障排查"
+
+#: ../operator/deployment.md:866
+msgid "A service will not start"
+msgstr "某个服务起不来"
+
+#: ../operator/deployment.md:873
+msgid "Message"
+msgstr "消息"
+
+#: ../operator/deployment.md:873
+msgid "Fix"
+msgstr "解决办法"
+
+#: ../operator/deployment.md:875
+msgid ""
+"`required variable DB_NAME is missing a value: DB_NAME must be set in "
+".env file`"
+msgstr ""
+
+#: ../operator/deployment.md:875
+msgid ""
+"Compose stopped before starting anything. Set `DB_NAME`, `DB_USER` and "
+"`DB_PASSWORD` in `.env`"
+msgstr "Compose 在启动任何服务之前就停止了。在 `.env` 中设置 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`"
+
+#: ../operator/deployment.md:876
+msgid "Port already in use"
+msgstr "端口已被占用"
+
+#: ../operator/deployment.md:876
+msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
+msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"
+
+#: ../operator/deployment.md:877
+msgid "Database connection failed"
+msgstr "数据库连接失败"
+
+#: ../operator/deployment.md:877
+msgid "Check the `postgres` health in `make ps`"
+msgstr "在 `make ps` 中检查 `postgres` 的健康状态"
+
+#: ../operator/deployment.md:878
+msgid ""
+"`The database records no schema version` or `The database is at revision "
+"…, behind this code's …`"
+msgstr ""
+"`The database records no schema version` 或 `The database is at revision "
+"…, behind this code's …`"
+
+#: ../operator/deployment.md:878
+msgid ""
+"Run `make migrate` (or [your deployment's step](#applying-schema-"
+"migrations)), then start the backend"
+msgstr "运行 `make migrate`（或[你的部署方式对应的步骤](#applying-schema-migrations)），然后启动后端"
+
+#: ../operator/deployment.md:879
+msgid ""
+"`Configuration load failed after 3 attempts`, then `Authentication "
+"configuration incomplete`"
+msgstr ""
+"`Configuration load failed after 3 attempts`，之后是 `Authentication "
+"configuration incomplete`"
+
+#: ../operator/deployment.md:879
+msgid ""
+"The backend could not read its settings from the database. Fix the "
+"connection; do not add secrets to `.env`"
+msgstr "后端无法从数据库读取设置项。修好数据库连接；不要把密钥写进 `.env`"
+
+#: ../operator/deployment.md:880
+msgid "The console shows a configuration error with a retry button"
+msgstr "控制台显示带重试按钮的配置错误"
+
+#: ../operator/deployment.md:880
+msgid ""
+"The console could not get a valid `/site-config` from the backend within "
+"three seconds. Check the frontend logs and the backend, then retry"
+msgstr "控制台没能在三秒内从后端拿到有效的 `/site-config`。检查前端日志和后端，然后重试"
+
+#: ../operator/deployment.md:882
+msgid "The backend's memory after large requests"
+msgstr "大请求过后后端的内存"
+
+#: ../operator/deployment.md:884
+msgid ""
+"So that a burst of large requests doesn't leave memory held long "
+"afterwards, the backend pins glibc's mmap threshold at its initial 128 "
+"KiB and logs `Allocator: glibc mmap threshold fixed at 128 KiB`. Your own"
+" `MALLOC_MMAP_THRESHOLD_`, or `glibc.malloc.mmap_threshold` in "
+"`GLIBC_TUNABLES`, wins. Other C libraries are left alone."
+msgstr ""
+"为了不让一阵大请求过后进程长时间占着内存，后端把 glibc 的 mmap 阈值固定在其初始值 128 KiB，并记录 `Allocator: "
+"glibc mmap threshold fixed at 128 KiB`。你自己设置的 `MALLOC_MMAP_THRESHOLD_` 或 "
+"`GLIBC_TUNABLES` 中的 `glibc.malloc.mmap_threshold` 优先。使用其他 C 库时不做任何改变。"
+
+#: ../operator/deployment.md:890
+msgid "A monitor or service account is suddenly getting 429s"
+msgstr "监控或服务账号突然开始收到 429"
+
+#: ../operator/deployment.md:892
+msgid ""
+"`Too many authentication failures from this IP. Temporarily blocked.` "
+"means the source hit `AUTH_FAILURE_BLOCK_THRESHOLD` failures within "
+"`AUTH_FAILURE_BLOCK_WINDOW_SEC` (200 in a day by default) and is blocked "
+"for `AUTH_FAILURE_BLOCK_DURATION_SEC` (a day). Wrong `ADMIN_TOKEN`, "
+"`GATEWAY_GRANT_DISPATCH_TOKEN` and `OPENINFRA_INGEST_TOKEN` values count "
+"too."
+msgstr ""
+"`Too many authentication failures from this IP. Temporarily blocked.` "
+"表示该来源在 `AUTH_FAILURE_BLOCK_WINDOW_SEC` 内认证失败达到 "
+"`AUTH_FAILURE_BLOCK_THRESHOLD` 次（默认一天 200 次），被封禁 "
+"`AUTH_FAILURE_BLOCK_DURATION_SEC`（一天）。错误的 "
+"`ADMIN_TOKEN`、`GATEWAY_GRANT_DISPATCH_TOKEN` 和 `OPENINFRA_INGEST_TOKEN` "
+"也计入。"
+
+#: ../operator/deployment.md:898
+msgid ""
+"It usually hits your own caller after a key rotation or revocation. The "
+"block is checked first, so fixing the key doesn't lift it, and the 429 "
+"hides the underlying 401 or 403. To find the caller, turn on the "
+"`log_rejected_requests` runtime setting: refusals show in **Recent "
+"Requests** as `ip_blocked` rows with the key's account and state "
+"(`revoked`, `expired`, `user_suspended`). A row without a user is "
+"unresolved, not proof of a stranger. Fix the credential, then clear the "
+"block from a different address (the blocked source can't use the admin "
+"token either):"
+msgstr ""
+"它通常落在 key 被轮换或吊销后你自己的调用方身上。封禁最先检查，所以修好 key 并不能解除封禁，而 429 会掩盖背后的 401 或 "
+"403。要找到调用方，开启运行时设置 `log_rejected_requests`：被拒绝的请求会在 **Recent Requests** "
+"中显示为 `ip_blocked` 行，附带 key "
+"所属的账号及其状态（`revoked`、`expired`、`user_suspended`）。没有用户的行只是未解析，并不能证明来自陌生人。修好凭据后，从另一个地址解除封禁（被封禁的来源也无法使用管理员令牌）："
+
+#: ../operator/deployment.md:920
+msgid ""
+"`cleared: false` means nothing was blocked. To exempt a source, add it to"
+" `AUTH_FAILURE_BLOCK_EXEMPT_IPS` (comma-separated addresses or CIDRs) in "
+"**Admin → Settings → Sign-in & security**; its failures stop counting and"
+" any current block stops applying. The blocklist is per process and in "
+"memory: a restart clears it, and each worker has its own."
+msgstr ""
+"`cleared: false` 表示没有被封禁的内容。要豁免某个来源，在 **Admin → Settings → Sign-in & "
+"security** 中把它加入 `AUTH_FAILURE_BLOCK_EXEMPT_IPS`（逗号分隔的地址或 "
+"CIDR）；它的失败不再计数，已有的封禁也不再生效。封禁名单按进程保存在内存中：重启会清空它，每个 worker 各有一份。"
+
+#: ../operator/deployment.md:926
+msgid "Changing a shared token"
+msgstr "更换共享令牌"
+
+#: ../operator/deployment.md:928
+msgid ""
+"`ADMIN_TOKEN`, `GATEWAY_GRANT_DISPATCH_TOKEN` and "
+"`OPENINFRA_INGEST_TOKEN` are each shared by all their callers (your "
+"scripts and monitors, the cloud agent's control plane, the OpenInfra "
+"reporters). A caller still sending the old value fails every call, and at"
+" `AUTH_FAILURE_BLOCK_THRESHOLD` its address is blocked along with every "
+"API key used from it. To rotate one:"
+msgstr ""
+"`ADMIN_TOKEN`、`GATEWAY_GRANT_DISPATCH_TOKEN` 和 `OPENINFRA_INGEST_TOKEN` "
+"各自由所有调用方共用（你的脚本和监控、cloud agent 的控制面、OpenInfra "
+"reporter）。仍发送旧值的调用方每次调用都会失败，达到 `AUTH_FAILURE_BLOCK_THRESHOLD` "
+"后，它的地址会被封禁，从该地址使用的每个 API key 也一同被封。要轮换令牌："
+
+#: ../operator/deployment.md:934
+msgid ""
+"Add the callers' addresses to `AUTH_FAILURE_BLOCK_EXEMPT_IPS`, keeping "
+"the entries already there."
+msgstr "把各调用方的地址加入 `AUTH_FAILURE_BLOCK_EXEMPT_IPS`，保留其中已有的条目。"
+
+#: ../operator/deployment.md:936
+msgid "Set the new value on the gateway and on every caller."
+msgstr "在网关和每个调用方上设置新值。"
+
+#: ../operator/deployment.md:937
+msgid "Once every caller succeeds again, remove the addresses you added."
+msgstr "等所有调用方都重新成功后，移除你加入的地址。"
+
+#: ../operator/deployment.md:939
+msgid ""
+"Callers whose address the gateway can't resolve share one brief per-"
+"process block (200 failures in a minute by default) that no entry can "
+"exempt; get their addresses resolved first ([Trusted Proxies and Client "
+"IPs](trusted-proxies-and-client-ips.md)). `OPENINFRA_HISTORY_PASSWORD` "
+"(for the fine OpenInfra history) is shared and counted the same way: each"
+" browser tab with the old one fails once, so tell your readers when you "
+"change it. It can be any length, since it only limits costly reads and "
+"protects no data. Tokens need at least 32 printable characters without "
+"spaces (for example `openssl rand -hex 32`); a shorter stored value "
+"doesn't apply, and a shorter environment value stops the gateway "
+"starting."
+msgstr ""
+"网关无法解析其地址的调用方共用一个进程内的短暂封禁（默认一分钟内 200 "
+"次失败），任何条目都无法豁免；请先让它们的地址能被解析（[可信代理与客户端 IP](trusted-proxies-and-client-"
+"ips.md)）。`OPENINFRA_HISTORY_PASSWORD`（用于精细的 OpenInfra "
+"历史）同样是共享的，计数方式也相同：每个仍使用旧值的浏览器标签页会失败一次，所以修改它时要告知你的读者。它可以是任意长度，因为它只限制开销大的读取，不保护任何数据。令牌至少需要"
+" 32 个不含空格的可打印字符（例如 `openssl rand -hex 32`）；更短的存储值不生效，更短的环境变量值会让网关无法启动。"
+
+#: ../operator/deployment.md:950
+msgid "Resetting the stack"
+msgstr "重置这套服务栈"
+
+#: ../operator/deployment.md:952
+msgid ""
+"The database and its managed login survive `make down` and `docker "
+"compose down -v`. Both volumes are external. Removing only the data "
+"volume starts an empty database with the same login. Keep "
+"`hybridinference_postgres_login` for as long as you need access to the "
+"data."
+msgstr ""
+"数据库和托管凭证均存放在外部卷中，`make down` 和 `docker compose down -v` "
+"都会保留它们。仅删除数据卷会用原凭证初始化空数据库。只要还需要访问原数据，就要保留 "
+"`hybridinference_postgres_login`。"
+
+#: ../operator/deployment.md:963
+msgid ""
+"The backend then starts fresh: new secrets unless `.env` supplies them, "
+"the settings still in `.env` imported, and a new setup code."
+msgstr "随后后端会像新部署一样启动：除非 `.env` 提供，否则生成新的密钥，导入 `.env` 中仍有的设置项，并打印新的设置码。"
+
+#: ../operator/deployment.md:967
+msgid ""
+"`docker volume rm` is irreversible and takes every account, API key, "
+"request log and stored setting with it. Take a `pg_dump` first if any of "
+"it matters."
+msgstr ""
+"`docker volume rm` 不可逆，所有账号、API key、请求日志和已存储的设置项都会随之删除。只要其中有任何数据还有用，先做一次 "
+"`pg_dump`。"
+
+#: ../operator/deployment.md:971
+msgid ""
+"pgAdmin's volume is separate; see [Resetting pgAdmin](database.md"
+"#resetting-pgadmin)."
+msgstr "pgAdmin 的卷是单独的；见[重置 pgAdmin](database.md#resetting-pgadmin)。"
+

@@ -55,7 +55,11 @@ from serving.batch.admission import MAX_JSON_DEPTH, has_invalid_unicode, nests_t
 from serving.batch.delivery import READ_LEASE_SECONDS, LeaseKeeper
 from serving.batch.targets import TARGET_URLS, ItemRejected, resolve_model
 from serving.batch.validation import LineTooLong, iter_lines
-from serving.protocols.request_limits import chat_limit_problem
+from serving.protocols.request_limits import (
+    chat_limit_problem,
+    counted_values,
+    too_many_values,
+)
 from serving.schemas import ChatCompletionRequest, EmbeddingRequest
 from serving.storage.batch_file_store import CHUNK_BYTES
 from serving.storage.batch_store import TARGET_CHAT, TARGET_EMBEDDINGS
@@ -109,9 +113,6 @@ _BOM = b"\xef\xbb\xbf"
 #: more to say than "remove it".
 _HINTS: dict[str, dict[str, str]] = {
     TARGET_CHAT: {
-        "max_completion_tokens": (
-            "not forwarded by the gateway and not converted: rename it to max_tokens in the file"
-        ),
         "input": "input belongs to Embeddings requests; a Chat request takes messages",
     },
     TARGET_EMBEDDINGS: {
@@ -214,6 +215,10 @@ def parse_line(raw: bytes, line_no: int) -> dict[str, Any]:
         raise _LineProblem(
             "utf8_bom", "The file starts with a byte-order mark; save it as UTF-8 without BOM"
         )
+    counted = counted_values(raw)
+    if counted is not None:
+        # Counted before it is decoded, as the validator counts it.
+        raise _LineProblem("invalid_json_line", too_many_values("The line", counted))
     try:
         text = raw.decode("utf-8", errors="strict").rstrip("\r")
     except UnicodeDecodeError:
@@ -990,6 +995,10 @@ class ConsoleScan:
             for key in ("temperature", "max_tokens"):
                 if key in changes:
                     body[key] = changes[key]
+            if "max_tokens" in changes:
+                # The override is the row's output limit in either spelling: a
+                # max_completion_tokens left beside it would still cap the row.
+                body.pop("max_completion_tokens", None)
             if self._overrides.model is not None:
                 # Unresolved (already reported once): checked under its own name.
                 body["model"] = self.canonical or self._overrides.model

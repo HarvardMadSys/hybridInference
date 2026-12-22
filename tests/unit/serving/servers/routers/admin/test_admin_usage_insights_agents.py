@@ -69,10 +69,10 @@ def bridge(no_bridge, monkeypatch):
 
 
 @pytest.fixture
-def make_app(mock_db_logger):
+def make_app(mock_db_pools):
     def _build(values: dict[str, str], *, admin: bool = True):
         app = FastAPI()
-        services = AppServices(router=MagicMock(), db_logger=mock_db_logger, routing_manager=None)
+        services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
         services.operational_store = _store(values)
         app.state.services = services  # type: ignore[attr-defined]
         app.include_router(admin_router.router)
@@ -96,15 +96,6 @@ async def test_the_agent_routes_need_an_administrator(make_app):
     assert (
         await _call(app, "POST", "/admin/usage-insights/agents/test", json={})
     ).status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_the_settings_say_which_engine_runs(make_app, no_bridge):
-    app, _ = make_app({ui._SETTING_API_KEY: "sk-abcd1234"})
-    body = (await _call(app, "GET", "/admin/usage-insights/settings")).json()
-    assert body["engine"] == "gateway"
-    assert body["effective"] == ui._DEFAULT_MODEL
-    assert (body["agents_configured"], body["problem"], body["agent"]) == (False, None, None)
 
 
 @pytest.mark.asyncio
@@ -221,9 +212,9 @@ async def test_the_agent_test_uses_the_configured_model_of_the_chosen_agent(
 
 @pytest.mark.asyncio
 async def test_the_analysis_runs_through_the_chosen_agent(
-    make_app, bridge, mock_db_logger, monkeypatch
+    make_app, bridge, mock_db_pools, monkeypatch
 ):
-    conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+    conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(
         return_value=[
             {

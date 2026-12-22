@@ -44,7 +44,7 @@ This router owns admission and the HTTP shapes:
   retired Message Batches API (``/v1/messages/batches``) stored, which are
   read, cancelled, deleted and downloaded here like any other.
 
-User documentation: ``docs/developer/batches.md``.
+User documentation: ``docs/user/batches.md``.
 """
 
 from __future__ import annotations
@@ -86,6 +86,7 @@ from serving.batch.schemas import (
     BatchUsage,
 )
 from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
+from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     enforce_daily_quota,
     reads_every_owner,
@@ -355,8 +356,27 @@ def _nested_too_deeply() -> HTTPException:
     )
 
 
+def _too_many_values(counted: int) -> HTTPException:
+    """The 413 for a create body of more JSON values than a request body may hold."""
+    return HTTPException(
+        413,
+        f"{too_many_values('Request body', counted)}. Split the requests into several "
+        "batches, or upload them as a JSONL file and create the batch with its "
+        "input_file_id: a file is counted a line at a time",
+    )
+
+
 def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]:
-    """Decode and validate the create body, parsing the JSON once."""
+    """Decode and validate the create body, parsing the JSON once.
+
+    The body is decoded whole, on the event loop, so it is first held to the
+    JSON values any request body may hold, counted on its bytes outside its
+    strings (:func:`~serving.protocols.request_limits.counted_values`). A
+    larger batch comes as an input file, which is read a line at a time.
+    """
+    counted = counted_values(raw)
+    if counted is not None:
+        raise _too_many_values(counted)
     try:
         decoded = json.loads(
             raw,

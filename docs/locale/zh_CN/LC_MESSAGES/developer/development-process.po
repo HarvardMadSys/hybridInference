@@ -1,0 +1,189 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/development-process.md:1
+msgid "Development process"
+msgstr "开发流程"
+
+#: ../developer/development-process.md:3
+msgid ""
+"Every change starts as an issue and merges into `dev` after agent review."
+" The lab's other repositories work the same way."
+msgstr "每项改动都从一个 issue 开始，经智能体审阅后合并进 `dev`。实验室的其他仓库也一样。"
+
+#: ../developer/development-process.md:6
+msgid ""
+"![Every pull request starts from an issue, is built by a core developer "
+"on a branch from dev, reviewed by coding agents and merged into dev; an "
+"architecture change also needs another core developer's review. Weekly "
+"agent reviews and production measurements open pull requests that go "
+"through the same review, and weekly and monthly human code reviews read "
+"what merged.](images/development-process.svg)"
+msgstr ""
+"![每个 pull request 都从一个 issue 开始，由核心开发者在从 dev 拉出的分支上实现，经编码智能体审阅后合并进 "
+"dev；改动架构的还需要另一位核心开发者审阅。每周由智能体审阅和生产测量提交的 pull request "
+"也经过同样的审阅，每周和每月的人工代码审阅会阅读已合并的改动。](images/development-process.svg)"
+
+#: ../developer/development-process.md:6
+msgid ""
+"Every pull request starts from an issue, is built by a core developer on "
+"a branch from dev, reviewed by coding agents and merged into dev; an "
+"architecture change also needs another core developer's review. Weekly "
+"agent reviews and production measurements open pull requests that go "
+"through the same review, and weekly and monthly human code reviews read "
+"what merged."
+msgstr ""
+"每个 pull request 都从一个 issue 开始，由核心开发者在从 dev 拉出的分支上实现，经编码智能体审阅后合并进 "
+"dev；改动架构的还需要另一位核心开发者审阅。每周由智能体审阅和生产测量提交的 pull request "
+"也经过同样的审阅，每周和每月的人工代码审阅会阅读已合并的改动。"
+
+#: ../developer/development-process.md:8
+msgid "Who contributes what"
+msgstr "谁贡献什么"
+
+#: ../developer/development-process.md:10
+msgid "Core developers write, review and merge code with coding agents."
+msgstr "核心开发者与编码智能体协作，编写、审阅并合并代码。"
+
+#: ../developer/development-process.md:11
+msgid ""
+"The community files issues: bugs, feature requests, design proposals "
+"([Contributing](contributing.md#reporting-bugs-and-proposing-features)). "
+"For security, community pull requests are closed unreviewed; file the "
+"idea as an issue instead."
+msgstr ""
+"社区提交 issue：bug、功能建议、设计提案（[参与贡献](contributing.md#reporting-bugs-and-"
+"proposing-features)）。出于安全考量，社区提交的 pull request 会不经审阅直接关闭；请把想法提交为 issue。"
+
+#: ../developer/development-process.md:15
+msgid ""
+"New code contributors join by a core developer's invitation, and only "
+"after contributing to other open-source projects."
+msgstr "新的代码贡献者须经核心开发者邀请才能加入，且须已为其他开源项目做过贡献。"
+
+#: ../developer/development-process.md:18
+msgid "Every pull request"
+msgstr "每个 pull request"
+
+#: ../developer/development-process.md:20
+msgid ""
+"Start from an issue: community-filed, opened by a core developer or found"
+" by a scheduled review."
+msgstr "从一个 issue 开始：由社区提交、由核心开发者创建，或由定期审阅发现。"
+
+#: ../developer/development-process.md:22
+msgid ""
+"A core developer branches from `dev`, makes the change and runs the "
+"[quality gates](contributing.md#quality-gates)."
+msgstr "核心开发者从 `dev` 拉出分支，完成改动并运行[质量门禁](contributing.md#quality-gates)。"
+
+#: ../developer/development-process.md:24
+msgid ""
+"Coding agents review it. The author fixes or answers every finding, and "
+"CI must pass on the head commit."
+msgstr "编码智能体审阅它。作者逐条修复或答复每个意见，且 CI 必须在最新提交上通过。"
+
+#: ../developer/development-process.md:26
+msgid "An architecture change also needs another core developer's review."
+msgstr "架构改动还需要另一位核心开发者审阅。"
+
+#: ../developer/development-process.md:27
+msgid "Squash-merge into `dev`."
+msgstr "以 squash 方式合并进 `dev`。"
+
+#: ../developer/development-process.md:29
+msgid ""
+"Only a [release](../operator/releases.md) moves a change to `main` and "
+"the published images."
+msgstr "只有[发版](../operator/releases.md)才会把改动带进 `main` 和发布的镜像。"
+
+#: ../developer/development-process.md:32
+msgid "On a schedule"
+msgstr "按计划进行"
+
+#: ../developer/development-process.md
+msgid "Cadence"
+msgstr "频率"
+
+#: ../developer/development-process.md
+msgid "Who"
+msgstr "执行者"
+
+#: ../developer/development-process.md
+msgid "What"
+msgstr "内容"
+
+#: ../developer/development-process.md
+msgid "Result"
+msgstr "产出"
+
+#: ../developer/development-process.md
+msgid "Weekly"
+msgstr "每周"
+
+#: ../developer/development-process.md
+msgid "Agents"
+msgstr "智能体"
+
+#: ../developer/development-process.md
+msgid "Review and refactor for security, efficiency and performance"
+msgstr "从安全、效率与性能方面审阅并重构"
+
+#: ../developer/development-process.md
+msgid "Agent-reviewed pull requests"
+msgstr "经智能体审阅的 pull request"
+
+#: ../developer/development-process.md
+msgid "Production measurements"
+msgstr "生产测量"
+
+#: ../developer/development-process.md
+msgid "Measure production"
+msgstr "测量生产环境"
+
+#: ../developer/development-process.md
+msgid "Pull requests fixing what they find"
+msgstr "修复所发现问题的 pull request"
+
+#: ../developer/development-process.md
+msgid "The team"
+msgstr "团队"
+
+#: ../developer/development-process.md
+msgid "Light human review of what merged"
+msgstr "对已合并改动的轻量人工审阅"
+
+#: ../developer/development-process.md
+msgid "Shared understanding; follow-up issues"
+msgstr "团队保持同步；后续 issue"
+
+#: ../developer/development-process.md
+msgid "Monthly"
+msgstr "每月"
+
+#: ../developer/development-process.md
+msgid "Thorough human review of the system"
+msgstr "对整个系统的全面人工审阅"
+
+#: ../developer/development-process.md
+msgid "The same, in depth"
+msgstr "同上，更加深入"

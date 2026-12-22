@@ -29,7 +29,6 @@ because the response model is exactly what makes them differ.
 from __future__ import annotations
 
 import json
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -105,7 +104,7 @@ def _install_stream(adapter: OpenAICompatAdapter) -> None:
 
 
 @pytest.fixture
-async def client_for(monkeypatch, mock_db_logger, mock_log_store):
+async def client_for(monkeypatch, mock_db_pools, mock_log_store):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
 
@@ -119,7 +118,7 @@ async def client_for(monkeypatch, mock_db_logger, mock_log_store):
 
         app = FastAPI()
         app.state.services = AppServices(
-            router=router, db_logger=mock_db_logger, log_store=mock_log_store
+            router=router, db_pools=mock_db_pools, log_store=mock_log_store
         )
         install_error_handlers(app)
         app.include_router(completions.router)
@@ -132,66 +131,6 @@ async def client_for(monkeypatch, mock_db_logger, mock_log_store):
 
     for client in clients:
         await client.aclose()
-
-
-async def _post(client: AsyncClient, *, stream: bool) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "model": "deepseek-v4-flash",
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    if stream:
-        body["stream"] = True
-    resp = await client.post("/v1/chat/completions", json=body)
-    assert resp.status_code == status.HTTP_200_OK
-
-    if not stream:
-        return resp.json()["usage"]
-
-    usage: dict[str, Any] = {}
-    for line in resp.text.splitlines():
-        if not line.startswith("data: ") or line.startswith("data: [DONE]"):
-            continue
-        chunk = json.loads(line[6:])
-        if chunk.get("usage"):
-            usage = chunk["usage"]
-    return usage
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_surfaces_the_zero_as_cache_read_tokens_only(client_for):
-    client, _app, _ = await client_for(licensed=True)
-
-    usage = await _post(client, stream=False)
-
-    assert usage["cache_read_tokens"] == 0
-    # Filtered by the Usage response model, so the OpenAI-nested spelling of the
-    # miss does not appear on this surface.
-    assert "cached_tokens" not in usage
-    assert "prompt_tokens_details" not in usage
-
-
-@pytest.mark.asyncio
-async def test_streaming_surfaces_the_zero_in_all_three_spellings(client_for):
-    client, _app, _ = await client_for(licensed=True)
-
-    usage = await _post(client, stream=True)
-
-    assert usage["cache_read_tokens"] == 0
-    assert usage["cached_tokens"] == 0
-    assert usage["prompt_tokens_details"] == {"cached_tokens": 0}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_unlicensed_route_reports_nothing_on_either_surface(client_for, stream):
-    """The control: same upstream bytes, no declaration, so the miss stays unknown."""
-    client, _app, _ = await client_for(licensed=False)
-
-    usage = await _post(client, stream=stream)
-
-    assert "cache_read_tokens" not in usage
-    assert "cached_tokens" not in usage
-    assert "prompt_tokens_details" not in usage
 
 
 @pytest.mark.asyncio

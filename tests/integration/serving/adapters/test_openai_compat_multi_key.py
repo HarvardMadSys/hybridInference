@@ -98,22 +98,6 @@ async def test_multi_key_rotates_on_429():
     assert adapter._key_pool._affinity["_anon"].key_index == 1
 
 
-async def test_multi_key_pool_exhausted_propagates():
-    """All keys 429 in one call -> final exception is the last 429."""
-    adapter = OpenAICompatAdapter(_make_config(["k1", "k2"]))
-
-    async def always_429(url, json, headers, timeout):
-        raise _make_response_error(429, retry_after="1")
-
-    with (
-        patch.object(adapter.http, "json_post", side_effect=always_429),
-        pytest.raises(aiohttp.ClientResponseError) as exc_info,
-    ):
-        await adapter.chat_completion([{"role": "user", "content": "hi"}])
-
-    assert exc_info.value.status == 429
-
-
 async def test_single_api_key_legacy_path_unchanged():
     """Routes with `api_key` (no `api_keys`) do not create a pool."""
     config = ModelConfig(

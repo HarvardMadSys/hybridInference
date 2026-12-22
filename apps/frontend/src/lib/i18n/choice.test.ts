@@ -11,51 +11,8 @@ import {
   sameChoice,
   type LocaleChoice,
 } from './choice';
-import { localeForTag, matchAcceptLanguage } from './locales';
-
-/**
- * First visit follows the system language; after that, the reader's most
- * recent choice — across browsers through the account, and without one
- * account's choice overwriting another's on a shared browser.
- */
-
-describe('the browser language', () => {
-  it('reads every Chinese tag as the one Chinese, simplified or traditional', () => {
-    for (const tag of ['zh', 'zh-CN', 'zh-Hans', 'zh-SG', 'zh-TW', 'zh-HK', 'ZH-tw']) {
-      expect(localeForTag(tag)).toBe('zh-CN');
-    }
-    expect(localeForTag('en-GB')).toBe('en');
-    expect(localeForTag('fr-FR')).toBeNull();
-  });
-
-  it('takes the highest-quality supported language, in header order on a tie', () => {
-    expect(matchAcceptLanguage('zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7')).toBe('zh-CN');
-    expect(matchAcceptLanguage('en-US,en;q=0.9,zh-CN;q=0.8')).toBe('en');
-    expect(matchAcceptLanguage('en;q=0.5, zh-CN;q=0.9')).toBe('zh-CN');
-    expect(matchAcceptLanguage('fr-FR,fr;q=0.9,zh;q=0.4')).toBe('zh-CN');
-  });
-
-  it('skips refused, wildcard and unsupported languages', () => {
-    expect(matchAcceptLanguage('zh;q=0, en;q=0.1')).toBe('en');
-    expect(matchAcceptLanguage('*')).toBeNull();
-    expect(matchAcceptLanguage('fr, de;q=0.5')).toBeNull();
-    expect(matchAcceptLanguage('')).toBeNull();
-    expect(matchAcceptLanguage(null)).toBeNull();
-  });
-});
 
 describe('the request language', () => {
-  const chosen = encodeLocaleChoice({
-    locale: 'en',
-    chosenAt: 1_700_000_000_000,
-    owner: 'u1',
-    stored: true,
-  });
-
-  it("follows the reader's choice over their browser", () => {
-    expect(resolveRequestLocale({ cookie: chosen, acceptLanguage: 'zh-CN' })).toBe('en');
-  });
-
   it('follows the browser when the reader never chose', () => {
     expect(resolveRequestLocale({ cookie: undefined, acceptLanguage: 'zh-CN,zh;q=0.9' })).toBe(
       'zh-CN',

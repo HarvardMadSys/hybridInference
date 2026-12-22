@@ -29,7 +29,7 @@ Sizes, per gateway process:
   under PostgreSQL's default ``max_connections`` of 100.
 
 A user's reads of their own request history on the general pool
-(``/user/recent-requests``, ``/user/usage``) hold at most
+(``/user/recent-requests``, ``/user/usage``, ``/user/usage/activity``) hold at most
 :data:`HISTORY_READS_MAX` general-pool connections at once in a process,
 however many users ask (:func:`history_read_connection`), so the log writers,
 batch work and rollups always keep the rest of the pool. One waits at most
@@ -47,6 +47,10 @@ import asyncio
 import contextlib
 import weakref
 from typing import TYPE_CHECKING, Any
+
+import asyncpg
+
+from serving.storage.erasure_fence import validate_or_init_fingerprint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -95,6 +99,74 @@ DATABASE_BUSY_RETRY_AFTER_SEC = 1
 DATABASE_BUSY_DETAIL = (
     "The service is busy and could not check this request in time. Retry shortly."
 )
+
+
+class DatabasePools:
+    """Own the gateway's general pool and its dedicated request pool.
+
+    Stores borrow the pools. Only this owner opens and closes them and
+    checks the erasure-fence secret before the gateway accepts traffic.
+    """
+
+    def __init__(
+        self,
+        db_config: dict[str, str],
+        fence_secret: str | None = None,
+    ) -> None:
+        """Configure the connection pools and startup fingerprint check.
+
+        Args:
+            db_config: Mapping with asyncpg pool connection arguments.
+            fence_secret: Server secret used to derive non-reversible
+                erasure-fence digests. Resolved at startup by
+                :func:`serving.storage.erasure_fence.resolve_fence_secret`,
+                which fails closed if no stable secret is configured.
+        """
+        self.db_config = db_config
+        self.fence_secret = fence_secret
+        # Use Any to avoid mypy issues when asyncpg types are unavailable.
+        self.pool: Any | None = None
+        self.request_pool: Any | None = None
+
+    async def initialize(self) -> None:
+        """Create the connection pools and check the erasure-fence secret.
+
+        The tables come from the schema migrations. With a fence secret, its
+        fingerprint is checked against the pinned one (pinned on first use)
+        before anything can write a log row.
+        """
+        self.pool = await asyncpg.create_pool(
+            **self.db_config,
+            min_size=GENERAL_POOL_MIN_SIZE,
+            max_size=GENERAL_POOL_MAX_SIZE,
+            command_timeout=COMMAND_TIMEOUT_SEC,
+        )
+        try:
+            self.request_pool = await asyncpg.create_pool(
+                **self.db_config,
+                min_size=REQUEST_POOL_MIN_SIZE,
+                max_size=REQUEST_POOL_MAX_SIZE,
+                command_timeout=REQUEST_COMMAND_TIMEOUT_SEC,
+            )
+            if self.fence_secret:
+                async with self.pool.acquire() as conn:
+                    await validate_or_init_fingerprint(conn, secret=self.fence_secret)
+        except Exception:
+            # Release both pools before bootstrap retries a transient failure
+            # or aborts startup on a fingerprint mismatch.
+            await self.cleanup()
+            raise
+
+    async def cleanup(self) -> None:
+        """Close the connection pools that were opened."""
+        pool, request_pool = self.pool, self.request_pool
+        self.pool = self.request_pool = None
+        try:
+            if request_pool:
+                await request_pool.close()
+        finally:
+            if pool:
+                await pool.close()
 
 
 class DatabaseBusyError(RuntimeError):

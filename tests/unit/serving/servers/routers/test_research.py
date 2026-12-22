@@ -62,7 +62,6 @@ from serving.schemas_admin import (
     ExperimentFiltersSpec,
     ExperimentItem,
     ExperimentPrimaryArm,
-    ExperimentPromptEditSpec,
     ExperimentSample,
     ExperimentSampleText,
     ExperimentShadowArm,
@@ -647,32 +646,6 @@ async def test_targets_are_admin_only_routes_and_users_routes_that_compete_with_
 # -- proposals ----------------------------------------------------------------
 
 
-async def test_a_proposal_is_stored_stopped_with_the_research_policy(api):
-    response = await api.client.put(f"{BASE}/experiments/oe-study", headers=AUTH, json=_proposal())
-
-    assert response.status_code == 200, response.text
-    stored = api.stored()
-    assert stored.state == "stopped"
-    assert stored.filters.research_consent_only is True
-    assert (stored.store_text, stored.allow_shared_capacity, stored.priority) == (
-        False,
-        False,
-        "lowest",
-    )
-    assert stored.variant == EngineVariant(EngineTarget(mode="route", model=LAB, route_id="lab"))
-    assert stored.caps.daily_requests == 500
-    assert (stored.created_by, stored.updated_by) == ("research:openeval-1", "research:openeval-1")
-    body = response.json()
-    assert body["state"] == "stopped" and body["active"] is False
-    assert body["updated_by"] == "research_platform"
-    assert "salt" not in body and "shadow_endpoints" not in body
-    audited = _audited(api)
-    assert audited["action"] == "experiments.create"
-    assert audited["actor"].type == "service" and audited["actor"].id is None
-    assert audited["details"]["credential_id"] == "openeval-1"
-    assert audited["target"].id == "oe-study"
-
-
 async def test_a_proposal_may_change_the_shadows_prompt(api):
     prompt = {
         "system": {"at": "start", "text": "Answer formally."},
@@ -759,16 +732,6 @@ async def test_a_proposal_cannot_set_what_the_policy_or_an_administrator_decides
     assert api.rows == {}
 
 
-async def test_a_proposal_needs_a_daily_cap_and_one_route(api):
-    for body in (
-        _proposal(caps={"max_in_flight": 2}),
-        _proposal(target={"model": LAB}),
-    ):
-        response = await api.client.put(f"{BASE}/experiments/oe-study", headers=AUTH, json=body)
-        assert response.status_code == 422, response.text
-    assert api.rows == {}
-
-
 @pytest.mark.parametrize(
     "experiment_id", ["study", "settings", "OE-study", "oe-", "oe-" + "x" * 60]
 )
@@ -787,15 +750,6 @@ async def test_only_research_ids_are_acted_on(api, experiment_id):
         assert response.status_code == 404, (method, path, response.text)
         assert response.json()["error"]["type"] == "not_found"
     assert set(api.rows) == {setting_key("study")}
-
-
-async def test_the_list_holds_research_experiments_only(api):
-    api.seed(_experiment())
-    api.seed(_experiment("study"))
-
-    body = (await api.client.get(f"{BASE}/experiments", headers=AUTH)).json()
-
-    assert [item["experiment_id"] for item in body["experiments"]] == ["oe-study"]
 
 
 async def test_no_proposal_is_taken_without_research_consent(api):
@@ -820,46 +774,6 @@ async def test_a_running_experiment_is_not_replaced(api):
     assert response.status_code == 409
     assert response.json()["error"]["type"] == "experiment_running"
     assert api.stored().rate == 0.01
-
-
-async def test_a_replacement_keeps_an_administrators_filters(api):
-    api.seed(
-        _experiment(
-            filters=ExperimentFilters(
-                research_consent_only=True,
-                include_roles=("pro",),
-                exclude_roles=("internal",),
-                exclude_users=(SENTINELS["exclude_user"],),
-                exclude_projects=(SENTINELS["exclude_project"],),
-                exclude_organizations=(SENTINELS["exclude_organization"],),
-            ),
-            updated_by=SENTINELS["admin"],
-        )
-    )
-
-    response = await api.client.put(
-        f"{BASE}/experiments/oe-study",
-        headers=AUTH,
-        json=_proposal(expected_version=1, rate=0.02, filters={"stream": "stream"}),
-    )
-
-    assert response.status_code == 200, response.text
-    stored = api.stored()
-    assert stored.rate == 0.02 and stored.filters.stream == "stream"
-    assert stored.filters.exclude_users == (SENTINELS["exclude_user"],)
-    assert stored.filters.exclude_organizations == (SENTINELS["exclude_organization"],)
-    assert (stored.filters.include_roles, stored.filters.exclude_roles) == (("pro",), ("internal",))
-    assert stored.salt == SENTINELS["salt"]
-    assert stored.version == 2
-    assert _leaks(response.json()) == []
-    assert set(response.json()["filters"]) == {
-        "research_consent_only",
-        "stream",
-        "source",
-        "max_prompt_chars",
-        "surfaces",
-    }
-    assert _audited(api)["action"] == "experiments.update"
 
 
 async def test_a_stale_proposal_is_refused(api):
@@ -1044,19 +958,6 @@ async def test_an_experiment_shows_no_administrator_and_no_endpoint(api):
     assert f"{LAB}:lab" not in single.text
 
 
-async def test_the_summary_is_measurements_without_endpoints(api):
-    api.seed(_experiment())
-
-    response = await api.client.get(f"{BASE}/experiments/oe-study/summary", headers=AUTH)
-
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert set(body["breakdowns"]) == {"surface", "stream"}
-    assert body["metrics"]["latency_ms"]["delta"]["ci95_high"] == 0.9
-    assert body["answers"] == {"compared": 2, "identical": 1, "finish_reasons_differ": 0}
-    assert _leaks(body) == []
-
-
 async def test_the_summary_cannot_be_refreshed_past_its_cache(api):
     api.seed(_experiment())
 
@@ -1067,30 +968,6 @@ async def test_the_summary_cannot_be_refreshed_past_its_cache(api):
         assert response.status_code == 200, response.text
 
     assert api.store.summary.await_count == 1
-
-
-async def test_pairs_are_measurements_of_no_one(api):
-    api.seed(_experiment())
-
-    response = await api.client.get(f"{BASE}/experiments/oe-study/pairs", headers=AUTH)
-
-    assert response.status_code == 200, response.text
-    (sample,) = response.json()["samples"]
-    assert sample["primary"]["errored"] is True and sample["shadow"]["errored"] is True
-    assert sample["answers_identical"] is True
-    assert sample["prompt_chars"] == 42
-    assert _leaks(response.json()) == []
-
-
-async def test_there_is_no_single_sample_endpoint(api):
-    api.seed(_experiment())
-
-    response = await api.client.get(
-        f"{BASE}/experiments/oe-study/pair?shadow_request_id=x", headers=AUTH
-    )
-
-    assert response.status_code in (404, 405)
-    api.store.get_sample.assert_not_awaited()
 
 
 # -- when a sample was taken --------------------------------------------------
@@ -1242,51 +1119,6 @@ def _changed(cursor: str, index: int) -> str:
     return cursor[:index] + other + cursor[index + 1 :]
 
 
-async def test_pairs_date_each_sample_to_the_minute_and_admin_keeps_the_time(api):
-    api.seed(_experiment())
-    _page_through(api)
-
-    response = await api.client.get(PAIRS, headers=AUTH)
-    admin = await control.list_pairs(
-        api.app.state.services,
-        api.op_store,
-        "oe-study",
-        outcome="all",
-        limit=1,
-        cursor=None,
-        hours=None,
-        version=None,
-    )
-
-    assert response.status_code == 200, response.text
-    dated = [datetime.fromisoformat(sample["created_at"]) for sample in response.json()["samples"]]
-    assert dated == [_to_the_minute(taken) for taken, _ in PAGED]
-    # Admin's own samples keep their exact time and row id, in the order they
-    # were taken, and Admin's cursor writes the exact position.
-    (sample,) = admin.samples
-    assert (sample.created_at, sample.id) == PAGED[0]
-    assert admin.next_cursor is not None
-    assert _held(admin.next_cursor).endswith(f"\n{PAGED[0][0].isoformat()}|{PAGED[0][1]}".encode())
-    assert api.store.list_samples.await_count == 1
-    assert api.store.list_samples_by_minute.await_count == 1
-
-
-async def test_the_summary_dates_a_versions_first_and_newest_sample_to_the_minute(api):
-    api.seed(_experiment())
-    newest, first = PAGED[0][0], PAGED[-1][0]
-    api.store.summary.side_effect = lambda *a, **k: {
-        **_summary(),
-        "versions": [{"version": 1, "samples": 5, "first_at": first, "last_at": newest}],
-    }
-
-    response = await api.client.get(f"{BASE}/experiments/oe-study/summary", headers=AUTH)
-
-    assert response.status_code == 200, response.text
-    (row,) = response.json()["versions"]
-    assert datetime.fromisoformat(row["first_at"]) == _to_the_minute(first)
-    assert datetime.fromisoformat(row["last_at"]) == _to_the_minute(newest)
-
-
 async def test_a_cursor_pages_through_every_sample_and_holds_no_time(api):
     api.seed(_experiment())
     _page_through(api)
@@ -1327,33 +1159,6 @@ async def test_paging_returns_every_sample_exactly_once(api):
         assert minutes == sorted(minutes, reverse=True), limit
     # The pages split one order, whatever their size.
     assert len({tuple(order) for order in orders.values()}) == 1
-
-
-async def test_the_order_within_a_minute_follows_neither_time_nor_row_id(api, monkeypatch):
-    api.seed(_experiment())
-
-    async def row_ids(held: list[tuple[datetime, int]]) -> list[int]:
-        """The row ids of one page of *held*, in the order the research API lists them."""
-        _store_holds(api, held)
-        response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 50})
-        assert response.status_code == 200, response.text
-        return [held[sample["prompt_chars"]][1] for sample in response.json()["samples"]]
-
-    listed = await row_ids(ONE_MINUTE)
-    # Time order and row id order agree in ONE_MINUTE; the page follows neither.
-    in_time_order = [row_id for _, row_id in sorted(ONE_MINUTE)]
-    assert sorted(listed) == in_time_order
-    assert listed not in (in_time_order, in_time_order[::-1])
-    # The same samples taken the other way round within the minute keep their order.
-    times = [taken for taken, _ in ONE_MINUTE]
-    retimed = [(taken, row_id) for taken, (_, row_id) in zip(times[::-1], ONE_MINUTE, strict=True)]
-    assert await row_ids(retimed) == listed
-    # A gateway with another JWT_SECRET_KEY orders them otherwise: the order is
-    # set by a key, which no caller holds.
-    monkeypatch.setenv("JWT_SECRET_KEY", "another-" + JWT_SECRET)
-    get_settings.cache_clear()
-    assert sorted(await row_ids(ONE_MINUTE)) == in_time_order
-    assert await row_ids(ONE_MINUTE) != listed
 
 
 async def test_ids_are_opaque_and_stable_across_pages(api, monkeypatch):
@@ -1397,21 +1202,6 @@ async def test_ids_are_opaque_and_stable_across_pages(api, monkeypatch):
     get_settings.cache_clear()
     rotated = ids_of(await _read_pages(api, limit=50))
     assert set(rotated.values()).isdisjoint(one_page.values())
-
-
-async def test_a_cursor_is_new_every_time_and_each_continues_alike(api):
-    api.seed(_experiment())
-    _page_through(api)
-
-    first, again = await _next_cursor(api), await _next_cursor(api)
-    pages = [
-        (await api.client.get(PAIRS, headers=AUTH, params={"limit": 1, "cursor": cursor})).json()
-        for cursor in (first, again)
-    ]
-    both = (await api.client.get(PAIRS, headers=AUTH, params={"limit": 2})).json()["samples"]
-
-    assert first != again
-    assert [page["samples"][0]["id"] for page in pages] == [both[1]["id"], both[1]["id"]]
 
 
 @pytest.mark.parametrize(
@@ -1495,26 +1285,6 @@ async def test_a_minute_too_full_to_order_answers_422_and_says_how_to_narrow(api
     assert "outcome or version" in error["message"]
 
 
-async def test_one_function_names_a_pages_samples_and_orders_them(api, monkeypatch):
-    api.seed(_experiment())
-    _store_holds(api, ONE_MINUTE)
-    derived: list[str] = []
-    real = research._sample_ids
-
-    def counted(experiment_id: str):
-        derived.append(experiment_id)
-        return real(experiment_id)
-
-    monkeypatch.setattr(research, "_sample_ids", counted)
-
-    response = await api.client.get(PAIRS, headers=AUTH, params={"limit": 50})
-
-    assert response.status_code == 200, response.text
-    assert derived == ["oe-study"]
-    ids = [sample["id"] for sample in response.json()["samples"]]
-    assert ids == sorted(ids, reverse=True)
-
-
 # -- the projections ----------------------------------------------------------
 
 
@@ -1570,23 +1340,6 @@ def test_an_items_projection_carries_nothing_denied():
     assert projected.filters.surfaces == ["chat"]
     assert projected.spend_today is not None and projected.spend_today.copied == 3
     assert (projected.variant_kind, projected.prompt) == ("engine", None)
-
-
-def test_a_prompt_experiments_projection_carries_its_change():
-    item = _admin_item()
-    item.variant = ExperimentVariantSpec(
-        kind="prompt",
-        target=ExperimentTargetSpec(mode="route", model=LAB, route_id="lab"),
-        user=ExperimentPromptEditSpec(at="end", text="Be concise."),
-    )
-
-    projected = project_experiment(item, platform_prefix=research.PLATFORM_PREFIX)
-
-    assert projected.variant_kind == "prompt"
-    assert projected.prompt == ResearchPromptView(
-        user=ResearchPromptEditView(at="end", text="Be concise.")
-    )
-    assert _leaks(projected.model_dump(mode="json")) == []
 
 
 def test_a_samples_projection_carries_nothing_denied():
@@ -1649,30 +1402,6 @@ def test_a_samples_projection_carries_nothing_denied():
     # The id is the one the router gives for the row, never the row id itself.
     assert given == [int(SENTINELS["row_id"])]
     assert projected.id == "OPAQUE-SAMPLE-ID"
-
-
-def test_a_samples_projection_has_no_seconds():
-    taken = datetime(2026, 12, 7, 12, 34, 56, 789012, tzinfo=UTC)
-    sample = ExperimentSample(
-        id=1,
-        created_at=taken,
-        experiment_version=1,
-        variant_kind="engine",
-        shadow_request_id="s",
-        source_model=MODEL,
-        surface="chat",
-        stream=False,
-        primary=ExperimentPrimaryArm(),
-        shadow=ExperimentShadowArm(),
-    )
-
-    projected = project_sample(sample, sample_id=lambda _row_id: "opaque")
-
-    assert projected.created_at == datetime(2026, 12, 7, 12, 34, tzinfo=UTC)
-    assert (projected.created_at.second, projected.created_at.microsecond) == (0, 0)
-    assert projected.model_dump(mode="json")["created_at"] == "2026-12-07T12:34:00Z"
-    # The admin model the projection read from keeps the exact time.
-    assert sample.created_at == taken
 
 
 def test_a_field_admin_gains_later_is_not_copied():

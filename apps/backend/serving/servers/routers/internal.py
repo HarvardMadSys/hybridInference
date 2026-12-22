@@ -10,7 +10,6 @@ route handler rather than disappearing. See ``verify_admin``.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -18,7 +17,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from serving.auth.browser_sessions import (
     email_verification_required,
     get_refresh_token_cookie,
-    hash_refresh_token,
     identity_unverified,
     resolve_browser_session,
     session_live,
@@ -65,46 +63,6 @@ async def _pgadmin_refusal(
     return None
 
 
-async def _validate_session(
-    refresh_token: str | None, op_store: Any
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate a refresh_token cookie and return the user row and the session row.
-
-    Raises HTTPException on any authentication failure.
-    """
-    if not refresh_token:
-        raise HTTPException(status_code=401, detail="Not authenticated.")
-
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available.")
-
-    token_hash = hash_refresh_token(refresh_token)
-    session_row = await op_store.get_session_by_token_hash(token_hash)
-
-    if not session_row:
-        raise HTTPException(status_code=401, detail="Invalid session.")
-
-    if session_row["revoked"]:
-        raise HTTPException(status_code=401, detail="Session revoked.")
-
-    if session_row["expires_at"] < datetime.now(UTC):
-        raise HTTPException(status_code=401, detail="Session expired.")
-
-    user_row = await op_store.get_user_by_id(session_row["user_id"])
-
-    if not user_row:
-        raise HTTPException(status_code=401, detail="User not found.")
-
-    # Suspending an account revokes its API key, not its session rows, so a
-    # suspended (or never approved) admin can still hold a live session here.
-    # The browser-session path refuses them through ``session_live``; this
-    # path must too, or such an admin keeps opening pgAdmin.
-    if user_row.get("status") != "active":
-        raise HTTPException(status_code=401, detail="Account is not active.")
-
-    return user_row, session_row
-
-
 @router.get("/verify-admin")
 async def verify_admin(
     request: Request,
@@ -126,40 +84,26 @@ async def verify_admin(
     that admitted the browser is logged.
 
     Returns 200 for admin only, 401/403 otherwise. Read-only: this answer is
-    not relayed to the browser, so it can neither rotate nor upgrade a cookie.
+    not relayed to the browser, so it never rotates the cookie.
     """
-    refresh_token = get_refresh_token_cookie(request)
-    if refresh_token and op_store:
-        browser = await resolve_browser_session(op_store, request, upgrade=False)
-        if browser is not None:
-            live = [account for account in browser.accounts if session_live(account)]
-            if not live:
-                raise HTTPException(status_code=401, detail="Invalid session.")
-            require_verification = await email_verification_required()
-            refusals = []
-            for account in live:
-                refusal = await _pgadmin_refusal(
-                    request, op_store, account, require_verification=require_verification
-                )
-                if refusal is None:
-                    logger.info(
-                        "verify_admin admitted browser %s as %s", browser.id, account["user_id"]
-                    )
-                    return Response(status_code=200)
-                refusals.append(refusal)
-            # An administrator's own reason says more than another account's role.
-            detail = next((reason for reason in refusals if reason != _NOT_ADMIN), _NOT_ADMIN)
-            raise HTTPException(status_code=403, detail=detail)
-
-    # A cookie from before browser sessions names one account's session.
-    user, session = await _validate_session(refresh_token, op_store)
-    refusal = await _pgadmin_refusal(
-        request,
-        op_store,
-        {**user, "user_id": user["id"], "sid": session.get("sid")},
-        require_verification=await email_verification_required(),
-    )
-    if refusal is not None:
-        raise HTTPException(status_code=403, detail=refusal)
-
-    return Response(status_code=200)
+    if not get_refresh_token_cookie(request):
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available.")
+    browser = await resolve_browser_session(op_store, request)
+    live = [account for account in browser.accounts if session_live(account)] if browser else []
+    if browser is None or not live:
+        raise HTTPException(status_code=401, detail="Invalid session.")
+    require_verification = await email_verification_required()
+    refusals = []
+    for account in live:
+        refusal = await _pgadmin_refusal(
+            request, op_store, account, require_verification=require_verification
+        )
+        if refusal is None:
+            logger.info("verify_admin admitted browser %s as %s", browser.id, account["user_id"])
+            return Response(status_code=200)
+        refusals.append(refusal)
+    # An administrator's own reason says more than another account's role.
+    detail = next((reason for reason in refusals if reason != _NOT_ADMIN), _NOT_ADMIN)
+    raise HTTPException(status_code=403, detail=detail)

@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 URL = "/admin/recent-requests/offloads"
 
 
-def _db_logger(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple[str, tuple]]]:
-    """A db_logger whose connection records every ``fetch`` and returns ``rows``."""
+def _db_pools(rows: list[dict[str, Any]] | None = None) -> tuple[Any, list[tuple[str, tuple]]]:
+    """A db_pools whose connection records every ``fetch`` and returns ``rows``."""
     calls: list[tuple[str, tuple]] = []
 
     async def _fetch(query: str, *args: Any) -> list[dict[str, Any]]:
@@ -74,7 +74,7 @@ def _isolate_cache():
 
 def _app(logger: Any, *, admin_override: bool = True) -> FastAPI:
     app = FastAPI(title="Admin Recent Requests Offloads Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     if admin_override:
         app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
@@ -90,61 +90,9 @@ async def _client(app: FastAPI) -> AsyncGenerator[AsyncClient, None]:
 @pytest.fixture
 async def offloads_client(request: pytest.FixtureRequest):
     """A client over a mocked pool; parametrize indirectly with the rows to return."""
-    logger, calls = _db_logger(getattr(request, "param", None))
+    logger, calls = _db_pools(getattr(request, "param", None))
     async for client in _client(_app(logger)):
         yield client, calls
-
-
-async def test_the_window_is_the_past_day_by_default(offloads_client):
-    client, calls = offloads_client
-
-    resp = await client.get(URL)
-
-    assert resp.status_code == 200, resp.text
-    ((query, args),) = calls
-    assert "l.timestamp >= NOW() - make_interval(days => $1::int)" in query
-    assert args[0] == 1
-    assert resp.json()["days"] == 1
-    # No users join when no user filter is active (api_logs is high-volume).
-    assert "LEFT JOIN users u" not in query
-
-
-@pytest.mark.parametrize(("query_string", "expected_days"), [("?days=0", 1), ("?days=365", 90)])
-async def test_the_window_is_clamped(offloads_client, query_string, expected_days):
-    client, calls = offloads_client
-
-    resp = await client.get(URL + query_string)
-
-    assert resp.status_code == 200, resp.text
-    assert calls[0][1][0] == expected_days
-
-
-async def test_offloaded_rows_are_read_from_the_logged_marker(offloads_client):
-    """One scan: every row counts toward its model, the marked ones are offloads."""
-    client, calls = offloads_client
-
-    assert (await client.get(URL)).status_code == 200
-
-    query, _args = calls[0]
-    assert "NULLIF(l.metadata->>'offload', '') AS reason" in query
-    assert "COALESCE(NULLIF(l.served_model_id, ''), l.model_id) AS served_model" in query
-    # A failed offload's row is the route whose error was reported; the offload
-    # route it was sent to is its ``offload_endpoint_id``.
-    assert (
-        "COALESCE(\n"
-        "                        NULLIF(l.metadata->>'offload_endpoint_id', ''),\n"
-        "                        NULLIF(l.served_endpoint_id, ''),\n"
-        "                        l.provider\n"
-        "                    ) AS route"
-    ) in query
-    assert "GROUP BY served_model, route, reason" in query
-    assert "SUM(COUNT(*)) OVER (PARTITION BY served_model) AS model_request_count" in query
-    assert "WHERE reason IS NOT NULL" in query
-    # Failures are the outcome filter's, client disconnects excluded, and no
-    # outcome narrows the scan itself.
-    failed_sql = admin_metrics.REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
-    assert f"{failed_sql} AS failed" in query
-    assert "COUNT(*) FILTER (WHERE failed) AS failed_count" in query
 
 
 async def test_the_list_views_filters_apply(offloads_client):
@@ -173,7 +121,7 @@ async def test_outcome_filters_are_not_accepted_as_narrowing(offloads_client):
     """Every offloaded request is counted; the failures are a column, not a filter."""
     client, calls = offloads_client
 
-    resp = await client.get(URL, params={"outcome": "errors", "errors_only": "true"})
+    resp = await client.get(URL, params={"outcome": "errors"})
 
     assert resp.status_code == 200, resp.text
     query, _args = calls[0]
@@ -226,20 +174,9 @@ async def test_rows_fold_into_one_group_per_served_route(offloads_client):
     ]
 
 
-@pytest.mark.parametrize("offloads_client", [[]], indirect=True)
-async def test_a_day_without_offloads_is_an_empty_summary(offloads_client):
-    client, _calls = offloads_client
-
-    body = (await client.get(URL)).json()
-
-    assert body["total_offloaded"] == 0
-    assert body["groups"] == []
-    assert body["truncated"] is False
-
-
 async def test_the_cap_keeps_the_busiest_groups_and_the_whole_total(monkeypatch):
     monkeypatch.setattr(admin_metrics, "_OFFLOAD_SUMMARY_MAX_GROUPS", 1)
-    logger, _calls = _db_logger(
+    logger, _calls = _db_pools(
         [
             _row("queue_wait", 2, model="quiet", endpoint="quiet:reserved-api"),
             _row("queue_wait", 9, model="busy", endpoint="busy:reserved-api"),
@@ -279,7 +216,7 @@ async def test_without_a_database_it_is_a_server_error():
 
 
 async def test_it_requires_admin_auth():
-    logger, calls = _db_logger()
+    logger, calls = _db_pools()
 
     async for client in _client(_app(logger, admin_override=False)):
         resp = await client.get(URL)

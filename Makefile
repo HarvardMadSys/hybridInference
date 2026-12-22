@@ -89,15 +89,22 @@ test-all:  ## Run all tests except external (includes db-dependent)
 test-external: ## Run the live external-provider tests (needs real keys/servers)
 	$(UV_RUN) pytest -m external -vv
 
+# Use the documentation toolchain without replacing the gateway's .venv.
+# CI overrides UV_RUN after installing the same group in its own job.
+docs docs-gettext docs-verify docs-lang: UV_RUN := uv run --isolated --python 3.13 --only-group docs
+
 docs:  ## Build the publishable docs site (every language) into docs/build/html
-	@echo "$(YELLOW)Building developer docs...$(RESET)"
+	@echo "$(YELLOW)Building docs...$(RESET)"
 	@# Same command and flags as the "Docs Build" CI job and as the published
 	@# site: warnings are errors, --keep-going reports all of them instead of
 	@# stopping at the first. conf.py emits each non-root language into
 	@# docs/build/html/<code>/ from this one invocation, so what this produces
 	@# is the whole published tree. DOCS_LANGUAGES="en:English" builds English
-	@# alone when you only care about the source language.
-	$(UV_RUN) sphinx-build -b html docs/developer docs/build/html -W --keep-going
+	@# alone when you only care about the source language. The output starts
+	@# empty, like CI's, so a page that moved or was deleted leaves no stale
+	@# HTML behind for the translation check to count.
+	rm -rf docs/build/html
+	$(UV_RUN) sphinx-build -b html docs docs/build/html -W --keep-going
 	@echo "$(GREEN)OK Docs built: docs/build/html/index.html$(RESET)"
 
 DOCS_LANG ?= zh_CN
@@ -109,25 +116,26 @@ docs-verify: docs docs-gettext  ## Build the site and check every translation st
 	@# string it cannot translate, so a stale catalog builds clean under -W and
 	@# reads as English. This is what notices.
 	$(UV_RUN) python ops/ci/check_docs_translations.py \
-		docs/build/html docs/developer/locale --gettext-dir docs/gettext
+		docs/build/html docs/locale --gettext-dir docs/gettext
 
 docs-gettext:  ## Extract translatable strings from the docs into docs/gettext/
 	@echo "$(YELLOW)Extracting translatable strings...$(RESET)"
-	$(UV_RUN) sphinx-build -b gettext docs/developer docs/gettext -q
+	rm -rf docs/gettext
+	$(UV_RUN) sphinx-build -b gettext docs docs/gettext -q
 	@echo "$(GREEN)OK Catalog templates: docs/gettext/$(RESET)"
 
 docs-translate: docs-gettext  ## Create or update catalogs for DOCS_LANG (default zh_CN)
 	@echo "$(YELLOW)Updating $(DOCS_LANG) catalogs...$(RESET)"
 	@# uvx rather than a pinned dev dependency: this runs only when someone is
 	@# actually translating, so it should not sit in every contributor's venv.
-	uvx sphinx-intl update -p docs/gettext -d docs/developer/locale -l $(DOCS_LANG)
-	@echo "$(GREEN)OK Edit docs/developer/locale/$(DOCS_LANG)/LC_MESSAGES/*.po$(RESET)"
+	uvx sphinx-intl update -p docs/gettext -d docs/locale -l $(DOCS_LANG)
+	@echo "$(GREEN)OK Edit docs/locale/$(DOCS_LANG)/LC_MESSAGES/**/*.po$(RESET)"
 
 docs-lang:  ## Build one translated language into docs/build/html-$(DOCS_LANG)
 	@echo "$(YELLOW)Building docs in $(DOCS_LANG)...$(RESET)"
 	@# Untranslated strings fall back to English, so this builds a complete
 	@# site however little has been translated.
-	$(UV_RUN) sphinx-build -b html docs/developer docs/build/html-$(DOCS_LANG) \
+	$(UV_RUN) sphinx-build -b html docs docs/build/html-$(DOCS_LANG) \
 		-D language=$(DOCS_LANG) -W --keep-going
 	@echo "$(GREEN)OK Docs built: docs/build/html-$(DOCS_LANG)/index.html$(RESET)"
 
@@ -209,7 +217,7 @@ all-with-frontend: format check-all  ## Format and check everything (backend + f
 # Which deployment's identity `make up` and `make build` compile in.
 #
 # Discovered by default, because the runbooks tell operators to run these by
-# hand on the server (docs/developer/deployment.md, adding-models.md), and a
+# hand on the server (docs/operator/deployment.md, adding-models.md), and a
 # rebuild that quietly dropped the identity would publish an unbranded console
 # from a routine command. Discovery keeps that working with no change to any
 # machine.
@@ -294,6 +302,17 @@ LOCAL_ENV_ARGS := $(if $(wildcard .env),--env-file .env,)
 # which is the explicit escape hatch documented for a real upstream.
 ifeq ($(_IS_EXAMPLE),yes)
 LOCAL_ENV_ARGS :=
+else ifeq ($(strip $(LOCAL_ENV_ARGS)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_FILES)$(BACKEND_ENV_FILE)),)
+# A standalone install has no backend env file. Keep the defaults scoped to
+# Compose targets so tests and source checkouts retain their own environment.
+COMPOSE_FILE_ARGS += -f deploy/docker/docker-compose.standalone.yml
+DB_LOGIN_VOLUME := hybridinference_postgres_login
+_STANDALONE := yes
+_STACK_TARGETS := up build migrate down restart ps logs doctor deploy rollback backup restore-check smoke
+$(_STACK_TARGETS): export BACKEND_ENV_FILE := /dev/null
+$(_STACK_TARGETS): export DB_NAME ?= hybridinference
+$(_STACK_TARGETS): export DB_USER ?= hybridinference
+$(_STACK_TARGETS): export DB_PASSWORD ?=
 endif
 # Each deployment's lifecycle record: the images `make deploy` or `make
 # rollback` last started (images.env), the releases a rollback chooses between
@@ -302,7 +321,7 @@ endif
 # the example, another overlay or a second project in this checkout never
 # starts this one's images. While images.env exists, every Compose command of
 # this deployment starts those images instead of building the checkout; `make
-# build` refuses until the file is removed (docs/developer/deployment.md).
+# build` refuses until the file is removed (docs/operator/deployment.md).
 OPS_STATE := .ops/$(if $(DISTRIBUTION_PATH),$(DISTRIBUTION),none)$(if $(COMPOSE_PROJECT_NAME),/$(COMPOSE_PROJECT_NAME),)
 ARTIFACT_ENV_FILE := $(wildcard $(OPS_STATE)/images.env)
 ARTIFACT_ENV_ARGS := $(if $(ARTIFACT_ENV_FILE),--env-file $(ARTIFACT_ENV_FILE),)
@@ -327,7 +346,7 @@ DEMO_COMPOSE_FILE_ARG := $(if $(DEMO_COMPOSE_FILE),-f $(DEMO_COMPOSE_FILE),)
 # caller's shell. `env` also keeps this usable as full_smoke's argv-based
 # recreate command, where a bare `NAME=value` token would not be executable.
 DEMO_COMPOSE := env COMPOSE_PROFILES= docker compose $(COMPOSE_FILE_ARGS) $(DEMO_COMPOSE_FILE_ARG) $(DISTRIBUTION_ENV_FILES) $(COMPOSE_EXTRA_ENV_ARGS) $(LOCAL_ENV_ARGS)$(if $(ARTIFACT_ENV_ARGS), $(ARTIFACT_ENV_ARGS),)
-DOCKER_VOLUMES := hybridinference_postgres_data
+DOCKER_VOLUMES := hybridinference_postgres_data $(DB_LOGIN_VOLUME)
 # The schema migrations, run with the backend's own service definition so they
 # use the very image (and DB_* settings) the backend is about to start with.
 # A one-off container, never a dependency of `backend`: restoring the previous
@@ -344,7 +363,7 @@ MIGRATE := $(COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 DEMO_MIGRATE := $(DEMO_COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 
 docker-volumes:  ## Create external Docker volumes required by production compose
-	@for volume in $(DOCKER_VOLUMES); do \
+	@set -e; for volume in $(DOCKER_VOLUMES); do \
 		if ! docker volume inspect "$$volume" >/dev/null 2>&1; then \
 			echo "$(YELLOW)Creating Docker volume $$volume...$(RESET)"; \
 			docker volume create "$$volume" >/dev/null; \
@@ -363,7 +382,17 @@ else
 up: docker-volumes  ## Start all services, after applying the schema migrations
 	$(MIGRATE_DB)
 	$(MIGRATE)
+ifeq ($(_STANDALONE),yes)
+	$(COMPOSE) up -d --wait
+	@printf '\nHybridInference is ready!\nConsole: http://localhost:%s\nAPI: http://localhost:%s/v1\n' "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
+	@# Never copy the admin setup code into a pipeline or CI log.
+	@if [ -t 1 ] && [ -z "$$CI" ]; then \
+		$(COMPOSE) exec -T backend python - < ops/admin/show_setup_code.py || \
+			echo "Could not read the setup code. Check the backend logs." >&2; \
+	fi
+else
 	$(COMPOSE) up -d
+endif
 endif
 
 migrate: docker-volumes  ## Apply the schema migrations with the backend image (a deploy runs this first)

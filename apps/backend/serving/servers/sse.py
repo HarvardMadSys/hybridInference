@@ -17,6 +17,16 @@ MAX_FRAME_CHARS = 16 * 1024 * 1024
 class SSEFrameTooLarge(ValueError):
     """An upstream frame grew past the parser's limit without ending."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        messages: list[SSEMessage] | tuple[SSEMessage, ...] = (),
+    ) -> None:
+        """Record *message* alongside any frames already completed before the overflow."""
+        super().__init__(message)
+        self.messages: tuple[SSEMessage, ...] = tuple(messages)
+
 
 @dataclass
 class SSEMessage:
@@ -88,9 +98,23 @@ class SSEParser:
             self._pending_chars += len(rest)
             if self._pending_chars > self._max_frame_chars:
                 raise SSEFrameTooLarge(
-                    f"upstream SSE frame exceeded {self._max_frame_chars} characters without ending"
+                    f"upstream SSE frame exceeded {self._max_frame_chars} characters without ending",
+                    messages=messages,
                 )
         return messages
+
+    @property
+    def has_incomplete_utf8(self) -> bool:
+        """Whether the incremental UTF-8 decoder still buffers an incomplete multibyte sequence."""
+        buffered, _ = self._decoder.getstate()
+        return bool(buffered)
+
+    @property
+    def trailing_eol_bytes(self) -> bytes:
+        """Return any pending line-ending bytes at the end of the unfinished frame."""
+        nl = b"\n" if self._pending and self._pending[-1].endswith("\n") else b""
+        cr = b"\r" if self._pending_cr else b""
+        return nl + cr
 
     def flush(self) -> list[SSEMessage]:
         """Return the frame the end of the body left unterminated.

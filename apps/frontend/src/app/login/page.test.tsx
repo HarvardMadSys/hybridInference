@@ -433,7 +433,6 @@ describe('the single sign-on entry', () => {
   });
 
   it('is absent unless the gateway offers single sign-on', () => {
-    // The default configuration is also what an older gateway resolves to.
     render(<LoginPage />);
     expect(ssoEntry()).not.toBeInTheDocument();
     cleanup();

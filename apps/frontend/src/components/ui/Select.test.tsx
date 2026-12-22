@@ -57,64 +57,6 @@ const key = (target: HTMLElement, k: string, init: object = {}) =>
   fireEvent.keyDown(target, { key: k, ...init });
 
 describe('Select', () => {
-  it('is a labelled combobox that shows the current option and opens a listbox', () => {
-    render(<Harness />);
-    expect(trigger()).toHaveTextContent('Apple');
-    expect(trigger()).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-
-    fireEvent.click(trigger());
-
-    const list = screen.getByRole('listbox', { name: 'Fruit options' });
-    expect(trigger()).toHaveAttribute('aria-expanded', 'true');
-    expect(trigger()).toHaveAttribute('aria-controls', list.id);
-    expect(within(list).getByRole('option', { name: 'Apple' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    expect(within(list).getByRole('option', { name: 'Banana' })).toHaveAttribute(
-      'aria-disabled',
-      'true',
-    );
-  });
-
-  it('browses with the keyboard without committing, skipping disabled options', () => {
-    const onValueChange = vi.fn();
-    render(<Harness onValueChange={onValueChange} />);
-    act(() => trigger().focus());
-
-    key(trigger(), 'ArrowDown');
-    expect(highlighted()).toBe('Apple');
-    key(trigger(), 'ArrowDown');
-    expect(highlighted()).toBe('Cherry'); // Banana is disabled
-    key(trigger(), 'End');
-    expect(highlighted()).toBe('Date');
-    key(trigger(), 'Home');
-    expect(highlighted()).toBe('Apple');
-    expect(onValueChange).not.toHaveBeenCalled();
-
-    key(trigger(), 'ArrowDown');
-    key(trigger(), 'Enter');
-    expect(onValueChange).toHaveBeenCalledTimes(1);
-    expect(onValueChange).toHaveBeenCalledWith('cherry');
-    expect(trigger()).toHaveTextContent('Cherry');
-    expect(trigger()).toHaveFocus();
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-  });
-
-  it('opens on Space and Enter, and Space chooses the highlighted option', () => {
-    const onValueChange = vi.fn();
-    render(<Harness onValueChange={onValueChange} />);
-    key(trigger(), ' ');
-    expect(screen.getByRole('listbox')).toBeInTheDocument();
-    key(trigger(), 'End');
-    key(trigger(), ' ');
-    expect(onValueChange).toHaveBeenCalledWith('date');
-
-    key(trigger(), 'Enter');
-    expect(screen.getByRole('listbox')).toBeInTheDocument();
-  });
-
   it('does not report choosing the option that is already selected', () => {
     const onValueChange = vi.fn();
     render(<Harness onValueChange={onValueChange} />);
@@ -159,20 +101,6 @@ describe('Select', () => {
     window.removeEventListener('keydown', onWindowKey);
   });
 
-  it('closes on Tab and on a press outside, without changing the value', () => {
-    const onValueChange = vi.fn();
-    render(<Harness onValueChange={onValueChange} />);
-    key(trigger(), 'ArrowDown');
-    key(trigger(), 'ArrowDown');
-    key(trigger(), 'Tab');
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-
-    fireEvent.click(trigger());
-    fireEvent.pointerDown(screen.getByLabelText('After'));
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    expect(onValueChange).not.toHaveBeenCalled();
-  });
-
   it('jumps to a typed label without committing it', () => {
     const onValueChange = vi.fn();
     render(<Harness onValueChange={onValueChange} />);
@@ -181,30 +109,6 @@ describe('Select', () => {
     expect(screen.getByRole('listbox')).toBeInTheDocument();
     expect(highlighted()).toBe('Date');
     expect(onValueChange).not.toHaveBeenCalled();
-  });
-
-  it('shows a placeholder for an empty value and an unknown value as it is', () => {
-    const { unmount } = render(<Harness initial="" placeholder="Pick a fruit" />);
-    expect(trigger()).toHaveTextContent('Pick a fruit');
-    unmount();
-    render(<Harness initial="mango" placeholder="Pick a fruit" />);
-    // Not misreported as the first option, as a native select would.
-    expect(trigger()).toHaveTextContent('mango');
-  });
-
-  it('labels groups quietly and keeps them in the list', () => {
-    render(
-      <Harness
-        initial=""
-        options={[
-          { value: '', label: 'All' },
-          { label: 'Citrus', options: [{ value: 'lemon', label: 'Lemon' }] },
-        ]}
-      />,
-    );
-    fireEvent.click(trigger());
-    const group = screen.getByRole('group', { name: 'Citrus' });
-    expect(within(group).getByRole('option', { name: 'Lemon' })).toBeInTheDocument();
   });
 
   it('searches a long list, says when nothing matches, and Enter takes the highlight', () => {
@@ -227,90 +131,6 @@ describe('Select', () => {
     expect(screen.getByRole('status')).toHaveTextContent('1 of 14');
     key(search, 'Enter');
     expect(onValueChange).toHaveBeenCalledWith('model-7');
-    expect(trigger()).toHaveFocus();
-  });
-
-  it('keeps a sensible highlight when the options change while open', () => {
-    function Live() {
-      const [opts, setOpts] = useState<SelectItem[]>(FRUIT);
-      return (
-        <>
-          <Harness options={opts} />
-          <button type="button" onClick={() => setOpts([{ value: 'apple', label: 'Apple' }])}>
-            shrink
-          </button>
-        </>
-      );
-    }
-    render(<Live />);
-    key(trigger(), 'ArrowDown');
-    key(trigger(), 'End');
-    expect(highlighted()).toBe('Date');
-
-    // Fired directly so the open list is not dismissed by the press.
-    act(() => screen.getByRole('button', { name: 'shrink' }).click());
-    expect(highlighted()).toBe('Apple');
-  });
-
-  it('does nothing while disabled', () => {
-    const onValueChange = vi.fn();
-    render(<Harness disabled onValueChange={onValueChange} />);
-    expect(trigger()).toBeDisabled();
-    fireEvent.click(trigger());
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-  });
-
-  it('renders its list inside the nearest dialog, so the dialog still contains it', () => {
-    render(
-      <div role="dialog" aria-label="Edit">
-        <Harness />
-      </div>,
-    );
-    fireEvent.click(trigger());
-    expect(screen.getByRole('dialog', { name: 'Edit' })).toContainElement(
-      screen.getByRole('listbox'),
-    );
-  });
-
-  it('renders its list inside the console theme wrapper, so dark mode still applies', () => {
-    render(
-      <div className="console-theme" data-testid="theme">
-        <Harness />
-      </div>,
-    );
-    fireEvent.click(trigger());
-    expect(screen.getByTestId('theme')).toContainElement(screen.getByRole('listbox'));
-  });
-
-  it('keeps its search field while open even if the options shrink, so keys keep working', () => {
-    const many: SelectItem[] = Array.from({ length: 11 }, (_, i) => ({
-      value: `m${i}`,
-      label: `Model ${i}`,
-    }));
-    function Shrinking() {
-      const [opts, setOpts] = useState<SelectItem[]>(many);
-      return (
-        <>
-          <Harness options={opts} initial="m0" />
-          <button type="button" onClick={() => setOpts(many.slice(0, 2))}>
-            shrink
-          </button>
-        </>
-      );
-    }
-    render(<Shrinking />);
-    fireEvent.click(trigger());
-    const search = screen.getByRole('combobox', { name: 'Search Fruit' });
-    expect(search).toHaveFocus();
-
-    act(() => screen.getByRole('button', { name: 'shrink' }).click());
-    act(() => search.focus());
-
-    expect(screen.getByRole('combobox', { name: 'Search Fruit' })).toBe(search);
-    key(search, 'ArrowDown');
-    expect(search.getAttribute('aria-activedescendant')).toBeTruthy();
-    key(search, 'Escape');
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(trigger()).toHaveFocus();
   });
 

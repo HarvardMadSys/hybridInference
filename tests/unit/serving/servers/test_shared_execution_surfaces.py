@@ -43,8 +43,8 @@ ADMIN = {**INTERNAL, "is_admin": True}
 
 
 @pytest.fixture
-def gateway(mock_db_logger, mock_log_store) -> _Gateway:
-    return _Gateway(mock_db_logger, mock_log_store)
+def gateway(mock_db_pools, mock_log_store) -> _Gateway:
+    return _Gateway(mock_db_pools, mock_log_store)
 
 
 async def _rows(log_store, count: int = 1, timeout: float = 2.0) -> list[dict[str, Any]]:
@@ -227,8 +227,8 @@ async def test_the_session_header_is_read_in_any_case_and_first_value_wins(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["X-Route-Pin", "x-route-pin", "X-ROUTE-PIN"])
-async def test_an_admin_route_pin_is_honoured_in_any_case(mock_db_logger, mock_log_store, name):
-    gateway = _Gateway(mock_db_logger, mock_log_store, user=ADMIN)
+async def test_an_admin_route_pin_is_honoured_in_any_case(mock_db_pools, mock_log_store, name):
+    gateway = _Gateway(mock_db_pools, mock_log_store, user=ADMIN)
 
     response = await gateway.post("/v1/chat/completions", _chat(MID), headers={name: "nowhere"})
 
@@ -253,8 +253,8 @@ async def test_a_route_pin_from_a_non_admin_is_ignored_in_any_case(gateway, name
         pytest.param({"X-PROBE": "Synthetic"}, id="upper"),
     ],
 )
-async def test_a_trusted_probe_marker_is_read_in_any_case(mock_db_logger, mock_log_store, headers):
-    gateway = _Gateway(mock_db_logger, mock_log_store, user=INTERNAL)
+async def test_a_trusted_probe_marker_is_read_in_any_case(mock_db_pools, mock_log_store, headers):
+    gateway = _Gateway(mock_db_pools, mock_log_store, user=INTERNAL)
 
     response = await gateway.post("/v1/chat/completions", _chat(MID), headers=headers)
 
@@ -281,20 +281,28 @@ class _BetaRecorder(_NativeRecorder):
         )
 
 
+_BETA_1 = "interleaved-thinking-2025-05-14"
+_BETA_2 = "context-management-2025-06-27"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("headers", "forwarded"),
+    # Betas the native passthrough forwards, as it refuses the ones it cannot
+    # bill (serving.adapters.anthropic).
     [
-        pytest.param([("anthropic-beta", "b-1")], "b-1", id="lower"),
-        pytest.param([("Anthropic-Beta", "b-1")], "b-1", id="title"),
-        pytest.param([("ANTHROPIC-BETA", "b-1")], "b-1", id="upper"),
-        pytest.param([("Anthropic-Beta", "b-1"), ("anthropic-beta", "b-2")], "b-1", id="repeated"),
+        pytest.param([("anthropic-beta", _BETA_1)], _BETA_1, id="lower"),
+        pytest.param([("Anthropic-Beta", _BETA_1)], _BETA_1, id="title"),
+        pytest.param([("ANTHROPIC-BETA", _BETA_1)], _BETA_1, id="upper"),
+        pytest.param(
+            [("Anthropic-Beta", _BETA_1), ("anthropic-beta", _BETA_2)], _BETA_1, id="repeated"
+        ),
     ],
 )
 async def test_the_anthropic_beta_header_is_forwarded_in_any_case(
-    mock_db_logger, mock_log_store, headers, forwarded
+    mock_db_pools, mock_log_store, headers, forwarded
 ):
-    gateway = _Gateway(mock_db_logger, mock_log_store)
+    gateway = _Gateway(mock_db_pools, mock_log_store)
     native = _BetaRecorder(gateway.adapters[MID].config, [])
     native.native_format = "anthropic"
     gateway.router.register_route("native-model", [(native, 1.0)])
@@ -351,7 +359,7 @@ class _Store:
         return self.saved.get(response_id)
 
 
-def _responses_app(mock_db_logger, mock_log_store) -> tuple[FastAPI, _Store]:
+def _responses_app(mock_db_pools, mock_log_store) -> tuple[FastAPI, _Store]:
     router = FixedRouter()
     config = ModelConfig(
         id="reasoning-model", name="reasoning-model", provider="test", base_url="http://test"
@@ -361,7 +369,7 @@ def _responses_app(mock_db_logger, mock_log_store) -> tuple[FastAPI, _Store]:
     app = FastAPI()
     app.state.services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         responses_store=store,
     )
@@ -427,9 +435,9 @@ async def _raw_post(app: FastAPI, path: str, body: dict[str, Any], raw_headers) 
     ],
 )
 async def test_the_responses_api_strips_every_spelling_of_reasoning_passthrough(
-    mock_db_logger, mock_log_store, raw_headers
+    mock_db_pools, mock_log_store, raw_headers
 ):
-    app, store = _responses_app(mock_db_logger, mock_log_store)
+    app, store = _responses_app(mock_db_pools, mock_log_store)
 
     status, body = await _raw_post(
         app, "/v1/responses", {"model": "reasoning-model", "input": "hi"}, raw_headers
@@ -442,9 +450,9 @@ async def test_the_responses_api_strips_every_spelling_of_reasoning_passthrough(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["false", "FALSE", "0", "no"])
 async def test_chat_still_honours_strict_reasoning_in_any_header_case(
-    mock_db_logger, mock_log_store, value
+    mock_db_pools, mock_log_store, value
 ):
-    app, _store = _responses_app(mock_db_logger, mock_log_store)
+    app, _store = _responses_app(mock_db_pools, mock_log_store)
     app.include_router(completions.router)
 
     transport = ASGITransport(app=app)
@@ -478,7 +486,7 @@ class _Embedder:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("headers", _SESSION_VARIANTS)
 async def test_the_embeddings_session_header_is_read_in_any_case(
-    mock_db_logger, mock_log_store, headers
+    mock_db_pools, mock_log_store, headers
 ):
     embedder = _Embedder()
     router = FixedRouter()
@@ -486,7 +494,7 @@ async def test_the_embeddings_session_header_is_read_in_any_case(
     app = FastAPI()
     app.state.services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         embedding_adapters={"emb": embedder},
     )
@@ -655,8 +663,10 @@ async def test_compat_routes_reach_chat_with_their_runtime_settings_and_shapes(g
                 "tool_calls": None,
             }
         ]
-        # The legacy route's prompt arrives translated, as the chat body it became.
-        assert row["request_payload"] == {"model": MID, "messages": sent}
+        # The legacy route's prompt arrives translated, as the chat body it
+        # became, and is stored in the prompt column: the body keeps the rest.
+        assert [{key: message[key] for key in sent[0]} for message in row["prompt"]] == sent
+        assert row["request_payload"] == {"model": MID}
         assert {k: v for k, v in row["params"].items() if k != "request_id"} == {
             "stream": False,
             "max_tokens": 8000,

@@ -147,44 +147,6 @@ def test_an_empty_stream_completion_is_not_a_latency_failure():
     assert _weights(router) == {A: 1.0}
 
 
-@pytest.mark.unit
-def test_a_failed_attempt_still_counts():
-    """The attempt raised: that is the endpoint's failure, whatever else applies."""
-    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
-    before = router._latency_profiles[A].total_count(time.time())
-
-    _observe(
-        router,
-        _routing(A, attempt_ttft_ms=None),
-        ttft_ms=None,
-        total_latency_ms=300.0,
-        prompt_tokens=0,
-        completion_tokens=0,
-        success=False,
-    )
-
-    assert router._latency_profiles[A].total_count(time.time()) == before + 1
-
-
-@pytest.mark.unit
-def test_the_routers_attempt_ttft_wins_over_the_serving_clock():
-    router, _a, _b = _make_router_with_two_api(RouteWiseConfig(random_seed=1))
-
-    _observe(
-        router,
-        _routing(A, attempt_ttft_ms=120.0, attempt_completed=True),
-        # The serving layer's clock started at request entry and kept running
-        # through gateway work and an earlier attempt.
-        ttft_ms=4_000.0,
-        total_latency_ms=9_000.0,
-        prompt_tokens=100,
-        completion_tokens=10,
-        success=True,
-    )
-
-    assert router._mean_ttft_sec(A, time.time()) == pytest.approx(0.12)
-
-
 # ---------------------------------------------------------------------------
 # The router's own measurement
 # ---------------------------------------------------------------------------

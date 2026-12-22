@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from routing.endpoints import lab_machine_for_adapter
 from routing.routers import FixedRouter
 from serving.servers.registry import (
     RegistryConfigError,
     check_model_entry,
-    register_from_models_yaml,
 )
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,54 +55,12 @@ def test_an_invalid_machine_id_is_refused_without_showing_it(machine: Any) -> No
         check_model_entry(_model(model_level={"lab_machine": machine}))
 
 
-def test_other_route_metadata_is_left_alone() -> None:
-    check_model_entry(_model({"route_id": "r1"}))
-    check_model_entry(_model("not an object"))
-
-
 @pytest.mark.parametrize("type_field", ["type", "model_type"])
 def test_an_embedding_model_may_not_have_a_lab_route(type_field: str) -> None:
     with pytest.raises(RegistryConfigError, match="chat routes"):
         check_model_entry(_model({"lab_machine": "lab-a"}, **{type_field: "embedding"}))
     with pytest.raises(RegistryConfigError, match="chat routes"):
         check_model_entry(_model(model_level={"lab_machine": "lab-a"}, **{type_field: "embedding"}))
-
-
-_CATALOG = """
-models:
-  - id: m
-    name: m
-    provider: deepseek
-    base_url: https://api.deepseek.com
-    route:
-      - kind: deepseek
-        weight: 1.0
-        api_keys:
-          - ${DEEPSEEK_API_KEY}
-      - kind: sglang
-        weight: 1.0
-        base_url: http://localhost:19301/v1
-        api_keys:
-          - ${LOCAL_API_KEY}
-        route_metadata:
-          lab_machine: lab-a
-"""
-
-
-def test_a_registered_lab_route_carries_its_machine_and_takes_no_interactive_traffic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "remote-key")
-    path = tmp_path / "models.yaml"
-    path.write_text(textwrap.dedent(_CATALOG))
-    router = FixedRouter()
-    register_from_models_yaml(router, path)
-
-    cloud, lab = (adapter for adapter, _weight in router.routes["m"].adapters)
-    assert lab_machine_for_adapter(cloud) is None
-    assert lab_machine_for_adapter(lab) == "lab-a"
-    assert {router.select_adapter("m") for _ in range(50)} == {cloud}
 
 
 def test_a_lab_machine_beside_route_metadata_is_refused() -> None:
@@ -165,5 +122,5 @@ def test_a_lab_route_that_shares_an_endpoint_id_is_refused(
     router = FixedRouter()
 
     with pytest.raises(RegistryConfigError, match="shares the endpoint id"):
-        register_from_models_yaml(router, path)
+        register_models_file(router, path)
     assert "m" not in router.routes

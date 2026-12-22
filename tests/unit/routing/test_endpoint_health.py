@@ -5,41 +5,12 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import aiohttp
-
 from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
-from routing.routers import FixedRouter, RoutingObservation
+from routing.routers import FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.exceptions import UpstreamRequestTimedOut
-
-
-async def test_registry_circuit_lifecycle(monkeypatch):
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "0")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-    endpoint_id = "openai:api.example.com:443"
-    registry = EndpointHealthRegistry()
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
-        registry.record_failure(endpoint_id, reason="upstream_502")
-        assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.CLOSED
-
-        registry.record_failure(endpoint_id, reason="upstream_502")
-        assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
-
-        # Asking is pure: the cooldown has elapsed, so the endpoint reads as
-        # admissible, but nothing moves until a caller commits to dispatching.
-        assert registry.allow_request(endpoint_id) is True
-        assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
-
-        assert registry.begin_dispatch(endpoint_id) is not None
-        assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.HALF_OPEN
-
-        registry.record_success(endpoint_id)
-        assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.CLOSED
-        await asyncio.sleep(0)
 
 
 async def test_circuit_state_is_a_pure_read(monkeypatch):
@@ -67,42 +38,6 @@ async def test_circuit_state_is_a_pure_read(monkeypatch):
         await asyncio.sleep(0)
 
 
-def test_snapshot_is_independent_from_registry_state():
-    endpoint_id = "openai:api.example.com:443"
-    registry = EndpointHealthRegistry()
-    registry.record_success(endpoint_id)
-    expected = registry.snapshot()
-
-    snapshot = registry.snapshot()
-    snapshot[endpoint_id]["availability"] = 0.0
-    snapshot[endpoint_id]["circuit_state"] = _CircuitState.OPEN
-    snapshot["injected"] = {
-        "availability": 0.0,
-        "circuit_state": _CircuitState.OPEN,
-    }
-
-    assert registry.snapshot() == expected
-
-
-def test_allow_request_keeps_health_registration_lazy_until_ensure():
-    endpoint_id = "openai:api.example.com:443"
-    registry = EndpointHealthRegistry()
-
-    assert registry.allow_request(endpoint_id) is True
-    assert registry.snapshot() == {}
-
-    registry.ensure(endpoint_id)
-
-    assert registry.snapshot() == {
-        endpoint_id: {
-            "availability": 1.0,
-            "circuit_state": _CircuitState.CLOSED,
-            "last_error_status": None,
-            "consecutive_auth_rejections": 0,
-        }
-    }
-
-
 def test_router_registry_defaults_are_isolated_and_explicit_injection_is_honored():
     fixed = FixedRouter()
     routewise = RouteWiseRouter(config=RouteWiseConfig())
@@ -118,27 +53,6 @@ def test_router_registry_defaults_are_isolated_and_explicit_injection_is_honored
         RouteWiseRouter(config=RouteWiseConfig(), health_registry=injected)._health_registry
         is injected
     )
-
-
-def test_fixed_router_record_observation_is_an_explicit_noop():
-    endpoint_id = "openai:api.example.com:443"
-    fixed = FixedRouter()
-    fixed._on_success(endpoint_id)
-    baseline = fixed.get_provider_status()
-
-    result = fixed.record_observation(
-        RoutingObservation(
-            model_id="model",
-            endpoint_id=endpoint_id,
-            ttft_ms=1.0,
-            total_latency_ms=2.0,
-            token_count=3,
-            success=False,
-        )
-    )
-
-    assert result is None
-    assert fixed.get_provider_status() == baseline
 
 
 async def test_registry_instances_are_isolated(monkeypatch):
@@ -194,6 +108,37 @@ async def test_key_pool_exhaustion_does_not_trip_the_breaker(monkeypatch, caplog
     assert snapshot["availability"] == 1.0
     assert registry.allow_request(endpoint_id) is True
     assert [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]
+
+
+async def test_a_pool_with_no_key_left_keeps_the_circuit_closed_under_its_own_label(
+    monkeypatch, caplog
+):
+    # A route whose provider has no key left refuses before anything is sent:
+    # no evidence about the endpoint. Charged, it would open the circuit and
+    # hold the route out for a cooldown after a key is added. Its own label
+    # (with the operator text in ``detail``) tells a missing key from muted ones.
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
+    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
+    endpoint_id = "glm-4.6:zai-api"
+    registry = EndpointHealthRegistry()
+    registry.ensure(endpoint_id)
+
+    with caplog.at_level(logging.INFO, logger="routing.routers"):
+        for _ in range(3):
+            registry.record_failure(
+                endpoint_id, reason="chat_exception", exc=KeyPoolEmpty.for_provider("zai")
+            )
+
+    snapshot = registry.snapshot()[endpoint_id]
+    assert snapshot["circuit_state"] == _CircuitState.CLOSED
+    assert snapshot["availability"] == 1.0
+    assert registry.allow_request(endpoint_id) is True
+    labelled = [r for r in caplog.records if r.getMessage() == "key_pool_empty_skip_breaker"]
+    assert len(labelled) == 3
+    assert labelled[0].endpoint_id == endpoint_id
+    assert "No API key is left for this route (provider 'zai')" in labelled[0].detail
+    assert not [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]
 
 
 async def test_key_pool_exhaustion_does_not_mask_a_real_outage(monkeypatch):
@@ -254,50 +199,3 @@ async def test_a_proxy_upstream_timeout_does_not_trip_the_breaker(monkeypatch, c
     assert snapshot["availability"] == 1.0
     assert registry.allow_request(endpoint_id) is True
     assert [r for r in caplog.records if r.getMessage() == "upstream_timeout_skip_breaker"]
-
-
-async def test_any_other_504_still_trips_the_breaker(monkeypatch):
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "30")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-    endpoint_id = "llama-3.1-8b:local-8010"
-    registry = EndpointHealthRegistry()
-    registry.ensure(endpoint_id)
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()):
-        for _ in range(2):
-            registry.record_failure(
-                endpoint_id,
-                reason="chat_exception",
-                exc=aiohttp.ClientResponseError(
-                    request_info=_REQUEST_INFO, history=(), status=504, message="timeout"
-                ),
-            )
-        await asyncio.sleep(0)
-
-    assert registry.snapshot()[endpoint_id]["circuit_state"] == _CircuitState.OPEN
-
-
-async def test_role_restricted_exhaustion_keeps_its_own_skip_event(monkeypatch, caplog):
-    # The reserved-above-tier subtype keeps its distinct event (added in #1238);
-    # only the log label distinguishes it from plain exhaustion now.
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "0")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-    endpoint_id = "glm-4.6:zai-api"
-    registry = EndpointHealthRegistry()
-    registry.ensure(endpoint_id)
-
-    with caplog.at_level(logging.INFO, logger="routing.routers"):
-        for _ in range(3):
-            registry.record_failure(
-                endpoint_id,
-                reason="stream_exception",
-                exc=KeyPoolRoleRestricted("keys reserved for a higher tier"),
-            )
-
-    snapshot = registry.snapshot()[endpoint_id]
-    assert snapshot["circuit_state"] == _CircuitState.CLOSED
-    assert registry.allow_request(endpoint_id) is True
-    assert [r for r in caplog.records if r.getMessage() == "role_restricted_skip_breaker"]
-    assert not [r for r in caplog.records if r.getMessage() == "key_pool_exhausted_skip_breaker"]

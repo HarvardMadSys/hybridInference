@@ -1,7 +1,8 @@
-'use client';
+import { redirect } from 'next/navigation';
 
-import { ModelQueueTab } from '@/components/features/admin/ModelQueueTab';
+import { BATCH_MODELS_PATH } from '@/components/features/admin/batchRoutes';
 
+/** The model queue became part of Batches → Models. An old link or bookmark lands there. */
 export default function Page() {
-  return <ModelQueueTab />;
+  redirect(BATCH_MODELS_PATH);
 }

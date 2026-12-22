@@ -12,7 +12,7 @@ import textwrap
 from typing import TYPE_CHECKING
 
 from routing.routers import FixedRouter
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,7 +55,7 @@ def test_model_level_processor_propagates_to_all_routes(tmp_path, monkeypatch):
     yaml_path = _write_yaml(tmp_path, _TWO_ROUTE_MODEL.replace("__OLLAMA_EXTRA__", ""))
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     configs = _configs(router, "minimax-m3-test")
     assert len(configs) == 2
@@ -71,7 +71,7 @@ def test_route_level_processor_overrides_model_level(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     by_provider = {cfg.provider: cfg.processor for cfg in _configs(router, "minimax-m3-test")}
     assert by_provider["minimax"] == "reasoning_extract"
@@ -98,7 +98,7 @@ def test_absent_processor_defaults_to_none(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
 
     (cfg,) = _configs(router, "minimax-test")
     assert cfg.processor is None

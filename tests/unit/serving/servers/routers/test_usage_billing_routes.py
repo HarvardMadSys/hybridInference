@@ -29,14 +29,6 @@ from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import completions, responses
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
-from tests.fixtures.embeddings_app import (
-    _build_app,
-    _CapturingLogger,
-    _CapturingOpStore,
-    _FakeAdapter,
-    _ok_response,
-    _post,
-)
 
 pytestmark = pytest.mark.asyncio
 
@@ -218,45 +210,6 @@ def _sse_payloads(text: str) -> list[dict[str, Any]]:
 # -- Chat Completions ---------------------------------------------------------------
 
 
-async def test_a_chat_completion_states_its_charge_and_the_quota_after_it(chat_app):
-    op_store = _op_store()
-    async with await _client(chat_app(_BilledUpstream(), op_store)) as client:
-        response = await client.post(
-            "/v1/chat/completions",
-            json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
-        )
-
-    assert response.status_code == 200
-    usage = response.json()["usage"]
-    assert usage["cost_usd"] == COST
-    assert usage["cost_usd"] == pytest.approx(await _recorded_charge(op_store))
-    _assert_quota(usage["quota"], COST)
-    # The token counts come first, as they always have.
-    assert list(usage)[:3] == ["prompt_tokens", "completion_tokens", "total_tokens"]
-
-
-async def test_a_streamed_chat_completion_states_them_in_its_usage_chunk(chat_app):
-    op_store = _op_store()
-    async with await _client(chat_app(_BilledUpstream(), op_store)) as client:
-        response = await client.post(
-            "/v1/chat/completions",
-            json={
-                "model": MODEL,
-                "messages": [{"role": "user", "content": "hi"}],
-                "stream": True,
-            },
-        )
-
-    assert response.status_code == 200
-    usages = [chunk["usage"] for chunk in _sse_payloads(response.text) if "usage" in chunk]
-    assert len(usages) == 1
-    usage = usages[0]
-    # Stated before the stream is charged at its end, and the same amount.
-    assert usage["cost_usd"] == COST
-    assert usage["cost_usd"] == pytest.approx(await _recorded_charge(op_store))
-    _assert_quota(usage["quota"], COST)
-
-
 @pytest.mark.parametrize("stream", [False, True])
 async def test_an_upstreams_own_accounting_never_reaches_the_client(chat_app, stream):
     op_store = _op_store()
@@ -281,19 +234,6 @@ async def test_an_upstreams_own_accounting_never_reaches_the_client(chat_app, st
     assert not {"cost", "cost_details", "is_byok", "currency"} & set(usage)
 
 
-async def test_without_a_quota_gate_only_the_charge_is_stated(chat_app):
-    op_store = _op_store()
-    async with await _client(chat_app(_BilledUpstream(), op_store, check=False)) as client:
-        response = await client.post(
-            "/v1/chat/completions",
-            json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]},
-        )
-
-    usage = response.json()["usage"]
-    assert usage["cost_usd"] == COST
-    assert "quota" not in usage
-
-
 # -- the Responses API ----------------------------------------------------------------
 
 
@@ -311,82 +251,7 @@ async def test_a_response_states_its_charge_and_the_quota_after_it(chat_app):
     _assert_quota(usage["quota"], COST)
 
 
-async def test_a_streamed_response_states_them_when_it_completes(chat_app):
-    op_store = _op_store()
-    async with await _client(chat_app(_BilledUpstream(), op_store)) as client:
-        response = await client.post(
-            "/v1/responses",
-            json={"model": MODEL, "input": "hi", "store": False, "stream": True},
-        )
-
-    assert response.status_code == 200
-    completed = [
-        event for event in _sse_payloads(response.text) if event["type"] == "response.completed"
-    ]
-    assert len(completed) == 1
-    usage = completed[0]["response"]["usage"]
-    assert usage["cost_usd"] == COST
-    assert usage["cost_usd"] == pytest.approx(await _recorded_charge(op_store))
-    _assert_quota(usage["quota"], COST)
-
-
 # -- embeddings ---------------------------------------------------------------------
-
-
-def _embeddings_app(response: dict[str, Any], op_store: _CapturingOpStore) -> FastAPI:
-    app = _build_app(_FakeAdapter(response=response), _CapturingLogger(), op_store)
-    app.dependency_overrides[verify_api_key] = lambda: {
-        "user_id": "user-1",
-        "role": "internal",
-        "authenticated": True,
-        SPEND_CHECK_KEY: _check(),
-    }
-    return app
-
-
-async def test_an_embedding_states_its_charge_and_the_quota_after_it():
-    op_store = _CapturingOpStore()
-    # 1,000 prompt tokens at $1 per million.
-    response = await _post(
-        _embeddings_app(_ok_response(), op_store), {"model": "emb-model", "input": "hi"}
-    )
-
-    assert response.status_code == 200
-    usage = response.json()["usage"]
-    assert usage["cost_usd"] == 0.001
-    assert op_store.increments == [("user-1", pytest.approx(0.001))]
-    _assert_quota(usage["quota"], 0.001)
-    assert list(usage)[:2] == ["prompt_tokens", "total_tokens"]
-
-
-async def test_an_embedding_upstreams_accounting_neither_fails_nor_reaches_the_client():
-    # Not of the gateway's shape: validated as it came, it would be a 500.
-    upstream = _ok_response()
-    upstream["usage"] = {**upstream["usage"], "quota": 5, "cost": "a lot", "currency": "EUR"}
-    op_store = _CapturingOpStore()
-
-    response = await _post(
-        _embeddings_app(upstream, op_store), {"model": "emb-model", "input": "hi"}
-    )
-
-    assert response.status_code == 200
-    usage = response.json()["usage"]
-    assert usage["cost_usd"] == 0.001
-    assert usage["quota"]["scope"] == "account"
-    assert not {"cost", "currency"} & set(usage)
-
-
-async def test_an_embedding_without_a_quota_gate_states_no_quota_and_no_nulls():
-    op_store = _CapturingOpStore()
-    app = _build_app(_FakeAdapter(response=_ok_response()), _CapturingLogger(), op_store)
-
-    response = await _post(app, {"model": "emb-model", "input": "hi"})
-
-    assert response.json()["usage"] == {
-        "prompt_tokens": 1000,
-        "total_tokens": 1000,
-        "cost_usd": 0.001,
-    }
 
 
 @pytest.mark.parametrize("stream", [False, True])

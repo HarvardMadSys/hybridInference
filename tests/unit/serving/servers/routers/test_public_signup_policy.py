@@ -15,7 +15,7 @@ from serving.auth.signup_policy import (
 from serving.config.distribution import get_distribution_config
 from serving.config.runtime_settings import init_runtime_settings
 from serving.config.settings import get_settings
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.routers import auth_routes, site_config
 from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.application_documents import seed_site
@@ -43,7 +43,6 @@ async def signup_client(monkeypatch):
     app.include_router(auth_routes.router)
     app.include_router(site_config.router)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client, store
     invalidate_allowlist_cache()
@@ -132,6 +131,21 @@ async def test_signup_policy_without_runtime_settings(signup_client, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "email",
+    ["someone@mailinator.com", "someone@sub.mailinator.com", "someone@inbox.yopmail.com"],
+)
+async def test_signup_refuses_a_disposable_domain_and_its_subdomains(signup_client, email):
+    client, store = signup_client
+
+    response = await client.post("/auth/signup", json=create_signup_request(email=email))
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "This email domain is not allowed"
+    store.create_user.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_signup_turnstile_omits_unresolved_remote_ip(monkeypatch):
     """Unresolved provenance must not be sent as Turnstile's ``remoteip``."""
     monkeypatch.setattr(auth_routes, "refresh_setup_state", AsyncMock(return_value=False))
@@ -167,7 +181,7 @@ async def test_signup_turnstile_omits_unresolved_remote_ip(monkeypatch):
     )
 
     with pytest.raises(HTTPException) as excinfo:
-        await auth_routes.signup(request, body, BackgroundTasks(), object(), None)
+        await auth_routes.signup(request, body, BackgroundTasks(), object())
 
     assert excinfo.value.status_code == 400
     check_signup.assert_awaited_once_with(unresolved)

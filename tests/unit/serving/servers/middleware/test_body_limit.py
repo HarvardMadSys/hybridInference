@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
 from serving.config.app_config_registry import static_entry
+from serving.servers.middleware import body_limit
 from serving.servers.middleware.body_limit import (
     ADMIN_MAX_BODY_BYTES,
     AUTHENTICATED_BODY_PATHS,
@@ -294,14 +295,16 @@ def test_the_registered_default_is_the_middleware_default() -> None:
     assert entry.minimum == 1
 
 
-def test_the_application_installs_the_limit_innermost() -> None:
+def test_the_application_installs_the_limit_inside_all_but_the_unicode_check() -> None:
     from serving.servers.app import create_app
+    from serving.servers.middleware.body_unicode import RequestBodyUnicodeMiddleware
     from serving.servers.middleware.cors import SettingsCORSMiddleware
 
     middleware = [entry.cls for entry in create_app().user_middleware]
     # user_middleware lists the outermost first: the limit sits inside CORS
-    # (so its 413 carries CORS headers) and inside every other middleware.
-    assert middleware[-1] is RequestBodyLimitMiddleware
+    # (so its 413 carries CORS headers) and inside every other middleware but
+    # the Unicode check, which sits inside it to judge only a body within it.
+    assert middleware[-2:] == [RequestBodyLimitMiddleware, RequestBodyUnicodeMiddleware]
     assert middleware.index(SettingsCORSMiddleware) < middleware.index(RequestBodyLimitMiddleware)
 
 
@@ -377,6 +380,23 @@ async def test_administration_gets_a_larger_limit_than_other_control_routes() ->
         )
     assert accepted.status_code == 200
     assert refused.status_code == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/rag/chat", "/v1/rag/mcp"])
+async def test_the_docs_assistant_refuses_a_body_over_its_small_limit(path: str) -> None:
+    """A docs conversation or MCP message is decoded whole: it gets 1 MiB, not 32."""
+    limit = body_limit.RAG_MAX_BODY_BYTES
+    assert limit == 1024 * 1024
+    assert control_limit(path) == limit
+    app = _control_app([path])
+    async with await _client(app) as client:
+        accepted = await client.post(path, content=b"r" * limit)
+        refused = await client.post(path, content=b"r" * (limit + 1))
+    assert accepted.json() == {"received": limit}
+    assert refused.status_code == 413
+    assert refused.json()["error"]["type"] == "request_too_large"
+    assert "1 MiB" in refused.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

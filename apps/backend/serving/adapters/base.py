@@ -4,10 +4,11 @@ import json
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
@@ -44,6 +45,24 @@ def validate_admission(value: object) -> Admission | None:
     if value != "nimbus":
         raise ValueError('admission must be "nimbus" when given')
     return "nimbus"
+
+
+def validate_admission_lease_socket(value: object, admission: object) -> None:
+    """Require a usable Unix path exactly when the route needs a Nimbus lease."""
+    if admission is None:
+        if value is not None:
+            raise ValueError('admission_lease_socket requires admission: "nimbus"')
+        return
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or value.rsplit("/", 1)[-1] in {"", ".", ".."}
+        or "://" in value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(
+            'admission: "nimbus" requires an absolute Unix socket path in admission_lease_socket'
+        )
 
 
 @dataclass
@@ -128,6 +147,13 @@ class ModelConfig:
     output_modalities: list[str] = field(default_factory=lambda: ["text"])
     context_length: int = 8192
     max_output_length: int = 4096
+    # Whether this route's ``context_length`` and ``max_output_length`` were
+    # stated -- by its model's catalog entry, by the admin who created the route,
+    # or by an admin's capability override -- rather than left at the defaults
+    # above, which are no fact about any upstream. Only a declared output limit
+    # is sent upstream for a request that names none
+    # (``OpenAICompatAdapter._apply_default_output_limit``).
+    token_limits_declared: bool = False
     supports_tools: bool = False
     supports_structured_output: bool = False
     # The endpoint is a vLLM server, which takes ``structured_outputs`` beside
@@ -204,21 +230,11 @@ class ModelConfig:
     # (higher integer first): vLLM's priority policy reads the opposite way, and
     # a remote provider has no reason to accept the field at all.
     priority_scheduling: bool = False
-    # Which admission process answers at this endpoint in the engine's place,
-    # or None when the endpoint is the engine itself. ``"nimbus"``: a Nimbus
-    # router in admission-only mode beside the engine, which holds the engine's
-    # queue itself and may decline a request back to this gateway with a 409
-    # whose body has a ``nimbus`` object. The OpenAI-compatible adapter raises
-    # that answer as ``EngineDeclined`` rather than as an upstream error; from
-    # a route that declares nothing, the same answer stays an ordinary 409.
-    # Route-level only: it states what one address serves.
+    # Nimbus routes point at SGLang and acquire a lease over this socket
+    # before each generation. Neither field is inherited by cloud routes.
     admission: Admission | None = None
-    # Whether that admission process passes a JSON ``response_format`` on to its
-    # engine, so the Nimbus router may send it a request that asks for one.
-    # Nimbus does where its engine holds the reply to the format (SGLang with a
-    # grammar backend) and reports it as ``json_formats`` in ``/router/state``;
-    # an older process refuses one with a 400. Off unless declared: route-level
-    # only, beside ``admission``, since it states what one process does.
+    admission_lease_socket: str | None = None
+    # Whether this engine can enforce a JSON response_format on a leased chat.
     admission_json_formats: bool = False
     # Whether a ``*_tokens_details`` key that arrives null from this endpoint
     # means "measured, nothing cached" (0) rather than "this server does not
@@ -264,6 +280,14 @@ class ModelConfig:
     # deployments). A route may set `include_usage_in_stream:` in models.yaml to
     # override the kind default in either direction; see the registry loader.
     include_usage_in_stream: bool = False
+    # The upstream reasons without being asked and streams none of it as text,
+    # so the OpenAI-compatible adapter treats every request as asking for
+    # reasoning unless the body turns it off (``openai_compat.asks_for_reasoning``):
+    # an answer with no reasoning text before it then reports hidden reasoning,
+    # and a stream cut off before its usage is billed a floor for it
+    # (``dispatch_watch.DispatchRecord.output_floor``). Route-level only, like
+    # ``include_usage_in_stream``: it states how one endpoint answers.
+    hides_reasoning: bool = False
     # When set, OpenRouterAdapter pins requests to this OpenRouter upstream
     # provider via `provider.order=[<slug>]` and `allow_fallbacks=false`.
     # Set automatically by parse_openrouter_kind() when the YAML uses
@@ -285,6 +309,11 @@ class ModelConfig:
         """
         self.deployment_type = validate_deployment_type(self.deployment_type)
         self.admission = validate_admission(self.admission)
+        validate_admission_lease_socket(self.admission_lease_socket, self.admission)
+        if self.admission == "nimbus" and (
+            self.deployment_type != "self_hosted" or self.model_type != "chat"
+        ):
+            raise ValueError("Nimbus admission requires a self_hosted chat route")
         if self.pricing_currency not in ("USD", "CNY"):
             raise ValueError("pricing_currency must be USD or CNY")
         for _name in ("extra_body", "extra_headers", "extra_query", "route_metadata"):
@@ -313,6 +342,38 @@ class ModelConfig:
             self.pricing_source = dict(source)
 
 
+#: vLLM's request field naming the token ids whose logprobs to return at every
+#: output position (``serving.schemas.ChatCompletionRequest.logprob_token_ids``).
+LOGPROB_TOKEN_IDS = "logprob_token_ids"
+
+
+def takes_logprob_token_ids(adapter: Any) -> bool:
+    """Whether a route sends a request's ``logprob_token_ids`` to its upstream.
+
+    It does when its adapter forwards the field
+    (:attr:`BaseAdapter.forwards_logprob_token_ids`) and its ``supported_params``
+    name it. Any other route drops the field, and the client gets logprobs back
+    without the ids' own, with nothing to tell it so.
+    """
+    config = getattr(adapter, "config", None)
+    # Read as the literal True: a test double answers any attribute with a truthy Mock.
+    return getattr(adapter, "forwards_logprob_token_ids", False) is True and (
+        LOGPROB_TOKEN_IDS in (getattr(config, "supported_params", None) or ())
+    )
+
+
+def logprob_token_ids_refusal(model_id: str, adapters: Iterable[Any]) -> str | None:
+    """The 400 message for ``logprob_token_ids`` one of ``adapters`` would drop, or None.
+
+    ``adapters`` are the routes that may serve the request. Its router picks
+    among them, and fails over from one to another, without reading the
+    request's fields, so every one of them has to take the field.
+    """
+    if all(takes_logprob_token_ids(adapter) for adapter in adapters):
+        return None
+    return f"Model '{model_id}' does not support {LOGPROB_TOKEN_IDS}"
+
+
 class BaseAdapter(ABC):
     """Abstract base class for LLM provider adapters."""
 
@@ -326,6 +387,11 @@ class BaseAdapter(ABC):
     # (``serving.model_effort_capabilities``); for any other the configuration
     # does not say what reaches the provider.
     forwards_reasoning_effort: bool = False
+    # Whether this adapter puts a request's ``logprob_token_ids`` on the wire
+    # itself (for a route whose ``supported_params`` name it). A request that
+    # carries the field is refused unless every route that may serve it does
+    # (:func:`logprob_token_ids_refusal`).
+    forwards_logprob_token_ids: bool = False
     # Set by the factory; provider labels identify key pools and may differ.
     registered_kind: str | None = None
 
@@ -468,7 +534,9 @@ class BaseAdapter(ABC):
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
         oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        resp = openai_response_to_anthropic(
+            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
+        )
         if usage_sink is not None and isinstance(oai_resp, dict):
             upstream_usage = oai_resp.get("usage")
             if isinstance(upstream_usage, dict) and upstream_usage:
@@ -527,7 +595,9 @@ class BaseAdapter(ABC):
             # request rather than from this number.
             usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
         translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""), input_tokens_estimate=input_estimate
+            model=body.get("model", ""),
+            input_tokens_estimate=input_estimate,
+            stop_sequences=body.get("stop_sequences"),
         )
         upstream = self.stream_chat_completion(oai_messages, **oai_params)
         # ``async for`` alone does not close the owned upstream generator when
@@ -589,11 +659,22 @@ class BaseAdapter(ABC):
             yield ant
 
     def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Validate and clamp request parameters to provider limits."""
+        """Validate and clamp request parameters to provider limits.
+
+        The output limit goes on as ``max_tokens`` alone: the smaller of
+        ``max_tokens`` and its alias ``max_completion_tokens``, clamped to the
+        route's ``max_output_length``. Absent from both, it is absent here too;
+        an adapter that sends a limit of its own then picks it.
+        """
         validated = {}
 
-        if "max_tokens" in params:
-            validated["max_tokens"] = min(params["max_tokens"], self.config.max_output_length)
+        limits = [
+            params[name]
+            for name in ("max_tokens", "max_completion_tokens")
+            if params.get(name) is not None
+        ]
+        if limits:
+            validated["max_tokens"] = min(*limits, self.config.max_output_length)
 
         if "temperature" in params:
             validated["temperature"] = max(0.0, min(2.0, params["temperature"]))
@@ -645,11 +726,26 @@ class BaseAdapter(ABC):
         return response
 
     def format_stream_chunk(
-        self, content: str, model: str, finish_reason: str | None = None, role: str | None = None
+        self,
+        content: str,
+        model: str,
+        finish_reason: str | None = None,
+        role: str | None = None,
+        completion_id: str | None = None,
     ) -> str:
-        """Format streaming chunk into SSE format."""
+        """Format streaming chunk into SSE format.
+
+        A stream passes the one ``completion_id`` it minted
+        (:func:`serving.stream.new_completion_id`) to every chunk. Without one,
+        each chunk mints its own, a uuid4 per frame that the router then
+        replaces (:func:`serving.stream.stamp_completion_id`).
+        """
         return make_stream_chunk(
-            model=model, content=content, finish_reason=finish_reason, role=role
+            model=model,
+            content=content,
+            finish_reason=finish_reason,
+            role=role,
+            completion_id=completion_id,
         )
 
     def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> str:
@@ -678,3 +774,34 @@ class BaseAdapter(ABC):
             ],
         }
         return f"data: {json.dumps(chunk)}\n\n"
+
+
+def key_pool_provider_label(config: Any) -> str:
+    """Return a stable operator-facing provider label for key-pool errors/logs."""
+    provider = getattr(config, "provider", None)
+    if isinstance(provider, str) and provider.strip():
+        return provider.strip()
+
+    metadata = getattr(config, "route_metadata", None)
+    if isinstance(metadata, dict):
+        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    base_url = getattr(config, "base_url", None)
+    if isinstance(base_url, str) and base_url.strip():
+        try:
+            host = (urlsplit(base_url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
+            if known in host:
+                return known
+        if host:
+            return host
+
+    endpoint_id = getattr(config, "endpoint_id", None)
+    if isinstance(endpoint_id, str) and endpoint_id.strip():
+        return endpoint_id.strip()
+    return "unknown"

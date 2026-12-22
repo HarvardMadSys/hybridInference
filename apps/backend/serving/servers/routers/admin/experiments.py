@@ -43,7 +43,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from serving.audit import AuditActor, AuditTarget
 from serving.config.runtime_settings import RUNTIME_SETTINGS_REGISTRY, get_runtime_settings
-from serving.exceptions import AdminConfirmationRequiredError
 from serving.experiments.research_policy import is_research_id, research_problems
 from serving.schemas_admin import (
     DeleteExperimentResponse,
@@ -59,13 +58,12 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_admin_user_id,
     get_operational_store,
     get_services,
     verify_admin_access,
 )
 from serving.servers.routers import experiment_control as control
-from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 from serving.storage.experiment_store import MAX_PAGE_SIZE
 
 if TYPE_CHECKING:
@@ -83,20 +81,6 @@ _SUMMARY_CACHE = control.SUMMARY_CACHE
 
 
 # -- confirmation and audit ---------------------------------------------------
-
-
-async def _confirm(request: Request, op_store: Any, password: str | None, *, action: str) -> None:
-    """Ask the signed-in administrator to confirm, before any proof is checked.
-
-    Raises:
-        AdminConfirmationRequiredError: 403, when a signed-in administrator sent
-            no ``password``: the console asks for it and sends the request again.
-        HTTPException: 403 for ``ADMIN_TOKEN``, which has no account to confirm;
-            400 or 429 for a refused confirmation.
-    """
-    if password is None and get_admin_user_id(request) is not None:
-        raise AdminConfirmationRequiredError(action)
-    await confirm_administrator(request, op_store, password or None, action=action)
 
 
 def _actor(admin_id: str, actor: AuditActor, op_store: Any) -> control.Actor:
@@ -203,7 +187,7 @@ async def update_experiment_settings(
         action = (
             "Turning experiments on" if "enabled" in widened else "Raising the experiment limits"
         )
-        await _confirm(request, op_store, payload.password, action=action)
+        await ask_then_confirm_administrator(request, op_store, payload.password, action=action)
     written: dict[str, Any] = {}
     for name, value in changes.items():
         key = control.SETTING_KEYS[name]
@@ -280,7 +264,7 @@ async def save_experiment(
     control.require_db(op_store)
 
     async def confirm(_widened: tuple[str, ...], action: str) -> None:
-        await _confirm(request, op_store, payload.password, action=action)
+        await ask_then_confirm_administrator(request, op_store, payload.password, action=action)
 
     return await control.save_experiment(
         services,

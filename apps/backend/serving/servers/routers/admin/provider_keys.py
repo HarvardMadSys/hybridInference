@@ -13,7 +13,7 @@ from serving.admin.provider_key_probe import (
     probe_provider_key_with_existing_route,
 )
 from serving.audit import AuditActor, AuditTarget
-from serving.config import app_config
+from serving.config import app_config, nimbus_routes
 from serving.config.settings import ROLE_RANK
 from serving.schemas_admin import (
     AddProviderApiKeyRequest,
@@ -44,19 +44,25 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
+from serving.servers.routers.admin.provider_routes import _providers_serving_without_keys
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.utils.logging import get_logger
+from serving.utils.upstream_errors import mask_provider_key
 
 router = APIRouter(prefix="/admin")
 
 logger = get_logger(__name__)
 
 
-def _mask(api_key: str) -> str:
-    """Mask an upstream provider API key for display."""
-    if len(api_key) >= 16:
-        return f"{api_key[:8]}...{api_key[-4:]}"
-    return "***configured***"
+def _stored_mask_shown(key_prefix: str) -> str:
+    """A mask an env-key row stored, as Admin shows it now: its last 4 characters.
+
+    The row keeps the mask of when it was written, and an older mask showed the
+    first 8 and last 4 of a key of 16 or more characters; the key itself is not
+    stored, so it cannot be masked again by :func:`mask_provider_key`.
+    """
+    head, sep, tail = key_prefix.rpartition("...")
+    return f"...{tail}" if sep and head else key_prefix
 
 
 def _known_key_providers() -> set[str]:
@@ -207,7 +213,7 @@ async def list_provider_keys(
                 ProviderApiKeyItem(
                     id=dynamic_keys.env_key_id(raw),
                     provider=prov,
-                    key_prefix=_mask(raw),
+                    key_prefix=mask_provider_key(raw),
                     label=None,
                     source="env",
                     status="active",
@@ -256,7 +262,7 @@ async def list_provider_keys(
                 ProviderApiKeyItem(
                     id=f"env:{key_hash[:32]}",
                     provider=prov,
-                    key_prefix=key_prefix,
+                    key_prefix=_stored_mask_shown(key_prefix),
                     label=None,
                     source="env",
                     status="disabled",
@@ -286,7 +292,7 @@ async def list_provider_keys(
                 ProviderApiKeyItem(
                     id=env_id,
                     provider=prov,
-                    key_prefix=key_prefix,
+                    key_prefix=_stored_mask_shown(key_prefix),
                     label=None,
                     source="env",
                     # Neither active nor disabled: the credential is simply absent.
@@ -305,9 +311,19 @@ async def list_provider_keys(
 @router.get("/provider-keys/providers", response_model=ListProviderApiKeyProvidersResponse)
 async def list_provider_key_providers(
     _admin_id: str = Depends(verify_admin_access),
+    op_store=Depends(get_operational_store),
 ) -> ListProviderApiKeyProvidersResponse:
-    """List providers that support runtime-managed API keys."""
-    return ListProviderApiKeyProvidersResponse(providers=sorted(_known_key_providers()))
+    """List providers that support runtime-managed API keys.
+
+    ``serves_without_key`` names those that serve without a key now: custom
+    providers recorded as taking none, which have no key yet.
+    """
+    providers = sorted(_known_key_providers())
+    serving_without_key = await _providers_serving_without_keys(op_store, providers)
+    return ListProviderApiKeyProvidersResponse(
+        providers=providers,
+        serves_without_key=[provider for provider in providers if provider in serving_without_key],
+    )
 
 
 @router.post("/provider-keys/verify", response_model=VerifyProviderApiKeyResponse)
@@ -392,7 +408,7 @@ async def add_provider_key(
         details={
             "id": key_id,
             "provider": payload.provider,
-            "key_prefix": _mask(api_key),
+            "key_prefix": mask_provider_key(api_key),
             "label": payload.label,
             "min_role": payload.min_role,
             "pools_updated": pools_updated,
@@ -478,7 +494,7 @@ async def _tombstone_env_key(
     the number of pools the key was removed from.
     """
     key_hash = dynamic_keys.env_key_hash(raw_key)
-    key_prefix = _mask(raw_key)
+    key_prefix = mask_provider_key(raw_key)
     await op_store.disable_provider_env_key(
         provider=provider,
         key_hash=key_hash,
@@ -580,7 +596,7 @@ async def _resolve_removable_env_key(
         if raw in db_raw_keys:
             shadowed = True
             continue
-        return (dynamic_keys.env_key_hash(raw), _mask(raw), raw)
+        return (dynamic_keys.env_key_hash(raw), mask_provider_key(raw), raw)
 
     if shadowed:
         raise HTTPException(
@@ -647,7 +663,10 @@ def _catalog_models_left_keyless(cleared: set[str]) -> _StrandedRoutes:
         for model in models if isinstance(models, list) else []:
             if not isinstance(model, dict):
                 continue
-            for route in model.get("route") or [{}]:
+            raw_routes = model.get("route")
+            if raw_routes is not None and not isinstance(raw_routes, list):
+                continue
+            for route in raw_routes or [{}]:
                 if not isinstance(route, dict) or route.get("optional"):
                     continue
                 refs = route.get("api_keys")
@@ -875,7 +894,7 @@ async def _resolve_env_key_id(
     # would make an env reservation unclearable while it was still enforced.
     for raw in dynamic_keys.env_key_candidates(provider):
         if dynamic_keys.env_key_id(raw) == env_key_id:
-            return (dynamic_keys.env_key_hash(raw), _mask(raw), raw)
+            return (dynamic_keys.env_key_hash(raw), mask_provider_key(raw), raw)
 
     try:
         tombstones = await op_store.list_disabled_provider_env_keys(provider)
@@ -1283,7 +1302,7 @@ async def disable_provider_key(
         details={
             "id": key_id,
             "provider": provider,
-            "key_prefix": _mask(raw_key),
+            "key_prefix": mask_provider_key(raw_key),
             "pools_updated": pools_updated,
             "reconciled_min_role": reconciled_min_role,
         },
@@ -1341,7 +1360,7 @@ async def enable_provider_key(
         details={
             "id": key_id,
             "provider": provider,
-            "key_prefix": _mask(raw_key),
+            "key_prefix": mask_provider_key(raw_key),
             "pools_updated": pools_updated,
         },
     )
@@ -1388,7 +1407,7 @@ async def set_provider_key_min_role(
         request,
         op_store,
         payload.password,
-        action=f"Changing which roles {provider} key {_mask(raw_key)} serves",
+        action=f"Changing which roles {provider} key {mask_provider_key(raw_key)} serves",
     )
 
     updated = await op_store.set_provider_key_min_role(key_id, payload.min_role)
@@ -1428,7 +1447,7 @@ async def set_provider_key_min_role(
         details={
             "id": key_id,
             "provider": provider,
-            "key_prefix": _mask(raw_key),
+            "key_prefix": mask_provider_key(raw_key),
             "min_role": payload.min_role,
             "pools_updated": pools_updated,
         },
@@ -1457,7 +1476,10 @@ async def delete_provider_key(
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
 
-    deleted = await op_store.delete_provider_key(key_id)
+    try:
+        deleted = await op_store.delete_provider_key(key_id)
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not deleted:
         raise HTTPException(404, f"Provider key {key_id!r} not found")
 
@@ -1492,7 +1514,7 @@ async def delete_provider_key(
         details={
             "id": key_id,
             "provider": provider,
-            "key_prefix": _mask(raw_key),
+            "key_prefix": mask_provider_key(raw_key),
             "pools_updated": pools_updated,
             "reconciled_min_role": reconciled_min_role,
         },

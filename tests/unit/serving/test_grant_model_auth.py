@@ -261,22 +261,19 @@ async def test_an_inactive_account_cannot_call_models(store, token, status_value
     assert caught.value.status_code == 403
 
 
-async def test_a_revoked_grant_is_refused(store, token) -> None:
-    store.grant["revoked_at"] = datetime.now(UTC)
-    with pytest.raises(AgentModelAuthError) as caught:
-        await authenticate_grant_model_call(token, op_store=store)
-    assert caught.value.status_code == 401
-
-
-async def test_an_expired_grant_is_refused(store, token) -> None:
-    store.grant["expires_at"] = datetime.now(UTC) - timedelta(seconds=1)
-    with pytest.raises(AgentModelAuthError):
-        await authenticate_grant_model_call(token, op_store=store)
-
-
-async def test_an_unknown_grant_is_refused_the_same_way(store, token) -> None:
+@pytest.mark.parametrize(
+    "grant",
+    [
+        pytest.param({"revoked_at": datetime.now(UTC)}, id="revoked"),
+        pytest.param({"expires_at": datetime.now(UTC) - timedelta(seconds=1)}, id="expired"),
+        pytest.param(None, id="unknown"),
+    ],
+)
+async def test_a_revoked_expired_or_unknown_grant_is_refused_the_same_way(
+    store, token, grant
+) -> None:
     """Unknown, revoked and expired are one answer — no state leaks out."""
-    store.grant = None
+    store.grant = None if grant is None else {**store.grant, **grant}
     with pytest.raises(AgentModelAuthError) as caught:
         await authenticate_grant_model_call(token, op_store=store)
     assert caught.value.status_code == 401

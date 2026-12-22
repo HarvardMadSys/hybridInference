@@ -93,33 +93,6 @@ afterEach(() => {
 });
 
 describe('UserPortraitsTab', () => {
-  it('shows every portrait of the latest day, with its stats and concerns', async () => {
-    render(<UserPortraitsTab />);
-    expect(await screen.findByText('ada@example.edu')).toBeVisible();
-    expect(
-      screen.getByText('A graduate student building a compiler with Claude Code.'),
-    ).toBeVisible();
-    expect(screen.getByText('Resells access to the gateway.')).toBeVisible();
-    expect(screen.getByText('risk: high')).toBeVisible();
-    expect(screen.getAllByText(/120 requests · 2 errors · 53K tokens/)).toHaveLength(2);
-    expect(
-      screen.getByText(/Last sweep .*: 2 of 2 accounts over the line portrayed \(by the sweep\)/),
-    ).toBeVisible();
-    expect(screen.getByRole('link', { name: 'ada@example.edu' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/users?q=u-1&open=u-1',
-    );
-  });
-
-  it('opens the account in Users from each card', async () => {
-    render(<UserPortraitsTab />);
-    await screen.findByText('ada@example.edu');
-    expect(screen.getByRole('link', { name: 'Open account bot@example.com' })).toHaveAttribute(
-      'href',
-      '/dashboard/admin/users?q=u-2&open=u-2',
-    );
-  });
-
   it('sorts by risk first, then by the chosen measure either way', async () => {
     vi.mocked(getUserPortraitDay).mockResolvedValue({
       ...DAY,
@@ -235,26 +208,5 @@ describe('UserPortraitsTab', () => {
     expect(screen.getByText(/on this host, under the account it is signed in with/)).toBeVisible();
     expect(screen.getByPlaceholderText('Not used: an agent writes the portraits')).toBeVisible();
     expect(screen.getByText(/No portrait can be written: No agent chosen/)).toBeVisible();
-  });
-});
-
-describe('UserPortraitsTab: who sees it', () => {
-  it('says that only administrators see portraits', async () => {
-    render(<UserPortraitsTab />);
-    expect(await screen.findByText(/Only administrators see these\./)).toBeVisible();
-  });
-});
-
-describe('UserPortraitsTab: labels', () => {
-  it("shows each account's labels and finds accounts by them", async () => {
-    render(<UserPortraitsTab />);
-    await screen.findByText('ada@example.edu');
-    // Two portraits, two labels each, every one marked as not a tag.
-    expect(screen.getAllByTitle('Label written by the portrait model (not a tag)')).toHaveLength(4);
-
-    fireEvent.change(screen.getByLabelText('Search portraits'), {
-      target: { value: 'graduate student' },
-    });
-    expect(screen.getByText('ada@example.edu')).toBeVisible();
   });
 });

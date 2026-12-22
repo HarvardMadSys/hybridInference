@@ -40,6 +40,8 @@ from typing import Any
 
 import aiohttp
 
+from serving.utils.errors import echoed_value
+
 #: The request parameter this contract governs.
 EFFORT_PARAM = "reasoning_effort"
 #: The configuration field, on a route and in an admin capability override.
@@ -66,7 +68,7 @@ class ReasoningEffortRefused(aiohttp.ClientResponseError):
             history=(),
             status=400,
             message=(
-                f"reasoning effort {requested!r} is not supported by this model; "
+                f"reasoning effort {echoed_value(requested)} is not supported by this model; "
                 f"supported: {offered}"
             ),
         )

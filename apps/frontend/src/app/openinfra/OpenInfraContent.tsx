@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useAuth } from '@/components/providers';
+import { isDocumentKeptSignedOut } from '@/lib/api/client';
 import {
   getOpenInfraDashboard,
   getOpenInfraHistory,
@@ -561,7 +562,10 @@ export function OpenInfraContent(): JSX.Element {
         ) : null}
       </header>
 
-      {ask ? (
+      {/* Never in a document that runs the analytics counter, which can read
+          the field: one that moves here reloads, and until it is gone it asks
+          for no password (see PublicAnalytics). */}
+      {ask && !isDocumentKeptSignedOut() ? (
         <GrainPasswordDialog
           wrong={ask.wrong}
           f={f}

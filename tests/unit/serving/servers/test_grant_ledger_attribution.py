@@ -53,12 +53,12 @@ PLAIN_CTX = {"user_id": "owner-1", "role": "pro", "authenticated": True, "is_adm
 ATTRIBUTION_KEYS = {"agent_grant_id", "request_started_at", "attribution_version"}
 
 
-def _app(module, user_ctx: dict, mock_db_logger, mock_log_store) -> FastAPI:
+def _app(module, user_ctx: dict, mock_db_pools, mock_log_store) -> FastAPI:
     router_exec = FixedRouter()
     router_exec.register_route(MODEL, [(DummyAdapter(_mk_cfg(MODEL)), 1.0)])
     app = FastAPI()
     app.state.services = AppServices(
-        router=router_exec, db_logger=mock_db_logger, log_store=mock_log_store
+        router=router_exec, db_pools=mock_db_pools, log_store=mock_log_store
     )
     install_error_handlers(app)
     app.dependency_overrides[verify_api_key] = lambda: user_ctx
@@ -100,9 +100,9 @@ _SURFACES = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_a_grant_call_is_attributed_to_its_grant_and_start_time(
-    module, path, body, mock_db_logger, mock_log_store
+    module, path, body, mock_db_pools, mock_log_store
 ):
-    app = _app(module, GRANT_CTX, mock_db_logger, mock_log_store)
+    app = _app(module, GRANT_CTX, mock_db_pools, mock_log_store)
     before = time.time()
     assert await _post(app, path, body) == status.HTTP_200_OK
     kwargs = await _wait_for_db_log_kwargs(mock_log_store)
@@ -113,9 +113,9 @@ async def test_a_grant_call_is_attributed_to_its_grant_and_start_time(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_an_ordinary_call_carries_no_grant_attribution(
-    module, path, body, mock_db_logger, mock_log_store
+    module, path, body, mock_db_pools, mock_log_store
 ):
-    app = _app(module, PLAIN_CTX, mock_db_logger, mock_log_store)
+    app = _app(module, PLAIN_CTX, mock_db_pools, mock_log_store)
     assert await _post(app, path, body) == status.HTTP_200_OK
     kwargs = await _wait_for_db_log_kwargs(mock_log_store)
     assert kwargs is not None

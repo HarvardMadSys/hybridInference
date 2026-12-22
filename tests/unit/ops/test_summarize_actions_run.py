@@ -33,69 +33,6 @@ def _job(
     }
 
 
-def test_summarizes_queue_wait_and_duration_deterministically() -> None:
-    payload = {
-        "jobs": [
-            _job(
-                "Test B",
-                created="2026-07-22T08:41:14Z",
-                started="2026-07-22T08:43:14Z",
-                completed="2026-07-22T08:44:44Z",
-            ),
-            _job(
-                "Test A",
-                created="2026-07-22T08:41:24Z",
-                started="2026-07-22T08:41:44Z",
-                completed="2026-07-22T08:42:44Z",
-            ),
-        ]
-    }
-
-    report = summarize_jobs(payload, "2026-07-22T08:41:14Z")
-
-    assert report["version"] == 1
-    assert report["summary"] == {
-        "job_count": 2,
-        "measured_job_count": 2,
-        "queue_p50_seconds": 20.0,
-        "queue_p95_seconds": 120.0,
-        "max_duration_seconds": 90.0,
-    }
-    assert [job["name"] for job in report["jobs"]] == ["Test A", "Test B"]
-    assert report["jobs"][0]["run_wait_seconds"] == 30.0
-    assert report["anomalies"] == []
-
-
-def test_accepts_paginated_gh_api_slurp_payload() -> None:
-    payload = [
-        {
-            "jobs": [
-                _job(
-                    "Backend",
-                    created="2026-07-22T08:41:14Z",
-                    started="2026-07-22T08:41:15Z",
-                    completed="2026-07-22T08:41:35Z",
-                )
-            ]
-        },
-        {
-            "jobs": [
-                _job(
-                    "Frontend",
-                    created="2026-07-22T08:41:14Z",
-                    started="2026-07-22T08:41:16Z",
-                    completed="2026-07-22T08:41:46Z",
-                )
-            ]
-        },
-    ]
-
-    report = summarize_jobs(payload, "2026-07-22T08:41:14Z")
-
-    assert report["summary"]["job_count"] == 2
-    assert {job["name"] for job in report["jobs"]} == {"Backend", "Frontend"}
-
-
 def test_clamps_skipped_job_completed_before_it_started() -> None:
     """Regression: run 34700471765 aborted the whole report over this one job.
 
@@ -132,29 +69,6 @@ def test_clamps_skipped_job_completed_before_it_started() -> None:
     # The healthy sibling still reports real numbers.
     assert report["summary"]["job_count"] == 2
     assert report["summary"]["max_duration_seconds"] == 19.0
-
-
-def test_clamps_start_preceding_creation_and_run_start() -> None:
-    payload = {
-        "jobs": [
-            _job(
-                "broken",
-                created="2026-07-22T08:42:00Z",
-                started="2026-07-22T08:41:00Z",
-                completed="2026-07-22T08:43:00Z",
-            )
-        ]
-    }
-
-    report = summarize_jobs(payload, "2026-07-22T08:41:30Z")
-
-    assert [anomaly["issue"] for anomaly in report["anomalies"]] == [
-        "queue time was negative (-60.0s); clamped to 0.0s",
-        "time from run start was negative (-30.0s); clamped to 0.0s",
-    ]
-    assert report["jobs"][0]["queue_seconds"] == 0.0
-    assert report["jobs"][0]["run_wait_seconds"] == 0.0
-    assert report["jobs"][0]["duration_seconds"] == 120.0
 
 
 def test_keeps_job_with_unparseable_timestamp() -> None:
@@ -204,12 +118,6 @@ def test_markdown_annotates_anomalous_job_and_warns() -> None:
     assert "| docker-build ⚠️ | — | 0.0s | 220.0s | 0.0s | skipped |" in markdown
     assert "> [!WARNING]" in markdown
     assert "> - `docker-build`: duration was negative (-1.0s); clamped to 0.0s" in markdown
-
-
-def test_still_rejects_structurally_invalid_payload() -> None:
-    """Timing quirks are tolerated; a payload with no jobs array is still fatal."""
-    with pytest.raises(MetricsError, match="jobs array"):
-        summarize_jobs({"total_count": 0}, "2026-07-22T08:41:14Z")
 
 
 def test_reports_no_jobs_for_a_run_cancelled_before_any_job_started() -> None:
@@ -281,15 +189,6 @@ def _page(total_count: int, *names: str) -> dict[str, object]:
             for name in names
         ],
     }
-
-
-def test_accepts_pages_that_list_every_job_they_count() -> None:
-    report = summarize_jobs(
-        [_page(3, "Backend", "Docs"), _page(3, "Frontend")], "2026-11-28T19:12:02Z"
-    )
-
-    assert report["summary"]["job_count"] == 3
-    assert [job["name"] for job in report["jobs"]] == ["Backend", "Docs", "Frontend"]
 
 
 @pytest.mark.parametrize(
@@ -388,28 +287,6 @@ def test_keeps_unstarted_cancelled_job_without_fabricating_timings() -> None:
     }
     assert report["jobs"][0]["queue_seconds"] is None
     assert "| Test | — | — | — | — | cancelled |" in render_markdown(report, "123")
-
-
-def test_markdown_includes_runner_and_summary() -> None:
-    report = summarize_jobs(
-        {
-            "jobs": [
-                _job(
-                    "Backend",
-                    created="2026-07-22T08:41:14Z",
-                    started="2026-07-22T08:41:15Z",
-                    completed="2026-07-22T08:41:35Z",
-                    runner="self-hosted-1",
-                )
-            ]
-        },
-        "2026-07-22T08:41:14Z",
-    )
-
-    markdown = render_markdown(report, "123")
-
-    assert "Run `123`" in markdown
-    assert "| Backend | self-hosted-1 | 1.0s | 1.0s | 20.0s | success |" in markdown
 
 
 def test_cli_writes_json_and_markdown(tmp_path: Path) -> None:

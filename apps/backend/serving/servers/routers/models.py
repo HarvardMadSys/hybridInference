@@ -52,7 +52,7 @@ from serving.pricing import PricingUnavailableError, effective_pricing, effectiv
 from serving.schemas import ModelItem, ModelList
 from serving.servers.auth import (
     _anonymous_context,
-    _resolve_effective_identity,
+    _on_behalf_route,
     optional_verify_api_key,
     verify_api_key_for_balance,
 )
@@ -61,7 +61,6 @@ from serving.servers.deps import (
     get_auto_mode,
     get_embedding_adapters,
     get_model_visibility_resolver,
-    get_operational_store,
     get_router,
     get_user_concurrency_limiter,
 )
@@ -430,9 +429,9 @@ async def _build_model_list_async(
 
 @router.get("/v1/key")
 async def describe_key(
+    request: Request,
     user_ctx: dict[str, Any] = Depends(verify_api_key_for_balance),
     x_on_behalf_of: str | None = Header(None, alias="X-On-Behalf-Of"),
-    op_store=Depends(get_operational_store),
     limiter=Depends(get_user_concurrency_limiter),
     runtime_settings=Depends(get_runtime_settings),
 ) -> dict[str, Any]:
@@ -441,11 +440,15 @@ async def describe_key(
     ``concurrency.max_in_flight`` is the effective in-flight cap the limiter
     enforces for this key (the tighter of the attributed user's cap and any
     shared project cap), or ``null`` when unlimited. The project slot is shared
-    across all keys in the project. A trusted service account's
-    ``X-On-Behalf-Of`` applies to it exactly as it does to inference. When no
-    limiter is configured, inference is unguarded and the cap is ``null``.
+    across all keys in the project. ``X-On-Behalf-Of`` is refused (400), as on
+    every route that takes no request made on a user's behalf
+    (:data:`serving.auth.on_behalf.ROUTES`): the key described is the caller's own.
+    When no limiter is configured, inference is unguarded and the cap is
+    ``null``.
     """
     from serving import quota
+
+    _on_behalf_route(request, x_on_behalf_of)
 
     key_allowed = user_ctx.get("key_allowed_models")
     project_allowed = user_ctx.get("project_allowed_models")
@@ -467,16 +470,7 @@ async def describe_key(
     project_monthly = user_ctx.get("project_budget_monthly_usd")
     project_month_spent = float(user_ctx.get("project_spent_month_usd") or 0.0)
 
-    concurrency_user = user_ctx
-    if not user_ctx.get("authenticated"):
-        concurrency_user = _anonymous_context()
-    elif x_on_behalf_of:
-        concurrency_user = await _resolve_effective_identity(
-            user_ctx,
-            user_ctx.get("auth_key_hash") or "",
-            x_on_behalf_of,
-            op_store,
-        )
+    concurrency_user = user_ctx if user_ctx.get("authenticated") else _anonymous_context()
     max_in_flight = None
     if limiter is not None:
         user_cap = await effective_user_concurrency(concurrency_user, runtime_settings)

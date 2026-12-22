@@ -45,12 +45,8 @@ export interface ConsoleBatch {
   target: BatchTarget | null;
   endpoint: string | null;
   status: BatchStatus;
-  /**
-   * The console's group of `status` (see `BatchCategory`); what the page shows
-   * first. Absent from a gateway older than the categories (during a rolling
-   * upgrade): use `batchCategory`, which falls back to the same rule.
-   */
-  category?: BatchCategory;
+  /** The console's group of `status` (see `BatchCategory`); what the page shows first. */
+  category: BatchCategory;
   phase: string | null;
   models: string[];
   /** Requests in the batch, and how many have completed or failed (cancelled ones apart). */
@@ -63,18 +59,17 @@ export interface ConsoleBatch {
     total_tokens: number;
     /**
      * The part of `input_tokens` the upstream served from its prompt cache.
-     * Null for a batch stored before cache hits were recorded; absent from an
-     * older gateway.
+     * Null for a batch stored before cache hits were recorded.
      */
-    cached_input_tokens?: number | null;
+    cached_input_tokens: number | null;
   };
   /** What the batch's finished attempts were billed; attempts of unknown cost are not in it. */
   cost_usd: number;
   /** Attempts whose cost is unknown (an upstream may have run without reporting back). */
   cost_unknown_attempts: number;
   created_at: number | null;
-  /** When its requests began to run; null while it is validating. Absent from an older gateway. */
-  started_at?: number | null;
+  /** When its requests began to run; null while it is validating. */
+  started_at: number | null;
   expires_at: number | null;
   ended_at: number | null;
   results_expires_at: number | null;
@@ -109,6 +104,33 @@ export interface ConsoleBatch {
     | 'organization_suspended'
     | string
     | null;
+  /**
+   * In the administrators' list only: what the open requests of an open batch
+   * are doing now; null once the batch has finished, and missing from a
+   * gateway older than this field.
+   */
+  activity?: BatchActivity | null;
+}
+
+/**
+ * An open batch's open requests now. `running` run under a live lease;
+ * `stalled` were left running by a worker that stopped (the next claim takes
+ * them back); `queued` wait to run, `deferred` of them until a retry or
+ * capacity delay is over, the earliest at `next_attempt_at` (epoch seconds;
+ * null when none is deferred).
+ */
+export interface BatchActivity {
+  running: number;
+  stalled: number;
+  queued: number;
+  deferred: number;
+  next_attempt_at: number | null;
+  /**
+   * `queued` and `deferred` by model, for each model the batch has open
+   * (queued or running) requests of; missing from a gateway older than this
+   * field.
+   */
+  models?: Record<string, { queued: number; deferred: number }>;
 }
 
 /** A source file's state for its owner. */
@@ -158,22 +180,8 @@ export interface ConsoleBatchPage {
   data: ConsoleBatch[];
   has_more: boolean;
   last_id: string | null;
-  /** Present (true) from a gateway that filters by category; absent from an older one. */
-  category_filter?: boolean;
   /** The category this page was filtered by, as the gateway applied it (null: none). */
   category?: BatchCategory | null;
-}
-
-/**
- * The gateway that answered did not filter by the category asked for: one
- * older than the categories, which ignores the parameter and would return
- * every batch. Its page must not be shown as filtered.
- */
-export class BatchCategoryFilterUnavailable extends Error {
-  constructor() {
-    super('This gateway cannot filter batches by category yet.');
-    this.name = 'BatchCategoryFilterUnavailable';
-  }
 }
 
 /**
@@ -218,12 +226,7 @@ export async function listMyBatches(
   if (filters.category) params.set('category', filters.category);
   if (filters.q?.trim()) params.set('q', filters.q.trim());
   const resp = await fetchWithAuth(API_BASE, `/user/batches?${params.toString()}`);
-  const page = await jsonOrThrow<ConsoleBatchPage>(resp);
-  // Checked on every page: during an upgrade another gateway may answer the next one.
-  if (filters.category && (page.category_filter !== true || page.category !== filters.category)) {
-    throw new BatchCategoryFilterUnavailable();
-  }
-  return page;
+  return jsonOrThrow<ConsoleBatchPage>(resp);
 }
 
 /** One of the signed-in user's batches, with how it was created and whether it can be copied. */
@@ -437,11 +440,8 @@ export interface PreflightReport {
   };
   params: Partial<Record<'temperature' | 'max_tokens', ParamDistribution>>;
   other_params: Record<string, number>;
-  /**
-   * Lines carrying a parameter past the first 50 that `other_params` lists.
-   * Absent from a gateway older than that cap, which lists every parameter.
-   */
-  other_params_other_rows?: number;
+  /** Lines carrying a parameter past the first 50 that `other_params` lists. */
+  other_params_other_rows: number;
   model_resolution: { requested: string; canonical: string } | null;
   valid: boolean;
   request_count: number;
@@ -598,7 +598,13 @@ interface AdminBatchFilters {
   userId?: string;
   /** A status as the list shows it (a file batch being sealed is `finalizing`). */
   status?: BatchStatus | '';
+  /**
+   * A group of statuses (see `BatchCategory`), or `finished` for every group
+   * but `processing`; empty: every batch.
+   */
+  category?: BatchCategory | 'finished' | '';
   after?: string | null;
+  /** Batches per page: 50 by default, at most 500 (every open batch at once). */
   limit?: number;
 }
 
@@ -607,6 +613,7 @@ export async function listAllBatches(filters: AdminBatchFilters = {}): Promise<C
   const params = new URLSearchParams({ limit: String(filters.limit ?? 50) });
   if (filters.userId) params.set('user_id', filters.userId);
   if (filters.status) params.set('status', filters.status);
+  if (filters.category) params.set('category', filters.category);
   if (filters.after) params.set('after', filters.after);
   const resp = await fetchWithAuth(API_BASE, `/admin/batch/jobs?${params.toString()}`);
   return jsonOrThrow<ConsoleBatchPage>(resp);
@@ -623,17 +630,17 @@ export interface AdminBatchUserSummary {
   cancelled: number;
   /**
    * Requests that never started before their batch's window closed: a part of
-   * `failed`, as in each batch's counts. Absent from a gateway older than it.
+   * `failed`, as in each batch's counts.
    */
-  expired?: number;
+  expired: number;
   cost_usd: number;
   prompt_tokens: number;
   completion_tokens: number;
   unknown_cost_attempts: number;
   /** Of `prompt_tokens`, those served from a prompt cache, over the batches that recorded it. */
-  cached_tokens?: number;
+  cached_tokens: number;
   /** Batches stored before cached input was recorded: left out of `cached_tokens`. */
-  cache_unrecorded_batches?: number;
+  cache_unrecorded_batches: number;
   last_created_at: number | null;
   /** The owner's display (or login) name and email, when the account has them. */
   user_name?: string | null;
@@ -719,6 +726,18 @@ export interface BatchHealthModel {
   effective_concurrency: number;
   /** How many more batch requests the model may start now: its cap, less interactive load and what runs. */
   room: number;
+  /**
+   * It runs batch work only on lab machines, and those are switched off for
+   * batch work now; missing from a gateway older than this field.
+   */
+  lab_paused?: boolean;
+  /**
+   * Its batch work may run on a lab machine (a lab route its router serves and
+   * its batch choice allows, switched on or not), so a wait for a GPU may be a
+   * lab machine's batch engine that is not running; missing from a gateway
+   * older than this field.
+   */
+  lab_routes?: boolean;
 }
 
 export interface BatchHealthWorker {
@@ -744,6 +763,14 @@ export interface BatchHealthOutcome {
   attempts: number;
 }
 
+/** Why the worker of the process that answered claims none of an owner's requests now. */
+export interface BatchOwnerHold {
+  user_id: string;
+  reason: 'plan' | 'project' | 'project_busy' | 'spend';
+  running: number;
+  limit: number | null;
+}
+
 /** What only the worker of the process that answered knows. */
 export interface BatchWorkerSnapshot {
   worker_id: string;
@@ -756,9 +783,24 @@ export interface BatchWorkerSnapshot {
   /** Models it gives no new claims until `until`: after failures in a row, or queued upstream. */
   model_holds: { model_id: string; reason: 'failures' | 'queued'; until: number }[];
   models_waiting_for_capacity: { model_id: string; since: number }[];
+  /**
+   * Models it tries with one request at a time after such a wait, until one
+   * succeeds; missing from a gateway older than this field.
+   */
+  probing?: string[];
   failure_streaks: Record<string, number>;
   cooldown_failures: number;
   owners_held: number;
+  /**
+   * Owners whose requests it claims none of now, and why: as many run here as
+   * their plan's quota or their project's cap allows (`plan`, `project`, with
+   * that `limit`), what their running requests may still cost fills their
+   * quota or budget (`spend`), or their project had no slot free at their
+   * last try, its interactive requests and other members sharing it
+   * (`project_busy`, `limit` its cap if known). `running`: their requests
+   * running in this process. Missing from a gateway older than this field.
+   */
+  owner_holds?: BatchOwnerHold[];
   shared_load_unavailable: boolean;
 }
 
@@ -870,7 +912,7 @@ export function isCancellable(batch: ConsoleBatch): boolean {
 }
 
 // ----------------------------------------------------------------------------
-// Model queue — an on-demand model host's scheduler queue (Admin → Batches)
+// Model queue — an on-demand model host's scheduler queue (Admin → Batches → Models)
 // ----------------------------------------------------------------------------
 
 /** One scheduler job serving, or waiting to serve, a model. Times are epoch seconds. */

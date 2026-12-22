@@ -11,8 +11,8 @@ const QUERY_KEY = 'twoFactor';
 interface TwoFactorState {
   /**
    * The signed-in account's second factor and what this session has proved.
-   * `undefined` until read, and when it cannot be read: a gateway older than
-   * this console has no such route, and everything then behaves as before.
+   * `undefined` until read, and when it cannot be read: the gateway's own
+   * checks then decide.
    */
   status: TwoFactorStatus | undefined;
   /** The status is on its way; a gate should hold what it guards until then. */
@@ -50,7 +50,7 @@ export function TwoFactorProvider({ children }: { children: React.ReactNode }) {
     queryFn: getTwoFactorStatus,
     enabled: needed && userId !== null,
     staleTime: 60 * 1000,
-    // Asking an older gateway again would only delay the page that waits.
+    // Asking again would only delay the page that waits.
     retry: false,
   });
 

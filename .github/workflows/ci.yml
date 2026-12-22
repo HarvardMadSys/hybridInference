@@ -48,6 +48,7 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.12"
+  DOCS_PYTHON_VERSION: "3.13"
   # deploy/docker/uv-requirements.txt pins the backend image's uv to this
   # release, with its hashes; bump both together.
   UV_VERSION: "0.5.0"
@@ -462,19 +463,15 @@ jobs:
           prune-cache: false
 
       - name: Set up Python
-        run: uv python install ${{ env.PYTHON_VERSION }}
+        run: uv python install ${{ env.DOCS_PYTHON_VERSION }}
 
       - name: Install dependencies
-        # --only-group: this job runs sphinx-build and nothing else, so it
-        # needs the `dev` group (which carries sphinx, myst-parser and
-        # sphinx-rtd-theme) but not the project or its runtime dependencies,
-        # which this job never imports.
         run: |
           set -euo pipefail
-          uv venv
+          uv venv --python "${DOCS_PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
-            if uv sync --only-group dev; then
+            if uv sync --only-group docs; then
               exit 0
             fi
             if [ "${attempt}" -lt 3 ]; then
@@ -497,7 +494,7 @@ jobs:
         # silently leaving the site stale. The checker covers what `-W` cannot
         # see: a translation reverts to English silently, so a stale or missing
         # catalog builds perfectly clean. Sphinx, myst-parser and
-        # sphinx-rtd-theme come from the `dev` dependency group, so the
+        # shibuya come from the `docs` dependency group, so the
         # versions track uv.lock.
         #
         # --no-sync: plain `uv run` would re-sync the environment and pull the
@@ -702,7 +699,6 @@ jobs:
           JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 15
           JWT_REFRESH_TOKEN_EXPIRE_DAYS: 30
           SIGNUP_ENABLED: "1"
-          SIGNUP_DEFAULT_DAILY_QUOTA_USD: "100.00"
           SIGNUP_REQUIRE_EMAIL_VERIFICATION: "0"
           COOKIE_SECURE: "0"
           COOKIE_SAMESITE: lax
@@ -734,7 +730,6 @@ jobs:
           JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 15
           JWT_REFRESH_TOKEN_EXPIRE_DAYS: 30
           SIGNUP_ENABLED: "1"
-          SIGNUP_DEFAULT_DAILY_QUOTA_USD: "100.00"
           SIGNUP_REQUIRE_EMAIL_VERIFICATION: "0"
           COOKIE_SECURE: "0"
           COOKIE_SAMESITE: lax
@@ -831,7 +826,7 @@ jobs:
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
-        run: uv python install ${{ env.PYTHON_VERSION }}
+        run: uv python install "${PYTHON_VERSION}" "${DOCS_PYTHON_VERSION}"
 
       - name: Verify secret scanner coverage
         run: uv run --no-project --python "${PYTHON_VERSION}" python ops/ci/check_gitleaks_config.py
@@ -840,15 +835,24 @@ jobs:
       # runner account on a self-hosted machine shares that sticky directory,
       # and a file another account left there cannot be replaced
       # (fs.protected_regular), which fails the export on the next account.
+      # Development and documentation tools are audited too: they run on the
+      # same self-hosted runners as the service's own dependencies.
       - name: Security audit
         env:
           REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
           SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
         run: |
-          requirements="${RUNNER_TEMP}/audit-requirements.txt"
-          uv export --no-dev --no-hashes --format requirements-txt -o "${requirements}"
-          uvx --python ${{ env.PYTHON_VERSION }} --from "pip-audit==${PIP_AUDIT_VERSION}" \
-            pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
+          # pip-audit evaluates environment markers with its own interpreter.
+          # Run it on the same Python that installs each dependency group.
+          audit() {
+            local python="$1" requirements="${RUNNER_TEMP}/audit-$1.txt"
+            shift
+            uv export --no-hashes --format requirements-txt "$@" -o "${requirements}"
+            uvx --python "${python}" --from "pip-audit==${PIP_AUDIT_VERSION}" \
+              pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
+          }
+          audit "${PYTHON_VERSION}"
+          audit "${DOCS_PYTHON_VERSION}" --only-group docs
 
   docker-build:
     # No custom name: skipped jobs do not expand matrix expressions in names;
@@ -1597,6 +1601,20 @@ jobs:
   # a GitHub-hosted runner, so no part of a signed build ran on a machine
   # other jobs share.
   #
+  # No part of a signed build comes out of the GitHub Actions cache either. A
+  # run restores cache entries from its own ref and from the default branch,
+  # dev, and whatever runs in a job of a run on dev can write dev's entries
+  # under any scope name. BuildKit trusts an imported layer: it skips a step
+  # whose cache key matches and keeps the stored layer, which this workflow
+  # would then sign as main's build. Main's own entries are no safer: the
+  # other jobs of a release run can write them, some of them on the
+  # self-hosted runners. So the halves build with no-cache and import and
+  # export no cache, and setup-buildx-action never restores buildx from the
+  # cache (cache-binary: false). The other jobs keep their caches
+  # (docker-build, tutorial-e2e, setup-uv, setup-node) for speed. Those read
+  # dev's entries too, so a green CI Gate does not show that what they
+  # tested was built from source; only the published images are.
+  #
   # Credentials (every job that logs in to the registry, here and in
   # build-candidates.yml): the login goes in a Docker config of the job's own
   # under RUNNER_TEMP, never in the runner account's ~/.docker/config.json.
@@ -1644,6 +1662,10 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # A buildx the action must install is downloaded, never restored
+          # from the Actions cache (see "Provenance" above).
+          cache-binary: false
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -1668,8 +1690,9 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=backend-arm64
-          cache-to: type=gha,mode=min,scope=backend-arm64
+          # Every layer is built in this job: no cache-from or cache-to (see
+          # "Provenance" above).
+          no-cache: true
 
       - name: Remove the registry login
         if: always()
@@ -1711,6 +1734,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # See "Provenance" above publish-backend-arm64.
+          cache-binary: false
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -1730,8 +1756,8 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=backend-amd64
-          cache-to: type=gha,mode=min,scope=backend-amd64
+          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          no-cache: true
 
       - name: Remove the registry login
         if: always()
@@ -1789,6 +1815,8 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver: docker
+          # See "Provenance" above publish-backend-arm64.
+          cache-binary: false
 
       - name: Stitch and tag the multi-arch manifest
         id: stitch
@@ -1888,6 +1916,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # See "Provenance" above publish-backend-arm64.
+          cache-binary: false
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -1913,8 +1944,8 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=console-arm64
-          cache-to: type=gha,mode=min,scope=console-arm64
+          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          no-cache: true
 
       - name: Refuse distribution identity in the arm64 payload
         env:
@@ -1969,6 +2000,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # See "Provenance" above publish-backend-arm64.
+          cache-binary: false
 
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -1992,8 +2026,8 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=console-amd64
-          cache-to: type=gha,mode=min,scope=console-amd64
+          # No cache in or out; see "Provenance" above publish-backend-arm64.
+          no-cache: true
 
       - name: Refuse distribution identity in the amd64 payload
         env:
@@ -2057,6 +2091,8 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
         with:
           driver: docker
+          # See "Provenance" above publish-backend-arm64.
+          cache-binary: false
 
       - name: Stitch and tag the neutral multi-arch console
         id: stitch

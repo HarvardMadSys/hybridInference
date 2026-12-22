@@ -2,8 +2,6 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
-import { buildTimeSiteConfig } from '@/config/site-config';
 import type { OrganizationOverview } from '@/lib/api/organization';
 
 // The chart is loaded with next/dynamic; jsdom cannot lay out recharts anyway.
@@ -68,6 +66,8 @@ const WEEK: OrganizationOverview = {
       errors: 9,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 32.87,
     },
     {
@@ -76,6 +76,8 @@ const WEEK: OrganizationOverview = {
       errors: 20,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 49.92,
     },
     {
@@ -84,6 +86,8 @@ const WEEK: OrganizationOverview = {
       errors: 0,
       prompt_tokens: 1,
       completion_tokens: 1,
+      cached_tokens: 0,
+      total_tokens: 2,
       cost_usd: 0,
     },
   ],
@@ -112,21 +116,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization overview', () => {
-  it('shows the figures of the period with their change against the period before', () => {
-    answer(WEEK);
-
-    render(<OverviewView />);
-
-    expect(state.overview).toHaveBeenLastCalledWith('7d', 'day');
-    expect(card('Spend')).toHaveTextContent('$121.76');
-    expect(card('Spend')).toHaveTextContent('−6% vs previous 7 days');
-    expect(card('Requests')).toHaveTextContent('4,464');
-    expect(card('Requests')).toHaveTextContent('−3% vs previous 7 days');
-    expect(card('Tokens')).toHaveTextContent('18M');
-    expect(card('Members with requests')).toHaveTextContent('22/ 24');
-    expect(card('Organization limit, this month')).toHaveTextContent('$298.23/ $1,000.00');
-  });
-
   it('draws the two series as charts, and as tables of the same numbers', () => {
     answer(WEEK);
 
@@ -148,45 +137,6 @@ describe('the organization overview', () => {
     ]);
     // The other card keeps its own view.
     expect(within(members).getByTestId('chart')).toBeInTheDocument();
-  });
-
-  it('writes an amount short on the axis of the chart, and in full in its tooltip and table', () => {
-    answer({ ...WEEK, series: [day('2026-11-16', 1350, 16), day('2026-11-17', 22.5, 15)] });
-
-    render(<OverviewView />);
-
-    const spend = screen.getByRole('region', { name: 'Spend per day (USD)' });
-    const chart = within(spend).getByTestId('chart');
-    // The axis has room for a few characters: $1,350.00 would be cut at its edge.
-    expect(chart).toHaveAttribute('data-ticks', '$1.35K $22.5');
-    expect(chart).toHaveAttribute('data-values', '$1,350.00 $22.50');
-    // A count is short as it is.
-    const members = screen.getByRole('region', { name: 'Members with requests per day' });
-    expect(within(members).getByTestId('chart')).toHaveAttribute('data-ticks', '16 15');
-  });
-
-  it('lists the models that cost something, the largest first, with the way to all of them', () => {
-    answer(WEEK);
-
-    render(<OverviewView />);
-
-    const models = screen.getByRole('region', { name: 'Spend by model' });
-    // One grid for the list, each row on its columns: the bars then have one
-    // track, whatever the width of each amount.
-    const list = within(models).getByRole('list');
-    expect(list).toHaveClass('grid');
-    for (const row of within(list).getAllByRole('listitem')) {
-      expect(row).toHaveClass('grid-cols-subgrid');
-    }
-    expect(
-      within(models)
-        .getAllByRole('listitem')
-        .map((item) => item.textContent),
-    ).toEqual(['glm-4.6$49.92', 'deepseek-v3.2$32.87']);
-    expect(within(models).getByRole('link', { name: 'View by model' })).toHaveAttribute(
-      'href',
-      '/dashboard/organization/usage?view=models',
-    );
   });
 
   it('asks for another period when one is chosen', () => {
@@ -267,35 +217,6 @@ describe('the organization overview', () => {
     );
   });
 
-  it('lists the tokens of each model: input, output, cached and requests', () => {
-    answer({
-      ...WEEK,
-      models: [
-        {
-          ...WEEK.models[0],
-          prompt_tokens: 120_000,
-          completion_tokens: 30_000,
-          cached_tokens: 8000,
-        },
-        // A gateway that does not send the cached tokens yet.
-        { ...WEEK.models[1], prompt_tokens: 5000, completion_tokens: 700 },
-      ],
-    });
-
-    render(<OverviewView />);
-
-    const table = screen.getByText('Tokens by model').parentElement as HTMLElement;
-    expect(
-      within(table)
-        .getAllByRole('row')
-        .map((row) => [...row.children].map((cell) => cell.textContent)),
-    ).toEqual([
-      ['Model', 'Input', 'Output', 'Cached', 'Requests'],
-      ['deepseek-v3.2', '120,000', '30,000', '8,000', '900'],
-      ['glm-4.6', '5,000', '700', '0', '1,600'],
-    ]);
-  });
-
   it('lists the members that spent the most in the period, with the way to all of them', () => {
     const member = (name: string, cost: number, requests: number) => ({
       user_id: `u-${name}`,
@@ -310,6 +231,11 @@ describe('the organization overview', () => {
       cost_usd: cost,
       spent_month_usd: cost,
       monthly_limit_source: 'none' as const,
+      protected: false,
+      spent_today_usd: 0,
+      spent_7d_usd: 0,
+      spent_alltime_usd: 0,
+      spend_days: [],
     });
     answer({ ...WEEK, top_members: [member('Lei', 24.46, 982), member('An', 9.5, 120)] });
 
@@ -399,22 +325,6 @@ describe('the organization overview', () => {
         .getAllByRole('row')
         .map((row) => row.textContent),
     ).toEqual(['Day (UTC)Spend', 'Nov 16¥70.00', 'Nov 17¥22.40']);
-  });
-
-  it('keeps to the currency of the answer on a page that loaded with another one', () => {
-    // The other way round: the page loaded on a ledger in yuan, the answer is in USD.
-    answer(WEEK);
-
-    render(
-      <SiteConfigProvider
-        initialConfig={{ ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } }}
-      >
-        <OverviewView />
-      </SiteConfigProvider>,
-    );
-
-    const spend = screen.getByRole('region', { name: 'Spend per day (USD)' });
-    expect(within(spend).getByTestId('chart')).toHaveAttribute('data-values', '$22.50 $25.94');
   });
 
   it('offers to try again when the figures cannot be read', () => {

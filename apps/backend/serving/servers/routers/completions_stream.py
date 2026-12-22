@@ -32,10 +32,19 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from routing.telemetry import is_uncharged_failure
-from serving.adapters.dispatch_watch import DispatchRecord
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
@@ -45,6 +54,7 @@ from serving.servers.routers.routing_info import (
     _provider_for_error,
     merge_adapter_routing,
 )
+from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.storage.utils import json_safe
 from serving.stream import (
@@ -62,6 +72,7 @@ from serving.utils.token_utils import (
     normalize_usage,
     optional_token_count,
     sanitize_usage,
+    with_completion_at_least,
 )
 from serving.utils.tokens import (
     INLINE_ESTIMATE_MAX_CHARS,
@@ -88,9 +99,21 @@ _SENTINEL: Any = object()
 
 def _extract_exception_status_code(exc: BaseException, default: int = 500) -> int:
     """Return the HTTP status carried by common upstream exception shapes."""
+    # No enabled route takes the request's media: the request's to change, and
+    # never a 503 a client retries. A ValueError, so it is read before anything
+    # that would answer a status-less exception 500.
+    if isinstance(exc, UnsupportedInputModalityError):
+        return 400
+
     # A decline by an engine's admission process that nothing carried to the
     # cloud: the request reached no engine, and the decline has no status.
     if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
+        return 503
+
+    # A route whose key pool holds no key at all: it has nothing to send, and
+    # no wait fixes that, so the route is unavailable until it holds a key
+    # again, not rate-limited. Asked before the 429 below, which it subclasses.
+    if isinstance(exc, KeyPoolEmpty):
         return 503
 
     # Key-pool exhaustion raised before anything was sent: a local
@@ -123,6 +146,19 @@ def _extract_exception_status_code(exc: BaseException, default: int = 500) -> in
         return int(status_code)
     except (TypeError, ValueError):
         return default
+
+
+#: The statuses with which an upstream refuses a request for the request's own
+#: fault: malformed (400), too large (413), or unprocessable (422). Not 401,
+#: 402, 403 or 404: from an upstream those reject the gateway's own key,
+#: account or configured model id, an outage for every caller. Not 408 or 429:
+#: the service could not take the request now. Both are the operator's to see.
+_CALLER_ERROR_STATUSES = frozenset({400, 413, 422})
+
+
+def _is_caller_error(status_code: int) -> bool:
+    """Whether a failed stream's status says the request was at fault, not the gateway."""
+    return status_code in _CALLER_ERROR_STATUSES
 
 
 def _is_empty_completion(response_for_db: dict[str, Any]) -> bool:
@@ -338,6 +374,7 @@ class StreamSession:
         timeout_fired_probe: Callable[[], bool] | None = None,
         response_model: str | None = None,
         spend_check: SpendCheck | None = None,
+        served_model_id: str | None = None,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -391,6 +428,8 @@ class StreamSession:
                 (:func:`serving.spend_ledger.spend_check_of`), for the quota a
                 usage chunk reports (:mod:`serving.servers.usage_billing`).
                 ``None`` when the request passed no quota gate.
+            served_model_id: The model behind ``model`` when that is an alias,
+                for ``api_logs.served_model_id``. ``None`` logs ``model``.
         """
         self._routing: RoutingInfo = routing
         self._model = model
@@ -413,6 +452,7 @@ class StreamSession:
         self._request_payload = request_payload
         self._timeout_fired_probe = timeout_fired_probe
         self._spend_check = spend_check
+        self._served_model_id = served_model_id
         # spent_now of the gate's reading, taken at the first usage chunk and
         # kept: nothing of this stream is charged before it ends, and a usage
         # block repeated on every chunk must not walk the ledger every time.
@@ -437,9 +477,8 @@ class StreamSession:
         self._usage_data: dict[str, Any] | None = None
         # The current attempt's ``_routing`` dicts (raw), merged in arrival order
         # so a later block overrides an earlier one key by key; ``None`` until
-        # the first chunk that exposes one. Kept around because the success-path
-        # finalizer takes a different code branch when this is unset. Merged
-        # rather than replaced: the router's block for an attempt carries
+        # the first chunk that exposes one. Kept for the request log's metadata.
+        # Merged rather than replaced: the router's block for an attempt carries
         # ``fallback`` / ``failed_attempts`` / ``offload``, and an adapter that
         # ends its stream with a ``_routing`` block of its own (openai_compat
         # does) would otherwise drop them from the request log.
@@ -450,13 +489,24 @@ class StreamSession:
         # announces an attempt before the adapter fetches remote media, waits
         # for a slot or sends anything.
         self._dispatch = DispatchRecord()
-        self._provider_from_ctx: str | None = None
+        # The floor a cut-off stream's output was billed at, when its hidden
+        # reasoning set the count (``_hidden_reasoning_floor``); NO_FLOOR when
+        # the stream was billed for its output without one.
+        self._output_floor: OutputFloor = NO_FLOOR
+        # Whether an upstream took this stream: a ``_routing`` block named it, or
+        # the request context did (``_adopt_provider_from_ctx``). The one
+        # condition the stream is quoted, charged and priced in its log row on,
+        # all from ``_routing``, so the row and the spend ledger agree.
+        self._upstream_named = False
         # Upstream label resolved on the failure path, exposed for the caller
         # (see ``error_provider``). ``None`` until this stream fails.
         self._error_provider: str | None = None
         # Whether that failure was an upstream "model queued" answer (see
         # ``model_queued``); crosses to the caller the same way.
         self._model_queued = False
+        # How the caller answers a failure routing refused before sending
+        # anything (see ``refusal``); crosses to it the same way.
+        self._refusal: RoutingRefusal | None = None
 
     # -- public surface ------------------------------------------------------
 
@@ -492,6 +542,18 @@ class StreamSession:
         failed-request alert leaves the 503 out.
         """
         return self._model_queued
+
+    @property
+    def refusal(self) -> RoutingRefusal | None:
+        """How to answer this stream's failure, when routing refused the request.
+
+        Set when no route could be dispatched to (``routing_refusal``): its media
+        no enabled route accepts, or none can take it right now. Read by the
+        callers that turn a failure before the commit into the response's
+        status, so the client gets the refusal's own body and ``Retry-After``
+        rather than the generic envelope an error frame becomes. None otherwise.
+        """
+        return self._refusal
 
     @property
     def served_route(self) -> dict[str, Any]:
@@ -628,7 +690,7 @@ class StreamSession:
 
                     chunk = item
                     self._chunk_count += 1
-                    self._capture_provider_from_ctx_once()
+                    self._adopt_provider_from_ctx()
 
                     if self._chunk_count <= 10 or self._chunk_count % 10 == 0:
                         logger.debug(
@@ -680,6 +742,7 @@ class StreamSession:
                                 ):
                                     merged_adapter_routing.pop("pricing", None)
                                 self._adapter_routing = merged_adapter_routing
+                                self._upstream_named = True
                                 self._routing = merge_adapter_routing(
                                     self._routing, result.routing_info
                                 )
@@ -789,47 +852,83 @@ class StreamSession:
 
             await self._finalize_success()
         except Exception as exc:
-            # exc_info, not just the scrubbed user message: a router-internal
-            # crash (as opposed to a relayed upstream error) leaves no other
-            # trace anywhere. The IndexError behind #1361 ran for 18 days with
-            # nothing in the logs but "Internal server error" -- no type, no
-            # frame, nothing to grep for.
-            # The ``extra`` is load-bearing, not decoration: ``StreamFailureRateRule``
-            # (serving/observability/alert_rules.py) selects on ``event`` and scopes
-            # its window by ``model``. Matching a structured attribute rather than a
-            # substring of this message is what keeps the alert engine -- whose
-            # handler sits on the root logger and therefore sees its own output --
-            # from ever triggering the rule on a record it emitted itself. Removing
-            # or renaming these fields silently disables that alert; the message
-            # text stays as it is because operators grep for it.
-            logger.error(
-                f"Stream failed for model={self._model} request_id={self._request_id}",
-                exc_info=True,
-                extra={
-                    "event": "stream_failed",
-                    "model": self._model,
-                    # Class name only. The exception *message* can quote relayed
-                    # upstream text, which can echo the caller's own content, and
-                    # this field is rendered on an alert card.
-                    "error_type": type(exc).__name__,
-                },
+            self._refusal = routing_refusal(
+                exc, model=self._response_model or self._model, request_id=self._request_id
             )
+            exc_status_code = (
+                self._refusal.status
+                if self._refusal is not None
+                else _extract_exception_status_code(exc)
+            )
+            # A routing refusal names its own status: 400 for media no enabled
+            # route takes, 503 when one exists but cannot take it now.
+            callers_fault = _is_caller_error(exc_status_code)
+            if callers_fault:
+                # The request's own fault, answered with the 4xx it earned: a
+                # routing refusal (#2076: media no enabled route takes) or an
+                # upstream that refused the request itself (context length, an
+                # effort level, a media URL). Nothing failed, so no traceback and
+                # no ``stream_failed`` event: ``StreamFailureRateRule`` counts
+                # streams that failed on their own, and a client looping on a bad
+                # request would otherwise page about a healthy model (#2107).
+                logger.info(
+                    f"Stream refused for model={self._model} request_id={self._request_id}: "
+                    f"{type(exc).__name__}, status {exc_status_code}",
+                    extra={
+                        "event": "stream_refused",
+                        "model": self._model,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            else:
+                # exc_info, not just the scrubbed user message: a router-internal
+                # crash (as opposed to a relayed upstream error) leaves no other
+                # trace anywhere. The IndexError behind #1361 ran for 18 days with
+                # nothing in the logs but "Internal server error" -- no type, no
+                # frame, nothing to grep for.
+                # The ``extra`` is load-bearing, not decoration: ``StreamFailureRateRule``
+                # (serving/observability/alert_rules.py) selects on ``event`` and scopes
+                # its window by ``model``. Matching a structured attribute rather than a
+                # substring of this message is what keeps the alert engine -- whose
+                # handler sits on the root logger and therefore sees its own output --
+                # from ever triggering the rule on a record it emitted itself. Removing
+                # or renaming these fields silently disables that alert; the message
+                # text stays as it is because operators grep for it.
+                logger.error(
+                    f"Stream failed for model={self._model} request_id={self._request_id}",
+                    exc_info=True,
+                    extra={
+                        "event": "stream_failed",
+                        "model": self._model,
+                        # Class name only. The exception *message* can quote relayed
+                        # upstream text, which can echo the caller's own content, and
+                        # this field is rendered on an alert card.
+                        "error_type": type(exc).__name__,
+                    },
+                )
             await self._finalize_failure(exc)
-            exc_status_code = _extract_exception_status_code(exc)
-            user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
-            error_chunk = {
-                "error": {
-                    "message": user_msg,
-                    "type": "server_error",
-                    "code": exc_status_code,
+            if self._refusal is not None:
+                # Nothing was sent: say why in the client's terms, naming no
+                # endpoint, rather than as an internal error.
+                error_chunk = self._refusal.stream_frame()
+            else:
+                user_msg = scrub_error_for_user(exc, self._request_id, exc_status_code)
+                error_chunk = {
+                    "error": {
+                        "message": user_msg,
+                        "type": "server_error",
+                        "code": exc_status_code,
+                    }
                 }
-            }
             error_msg = f"data: {json.dumps(error_chunk)}\n\n"
             # Before the commit this is the stream's first item, and no role chunk
             # precedes it: the SSE handler turns it into the HTTP status in
             # ``code`` (``completions.py``). After the commit it is the in-band
             # report it has always been.
-            logger.error(f"Yielding error chunk: {error_msg}")
+            if callers_fault:
+                logger.info(f"Yielding error chunk: {error_msg}")
+            else:
+                logger.error(f"Yielding error chunk: {error_msg}")
             yield error_msg
         except (asyncio.CancelledError, GeneratorExit):
             # Both a TimeoutMiddleware deadline (cancels the response task via
@@ -880,19 +979,22 @@ class StreamSession:
 
     # -- internal: per-chunk handlers ---------------------------------------
 
-    def _capture_provider_from_ctx_once(self) -> None:
-        """Lift provider from request context on first chunk (fallback path).
+    def _adopt_provider_from_ctx(self) -> None:
+        """Take the provider from the request context until a ``_routing`` block names one.
 
-        When the adapter never emits a ``_routing`` block, the provider is
-        still discoverable via the request-context contextvar populated by
-        the routing layer.
+        Every router announces each attempt in a ``_routing`` block, ahead of
+        the adapter's own chunks, so this serves only a stream driven without
+        one whose caller put the provider in the request context. It goes into
+        ``_routing``, where a block that names a provider overrides it.
         """
-        if self._provider_from_ctx is not None:
+        if self._upstream_named:
             return
-        ctx = req_ctx.get()
-        if ctx and "provider" in ctx:
-            self._provider_from_ctx = ctx["provider"]
-            logger.debug(f"Extracted provider from context: {self._provider_from_ctx}")
+        provider = req_ctx.get().get(req_ctx.PROVIDER)
+        if not provider or provider == req_ctx.ROUTER_PROVIDER_SENTINEL:
+            return
+        self._routing = dataclasses.replace(self._routing, provider=provider)
+        self._upstream_named = True
+        logger.debug(f"Extracted provider from context: {provider}")
 
     def _record_ttft_from_delta(self, chunk_json: dict[str, Any]) -> None:
         """Record TTFT on the first delta carrying any meaningful field."""
@@ -1020,14 +1122,14 @@ class StreamSession:
         the routing then, in the usage block :meth:`_build_response_for_db`
         builds. So this quotes exactly that, now: the same amount, unless the
         upstream reports usage again later. None when nothing would be charged
-        yet (no attempt has surfaced its routing) or the price is unknown.
+        yet (no upstream took the stream) or the price is unknown.
 
         Never raises: a quote that fails is left out of the chunk, which must
         not turn the stream into a failure.
         """
         try:
             usage = self._usage_for_db()
-            if not self._adapter_routing or usage is None:
+            if not self._upstream_named or usage is None:
                 return None
             return self._cost_tracker.quote(routing=self._routing, usage=usage)
         except Exception:
@@ -1104,9 +1206,10 @@ class StreamSession:
 
         provider = "router"
         pricing: dict[str, str] | None = None
-        if self._adapter_routing:
+        if self._upstream_named:
             provider = self._routing.provider or "router"
             pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
+        if self._adapter_routing:
             # Strip upstream_cost_usd from metadata JSONB; the dedicated column
             # api_logs.upstream_cost_usd is the canonical store. Avoids leaking the
             # internal cost into any future admin route that returns raw metadata.
@@ -1116,12 +1219,6 @@ class StreamSession:
             self._metadata.update(
                 {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
             )
-        elif self._provider_from_ctx:
-            provider = self._provider_from_ctx
-            pricing = self._pricing_lookup.raw_dict_for_routing(
-                dataclasses.replace(self._routing, provider=provider)
-            )
-            logger.debug(f"Using provider from context for DB logging: {provider}")
 
         # Increment daily cost counter for billed requests via the
         # CostTracker (same fire-and-forget semantics as before; populates
@@ -1131,7 +1228,7 @@ class StreamSession:
         # affect log noise but never cost/quota (mirrors embeddings.py).
         # The usage chunk already told the client this charge
         # (``_quoted_charge``): the same usage, on the same routing.
-        if self._adapter_routing:
+        if self._upstream_named:
             self._routing = await self._cost_tracker.schedule_increment(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
@@ -1146,6 +1243,7 @@ class StreamSession:
                 {
                     "request_id": self._request_id,
                     "model_id": self._model,
+                    "served_model_id": self._served_model_id,
                     "provider": provider,
                     "prompt": self._messages,
                     "response": response_for_db,
@@ -1233,11 +1331,11 @@ class StreamSession:
         # req_ctx push scope has already been reset here, so a genuine upstream
         # failure would otherwise be misattributed to the "router" sentinel and
         # hidden from the provider-performance aggregations. When the exception
-        # carried no routing block, fall back to the provider captured mid-stream
-        # (before the scope was reset), mirroring _finalize_success.
+        # carried no routing block, fall back to the provider the stream itself
+        # named, as _finalize_success and _finalize_cancelled log it.
         provider_for_error = _provider_for_error(exc_routing)
         if provider_for_error == "router":
-            provider_for_error = self._provider_from_ctx or self._routing.provider or "router"
+            provider_for_error = self._routing.provider or "router"
         # Expose the label as well as logging it as a value below: the buffered
         # caller, and the SSE handler for a failure before the commit, relay this
         # failure's status to the client and need the attribution in req_ctx,
@@ -1263,6 +1361,7 @@ class StreamSession:
                 {
                     "request_id": self._request_id,
                     "model_id": self._model,
+                    "served_model_id": self._served_model_id,
                     "provider": provider_for_error,
                     "prompt": self._messages,
                     "response": None,
@@ -1283,49 +1382,113 @@ class StreamSession:
     def _cancelled_usage(self) -> tuple[dict[str, Any], bool]:
         """Return ``(usage, estimated)`` for a stream cut off before its end.
 
-        Usage the upstream already reported is used as reported. Without it
-        the counts are estimated, as ``/v1/messages`` estimates them for the
-        same case (``_resolve_stream_usage``): the prompt from the request
-        (messages, plus the tool definitions sent with them), the output from
-        what the stream produced before it stopped (content, reasoning and
-        tool calls). Both use the bounded estimators, so the cost stays a few
-        milliseconds whatever the size of the conversation.
+        A usage chunk the upstream sent is used as reported. The counts an
+        adapter read mid-stream and reported to the dispatch record
+        (``dispatch_watch.report_usage``: Gemini's usage metadata) are the
+        upstream's too, but their completion count can trail what the stream
+        relayed, or be missing, so the completion is at least an estimate of the
+        relayed output (``token_utils.with_completion_at_least``; estimated when
+        that raised it). Without either the counts are estimated, as
+        ``/v1/messages`` estimates them for the same case
+        (``_resolve_stream_usage``): the prompt from the request (messages, plus
+        the tool definitions sent with them), the output from what the stream
+        produced before it stopped (content, reasoning, tool calls, and text a
+        processor withheld). Both use the bounded estimators, so the cost stays
+        a few milliseconds whatever the size of the conversation. When the
+        stream's reasoning was hidden, the output is at least the floor the
+        dispatch record sets for it (:meth:`_hidden_reasoning_floor`), recorded
+        in ``_output_floor`` when it is what the output is billed at. A floor
+        that fails is logged and left out: the stream is still billed its
+        estimate, never nothing.
         """
         if self._usage_data:
             normalized = normalize_usage(self._usage_data)
             return (normalized if normalized is not None else dict(self._usage_data)), False
+        reported = self._dispatch.reported_usage
+        if reported:
+            normalized = normalize_usage(reported)
+            usage = normalized if normalized is not None else dict(reported)
+            # Reasoning text is the reported reasoning count's, when there is one.
+            relayed = self._relayed_output_tokens(reasoning=not usage.get("reasoning_tokens"))
+            return with_completion_at_least(usage, relayed)
         tool_texts: tuple[str, ...] = ()
         tools = self._params.get("tools")
         if isinstance(tools, list) and tools:
             with suppress(TypeError, ValueError):
                 tool_texts = (json.dumps(tools),)
         prompt_tokens = estimate_prompt_tokens_bounded(self._messages, extra_texts=tool_texts)
-        output_texts = [self._final_text, self._final_reasoning]
-        for tool_call in self._tool_calls.to_list():
-            function = tool_call.get("function") or {}
-            output_texts.append(function.get("name") or "")
-            output_texts.append(function.get("arguments") or "")
-        completion_tokens = estimate_texts_tokens_bounded(
-            output_texts, max_chars=INLINE_ESTIMATE_MAX_CHARS
-        )
+        relayed = self._relayed_output_tokens()
+        try:
+            floor = self._hidden_reasoning_floor()
+        except Exception:
+            # Billed without the floor rather than not at all, as /v1/messages is.
+            logger.warning(
+                f"Hidden-reasoning floor failed, billed without it: model={self._model}, "
+                f"request_id={self._request_id}",
+                exc_info=True,
+            )
+            floor = NO_FLOOR
+        if floor.tokens and floor.tokens >= relayed:
+            # The floor is what the output is billed at.
+            self._output_floor = floor
+        completion_tokens = max(relayed, floor.tokens)
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens,
         }, True
 
+    def _relayed_output_tokens(self, *, reasoning: bool = True) -> int:
+        """Estimate the output the stream produced: content, tool calls and, optionally, reasoning.
+
+        Reasoning is the reasoning text relayed and the text a processor kept
+        from the client (``DispatchRecord.withheld_output``, a stripped
+        ``<think>`` block), which the upstream counts as reasoning too.
+        """
+        output_texts = [self._final_text]
+        if reasoning:
+            output_texts.append(self._final_reasoning)
+            output_texts.append(self._dispatch.withheld_output)
+        for tool_call in self._tool_calls.to_list():
+            function = tool_call.get("function") or {}
+            output_texts.append(function.get("name") or "")
+            output_texts.append(function.get("arguments") or "")
+        return estimate_texts_tokens_bounded(output_texts, max_chars=INLINE_ESTIMATE_MAX_CHARS)
+
+    def _hidden_reasoning_floor(self) -> OutputFloor:
+        """The least output a cut-off stream is billed when it reasoned out of sight.
+
+        An adapter reports reasoning its stream does not show, with the most
+        output the request it sent lets the upstream generate: Claude's
+        thinking, which the chat format drops, or an answer with no reasoning
+        text before it from a route asked to reason, or that reasons unasked
+        (``hides_reasoning``). The upstream bills those tokens as output and
+        counts them only in the usage at the end, so the relayed text says
+        nothing of them. Once the stream relayed part of the answer, it is
+        billed at least what the relayed attempt can have generated
+        (``DispatchRecord.output_floor``): the ``max_tokens`` the adapter sent
+        -- the client's, clamped to the route's ``max_output_length`` -- or that
+        limit when it sent none, or, when less, the seconds since it was sent
+        times ``HIDDEN_REASONING_TOKENS_PER_SECOND``. Never a field of the
+        client's body that no upstream saw. :data:`NO_FLOOR` for any other
+        stream, which keeps its estimate.
+        """
+        if not (self._final_text or self._final_reasoning or self._tool_calls):
+            return NO_FLOOR
+        return self._dispatch.output_floor(hidden_reasoning_rate())
+
     def _bill_cancelled(self) -> tuple[dict[str, Any] | None, bool]:
         """Charge a cut-off stream for what it used; return ``(usage, estimated)``.
 
         Billed only once the router chose the endpoint and began the attempt
-        -- the same condition the success path bills on (``_adapter_routing``,
-        which carries the price) -- and only while that attempt has left the
-        gateway (``DispatchRecord.sent``). Before that the client was waiting
-        on the gateway (a remote image, an outbound slot, a local engine's
-        queue) and no upstream was asked for anything. Never raises: billing
-        must not cost the request its log row.
+        -- the same condition the success path bills on (``_upstream_named``) --
+        and only while that attempt has left the gateway
+        (``DispatchRecord.sent``). Before that the client was waiting on the
+        gateway (a remote image, an outbound slot, a local engine's queue) and
+        no upstream was asked for anything. Never raises: billing must not cost
+        the request its log row.
         """
-        if not self._adapter_routing or not self._dispatch.sent:
+        if not self._upstream_named or not self._dispatch.sent:
             return None, False
         try:
             usage, estimated = self._cancelled_usage()
@@ -1355,7 +1518,11 @@ class StreamSession:
         - bills what the upstream already did: the usage it reported, or else
           an estimate of the prompt and of the output produced so far
           (``metadata.usage_estimated`` marks the estimate), as the success
-          path and ``/v1/messages`` bill it. A stream the client closes early
+          path and ``/v1/messages`` bill it; after reasoning the stream did not
+          show, at least what the upstream can have generated, by the output
+          cap the request was sent with and the time it ran
+          (``metadata.usage_output_floor``, with the bound that set it in
+          ``metadata.usage_output_floor_bound``). A stream the client closes early
           is otherwise free, and its quota never moves. A gateway timeout is
           billed the same way: ``/v1/messages`` cannot tell the two apart and
           bills both, and in both the upstream did the work. (A mid-stream
@@ -1396,22 +1563,26 @@ class StreamSession:
         if not self._log_store or self._suppress_synthetic_logging:
             return
 
-        provider = self._provider_from_ctx or self._routing.provider or "router"
+        # The provider that was billed: after a fallback, the one that took over.
+        provider = self._routing.provider or "router"
         metadata_for_log: dict[str, Any] = dict(self._metadata)
         pricing: dict[str, str] | None = None
+        # The price billed above, so the row's cost_usd matches the charge.
+        if billed_usage is not None:
+            pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         if self._adapter_routing:
             metadata_for_log.update(
                 json_safe(
                     {k: v for k, v in self._adapter_routing.items() if k != "upstream_cost_usd"}
                 )
             )
-            # The price billed above, so the row's cost_usd matches the charge.
-            if billed_usage is not None:
-                pricing = self._pricing_lookup.raw_dict_for_routing(self._routing)
         metadata_for_log["terminal_state"] = terminal_state
         self._ttft.annotate(metadata_for_log)
         if usage_estimated:
             metadata_for_log["usage_estimated"] = True
+            if self._output_floor.tokens:
+                metadata_for_log["usage_output_floor"] = self._output_floor.tokens
+                metadata_for_log["usage_output_floor_bound"] = self._output_floor.bound
 
         response_for_db = self._build_response_for_db()
         usage_for_log = billed_usage
@@ -1424,6 +1595,7 @@ class StreamSession:
             {
                 "request_id": self._request_id,
                 "model_id": self._model,
+                "served_model_id": self._served_model_id,
                 "provider": provider,
                 "prompt": self._messages,
                 "response": response_for_db,

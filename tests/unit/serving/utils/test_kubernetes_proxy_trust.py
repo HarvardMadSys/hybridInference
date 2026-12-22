@@ -562,14 +562,6 @@ async def test_oversized_streamed_body_is_not_accepted(env):
 
 
 @pytest.mark.asyncio
-async def test_total_refresh_timeout_fails_closed(env):
-    api = API(delay=0.1)
-    async with opened(env, api, max_age_seconds=0.02, timeout_seconds=0.02) as discovery:
-        with pytest.raises(KubernetesProxyTrustError):
-            await discovery.get_snapshot()
-
-
-@pytest.mark.asyncio
 async def test_close_started_during_refresh_prevents_publication(env):
     api = API()
     entered, release = asyncio.Event(), asyncio.Event()

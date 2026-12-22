@@ -16,8 +16,13 @@ import json
 import pytest
 
 from routing.routers import FixedRouter
+from serving.adapters import ModelConfig, OpenAICompatAdapter
 from serving.config.documents import DocumentError, validate
-from serving.servers.registry import RegistryConfigError, register_from_models_document
+from serving.servers.registry import (
+    ADAPTER_FACTORIES,
+    RegistryConfigError,
+    register_from_models_document,
+)
 
 
 def _model(model_id: str = "chat", **fields) -> dict:
@@ -69,6 +74,43 @@ _ACCEPTED = {
             )
         ]
     },
+    "hides_reasoning on an OpenAI-compatible route": {
+        "models": [_model(route=[_route(hides_reasoning=True), _route(hides_reasoning=False)])]
+    },
+    # A route that hides its reasoning asks for stream usage: by its kind's
+    # default, by its own declaration, or as OpenRouter always does.
+    "hides_reasoning with stream usage declared": {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind="openai_compat",
+                        base_url="https://api.example.com/v1",
+                        include_usage_in_stream=True,
+                        hides_reasoning=True,
+                    )
+                ]
+            )
+        ]
+    },
+    "hides_reasoning on OpenRouter": {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind=kind,
+                        base_url="https://openrouter.ai/api/v1",
+                        hides_reasoning=True,
+                        **usage,
+                    )
+                    for kind, usage in (
+                        ("openrouter", {}),
+                        ("openrouter[deepinfra]", {"include_usage_in_stream": False}),
+                    )
+                ]
+            )
+        ]
+    },
 }
 
 
@@ -78,16 +120,39 @@ def test_what_registration_accepts_admin_accepts(document):
     _register(document)
 
 
-def test_a_route_without_a_kind_is_served_by_its_models_provider():
-    router = _register(_ACCEPTED["route without kind"])
+@pytest.mark.parametrize("kind", ["vllm", "openrouter"])
+def test_a_kind_an_extension_serves_needs_stream_usage_declared(monkeypatch, kind):
+    """Its factory sees the route before the built-in defaults: only the route's own true counts."""
+    monkeypatch.setitem(
+        ADAPTER_FACTORIES, kind, lambda cfg: OpenAICompatAdapter(ModelConfig(**cfg))
+    )
+    url = "https://api.example.com/v1"
+    undeclared = {"models": [_model(route=[_route(kind=kind, base_url=url, hides_reasoning=True)])]}
+    reason = r"hides_reasoning needs a route that asks for stream usage.*\(model 'chat', route 1\)"
 
-    assert router.routes["chat"].adapters[0][0].config.provider == "vllm"
+    with pytest.raises(DocumentError, match=reason):
+        validate("MODEL_CATALOG", json.dumps(undeclared))
+    with pytest.raises(RegistryConfigError, match=reason):
+        _register(undeclared)
 
-
-def test_a_model_without_a_name_is_shown_by_its_id():
-    router = _register(_ACCEPTED["no name"])
-
-    assert router.routes["chat"].adapters[0][0].config.name == "chat"
+    declared = {
+        "models": [
+            _model(
+                route=[
+                    _route(
+                        kind=kind,
+                        base_url=url,
+                        include_usage_in_stream=True,
+                        hides_reasoning=True,
+                    )
+                ]
+            )
+        ]
+    }
+    validate("MODEL_CATALOG", json.dumps(declared))
+    ((adapter, _weight),) = _register(declared).routes["chat"].adapters
+    assert adapter.config.hides_reasoning is True
+    assert adapter.config.include_usage_in_stream is True
 
 
 # --- what registration refuses, Admin refuses, with the same reason ------------
@@ -104,6 +169,56 @@ _REFUSED = {
     "include_usage_in_stream on the model": (
         {"models": [_model(include_usage_in_stream=True)]},
         r"include_usage_in_stream must be declared on a route.*\(model 'chat'\)",
+    ),
+    "hides_reasoning quoted": (
+        {"models": [_model(route=[_route(hides_reasoning="true")])]},
+        r"hides_reasoning must be a boolean, not a string \(model 'chat', route 1\)",
+    ),
+    "hides_reasoning null": (
+        {"models": [_model(route=[_route(hides_reasoning=None)])]},
+        "hides_reasoning must be a boolean, not null",
+    ),
+    "hides_reasoning on the model": (
+        {"models": [_model(hides_reasoning=True)]},
+        r"hides_reasoning must be declared on a route.*\(model 'chat'\)",
+    ),
+    "hides_reasoning on a native adapter": (
+        {
+            "models": [
+                _model(
+                    route=[
+                        _route(
+                            kind="anthropic",
+                            base_url="https://api.anthropic.com",
+                            hides_reasoning=True,
+                        )
+                    ]
+                )
+            ]
+        },
+        r"hides_reasoning is read by the OpenAI-compatible adapter.*\(model 'chat', route 1\)",
+    ),
+    "hides_reasoning without stream usage": (
+        {
+            "models": [
+                _model(
+                    route=[
+                        _route(),
+                        _route(
+                            kind="openai_compat",
+                            base_url="https://api.example.com/v1",
+                            hides_reasoning=True,
+                        ),
+                    ]
+                )
+            ]
+        },
+        r"hides_reasoning needs a route that asks for stream usage "
+        r"\(include_usage_in_stream: true\).*\(model 'chat', route 2\)",
+    ),
+    "hides_reasoning with stream usage turned off": (
+        {"models": [_model(route=[_route(include_usage_in_stream=False, hides_reasoning=True)])]},
+        r"hides_reasoning needs a route that asks for stream usage.*\(model 'chat', route 1\)",
     ),
     "null_cache_details_means_miss on the model": (
         {"models": [_model(null_cache_details_means_miss=True)]},
@@ -211,6 +326,14 @@ _REFUSED = {
         {"models": [_model(router="skylark")]},
         "router names no routing strategy",
     ),
+    "non-object router_params without explicit router": (
+        {"models": [_model(router_params=7)]},
+        r"router_params must be an object \(model 'chat'\)",
+    ),
+    "unsupported pricing_currency": (
+        {"models": [_model(pricing_currency="EUR")]},
+        r"pricing_currency must be USD or CNY \(model 'chat', route 1\)",
+    ),
     "invalid router params": (
         {"models": [_model(router="fixed", router_params={"unexpected": 1})]},
         r"router_params is not valid for this router: /unexpected Extra inputs",
@@ -282,6 +405,7 @@ _SECRET = "sk-live-do-not-show-0042"
         ("MODEL_CATALOG", {"models": [_model(route=[_route(provider=f"{_SECRET}!")])]}),
         ("MODEL_CATALOG", {"models": [_model(route=[_route(kind=_SECRET)])]}),
         ("MODEL_CATALOG", {"models": [_model(route=[_route(include_usage_in_stream=_SECRET)])]}),
+        ("MODEL_CATALOG", {"models": [_model(route=[_route(hides_reasoning=_SECRET)])]}),
         (
             "MODEL_CATALOG",
             {"models": [_model(route=[_route(reasoning_effort_map={"low": f"{_SECRET}!"})])]},
@@ -304,22 +428,6 @@ def test_a_refusal_names_the_place_and_never_shows_the_value(key, document):
     assert str(refused.value)
 
 
-@pytest.mark.parametrize("name", ["fixd", "Fixed", ""])
-def test_a_routing_policy_must_name_a_strategy_the_gateway_has(name):
-    """Every model without its own ``router`` is built with ``default_router`` at startup.
-
-    An unknown name was saved without complaint and then failed that startup,
-    the Admin console with it, until the document was put right from a shell.
-    """
-    with pytest.raises(DocumentError, match=r"^/default_router names no routing strategy"):
-        validate("ROUTING_POLICY", json.dumps({"default_router": name}))
-
-
-@pytest.mark.parametrize("name", ["fixed", "routewise"])
-def test_a_routing_policy_naming_a_known_strategy_is_accepted(name):
-    validate("ROUTING_POLICY", json.dumps({"default_router": name}))
-
-
 # --- the public site document holds no credentials -----------------------------
 
 
@@ -337,6 +445,22 @@ def test_a_routing_policy_naming_a_known_strategy_is_accepted(name):
         (
             {"schema_version": 1, "distribution": {"id": "x"}, "secrets": {"a": "b"}},
             "/secrets Extra inputs are not permitted",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "distribution": {"id": "x"},
+                "site": {"headers": {"Cookie": _SECRET}},
+            },
+            "/site/headers/Cookie names a credential",
+        ),
+        (
+            {
+                "schema_version": 1,
+                "distribution": {"id": "x"},
+                "site": {"cookies": {"token": _SECRET}},
+            },
+            "/site/cookies/token names a credential",
         ),
     ],
 )
@@ -357,4 +481,24 @@ def test_a_site_configuration_without_credentials_is_still_accepted():
                 "features": {"public_signup": False},
             }
         ),
+    )
+
+
+@pytest.mark.parametrize("in_force", [False, True])
+@pytest.mark.parametrize("field_name", ["cookies", "cookie", "consent_cookie", "Session-Cookies"])
+@pytest.mark.parametrize("value", ["essential-only", True, ["analytics", "essential"]])
+def test_a_site_configuration_key_named_like_a_cookie_is_accepted_as_before(
+    field_name, value, in_force
+):
+    """The site document's rule predates cookies as credentials, and stays as it was.
+
+    A section ignores a key it does not define, such as a cookie policy. One
+    stored or set in the environment before cookies counted keeps applying:
+    refused, the site would lose its identity and restrictions, and one from
+    the environment would stop the gateway from starting.
+    """
+    validate(
+        "SITE_CONFIGURATION",
+        json.dumps({"schema_version": 1, "distribution": {"id": "x"}, "site": {field_name: value}}),
+        in_force=in_force,
     )

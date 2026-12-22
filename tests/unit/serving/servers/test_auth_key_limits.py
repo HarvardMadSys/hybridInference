@@ -158,7 +158,8 @@ async def test_on_behalf_of_ignores_the_service_keys_limits(monkeypatch):
     assert KEY_ALLOWED_MODELS_KEY not in ctx
 
 
-async def test_on_behalf_of_a_suspended_account_falls_back_to_the_service_account(monkeypatch):
+async def test_on_behalf_of_a_suspended_account_is_refused(monkeypatch):
+    """Served neither as that account nor as the service account, whose role is not capped."""
     monkeypatch.setenv("RAG_API_KEY", KEY)
     store = _store(_row())
     store.get_user_by_id = AsyncMock(
@@ -172,9 +173,10 @@ async def test_on_behalf_of_a_suspended_account_falls_back_to_the_service_accoun
         }
     )
 
-    ctx = await _verify(store, x_on_behalf_of="end-user-1")
+    with pytest.raises(HTTPException) as refused:
+        await _verify(store, x_on_behalf_of="end-user-1")
 
-    assert ctx["user_id"] == "owner-1" and ctx["api_key_id"] == 21
+    assert refused.value.status_code == 403
 
 
 #: What only the merged lookup selects: ``get_auth_context_by_key_hash``, which a

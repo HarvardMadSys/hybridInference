@@ -40,14 +40,17 @@ vi.mock('@/lib/api/admin', async () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     })),
     updateModelVisibility: vi.fn(async () => ({
       model_id: 'gpt-4o-mini',
       baseline_required_role: 'free',
       override_required_role: 'internal',
       effective_required_role: 'internal',
+      reserved_for: [],
     })),
     listModelConcurrency: vi.fn(async () => ({
       models: [{ model_id: 'gpt-4o-mini', exempt: false }],
@@ -61,13 +64,7 @@ vi.mock('react-hot-toast', () => ({
 }));
 
 import toast from 'react-hot-toast';
-import {
-  getConfig,
-  getLiveConfigStatus,
-  patchConfig,
-  restartBackend,
-  waitForBackendRestart,
-} from '@/lib/api/config';
+import { getConfig, getLiveConfigStatus, patchConfig } from '@/lib/api/config';
 import { updateModelConcurrency, updateModelVisibility } from '@/lib/api/admin';
 
 import { ModelsTab } from '../ModelsTab';
@@ -97,6 +94,15 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -122,6 +128,7 @@ function config(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
         description: 'Model catalog as JSON.',
         one_time: true,
         restart_required: true,
+        apply_mode: 'restart',
         security_relevant: true,
         document: true,
       }),
@@ -146,6 +153,8 @@ function config(overrides: Partial<ConfigResponse> = {}): ConfigResponse {
     pending_restart: [],
     restart_supported: true,
     source_version: v(1),
+    saved_version: null,
+    groups: [],
     ...overrides,
   };
 }
@@ -201,13 +210,19 @@ describe('Admin → Routing → Models', () => {
     expect(sectionTitles()).toEqual([
       'Model catalog',
       'Model Visibility',
+      'Reserved Models',
       'Model Concurrency Limit',
     ]);
     // The catalog, a card per model with its fields laid out as a form.
     const catalog = within(screen.getByRole('group', { name: 'MODEL_CATALOG' }));
     expect(catalog.getByRole('textbox', { name: /Model id/ })).toHaveValue('gpt-4o-mini');
     expect(catalog.getByRole('textbox', { name: 'Display name' })).toHaveValue('GPT-4o mini');
-    expect(catalog.getByRole('textbox', { name: 'Context length' })).toHaveValue('128000');
+    // What its routes accept is edited on Routes, which each card links to.
+    expect(catalog.queryByRole('textbox', { name: 'Context length' })).not.toBeInTheDocument();
+    expect(catalog.getByRole('link', { name: 'Open gpt-4o-mini on Routes' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/routing?model=gpt-4o-mini',
+    );
     // Settings' categories, and its list of missing settings, stay on Settings.
     expect(screen.queryByLabelText('SITE_BRANDING')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('SMTP_HOST')).not.toBeInTheDocument();
@@ -218,16 +233,6 @@ describe('Admin → Routing → Models', () => {
       'href',
       '/dashboard/admin/routing',
     );
-  });
-
-  it('says beside the catalog how live route edits stand', async () => {
-    await renderModels();
-
-    const catalog = await screen.findByRole('region', { name: 'Model catalog' });
-    expect(
-      await within(catalog).findByText(/^Route edits apply across registered backend processes\./),
-    ).toBeInTheDocument();
-    expect(getLiveConfigStatus).toHaveBeenCalled();
   });
 
   it('saves the catalog only after the administrator confirms with a password', async () => {
@@ -242,9 +247,9 @@ describe('Admin → Routing → Models', () => {
         models: [
           {
             id: 'gpt-4o-mini',
-            name: 'GPT-4o mini',
+            name: 'GPT-4o mini (fast)',
             provider: 'openai_compat',
-            context_length: 64000,
+            context_length: 128000,
           },
         ],
       },
@@ -252,8 +257,8 @@ describe('Admin → Routing → Models', () => {
       2,
     );
 
-    fireEvent.change(within(catalog).getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '64000' },
+    fireEvent.change(within(catalog).getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini (fast)' },
     });
     fireEvent.click(within(catalog).getByRole('button', { name: 'Save changes to Model catalog' }));
     const dialog = await screen.findByRole('dialog', {
@@ -275,26 +280,6 @@ describe('Admin → Routing → Models', () => {
     expect(await screen.findByRole('region', { name: 'Restart pending' })).toHaveTextContent(
       'MODEL_CATALOG',
     );
-  });
-
-  it('restarts the backend for a saved catalog, then loads this tab afresh', async () => {
-    vi.mocked(getConfig).mockResolvedValue(config({ pending_restart: ['MODEL_CATALOG'] }));
-    vi.mocked(restartBackend).mockResolvedValue({ restarting: true, instance: 'old-process' });
-    vi.mocked(waitForBackendRestart).mockResolvedValue('restarted');
-    await renderModels();
-
-    const notice = await screen.findByRole('region', { name: 'Restart pending' });
-    fireEvent.click(within(notice).getByRole('button', { name: 'Restart backend' }));
-    fireEvent.click(
-      within(screen.getByRole('dialog', { name: 'Restart the backend?' })).getByRole('button', {
-        name: 'Restart backend',
-      }),
-    );
-
-    await waitFor(() =>
-      expect(navigateToMock).toHaveBeenCalledWith('/dashboard/admin/routing/models'),
-    );
-    expect(restartBackend).toHaveBeenCalledTimes(1);
   });
 
   it("saves a model's visibility override and says so", async () => {
@@ -337,14 +322,18 @@ describe('Admin → Routing → Models', () => {
     );
   });
 
-  it('keeps the overrides when the backend has no configuration API', async () => {
-    vi.mocked(getConfig).mockRejectedValue(new APIError('HTTP_404', 'Not Found', 404));
+  it('keeps the overrides when the configuration cannot be read', async () => {
+    vi.mocked(getConfig).mockRejectedValue(
+      new APIError('HTTP_500', 'Configuration unavailable', 500),
+    );
     await renderModels();
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'does not support database-backed configuration',
-    );
-    expect(sectionTitles()).toEqual(['Model Visibility', 'Model Concurrency Limit']);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Configuration unavailable');
+    expect(sectionTitles()).toEqual([
+      'Model Visibility',
+      'Reserved Models',
+      'Model Concurrency Limit',
+    ]);
   });
 
   it('asks before leaving with an unsaved change, in the catalog or an override', async () => {
@@ -357,8 +346,8 @@ describe('Admin → Routing → Models', () => {
     fireEvent.click(routing);
     expect(confirm).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '64000' },
+    fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini (fast)' },
     });
     expect(fireEvent.click(routing)).toBe(false);
     expect(confirm).toHaveBeenCalledWith(LEAVE_MESSAGE);
@@ -369,8 +358,8 @@ describe('Admin → Routing → Models', () => {
     keys.remove();
 
     // Back to the saved value, then an override left unsaved.
-    fireEvent.change(screen.getByRole('textbox', { name: 'Context length' }), {
-      target: { value: '128000' },
+    fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), {
+      target: { value: 'GPT-4o mini' },
     });
     confirm.mockClear();
     fireEvent.click(routing);
@@ -381,22 +370,24 @@ describe('Admin → Routing → Models', () => {
     confirm.mockRestore();
   });
 
-  it('points to Settings when the backend keeps the catalog with the other documents', async () => {
-    const old = config();
-    vi.mocked(getConfig).mockResolvedValue({
-      ...old,
-      categories: old.categories.filter((category) => category.id !== 'models'),
-      entries: old.entries.map((item) =>
-        item.key === 'MODEL_CATALOG' ? { ...item, category: 'application' } : item,
-      ),
+  it('shows the gateway default router from ROUTING_POLICY for catalog models that omit router', async () => {
+    const base = config();
+    vi.mocked(getConfig).mockResolvedValueOnce({
+      ...base,
+      entries: [
+        ...base.entries,
+        entry({
+          key: 'ROUTING_POLICY',
+          category: 'application',
+          type: 'text',
+          value: JSON.stringify({ default_router: 'routewise' }),
+          document: true,
+        }),
+      ],
     });
     await renderModels();
 
-    expect(await screen.findByText(/This backend lists the model catalog/)).toBeInTheDocument();
-    // The link lands on the documents, opening the Advanced they sit under.
-    expect(
-      screen.getByRole('link', { name: 'Settings → General → Advanced settings' }),
-    ).toHaveAttribute('href', '/dashboard/admin/settings?tab=general#config-application');
-    expect(screen.queryByRole('region', { name: 'Model catalog' })).not.toBeInTheDocument();
+    const catalog = within(screen.getByRole('group', { name: 'MODEL_CATALOG' }));
+    expect(catalog.getByLabelText('Router')).toHaveTextContent('Gateway default (routewise)');
   });
 });

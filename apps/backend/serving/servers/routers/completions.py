@@ -18,8 +18,15 @@ from routing.endpoint_health import http_status_of
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route
 from routing.prefill_load import conversation_fingerprint
 from routing.protocols import RoutingRequestOptions
-from routing.routers import AllCircuitsOpenError, ProviderPinError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    ProviderPinError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+    adapter_in_endpoint_scope,
+)
 from routing.telemetry import is_uncharged_failure
+from serving.adapters.base import logprob_token_ids_refusal
 from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.auto_mode import (
@@ -55,7 +62,7 @@ from serving.schemas import (
     required_modalities as _required_modalities,
 )
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_cost_tracker,
@@ -66,6 +73,7 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import take_json_body
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.completions_stream import StreamSession, ToolCallAccumulator
 from serving.servers.routers.routing_info import (
@@ -75,6 +83,7 @@ from serving.servers.routers.routing_info import (
     build_initial_routing_info,
     merge_adapter_routing,
 )
+from serving.servers.routers.routing_refusal import no_route_refusal, unsupported_modality_refusal
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.streaming_state import STREAMING_RESPONSE_SCOPE_STATE_KEY
 from serving.servers.surface_http import (
@@ -85,6 +94,7 @@ from serving.servers.surface_http import (
 )
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
+from serving.storage.bounded_log import served_chat_body
 from serving.storage.utils import billable_output_tokens, json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -553,6 +563,7 @@ def _finalize_cancelled_reply(
     start_time: float,
     services: ChatServices,
     log: bool,
+    served_model_id: str | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -640,6 +651,7 @@ def _finalize_cancelled_reply(
             {
                 "request_id": request_id,
                 "model_id": model,
+                "served_model_id": served_model_id,
                 "provider": billed_routing.provider or "router",
                 "prompt": messages,
                 "response": None,
@@ -813,6 +825,12 @@ class ChatStream:
             req_ctx.publish_upstream_provider(self.session.error_provider)
             if self.session.model_queued:
                 req_ctx.mark_model_queued()
+            refusal = self.session.refusal
+            if refusal is not None:
+                # Routing refused it: the frame carries the status and message,
+                # and the refusal what a frame cannot -- its error body and
+                # ``Retry-After``.
+                raise refusal.http_exception()
             status_code, message = pre_commit_error
             raise HTTPException(
                 status_code=status_code,
@@ -936,6 +954,11 @@ async def _render_chat_stream(
             req_ctx.publish_upstream_provider(stream.session.error_provider)
             if stream.session.model_queued:
                 req_ctx.mark_model_queued()
+            refusal = stream.session.refusal
+            if refusal is not None:
+                # As the SSE path answers it (ChatStream.prime): the refusal's
+                # body and ``Retry-After``, which the re-raised frame lacks.
+                raise refusal.http_exception() from None
             raise
         if stream.provider_header:
             http_response.headers["X-Provider"] = stream.provider_header
@@ -990,6 +1013,7 @@ async def _render_chat_stream(
         503: {"model": ErrorResponse, "description": "Service Unavailable"},
     },
 )
+@estimated_as("chat")
 async def chat_completions(
     request: Request,
     http_response: Response,
@@ -1015,10 +1039,12 @@ async def chat_completions(
     admitted (``serving.experiments.edge``).
     """
     try:
-        body = await request.json()
+        body = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(400, unreadable_body_detail(e)) from e
-    return await serve_chat_http(
+    serving = serve_chat_http(
         body,
         request,
         http_response,
@@ -1038,6 +1064,12 @@ async def chat_completions(
         ),
         runtime_settings=runtime_settings,
     )
+    # The body is the call's now, and the call lets it go once it has built
+    # what it serves the request from (execute_chat): this frame keeps none of
+    # it while the answer is awaited, which an upstream can take minutes to
+    # start.
+    del body
+    return await serving
 
 
 async def serve_chat_http(
@@ -1058,7 +1090,7 @@ async def serve_chat_http(
     own concurrency dependency: *concurrency_slot* is what it yielded, and
     *streams* what :func:`release_unstarted_chat_streams` yielded.
     """
-    outcome = await execute_chat(
+    executing = execute_chat(
         body,
         ExecutionContext(
             user_ctx=read_only(user_ctx),
@@ -1070,6 +1102,9 @@ async def serve_chat_http(
         services,
         ChatOptions.online(runtime_settings),
     )
+    # As in chat_completions: the call holds the body, and this frame does not.
+    del body
+    outcome = await executing
     if isinstance(outcome, ChatStream):
         streams.append(outcome)
     return await render_chat_http(outcome, request, http_response)
@@ -1167,9 +1202,8 @@ async def execute_chat(
     # gateway's own header, an agent's session header, or the session carried in
     # the request body (see serving/utils/session_identity.py). Coding agents
     # declare one but never under the canonical header, so reading that header
-    # alone logged the whole agent fleet as session_id = NULL -- and left it out
-    # of RouteWise's prefix-cache cost adjustment, which is gated on the
-    # ``session_id`` this puts in ``params`` below.
+    # alone logged the whole agent fleet as session_id = NULL and left
+    # ``session_id`` out of the routing ``params`` below.
     declared_session = session_identity(ctx.origin.headers, body)
     session_id = declared_session.session_id if declared_session is not None else None
     requested_stream = bool(payload.stream)
@@ -1346,7 +1380,12 @@ async def execute_chat(
     # The concurrency dependency saw the caller's virtual auto model before
     # selection. Move its full-lifetime load count to the concrete canonical
     # model now that dispatch has resolved it (nothing to move for a batch item).
-    ctx.admission.retarget(route_canonical_model_id(route, model))
+    route_model = route_canonical_model_id(route, model)
+    ctx.admission.retarget(route_model)
+    # ``api_logs.served_model_id``: the model behind an alias. A shadow goes
+    # where its experiment sends it, which only the experiment's runner knows,
+    # so its row leaves this unset.
+    served_model_id = route_model if ctx.shadow is None else None
 
     require_route_pricing(route)
 
@@ -1360,6 +1399,10 @@ async def execute_chat(
         params["top_k"] = payload.top_k
     if payload.min_p is not None:
         params["min_p"] = payload.min_p
+    # The one output limit, ``max_completion_tokens`` folded in by the schema.
+    # Without one, an OpenAI-compatible route that declared its limits sends its
+    # max_output_length where the prompt leaves room
+    # (OpenAICompatAdapter._apply_default_output_limit).
     if payload.max_tokens is not None:
         params["max_tokens"] = payload.max_tokens
     if payload.stop is not None:
@@ -1374,6 +1417,8 @@ async def execute_chat(
         params["logprobs"] = payload.logprobs
     if payload.top_logprobs is not None:
         params["top_logprobs"] = payload.top_logprobs
+    if payload.logprob_token_ids is not None:
+        params["logprob_token_ids"] = payload.logprob_token_ids
     if payload.reasoning_effort is not None:
         params["reasoning_effort"] = payload.reasoning_effort
     if payload.thinking is not None:
@@ -1479,6 +1524,7 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": "router",
                     "prompt": messages,
                     "response": None,
@@ -1547,6 +1593,51 @@ async def execute_chat(
             ) from BatchRoutesPaused(model)
         raise HTTPException(status_code=400, detail=batch_route_refusal(model))
 
+    # Pre-flight: refuse ``logprob_token_ids`` a route could drop, before routing
+    # and before a stream commits its 200. A route that does not take the field
+    # drops it and answers with ordinary logprobs, which a client cannot tell
+    # from the ones it asked for. No router narrows its candidates by the field,
+    # so every route that may serve the request must take it: the item's batch
+    # range for a batch item, and every route but the lab routes otherwise.
+    # Weight, circuit and admin state do not narrow it: they change by the
+    # minute, as for the batch range. An empty list asks for nothing, as the
+    # schema reads it, so dropping one loses nothing and it is not refused.
+    if payload.logprob_token_ids and route_config is not None:
+        logprob_refusal = logprob_token_ids_refusal(
+            model,
+            (
+                adapter
+                for adapter, _ in route_config.adapters
+                if (
+                    adapter_in_endpoint_scope(adapter, batch_scope)
+                    if ctx.batch is not None
+                    else not is_lab_route(adapter)
+                )
+            ),
+        )
+        if logprob_refusal is not None:
+            if log_store and not suppress_synthetic_logging:
+                completions_logger.schedule_log(
+                    request_id,
+                    {
+                        "request_id": request_id,
+                        "model_id": model,
+                        "served_model_id": served_model_id,
+                        "provider": "router",
+                        "prompt": messages,
+                        "response": None,
+                        "usage": None,
+                        "latency_ms": int((time.time() - start_time) * 1000),
+                        "status_code": 400,
+                        "error": logprob_refusal,
+                        "params": early_params,
+                        "metadata": metadata,
+                        "pricing": None,
+                        "request_payload": body,
+                    },
+                )
+            raise HTTPException(status_code=400, detail=logprob_refusal)
+
     # Per-model routing strategy via ModelRouterRegistry. Pinned requests still
     # bypass RouteWise, but both selected routers now share one execution call
     # contract below.
@@ -1569,9 +1660,17 @@ async def execute_chat(
         effective_stream = True
         params["stream"] = True
 
+    # The request is served from here, for minutes if it streams, and the body
+    # is read only for its log row: what the row keeps of it is built now and
+    # the decoded body let go (serving.storage.bounded_log.served_chat_body).
+    # The row is marked as cut, as it would have been.
+    body, unlogged = served_chat_body(body, messages=messages, tools=params.get("tools"))
+    if unlogged:
+        metadata["payload_truncated"] = True
+
     # Thread the external request id into params so the router correlates its
-    # routing metadata, prefix-cache stash, and observation under one id instead
-    # of generating a divergent internal id.
+    # routing metadata and observation under one id instead of generating a
+    # divergent internal id.
     params["request_id"] = request_id
     router_params = dict(params)
     if routing_options is not None:
@@ -1609,6 +1708,7 @@ async def execute_chat(
             timeout_fired_probe=ctx.timeout_probe,
             response_model=response_model,
             spend_check=spend_check_of(user_ctx),
+            served_model_id=served_model_id,
         )
 
         logger.debug(f"Creating StreamingResponse for model: {model}")
@@ -1653,6 +1753,7 @@ async def execute_chat(
         # policy (strict / passthrough), mirroring the streaming path contract.
         provider = "router"
         base_url = None
+        unfiltered_response = response if isinstance(response, dict) else None
         if isinstance(response, dict):
             sanitize_result = sanitize_response(response, serializer_mode)
             response = sanitize_result.response_json
@@ -1726,9 +1827,11 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": provider,
                     "prompt": messages,
                     "response": response,
+                    "unfiltered_response": unfiltered_response,
                     "usage": billed_usage,
                     "latency_ms": int((time.time() - start_time) * 1000),
                     "status_code": 200,
@@ -1802,8 +1905,7 @@ async def execute_chat(
                 success=True,
                 cached_tokens=cached_tokens,
                 # Pass the real response body so a warmup notice is classified
-                # TRANSIENT_NO_PROGRESS instead of PROGRESS; without it a
-                # text-bearing warmup still warms the prefix cache.
+                # TRANSIENT_NO_PROGRESS instead of PROGRESS.
                 response_body=response if isinstance(response, dict) else None,
             )
 
@@ -1843,6 +1945,7 @@ async def execute_chat(
                 start_time=start_time,
                 services=services,
                 log=bool(log_store) and not suppress_synthetic_logging,
+                served_model_id=served_model_id,
             )
         raise
 
@@ -1852,6 +1955,14 @@ async def execute_chat(
             detail=scrub_error_for_user(exc, request_id, 400),
         ) from exc
 
+    except UnsupportedInputModalityError as exc:
+        # No enabled route takes the request's media: a 400 the client must not
+        # retry. Caught here because it is a ValueError, which the generic
+        # handler below would answer 500.
+        raise unsupported_modality_refusal(
+            response_model or model, exc.modalities, request_id
+        ).http_exception() from exc
+
     except (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined) as exc:
         # An engine's admission process declined a request nothing else could
         # take -- one pinned to its route, say, which no router carries to the
@@ -1860,11 +1971,8 @@ async def execute_chat(
         # Full provider outage: every circuit breaker for this model is open.
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
-        # 500 server error.
-        raise HTTPException(
-            status_code=503,
-            detail=scrub_error_for_user(exc, request_id, 503),
-        ) from exc
+        # 500 server error, with a message that says so and ``Retry-After``.
+        raise no_route_refusal(response_model or model, request_id).http_exception() from exc
 
     except Exception as exc:
         # ``exc._routing`` is still a raw dict from the routing layer;
@@ -1932,6 +2040,7 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": provider_for_error,
                     "prompt": messages,
                     "response": None,

@@ -6,17 +6,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GeoAnalyticsResponse, GeoMetric } from '@/lib/api/admin';
 import { getGeoAnalytics } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { loadAtlas, type PreparedAtlas } from '@/lib/geo/atlas';
 import { DataDetailsDialog } from './DataDetailsDialog';
 import {
   atlasCountryName,
   GlobeCanvas,
-  prepareAtlas,
   type GlobeSelection,
   type GlobeViewRequest,
-  type PreparedAtlas,
 } from './GlobeCanvas';
 import {
   deriveGeoMetricModel,
+  formatCompactCount as formatCount,
+  geoMetricUnit as metricUnit,
   hourOriginSummary,
   landPoints,
   openingRotation,
@@ -47,16 +48,6 @@ const RANGE_OPTIONS: { value: GeoRangeDays; label: string }[] = [
   { value: 14, label: '14d' },
   { value: 30, label: '30d' },
 ];
-
-function formatCount(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}k`;
-  return Math.round(value).toLocaleString('en-US');
-}
-
-function metricUnit(metric: GeoMetric): string {
-  return metric === 'tout' ? 'output tokens' : 'requests';
-}
 
 function hourHeadline(timestamp: string | undefined): string {
   const date = new Date(timestamp ?? '');
@@ -131,12 +122,6 @@ function Segmented<Value extends string | number>({
       })}
     </div>
   );
-}
-
-async function loadAtlas(signal: AbortSignal): Promise<PreparedAtlas> {
-  const response = await fetch('/atlas/countries-110m.json', { signal });
-  if (!response.ok) throw new Error(`World atlas failed to load (HTTP ${response.status})`);
-  return prepareAtlas(await response.json());
 }
 
 function LoadingState() {

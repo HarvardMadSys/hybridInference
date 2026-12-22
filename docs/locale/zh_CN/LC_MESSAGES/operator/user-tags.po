@@ -1,0 +1,321 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/user-tags.md:1
+msgid "User tags and the `unattended` tag"
+msgstr "用户标签与 `unattended` 标签"
+
+#: ../operator/user-tags.md:3
+msgid ""
+"A user tag holds a group of accounts to extra limits: daily and monthly "
+"cost quotas, a model allowlist and a concurrent-request cap. Members are "
+"added by hand or by an automatic rule. Manage tags under **Users → User "
+"tags** in the admin console, or through the [admin API](#admin-api)."
+msgstr ""
+"用户标签让一组账户受到额外的限制：每日和每月费用额度、模型允许列表，以及并发请求上限。成员可以手动添加，也可以由自动规则添加。在管理控制台的 "
+"**Users → User tags** 下管理标签，或使用[管理 API](#admin-api)。"
+
+#: ../operator/user-tags.md:5
+msgid ""
+"The built-in `unattended` tag catches accounts active every hour for "
+"twelve hours, which is a script, cron job or forgotten agent, not a "
+"person. It has no limits until you set some."
+msgstr ""
+"内置的 `unattended` 标签会捕获连续十二个小时每小时都有活动的账户，这是脚本、cron 任务或被遗忘的 "
+"agent，而不是人。在你设置限制之前，它没有任何限制。"
+
+#: ../operator/user-tags.md:7
+msgid "How limits combine"
+msgstr "限制如何组合"
+
+#: ../operator/user-tags.md:9
+msgid ""
+"Each member is held to the strictest of its own limit and those of every "
+"tag it has:"
+msgstr "每个成员受其自身限制与所带每个标签限制中最严格者的约束："
+
+#: ../operator/user-tags.md
+msgid "Limit"
+msgstr "限制"
+
+#: ../operator/user-tags.md
+msgid "Combines as"
+msgstr "合并方式"
+
+#: ../operator/user-tags.md
+msgid "Daily cost quota"
+msgstr "每日费用配额"
+
+#: ../operator/user-tags.md
+msgid ""
+"Lowest of the account's and each tag's; an account with none counts as "
+"the 1000 USD default."
+msgstr "取账户自身与每个标签中的最低值；没有自身额度的账户按默认的 1000 USD 计算。"
+
+#: ../operator/user-tags.md
+msgid "Monthly cost quota"
+msgstr "每月费用配额"
+
+#: ../operator/user-tags.md
+msgid "Lowest of the account's (none means no limit) and each tag's."
+msgstr "取账户自身（没有即不限）与每个标签中的最低值。"
+
+#: ../operator/user-tags.md
+msgid "Concurrent requests"
+msgstr "并发请求"
+
+#: ../operator/user-tags.md
+msgid ""
+"Lowest of the account's cap (its override, else its role's) and each "
+"tag's, even for an unlimited role. Applies to each concurrency budget "
+"separately: ordinary requests, concurrency-exempt models and token "
+"counting."
+msgstr ""
+"取账户上限（其覆盖值，否则为其角色的值）与每个标签中的最低值，即使角色不限并发也如此。分别作用于每个并发预算：普通请求、免并发限制的模型和 "
+"token 计数。"
+
+#: ../operator/user-tags.md
+msgid "Models"
+msgstr "模型"
+
+#: ../operator/user-tags.md
+msgid ""
+"Only models on every tag's allowlist, on top of the usual role, model, "
+"key and project checks. No allowlist allows all; allowlists with nothing "
+"in common allow none."
+msgstr "只能使用每个标签允许列表中都有的模型，此外还要通过常规的角色、模型、密钥和项目检查。没有允许列表则允许所有模型；没有共同模型的允许列表一个都不允许。"
+
+#: ../operator/user-tags.md:18
+msgid ""
+"Tags only narrow, so they never conflict; to give a group more, raise the"
+" accounts' own limits."
+msgstr "标签只能收窄，因此不会冲突；要给一组账户更多额度，请提高这些账户自身的限制。"
+
+#: ../operator/user-tags.md:20
+msgid ""
+"The limits cover API keys, cloud-agent inference grants, requests made on"
+" a user's behalf (`X-On-Behalf-Of`) and the console playground; batch "
+"work obeys quotas and allowlists but uses the batch scheduler's per-role "
+"concurrency. `/v1/models` and console pickers hide disallowed models, and"
+" `GET /v1/key` shows the tag's concurrency cap. Changes apply within 30 "
+"seconds in every process."
+msgstr ""
+"这些限制适用于 API 密钥、云端 agent 的推理授权、代表用户发出的请求（`X-On-Behalf-Of`）以及控制台 "
+"Playground；批处理遵守额度和允许列表，但使用批处理调度器的按角色并发。`/v1/models` "
+"和控制台的选择器会隐藏不允许的模型，`GET /v1/key` 显示标签的并发上限。修改在 30 秒内在所有进程生效。"
+
+#: ../operator/user-tags.md:22
+msgid ""
+"Amounts are in the [ledger currency](accounting.md). A write states the "
+"currency it was read in and is refused (409) if the ledger currency has "
+"changed since. A quota in a currency the ledger has no rate for is "
+"enforced as 0 until re-entered; the console flags such a tag."
+msgstr ""
+"金额以[账本币种](accounting.md)计。写入时须注明读取时的币种；如果账本币种此后已改变，写入会被拒绝（409）。以账本没有汇率的币种保存的额度按"
+" 0 执行，直到重新输入；控制台会标出这样的标签。"
+
+#: ../operator/user-tags.md:24
+msgid "The automatic rule"
+msgstr "自动规则"
+
+#: ../operator/user-tags.md:26
+msgid ""
+"A rule has a window of *N* hours (1–168) and a threshold of *K* active "
+"hours (1–*N*); `unattended` defaults to 12 of 12. Every ten minutes a job"
+" tags each account with at least one `api_logs` row in at least *K* of "
+"the last *N* rolling hours. Rows written by batch jobs don't count, and "
+"service accounts never match (add the tag by hand to limit one). One "
+"replica runs it at a time, under a PostgreSQL advisory lock."
+msgstr ""
+"规则包含 *N* 小时的窗口（1–168）和 *K* 个活跃小时的阈值（1–*N*）；`unattended` 默认为 12 中的 "
+"12。每十分钟，一个任务为在最近 *N* 个滚动小时中至少有 *K* 小时有 `api_logs` "
+"行的每个账户加上标签。批处理任务写入的行不计入，服务账户永远不会匹配（要限制某个服务账户，请手动添加标签）。同一时间只有一个副本运行它，使用 "
+"PostgreSQL advisory lock。"
+
+#: ../operator/user-tags.md:28
+msgid ""
+"**Preview matches** shows whom an unsaved rule would catch (*1 of 6* "
+"catches anyone active in the last six hours); **Run rule now** runs it "
+"immediately."
+msgstr ""
+"**Preview matches** 显示未保存的规则会匹配哪些账户（*1 of 6* 会匹配最近六小时内任何活跃过的账户）；**Run "
+"rule now** 立即运行规则。"
+
+#: ../operator/user-tags.md:30
+msgid ""
+"The rule only adds members, never removes them: requests refused by the "
+"tag aren't logged, so removal would free the very accounts it stopped. "
+"Removing a ruled tag from an account keeps the membership as `dismissed`,"
+" with no limits, until the account's requests since then match again. The"
+" × on a struck-through tag forgets the dismissal; adding the tag by hand "
+"makes the membership manual."
+msgstr ""
+"规则只添加成员，从不移除：被标签拒绝的请求不会被记录，所以移除成员会恰恰放走被它拦下的账户。从账户上移除带规则的标签时，成员关系保留为 "
+"`dismissed`，不施加限制，直到该账户此后的请求再次匹配。带删除线的标签上的 × 会忘掉这次移除；手动添加标签会让成员关系变为手动。"
+
+#: ../operator/user-tags.md:32
+msgid "Admin API"
+msgstr "管理 API"
+
+#: ../operator/user-tags.md:34
+msgid ""
+"Endpoints need admin authentication (a console session or `ADMIN_TOKEN`);"
+" writes are audited as `user_tag.*`."
+msgstr "端点需要管理员认证（控制台会话或 `ADMIN_TOKEN`）；写入以 `user_tag.*` 记入审计。"
+
+#: ../operator/user-tags.md
+msgid "Method and path"
+msgstr "方法与路径"
+
+#: ../operator/user-tags.md
+msgid "What it does"
+msgstr "作用"
+
+#: ../operator/user-tags.md
+msgid "`GET /admin/user-tags`"
+msgstr "`GET /admin/user-tags`"
+
+#: ../operator/user-tags.md
+msgid "All tags with limits, rule and member counts, built-in first."
+msgstr "所有标签及其限制、规则和成员数，内置标签在前。"
+
+#: ../operator/user-tags.md
+msgid "`POST /admin/user-tags`"
+msgstr "`POST /admin/user-tags`"
+
+#: ../operator/user-tags.md
+msgid ""
+"Create a tag: `name` (lowercase letters, digits, `-` and `_`, starting "
+"with a letter or digit, at most 32), `description`, the limits and the "
+"rule."
+msgstr "创建标签：`name`（小写字母、数字、`-` 和 `_`，以字母或数字开头，最多 32 个字符）、`description`、各项限制和规则。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`PATCH /admin/user-tags/{name}`"
+msgstr "`PATCH /admin/user-tags/{name}`"
+
+#: ../operator/user-tags.md
+msgid "Change the fields sent; `null` clears a limit."
+msgstr "修改所发送的字段；`null` 清除一项限制。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`DELETE /admin/user-tags/{name}`"
+msgstr "`DELETE /admin/user-tags/{name}`"
+
+#: ../operator/user-tags.md
+msgid ""
+"Delete a tag and its memberships; the built-in tag returns 409 (turn its "
+"rule off instead)."
+msgstr "删除标签及其成员关系；内置标签返回 409（改为关闭其规则）。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`GET /admin/user-tags/{name}/members`"
+msgstr "`GET /admin/user-tags/{name}/members`"
+
+#: ../operator/user-tags.md
+msgid ""
+"Memberships, applied first; repeatable `source` filters by `manual`, "
+"`auto` or `dismissed`."
+msgstr "成员关系，生效的在前；可重复的 `source` 按 `manual`、`auto` 或 `dismissed` 过滤。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`POST /admin/user-tags/{name}/members`"
+msgstr "`POST /admin/user-tags/{name}/members`"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid ""
+"Add accounts: `{\"user_ids\": [...]}`; unknown ids are reported, not "
+"refused."
+msgstr "添加账户：`{\"user_ids\": [...]}`；未知的 id 会被报告，而不是拒绝。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`DELETE /admin/user-tags/{name}/members/{user_id}`"
+msgstr "`DELETE /admin/user-tags/{name}/members/{user_id}`"
+
+#: ../operator/user-tags.md
+msgid "Remove the tag (kept as dismissed under a rule)."
+msgstr "移除标签（在规则下保留为 dismissed）。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`GET /admin/user-tags/{name}/preview`"
+msgstr "`GET /admin/user-tags/{name}/preview`"
+
+#: ../operator/user-tags.md
+msgid ""
+"Accounts the rule matches now; `window_hours` and `min_active_hours` try "
+"unsaved bounds."
+msgstr "规则当前匹配的账户；`window_hours` 和 `min_active_hours` 用于试用未保存的范围。"
+
+#: ../operator/user-tags.md
+#, python-brace-format
+msgid "`POST /admin/user-tags/{name}/detect`"
+msgstr "`POST /admin/user-tags/{name}/detect`"
+
+#: ../operator/user-tags.md
+msgid "Run the rule now (409 when it is off)."
+msgstr "立即运行规则（规则关闭时返回 409）。"
+
+#: ../operator/user-tags.md:48
+#, python-brace-format
+msgid ""
+"Tag fields: `quota_daily_cost` and `quota_monthly_cost` (with "
+"`currency`), `max_concurrent_requests`, `allowed_models` (canonical ids; "
+"aliases resolve), `auto_enabled`, `auto_window_hours` and "
+"`auto_min_active_hours`. `GET /admin/users` filters by `tag=<name>`; `GET"
+" /admin/users/{id}/detail` returns `tag_memberships` and the combined "
+"`tag_limits`."
+msgstr ""
+"标签字段：`quota_daily_cost` 和 `quota_monthly_cost`（附 "
+"`currency`）、`max_concurrent_requests`、`allowed_models`（规范 "
+"id；别名会解析为其模型）、`auto_enabled`、`auto_window_hours` 和 "
+"`auto_min_active_hours`。`GET /admin/users` 可按 `tag=<name>` 过滤；`GET "
+"/admin/users/{id}/detail` 返回 `tag_memberships` 和合并后的 `tag_limits`。"
+
+#: ../operator/user-tags.md:50
+msgid "Storage"
+msgstr "存储"
+
+#: ../operator/user-tags.md:52
+msgid "Migration `0023_user_tags` adds two tables and seeds `unattended`:"
+msgstr "迁移 `0023_user_tags` 新增两张表，并预置 `unattended`："
+
+#: ../operator/user-tags.md:54
+msgid ""
+"`user_tags`: one row per tag, with limits (`NULL` for none), rule and "
+"`system` for built-in tags."
+msgstr "`user_tags`：每个标签一行，包含限制（`NULL` 表示无）、规则，以及标记内置标签的 `system`。"
+
+#: ../operator/user-tags.md:55
+msgid ""
+"`user_tag_members`: `(user_id, tag)` with `source`, `assigned_at` and "
+"`assigned_by` (an administrator's user id, or `NULL` for the rule), "
+"deleted with its account or tag."
+msgstr ""
+"`user_tag_members`：`(user_id, tag)`，包含 `source`、`assigned_at` 和 "
+"`assigned_by`（管理员的用户 id，规则添加时为 `NULL`），随账户或标签一起删除。"

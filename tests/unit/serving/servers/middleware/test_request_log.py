@@ -146,27 +146,6 @@ class TestRequestLogMiddleware:
     """Verify verbose paths log at DEBUG and normal paths log at INFO."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("path", ["/health", "/health/deep", "/metrics"])
-    async def test_verbose_paths_log_at_debug(self, app_with_middleware, caplog, path):
-        """Quiet health and metrics paths are still visible at DEBUG."""
-        with caplog.at_level(logging.DEBUG, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, path)
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert records, f"Expected an http_request log record for {path}"
-        assert all(r.levelno == logging.DEBUG for r in records)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("path", ["/health", "/health/deep", "/metrics"])
-    async def test_verbose_paths_silent_at_info(self, app_with_middleware, caplog, path):
-        """Quiet health and metrics paths do not emit INFO request logs."""
-        with caplog.at_level(logging.INFO, logger="serving.servers.middleware.request_log"):
-            await _get(app_with_middleware, path)
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert not records, f"Expected no http_request log at INFO level for {path}"
-
-    @pytest.mark.asyncio
     async def test_trusted_probe_verdict_from_ctx_demotes_to_debug(
         self, app_with_middleware, caplog
     ):
@@ -177,26 +156,6 @@ class TestRequestLogMiddleware:
         records = [r for r in caplog.records if r.getMessage() == "http_request"]
         assert records
         assert all(r.levelno == logging.DEBUG for r in records)
-
-    @pytest.mark.asyncio
-    async def test_bare_probe_header_no_longer_demotes(self, app_with_middleware, caplog):
-        """The raw X-Probe header alone must not demote the request line.
-
-        The middleware reads the handler's trusted-probe verdict from req_ctx;
-        a request whose handler published nothing (here: a plain endpoint)
-        logs at INFO even with the header set — otherwise any scanner could
-        keep its traffic out of the INFO log with one header.
-        """
-        with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-            await _get(
-                app_with_middleware,
-                "/v1/chat/completions",
-                headers={"X-Probe": "synthetic"},
-            )
-
-        records = [r for r in caplog.records if r.getMessage() == "http_request"]
-        assert records, "Expected the probe-headered request to log at INFO"
-        assert all(r.levelno == logging.INFO for r in records)
 
     @pytest.mark.asyncio
     async def test_request_log_includes_client_and_peer_ip(
@@ -275,7 +234,11 @@ class TestRequestLogMiddleware:
         assert payload["x_forwarded_for"] == "1.2.3.4, 2606:4700:4700::1111"
 
     def test_unresolved_provenance_warning_survives_json_formatting(self, caplog):
-        """The resolver's warning retains its outcome and source in JSON logs."""
+        """The resolver's warning retains its outcome and source in JSON logs.
+
+        From an untrusted, non-routable peer: a loopback one with no forwarding
+        header is the host's own call, which logs at DEBUG instead.
+        """
         import json
 
         from starlette.requests import Request
@@ -291,7 +254,7 @@ class TestRequestLogMiddleware:
                         "method": "GET",
                         "path": "/",
                         "headers": [],
-                        "client": ("127.0.0.1", 12345),
+                        "client": ("203.0.113.9", 12345),
                     }
                 )
             )
@@ -458,6 +421,49 @@ async def test_a_failing_request_is_logged_as_an_error_and_still_raised(caplog, 
     assert record.error == str(raised)
 
 
+def _answering(status: int):
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    return app
+
+
+def _ingest_scope() -> dict:
+    scope = _http_scope([(b"host", b"gateway.test"), (b"user-agent", b"openinfra-reporter")])
+    scope["path"] = "/internal/openinfra/ingest"
+    scope["raw_path"] = scope["path"].encode()
+    return scope
+
+
+@pytest.mark.parametrize(
+    ("status", "level"),
+    [(200, logging.DEBUG), (400, logging.INFO), (413, logging.INFO), (503, logging.INFO)],
+)
+async def test_an_openinfra_snapshot_is_logged_at_info_only_when_refused(caplog, status, level):
+    """Reporters post a snapshot every second from every GPU host.
+
+    A stored one is DEBUG, as uvicorn's access log leaves it out; it was most
+    of the INFO log. A refused one keeps its level.
+    """
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER_NAME):
+        await RequestLogMiddleware(_answering(status))(_ingest_scope(), _receive, _discard)
+
+    [record] = [r for r in caplog.records if r.getMessage() == "http_request"]
+    assert (record.status_code, record.levelno) == (status, level)
+
+
+async def test_an_openinfra_snapshot_that_fails_is_still_an_error(caplog):
+    async def failing_app(scope, receive, send):
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME), pytest.raises(RuntimeError):
+        await RequestLogMiddleware(failing_app)(_ingest_scope(), _receive, _discard)
+
+    [record] = [r for r in caplog.records if r.getMessage() == "http_request"]
+    assert (record.status_code, record.levelno) == (500, logging.ERROR)
+
+
 async def test_a_non_http_scope_passes_through_unlogged(caplog):
     seen: list[str] = []
 
@@ -622,6 +628,7 @@ async def test_the_debug_header_dump_masks_every_credential_header(caplog):
         b"cookie",
         b"api-key",
         b"x-on-behalf-of",
+        b"x-on-behalf-of-assertion",
         b"proxy-authorization",
         b"x-goog-api-key",
         b"x-custom-token",

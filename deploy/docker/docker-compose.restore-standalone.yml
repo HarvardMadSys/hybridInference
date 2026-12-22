@@ -1,0 +1,7 @@
+# Read the login only. The scratch database never sees the live data volume.
+services:
+  restore-check:
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/pg-login/password
+    volumes:
+      - postgres_login:/run/pg-login:ro

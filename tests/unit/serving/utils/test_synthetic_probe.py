@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from serving.auth.on_behalf import ON_BEHALF_KEY_ID
 from serving.utils.synthetic_probe import is_trusted_probe_caller
 
 
@@ -45,6 +46,19 @@ from serving.utils.synthetic_probe import is_trusted_probe_caller
             {"role": "admin", "authenticated": True, "agent_job_id": "j1"},
             False,
             id="job-admin-owner",
+        ),
+        # A request the docs assistant's key made on a user's behalf: the
+        # user's role, the service's request. Never trusted, whatever the role,
+        # and the rejection log's slim copy carries the key the same way.
+        pytest.param(
+            {"role": "internal", "authenticated": True, ON_BEHALF_KEY_ID: 7},
+            False,
+            id="on-behalf-internal",
+        ),
+        pytest.param(
+            {"role": "admin", "authenticated": True, "is_admin": True, ON_BEHALF_KEY_ID: 7},
+            False,
+            id="on-behalf-admin",
         ),
         # No resolved caller at all.
         pytest.param(None, False, id="none"),

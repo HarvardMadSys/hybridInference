@@ -7,26 +7,22 @@ Mock-backed; the store's own transaction is covered in
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import jwt
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.auth.cookies import session_cookie_name
+from serving.servers.deps import get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
 from serving.setup_state import (
-    SETUP_CODE_KEY,
-    SETUP_MARKER_KEY,
     init_setup_state,
     refresh_setup_state,
 )
-from serving.utils import password as password_utils
-from serving.utils.jwt import get_jwt_secret
 from serving.utils.login_rate_limit import SETUP_ATTEMPTS_PER_15MIN
 from tests.fixtures import browser_sessions
 
@@ -70,8 +66,8 @@ def op_store() -> MagicMock:
     store.create_first_admin = AsyncMock(side_effect=_create_first_admin)
     store.get_user_by_id = AsyncMock(side_effect=_get_user_by_id)
     store.update_user_last_login = AsyncMock()
-    store.create_session = AsyncMock()
-    browser_sessions.install(store)
+    store.create_session = AsyncMock(return_value=True)
+    store.browser_sessions = browser_sessions.install(store)
     return store
 
 
@@ -82,7 +78,6 @@ def app(op_store: MagicMock) -> FastAPI:
     app.include_router(setup_routes.router)
     install_exception_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: None
     return app
 
 
@@ -111,18 +106,6 @@ def _body(**overrides: Any) -> dict[str, Any]:
 
 
 class TestStatus:
-    async def test_pending(self, client, pending, monkeypatch):
-        monkeypatch.setenv("DB_ENABLED", "true")
-        resp = await client.get("/auth/setup/status")
-        assert resp.status_code == 200
-        assert resp.json() == {"setup_required": True, "database_enabled": True}
-
-    async def test_database_free(self, client, monkeypatch):
-        monkeypatch.setenv("DB_ENABLED", "false")
-        await init_setup_state(None)
-        resp = await client.get("/auth/setup/status")
-        assert resp.json() == {"setup_required": False, "database_enabled": False}
-
     async def test_complete(self, client, op_store):
         op_store.get_or_create_setup_code.return_value = None
         await init_setup_state(op_store)
@@ -131,37 +114,70 @@ class TestStatus:
 
 
 class TestCreateAdmin:
-    async def test_creates_the_admin_and_signs_them_in(self, client, pending, op_store):
+    async def test_a_session_cookie_sent_twice_is_expired_ahead_of_the_admins(
+        self, client, pending
+    ):
+        """Setup signs in as every sign-in does, with the browser's request in hand."""
+        name = session_cookie_name()
         resp = await client.post(
             "/auth/setup/admin",
-            json=_body(setup_code="abcd efgh jklm", login_name=" admin ", display_name=" Ops "),
+            json=_body(),
+            headers={"Cookie": f"{name}=one; {name}=two"},
         )
 
         assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["token_type"] == "bearer"
-        assert body["user"]["login_name"] == "admin"
-        assert body["user"]["email"] is None
-        assert body["user"]["user_name"] == "Ops"
-        assert body["user"]["role"] == "admin"
-        assert body["user"]["is_admin"] is True
-        assert "refresh_token=" in resp.headers["set-cookie"]
+        session = [
+            header.lower()
+            for header in resp.headers.get_list("set-cookie")
+            if header.startswith(f"{name}=")
+        ]
+        assert len(session) > 1
+        assert all("max-age=0" in header for header in session[:-1])
+        assert "max-age=0" not in session[-1]
 
-        claims = jwt.decode(body["access_token"], get_jwt_secret(), algorithms=["HS256"])
-        user_id = op_store.created["user_id"]
-        assert claims["sub"] == user_id
-        assert claims["email"] == ""
-        assert claims["role"] == "admin"
+    async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
+        self, client, pending, op_store, monkeypatch
+    ):
+        """The browser holds a value someone else holds too, and they refresh it first.
 
-        created = op_store.created
-        assert created["login_name"] == "admin"
-        assert created["user_name"] == "Ops"
-        assert created["marker_key"] == SETUP_MARKER_KEY
-        assert created["code_key"] == SETUP_CODE_KEY
-        assert password_utils.verify_password(STRONG_PASSWORD, created["password_hash"])
-        op_store.update_user_last_login.assert_awaited_once_with(user_id)
-        assert op_store.create_session.await_args.kwargs["user_id"] == user_id
-        assert await refresh_setup_state() is False
+        Only they hold the value that names that browser session now, so the
+        administrator is added nowhere, and the session made for them is revoked.
+        """
+        fake = op_store.browser_sessions
+        held, rotated = "held-value", "rotated-value"
+        await fake.create_browser_session(
+            browser_session_id="their-browser",
+            secret_hash=auth_routes.hash_refresh_token(held),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        fake.members[("their-browser", "their-account")] = "their-session"
+        original = auth_routes.complete_sign_in
+
+        async def rotated_first(store, response, browser, **kwargs):
+            assert await store.rotate_browser_session(
+                browser.id,
+                current_secret_hash=auth_routes.hash_refresh_token(held),
+                new_secret_hash=auth_routes.hash_refresh_token(rotated),
+            )
+            return await original(store, response, browser, **kwargs)
+
+        monkeypatch.setattr(auth_routes, "complete_sign_in", rotated_first)
+        resp = await client.post(
+            "/auth/setup/admin",
+            json=_body(),
+            headers={"Cookie": f"{session_cookie_name()}={held}"},
+        )
+
+        assert resp.status_code == 401, resp.text
+        assert "access_token" not in resp.text
+        assert "set-cookie" not in resp.headers
+        assert [key for key in fake.members if key[0] == "their-browser"] == [
+            ("their-browser", "their-account")
+        ]
+        [created] = op_store.create_session.await_args_list
+        assert fake.sessions[created.kwargs["session_id"]]["revoked"] is True
+        # Signed in nowhere, so the administrator has no last sign-in yet.
+        op_store.update_user_last_login.assert_not_awaited()
 
     async def test_display_name_defaults_to_login_name(self, client, pending, op_store):
         resp = await client.post("/auth/setup/admin", json=_body(login_name="root"))
@@ -174,15 +190,6 @@ class TestCreateAdmin:
         assert resp.status_code == 403
         op_store.create_first_admin.assert_not_awaited()
         assert await refresh_setup_state() is True
-
-    async def test_already_complete_is_409(self, client, op_store):
-        op_store.get_or_create_setup_code.return_value = None
-        await init_setup_state(op_store)
-
-        resp = await client.post("/auth/setup/admin", json=_body())
-
-        assert resp.status_code == 409
-        op_store.create_first_admin.assert_not_awaited()
 
     async def test_lost_race_is_409(self, client, pending, op_store):
         op_store.create_first_admin = AsyncMock(return_value=False)
@@ -253,6 +260,10 @@ class TestCreateAdmin:
             ("password", "NoDigitsHere"),
             ("display_name", "x"),
             ("display_name", "x" * 51),
+            ("display_name", "Ops\nUser ID: 01TRUSTED"),
+            ("display_name", "Op\ts"),
+            ("display_name", "Op\x00s"),
+            ("display_name", "Op\u202es"),
         ],
     )
     async def test_invalid_input_is_422_on_its_field(self, client, pending, op_store, field, value):
@@ -262,19 +273,3 @@ class TestCreateAdmin:
         assert resp.json()["detail"][0]["loc"][-1] == field
         op_store.create_first_admin.assert_not_awaited()
         assert await refresh_setup_state() is True
-
-
-class TestSignupWhileSetupPending:
-    async def test_signup_is_503(self, client, pending):
-        resp = await client.post(
-            "/auth/signup",
-            json={
-                "email": "stranger@example.com",
-                "password": STRONG_PASSWORD,
-                "user_name": "Stranger",
-                "accepted_tos": True,
-            },
-        )
-
-        assert resp.status_code == 503
-        assert resp.json()["detail"] == "This deployment has not been set up yet."

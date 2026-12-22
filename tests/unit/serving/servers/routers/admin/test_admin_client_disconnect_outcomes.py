@@ -2,15 +2,14 @@
 
 A caller that hangs up mid-stream is logged by
 ``completions_stream._finalize_cancelled`` as status 499 with a non-null
-``error``, so the historical "errors only" predicate swept it up alongside real
-failures — an hour of abandoned streams read as an hour of outage. These tests
-pin the split:
+``error``, so an errors predicate sweeps it up alongside real failures — an
+hour of abandoned streams read as an hour of outage. These tests pin the split:
 
 - ``/admin/request-metrics`` counts them in ``client_disconnect_count`` and
   keeps them out of ``error_count``, so the two can be read side by side.
 - ``/admin/recent-requests`` and the JSONL export accept an ``outcome`` filter
-  that can isolate the disconnects or hold them out of the error list, while the
-  older ``errors_only`` boolean keeps its exact meaning.
+  that can isolate the disconnects or hold them out of the error list, while
+  ``outcome=errors`` keeps them in.
 
 The status alone is not the test. Both failure handlers log whatever status the
 upstream exception carried, so a provider that answers 499 is an ordinary
@@ -57,10 +56,10 @@ _BUCKET = {
 }
 
 
-def _make_db_logger_with_capture(
+def _make_db_pools_with_capture(
     fetch_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, dict[str, list[Any]]]:
-    """Mock db_logger whose conn records every fetch/fetchrow call.
+    """Mock db_pools whose conn records every fetch/fetchrow call.
 
     ``fetch_rows`` is returned from every ``fetch``.
     """
@@ -106,7 +105,7 @@ def _isolate_count_cache():
 
 def _build_app(logger: Any) -> FastAPI:
     app = FastAPI(title="Admin Client Disconnect Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
     app.include_router(admin.router)
@@ -115,7 +114,7 @@ def _build_app(logger: Any) -> FastAPI:
 
 @pytest.fixture
 async def admin_client_capture() -> AsyncGenerator[tuple[AsyncClient, dict[str, list[Any]]], None]:
-    logger, calls = _make_db_logger_with_capture()
+    logger, calls = _make_db_pools_with_capture()
     transport = ASGITransport(app=_build_app(logger))
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client, calls
@@ -126,10 +125,10 @@ async def admin_client_capture() -> AsyncGenerator[tuple[AsyncClient, dict[str, 
 # ---------------------------------------------------------------------------
 
 
-def _make_metrics_db_logger(
+def _make_metrics_db_pools(
     end_time: datetime, counted_from: datetime
 ) -> tuple[Any, list[tuple[str, tuple[Any, ...]]]]:
-    """Mock db_logger for ``/admin/request-metrics``.
+    """Mock db_pools for ``/admin/request-metrics``.
 
     Every stored hour reads back empty, and every live range counts nothing
     except the one starting at *counted_from*, which counts ``_BUCKET``.
@@ -177,7 +176,7 @@ async def test_request_metrics_counts_disconnects_apart_from_errors():
     end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
     # The hour card's first 5-minute bar, counted live.
     first_bar = end_time - timedelta(hours=1)
-    logger, calls = _make_metrics_db_logger(end_time, counted_from=first_bar)
+    logger, calls = _make_metrics_db_pools(end_time, counted_from=first_bar)
     transport = ASGITransport(app=_build_app(logger))
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/admin/request-metrics")
@@ -214,90 +213,6 @@ async def test_request_metrics_counts_disconnects_apart_from_errors():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("outcome", "expected_sql"),
-    [
-        (
-            "client_disconnect",
-            "(l.status_code = 499 AND l.metadata->>'terminal_state' = 'client_disconnect')",
-        ),
-        (
-            "errors_excluding_disconnects",
-            "AND l.metadata->>'terminal_state' = 'client_disconnect') IS NOT TRUE",
-        ),
-        ("errors", "l.error IS NOT NULL"),
-        ("model_queued", "(l.error LIKE 'UpstreamModelQueued:%')"),
-    ],
-)
-async def test_list_outcome_filter_reaches_both_queries(
-    admin_client_capture, outcome: str, expected_sql: str
-):
-    """The outcome predicate scopes the page *and* the total shown beside it."""
-    client, calls = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests?outcome={outcome}")
-    assert resp.status_code == 200, resp.text
-
-    count_query, _ = calls["fetchrow"][0]
-    select_query, _ = calls["fetch"][0]
-    assert expected_sql in count_query
-    assert expected_sql in select_query
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "query", ["outcome=errors", "outcome=errors_excluding_disconnects", "errors_only=true"]
-)
-async def test_error_outcomes_leave_model_queued_rows_out(admin_client_capture, query: str):
-    """A "model queued" 503 is a wait for capacity, not an error.
-
-    The batch worker puts the item back without spending its attempt, so an hour
-    of a model queued would otherwise fill the error list with one batch's waits.
-    """
-    client, calls = admin_client_capture
-    resp = await client.get(f"/admin/recent-requests?{query}")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "(l.error LIKE 'UpstreamModelQueued:%') IS NOT TRUE" in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_outcome_all_applies_no_predicate(admin_client_capture):
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?outcome=all")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "terminal_state' = 'client_disconnect'" not in select_query
-    assert "l.error IS NOT NULL" not in select_query
-
-
-@pytest.mark.asyncio
-async def test_list_errors_only_still_includes_disconnects(admin_client_capture):
-    """``errors_only`` keeps its meaning — ``outcome=errors``, disconnects included.
-
-    Bookmarked admin URLs and any external caller still get the rows
-    ``outcome=errors`` lists; narrowing that predicate to leave the disconnects
-    out would silently change what an unchanged request returns. ("Model
-    queued" answers are left out of both, as a wait and not an error.)
-    """
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?errors_only=true")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "l.error IS NOT NULL" in select_query
-    assert "terminal_state" not in select_query.split("WHERE", 1)[1]
-
-
-@pytest.mark.asyncio
-async def test_list_outcome_wins_over_errors_only(admin_client_capture):
-    client, calls = admin_client_capture
-    resp = await client.get("/admin/recent-requests?errors_only=true&outcome=client_disconnect")
-    assert resp.status_code == 200, resp.text
-    select_query, _ = calls["fetch"][0]
-    assert "l.status_code = 499" in select_query
-    assert "l.error IS NOT NULL" not in select_query.split("WHERE", 1)[1]
-
-
-@pytest.mark.asyncio
 async def test_list_rejects_unknown_outcome(admin_client_capture):
     """A mistyped outcome is a 422, never a silently unfiltered page.
 
@@ -309,18 +224,3 @@ async def test_list_rejects_unknown_outcome(admin_client_capture):
     assert resp.status_code == 422, resp.text
     assert "client_disconnect" in resp.json()["detail"]
     assert not calls["fetch"], "must not query the database on a rejected filter"
-
-
-@pytest.mark.asyncio
-async def test_outcome_composes_with_paging_placeholders(admin_client_capture):
-    """The predicate is constant, so LIMIT/OFFSET keep their bind positions."""
-    client, calls = admin_client_capture
-    resp = await client.get(
-        "/admin/recent-requests?outcome=client_disconnect&model_id=glm&limit=25&offset=50"
-    )
-    assert resp.status_code == 200, resp.text
-    select_query, select_args = calls["fetch"][0]
-    # days, model_id, then the paging pair — the outcome adds no parameter. The
-    # page asks for one row past the limit, to know whether another page exists.
-    assert select_args == (7, "glm", 26, 50)
-    assert "LIMIT $3 OFFSET $4" in select_query

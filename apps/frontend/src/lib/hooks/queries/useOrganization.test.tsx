@@ -119,44 +119,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('reading the organization', () => {
-  it('asks again for another period, and keeps the answer of the one before on screen', async () => {
-    const { wrapper } = wrapperFor();
-    const { result, rerender } = renderHook(
-      ({ period }: { period: api.OrganizationPeriod }) => useOrganizationOverview(period),
-      { wrapper, initialProps: { period: '7d' } },
-    );
-    await waitFor(() => expect(result.current.data?.period).toBe('7d'));
-
-    rerender({ period: '30d' });
-
-    // The page dims the figures it has instead of going blank.
-    expect(result.current.data?.period).toBe('7d');
-    expect(result.current.isPlaceholderData).toBe(true);
-    await waitFor(() => expect(result.current.data?.period).toBe('30d'));
-    expect(result.current.isPlaceholderData).toBe(false);
-    expect(vi.mocked(api.getOrganizationOverview).mock.calls.map(([period]) => period)).toEqual([
-      '7d',
-      '30d',
-    ]);
-  });
-
-  it('asks for the members with the filters it was given', async () => {
-    const { wrapper } = wrapperFor();
-    const query: api.MemberQuery = { status: 'removed', sortBy: 'today', limit: 50 };
-    const { result } = renderHook(() => useOrganizationMembers(query), { wrapper });
-
-    await waitFor(() => expect(result.current.data).toEqual({ total: 0, members: [] }));
-    expect(api.listOrganizationMembers).toHaveBeenCalledWith(query, OWN);
-  });
-
-  it('asks for one member by its id and the period', async () => {
-    const { wrapper } = wrapperFor();
-    const { result } = renderHook(() => useOrganizationMember('u-lei', '30d'), { wrapper });
-
-    await waitFor(() => expect(result.current.data).toBeDefined());
-    expect(api.getOrganizationMember).toHaveBeenCalledWith('u-lei', '30d', OWN);
-  });
-
   it('asks for the two cards, the request volume and an hourly series', async () => {
     const { wrapper } = wrapperFor();
     const { result } = renderHook(
@@ -206,28 +168,6 @@ describe('reading the organization', () => {
     rerender({ enabled: true });
     await waitFor(() => expect(result.current.data).toEqual([]));
     expect(api.listOrganizationModelUsage).toHaveBeenCalledWith('7d', OWN);
-  });
-
-  it('keeps the answers of one ledger currency apart from those of another', async () => {
-    const usd = wrapperFor('USD');
-    const first = renderHook(() => useOrganization(), { wrapper: usd.wrapper });
-    await waitFor(() => expect(first.result.current.data).toBeDefined());
-
-    const keys = usd.client
-      .getQueryCache()
-      .getAll()
-      .map((query) => query.queryKey);
-    expect(keys).toEqual([['organization', null, 'record', 'USD']]);
-
-    const cny = wrapperFor('CNY');
-    const second = renderHook(() => useOrganization(), { wrapper: cny.wrapper });
-    await waitFor(() => expect(second.result.current.data).toBeDefined());
-    expect(
-      cny.client
-        .getQueryCache()
-        .getAll()
-        .map((query) => query.queryKey),
-    ).toEqual([['organization', null, 'record', 'CNY']]);
   });
 });
 
@@ -354,53 +294,6 @@ describe('changing the organization', () => {
 });
 
 describe('an organization that the platform administrator opened', () => {
-  it('reads it below /admin/organizations/{id}', async () => {
-    const { wrapper } = platformWrapperFor('o-2');
-    const { result } = renderHook(
-      () => ({ record: useOrganization(), overview: useOrganizationOverview('30d') }),
-      { wrapper },
-    );
-    await waitFor(() => expect(result.current.overview.data).toBeDefined());
-
-    expect(api.getOrganization).toHaveBeenCalledWith('/admin/organizations/o-2');
-    expect(api.getOrganizationOverview).toHaveBeenCalledWith(
-      '30d',
-      undefined,
-      '/admin/organizations/o-2',
-    );
-  });
-
-  it('keeps the answers of two organizations apart, and apart from those of its own', async () => {
-    vi.mocked(api.getOrganization).mockImplementation(
-      async (root) => ({ id: root, name: `name of ${root}` }) as api.Organization,
-    );
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-    const first = renderHook(() => useOrganization(), {
-      wrapper: platformWrapperFor('o-1', client).wrapper,
-    });
-    await waitFor(() => expect(first.result.current.data).toBeDefined());
-    const second = renderHook(() => useOrganization(), {
-      wrapper: platformWrapperFor('o-2', client).wrapper,
-    });
-    await waitFor(() => expect(second.result.current.data).toBeDefined());
-    const own = renderHook(() => useOrganization(), { wrapper: wrapperFor('USD', client).wrapper });
-    await waitFor(() => expect(own.result.current.data).toBeDefined());
-
-    expect(second.result.current.data?.name).toBe('name of /admin/organizations/o-2');
-    expect(own.result.current.data?.name).toBe('name of /user/organization');
-    expect(
-      client
-        .getQueryCache()
-        .getAll()
-        .map((query) => query.queryKey),
-    ).toEqual([
-      ['organization', 'o-1', 'record', 'USD'],
-      ['organization', 'o-2', 'record', 'USD'],
-      ['organization', null, 'record', 'USD'],
-    ]);
-  });
-
   it('sends a write below its root, and reads again that organization and the accounts of Admin → Users', async () => {
     const { client, wrapper } = platformWrapperFor('o-2');
     const invalidate = vi.spyOn(client, 'invalidateQueries');

@@ -32,6 +32,29 @@ def one_line(value: str, limit: int = MAX_MESSAGE_CHARS) -> str:
     return text[:limit] if text else ""
 
 
+#: The shortest provider key :func:`mask_provider_key` shows its first 8
+#: characters of. A key typed for a GPU server's ``--api-key`` may be short: a
+#: 16-character one shown as its first 8 and last 4 left 4 to guess.
+MASK_PREFIX_MIN_KEY_LENGTH = 32
+#: The shortest provider key :func:`mask_provider_key` shows its last 4 of.
+MASK_TAIL_MIN_KEY_LENGTH = 16
+
+
+def mask_provider_key(api_key: str) -> str:
+    """An upstream provider key as Admin shows it and its rows and audit record it.
+
+    Its first 8 and last 4 characters when it has at least
+    :data:`MASK_PREFIX_MIN_KEY_LENGTH`; its last 4 alone, so that keys can be
+    told apart, when it has at least :data:`MASK_TAIL_MIN_KEY_LENGTH`; otherwise
+    ``***configured***``. At least 12 characters stay hidden.
+    """
+    if len(api_key) >= MASK_PREFIX_MIN_KEY_LENGTH:
+        return f"{api_key[:8]}...{api_key[-4:]}"
+    if len(api_key) >= MASK_TAIL_MIN_KEY_LENGTH:
+        return f"...{api_key[-4:]}"
+    return "***configured***"
+
+
 def mask_secrets(text: str, secrets: Iterable[str | None]) -> str:
     """*text* with every non-empty secret in *secrets* replaced by ``***``, longest first.
 
@@ -54,13 +77,14 @@ def error_message(
     ``{"error": "..."}`` (Ollama) and vLLM's older ``{"object": "error",
     "message": ...}``. *secret*, the key the request carried, and *secrets*,
     every key it could have carried, are masked should the upstream echo one.
+    A body nested deeper than the JSON parser goes is any other body.
     """
     if not raw:
         return ""
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
     try:
         body = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return ""
     if not isinstance(body, dict):
         return ""

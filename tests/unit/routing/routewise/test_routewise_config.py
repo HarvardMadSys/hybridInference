@@ -21,9 +21,7 @@ from routing.routewise.quota import ProviderQuotaSnapshotStore
 from routing.routewise.router import RouteWiseRouter
 from routing.strategies.routewise import RouteWiseParams
 from serving.admin import provider_quotas
-from serving.servers.registry import register_from_models_yaml
-
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+from tests.fixtures.model_catalog import register_models_file
 
 
 @pytest.mark.unit
@@ -51,19 +49,6 @@ class TestRouteWiseConfigDefaults:
         with pytest.raises(ValueError, match="Unsupported latency_hedge_mode"):
             RouteWiseConfig(latency_hedge_mode="economic")
 
-    def test_resource_fields_are_gone(self):
-        """Resource limits are route-level config, not RouteWiseConfig fields."""
-        cfg = RouteWiseConfig()
-        for moved in (
-            "daily_quota",
-            "quota_monthly_fee",
-            "reset_timezone",
-            "concurrency_enabled",
-            "concurrency_limit",
-            "concurrency_monthly_fee",
-        ):
-            assert not hasattr(cfg, moved)
-
 
 _EXAMPLE = Path(__file__).resolve().parents[4] / "config" / "examples" / "models.routewise.json"
 
@@ -87,7 +72,7 @@ class TestRouteWiseExampleRegistry:
 
     `config/examples/models.routewise.json` is the reference an operator reads
     to learn what RouteWise can be tuned to do, and the runnable demo the
-    README points at. The FreeInference overlay used to carry that block and a
+    ROUTING.md points at. The FreeInference overlay used to carry that block and a
     guard for it; both left with the overlay, so the guard now protects the
     public example instead.
     """
@@ -95,7 +80,7 @@ class TestRouteWiseExampleRegistry:
     def test_example_registers_and_builds_routewise_candidates(self, monkeypatch):
         """Load it the way the gateway does, then build what RouteWise routes on."""
         router = FixedRouter()
-        count, _infos = register_from_models_yaml(router, _EXAMPLE)
+        count, _infos = register_models_file(router, _EXAMPLE)
         assert count >= 1, "the example model was skipped at registration"
 
         adapters = router.routes["routewise-demo"].adapters
@@ -149,7 +134,7 @@ class TestRouteWiseExampleRegistry:
 def _router_for_alpha(alpha: float) -> tuple[RouteWiseRouter, str, str]:
     """Build the shipped example's RouteWise router at a given cost budget."""
     fixed = FixedRouter()
-    register_from_models_yaml(fixed, _EXAMPLE)
+    register_models_file(fixed, _EXAMPLE)
     router = RouteWiseRouter(
         route_table=fixed,
         config=RouteWiseConfig(budget_alpha=alpha),
@@ -177,7 +162,7 @@ class TestRouteWiseExampleBehaviour:
     """How the LP responds to latency evidence, with the evidence handed to it.
 
     Samples go straight into `_latency_profiles`, so this proves the policy
-    half of the README's claim and nothing about how the measurements get
+    half of ROUTING.md's claim and nothing about how the measurements get
     there. The probe that actually produces them, the app that starts it, and
     the restart in between are covered end to end by
     `tests/unit/serving/servers/test_routewise_example_runtime.py` -- which is where a

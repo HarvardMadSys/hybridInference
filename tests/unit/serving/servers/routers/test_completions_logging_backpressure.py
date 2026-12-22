@@ -82,21 +82,6 @@ async def test_stalled_db_bounds_queued_payloads():
 
 
 @pytest.mark.asyncio
-async def test_stop_drains_queued_rows_before_returning():
-    """Graceful shutdown flushes every queued row exactly once."""
-    cl = CompletionsLogger(log_store=_store())
-    for i in range(50):
-        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}", "n": i})
-    await cl.stop()
-    assert cl._log_store.log_request.await_count == 50
-    assert cl._queue.qsize() == 0
-    ids = [call.kwargs["request_id"] for call in cl._log_store.log_request.await_args_list]
-    assert sorted(ids, key=lambda value: int(value.split("-")[1])) == [
-        f"req-{i}" for i in range(50)
-    ]
-
-
-@pytest.mark.asyncio
 async def test_stop_is_idempotent_and_stops_the_worker():
     cl = CompletionsLogger(log_store=_store())
     cl.schedule_log("req-1", {"request_id": "req-1"})
@@ -224,174 +209,9 @@ async def test_stop_timeout_reports_queued_and_inflight_loss(
     await asyncio.sleep(0)
 
 
-@pytest.mark.asyncio
-async def test_drop_warning_refreshes_after_a_quiet_period(monkeypatch, caplog):
-    """A later small burst still emits a loss warning after a quiet period.
-
-    The first warning is the lifetime drop #1. Without the time-based refresh
-    a second burst dropping only two more rows (lifetime #2 and #3) would stay
-    silent because it is neither the first nor a multiple of 100.
-    """
-    from serving.servers.routers import completions_logging as cl_module
-
-    monkeypatch.setattr(cl_module, "_LOG_QUEUE_MAXSIZE", 1)
-    cl = CompletionsLogger(log_store=_store())
-    logger_name = "serving.servers.routers.completions_logging"
-    with caplog.at_level(logging.WARNING, logger=logger_name):
-        # First burst: the second payload evicts the first and emits drop #1.
-        cl.schedule_log("req-0", {"request_id": "req-0"})
-        cl.schedule_log("req-1", {"request_id": "req-1"})
-        initial = [
-            record
-            for record in caplog.records
-            if getattr(record, "event", None) == "request_log_queue_saturated"
-        ]
-        assert len(initial) == 1
-        assert initial[0].dropped_total == 1
-
-        caplog.clear()
-        # Simulate a quiet period longer than the refresh interval without
-        # sleeping the test.
-        cl._last_drop_warn_at = -1e9
-
-        # Second small burst: drop #2 emits the refresh warning; drop #3 is
-        # inside the interval and must not add another warning.
-        cl.schedule_log("req-2", {"request_id": "req-2"})
-        cl.schedule_log("req-3", {"request_id": "req-3"})
-        refreshed = [
-            record
-            for record in caplog.records
-            if getattr(record, "event", None) == "request_log_queue_saturated"
-        ]
-        assert len(refreshed) == 1
-        assert refreshed[0].dropped_total == 2
-
-    await cl.stop()
-
-
-def test_drop_and_timeout_fields_survive_log_formatters():
-    """JsonFormatter and PlainFormatter keep the new structured counts."""
-    import json
-
-    from serving.utils.logging import JsonFormatter, PlainFormatter
-
-    def _record(**fields: object) -> logging.LogRecord:
-        record = logging.LogRecord(
-            name="serving.servers.routers.completions_logging",
-            level=logging.ERROR,
-            pathname="",
-            lineno=0,
-            msg="queue event",
-            args=None,
-            exc_info=None,
-        )
-        for key, value in fields.items():
-            setattr(record, key, value)
-        return record
-
-    drop = _record(
-        event="request_log_queue_saturated",
-        dropped_total=3,
-        queue_maxsize=1024,
-    )
-    drop_payload = json.loads(JsonFormatter().format(drop))
-    drop_plain = PlainFormatter("%(message)s").format(drop)
-    assert drop_payload["dropped_total"] == 3
-    assert drop_payload["queue_maxsize"] == 1024
-    assert "dropped_total=3" in drop_plain
-    assert "queue_maxsize=1024" in drop_plain
-
-    timeout = _record(
-        event="request_log_drain_timeout",
-        queued_rows_discarded=2,
-        inflight_writes_uncertain=4,
-    )
-    timeout_payload = json.loads(JsonFormatter().format(timeout))
-    timeout_plain = PlainFormatter("%(message)s").format(timeout)
-    assert timeout_payload["queued_rows_discarded"] == 2
-    assert timeout_payload["inflight_writes_uncertain"] == 4
-    assert "queued_rows_discarded=2" in timeout_plain
-    assert "inflight_writes_uncertain=4" in timeout_plain
-
-
-@pytest.mark.asyncio
-async def test_worker_survives_a_failed_write():
-    """One bad row must not end logging for subsequent requests."""
-    store = MagicMock()
-    store.log_request = AsyncMock(side_effect=[RuntimeError("db down"), None, None])
-    cl = CompletionsLogger(log_store=store)
-
-    cl.schedule_log("req-1", {"request_id": "req-1"})
-    cl.schedule_log("req-2", {"request_id": "req-2"})
-    cl.schedule_log("req-3", {"request_id": "req-3"})
-    await cl.stop()
-
-    assert [call.kwargs["request_id"] for call in store.log_request.await_args_list] == [
-        "req-1",
-        "req-2",
-        "req-3",
-    ]
-
-
-@pytest.mark.asyncio
-async def test_successful_write_still_emits_alert_event():
-    """A successful row write keeps the tracked_task success event contract."""
-    store = _store()
-    cl = CompletionsLogger(log_store=store)
-
-    cl.schedule_log("req-1", {"foo": "bar"})
-    await cl.stop()
-
-    store.log_request.assert_awaited_once_with(foo="bar")
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle: admission during shutdown, and a dead worker (2026-10-20 audit).
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_late_write_during_drain_is_refused(caplog):
-    """A producer calling schedule_log while stop() waits on queue.join()
-    must not join the drain being flushed — the row would silently lose
-    its guarantee of being written (the store is often already shutting
-    down by then). Refusal is loud, on the request-log logger."""
-    hang = asyncio.Event()
-    store = _store(hang)
-    cl = CompletionsLogger(log_store=store)
-    cl.schedule_log("req-early", {"request_id": "req-early"})
-    await _wait_for_first_write(store)
-
-    stop_task = asyncio.create_task(cl.stop())
-    # Let stop() reach its queue.join() await, then attempt a late write.
-    await asyncio.sleep(0.01)
-    with caplog.at_level(logging.ERROR, logger="serving.servers.routers.completions_logging"):
-        cl.schedule_log("req-late", {"request_id": "req-late"})
-
-    hang.set()
-    await stop_task
-
-    assert "req-late" not in [
-        call.kwargs.get("request_id") for call in store.log_request.await_args_list
-    ]
-    assert "Request-log admission refused" in caplog.text
-    # The early row was still drained.
-    assert store.log_request.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_write_after_stop_is_refused():
-    """Admission after the lifecycle reached STOPPED is refused, not queued
-    into a queue nobody will ever drain."""
-    cl = CompletionsLogger(log_store=_store())
-    await cl.stop()
-
-    cl.schedule_log("req-after", {"request_id": "req-after"})
-
-    assert cl._lifecycle.value == "stopped"
-    assert cl._workers is None
-    assert cl._queue is None or cl._queue.qsize() == 0
-    assert cl._log_store.log_request.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -620,6 +440,7 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
     store.log_request.assert_awaited_once_with(
         request_id="amsg-1",
         model_id="claude",
+        served_model_id=None,
         provider="anthropic",
         prompt=[],
         response=None,

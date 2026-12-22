@@ -33,7 +33,7 @@ async def test_the_previous_release_keeps_working_while_it_runs(scratch, previou
             "VALUES ('h-old', 'hyi-old', 'u-old', 'u-old')"
         )
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, "0015_projects")
 
     async with mig.connected(scratch) as conn:
         key = await conn.fetchrow(

@@ -66,34 +66,33 @@ export interface ConfigEntry {
   /**
    * Accepts no change now. Usually an immutable setting that is set, but not
    * only: `ERASURE_FENCE_SECRET` is locked, though empty, once the erasure
-   * fence runs on `API_KEY_SECRET`. An older backend omits it; see `isLocked`.
+   * fence runs on `API_KEY_SECRET`.
    */
-  locked?: boolean;
+  locked: boolean;
   /** Shown on the first-run configuration step. */
   setup: boolean;
   /**
    * The accepted values, in the order to offer them, when the setting is a
-   * choice (`EMAIL_PROVIDER`); empty otherwise. An older backend omits it.
+   * choice (`EMAIL_PROVIDER`); empty otherwise.
    */
-  choices?: string[];
+  choices: string[];
   /**
    * Whether `choices` are compared exactly. Otherwise case is ignored and the
    * value is kept as stored, so `LOG_LEVEL=info` is the choice `INFO`.
    */
-  case_sensitive?: boolean;
+  case_sensitive: boolean;
   /**
    * Set when the setting does something only while another one holds certain
    * values: the SMTP settings while `EMAIL_PROVIDER` is `smtp`. The console
-   * hides it while another value is selected. An older backend omits it.
+   * hides it while another value is selected.
    */
-  applies_when?: ConfigAppliesWhen | null;
+  applies_when: ConfigAppliesWhen | null;
   /**
    * Usually set once, when the gateway is deployed: listed after the settings
-   * changed more often. An older backend omits it, and its order stays.
+   * changed more often.
    */
-  one_time?: boolean;
-  /** Absent from an older backend, which cannot mark a stored variable secret. */
-  origin?: ConfigOrigin;
+  one_time: boolean;
+  origin: ConfigOrigin;
   /** Added by an administrator (`origin` is `custom`); removed by a reset. */
   custom: boolean;
   /**
@@ -106,27 +105,26 @@ export interface ConfigEntry {
   /**
    * Saving or resetting it needs the administrator's password (and the admin
    * token cannot): a signing secret, a trusted network, where mail and users
-   * are sent. An older backend omits it, and asks for nothing.
+   * are sent.
    */
-  security_relevant?: boolean;
+  security_relevant: boolean;
   /**
    * An application document, such as `MODEL_CATALOG`: a JSON object, which
    * the console edits as one field per value. Its value is still the whole
-   * document's JSON text. An older backend omits it, and the document is
-   * edited as text.
+   * document's JSON text.
    */
-  document?: boolean;
+  document: boolean;
   /** When the database row was last written; `null` when there is none. */
   updated_at: string | null;
   updated_by: string | null;
-  /** The live configuration group that owns the key; absent from an older backend. */
-  group?: string | null;
+  /** The live configuration group that owns the key, if one does. */
+  group: string | null;
   /**
    * How a saved change applies in this process: in place at once (`live`),
    * through its group's prepare-and-publish with acknowledgement (`managed`),
-   * after a restart, or never. Absent from an older backend.
+   * after a restart, or never.
    */
-  apply_mode?: ConfigApplyMode;
+  apply_mode: ConfigApplyMode;
 }
 
 export type ConfigApplyMode = 'live' | 'managed' | 'restart' | 'immutable';
@@ -153,11 +151,11 @@ export interface ConfigResponse {
   pending_restart: string[];
   /** Whether `POST /admin/system/restart` can bring the process back. */
   restart_supported: boolean;
-  /** The saved configuration's version; absent from an older backend. */
-  source_version?: ConfigSourceVersion | null;
-  /** On a write: the version the write committed. */
-  saved_version?: ConfigSourceVersion | null;
-  groups?: ConfigGroupSummary[];
+  /** The saved configuration's version; null before this process has read one. */
+  source_version: ConfigSourceVersion | null;
+  /** On a write: the version the write committed; null on a read. */
+  saved_version: ConfigSourceVersion | null;
+  groups: ConfigGroupSummary[];
 }
 
 /** One registered backend process and its report on a group. Never a value. */
@@ -260,8 +258,8 @@ interface ConfigWriteOptions {
    * The version the editing view was loaded at: the write is refused (a
    * `ConfigVersionConflictError`) if anything was saved since. Pass the
    * `source_version` of the response the view shows, and, for a second
-   * request in the same save, the first one's `saved_version`. Omit only for
-   * an older backend that reports no version.
+   * request in the same save, the first one's `saved_version`. Null, or
+   * omitted, sends the write unconditionally.
    */
   expectedVersion?: ConfigSourceVersion | null;
 }
@@ -275,9 +273,9 @@ interface ConfigPatchRequest {
   /** A JSON boolean for `bool`, a number for `int`/`float`, a string otherwise. */
   values: Record<string, ConfigScalar>;
   /**
-   * The secret flag for keys this request adds as custom variables, and — on a
-   * backend that supports it — `true` to mark a stored discovered, numbered or
-   * custom variable secret. One-way: `false` never makes a secret readable.
+   * The secret flag for keys this request adds as custom variables, and `true`
+   * to mark a stored discovered, numbered or custom variable secret. One-way:
+   * `false` never makes a secret readable.
    */
   secrets?: Record<string, boolean>;
   /**
@@ -354,9 +352,9 @@ interface RestartResponse {
 /**
  * The configuration with no secret's value or default in it.
  *
- * The backend sends `null` for both. Dropping whatever a misbehaving or older
- * backend sent instead keeps a secret out of the console's state altogether,
- * so no component can render it by mistake.
+ * The backend sends `null` for both. Dropping whatever a misbehaving backend
+ * sent instead keeps a secret out of the console's state altogether, so no
+ * component can render it by mistake.
  */
 function withoutSecretValues(config: ConfigResponse): ConfigResponse {
   return {
@@ -478,8 +476,8 @@ export interface ConfigBackupPayload {
 interface ConfigRestoreResponse {
   config: ConfigResponse;
   immutable_keys_preserved: string[];
-  /** The security-relevant changes the restore made; absent from older backends. */
-  security_changes?: string[];
+  /** The security-relevant changes the restore made. */
+  security_changes: string[];
   /** Secrets the bundle withheld that the deployment had no value for. */
   secrets_not_restored?: string[];
 }
@@ -584,7 +582,7 @@ const HEALTH_ATTEMPT_TIMEOUT_MS = 5_000;
 /** What one liveness probe found. */
 interface BackendHealth {
   up: boolean;
-  /** The process that answered, when it says (an older backend does not). */
+  /** The process that answered, when it says: only to an administrator. */
   instance: string | null;
 }
 

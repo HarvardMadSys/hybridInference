@@ -7,6 +7,7 @@ format. Names are chosen to grow into a fuller framework later.
 from __future__ import annotations
 
 import math
+import re
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -211,6 +212,43 @@ def normalize_messages_for_profile(
     return _enforce_minimax_tool_adjacency(messages)
 
 
+# Cohere's own models by upstream name: ``CohereLabs/c4ai-command-a-03-2025``,
+# ``cohere/command-a``, ``command-r-plus``. Matched at the start of the name or
+# of a path segment, so a provider suffix (``DeepSeek-V4-Flash:cohere``) is not
+# one: another vendor's model that Cohere serves takes an empty turn.
+_COHERE_MODEL_RE = re.compile(
+    r"(?:^|/)(?:cohere(?:labs|forai)?[/._-]|c4ai-|command-(?:a|r7b|r|light|nightly)(?:[-:.]|$))",
+    re.IGNORECASE,
+)
+
+
+def drop_reasoning_only_turns(
+    upstream_model: str, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Drop assistant turns holding only reasoning, for Cohere's own models.
+
+    A reply cut off while thinking comes back as an assistant message with
+    empty content and ``reasoning_content``. Cohere was reported to refuse it
+    ("must have non-empty content or tool calls", #2137), and the client sends
+    it again with every later turn. Other upstreams read it, so this goes by
+    the model asked for, not by the profile, which names the provider.
+
+    Copy-on-write: the input list and its messages are never mutated.
+    """
+    if not _COHERE_MODEL_RE.search(upstream_model):
+        return messages
+    return [
+        msg
+        for msg in messages
+        if not (
+            msg.get("role") == "assistant"
+            and msg.get("reasoning_content")
+            and not msg.get("content")
+            and not msg.get("tool_calls")
+        )
+    ]
+
+
 def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop orphan tool_calls and downgrade orphan tool results for MiniMax.
 
@@ -220,7 +258,7 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
       the contiguous run immediately following that assistant answers its id.
       If some entries are orphaned the list is filtered; if none survive the
       ``tool_calls`` key is removed, and an assistant message left without
-      content is dropped entirely.
+      content or ``reasoning_content`` is dropped entirely.
     - A ``tool`` message survives only if its governing assistant (the nearest
       preceding non-tool message) kept a matching tool_call id; otherwise it
       is downgraded to a plain user message carrying the same content.
@@ -261,8 +299,12 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
             else:
                 stripped = {k: v for k, v in msg.items() if k != "tool_calls"}
                 content = stripped.get("content")
-                if content is None or content == "":
+                if (content is None or content == "") and not stripped.get("reasoning_content"):
                     continue  # tool_calls-only turn: nothing left worth sending
+                if content is None:
+                    # The turn's reasoning (#2137) is still worth sending; an
+                    # assistant message without tool_calls needs a content.
+                    stripped["content"] = ""
                 normalized.append(stripped)
         elif msg.get("role") == "tool":
             governing = i - 1

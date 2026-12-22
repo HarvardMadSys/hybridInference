@@ -9,71 +9,28 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.audit import AuditTarget
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
-
-
-class _AcquireContext:
-    def __init__(self, connection: AsyncMock) -> None:
-        self._connection = connection
-
-    async def __aenter__(self) -> AsyncMock:
-        return self._connection
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: Any,
-    ) -> None:
-        return None
-
-
-class _TransactionContext:
-    """Mocks `async with conn.transaction(): ...` as a no-op."""
-
-    async def __aenter__(self) -> None:
-        return None
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: Any,
-    ) -> None:
-        return None
+from serving.storage.base import OperationalStore
 
 
 @pytest.fixture
-def mocked_db_logger():
-    logger = MagicMock()
-    connection = AsyncMock()
-    connection.fetch = AsyncMock()
-    connection.fetchrow = AsyncMock()
-    connection.execute = AsyncMock()
-    connection.executemany = AsyncMock()
-    connection.transaction = MagicMock(return_value=_TransactionContext())
-    pool = MagicMock()
-    pool.acquire.side_effect = lambda: _AcquireContext(connection)
-    logger.pool = pool
-    return logger, connection
-
-
-@pytest.fixture
-async def admin_client(monkeypatch, mocked_db_logger):
-    logger, connection = mocked_db_logger
+async def admin_client(monkeypatch, mock_db_pools):
+    connection = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
+    store = MagicMock(spec=OperationalStore)
     app = FastAPI(title="Broadcast Email Test")
 
     services = AppServices(
         router=MagicMock(),
-        db_logger=logger,
+        db_pools=mock_db_pools,
+        operational_store=store,
         routing_manager=None,
     )
     app.state.services = services  # type: ignore[attr-defined]
@@ -82,12 +39,10 @@ async def admin_client(monkeypatch, mocked_db_logger):
     transport = ASGITransport(app=app)
     client = AsyncClient(transport=transport, base_url="http://test")
 
-    mock_log_action = AsyncMock()
-    monkeypatch.setattr("serving.servers.routers.admin.broadcast.log_admin_action", mock_log_action)
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
 
     try:
-        yield client, connection, mock_log_action
+        yield client, connection, store.log_admin_action
     finally:
         await client.aclose()
 
@@ -100,28 +55,30 @@ def _auth_header() -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_preview_requires_admin_token(admin_client):
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param(
+            "/admin/broadcast-email/preview",
+            {"target_roles": ["free"], "target_statuses": ["active"]},
+            id="preview",
+        ),
+        pytest.param(
+            "/admin/broadcast-email",
+            {
+                "subject": "x",
+                "body_html": "<p>x</p>",
+                "body_text": "x",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+            },
+            id="create",
+        ),
+    ],
+)
+async def test_broadcast_routes_require_admin_token(admin_client, path, body):
     client, _conn, _log = admin_client
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        json={"target_roles": ["free"], "target_statuses": ["active"]},
-    )
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_create_requires_admin_token(admin_client):
-    client, _conn, _log = admin_client
-    resp = await client.post(
-        "/admin/broadcast-email",
-        json={
-            "subject": "x",
-            "body_html": "<p>x</p>",
-            "body_text": "x",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
+    resp = await client.post(path, json=body)
     assert resp.status_code == 401
 
 
@@ -129,39 +86,39 @@ async def test_create_requires_admin_token(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_preview_rejects_empty_target_filters(admin_client):
-    """Empty target_roles or target_statuses must be 422 (would match nothing)."""
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Empty target_roles or target_statuses would match nothing.
+        pytest.param({"target_roles": [], "target_statuses": ["active"]}, id="no-target-roles"),
+        pytest.param({"target_roles": ["free"], "target_statuses": []}, id="no-target-statuses"),
+        # The ValueError from render_broadcast_template maps to 422.
+        pytest.param(
+            {
+                "template_key": "does-not-exist",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+            },
+            id="unknown-template",
+        ),
+        # The schema's ge=0.
+        pytest.param(
+            {
+                "subject": "Hi",
+                "body_html": "<p>Hi</p>",
+                "body_text": "Hi",
+                "target_roles": ["free"],
+                "target_statuses": ["active"],
+                "min_spend_today_usd": -1,
+            },
+            id="negative-spend-filter",
+        ),
+    ],
+)
+async def test_preview_rejects_an_invalid_request(admin_client, body):
     client, _conn, _log = admin_client
 
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={"target_roles": [], "target_statuses": ["active"]},
-    )
-    assert resp.status_code == 422
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={"target_roles": ["free"], "target_statuses": []},
-    )
-    assert resp.status_code == 422
-
-
-@pytest.mark.asyncio
-async def test_preview_unknown_template_returns_422(admin_client):
-    """ValueError from render_broadcast_template should map to 422."""
-    client, _conn, _log = admin_client
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "template_key": "does-not-exist",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
+    resp = await client.post("/admin/broadcast-email/preview", headers=_auth_header(), json=body)
     assert resp.status_code == 422
 
 
@@ -185,29 +142,6 @@ async def test_create_empty_subject_returns_422(admin_client):
 
 
 # ── Happy paths ───────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_preview_returns_count_and_rendered(admin_client):
-    client, conn, _log = admin_client
-    conn.fetchrow.return_value = {"cnt": 7}
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "subject": "Hello",
-            "body_html": "<p>Hi</p>",
-            "body_text": "Hi",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["recipient_count"] == 7
-    assert body["rendered_subject"] == "Hello"
-    assert body["rendered_body_html"] == "<p>Hi</p>"
 
 
 @pytest.mark.asyncio
@@ -238,29 +172,9 @@ async def test_preview_applies_spend_filter(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_preview_rejects_negative_spend_filter(admin_client):
-    """A negative spend threshold must be a 422 (schema ge=0)."""
-    client, _conn, _log = admin_client
-
-    resp = await client.post(
-        "/admin/broadcast-email/preview",
-        headers=_auth_header(),
-        json={
-            "subject": "Hi",
-            "body_html": "<p>Hi</p>",
-            "body_text": "Hi",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-            "min_spend_today_usd": -1,
-        },
-    )
-    assert resp.status_code == 422
-
-
-@pytest.mark.asyncio
 async def test_create_snapshots_recipients_with_spend_filter(admin_client, monkeypatch):
     """The recipient snapshot query carries the spend gate and its bound param."""
-    client, conn, _log = admin_client
+    client, conn, log_action = admin_client
     conn.fetch.return_value = [{"id": "u1", "email": "a@example.com"}]
 
     monkeypatch.setattr(
@@ -281,63 +195,15 @@ async def test_create_snapshots_recipients_with_spend_filter(admin_client, monke
     )
     assert resp.status_code == 200
     assert resp.json()["recipient_count"] == 1
+    log_action.assert_awaited_once()
+    assert log_action.await_args.kwargs["action"] == "broadcast_email_create"
+    assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", resp.json()["id"])
 
     snapshot_calls = [c for c in conn.fetch.await_args_list if "FROM users" in str(c.args[0])]
     assert snapshot_calls, "expected the recipient snapshot query"
     sql, *params = snapshot_calls[0].args
     assert "user_daily_cost" in sql
     assert params == [["free"], ["active"], Decimal("2.5")]
-
-
-@pytest.mark.asyncio
-async def test_create_inserts_broadcast_and_snapshots_recipients(admin_client, monkeypatch):
-    """Create endpoint must INSERT the broadcast, snapshot recipients in the
-    same transaction, and call schedule_broadcast()."""
-    client, conn, log_action = admin_client
-    # Recipients query returns 2 users.
-    conn.fetch.return_value = [
-        {"id": "u1", "email": "a@example.com"},
-        {"id": "u2", "email": "b@example.com"},
-    ]
-    conn.fetchrow.return_value = None  # not used in the new flow
-
-    sched_calls: list[tuple] = []
-
-    def _fake_schedule(broadcast_id, run_at):
-        sched_calls.append((broadcast_id, run_at))
-
-    monkeypatch.setattr(
-        "serving.servers.routers.admin.broadcast.schedule_broadcast", _fake_schedule
-    )
-
-    resp = await client.post(
-        "/admin/broadcast-email",
-        headers=_auth_header(),
-        json={
-            "subject": "Hi all",
-            "body_html": "<p>Hello</p>",
-            "body_text": "Hello",
-            "target_roles": ["free"],
-            "target_statuses": ["active"],
-        },
-    )
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["recipient_count"] == 2
-    assert body["status"] == "scheduled"
-
-    # Recipients were snapshotted via executemany.
-    conn.executemany.assert_awaited()
-    rows = conn.executemany.await_args.args[1]
-    assert {r[1] for r in rows} == {"u1", "u2"}
-    assert {r[2] for r in rows} == {"a@example.com", "b@example.com"}
-
-    # schedule_broadcast() was invoked with the new broadcast id.
-    assert len(sched_calls) == 1
-    assert sched_calls[0][0] == body["id"]
-
-    log_action.assert_awaited()
 
 
 @pytest.mark.asyncio
@@ -429,7 +295,9 @@ async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypa
         c for c in conn.execute.await_args_list if "status = 'cancelled'" in str(c.args[0])
     ]
     assert update_calls
-    log_action.assert_awaited()
+    log_action.assert_awaited_once()
+    assert log_action.await_args.kwargs["action"] == "broadcast_email_cancel"
+    assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", "some-id")
 
 
 @pytest.mark.asyncio

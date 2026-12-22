@@ -1,10 +1,7 @@
-"""Contract freeze: model registration semantics from models.yaml.
+"""Contract freeze: model registration semantics of a catalog document.
 
-Characterization tests for ``register_from_models_yaml`` ahead of the
-config-path / distribution-overlay migration.
-When the production models.yaml later moves into a distribution overlay,
-these tests must keep passing unchanged: they pin the loader's semantics,
-not the production catalog's contents.
+Characterization tests for ``register_from_models_document``: they pin the
+loader's semantics, not any deployment catalog's contents.
 """
 
 from __future__ import annotations
@@ -14,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers import registry
+from tests.fixtures.model_catalog import register_models_file
 
 FIXTURE_YAML = """\
 models:
@@ -48,7 +45,7 @@ def registered(tmp_path) -> tuple[FixedRouter, int]:
     p = tmp_path / "models.yaml"
     p.write_text(FIXTURE_YAML)
     exe = FixedRouter()
-    count, _infos = registry.register_from_models_yaml(exe, Path(p))
+    count, _infos = register_models_file(exe, Path(p))
     return exe, count
 
 
@@ -120,7 +117,7 @@ def test_omitted_optional_fields_fall_back_to_dataclass_defaults(tmp_path):
     p = tmp_path / "models.yaml"
     p.write_text(MINIMAL_YAML)
     exe = FixedRouter()
-    registry.register_from_models_yaml(exe, Path(p))
+    register_models_file(exe, Path(p))
 
     adapter, _weight = exe.routes["minimal-model"].adapters[0]
     cfg = adapter.config
@@ -141,7 +138,7 @@ def test_explicit_null_is_preserved_over_the_default(tmp_path):
         )
     )
     exe = FixedRouter()
-    registry.register_from_models_yaml(exe, Path(p))
+    register_models_file(exe, Path(p))
 
     adapter, _weight = exe.routes["minimal-model"].adapters[0]
     assert adapter.config.provider_model_id is None

@@ -30,6 +30,7 @@ function makeRequest(index: number): AdminRecentRequestItem {
     latency_ms: 1200,
     prompt_tokens: 100,
     completion_tokens: 50,
+    batch_job_id: null,
   };
 }
 
@@ -39,6 +40,8 @@ function mockPage(page: Partial<AdminRecentRequestsResponse>) {
     total: 25,
     limit: 25,
     offset: 0,
+    total_exact: true,
+    has_more: false,
     ...page,
   });
 }
@@ -77,6 +80,19 @@ describe('UserRecentRequests paging', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     await screen.findByText(/^26\D40 of 40$/);
     expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+  });
+
+  it("asks for the account's requests by its exact id, not the search", async () => {
+    mockPage({ total: 3, has_more: false });
+
+    render(<UserRecentRequests userId="user_1" />);
+
+    await screen.findByText('3 total');
+    const call = vi.mocked(listRecentRequests).mock.calls.at(-1);
+    // The search (3rd argument) matched any id, name or email containing it,
+    // reading every account's requests of the week; accountId is the 12th.
+    expect(call?.[2]).toBeUndefined();
+    expect(call?.[11]).toBe('user_1');
   });
 
   it('asks for a fresh total on Refresh only', async () => {

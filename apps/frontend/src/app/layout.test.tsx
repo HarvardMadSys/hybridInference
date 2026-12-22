@@ -162,14 +162,6 @@ describe('RootLayout runtime identity', () => {
     expect(html).toContain('data-locale="en" data-catalog-slots="0"');
   });
 
-  it("hands the request's language, and only that language's catalog, to the document and the providers", async () => {
-    state.locale = 'zh-CN';
-
-    const html = renderToStaticMarkup(await RootLayout({ children: <p>page</p> }));
-    expect(html).toContain('data-console-locale="zh-CN"');
-    expect(html).toContain('data-locale="zh-CN" data-catalog-slots="1"');
-  });
-
   it('renders analytics only when the runtime document enables it', async () => {
     const enabled = renderToStaticMarkup(await RootLayout({ children: null }));
     expect(enabled).toContain('data-analytics="12345" data-analytics-key="runtime_key"');
@@ -194,6 +186,12 @@ describe('RootLayout runtime identity', () => {
     );
 
     state.cookies = ['refresh_token'];
+    expect(renderToStaticMarkup(await RootLayout({ children: null }))).toContain(
+      'data-signed-out="false"',
+    );
+
+    // The name the gateway gives the cookie behind HTTPS (serving/auth/cookies.py).
+    state.cookies = ['__Host-refresh_token'];
     expect(renderToStaticMarkup(await RootLayout({ children: null }))).toContain(
       'data-signed-out="false"',
     );

@@ -2,27 +2,40 @@
 
 import { useId, useState } from 'react';
 
+import { isDocumentKeptSignedOut, OPENINFRA_HISTORY_PASSWORD_KEY } from '@/lib/api/client';
+import { announceCredentialKept } from '@/lib/auth/tabCredentials';
 import { fill } from '@/lib/utils/interpolate';
 import type { InfraFormat } from './format';
 import { InfraDialog, smallButton } from './InfraDialog';
 import { GRAINS, grainAccess } from './model';
 
-const PASSWORD_KEY = 'openinfra.history_password';
-
-/** The password this tab last gave for a fine history; '' for none. */
+/**
+ * The password this tab last gave for a fine history; '' for none. A document
+ * that runs the analytics counter drops it (keepDocumentSignedOut) and reads
+ * none, should one have been kept since.
+ */
 export function savedPassword(): string {
+  if (isDocumentKeptSignedOut()) return '';
   try {
-    return window.sessionStorage.getItem(PASSWORD_KEY) ?? '';
+    return window.sessionStorage.getItem(OPENINFRA_HISTORY_PASSWORD_KEY) ?? '';
   } catch {
     return '';
   }
 }
 
-/** Keep `password` for this tab, or forget the one kept when it is ''. */
+/**
+ * Keep `password` for this tab, or forget the one kept when it is ''. A
+ * document that runs the analytics counter keeps none. Keeping one tells the
+ * documents that run the counter, so Chrome evicts any it has cached rather
+ * than show it again with the password in the tab (tabCredentials.ts).
+ */
 export function savePassword(password: string): void {
   try {
-    if (password) window.sessionStorage.setItem(PASSWORD_KEY, password);
-    else window.sessionStorage.removeItem(PASSWORD_KEY);
+    if (!password) window.sessionStorage.removeItem(OPENINFRA_HISTORY_PASSWORD_KEY);
+    else if (!isDocumentKeptSignedOut()) {
+      window.sessionStorage.setItem(OPENINFRA_HISTORY_PASSWORD_KEY, password);
+      announceCredentialKept();
+    }
   } catch {
     // Without storage the password lasts until the page is reloaded.
   }

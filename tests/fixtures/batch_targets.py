@@ -90,8 +90,8 @@ def _setup(
 ) -> tuple[FastAPI, AppServices, _Upstream, _Embedder]:
     """The services as the registry leaves them.
 
-    An embedding model is registered the way ``register_from_models_yaml``
-    registers one: its adapter under the canonical id and each alias, and its
+    An embedding model is registered the way
+    ``register_from_models_document`` registers one: its adapter under the canonical id and each alias, and its
     access gate on the router under the same names. ``embed_role=None`` leaves
     the gate out, the inconsistency /v1/embeddings must refuse.
     """

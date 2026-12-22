@@ -277,7 +277,13 @@ async def snooze_alerts_endpoint(
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
 ) -> AlertSnoozeStatus:
-    """Suppress all alerts for ``duration_seconds`` from now.
+    """Suppress every alert but the administrator-activity ones for ``duration_seconds``.
+
+    The administrator-activity types (:data:`ADMIN_ACTIVITY_ALERT_TYPES`) report
+    what administrator credentials do, this snooze included, so it does not
+    hold them; only their own mute does, which needs the signed-in
+    administrator's confirmation and ends within
+    :data:`ADMIN_ACTIVITY_MAX_MUTE_SECONDS`.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """

@@ -1,0 +1,541 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/accounting.md:1
+msgid "Accounting Currency"
+msgstr "记账币种"
+
+#: ../operator/accounting.md:3
+msgid ""
+"The gateway keeps prices, charges and quotas in one ledger currency. It "
+"starts in USD, with no currency fields in API responses. Switching to CNY"
+" takes an offline, audited migration, after which the currency is fixed "
+"for good."
+msgstr ""
+"网关用一种账本币种记录价格、费用和额度。它一开始使用 USD，API 响应中没有币种字段。改用 CNY "
+"需要一次离线、可审计的迁移，之后币种就永久固定。"
+
+#: ../operator/accounting.md:5
+msgid "How amounts are kept"
+msgstr "金额如何保存"
+
+#: ../operator/accounting.md
+msgid "USD ledger (default)"
+msgstr "USD 账本（默认）"
+
+#: ../operator/accounting.md
+msgid "CNY ledger"
+msgstr "CNY 账本"
+
+#: ../operator/accounting.md
+msgid "Ledger columns"
+msgstr "账本列"
+
+#: ../operator/accounting.md
+msgid "the `*_usd` columns"
+msgstr "`*_usd` 列"
+
+#: ../operator/accounting.md
+msgid "the native `*_amount` columns (`NUMERIC(24, 12)`)"
+msgstr "原币 `*_amount` 列（`NUMERIC(24, 12)`）"
+
+#: ../operator/accounting.md
+msgid "`*_usd` columns"
+msgstr "`*_usd` 列"
+
+#: ../operator/accounting.md
+msgid "the ledger itself"
+msgstr "即账本本身"
+
+#: ../operator/accounting.md
+msgid ""
+"USD equivalents at the fixed rate, kept by the `accounting_sync_amounts` "
+"triggers"
+msgstr "按固定汇率折算的 USD 等值，由 `accounting_sync_amounts` 触发器维护"
+
+#: ../operator/accounting.md
+msgid "Arithmetic of a charge, a gate and a reservation"
+msgstr "费用、额度检查和预留的计算方式"
+
+#: ../operator/accounting.md
+msgid "binary floats"
+msgstr "二进制浮点数"
+
+#: ../operator/accounting.md
+msgid "exact decimals of the configured prices"
+msgstr "按所配置价格的精确十进制数计算"
+
+#: ../operator/accounting.md
+msgid "One counter or reservation increment rounds to"
+msgstr "每次计数器或预留增量舍入到"
+
+#: ../operator/accounting.md
+msgid "`0.000001` (half away from zero)"
+msgstr "`0.000001`（四舍五入，远离零）"
+
+#: ../operator/accounting.md
+msgid "`0.000000000001` (half away from zero)"
+msgstr "`0.000000000001`（四舍五入，远离零）"
+
+#: ../operator/accounting.md
+msgid "Request log `cost_usd`"
+msgstr "请求日志 `cost_usd`"
+
+#: ../operator/accounting.md
+msgid "`DECIMAL(12, 8)`"
+msgstr "`DECIMAL(12, 8)`"
+
+#: ../operator/accounting.md
+msgid "the USD equivalent of `cost_amount`"
+msgstr "`cost_amount` 的美元等值"
+
+#: ../operator/accounting.md
+msgid "Flat estimate, reservation ceiling, per-request ceiling"
+msgstr "固定预估、预留上限、单次请求上限"
+
+#: ../operator/accounting.md
+msgid "`0.01`, `5`, `1000` USD"
+msgstr "`0.01`、`5`、`1000` USD"
+
+#: ../operator/accounting.md
+msgid "the same USD constants at the fixed rate"
+msgstr "相同的 USD 常量按固定汇率换算"
+
+#: ../operator/accounting.md:16
+msgid ""
+"CNY amounts are never converted to USD and back; `*_usd` equivalents are "
+"derived one way. The rate (`usd_to_currency_rate`, CNY per USD) is fixed "
+"at migration with the date and source you record, not a live exchange "
+"rate."
+msgstr ""
+"CNY 金额从不先换算成 USD 再换回来；`*_usd` 等值只单向推导。汇率（`usd_to_currency_rate`，每 1 USD "
+"兑多少 CNY）在迁移时连同你记录的日期和来源一起固定，不是实时汇率。"
+
+#: ../operator/accounting.md:18
+msgid "Model prices"
+msgstr "模型价格"
+
+#: ../operator/accounting.md:20
+msgid ""
+"`pricing` and `pricing_schedule` are in the model's or route's "
+"`pricing_currency` (default `USD`): tokens per million, `request` per "
+"request, `image` per image. Ledger-currency prices are charged as "
+"written, USD prices on a CNY ledger are converted at the fixed rate, and "
+"anything else is refused."
+msgstr ""
+"`pricing` 和 `pricing_schedule` 使用模型或路由的 `pricing_currency`（默认 "
+"`USD`）：token 按每百万计，`request` 按每次请求计，`image` 按每张图片计。账本币种的价格按原样计费，CNY 账本上的 "
+"USD 价格按固定汇率换算，其他组合一律拒绝。"
+
+#: ../operator/accounting.md:22
+msgid ""
+"Automatic DeepSeek prices are never converted: a USD ledger reads the "
+"[English pricing page](https://api-"
+"docs.deepseek.com/quick_start/pricing/), a CNY ledger the [Chinese "
+"one](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/), and a "
+"snapshot in another currency is refused. See [Automatic DeepSeek prices"
+"](adding-models.md#automatic-deepseek-prices)."
+msgstr ""
+"DeepSeek 自动价格从不换算：USD 账本读取[英文价格页](https://api-"
+"docs.deepseek.com/quick_start/pricing/)，CNY 账本读取[中文价格页](https://api-"
+"docs.deepseek.com/zh-cn/quick_start/pricing/)，其他币种的快照会被拒绝。参见[自动获取 "
+"DeepSeek 价格](adding-models.md#automatic-deepseek-prices)。"
+
+#: ../operator/accounting.md:24
+msgid "API contracts"
+msgstr "API 约定"
+
+#: ../operator/accounting.md:26
+msgid "A `*_usd` field always means USD."
+msgstr "`*_usd` 字段始终表示 USD。"
+
+#: ../operator/accounting.md:28
+msgid ""
+"USD ledger: no `currency` field and no native amounts. A budget refusal "
+"(429) adds `X-Accounting-Currency: USD` and `X-RateLimit-Cost-Currency: "
+"USD`, the unit of the `X-RateLimit-*-Cost` headers."
+msgstr ""
+"USD 账本：没有 `currency` 字段，也没有原生金额。预算拒绝（429）会增加 `X-Accounting-Currency: USD`"
+" 和 `X-RateLimit-Cost-Currency: USD`，即 `X-RateLimit-*-Cost` 响应头的单位。"
+
+#: ../operator/accounting.md:29
+msgid ""
+"CNY ledger: responses add exact native amounts with `currency` beside the"
+" USD fields (`cost`, `quota`, `spent`, `remaining`, `daily_limit`, "
+"`budget_daily`, `usage_today` and the like). The model catalog adds "
+"`prices` and `currency`; `pricing` stays USD."
+msgstr ""
+"CNY 账本：响应在 USD 字段旁增加精确的原生金额和 "
+"`currency`（`cost`、`quota`、`spent`、`remaining`、`daily_limit`、`budget_daily`、`usage_today`"
+" 等）。模型目录增加 `prices` 和 `currency`；`pricing` 仍为 USD。"
+
+#: ../operator/accounting.md:30
+#, python-brace-format
+msgid ""
+"Writes send a native amount with the ledger `currency`, for example "
+"`{\"budget_daily\": \"50\", \"currency\": \"CNY\"}`; `budget_daily_usd` "
+"still means USD. Another currency, or both a native amount and its USD "
+"alias, is refused."
+msgstr ""
+"写入时发送原生金额和账本的 `currency`，例如 `{\"budget_daily\": \"50\", \"currency\": "
+"\"CNY\"}`；`budget_daily_usd` 仍表示 USD。其他币种，或同时发送原生金额及其 USD 别名，都会被拒绝。"
+
+#: ../operator/accounting.md:32
+#, python-brace-format
+msgid ""
+"These stay in USD on every ledger, for clients such as new-api, one-api, "
+"sub2api and the cloud agent: the OpenAI-compatible billing endpoints "
+"(`/v1/usage`, `/v1/dashboard/billing/*`), `/internal/agent-"
+"grants/{id}/usage` (`spent_usd`), batch `cost_usd`, `upstream_cost_usd`, "
+"RouteWise budgets and diagnostics, and the `X-RateLimit-*-Cost` headers. "
+"Provider balances keep their provider's units."
+msgstr ""
+"以下内容在任何账本上都保持 USD，供 new-api、one-api、sub2api 和云端 agent 等客户端使用：OpenAI "
+"兼容的计费端点（`/v1/usage`、`/v1/dashboard/billing/*`）、`/internal/agent-"
+"grants/{id}/usage`（`spent_usd`）、批次的 "
+"`cost_usd`、`upstream_cost_usd`、RouteWise 预算与诊断，以及 `X-RateLimit-*-Cost` "
+"响应头。provider 余额保持 provider 自己的单位。"
+
+#: ../operator/accounting.md:34
+msgid ""
+"Role default quotas (`user_daily_quota_<role>`) are stored in USD, but "
+"Admin shows and takes them in CNY on a CNY ledger. `GET /site-config` "
+"reports `accounting.currency`."
+msgstr ""
+"角色默认额度（`user_daily_quota_<role>`）以 USD 存储，但在 CNY 账本上，Admin 以 CNY "
+"显示和接受。`GET /site-config` 报告 `accounting.currency`。"
+
+#: ../operator/accounting.md:36
+msgid "Charging"
+msgstr "计费"
+
+#: ../operator/accounting.md:38
+msgid ""
+"Every request (chat, Responses, Anthropic `/v1/messages`, embeddings, "
+"playground, batches, inference grants, on-behalf requests) is charged at "
+"one billing point:"
+msgstr ""
+"每个请求（聊天、Responses、Anthropic "
+"`/v1/messages`、嵌入、Playground、批次、推理授权、代表他人的请求）都在同一个计费点计费："
+
+#: ../operator/accounting.md:40
+msgid ""
+"**Admission** checks the API key's budgets, then its project's, then the "
+"account's daily and monthly quotas."
+msgstr "**准入**：依次检查 API 密钥的预算、其项目的预算，以及账户的每日和每月额度。"
+
+#: ../operator/accounting.md:41
+msgid ""
+"The request **reserves** an estimate between the flat minimum and the "
+"reservation ceiling."
+msgstr "请求在固定最低值与预留上限之间**预留**一笔预估费用。"
+
+#: ../operator/accounting.md:42
+msgid ""
+"When it finishes, its **cost** goes to the account, key and project "
+"counters."
+msgstr "请求结束后，其**费用**计入账户、密钥和项目的计数器。"
+
+#: ../operator/accounting.md:44
+msgid ""
+"A failed or cancelled request pays what the billing point recorded, or "
+"nothing; a cut-off stream pays for what the upstream did, including "
+"stripped `<think>` blocks."
+msgstr "失败或被取消的请求按计费点记录的金额计费，没有则不计费；被中断的流按上游已完成的工作计费，包括被剥离的 `<think>` 块。"
+
+#: ../operator/accounting.md:46
+msgid ""
+"The gateway can't see hidden reasoning (Anthropic thinking, or reasoning "
+"an OpenAI-compatible upstream doesn't stream), so a stream cut off after "
+"it is charged at least the output cap the gateway sent or, if lower, "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND` (**Admin → Settings → Routing**, "
+"2,000 by default) per second since the request went upstream. A completed"
+" stream pays the usage the upstream reports, so routes that hide "
+"reasoning need `include_usage_in_stream`. See [Authentication and "
+"quota](../developer/architecture.md#2-authentication-and-quota)."
+msgstr ""
+"网关看不到隐藏的推理（Anthropic 的 thinking，或 OpenAI "
+"兼容上游不以流式返回的推理），因此在这之后被中断的流至少按网关发送的输出上限计费；若更低，则按自请求发往上游起每秒 "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND`（**Admin → Settings → Routing**，默认 "
+"2,000）计算。完整结束的流按上游报告的用量计费，因此隐藏推理的路由需要 "
+"`include_usage_in_stream`。参见[认证与额度](../developer/architecture.md#2"
+"-authentication-and-quota)。"
+
+#: ../operator/accounting.md:48
+#, python-brace-format
+msgid ""
+"Per-key and per-project budgets: {download}`2026-11-01-projects-and-api-"
+"keys-design.md <../agents/specs/2026-11-01-projects-and-api-keys-"
+"design.md>`. [User tags](user-tags.md) can lower quotas further."
+msgstr ""
+"按密钥和按项目的预算：{download}`2026-11-01-projects-and-api-keys-design.md "
+"<../agents/specs/2026-11-01-projects-and-api-keys-design.md>`。[用户标签"
+"](user-tags.md)可以进一步降低额度。"
+
+#: ../operator/accounting.md:50
+msgid "Cost and quota in each response"
+msgstr "每个响应中的费用与额度"
+
+#: ../operator/accounting.md:52
+msgid ""
+"`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the "
+"charge and remaining quota in `usage` (for streams, in the usage chunk or"
+" `response.completed` event)."
+msgstr ""
+"`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 在 `usage` "
+"中报告本次费用和剩余额度（流式响应则在 usage 数据块或 `response.completed` 事件中）。"
+
+#: ../operator/accounting.md:71
+msgid ""
+"`cost_usd` is the charge, including any structured-output retry, as the "
+"request log shows it, but capped at the per-request ceiling. Free models "
+"report `0`; unknown prices omit it."
+msgstr "`cost_usd` 是本次费用，包括任何结构化输出重试，与请求日志一致，但以单次请求上限封顶。免费模型报告 `0`；价格未知时省略。"
+
+#: ../operator/accounting.md:72
+msgid ""
+"`quota` is the key, project or account limit (daily or monthly) with the "
+"least left after this charge, with that limit's 429 fields. Organization "
+"limits are never reported; without user authentication there is no "
+"`quota`."
+msgstr ""
+"`quota` 是计入本次费用后剩余最少的密钥、项目或账户限额（每日或每月），字段与该限额的 429 相同。机构限额从不报告；未启用用户认证时没有"
+" `quota`。"
+
+#: ../operator/accounting.md:73
+msgid ""
+"`quota` counts spend as admission does, without running requests' "
+"estimates; back-to-back requests may count a cost twice, never miss one. "
+"In shared mode it is the counters as read."
+msgstr ""
+"`quota` "
+"按准入的方式计算已用金额，不含仍在运行的请求的预估；紧接着的请求可能把一笔费用计两次，但绝不漏计。在共享模式下，它就是读取到的计数器。"
+
+#: ../operator/accounting.md:74
+msgid ""
+"On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds "
+"`quota`, `spent`, `remaining` and `currency`."
+msgstr ""
+"在 CNY 账本上，`usage` 增加 `cost` 和 `currency`，`quota` 增加 "
+"`quota`、`spent`、`remaining` 和 `currency`。"
+
+#: ../operator/accounting.md:76
+msgid ""
+"Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's "
+"`cost_usd` and `quota`) are stripped. Anthropic `/v1/messages` responses "
+"have none."
+msgstr ""
+"上游放在 `usage` 中的费用字段（OpenRouter 的 `cost`、另一个网关的 `cost_usd` 和 "
+"`quota`）会被移除。Anthropic `/v1/messages` 的响应没有这些字段。"
+
+#: ../operator/accounting.md:78
+msgid "Shared accounting"
+msgstr "共享记账"
+
+#: ../operator/accounting.md:80
+msgid ""
+"In shared mode, `spend_reservations.amount` and "
+"`spend_reconciliations.amount` are in the ledger currency, settlement "
+"digests cover currency and rate, and crash reconciliation refuses log "
+"rows charged in another currency (`metadata.spend_currency`)."
+msgstr ""
+"在共享模式下，`spend_reservations.amount` 和 `spend_reconciliations.amount` "
+"使用账本币种，结算摘要包含币种和汇率，崩溃后的对账会拒绝以其他币种计费的日志行（`metadata.spend_currency`）。"
+
+#: ../operator/accounting.md:82
+msgid ""
+"`python -m serving.shared_spend status` lists a process with an older "
+"protocol (current is `2`) or another currency or rate as `unsupported` "
+"(and under `other_policy`); don't let it join the ledger. A process "
+"holding a cost not known to be written can't be sealed for a handoff."
+msgstr ""
+"`python -m serving.shared_spend status` 会把协议较旧（当前为 `2`）、或币种或汇率不同的进程列为 "
+"`unsupported`（同时列在 `other_policy` 下）；不要让它加入账本。持有一笔未确认已写入的费用的进程，不能为交接而封存。"
+
+#: ../operator/accounting.md:84
+msgid "Migrating to CNY"
+msgstr "迁移到 CNY"
+
+#: ../operator/accounting.md:86
+msgid ""
+"`python -m migrations upgrade` applies `0022_ledger_currency`, which adds"
+" the native columns, their triggers, the dashboard rollup's native sum "
+"and the audit table but converts nothing; the previous release keeps "
+"running and the ledger stays USD. The conversion happens only when you "
+"run `ops/accounting_currency.py`. For a new CNY deployment, do it before "
+"serving traffic."
+msgstr ""
+"`python -m migrations upgrade` 会应用 "
+"`0022_ledger_currency`，它添加原生金额列及其触发器、仪表盘汇总的原生金额合计和审计表，但不做任何换算；上一个版本可以继续运行，账本仍是"
+" USD。只有在你运行 `ops/accounting_currency.py` 时才会转换。对于新的 CNY 部署，请在承接流量之前完成转换。"
+
+#: ../operator/accounting.md:88
+msgid ""
+"The tool issues no DDL and fetches no rate: you pass a positive `--usd-"
+"to-currency-rate`, an ISO `--rate-date` and a nonempty `--rate-source`. "
+"It refuses `--apply` unless the schema is at this release's head, no "
+"other client is connected, and shared accounting is in `local` mode with "
+"no shared reservations, settlements or reconciliations."
+msgstr ""
+"该工具不执行 DDL，也不获取汇率：你需要提供正数的 `--usd-to-currency-rate`、ISO 格式的 `--rate-date`"
+" 和非空的 `--rate-source`。只有在 schema 处于本版本的最新修订、没有其他客户端连接，且共享记账处于 `local` "
+"模式、没有共享预留、结算或对账记录时，它才接受 `--apply`。"
+
+#: ../operator/accounting.md:90
+msgid ""
+"Before the maintenance window, choose and record the rate, back up the "
+"database and test the restore, and keep the previous configuration."
+msgstr "在维护窗口之前，选定并记录汇率，备份数据库并测试恢复，保留之前的配置。"
+
+#: ../operator/accounting.md:91
+msgid ""
+"Stop traffic and drain in-flight requests. Stop every gateway worker, "
+"rollup, scheduled job, maintenance process, database console and backup "
+"connection, and disable automatic restarts; the tool closes no "
+"connections itself."
+msgstr ""
+"停止流量并排空进行中的请求。停止所有网关 "
+"worker、汇总任务、定时任务、维护进程、数据库控制台和备份连接，并关闭自动重启；该工具本身不会关闭任何连接。"
+
+#: ../operator/accounting.md:92
+msgid "Preview, from the repository root:"
+msgstr "在仓库根目录预览："
+
+#: ../operator/accounting.md:102
+msgid ""
+"The read-only preview shows both policies and, per monetary column, row "
+"counts, the USD total and the proposed native total. Reconcile each table"
+" separately, since logs and rollups overlap."
+msgstr "只读的预览会显示新旧两个策略，并针对每个金额列显示行数、USD 合计和拟转换的原生合计。日志与汇总表相互重叠，因此要逐表分别核对。"
+
+#: ../operator/accounting.md:103
+msgid ""
+"Run the same command with `--apply`. In one serializable transaction it "
+"fills every native amount, records `accounting:policy` and "
+"`accounting:migration` in `site_settings` and writes an audit row to "
+"`accounting_currency_migrations`, leaving `*_usd` values alone. Keep the "
+"JSON result and check that `applied` and `migration_complete` are true. "
+"Rerunning the same policy returns `already_applied`; any other policy or "
+"rate is refused."
+msgstr ""
+"用 `--apply` 运行同一条命令。它在一个可串行化事务中填写所有原生金额，在 `site_settings` 中记录 "
+"`accounting:policy` 和 `accounting:migration`，并向 "
+"`accounting_currency_migrations` 写入一条审计行，`*_usd` 值保持不变。保存 JSON 结果，并确认 "
+"`applied` 和 `migration_complete` 为 true。再次运行相同策略会返回 "
+"`already_applied`；其他策略或汇率会被拒绝。"
+
+#: ../operator/accounting.md:104
+msgid ""
+"Before the gateway starts, declare the currency in `SITE_CONFIGURATION`, "
+"for example with `python -m serving.config.manage set SITE_CONFIGURATION "
+"'<json>'` in the backend image:"
+msgstr ""
+"在网关启动之前，在 `SITE_CONFIGURATION` 中声明币种，例如在后端镜像中运行 `python -m "
+"serving.config.manage set SITE_CONFIGURATION '<json>'`："
+
+#: ../operator/accounting.md:110
+msgid ""
+"The declaration never migrates anything. Startup refuses a declaration "
+"that differs from the ledger (none means USD), an invalid policy, a CNY "
+"policy without its completion marker, or missing native columns, triggers"
+" or audit table."
+msgstr ""
+"声明本身从不迁移任何东西。以下情况启动会被拒绝：声明与账本不一致（未声明即视为 USD）、策略无效、CNY "
+"策略缺少完成标记，或缺少原生金额列、触发器或审计表。"
+
+#: ../operator/accounting.md:111
+msgid ""
+"Before reopening traffic, check that `/site-config`, catalog `prices` and"
+" usage and quota fields show CNY, and check one controlled request and "
+"one quota change against the ledger."
+msgstr ""
+"重新开放流量之前，确认 `/site-config`、目录中的 `prices` 以及用量和额度字段都显示 "
+"CNY，并用一个受控请求和一次额度修改对照账本核对。"
+
+#: ../operator/accounting.md:113
+msgid "Compatibility and rollback"
+msgstr "兼容性与回滚"
+
+#: ../operator/accounting.md:115
+msgid ""
+"Images older than `0022_ledger_currency` would charge CNY as dollars, but"
+" none starts on this database: its compatibility floor "
+"(`0030_legacy_orgs_unused` since `0042_drop_legacy_objects`) is later."
+msgstr ""
+"早于 `0022_ledger_currency` 的镜像会把 CNY 当作美元计费，但它们都无法在本数据库上启动：其兼容下限（自 "
+"`0042_drop_legacy_objects` 起为 `0030_legacy_orgs_unused`）更晚。"
+
+#: ../operator/accounting.md:117
+msgid ""
+"A failed `--apply` rolls back; keep services stopped, fix the cause and "
+"rerun with the same inputs. An applied CNY policy can't be reversed or "
+"re-rated in place: to go back, stop every client, restore the pre-"
+"migration backup and configuration, and account for writes accepted "
+"since. Never fake a rollback by editing the declaration or policy rows or"
+" applying an inverse rate. The schema downgrade keeps every column."
+msgstr ""
+"`--apply` 失败时会回滚；保持服务停止，修正原因后用相同的输入重新运行。已应用的 CNY "
+"策略不能原地撤销或改用其他汇率：要退回，需停止所有客户端，恢复迁移前的备份和配置，并处理此后接受的写入。切勿通过编辑声明或策略行、或应用反向汇率来伪造回滚。schema"
+" 降级会保留所有列。"
+
+#: ../operator/accounting.md:119
+msgid "Databases built by a distribution"
+msgstr "由发行版构建的数据库"
+
+#: ../operator/accounting.md:121
+msgid ""
+"If your distribution's own revisions already created these objects, with "
+"the same `accounting_sync_amounts` function, columns and triggers:"
+msgstr "如果你的发行版自己的修订已经创建了这些对象，且 `accounting_sync_amounts` 函数、列和触发器都相同："
+
+#: ../operator/accounting.md:123
+msgid ""
+"Keep its released revisions (files, ids and parents) so they never run "
+"twice."
+msgstr "保留其已发布的修订（文件、id 和父修订），使它们永远不会运行两次。"
+
+#: ../operator/accounting.md:124
+msgid ""
+"Add one empty merge revision: `down_revision = (\"<distribution head>\", "
+"\"0022_ledger_currency\")`."
+msgstr ""
+"添加一个空的合并修订：`down_revision = (\"<distribution head>\", "
+"\"0022_ledger_currency\")`。"
+
+#: ../operator/accounting.md:125
+msgid ""
+"Upgrade. `0022_ledger_currency` checks the function digest "
+"(`SYNC_FUNCTION_SHA256`), adds only what is missing, converts nothing, "
+"and replaces only the `account_quotas` and `organizations` bridge "
+"functions (dropped later by `0030_legacy_orgs_unused`). It refuses a CNY "
+"database whose shared reservations or reconciliations lack native "
+"amounts, and doesn't raise the compatibility floor, so the previous image"
+" keeps starting."
+msgstr ""
+"升级。`0022_ledger_currency` "
+"会检查函数摘要（`SYNC_FUNCTION_SHA256`），只添加缺少的对象，不做任何换算，并且只替换 `account_quotas` 和 "
+"`organizations` 桥接函数（之后由 `0030_legacy_orgs_unused` "
+"删除）。它会拒绝共享预留或对账记录缺少原生金额的 CNY 数据库，并且不会提高兼容下限，因此上一个镜像仍可启动。"
+
+#: ../operator/accounting.md:126
+msgid "Keep `accounting.currency` declared in `SITE_CONFIGURATION`."
+msgstr "在 `SITE_CONFIGURATION` 中保留 `accounting.currency` 声明。"

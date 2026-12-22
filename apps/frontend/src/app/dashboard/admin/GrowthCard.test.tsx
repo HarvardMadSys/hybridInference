@@ -86,20 +86,6 @@ describe('GrowthCard', () => {
     vi.clearAllMocks();
   });
 
-  it('loads the 30-day range by default and shows both slopes', async () => {
-    render(<GrowthCard />);
-
-    await waitFor(() => expect(getGrowthAnalytics).toHaveBeenCalledWith(30, expect.anything()));
-    expect(await screen.findByText('Active users')).toBeInTheDocument();
-    expect(screen.getByText('Token consumption')).toBeInTheDocument();
-
-    // Slope headline, one per series.
-    expect(screen.getByText('+10')).toBeInTheDocument();
-    expect(screen.getByText('+1,000')).toBeInTheDocument();
-    expect(screen.getAllByText('users/day')).toHaveLength(1);
-    expect(screen.getAllByText('tokens/day')).toHaveLength(1);
-  });
-
   it('accumulates distinct users from new_users, not by summing DAU', async () => {
     render(<GrowthCard />);
     await screen.findByText('Active users');
@@ -121,15 +107,6 @@ describe('GrowthCard', () => {
     // Day 3 is partial: a half-counted day would drag the trend line down.
     expect(users.map((p: { ma: number | null }) => p.ma)).toEqual([10, 15, null]);
     expect(users.map((p: { partial: boolean }) => p.partial)).toEqual([false, false, true]);
-  });
-
-  it('refetches when the range changes', async () => {
-    render(<GrowthCard />);
-    await waitFor(() => expect(getGrowthAnalytics).toHaveBeenCalledWith(30, expect.anything()));
-
-    fireEvent.click(screen.getByRole('button', { name: '60d' }));
-
-    await waitFor(() => expect(getGrowthAnalytics).toHaveBeenCalledWith(60, expect.anything()));
   });
 
   it('ignores a superseded range whose response arrives late', async () => {

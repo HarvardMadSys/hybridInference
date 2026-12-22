@@ -13,17 +13,17 @@ from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
 from serving.accounting import Money, get_accounting_policy
-from serving.adapters.key_pool import KeyPoolExhausted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.config.batch_routes import batch_embedding_adapter, batch_route_refusal
 from serving.config.runtime_settings import get_runtime_settings
-from serving.exceptions import UpstreamModelQueued, user_safe_upstream_error
+from serving.exceptions import UpstreamModelQueued, scrub_error_for_user, user_safe_upstream_error
 from serving.grant_auth import ledger_attribution
-from serving.model_access import ModelAccessDenial, model_access_denial
+from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import effective_pricing, require_embedding_pricing
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
-from serving.servers.concurrency import enforce_user_concurrency
+from serving.servers.concurrency import enforce_user_concurrency, estimated_as
 from serving.servers.deps import (
     get_completions_logger,
     get_embedding_adapters,
@@ -32,8 +32,9 @@ from serving.servers.deps import (
     get_operational_store,
     get_router,
 )
+from serving.servers.embedding_fallback import rejects_the_input
 from serving.servers.model_availability import model_not_found_detail
-from serving.servers.request_body import json_body_after, json_body_schema
+from serving.servers.request_body import json_body_after, json_body_schema, take_json_body
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.servers.usage_billing import spent_now, with_billing, without_billing
 from serving.spend_ledger import ledger_for, spend_check_of
@@ -168,6 +169,7 @@ _embeddings_body = json_body_after(verify_api_key, EmbeddingRequest)
     # the ``request`` parameter); described here so the API schema shows it.
     openapi_extra=json_body_schema(EmbeddingRequest),
 )
+@estimated_as("embeddings")
 async def create_embeddings(
     http_request: Request,
     authorization: str | None = Header(None),
@@ -197,9 +199,9 @@ async def create_embeddings(
     # The validated model drops anything the embeddings schema does not
     # declare, so the body is read back raw for the session declaration --
     # validating it decoded and cached it, so this costs nothing and cannot
-    # fail on a request that got this far.
+    # fail on a request that got this far. Taken, so the request keeps no copy.
     try:
-        raw_body: Any = await http_request.json()
+        raw_body: Any = await take_json_body(http_request)
     except Exception:  # pragma: no cover - validation would have rejected it
         raw_body = None
     return await execute_embeddings(
@@ -330,6 +332,7 @@ async def execute_embeddings(
         pricing: dict[str, str] | None,
         error: str | None,
         endpoint_id: str | None = None,
+        served_model_id: str | None = None,
     ) -> None:
         if log_store is None or completions_logger is None or suppress_synthetic_logging:
             return
@@ -346,6 +349,7 @@ async def execute_embeddings(
             {
                 "request_id": request_id,
                 "model_id": model,
+                "served_model_id": served_model_id,
                 "provider": provider,
                 "prompt": request.input,
                 "response": response,
@@ -456,6 +460,8 @@ async def execute_embeddings(
     provider = getattr(adapter_config, "provider", None) or "unknown"
     endpoint_id = endpoint_id_for_config(adapter_config)
     pricing = effective_pricing(adapter_config)
+    # The model behind an alias, for the log rows from here on.
+    served_model_id = route_canonical_model_id(route, model)
 
     params: dict[str, Any] = {}
     if request.encoding_format is not None:
@@ -464,22 +470,28 @@ async def execute_embeddings(
         params["dimensions"] = request.dimensions
 
     try:
-        response = await adapter.embeddings(request.input, **params)
+        try:
+            response = await adapter.embeddings(request.input, **params)
+        finally:
+            # Attribute the log row and cost increment to the backend whose
+            # answer the request got. For a fallback chain
+            # (FallbackEmbeddingAdapter) that is the backend that served it --
+            # the staging canary rather than the primary when the primary is
+            # down -- or, on failure, the backend whose error ended the walk,
+            # which need not be the primary. Plain single-route adapters expose
+            # no ``serving_config``, so this is a no-op for them.
+            serving_cfg = getattr(adapter, "serving_config", None)
+            if serving_cfg is not None:
+                provider = getattr(serving_cfg, "provider", None) or provider
+                endpoint_id = endpoint_id_for_config(serving_cfg) or endpoint_id
+        if serving_cfg is not None:
+            pricing = effective_pricing(serving_cfg)
         # An upstream's own accounting is not the caller's (an upstream
         # gateway's quota, OpenRouter's cost), and need not fit the schema
         # validated below: dropped before it. The gateway's own is added once
         # the request is charged.
         if isinstance(response, dict) and isinstance(response.get("usage"), dict):
             response = {**response, "usage": without_billing(response["usage"])}
-        # Attribute the log row and cost increment to whichever backend actually
-        # served. For a fallback chain (FallbackEmbeddingAdapter) this may be the
-        # staging canary rather than the primary when the primary is down; plain
-        # single-route adapters expose no ``serving_config`` so this is a no-op.
-        serving_cfg = getattr(adapter, "serving_config", None)
-        if serving_cfg is not None:
-            provider = getattr(serving_cfg, "provider", None) or provider
-            endpoint_id = endpoint_id_for_config(serving_cfg) or endpoint_id
-            pricing = effective_pricing(serving_cfg)
         # Validate against the response schema *before* recording any success
         # side effects. ``response_model=EmbeddingResponse`` is only enforced
         # after the handler returns, so a malformed (but non-raising) upstream
@@ -492,6 +504,7 @@ async def execute_embeddings(
             _schedule_log(
                 provider=provider,
                 endpoint_id=endpoint_id,
+                served_model_id=served_model_id,
                 status_code=500,
                 response=None,
                 usage=None,
@@ -512,6 +525,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=200,
             response=_response_summary(response, model),
             usage=usage,
@@ -557,6 +571,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=exc.status,
             response=None,
             usage=None,
@@ -580,13 +595,28 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=exc.status,
             response=None,
             usage=None,
             pricing=None,
-            error=f"{exc.status} {exc.message}",
+            # The upstream's answer with its body, cut to the stored bound: the
+            # reason it gave, not only its status line.
+            error=format_exception_for_db(exc),
         )
-        raise HTTPException(exc.status, "Embedding service error") from exc
+        # A rejection of the request's input (``rejects_the_input``: a 400 or
+        # 422, for an input too long or empty, say) is answered with the
+        # upstream's status and its own reason, scrubbed as a chat error is, so
+        # the caller can see what to fix. Any other status keeps the generic
+        # message, as before: it can be about the route rather than the request
+        # (a 401 refuses the gateway's own key), and a 5xx body is often a
+        # proxy's error page.
+        detail = (
+            scrub_error_for_user(exc, None, exc.status)
+            if rejects_the_input(exc)
+            else "Embedding service error"
+        )
+        raise HTTPException(exc.status, detail) from exc
     except KeyPoolExhausted as exc:
         # Every key the adapter could use is muted or reserved above this
         # caller's tier — raised before anything was sent, a local
@@ -594,18 +624,26 @@ async def execute_embeddings(
         # clients back off for the mute window and the burst stays out of the
         # failed-request rule, instead of filing it as a 500 outage
         # (issue #1440; the anthropic surface maps the same condition to 429).
-        logger.warning(f"Embedding request rate-limited for model={model}: key pool exhausted")
+        # A pool holding no key at all is another matter: no wait fixes it, so
+        # the model is unavailable (503) until its route holds a key again.
+        no_key = isinstance(exc, KeyPoolEmpty)
+        key_pool_status = 503 if no_key else 429
+        if no_key:
+            logger.warning(f"Embedding request refused for model={model}: no API key configured")
+        else:
+            logger.warning(f"Embedding request rate-limited for model={model}: key pool exhausted")
         req_ctx.publish_upstream_provider(provider)
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
-            status_code=429,
+            served_model_id=served_model_id,
+            status_code=key_pool_status,
             response=None,
             usage=None,
             pricing=None,
             error=format_exception_for_db(exc),
         )
-        raise HTTPException(429, "Embedding service error") from exc
+        raise HTTPException(key_pool_status, "Embedding service error") from exc
     except Exception as exc:
         logger.error(f"Embedding request failed for model={model}: {exc}")
         # Reached only after dispatch, so an upstream is always attributable here
@@ -615,6 +653,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=500,
             response=None,
             usage=None,

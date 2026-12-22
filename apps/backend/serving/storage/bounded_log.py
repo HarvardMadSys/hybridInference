@@ -31,10 +31,10 @@ from __future__ import annotations
 import itertools
 from typing import TYPE_CHECKING, Any
 
-from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY
+from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Collection, Iterator
 
 #: Characters of a refused request's prompt, body or tool definitions a row
 #: keeps: the bound :data:`serving.observability.rejection_log.REJECTED_PROMPT_MAX_CHARS`
@@ -60,9 +60,16 @@ LOGGED_CONTENT_MAX_CHARS = 4 * 1024 * 1024
 #: :func:`bound_payload_leftovers`).
 LOGGED_FIELDS_MAX_CHARS = 65_536
 
-#: The body fields that carry a request's conversation, on every surface: the
-#: upstream reads them as the input it bills.
+#: The body fields that carry a request's conversation on the surfaces that log
+#: the body they were sent (Messages, embeddings): the upstream reads them as
+#: the input it bills. The chat surfaces read only ``messages`` and ``tools``
+#: and build their row's body before they serve (:func:`served_chat_body`).
 CONTENT_FIELDS = frozenset({"messages", "system", "tools", "input", "instructions", "prompt"})
+
+#: The fields of a served body that do not share :data:`LOGGED_FIELDS_MAX_CHARS`:
+#: its conversation, and what the dedup kept of each message besides the
+#: prompt column, which has a bound of its own (:func:`bound_payload_leftovers`).
+_UNSHARED_FIELDS = CONTENT_FIELDS | {MESSAGE_RESIDUAL_KEY}
 
 #: Most body fields outside the conversation a row considers; a body with more
 #: keeps the first ones. No request schema has a tenth of this.
@@ -290,14 +297,13 @@ def bounded_value(value: Any, max_chars: int) -> tuple[Any, bool]:
     return bounded_json(value, max_chars)
 
 
-def _bound_served_body(payload: dict[Any, Any]) -> tuple[dict[Any, Any], bool]:
-    """A served request's body: its conversation bounded, any other field whole or dropped."""
-    content = {key: value for key, value in payload.items() if key in CONTENT_FIELDS}
+def _logged_fields(
+    payload: dict[Any, Any], unshared: Collection[Any] = _UNSHARED_FIELDS
+) -> tuple[set[Any], bool]:
+    """The fields besides *unshared* a served row keeps of *payload*; whether any is not."""
     cut = False
-    if content:
-        content, cut = bounded_value(content, LOGGED_CONTENT_MAX_CHARS)
     sized: list[tuple[int, Any]] = []
-    others = (item for item in payload.items() if item[0] not in CONTENT_FIELDS)
+    others = (item for item in payload.items() if item[0] not in unshared)
     for count, (key, value) in enumerate(others):
         if count >= _MAX_FIELDS:
             cut = True
@@ -316,13 +322,70 @@ def _bound_served_body(payload: dict[Any, Any]) -> tuple[dict[Any, Any], bool]:
             break
         left -= size
         kept.add(key)
-    if not cut:
+    return kept, cut
+
+
+def _bound_served_body(payload: dict[Any, Any]) -> tuple[dict[Any, Any], bool]:
+    """A served request's body: its conversation bounded, any other field whole or dropped."""
+    content = {key: value for key, value in payload.items() if key in CONTENT_FIELDS}
+    cut = False
+    if content:
+        content, cut = bounded_value(content, LOGGED_CONTENT_MAX_CHARS)
+    if MESSAGE_RESIDUAL_KEY in payload:
+        residuals, residuals_cut = bounded_value(
+            payload[MESSAGE_RESIDUAL_KEY], LOGGED_FIELDS_MAX_CHARS
+        )
+        content[MESSAGE_RESIDUAL_KEY] = residuals
+        cut = cut or residuals_cut
+    kept, fields_cut = _logged_fields(payload)
+    if not (cut or fields_cut):
         return payload, False
     return {
-        key: content[key] if key in CONTENT_FIELDS else value
+        key: content[key] if key in _UNSHARED_FIELDS else value
         for key, value in payload.items()
         if key in kept or key in content
     }, True
+
+
+def served_chat_body(body: Any, *, messages: Any, tools: Any) -> tuple[Any, bool]:
+    """What the row of a chat request it serves keeps of *body*; and whether anything was cut.
+
+    For the chat surfaces, which build their row's body before they serve the
+    request, so that they need not hold the decoded body while it runs, a
+    stream for minutes. They read *body* only to validate it, and serve the
+    validated request: its messages (*messages*), which the row's prompt
+    column stores, its tools (*tools*), which its tools column stores, and
+    its options. So the body leaves messages and tools out, as
+    :mod:`serving.storage.payload_dedup` leaves them out when the row is
+    written, and keeps what each message held besides, which the request
+    schema ignored, under ``messages_extra`` held to
+    :data:`LOGGED_FIELDS_MAX_CHARS`. Every other field, an option or a field
+    these surfaces ignore (``system``, ``input``, ``instructions`` and
+    ``prompt`` among them), is kept whole while the fields fit in
+    :data:`LOGGED_FIELDS_MAX_CHARS` together, smallest first, and dropped
+    when it does not. The caller marks the row ``metadata.payload_truncated``
+    when anything was cut. Costs about what writing the row did: one
+    comparison of the messages with *messages*, and at most a budget's walk
+    per field.
+    """
+    if not isinstance(body, dict):
+        return bounded_value(body, LOGGED_FIELDS_MAX_CHARS)
+    stripped = strip_duplicated_payload_keys(body, stored_messages=messages, stored_tools=tools)
+    stripped, cut = bound_payload_leftovers(
+        stripped, prompt_stored=isinstance(messages, list) and bool(messages)
+    )
+    conversation = {key for key in ("messages", MESSAGE_RESIDUAL_KEY) if key in stripped}
+    if "tools" in stripped:
+        # Kept only when the tools column will not hold them: an empty or null list.
+        conversation.add("tools")
+        sent_tools, tools_cut = bounded_value(stripped["tools"], LOGGED_CONTENT_MAX_CHARS)
+        if tools_cut:
+            stripped = {**stripped, "tools": sent_tools}
+            cut = True
+    kept, fields_cut = _logged_fields(stripped, conversation)
+    return {
+        key: value for key, value in stripped.items() if key in conversation or key in kept
+    }, cut or fields_cut
 
 
 def _bound_served(log_data: dict[str, Any]) -> tuple[dict[str, Any], bool]:

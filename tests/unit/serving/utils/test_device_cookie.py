@@ -284,3 +284,59 @@ def test_nothing_is_issued_for_an_account_without_a_sign_in_identifier():
     remember_device(response, {"id": "u-phone", "email": None, "login_name": None}, None)
 
     assert response.headers.getlist("set-cookie") == []
+
+
+def _carrying(*copies: str) -> Request:
+    """A sign-in request to the console's host whose Cookie header carries every copy."""
+    cookie = "; ".join(f"{device_cookie_name()}={copy}" for copy in copies)
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/login",
+            "headers": [(b"host", b"console.example.org"), (b"cookie", cookie.encode())],
+        }
+    )
+
+
+@pytest.mark.parametrize("planted_last", [True, False])
+def test_a_copy_another_host_set_does_not_hide_the_browsers_entry(planted_last):
+    own = _issue(ADMIN)
+    # Well formed, and issued by the backend, but for another browser's account.
+    planted = _issue({"login_name": "someone-else"})
+    copies = (own, planted) if planted_last else (planted, own)
+
+    assert recognized_device(_carrying(*copies), "admin") == _recognized(own, "admin")
+    assert recognized_device(_carrying(*copies), "someone-else") is not None
+
+
+def test_a_sign_in_beside_a_planted_copy_expires_every_copy_and_keeps_the_entries():
+    own = _issue(ALICE)
+    planted = _issue({"login_name": "someone-else"})
+    response = Response()
+
+    remember_device(response, ADMIN, _carrying(own, planted))
+
+    headers = response.headers.getlist("set-cookie")
+    expired = [header for header in headers if "max-age=0" in header.lower()]
+    # Every copy is expired ahead of the new cookie, which a browser applies last.
+    assert headers[:-1] == expired
+    places = set()
+    for header in expired:
+        attributes = dict(part.strip().partition("=")[::2] for part in header.split(";")[1:])
+        places.add((attributes.get("Domain"), attributes["Path"]))
+    assert {(None, "/auth"), ("example.org", "/auth"), ("example.org", "/")} <= places
+    cookie = headers[-1].split(";", 1)[0].split("=", 1)[1]
+    assert _recognized(cookie, "admin") is not None
+    assert _recognized(cookie, "alice@example.com") == _recognized(own, "alice@example.com")
+
+
+@pytest.mark.parametrize("session", ["__Host-refresh_token", "__Secure-refresh_token"])
+def test_the_name_leaves_off_the_session_cookies_prefix(monkeypatch, session):
+    # __Host- allows no path but `/`, and this cookie is kept under /auth.
+    monkeypatch.setattr(settings, "refresh_token_cookie_name", session)
+
+    header = _set_cookie(ADMIN)
+
+    assert device_cookie_name() == "refresh_token_device"
+    assert "path=/auth" in {part.strip().lower() for part in header.split(";")[1:]}

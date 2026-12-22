@@ -1,0 +1,448 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/provider-adapters.md:1
+msgid "Writing a Provider Adapter"
+msgstr "编写 provider adapter"
+
+#: ../developer/provider-adapters.md:3
+msgid ""
+"An adapter lets the gateway talk to a new provider. Another model from a "
+"supported provider needs no code; see [Adding a New Model](../operator"
+"/adding-models.md)."
+msgstr ""
+"adapter 让网关能与新的 provider 通信。从已支持的 provider "
+"提供另一个模型不需要写代码；见[添加新模型](../operator/adding-models.md)。"
+
+#: ../developer/provider-adapters.md:7
+msgid "Step 1: decide whether you need an adapter at all"
+msgstr "第 1 步：先判断到底需不需要 adapter"
+
+#: ../developer/provider-adapters.md:9
+msgid ""
+"For an OpenAI-style `/chat/completions` endpoint, **don't write an "
+"adapter.** Add a provider profile for its usage or path quirks in "
+"`apps/backend/serving/adapters/profiles.py`, then edit `_build_adapter` "
+"in `apps/backend/serving/servers/registry.py` (called by `_make_adapter`)"
+" twice:"
+msgstr ""
+"对于 OpenAI 风格的 `/chat/completions` 端点，**不要编写 adapter**。在 "
+"`apps/backend/serving/adapters/profiles.py` 中添加一个 provider "
+"profile，描述它在用量或路径上的差异，然后修改 `apps/backend/serving/servers/registry.py` 中的 "
+"`_build_adapter`（由 `_make_adapter` 调用）的两处："
+
+#: ../developer/provider-adapters.md:38
+msgid ""
+"Also add the kind to `RESERVED_PROVIDER_LABELS`, the kinds the catalog "
+"accepts and routes may not use as labels (a test catches a missing one), "
+"and to `_STREAM_USAGE_DEFAULT_KINDS` if the provider answers "
+"`stream_options.include_usage` with a final usage chunk. `deepseek`, "
+"`zai`, `kimi` and `minimax` are built this way."
+msgstr ""
+"还要把这个 kind 加入 `RESERVED_PROVIDER_LABELS`，即模型目录接受、路由不得用作标签的 "
+"kind（漏加会被测试发现）；如果 provider 会用最后一个用量块回应 "
+"`stream_options.include_usage`，再把它加入 "
+"`_STREAM_USAGE_DEFAULT_KINDS`。`deepseek`、`zai`、`kimi` 和 `minimax` "
+"都是这样构建的。"
+
+#: ../developer/provider-adapters.md:43
+msgid ""
+"A different wire format (Gemini's `generateContent`, the Anthropic "
+"Messages API, OpenRouter's provider-pinning fields) needs an adapter and "
+"its own branch, like `gemini`, `claude`, `anthropic` and `openrouter`:"
+msgstr ""
+"协议格式不同时（Gemini 的 `generateContent`、Anthropic Messages API、OpenRouter "
+"用于固定上游的字段）需要一个 adapter 和它自己的分支，就像 `gemini`、`claude`、`anthropic` 和 "
+"`openrouter` 那样："
+
+#: ../developer/provider-adapters.md:52
+msgid "Step 2: write the adapter (custom protocols only)"
+msgstr "第 2 步：编写 adapter（仅限自定义协议）"
+
+#: ../developer/provider-adapters.md:54
+msgid ""
+"Otherwise, create `apps/backend/serving/adapters/your_provider.py`. "
+"Imports start with `serving.` or `routing.`, since the package root is "
+"`apps/backend`:"
+msgstr ""
+"否则，创建 `apps/backend/serving/adapters/your_provider.py`。包的根目录是 "
+"`apps/backend`，所以导入以 `serving.` 或 `routing.` 开头："
+
+#: ../developer/provider-adapters.md:208
+msgid "Export it from `apps/backend/serving/adapters/__init__.py`:"
+msgstr "在 `apps/backend/serving/adapters/__init__.py` 中导出它："
+
+#: ../developer/provider-adapters.md:219
+msgid "Then import it in `apps/backend/serving/servers/registry.py`:"
+msgstr "然后在 `apps/backend/serving/servers/registry.py` 中导入它："
+
+#: ../developer/provider-adapters.md:228
+msgid "Step 3: add the model to your registry"
+msgstr "第 3 步：把模型加进注册表"
+
+#: ../developer/provider-adapters.md:230
+msgid ""
+"Add an entry like this to the catalog's `models` list (**Admin → Routing "
+"→ Models**); the [Configuration Reference](../operator/adding-models.md"
+"#configuration-reference) explains each field:"
+msgstr ""
+"在模型目录的 `models` 列表中（**Admin → Routing → "
+"Models**）加入类似这样的条目；[配置参考](../operator/adding-models.md#configuration-"
+"reference)解释了每个字段："
+
+#: ../developer/provider-adapters.md:257
+msgid "Step 4: set the variables"
+msgstr "第 4 步：设置变量"
+
+#: ../developer/provider-adapters.md:259
+msgid ""
+"Add both in **Admin → Settings → Providers** (**Add variable**), mark the"
+" key **Secret** and restart. Without a database the gateway reads them "
+"from `.env`; with one, it copies them from `.env` at startup unless the "
+"name is already stored:"
+msgstr ""
+"在 **Admin → Settings → Providers** 中添加这两个变量（**Add variable**），把 key 标记为 "
+"**Secret**，然后重启。没有数据库时，网关从 `.env` 读取它们；有数据库时，网关在启动时把它们从 `.env` "
+"复制进来，除非数据库中已存有同名的值："
+
+#: ../developer/provider-adapters.md:269
+#, python-brace-format
+msgid ""
+"An empty `${VAR}` in `api_key`, `api_keys` or `base_url` makes the "
+"gateway skip the whole model and log both names; mark the route "
+"`optional: true` to skip only that route."
+msgstr ""
+"如果 `api_key`、`api_keys` 或 `base_url` 中的 `${VAR}` "
+"为空，网关会跳过整个模型，并在日志中写明这两个名字；把路由标记为 `optional: true` 就只跳过这条路由。"
+
+#: ../developer/provider-adapters.md:273
+msgid ""
+"Then restart the backend and send the model a request as in [Verify it "
+"through the gateway](../operator/adding-models.md#verify-it-through-the-"
+"gateway)."
+msgstr ""
+"然后重启后端，按[通过网关验证](../operator/adding-models.md#verify-it-through-the-"
+"gateway)中的做法向该模型发一个请求。"
+
+#: ../developer/provider-adapters.md:276
+msgid "Deployment-local adapters"
+msgstr "部署自带的 adapter"
+
+#: ../developer/provider-adapters.md:278
+msgid ""
+"A deployment can add an adapter without touching the built-in dispatch by"
+" registering a factory from a module's synchronous, no-argument "
+"`register()`:"
+msgstr "部署可以从一个模块不带参数的同步 `register()` 中注册工厂，加入 adapter，而不必改动内置的分发逻辑："
+
+#: ../developer/provider-adapters.md:294
+msgid ""
+"Set `BACKEND_EXTENSIONS` to the module and use `\"kind\": "
+"\"example_service\"` in the catalog. The factory gets the route "
+"configuration before built-in defaults, so it supplies its own profile "
+"and path defaults. Registering a kind twice fails; replacing a built-in "
+"kind needs `override=True` and is logged. See [Backend Extensions"
+"](backend-extensions.md)."
+msgstr ""
+"把 `BACKEND_EXTENSIONS` 设为这个模块，并在模型目录中使用 `\"kind\": "
+"\"example_service\"`。工厂拿到的是应用内置默认值之前的路由配置，所以要自己提供 profile 和路径默认值。同一个 kind"
+" 注册两次会失败；替换内置 kind 需要 `override=True`，并会记录日志。见[后端扩展](backend-"
+"extensions.md)。"
+
+#: ../developer/provider-adapters.md:299
+msgid "BaseAdapter API reference"
+msgstr "BaseAdapter API 参考"
+
+#: ../developer/provider-adapters.md:301
+msgid ""
+"Every adapter subclasses `BaseAdapter` "
+"(`apps/backend/serving/adapters/base.py`) and implements:"
+msgstr "每个 adapter 都继承 `BaseAdapter`（`apps/backend/serving/adapters/base.py`），并实现："
+
+#: ../developer/provider-adapters.md:316
+msgid ""
+"The base class serves the Anthropic Messages API by translating "
+"`messages()` and `stream_messages()` to these; an Anthropic-native "
+"adapter overrides them. It also provides these helpers and attributes:"
+msgstr ""
+"基类通过把 `messages()` 和 `stream_messages()` 转换成这两个方法来提供 Anthropic Messages "
+"API；原生使用 Anthropic 格式的 adapter 会覆盖它们。基类还提供这些辅助方法和属性："
+
+#: ../developer/provider-adapters.md:353
+msgid "Capabilities"
+msgstr "能力"
+
+#: ../developer/provider-adapters.md:355
+msgid ""
+"Images: with `\"input_modalities\": [\"text\", \"image\"]`, handle image "
+"content blocks in `chat_completion`. Narrower route modalities keep media"
+" from text-only fallbacks."
+msgstr ""
+"图像：声明了 `\"input_modalities\": [\"text\", \"image\"]` 时，在 "
+"`chat_completion` 中处理图像内容块。路由声明更窄的模态，可以让纯文本的回退路由收不到媒体。"
+
+#: ../developer/provider-adapters.md:358
+msgid ""
+"Tools: with `\"supports_tools\": true`, convert tool calls to the OpenAI "
+"shape and pass them to `format_response(tool_calls=...)`."
+msgstr ""
+"工具：设置 `\"supports_tools\": true` 后，把工具调用转换成 OpenAI 格式，传给 "
+"`format_response(tool_calls=...)`。"
+
+#: ../developer/provider-adapters.md:360
+msgid ""
+"Structured output: with `\"supports_structured_output\": true`, forward "
+"`response_format` ([checks below](#structured-output-checks))."
+msgstr ""
+"结构化输出：设置 `\"supports_structured_output\": true` 后，转发 "
+"`response_format`（[见下文的检查](#structured-output-checks)）。"
+
+#: ../developer/provider-adapters.md:362
+msgid ""
+"Concurrency: don't add a limiter; the gateway caps open requests per key "
+"and lowers the cap on 429 ([Outbound concurrency](../operator/routing.md"
+"#outbound-concurrency)). Wrap the upstream call in a slot from "
+"`apps/backend/serving/adapters/upstream_limiter.py`."
+msgstr ""
+"并发：不要自己加限流器；网关会限制每个 key 上同时打开的请求数，并在收到 429 "
+"时降低上限（[出站并发](../operator/routing.md#outbound-concurrency)）。用 "
+"`apps/backend/serving/adapters/upstream_limiter.py` 提供的槽位包住上游调用。"
+
+#: ../developer/provider-adapters.md:368
+msgid "Structured output checks"
+msgstr "结构化输出检查"
+
+#: ../developer/provider-adapters.md:370
+msgid ""
+"Adapters needn't validate structured output. The OpenAI-compatible "
+"adapter puts the format in the prompt when an endpoint can't take it; "
+"`kind: vllm` routes get `structured_outputs` with "
+"`disable_any_whitespace`; and a non-streaming reply that isn't valid JSON"
+" for the schema is retried up to twice with the schema in the prompt "
+"(unless `max_tokens` cut it off). If none conforms, the last reply is "
+"returned and `metadata.structured_output` in the request log records the "
+"attempts."
+msgstr ""
+"adapter 不需要校验结构化输出。端点不支持时，兼容 OpenAI 的 adapter 会把格式写进提示词；`kind: vllm` "
+"的路由会收到带 `disable_any_whitespace` 的 `structured_outputs`；非流式回复如果不是符合 "
+"schema 的有效 JSON，会带着写进提示词的 schema 最多重试两次（被 `max_tokens` "
+"截断的除外）。如果没有一次符合要求，就返回最后一次回复，请求日志的 `metadata.structured_output` 会记录这些尝试。"
+
+#: ../developer/provider-adapters.md:378
+msgid ""
+"The check runs on the event loop, so it's bounded and never runs the "
+"schema's regexes or formats. A reply it skips is held only to being JSON,"
+" counted as conforming and logged as `structured_output_unchecked` with "
+"the reason (a schema refused at build time is logged then, not per "
+"reply). Upstream schema enforcement still applies. It skips:"
+msgstr ""
+"检查在事件循环上运行，所以有上限，并且从不执行 schema 中的正则表达式或 format。被跳过的回复只要求是 JSON，记为符合要求，并以 "
+"`structured_output_unchecked` 及原因记入日志（在构建检查时就被拒绝的 schema "
+"只在那时记录，不会随每个回复记录）。上游对 schema 的执行仍然有效。以下情况会跳过："
+
+#: ../developer/provider-adapters.md:384
+msgid ""
+"schemas with over 64 KiB of JSON text, 64 levels of nesting, 8,192 "
+"objects and arrays, 1,000 members in one of them, or 2,048 arrays and "
+"objects in `enum` and `const` values; a `$ref` other than a JSON pointer "
+"into the schema of at most 32 segments and 512 characters; a dynamic or "
+"recursive reference or anchor; an `$id` or `$schema` below the root; or "
+"`true` or `false` among `anyOf` or `oneOf` branches;"
+msgstr ""
+"JSON 文本超过 64 KiB、嵌套 64 层、含 8,192 个对象和数组、其中某一个有 1,000 个成员，或 `enum` 和 "
+"`const` 值中有 2,048 个数组和对象的 schema；不是指向 schema 内部、最多 32 段和 512 个字符的 JSON "
+"pointer 的 `$ref`；动态或递归的引用或锚点；根以下的 `$id` 或 `$schema`；或 `anyOf`、`oneOf` "
+"分支中的 `true` 或 `false`；"
+
+#: ../developer/provider-adapters.md:390
+msgid "replies nested deeper than their length allows;"
+msgstr "嵌套深度超出其长度所允许的回复；"
+
+#: ../developer/provider-adapters.md:391
+msgid "replies that don't fit the time budget."
+msgstr "超出时间预算的回复。"
+
+#: ../developer/provider-adapters.md:393
+msgid ""
+"**Nesting.** Errors copy the nested part once per level, so a reply may "
+"nest only as deep as keeps the copies within 4 MiB, and never past 64 "
+"levels. A character costs up to 4 bytes in an ASCII-only reply, 12 when "
+"all are within U+FFFF and 40 with any beyond, such as an emoji; with a "
+"`\\u` escape, up to 16 in an ASCII reply. In practice:"
+msgstr ""
+"**嵌套**。错误信息会在每一层把嵌套部分复制一次，所以回复的嵌套深度只能让这些副本保持在 4 MiB 以内，并且从不超过 64 层。纯 "
+"ASCII 回复中每个字符最多算 4 字节，全部在 U+FFFF 以内时算 12 字节，含有超出的字符（例如 emoji）时算 40 字节；使用 "
+"`\\u` 转义时，ASCII 回复中最多算 16 字节。实际上："
+
+#: ../developer/provider-adapters.md
+msgid "Reply"
+msgstr "回复"
+
+#: ../developer/provider-adapters.md
+msgid "64 levels up to"
+msgstr "可嵌套 64 层的长度上限"
+
+#: ../developer/provider-adapters.md
+msgid "Shallower"
+msgstr "更浅"
+
+#: ../developer/provider-adapters.md
+msgid "ASCII"
+msgstr "ASCII"
+
+#: ../developer/provider-adapters.md
+msgid "16 KiB"
+msgstr "16 KiB"
+
+#: ../developer/provider-adapters.md
+msgid "8 levels at 128 KiB"
+msgstr "128 KiB 时 8 层"
+
+#: ../developer/provider-adapters.md
+msgid "Chinese"
+msgstr "中文"
+
+#: ../developer/provider-adapters.md
+msgid "some 5,400 characters"
+msgstr "约 5,400 个字符"
+
+#: ../developer/provider-adapters.md
+msgid "16 levels at some 21,800"
+msgstr "约 21,800 个字符时 16 层"
+
+#: ../developer/provider-adapters.md
+msgid "With an emoji"
+msgstr "含 emoji"
+
+#: ../developer/provider-adapters.md
+msgid "some 1,600 characters"
+msgstr "约 1,600 个字符"
+
+#: ../developer/provider-adapters.md
+msgid "16 levels at some 6,500"
+msgstr "约 6,500 个字符时 16 层"
+
+#: ../developer/provider-adapters.md:405
+msgid ""
+"Any reply may nest 2 levels (an array of objects); 128 KiB nested 9 deep "
+"is held only to being JSON."
+msgstr "任何回复都可以嵌套 2 层（由对象组成的数组）；嵌套 9 层的 128 KiB 回复只要求是 JSON。"
+
+#: ../developer/provider-adapters.md:408
+msgid ""
+"**Time budget.** One request's checks, retries and nesting measurement "
+"included, stop at their next step after 5 ms of processor time or 10 ms "
+"of wall-clock time. The running step finishes; its time grows with the "
+"schema (within the limits above) or the reply, which it can describe "
+"twice in errors at up to some 100 ns a character plus up to some 2 ms of "
+"copies (some 40 ns a character in a reply too long for 4 MiB at 2 "
+"levels). One took some 25 ms on a 128 KB reply. Building a check for a "
+"schema not checked recently can add a few milliseconds outside the "
+"budget. Depending on machine and shape, replies of a few hundred small "
+"objects or a thousand integers go unchecked, or only some ten items under"
+" a 20-way `anyOf` when each matches one of its last branches."
+msgstr ""
+"**时间预算**。一个请求的各项检查（包括重试和嵌套测量）在用掉 5 ms 处理器时间或 10 ms "
+"挂钟时间后，会在下一步停止。正在进行的那一步仍会完成；它的时间随 "
+"schema（在上述限制内）或回复增长，一步可能在错误信息里把回复描述两次，每个字符最多约 100 ns，复制最多再加约 2 ms（对于长到嵌套 "
+"2 层就超过 4 MiB 的回复，每个字符约 40 ns）。对 128 KB 的回复，一步用了约 25 ms。为最近没有检查过的 schema "
+"构建检查，可能还要在预算之外多花几毫秒。视机器和结构而定，几百个小对象或一千个整数组成的回复会不经检查；当每一项都匹配 20 路 `anyOf` "
+"的最后几个分支之一时，只有约十项就会不经检查。"
+
+#: ../developer/provider-adapters.md:419
+msgid "Checklist"
+msgstr "检查清单"
+
+#: ../developer/provider-adapters.md:421
+msgid ""
+"`format_response()` returns the OpenAI shape: integer `UsageInfo` fields "
+"and a `finish_reason` of `stop`, `length`, `content_filter` or "
+"`tool_calls`."
+msgstr ""
+"`format_response()` 返回 OpenAI 格式：`UsageInfo` 字段为整数，`finish_reason` 取 "
+"`stop`、`length`、`content_filter` 或 `tool_calls`。"
+
+#: ../developer/provider-adapters.md:423
+msgid ""
+"If the upstream names the stop string it matched, as vLLM and SGLang do, "
+"put it in the reply and in a stream's final chunk under "
+"`MATCHED_STOP_KEY` (`serving/protocols/openai_chat_serializer.py`). "
+"`/v1/messages` then reports `stop_reason: \"stop_sequence\"`; the chat "
+"surface strips the key."
+msgstr ""
+"如果上游给出了它匹配到的停止字符串（vLLM 和 SGLang 会给出），就把它放进回复和流的最后一个数据块，键为 "
+"`MATCHED_STOP_KEY`（`serving/protocols/openai_chat_serializer.py`）。`/v1/messages` 随后返回 "
+"`stop_reason: \"stop_sequence\"`；chat 接口会去掉这个键。"
+
+#: ../developer/provider-adapters.md:427
+msgid ""
+"Usage is provider-reported when possible, else `estimate_prompt_tokens()`"
+" and `estimate_text_tokens()`."
+msgstr ""
+"尽量使用 provider 报告的用量，否则用 `estimate_prompt_tokens()` 和 "
+"`estimate_text_tokens()`。"
+
+#: ../developer/provider-adapters.md:425
+#, python-brace-format
+msgid ""
+"Streams emit SSE lines (`data: {json}\\n\\n`) via "
+"`format_stream_chunk()`, the first content chunk immediately (it sets "
+"time to first token), then `make_final_usage_chunk()` and "
+"`done_sentinel()`, skipping invalid JSON lines."
+msgstr ""
+"流通过 `format_stream_chunk()` 输出 SSE 行（`data: "
+"{json}\\n\\n`），拿到第一个内容块就立即发送（首 token 时间以它为准），然后是 "
+"`make_final_usage_chunk()` 和 `done_sentinel()`，并跳过不是有效 JSON 的行。"
+
+#: ../developer/provider-adapters.md:429
+msgid ""
+"Requests use `self.http.json_post_with_retry()` and give useful provider "
+"errors."
+msgstr "请求使用 `self.http.json_post_with_retry()`，并给出有用的 provider 错误信息。"
+
+#: ../developer/provider-adapters.md:431
+msgid ""
+"Shapes follow `apps/backend/serving/schemas.py`; provider logic stays out"
+" of shared code."
+msgstr "结构与 `apps/backend/serving/schemas.py` 一致；provider 特有的逻辑不进入共享代码。"
+
+#: ../developer/provider-adapters.md:433
+msgid "Both paths are tested, including large prompts."
+msgstr "两条路径都经过测试，包括大型提示词。"
+
+#: ../developer/provider-adapters.md:434
+#, python-brace-format
+msgid ""
+"Keys, cookies and endpoints are settings referenced as `${NAME}`; the "
+"catalog refuses inline credentials, detected by the key they sit under."
+msgstr "key、cookie 和端点都是用 `${NAME}` 引用的设置项；模型目录拒绝内联凭据，按凭据所在的键来识别它们。"
+
+#: ../developer/provider-adapters.md:437
+msgid ""
+"Read `apps/backend/serving/adapters/gemini.py` (a non-OpenAI format) and "
+"the `deepseek` profile in `apps/backend/serving/adapters/profiles.py` (no"
+" adapter file) as examples, and [Architecture](architecture.md#adapters) "
+"for where adapters sit."
+msgstr ""
+"参考示例：`apps/backend/serving/adapters/gemini.py`（非 OpenAI 格式），以及 "
+"`apps/backend/serving/adapters/profiles.py` 中的 `deepseek` profile（没有 "
+"adapter 文件）；adapter 在请求中的位置见[架构](architecture.md#adapters)。"

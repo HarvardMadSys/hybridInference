@@ -112,6 +112,8 @@ export function ProviderKeysTab({
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider);
   const [keys, setKeys] = useState<ProviderApiKeyItem[]>([]);
   const [loading, setLoading] = useState(false);
+  // The listed providers that serve without a key: connected without one.
+  const [keyless, setKeyless] = useState<string[]>([]);
 
   const [addOpen, setAddOpen] = useState(false);
   const [formProvider, setFormProvider] = useState<string>(initialProvider);
@@ -136,6 +138,7 @@ export function ProviderKeysTab({
       const resp = await listProviderKeyProviders();
       const names = resp.providers;
       setProviders(names);
+      setKeyless(resp.serves_without_key ?? []);
       setProvidersLoaded(true);
       if (names.length > 0) {
         const pick = (current: string) =>
@@ -228,6 +231,8 @@ export function ProviderKeysTab({
         resetAddForm();
         setAddOpen(false);
         onKeysChange?.();
+        // The gateway ends serving without a key with the first key, for good.
+        setKeyless((current) => current.filter((name) => name !== provider));
         if (provider === selectedProvider) {
           await loadKeys(selectedProvider);
         } else {
@@ -641,7 +646,16 @@ export function ProviderKeysTab({
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           </div>
         ) : sortedKeys.length === 0 ? (
-          <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
+          <>
+            <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
+            {keyless.includes(selectedProvider) && (
+              <p className="mt-1 max-w-2xl text-[12px] leading-5 text-gray-500">
+                It was connected without one, so its requests go without an Authorization header. A
+                key added here is sent from then on, and the provider then needs a key like any
+                other.
+              </p>
+            )}
+          </>
         ) : narrow ? (
           <ul className="mt-3 divide-y divide-gray-100 overflow-hidden rounded-lg border border-gray-200 bg-white">
             {sortedKeys.map((k) => {

@@ -11,7 +11,7 @@ release can run old and new processes side by side (see the
 [entry split design](../specs/2026-11-11-inference-entry-split-design.zh.md),
 section 4.5). This plan covers the accounting only. Pod handoff, drain and the
 deployment controller are separate. For how spend is charged and shown, see
-[Accounting](../../developer/accounting.md).
+[Accounting](../../operator/accounting.md).
 
 ## 1. Starting point
 

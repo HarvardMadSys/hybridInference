@@ -1,7 +1,7 @@
 """Native accounting amounts beside the USD columns, for a ledger kept in another currency.
 
 Expand only. A deployment keeps its ledger in one currency
-(``docs/developer/accounting.md``): USD unless the offline, audited
+(``docs/operator/accounting.md``): USD unless the offline, audited
 ``ops/accounting_currency.py`` moved it to another (CNY) with every client
 stopped. Every monetary column keeps its USD meaning; this revision adds the
 native ``*_amount`` column and an ``accounting_currency`` tag beside each, and

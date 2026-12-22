@@ -18,28 +18,24 @@ def _policy(limit: int) -> QuotaPolicy:
 
 @pytest.mark.unit
 class TestQuotaPolicyParsing:
-    def test_limit_required(self):
-        with pytest.raises(ValueError, match="limit"):
-            QuotaPolicy.from_raw({}, context="t")
-
-    def test_limit_must_be_positive_int(self):
-        with pytest.raises(ValueError, match="limit"):
-            QuotaPolicy.from_raw({"limit": 0}, context="t")
-        with pytest.raises(ValueError, match="limit"):
-            QuotaPolicy.from_raw({"limit": "5000"}, context="t")
-
-    def test_unknown_keys_rejected(self):
-        with pytest.raises(ValueError, match="unknown keys"):
-            QuotaPolicy.from_raw({"limit": 10, "monthly_fee": 20.0}, context="t")
-
-    def test_window_is_no_longer_a_policy_key(self):
-        """Window/reset semantics are provider-side; the quota truth source
-
-        (``quota_source``) reports them. A leftover ``window:`` block fails
-        at boot instead of being silently ignored.
-        """
-        with pytest.raises(ValueError, match="unknown keys"):
-            QuotaPolicy.from_raw({"limit": 10, "window": "daily"}, context="t")
+    @pytest.mark.parametrize(
+        ("raw", "error"),
+        [
+            pytest.param({}, "limit", id="limit-required"),
+            pytest.param({"limit": 0}, "limit", id="limit-not-positive"),
+            pytest.param({"limit": "5000"}, "limit", id="limit-not-an-int"),
+            pytest.param({"limit": 10, "monthly_fee": 20.0}, "unknown keys", id="unknown-key"),
+            # Window/reset semantics are provider-side; the quota truth source
+            # (``quota_source``) reports them. A leftover ``window:`` block fails
+            # at boot instead of being silently ignored.
+            pytest.param(
+                {"limit": 10, "window": "daily"}, "unknown keys", id="window-is-no-longer-a-key"
+            ),
+        ],
+    )
+    def test_invalid_policy_is_rejected(self, raw, error):
+        with pytest.raises(ValueError, match=error):
+            QuotaPolicy.from_raw(raw, context="t")
 
 
 @dataclass

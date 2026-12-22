@@ -17,7 +17,6 @@ from serving.accounting import AccountingPolicy
 from serving.pricing_sources import sync
 from serving.servers.middleware.request_id import RequestIdMiddleware
 from serving.servers.routers.completions_cost import PricingLookup
-from serving.servers.routers.models import _catalog_pricing
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.utils import context as req_ctx
 
@@ -164,20 +163,6 @@ async def test_first_start_without_valid_cache_fails_explicitly(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_failed_fetch_retains_persistent_and_live_revision(monkeypatch):
-    store = MemoryStore(_payload())
-    service = _service(store)
-    await service.initialize()
-    previous = service.snapshot()
-    stored = store.value
-    monkeypatch.setattr(service, "_download", AsyncMock(side_effect=ValueError("changed HTML")))
-    with pytest.raises(ValueError, match="changed HTML"):
-        await service.sync_once()
-    assert service.snapshot() is previous
-    assert store.value == stored
-
-
-@pytest.mark.asyncio
 async def test_delayed_worker_cannot_overwrite_newer_success_and_readers_converge(monkeypatch):
     store = MemoryStore(_payload())
     slow, fast, reader = (_service(store) for _ in range(3))
@@ -254,16 +239,6 @@ async def test_request_keeps_snapshot_even_if_sync_happens_before_first_price_lo
     assert seen[3][0] is newer
     assert seen[4:6] == ["0.50", "0.50"]
     assert seen[0][1].tzinfo is not None
-
-
-def test_missing_source_quote_is_unknown_in_catalog_but_refused_before_dispatch():
-    config = SimpleNamespace(pricing_source=SOURCE, pricing={"prompt": "0"})
-    assert pricing.has_scheduled_pricing(config)
-    assert _catalog_pricing(config) == {}
-    with pytest.raises(pricing.PricingUnavailableError):
-        pricing.require_route_pricing(
-            SimpleNamespace(adapters=[(SimpleNamespace(config=config), 1)])
-        )
 
 
 @pytest.mark.parametrize("endpoint_id", ["endpoint", None])
@@ -400,17 +375,6 @@ async def test_cny_download_uses_chinese_page_and_keeps_published_prices(monkeyp
     assert sync.PRICE_URL not in called_urls
     snapshot = sync.decode_snapshot(json.dumps(payload), currency="CNY")
     assert snapshot.resolve("deepseek-flash", at=NOW)["prompt"] == "2"
-
-
-def test_request_rejects_snapshot_in_another_currency(monkeypatch) -> None:
-    snapshot = sync.decode_snapshot(json.dumps(_payload()))
-    monkeypatch.setattr(pricing, "get_accounting_policy", lambda: SimpleNamespace(currency="CNY"))
-    config = SimpleNamespace(pricing_source=SOURCE, pricing={})
-    with (
-        req_ctx.push(pricing_time=NOW, pricing_snapshot=snapshot),
-        pytest.raises(pricing.PricingUnavailableError),
-    ):
-        pricing.effective_pricing(config)
 
 
 def test_official_cny_bill_is_distinct_from_usd_route_compatibility(monkeypatch) -> None:

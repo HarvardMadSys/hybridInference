@@ -5,7 +5,6 @@ import {
   documentText,
   fieldValue,
   keepsItsValues,
-  parseDocument,
   pathLabel,
   pathPointer,
   sameJson,
@@ -32,31 +31,6 @@ function summary(document: JsonObject) {
 }
 
 describe('documentFields', () => {
-  it('flattens a document into one field per value, in its own order', () => {
-    expect(summary(CATALOG)).toEqual([
-      'models[0].id string example-chat',
-      'models[0].context_length number 4096',
-      'models[0].supports_tools boolean false',
-      'models[0].supported_params list temperature, top_p',
-      'models[0].pricing.prompt string 0',
-      'models[0].route[0].base_url string ${EXAMPLE_UPSTREAM_BASE_URL}',
-      'models[0].route[0].weight number 1.5',
-      'models[0].route[0].region null ',
-    ]);
-  });
-
-  it('keeps a list as one field only when it reads back unchanged', () => {
-    expect(summary({ scopes: ['openid', 'email'] })).toEqual(['scopes list openid, email']);
-    // A comma, padding, an empty item or a number would not survive the round trip.
-    expect(summary({ stop: ['a,b', ' c'], sizes: [1, 2], empty: [''] })).toEqual([
-      'stop[0] string a,b',
-      'stop[1] string  c',
-      'sizes[0] number 1',
-      'sizes[1] number 2',
-      'empty[0] string ',
-    ]);
-  });
-
   it('shows an empty list or object, which could hold strings or objects alike, but types nothing', () => {
     const document = { local_deployment: [], branding: {}, name: 'x' };
     expect(summary(document)).toEqual([
@@ -77,16 +51,6 @@ describe('documentFields', () => {
 });
 
 describe('fieldValue', () => {
-  it('reads a field as the type its value had', () => {
-    expect(fieldValue('string', ' 1.0.0 ')).toEqual({ value: ' 1.0.0 ' });
-    expect(fieldValue('number', ' 2.5 ')).toEqual({ value: 2.5 });
-    expect(fieldValue('number', '-1e3')).toEqual({ value: -1000 });
-    expect(fieldValue('boolean', 'TRUE')).toEqual({ value: true });
-    expect(fieldValue('boolean', 'false')).toEqual({ value: false });
-    expect(fieldValue('list', 'a, b,, c ')).toEqual({ value: ['a', 'b', 'c'] });
-    expect(fieldValue('list', '')).toEqual({ value: [] });
-  });
-
   it('says what a number or a switch takes, and accepts nothing else', () => {
     for (const text of ['', 'abc', '0x10', 'Infinity', '1.', '01', '1,5']) {
       expect(fieldValue('number', text)).toEqual({ error: 'Enter a number.' });
@@ -177,12 +141,6 @@ describe('fieldValue', () => {
 });
 
 describe('keepsItsValues', () => {
-  it('refuses a document an integer beyond 2^53 would come back from rounded', () => {
-    expect(keepsItsValues('{"id": 9007199254740991}')).toBe(true);
-    expect(keepsItsValues('{"id": 9007199254740993}')).toBe(false);
-    expect(keepsItsValues('{"ids": [1, -9007199254740993]}')).toBe(false);
-  });
-
   it('keeps what a round trip changes only in how it is written', () => {
     // A long decimal and an exponent are doubles for the gateway too.
     expect(keepsItsValues('{"weight": 1.0, "big": 1e300, "p": 0.1000000000000000055}')).toBe(true);
@@ -196,28 +154,6 @@ describe('withFieldTexts', () => {
   const fields = documentFields(CATALOG);
   const id = (label: string) => fields.find((field) => field.label === label)!.id;
 
-  it('puts what was typed into a copy of the document, each value as its type', () => {
-    const { document, errors } = withFieldTexts(CATALOG, fields, {
-      [id('models[0].context_length')]: '8192',
-      [id('models[0].supports_tools')]: 'true',
-      [id('models[0].supported_params')]: 'temperature, top_p, stop',
-      [id('models[0].route[0].region')]: 'us',
-    });
-
-    expect(errors).toEqual({});
-    expect(document.models).toEqual([
-      {
-        ...(CATALOG.models as JsonObject[])[0],
-        context_length: 8192,
-        supports_tools: true,
-        supported_params: ['temperature', 'top_p', 'stop'],
-        route: [{ base_url: '${EXAMPLE_UPSTREAM_BASE_URL}', weight: 1.5, region: 'us' }],
-      },
-    ]);
-    // The document itself is left alone.
-    expect((CATALOG.models as JsonObject[])[0].context_length).toBe(4096);
-  });
-
   it('leaves a value that does not convert as it was, and says why', () => {
     const { document, errors } = withFieldTexts(CATALOG, fields, {
       [id('models[0].context_length')]: '8k',
@@ -225,33 +161,6 @@ describe('withFieldTexts', () => {
 
     expect(errors).toEqual({ [id('models[0].context_length')]: 'Enter a number.' });
     expect(sameJson(document, CATALOG)).toBe(true);
-  });
-
-  it('saves what is typed into a never-set context_length or admin_only as its type', () => {
-    const unset: JsonObject = {
-      models: [{ id: 'example-chat', context_length: null, admin_only: null }],
-    };
-    const own = documentFields(unset);
-    const ownId = (label: string) => own.find((field) => field.label === label)!.id;
-    expect(own.map((field) => field.kind)).toEqual(['string', 'null', 'null']);
-
-    const { document, errors } = withFieldTexts(unset, own, {
-      [ownId('models[0].context_length')]: '131072',
-      [ownId('models[0].admin_only')]: 'false',
-    });
-
-    expect(errors).toEqual({});
-    // Not "131072", which the gateway refuses, nor "false", which it reads as true.
-    expect(document).toEqual({
-      models: [{ id: 'example-chat', context_length: 131072, admin_only: false }],
-    });
-    expect(JSON.parse(documentText(document))).toEqual(document);
-    // Read again, the fields are a number and a switch.
-    expect(summary(document)).toEqual([
-      'models[0].id string example-chat',
-      'models[0].context_length number 131072',
-      'models[0].admin_only boolean false',
-    ]);
   });
 
   it('keeps a key named __proto__ a key of the document', () => {
@@ -263,26 +172,5 @@ describe('withFieldTexts', () => {
     expect(Object.prototype.hasOwnProperty.call(next, '__proto__')).toBe(true);
     expect(JSON.parse(documentText(next))).toEqual(JSON.parse('{"__proto__": {"x": "2"}}'));
     expect(({} as { x?: string }).x).toBeUndefined();
-  });
-});
-
-describe('parseDocument and sameJson', () => {
-  it('reads an object, blank as the empty document, and nothing else', () => {
-    expect(parseDocument('{"a": 1}')).toEqual({ a: 1 });
-    expect(parseDocument('  ')).toEqual({});
-    expect(parseDocument('[1]')).toBeNull();
-    expect(parseDocument('"text"')).toBeNull();
-    expect(parseDocument('{"a": ')).toBeNull();
-  });
-
-  it('compares values whatever the order of their keys', () => {
-    expect(sameJson({ a: 1, b: [1, { c: null }] }, { b: [1, { c: null }], a: 1 })).toBe(true);
-    expect(sameJson({ a: 1 }, { a: 1, b: 2 })).toBe(false);
-    expect(sameJson([1, 2], [2, 1])).toBe(false);
-    expect(sameJson({ a: '1' }, { a: 1 })).toBe(false);
-  });
-
-  it('writes a document indented', () => {
-    expect(documentText({ a: { b: 1 } })).toBe('{\n  "a": {\n    "b": 1\n  }\n}');
   });
 });

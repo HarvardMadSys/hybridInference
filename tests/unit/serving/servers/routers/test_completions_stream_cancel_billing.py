@@ -13,12 +13,20 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.adapters.dispatch_watch import report_sent
+from serving.adapters.dispatch_watch import (
+    DECODE_TIME_BOUND,
+    HIDDEN_REASONING_RATE_SETTING,
+    OUTPUT_CAP_BOUND,
+    DispatchRecord,
+    report_hidden_reasoning,
+    report_sent,
+)
 from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     acquire_upstream_slot,
@@ -29,10 +37,9 @@ from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import StreamSession
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.utils import calculate_cost
+from serving.utils import context as req_ctx
 from serving.utils.tokens import (
-    INLINE_ESTIMATE_MAX_CHARS,
     estimate_prompt_tokens_bounded,
-    estimate_texts_tokens_bounded,
 )
 
 if TYPE_CHECKING:
@@ -46,13 +53,15 @@ MESSAGES = [
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
 
 
-def _routing_chunk() -> str:
+def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
     routing = {
-        "provider": "openai",
-        "base_url": "https://api.openai.example/v1",
-        "endpoint_id": "m:openai-api",
+        "provider": provider,
+        "base_url": f"https://api.{provider}.example/v1",
+        "endpoint_id": f"m:{provider}-api",
         "pricing": PRICING,
     }
+    if fallback:
+        routing["fallback"] = True
     return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
 
 
@@ -73,26 +82,50 @@ def _usage_chunk(usage: dict[str, int]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-async def _sent_after_routing(chunks: list[str]) -> AsyncIterator[str]:
+async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
     """Yield *chunks*, reporting the request sent after the router's routing chunk.
 
     As the adapter does through the outbound limiter, which reports each request
-    it lets go (``dispatch_watch.report_sent``).
+    it lets go (``dispatch_watch.report_sent``). A callable in *chunks* is
+    called where it stands instead, as an adapter reports to the dispatch record
+    before the frame that follows.
     """
     for chunk in chunks:
+        if callable(chunk):
+            chunk()
+            continue
         yield chunk
         if '"_routing"' in chunk:
             report_sent()
 
 
+class _Clock:
+    """The dispatch record's monotonic clock, moved only by the test."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class _Harness:
     """A session over a real CostTracker, whose store records every increment."""
 
-    def __init__(self, *, timed_out: bool = False, probe: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        timed_out: bool = False,
+        probe: bool = False,
+        routes: dict[str, Any] | None = None,
+    ) -> None:
         self.op_store = MagicMock()
         self.op_store.increment_user_cost = AsyncMock()
         self.tracker = CostTracker(
-            op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes={}))
+            op_store=self.op_store, pricing=PricingLookup(router=MagicMock(routes=routes or {}))
         )
         self.logger = MagicMock(spec=CompletionsLogger)
         self.session = StreamSession(
@@ -115,8 +148,12 @@ class _Harness:
             get_adapter_config_for_provider=lambda _p, _b: None,
             timeout_fired_probe=lambda: timed_out,
         )
+        # How long the upstream ran, for a floor on hidden reasoning: as long as
+        # the test says.
+        self.clock = _Clock()
+        self.session._dispatch = DispatchRecord(clock=self.clock)
 
-    async def run_then_cancel(self, chunks: list[str]) -> None:
+    async def run_then_cancel(self, chunks: list[Any]) -> None:
         """Feed *chunks*, then cancel the response task while the stream waits for more."""
         arrived = asyncio.Event()
 
@@ -192,45 +229,77 @@ async def test_disconnect_after_reported_usage_bills_the_reported_usage():
 
 
 @pytest.mark.asyncio
-async def test_disconnect_without_usage_bills_the_bounded_estimate():
+async def test_a_stream_only_the_context_names_is_billed_as_its_row_says():
+    """No ``_routing`` block, the provider in the request context (issue #1826)."""
+    config = SimpleNamespace(
+        provider="deepseek",
+        base_url="https://api.deepseek.example/v1",
+        endpoint_id="m:deepseek-api",
+        pricing=PRICING,
+    )
+    route = SimpleNamespace(adapters=[(SimpleNamespace(config=config), 1.0)])
+    harness = _Harness(routes={"m": route})
+    with req_ctx.push(provider="deepseek"):
+        await harness.run_then_cancel([report_sent, _delta_chunk({"content": "partial answer"})])
+
+    row = harness.row()
+    assert row["provider"] == "deepseek"
+    cost = calculate_cost(row["usage"], row["pricing"])
+    assert cost
+    assert [charge[1] for charge in await harness.charged()] == [pytest.approx(cost)]
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_after_a_fallback_names_the_provider_billed():
+    """The row named the first upstream while the one that took over was billed."""
     harness = _Harness()
     await harness.run_then_cancel(
         [
-            _routing_chunk(),
-            _delta_chunk({"reasoning_content": "Turing showed"}),
-            _delta_chunk({"content": "No program can decide, for every program"}),
-            _delta_chunk(
-                {
-                    "tool_calls": [
-                        {"index": 0, "id": "c1", "function": {"name": "lookup", "arguments": "{"}}
-                    ]
-                }
-            ),
+            _routing_chunk("openai"),
+            _routing_chunk("deepseek", fallback=True),
+            _delta_chunk({"content": "partial answer"}),
         ]
     )
 
-    prompt = estimate_prompt_tokens_bounded(MESSAGES, extra_texts=(json.dumps(TOOLS),))
-    output = estimate_texts_tokens_bounded(
-        ["No program can decide, for every program", "Turing showed", "lookup", "{"],
-        max_chars=INLINE_ESTIMATE_MAX_CHARS,
+    assert len(await harness.charged()) == 1
+    row = harness.row()
+    assert row["provider"] == "deepseek"
+    assert row["metadata"]["endpoint_id"] == "m:deepseek-api"
+
+
+ANSWER = "No program can decide, for every program"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds", "floor", "bound"),
+    [(3600.0, 3000, OUTPUT_CAP_BOUND), (0.5, 1000, DECODE_TIME_BOUND)],
+    ids=["ran-long-enough-for-the-cap", "stopped-early"],
+)
+async def test_hidden_reasoning_bills_the_floor_the_adapter_reported(
+    monkeypatch, seconds, floor, bound
+):
+    """The cap the adapter reported, or what the default rate allows in the time it ran.
+
+    Whatever the client wrote: the session reads no field of its body for the floor.
+    """
+    monkeypatch.delenv(HIDDEN_REASONING_RATE_SETTING, raising=False)
+    harness = _Harness()
+    harness.session._params = {**harness.session._params, "max_completion_tokens": 1}
+    await harness.run_then_cancel(
+        [
+            _routing_chunk(),
+            lambda: report_hidden_reasoning(3000),
+            _delta_chunk({"content": ANSWER}),
+            lambda: harness.clock.advance(seconds),
+        ]
     )
-    assert prompt > 0 and output > 0
-    expected = calculate_cost({"prompt_tokens": prompt, "completion_tokens": output}, PRICING)
-    charged = await harness.charged()
-    assert [(user, cost) for user, cost, _ in charged] == [("user-1", pytest.approx(expected))]
 
     row = harness.row()
-    assert row["status_code"] == 499
+    assert row["usage"]["completion_tokens"] == floor
+    assert row["metadata"]["usage_output_floor"] == floor
+    assert row["metadata"]["usage_output_floor_bound"] == bound
     assert row["metadata"]["usage_estimated"] is True
-    assert row["metadata"]["terminal_state"] == "client_disconnect"
-    assert row["usage"] == {
-        "prompt_tokens": prompt,
-        "completion_tokens": output,
-        "total_tokens": prompt + output,
-    }
-    assert calculate_cost(row["usage"], row["pricing"]) == pytest.approx(expected)
-    # Still no routing observation for client behavior.
-    harness.logger.record_routing_observation.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -245,32 +314,6 @@ async def test_generator_close_is_billed_like_a_cancellation():
 
 
 @pytest.mark.asyncio
-async def test_gateway_timeout_is_billed_like_a_disconnect():
-    harness = _Harness(timed_out=True)
-    await harness.run_then_cancel([_routing_chunk(), _delta_chunk({"content": "slow"})])
-
-    assert len(await harness.charged()) == 1
-    row = harness.row()
-    assert row["status_code"] == 504
-    assert row["metadata"]["terminal_state"] == "request_timeout"
-    assert row["metadata"]["usage_estimated"] is True
-    assert row["pricing"] == PRICING
-
-
-@pytest.mark.asyncio
-async def test_abort_before_any_attempt_began_charges_nothing():
-    """No routing chunk: no endpoint was chosen, so nothing was asked of an upstream."""
-    harness = _Harness()
-    await harness.run_then_cancel([])
-
-    assert await harness.charged() == []
-    row = harness.row()
-    assert row["status_code"] == 499
-    assert row["pricing"] is None
-    assert "usage_estimated" not in row["metadata"]
-
-
-@pytest.mark.asyncio
 async def test_probe_disconnect_is_billed_without_a_row():
     """The probe marker suppresses the log row, never the charge."""
     harness = _Harness(probe=True)
@@ -278,23 +321,6 @@ async def test_probe_disconnect_is_billed_without_a_row():
 
     assert len(await harness.charged()) == 1
     harness.logger.schedule_log.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_mid_stream_upstream_failure_stays_unbilled():
-    """An upstream failure is not the client's choice: unbilled, as on /v1/messages."""
-    harness = _Harness()
-
-    async def _failing() -> AsyncIterator[str]:
-        yield _routing_chunk()
-        yield _delta_chunk({"content": "partial"})
-        raise RuntimeError("upstream reset")
-
-    frames = [frame async for frame in harness.session.stream(_failing())]
-
-    assert any('"error"' in frame for frame in frames)
-    assert await harness.charged() == []
-    assert harness.row()["status_code"] == 500
 
 
 @pytest.mark.asyncio

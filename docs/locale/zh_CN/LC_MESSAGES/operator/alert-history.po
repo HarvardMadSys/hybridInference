@@ -1,0 +1,992 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version:  HybridInference\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/alert-history.md:1
+msgid "Alert history"
+msgstr "告警历史"
+
+#: ../operator/alert-history.md:3
+msgid ""
+"Alert history records what alerting did (breaches, recoveries, decisions "
+"not to notify, delivery attempts and results, admin test notifications) "
+"so you can see why an alert didn't arrive or arrived twice. It covers the"
+" gateway's own `alert_slack()` alerts and whatever an external status "
+"monitor submits to the [ingestion endpoint](#ingestion-api). People and "
+"agents read it through a scoped, read-only API."
+msgstr ""
+"告警历史记录告警系统做了什么（越限、恢复、决定不通知、投递尝试及其结果、管理员测试通知），让你能看出某条告警为什么没有送达或送达了两次。它涵盖网关自己的"
+" `alert_slack()` 告警，以及外部状态监控提交到[摄取端点](#ingestion-api)的内容。人和 agent "
+"通过一个限定范围的只读 API 读取它。"
+
+#: ../operator/alert-history.md:5
+msgid ""
+"History never changes what is sent, with one exception: concurrency, "
+"credential and client-error alerts are held for the [daily alert "
+"report](deployment.md#daily-alert-report), which is built from history. "
+"Without history they page as before."
+msgstr ""
+"历史从不改变发送的内容，只有一个例外：并发、凭据和客户端错误告警会留给[每日告警报告](deployment.md#daily-alert-"
+"report)，而报告由历史生成。没有历史时，它们照常发出通知。"
+
+#: ../operator/alert-history.md:7
+msgid "What \"kept\" means"
+msgstr "“保留”是什么意思"
+
+#: ../operator/alert-history.md:9
+msgid ""
+"History is best effort. Facts wait in a bounded in-memory buffer until a "
+"background writer commits them to PostgreSQL, so a crash, a slow shutdown"
+" or a long database outage loses some. Refused facts are counted into a "
+"`history_gap` record, which can be lost too. Every read response "
+"therefore says `completeness: best_effort`, `unknown_gaps_possible: true`"
+" and `late_arrivals_possible: true`."
+msgstr ""
+"历史是尽力而为的。事实先在一个有界的内存缓冲区中等待，直到后台写入器把它们提交到 "
+"PostgreSQL，因此崩溃、缓慢关闭或长时间的数据库故障会丢失一部分。被拒绝的事实会计入一条 `history_gap` "
+"记录，而这条记录也可能丢失。因此每个读取响应都会写明 `completeness: "
+"best_effort`、`unknown_gaps_possible: true` 和 `late_arrivals_possible: "
+"true`。"
+
+#: ../operator/alert-history.md:11
+msgid ""
+"History starts the first time the gateway runs with a database and "
+"capture on; earlier channel messages aren't imported. Nothing deletes it "
+"on a timer, so plan capacity and backups, and see [Erasure](#erasure)."
+msgstr "网关第一次在有数据库且开启捕获的情况下运行时，历史才开始；更早的频道消息不会被导入。没有任何定时删除，因此请规划容量和备份，并参见[擦除](#erasure)。"
+
+#: ../operator/alert-history.md:13
+msgid "Turning it off"
+msgstr "关闭"
+
+#: ../operator/alert-history.md:15
+msgid ""
+"Without a database (`DB_ENABLED=false`) nothing is recorded and the read "
+"API returns \"not configured\". With one, `ALERT_HISTORY_ENABLED` "
+"decides; credentials only control who may read and which sources may "
+"submit. Set these under **Settings → Alerts** in the admin console, or in"
+" the environment:"
+msgstr ""
+"没有数据库（`DB_ENABLED=false`）时不记录任何内容，读取 API 返回 \"not configured\"。有数据库时，由 "
+"`ALERT_HISTORY_ENABLED` 决定；凭据只控制谁可以读取以及哪些来源可以提交。在管理控制台的 **Settings → "
+"Alerts** 下或在环境中设置："
+
+#: ../operator/alert-history.md
+msgid "Setting"
+msgstr "设置"
+
+#: ../operator/alert-history.md
+msgid "Default"
+msgstr "默认值"
+
+#: ../operator/alert-history.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../operator/alert-history.md
+msgid "`ALERT_HISTORY_ENABLED`"
+msgstr "`ALERT_HISTORY_ENABLED`"
+
+#: ../operator/alert-history.md
+msgid "`true`"
+msgstr "`true`"
+
+#: ../operator/alert-history.md
+msgid "Capture backend history and accept source submissions. Needs a restart."
+msgstr "捕获后端历史并接受来源提交。需要重启。"
+
+#: ../operator/alert-history.md
+msgid "`ALERT_HISTORY_DEPLOYMENT_ID`"
+msgstr "`ALERT_HISTORY_DEPLOYMENT_ID`"
+
+#: ../operator/alert-history.md
+msgid "`default`"
+msgstr "`default`"
+
+#: ../operator/alert-history.md
+msgid "Deployment id on every row, used to scope readers. Needs a restart."
+msgstr "每一行上的部署 id，用于限定读取者的范围。需要重启。"
+
+#: ../operator/alert-history.md
+msgid "`ALERT_HISTORY_READ_CREDENTIALS`"
+msgstr "`ALERT_HISTORY_READ_CREDENTIALS`"
+
+#: ../operator/alert-history.md
+msgid "empty"
+msgstr "空"
+
+#: ../operator/alert-history.md
+msgid "JSON list of read-only credentials (see [Credentials](#credentials))."
+msgstr "只读凭据的 JSON 列表（见[凭据](#credentials)）。"
+
+#: ../operator/alert-history.md
+msgid "`ALERT_HISTORY_WRITER_CREDENTIALS`"
+msgstr "`ALERT_HISTORY_WRITER_CREDENTIALS`"
+
+#: ../operator/alert-history.md
+msgid "JSON list of source credentials."
+msgstr "来源凭据的 JSON 列表。"
+
+#: ../operator/alert-history.md:24
+msgid ""
+"A stored `ALERT_HISTORY_ENABLED` wins over the environment; the default "
+"is never stored. `false`, `0`, `no` or `off` turns capture off, and so, "
+"with a warning, does a blank value or a non-boolean environment value. A "
+"non-boolean stored value is ignored with a warning."
+msgstr ""
+"存储的 `ALERT_HISTORY_ENABLED` 优先于环境；默认值从不存储。`false`、`0`、`no` 或 `off` "
+"会关闭捕获，空值或非布尔的环境值也会关闭捕获并给出警告。非布尔的存储值会被忽略并给出警告。"
+
+#: ../operator/alert-history.md:26
+msgid ""
+"With capture off, stored history stays readable, status shows the backend"
+" as `disabled`, and the ingestion endpoint returns `404` even to a valid "
+"writer. Each record's environment comes from `DEPLOYMENT_ENV`, or is "
+"inferred from `BASE_URL` as for alert cards."
+msgstr ""
+"捕获关闭时，已存储的历史仍可读取，状态把后端显示为 `disabled`，摄取端点即使对有效的写入者也返回 `404`。每条记录的环境取自 "
+"`DEPLOYMENT_ENV`，或像告警卡片一样从 `BASE_URL` 推断。"
+
+#: ../operator/alert-history.md:28
+msgid ""
+"History lives in `alert_history_sources` and `alert_history_events`. Each"
+" gateway process uses up to four extra PostgreSQL connections in a "
+"separate pool, writes its source row every 30 seconds plus one row per "
+"fact, and needs about 10 seconds at shutdown (see [Buffer, writer and "
+"shutdown](#buffer-writer-and-shutdown)). If the database is down, history"
+" waits; the gateway still starts and alerts."
+msgstr ""
+"历史存放在 `alert_history_sources` 和 `alert_history_events` "
+"中。每个网关进程在单独的连接池中最多额外使用四个 PostgreSQL 连接，每 30 秒写入一次其来源行，每个事实再写一行，关闭时大约需要 10"
+" 秒（参见[缓冲区、写入器与关闭](#buffer-writer-and-shutdown)）。数据库不可用时历史会等待；网关仍会启动并发出告警。"
+
+#: ../operator/alert-history.md:30
+msgid "What a record holds"
+msgstr "一条记录包含什么"
+
+#: ../operator/alert-history.md:32
+msgid ""
+"Each fact is one row: source identity (`source`, `source_namespace`, "
+"`source_instance_id`, `process_id`), deployment and environment; "
+"`occurred_at` (source clock) and `recorded_at` (database clock at "
+"commit); `kind`, alert type, redacted alert key, rule id and "
+"`rule_version` (a hash of the rule configuration); allowlisted `facts`; "
+"and for decisions and deliveries the reason, channel, outcome, error code"
+" and duration. Delivery attempts add a redacted snapshot of the rendered "
+"message."
+msgstr ""
+"每个事实是一行：来源身份（`source`、`source_namespace`、`source_instance_id`、`process_id`）、部署和环境；`occurred_at`（来源时钟）和"
+" `recorded_at`（提交时的数据库时钟）；`kind`、告警类型、脱敏后的告警键、规则 id 和 "
+"`rule_version`（规则配置的哈希）；允许列表中的 "
+"`facts`；对决策和投递，还有原因、渠道、结果、错误码和耗时。投递尝试还会附上渲染后消息的脱敏快照。"
+
+#: ../operator/alert-history.md:34
+msgid ""
+"The kinds are `condition_triggered`, `condition_ended`, "
+"`notification_decision`, `suppression_summary`, `delivery_attempt`, "
+"`delivery_result`, `resolution_retry_terminated`, `history_gap` and "
+"`history_conflict` (written only by the store). A backend "
+"`condition_ended` has `end_basis` `observed_healthy` (the metric cleared)"
+" or `no_samples` (the stale sweep closed it for lack of data)."
+msgstr ""
+"类型有 "
+"`condition_triggered`、`condition_ended`、`notification_decision`、`suppression_summary`、`delivery_attempt`、`delivery_result`、`resolution_retry_terminated`、`history_gap`"
+" 和 `history_conflict`（只由存储写入）。后端的 `condition_ended` 的 `end_basis` 为 "
+"`observed_healthy`（指标已恢复）或 `no_samples`（过期清扫因缺少数据而关闭它）。"
+
+#: ../operator/alert-history.md:36
+msgid ""
+"A delivery outcome is `accepted` (the channel confirmed; for WeCom, HTTP "
+"2xx and `errcode == 0`), `rejected` (an explicit refusal), `not_sent` "
+"(nothing went out) or `unknown` (it may have been sent, as after a "
+"timeout or cancellation). An attempt without a result reads as `unknown`."
+msgstr ""
+"投递结果为 `accepted`（渠道已确认；对 WeCom 是 HTTP 2xx 且 `errcode == "
+"0`）、`rejected`（明确拒绝）、`not_sent`（没有发出任何内容）或 "
+"`unknown`（可能已发送，如超时或取消之后）。没有结果的尝试读作 `unknown`。"
+
+#: ../operator/alert-history.md:38
+msgid "What is never kept"
+msgstr "哪些内容从不保留"
+
+#: ../operator/alert-history.md:40
+msgid ""
+"Only allowlisted fields are copied (counts, rates, thresholds, provider, "
+"model and endpoint labels, stable reasons); anything else, such as "
+"upstream error text, request paths, IP addresses or request ids, is "
+"dropped and listed in `limitations` as `omitted:<field>`. Kept strings "
+"are also scrubbed of credentials, tokens, URL paths, e-mail and IP "
+"addresses and long opaque runs, recorded as `redacted:<field>`. Ingestion"
+" redacts again regardless of the source."
+msgstr ""
+"只复制允许列表中的字段（计数、比率、阈值、provider、模型和端点标签、稳定的原因）；其他内容，如上游错误文本、请求路径、IP 地址或请求 "
+"id，都会被丢弃，并以 `omitted:<field>` 列在 `limitations` 中。保留的字符串还会清除凭据、token、URL "
+"路径、邮箱和 IP 地址以及较长的不透明字符串，记为 `redacted:<field>`。不论来源如何，摄取时都会再脱敏一次。"
+
+#: ../operator/alert-history.md:42
+msgid ""
+"Account identifiers are never stored in the clear: "
+"`cost_overrun:<user>:<day>` becomes `cost_overrun:[subject]:<day>`, with "
+"the account's erasure-fence digest in `subject_digests`. Without a fence "
+"secret the digest isn't kept either, and the record says "
+"`subject_unfenced`."
+msgstr ""
+"账户标识从不以明文存储：`cost_overrun:<user>:<day>` 变成 "
+"`cost_overrun:[subject]:<day>`，账户的擦除栅栏摘要放在 `subject_digests` "
+"中。没有栅栏密钥时摘要也不保留，记录会写明 `subject_unfenced`。"
+
+#: ../operator/alert-history.md:44
+msgid "Episodes"
+msgstr "Episode"
+
+#: ../operator/alert-history.md:46
+msgid ""
+"A backend episode is one breach as one process saw it, from the first "
+"breached evaluation to the observation that ended it. Workers don't merge"
+" episodes or close each other's. Retries of a failed recovery card attach"
+" to the ended episode; a new breach opens a new episode and ends those "
+"retries (`resolution_retry_terminated`, `superseded_by_new_episode`)."
+msgstr ""
+"后端事件段是一个进程所见的一次越限，从第一次越限的评估到结束它的那次观察。各 worker "
+"不合并事件段，也不关闭彼此的事件段。失败的恢复卡片的重试附加在已结束的事件段上；新的越限会开启新的事件段并终止这些重试（`resolution_retry_terminated`、`superseded_by_new_episode`）。"
+
+#: ../operator/alert-history.md:48
+msgid ""
+"A decision not to notify is recorded once per episode and reason; repeats"
+" are counted in non-overlapping 30-second windows (`suppression_summary` "
+"with `count`, `bucket_start`, `bucket_end` and first and last times)."
+msgstr ""
+"不通知的决定在每个事件段中按原因只记录一次；重复的次数在互不重叠的 30 秒窗口中计数（`suppression_summary`，带 "
+"`count`、`bucket_start`、`bucket_end` 以及首次和末次时间）。"
+
+#: ../operator/alert-history.md:49
+msgid ""
+"A firing held for the daily report is recorded as "
+"`report_only_client_error`, `report_only_concurrency` or "
+"`report_only_credential`."
+msgstr ""
+"留给每日报告的触发会记录为 `report_only_client_error`、`report_only_concurrency` 或 "
+"`report_only_credential`。"
+
+#: ../operator/alert-history.md:50
+msgid ""
+"A breach its producer held back (for example by policy or cooldown) is "
+"still recorded with that decision."
+msgstr "被其生产者压下的越限（例如因策略或冷却）仍会连同该决定一起记录。"
+
+#: ../operator/alert-history.md:51
+msgid ""
+"Admin test notifications have `origin: test`, link to their audit row by "
+"`test_id` (`audit_ref`) and open no episode."
+msgstr "管理员测试通知带有 `origin: test`，通过 `test_id`（`audit_ref`）关联到其审计行，并且不开启事件段。"
+
+#: ../operator/alert-history.md:53
+msgid "Reading"
+msgstr "读取"
+
+#: ../operator/alert-history.md:55
+msgid ""
+"Admins use their login or `ADMIN_TOKEN`; agents use a scoped reader "
+"token. Every endpoint is read-only."
+msgstr "管理员使用其登录或 `ADMIN_TOKEN`；agent 使用限定范围的读取者 token。所有端点都是只读的。"
+
+#: ../operator/alert-history.md
+msgid "Endpoint"
+msgstr "端点"
+
+#: ../operator/alert-history.md
+msgid "Returns"
+msgstr "返回"
+
+#: ../operator/alert-history.md
+msgid "`GET /admin/alert-history/status`"
+msgstr "`GET /admin/alert-history/status`"
+
+#: ../operator/alert-history.md
+msgid ""
+"One entry per source and target environment (see [Status](#status)); "
+"admins also see the answering worker's buffer under `this_process`."
+msgstr "每个来源和目标环境一个条目（参见[状态](#status)）；管理员还能在 `this_process` 下看到响应 worker 的缓冲区。"
+
+#: ../operator/alert-history.md
+msgid "`GET /admin/alert-history/events`"
+msgstr "`GET /admin/alert-history/events`"
+
+#: ../operator/alert-history.md
+msgid ""
+"Events that occurred in `[since, until)` (default the last 24 hours, at "
+"most 7 days per query), filtered by `source`, `source_namespace`, "
+"`deployment_id`, `target_environment`, `kind`, `alert_type`, `model_id`, "
+"`endpoint_id`, `channel`, `outcome`, `origin`."
+msgstr ""
+"在 `[since, until)` 内发生的事件（默认最近 24 小时，每次查询最多 7 天），可按 "
+"`source`、`source_namespace`、`deployment_id`、`target_environment`、`kind`、`alert_type`、`model_id`、`endpoint_id`、`channel`、`outcome`、`origin`"
+" 过滤。"
+
+#: ../operator/alert-history.md
+#, python-brace-format
+msgid "`GET /admin/alert-history/episodes/{episode_id}`"
+msgstr "`GET /admin/alert-history/episodes/{episode_id}`"
+
+#: ../operator/alert-history.md
+msgid "One backend episode's records."
+msgstr "一个后端 episode 的记录。"
+
+#: ../operator/alert-history.md
+#, python-brace-format
+msgid ""
+"`GET /admin/alert-history/source-"
+"incidents/{source}/{incident_id}?source_namespace=…`"
+msgstr ""
+"`GET /admin/alert-history/source-"
+"incidents/{source}/{incident_id}?source_namespace=…`"
+
+#: ../operator/alert-history.md
+msgid "A source incident across its generations."
+msgstr "一个来源事故在各代（generation）中的记录。"
+
+#: ../operator/alert-history.md
+#, python-brace-format
+msgid "`GET /admin/alert-history/request-evidence/{request_id}`"
+msgstr "`GET /admin/alert-history/request-evidence/{request_id}`"
+
+#: ../operator/alert-history.md
+msgid ""
+"Time, model, endpoint, status code, latency and error class of a request "
+"referenced by a record in your scope."
+msgstr "你范围内某条记录所引用请求的时间、模型、端点、状态码、延迟和错误类别。"
+
+#: ../operator/alert-history.md:65
+msgid ""
+"Pages hold at most 200 records (default 50 for events, 200 for "
+"timelines), keyed on `(recorded_at, record_id)` behind an opaque cursor."
+msgstr ""
+"每页最多 200 条记录（事件默认 50 条，时间线默认 200 条），以不透明游标背后的 `(recorded_at, record_id)` "
+"为键。"
+
+#: ../operator/alert-history.md:67
+msgid ""
+"Don't treat the API as a change feed. `recorded_at` is the insert time, "
+"not commit order, so a record that commits after your cursor passed its "
+"`recorded_at` never appears on a later page. To collect a window "
+"completely, rescan its `occurred_at` range and deduplicate by "
+"`record_id`; even that misses records that arrive arbitrarily late. Sort "
+"by `occurred_at` for display."
+msgstr ""
+"不要把这个 API 当作变更流。`recorded_at` 是插入时间而不是提交顺序，因此一条在你的游标越过其 `recorded_at` "
+"之后才提交的记录，永远不会出现在后续页面中。要完整收集一个窗口，请重新扫描其 `occurred_at` 范围并按 `record_id` "
+"去重；即使这样也会漏掉任意延迟到达的记录。显示时按 `occurred_at` 排序。"
+
+#: ../operator/alert-history.md:69
+msgid ""
+"Timelines also return a `summary` of the whole timeline in your scope "
+"(`records`, `generation_count`, `trigger_recorded`, `end_recorded`) and "
+"up to 100 `generations` (`generations_truncated` beyond). `end_recorded: "
+"false` only means no end record was committed yet."
+msgstr ""
+"时间线还会返回你范围内整条时间线的 "
+"`summary`（`records`、`generation_count`、`trigger_recorded`、`end_recorded`）以及最多"
+" 100 个 `generations`（超出时为 `generations_truncated`）。`end_recorded: false` "
+"只表示尚未提交结束记录。"
+
+#: ../operator/alert-history.md:71
+msgid ""
+"If the database can't be read, list endpoints return `503 "
+"history_unavailable` and status says `database: unavailable`, never an "
+"empty history. Request evidence waits for any erasure of the request's "
+"owner and finds nothing afterwards; request logs have their own "
+"retention, so evidence can expire before the alert record."
+msgstr ""
+"如果无法读取数据库，列表端点返回 `503 history_unavailable`，状态显示 `database: "
+"unavailable`，绝不会返回空历史。请求证据会等待对请求所有者的任何擦除完成，之后什么也查不到；请求日志有自己的保留期，因此证据可能先于告警记录过期。"
+
+#: ../operator/alert-history.md
+#: ../operator/alert-history.md:73
+msgid "Status"
+msgstr "状态"
+
+#: ../operator/alert-history.md:75
+msgid ""
+"`sources` has one entry per `(source, source_namespace, "
+"target_environment)` that is configured or has reported:"
+msgstr ""
+"`sources` 中每个已配置或已上报的 `(source, source_namespace, target_environment)` "
+"有一个条目："
+
+#: ../operator/alert-history.md:77
+msgid ""
+"`connection`: `reporting` (last report within `stale_after_sec`), "
+"`stale`, `never_reported`, `disabled` (capture off), or `unknown` "
+"(database unreadable);"
+msgstr ""
+"`connection`：`reporting`（最后一次上报在 `stale_after_sec` "
+"之内）、`stale`、`never_reported`、`disabled`（捕获已关闭）或 `unknown`（数据库无法读取）；"
+
+#: ../operator/alert-history.md:78
+msgid ""
+"`stale_after_sec`: 180 for the backend (which reports every 30 seconds), "
+"else the writer credential's value;"
+msgstr "`stale_after_sec`：后端为 180（它每 30 秒上报一次），其他则取写入者凭据的值；"
+
+#: ../operator/alert-history.md:79
+msgid ""
+"`first_recorded_at`, `last_recorded_at`, `last_successful_write_at` and "
+"`last_report_at`;"
+msgstr ""
+"`first_recorded_at`、`last_recorded_at`、`last_successful_write_at` 和 "
+"`last_report_at`；"
+
+#: ../operator/alert-history.md:80
+msgid ""
+"`instance_count` (a lower bound when `instance_count_is_floor`), the 20 "
+"most recent `instances`, and `instances_truncated`. An instance is "
+"`running`, `stopped` (it sent a stop record: a backend shutdown, or a "
+"completed invocation with `stop_reason: invocation_complete` and its "
+"`lost_at_stop`) or `unknown` (silent with no stop record; it may have "
+"crashed)."
+msgstr ""
+"`instance_count`（`instance_count_is_floor` 时为下界）、最近的 20 个 `instances` 以及 "
+"`instances_truncated`。实例为 `running`、`stopped`（它发送过停止记录：后端关闭，或带 "
+"`stop_reason: invocation_complete` 及其 `lost_at_stop` 的已完成调用）或 "
+"`unknown`（没有停止记录就沉默了；可能已崩溃）。"
+
+#: ../operator/alert-history.md:82
+msgid ""
+"The response also has `targets_truncated` beyond 200 targets, and "
+"`known_gaps`: up to 50 gap and conflict records from the last 7 days, "
+"with `known_gaps_truncated` and a pointer to the events endpoint."
+msgstr ""
+"响应还包括超过 200 个目标时的 `targets_truncated`，以及 `known_gaps`：最近 7 天内最多 50 "
+"条缺口和冲突记录，附 `known_gaps_truncated` 和指向事件端点的指引。"
+
+#: ../operator/alert-history.md:84
+msgid "Credentials"
+msgstr "凭据"
+
+#: ../operator/alert-history.md:86
+msgid ""
+"Credential lists store only each token's SHA-256. Keep the token in the "
+"consumer's secret store:"
+msgstr "凭据列表只存储每个 token 的 SHA-256。请把 token 保存在使用方的密钥存储中："
+
+#: ../operator/alert-history.md:93
+msgid "A reader credential fixes what its token may read:"
+msgstr "读取凭据规定其 token 能读取什么："
+
+#: ../operator/alert-history.md:103
+msgid "A writer credential fixes the identity of everything its token submits:"
+msgstr "写入者凭据决定其 token 提交的所有内容的身份："
+
+#: ../operator/alert-history.md:116
+msgid ""
+"`stale_after_sec` is optional (default 180, 60 to 86400): set it to the "
+"reporting interval plus a margin, or a source that reports every 20 "
+"minutes shows `stale` between runs."
+msgstr ""
+"`stale_after_sec` 是可选的（默认 180，60 到 86400）：把它设为上报间隔再加一些余量，否则每 20 "
+"分钟上报一次的来源在两次运行之间会显示为 `stale`。"
+
+#: ../operator/alert-history.md:118
+msgid ""
+"Tokens shorter than 32 characters are refused, and `expires_at` needs an "
+"explicit offset."
+msgstr "短于 32 个字符的 token 会被拒绝，`expires_at` 必须带明确的时区偏移。"
+
+#: ../operator/alert-history.md:119
+msgid "`source: backend` is reserved for the gateway."
+msgstr "`source: backend` 保留给网关自身。"
+
+#: ../operator/alert-history.md:120
+msgid ""
+"Ids and hashes are unique across both lists, and credentials for one "
+"`(source, source_namespace)` must share a deployment."
+msgstr "id 和哈希在两个列表中都必须唯一，同一个 `(source, source_namespace)` 的凭据必须属于同一个部署。"
+
+#: ../operator/alert-history.md:121
+msgid ""
+"Reader tokens work only on the read endpoints and writer tokens only on "
+"ingestion; no other route accepts either."
+msgstr "读取者 token 只能用于读取端点，写入者 token 只能用于摄取；其他路由都不接受它们。"
+
+#: ../operator/alert-history.md:123
+msgid ""
+"Credentials fail closed. If a list doesn't parse, or a worker's settings "
+"snapshot (re-read every 10 seconds) was last confirmed more than 30 "
+"seconds ago, no history token is accepted; admins still get in with their"
+" own credentials. So a revoked credential stops working everywhere within"
+" about 30 seconds."
+msgstr ""
+"凭据在出错时一律拒绝。如果某个列表无法解析，或某个 worker 的设置快照（每 10 秒重新读取）最后一次确认在 30 秒之前，就不接受任何历史"
+" token；管理员仍可用自己的凭据访问。因此被吊销的凭据会在约 30 秒内在所有地方失效。"
+
+#: ../operator/alert-history.md:125
+msgid ""
+"To rotate, add the new credential beside the old (same `source` and "
+"`source_namespace` for a writer), switch the consumer, confirm in status,"
+" then remove the old entry. Removing an entry revokes it."
+msgstr ""
+"轮换时，在旧凭据旁添加新凭据（写入者需要相同的 `source` 和 "
+"`source_namespace`），切换使用方，在状态中确认，然后删除旧条目。删除条目即吊销它。"
+
+#: ../operator/alert-history.md:127
+msgid "Ingestion API"
+msgstr "接收 API"
+
+#: ../operator/alert-history.md:135
+msgid ""
+"A request holds at most 50 events and 256 KiB, each event at most 64 KiB."
+" Only `200` means the batch committed; any other response, or none, means"
+" \"not known to be saved\", so resend the same events with the same ids. "
+"The console proxy forwards only this path of `/internal` (see [Public "
+"path table](../developer/public-path-table.md)) and adds no "
+"authentication. The gateway returns `404` while history is off or no "
+"writer is configured."
+msgstr ""
+"一个请求最多包含 50 个事件和 256 KiB，每个事件最多 64 KiB。只有 `200` "
+"表示这批已提交；任何其他响应或没有响应都表示\"未知是否已保存\"，因此请用相同的 id 重新发送相同的事件。控制台代理只转发 "
+"`/internal` 中的这一路径（参见[公开路径表](../developer/public-path-"
+"table.md)），并且不添加任何认证。历史关闭或没有配置写入者时，网关返回 `404`。"
+
+#: ../operator/alert-history.md:137
+msgid "A minimal request, with one event and the sending instance's status:"
+msgstr "一个最小请求，包含一个事件和发送实例的状态："
+
+#: ../operator/alert-history.md:154
+msgid ""
+"An event requires `origin_record_id` (1–200 characters of "
+"`[A-Za-z0-9._:@/-]`, one per fact, fixed by the source before the first "
+"submission), `kind`, `occurred_at` (an RFC 3339 string with an explicit "
+"offset, at most 400 days in the past and 5 minutes in the future) and "
+"`target_environment` (one of the credential's). Optional fields: `origin`"
+" (`live`, `test`), `source_instance_id`, `severity`, `alert_type`, "
+"`rule_id`, `rule_version`, `source_event_id`, `source_incident_id`, "
+"`generation`, `action_id`, `attempt_id`, `observation_scope`, `model_id`,"
+" `endpoint_id`, `end_basis`, `decision_reason`, `count`, "
+"`bucket_start`/`bucket_end`, `channel`, `outcome`, `error_code` (a stable"
+" code, never free text), `duration_ms`, `facts` (a flat object of at most"
+" 32 keys with string, number, boolean or null values), `message` "
+"(`title`, `body`, `format`, `format_version`, `redacted`, `truncated`, "
+"`omitted_fields`) and `external_ref` (`system`, `ref`)."
+msgstr ""
+"事件必须包含 `origin_record_id`（1–200 个 `[A-Za-z0-9._:@/-]` "
+"字符，每条事实一个，由来源在首次提交前确定）、`kind`、`occurred_at`（带明确时区偏移的 RFC 3339 字符串，最多早于当前 "
+"400 天、晚于当前 5 分钟）和 "
+"`target_environment`（凭据中的环境之一）。可选字段：`origin`（`live`、`test`）、`source_instance_id`、`severity`、`alert_type`、`rule_id`、`rule_version`、`source_event_id`、`source_incident_id`、`generation`、`action_id`、`attempt_id`、`observation_scope`、`model_id`、`endpoint_id`、`end_basis`、`decision_reason`、`count`、`bucket_start`/`bucket_end`、`channel`、`outcome`、`error_code`（稳定的错误码，绝不是自由文本）、`duration_ms`、`facts`（最多"
+" 32 个键的扁平对象，值为字符串、数字、布尔值或 "
+"null）、`message`（`title`、`body`、`format`、`format_version`、`redacted`、`truncated`、`omitted_fields`）和"
+" `external_ref`（`system`、`ref`）。"
+
+#: ../operator/alert-history.md:156
+msgid ""
+"Any other field is a `422`, including `source`, `source_namespace` and "
+"`deployment_id`, as is an identifier containing a credential or an "
+"address. Sources can't send request references, since the gateway can't "
+"verify who owns them."
+msgstr ""
+"任何其他字段都会得到 `422`，包括 `source`、`source_namespace` 和 "
+"`deployment_id`；包含凭据或地址的标识也是如此。来源不能发送请求引用，因为网关无法验证其所有者。"
+
+#: ../operator/alert-history.md:158
+msgid ""
+"Omit `source_instance_id` for a fact a source observes again in later "
+"runs, so a replay stays a byte-identical duplicate. Such an event is kept"
+" with `association_incomplete: true` and `no_source_instance` in "
+"`limitations`."
+msgstr ""
+"对于来源会在后续运行中再次观察到的事实，请省略 `source_instance_id`，使重放保持为字节完全相同的重复。这样的事件会带 "
+"`association_incomplete: true` 保存，并在 `limitations` 中注明 "
+"`no_source_instance`。"
+
+#: ../operator/alert-history.md:160
+msgid "Facts"
+msgstr "事实"
+
+#: ../operator/alert-history.md:162
+msgid ""
+"Numbers, booleans and nulls are kept under any well-formed name; strings "
+"pass validation up to 500 characters. A string fact is kept only under a "
+"recognized name, of one of three kinds:"
+msgstr "数字、布尔值和 null 可以保存在任何格式正确的名称下；字符串最长 500 个字符可通过校验。字符串事实只在可识别的名称下保留，名称分三类："
+
+#: ../operator/alert-history.md:164
+#, python-brace-format
+msgid ""
+"Codes: the value must be a lowercase code token, "
+"`[a-z0-9][a-z0-9_.:-]{0,99}` (for example `control_plane_rpc`, "
+"`stale_result_not_applied`, `manual_reconciliation_required`); anything "
+"else under these names is dropped: `action_status`, "
+"`action_status_after`, `action_type`, `basis`, `check`, `claim_mode`, "
+"`commit`, `commit_state`, `control_plane_action`, `cycle_owner`, "
+"`db_kind`, `default_owner`, `delivery_owner`, `end_trigger`, "
+"`endpoint_id_omitted`, `error_type`, `gate`, `handoff_outcome`, "
+"`incident_key_form`, `incident_state`, `lifecycle_action`, "
+"`lifecycle_state`, `mode`, `model_id_omitted`, `notification`, "
+"`observation_basis`, `phase`, `previous_state`, `probe`, "
+"`producer_source`, `reason`, `record_role`, `recovery_notification`, "
+"`region`, `role`, `rule_version`, `source_event_id_form`, `state`, "
+"`status`, `store`, `task_name`, `transition`, `transport`, `trigger`, "
+"`window`."
+msgstr ""
+"代码：值必须是小写代码 token，`[a-z0-9][a-z0-9_.:-]{0,99}`（例如 "
+"`control_plane_rpc`、`stale_result_not_applied`、`manual_reconciliation_required`）；这些名称下的其他值都会被丢弃：`action_status`、`action_status_after`、`action_type`、`basis`、`check`、`claim_mode`、`commit`、`commit_state`、`control_plane_action`、`cycle_owner`、`db_kind`、`default_owner`、`delivery_owner`、`end_trigger`、`endpoint_id_omitted`、`error_type`、`gate`、`handoff_outcome`、`incident_key_form`、`incident_state`、`lifecycle_action`、`lifecycle_state`、`mode`、`model_id_omitted`、`notification`、`observation_basis`、`phase`、`previous_state`、`probe`、`producer_source`、`reason`、`record_role`、`recovery_notification`、`region`、`role`、`rule_version`、`source_event_id_form`、`state`、`status`、`store`、`task_name`、`transition`、`transport`、`trigger`、`window`。"
+
+#: ../operator/alert-history.md:165
+msgid ""
+"Identifiers: kept as sent, never partly redacted, in the identifier "
+"characters `[A-Za-z0-9._:@/-]`, mixed case, at most 200 characters; "
+"dropped if they contain an e-mail address, a URL, "
+"`bearer`/`authorization`/`password`/`secret`/`api_key` or a known token "
+"shape: `monitor_incident_key` (for example `status-monitor:model:Example-"
+"Org/Example-Model-1`, `fp:4f2185d2122b562b`)."
+msgstr ""
+"标识符：按原样保存，绝不部分脱敏，使用标识符字符集 `[A-Za-z0-9._:@/-]`，大小写混合，最多 200 "
+"个字符；如果含有电子邮件地址、URL、`bearer`/`authorization`/`password`/`secret`/`api_key`"
+" 或已知的 token 形态则被丢弃：`monitor_incident_key`（例如 `status-monitor:model"
+":Example-Org/Example-Model-1`、`fp:4f2185d2122b562b`）。"
+
+#: ../operator/alert-history.md:166
+msgid ""
+"Labels: printable, cut to 200 characters, redacted: `alert`, "
+"`availability`, `budget`, `endpoint_id`, `first_at`, `first_lost_at`, "
+"`hour`, `hourly_spend`, `last_at`, `last_lost_at`, `model`, `over_by`, "
+"`provider`, `quota`, `rate`, `spend`, `top_endpoints`, `top_error_types`,"
+" `top_providers`, `top_status_codes`."
+msgstr ""
+"标签：可打印字符，截断为 200 "
+"个字符并脱敏：`alert`、`availability`、`budget`、`endpoint_id`、`first_at`、`first_lost_at`、`hour`、`hourly_spend`、`last_at`、`last_lost_at`、`model`、`over_by`、`provider`、`quota`、`rate`、`spend`、`top_endpoints`、`top_error_types`、`top_providers`、`top_status_codes`。"
+
+#: ../operator/alert-history.md:168
+msgid ""
+"Other string facts (notes, error messages, prompts, request bodies), and "
+"any fact whose name marks a secret, are dropped and listed as "
+"`omitted:<name>`. The same rules apply to `source_status.rules_snapshot` "
+"(at most 64 keys and 16 KiB). The names follow the status monitor's field"
+" inventory; adding one is a contract change on both sides."
+msgstr ""
+"其他字符串事实（备注、错误消息、提示、请求体），以及名称表明是秘密的事实，都会被丢弃并列为 `omitted:<name>`。同样的规则也适用于 "
+"`source_status.rules_snapshot`（最多 64 个键和 16 "
+"KiB）。这些名称遵循状态监控的字段清单；新增一个就是双方的契约变更。"
+
+#: ../operator/alert-history.md:170
+msgid "Identity, deduplication and the answer"
+msgstr "身份、去重与响应"
+
+#: ../operator/alert-history.md:172
+msgid ""
+"An event's identity is `(source, source_namespace, origin_record_id)`, "
+"the first two from the credential. The server hashes the validated, "
+"redacted event's canonical JSON into `payload_digest` (keys sorted, "
+"timestamps in UTC microseconds, null and absent fields dropped). The same"
+" identity and digest is a duplicate: nothing is written and the original "
+"`record_id` comes back. The same identity with another digest is a "
+"conflict: the stored fact stays, and the loser is kept as a "
+"`history_conflict` row with only its digest and kind. Validation and "
+"scope errors fail the whole request; duplicates and conflicts are "
+"reported per item."
+msgstr ""
+"事件的身份为 `(source, source_namespace, "
+"origin_record_id)`，前两项来自凭据。服务器把经过校验和脱敏的事件的规范 JSON 哈希为 "
+"`payload_digest`（键排序，时间戳为 UTC 微秒，丢弃 null "
+"和缺失字段）。身份和摘要都相同即为重复：不写入任何内容，并返回原来的 "
+"`record_id`。身份相同而摘要不同即为冲突：已存储的事实保持不变，落败的一方作为只含其摘要和类型的 `history_conflict` "
+"行保存。校验和范围错误会使整个请求失败；重复和冲突按条目报告。"
+
+#: ../operator/alert-history.md:174
+msgid ""
+"Derive ids from the source fact, for example "
+"`inc:<incident>:g<generation>:triggered` or `act:<action>:a<n>:result`, "
+"never from submission time, a per-retry random value or the message text,"
+" or retries won't deduplicate."
+msgstr ""
+"从来源事实推导 id，例如 `inc:<incident>:g<generation>:triggered` 或 "
+"`act:<action>:a<n>:result`，绝不要用提交时间、每次重试的随机值或消息文本，否则重试无法去重。"
+
+#: ../operator/alert-history.md:184
+#, python-brace-format
+msgid "Errors have the shape `{\"error\": {\"type\": …, \"message\": …}}`:"
+msgstr "错误的格式为 `{\"error\": {\"type\": …, \"message\": …}}`："
+
+#: ../operator/alert-history.md
+msgid "`type`"
+msgstr "`type`"
+
+#: ../operator/alert-history.md
+msgid "When"
+msgstr "何时"
+
+#: ../operator/alert-history.md
+msgid "`401`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`unauthorized`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "Missing, unknown or expired token"
+msgstr "token 缺失、未知或已过期"
+
+#: ../operator/alert-history.md
+msgid "`403`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`scope_denied`, `wrong_credential_kind`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "A target environment outside the credential, or a reader token"
+msgstr "目标环境不在凭据范围内，或使用了读取 token"
+
+#: ../operator/alert-history.md
+msgid "`404`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`alert_history_not_configured`"
+msgstr "`alert_history_not_configured`"
+
+#: ../operator/alert-history.md
+msgid "History is off, or no writer credential is configured"
+msgstr "历史已关闭，或未配置写入凭据"
+
+#: ../operator/alert-history.md
+msgid "`408`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`request_timeout`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "The body did not arrive within 10 seconds"
+msgstr "请求体未在 10 秒内送达"
+
+#: ../operator/alert-history.md
+msgid "`413`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`payload_too_large`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "The body is over 256 KiB"
+msgstr "请求体超过 256 KiB"
+
+#: ../operator/alert-history.md
+msgid "`415`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`unsupported_media_type`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "The body is not `application/json`"
+msgstr "请求体不是 `application/json`"
+
+#: ../operator/alert-history.md
+msgid "`422`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`invalid_request`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid ""
+"Invalid or unparseable body, JSON nested deeper than 16 levels, a string "
+"that is not valid Unicode (half of a surrogate pair without the other "
+"half, such as a lone `\\ud800` escape), or an event over 64 KiB. "
+"`error.details` gives the index, field path and code, never the submitted"
+" value"
+msgstr ""
+"请求体无效或无法解析、JSON 嵌套超过 16 层、某个字符串不是有效的 Unicode（缺少另一半的代理项，例如单独的 `\\ud800` "
+"转义），或某个事件超过 64 KiB。`error.details` 给出索引、字段路径和错误码，绝不包含提交的值"
+
+#: ../operator/alert-history.md
+msgid "`429`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`too_many_requests`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "Too many concurrent submissions"
+msgstr "并发提交过多"
+
+#: ../operator/alert-history.md
+msgid "`503`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid "`history_unavailable`, `history_auth_unavailable`"
+msgstr ""
+
+#: ../operator/alert-history.md
+msgid ""
+"The batch could not be committed, or credentials cannot be verified. Both"
+" include `Retry-After`; resend the same body"
+msgstr "无法提交这批事件，或无法验证凭据。两者都包含 `Retry-After`；请重新发送相同的请求体"
+
+#: ../operator/alert-history.md:198
+msgid ""
+"Sources bound their retries by their own budget and report what they gave"
+" up on as a `history_gap`."
+msgstr "来源按自己的预算限制重试次数，并把放弃的内容作为 `history_gap` 上报。"
+
+#: ../operator/alert-history.md:200
+msgid "Source status"
+msgstr "来源状态"
+
+#: ../operator/alert-history.md:202
+msgid ""
+"`source_status` is the sending instance's heartbeat and may be sent with "
+"empty `events`. It requires `source_instance_id`, `target_environment` "
+"and `observed_at`; `release_id`, `started_at`, `sync_watermark`, "
+"`pending_count`, `pending_reported_at`, `dropped_count`, "
+"`last_error_code`, `rules_snapshot_hash` and `rules_snapshot` (flat, like"
+" `facts`) are optional. Stored timestamps never move backwards, and the "
+"API shows the snapshot as last reported, not live."
+msgstr ""
+"`source_status` 是发送实例的心跳，可以在 `events` 为空时发送。它需要 "
+"`source_instance_id`、`target_environment` 和 "
+"`observed_at`；`release_id`、`started_at`、`sync_watermark`、`pending_count`、`pending_reported_at`、`dropped_count`、`last_error_code`、`rules_snapshot_hash`"
+" 和 `rules_snapshot`（与 `facts` 一样是扁平的）是可选的。存储的时间戳从不倒退，API "
+"显示的是最后一次上报的快照，而不是实时值。"
+
+#: ../operator/alert-history.md:204
+msgid ""
+"A short-lived producer (one cron run, RPC or alarm) should close its "
+"instance in its final status so it reads as `stopped`, not a crashed "
+"`unknown`: send `stopped_at` (RFC 3339 with an offset), `stop_reason: "
+"\"invocation_complete\"` and `lost_at_stop` (0 to 10^9, the records it "
+"knows it lost)."
+msgstr ""
+"短生命周期的生产者（一次 cron 运行、RPC 或闹钟）应在其最后一次状态中关闭其实例，使它显示为 `stopped`，而不是崩溃的 "
+"`unknown`：发送 `stopped_at`（带时区偏移的 RFC 3339）、`stop_reason: "
+"\"invocation_complete\"` 和 `lost_at_stop`（0 到 10^9，它已知丢失的记录数）。"
+
+#: ../operator/alert-history.md:206
+msgid ""
+"Send all three or none, and only with `pending_count: 0`; otherwise it's "
+"a `422`."
+msgstr "三者要么全发，要么都不发，并且只能与 `pending_count: 0` 一起发送；否则返回 `422`。"
+
+#: ../operator/alert-history.md:207
+msgid ""
+"`stopped_at` may not precede `started_at` or lie more than 5 minutes "
+"ahead."
+msgstr "`stopped_at` 不得早于 `started_at`，也不得超前 5 分钟以上。"
+
+#: ../operator/alert-history.md:208
+msgid ""
+"Only a committed `200` with `source_status: \"recorded\"` confirms the "
+"stop."
+msgstr "只有已提交的、带 `source_status: \"recorded\"` 的 `200` 才能确认停止。"
+
+#: ../operator/alert-history.md:210
+msgid "Example lifecycle event:"
+msgstr "生命周期事件示例："
+
+#: ../operator/alert-history.md:226
+msgid "Example delivery result:"
+msgstr "投递结果示例："
+
+#: ../operator/alert-history.md:240
+msgid "Buffer, writer and shutdown"
+msgstr "缓冲区、写入器与关闭"
+
+#: ../operator/alert-history.md:242
+msgid ""
+"Each process queues at most 2,000 records or 8 MiB; a full buffer refuses"
+" new records. The writer flushes up to 50 records or 256 KiB every "
+"second, backs off 1 to 30 seconds (with jitter) on failure, and drops and"
+" counts a single unwritable record without failing its batch. The "
+"30-second heartbeat's pending snapshot (`pending_count`, `pending_bytes`,"
+" `oldest_pending_at`) describes what stays queued after the batch written"
+" with it."
+msgstr ""
+"每个进程最多排队 2,000 条记录或 8 MiB；缓冲区满时拒绝新记录。写入器每秒刷新最多 50 条记录或 256 KiB，失败时退避 1 到 "
+"30 秒（带抖动），遇到单条无法写入的记录会丢弃并计数，而不会让整批失败。30 "
+"秒心跳中的待处理快照（`pending_count`、`pending_bytes`、`oldest_pending_at`）描述的是与它一起写入的那批之后仍在排队的内容。"
+
+#: ../operator/alert-history.md:244
+msgid ""
+"After the producers stop, shutdown waits up to 5 seconds for tasks still "
+"in or entering the alert path (request handlers, detached circuit-breaker"
+" and health-route alert tasks, scheduler jobs, sends awaiting a result), "
+"then gets 5 more seconds to write open summary windows, drain the buffer,"
+" write the stop record and close the pool. Anything left is logged, "
+"counted in `lost_at_stop` and lost, so give the process manager a stop "
+"timeout of about 10 seconds. Each new process is a new source instance; "
+"one with no stop record shows as `unknown`."
+msgstr ""
+"生产者停止后，关闭过程最多等待 5 "
+"秒，让仍在或正在进入告警路径的任务完成（请求处理程序、分离运行的熔断器和健康路由告警任务、调度任务、等待结果的发送），然后再用 5 "
+"秒写入未关闭的汇总窗口、排空缓冲区、写入停止记录并关闭连接池。剩下的内容会被记录日志、计入 `lost_at_stop` "
+"并丢失，因此请给进程管理器设置约 10 秒的停止超时。每个新进程都是一个新的来源实例；没有停止记录的显示为 `unknown`。"
+
+#: ../operator/alert-history.md:246
+msgid "Erasure"
+msgstr "删除"
+
+#: ../operator/alert-history.md:248
+msgid ""
+"Hard-deleting an account deletes every history row whose "
+"`subject_digests` include it, in the transaction that sets its erasure "
+"fence. Every history write checks the fence in its own transaction, so no"
+" record about an erased account is written afterwards, and writes during "
+"an erasure wait for it. Backups and restores treat history like any other"
+" table."
+msgstr ""
+"硬删除账户时，会在设置其擦除栅栏的同一事务中删除 `subject_digests` "
+"包含该账户的所有历史行。每次历史写入都在自己的事务中检查栅栏，因此此后不会再写入任何关于已擦除账户的记录，擦除期间的写入会等待它完成。备份和恢复对待历史与对待其他表一样。"
+
+#: ../operator/alert-history.md:250
+msgid "Limitations"
+msgstr "限制"
+
+#: ../operator/alert-history.md:252
+msgid ""
+"Buffers, open episodes and summary windows live in each worker's memory "
+"and are lost on a crash."
+msgstr "缓冲区、未结束的 episode 和汇总窗口保存在各 worker 的内存中，崩溃时会丢失。"
+
+#: ../operator/alert-history.md:253
+msgid ""
+"The suppression summary has no metric peak: the alert path sees "
+"decisions, not the metric."
+msgstr "抑制汇总没有指标峰值：告警路径看到的是决定，而不是指标。"
+
+#: ../operator/alert-history.md:254
+msgid ""
+"There is no commit-ordered feed; rescan and deduplicate by `record_id` "
+"(see [Reading](#reading))."
+msgstr "没有按提交顺序排列的数据流；请重新扫描并按 `record_id` 去重（见[读取](#reading)）。"
+
+#: ../operator/alert-history.md:255
+msgid ""
+"Request references are kept only for an authenticated caller, and only "
+"with a fence secret."
+msgstr "只有对已认证的调用方，并且只有在设置了围栏密钥时，才保留请求引用。"

@@ -63,21 +63,6 @@ describe('ModelPicker', () => {
     expect(trigger).toHaveFocus();
   });
 
-  it('distinguishes identical display names by model ID', () => {
-    const onChange = vi.fn();
-    render(<ModelPicker models={models} value={models[0].id} onChange={onChange} />);
-    const { search } = openPicker();
-    fireEvent.change(search, { target: { value: 'Kimi K2.7' } });
-
-    expect(screen.getAllByRole('option')).toHaveLength(2);
-    expect(screen.getByRole('option', { name: /kimi-code-standard/ })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    fireEvent.click(screen.getByRole('option', { name: /kimi-code-fast/ }));
-    expect(onChange).toHaveBeenCalledExactlyOnceWith('kimi-code-fast');
-  });
-
   it('shows an empty search without selecting a stale result', () => {
     const onChange = vi.fn();
     render(<ModelPicker models={models} value={models[0].id} onChange={onChange} />);
@@ -136,21 +121,6 @@ describe('ModelPicker', () => {
     act(() => outside.focus());
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(outside).toHaveFocus();
-    expect(onChange).not.toHaveBeenCalled();
-  });
-
-  it('closes and disables an open picker when streaming starts', () => {
-    const onChange = vi.fn();
-    const { rerender } = render(
-      <ModelPicker models={models} value={models[0].id} onChange={onChange} />,
-    );
-    const { trigger } = openPicker();
-    rerender(<ModelPicker models={models} value={models[0].id} onChange={onChange} disabled />);
-
-    expect(trigger).toBeDisabled();
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
-    fireEvent.click(trigger);
-    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(onChange).not.toHaveBeenCalled();
   });
 

@@ -26,7 +26,7 @@ caller asked for, error messages do too, and the console's request history
 shows the auto model. Operators see the served model in the log and the admin
 views.
 
-Behaviour: ``docs/developer/routing.md`` (Auto models).
+Behaviour: ``docs/operator/routing.md`` (Auto models).
 """
 
 from __future__ import annotations
@@ -670,7 +670,8 @@ def strip_foreign_thinking(selection: AutoSelection, body: dict[str, Any]) -> in
     """Remove thinking another model may have written from an Anthropic body.
 
     Only for a body forwarded as it is to an Anthropic-native upstream; the
-    OpenAI translator drops thinking blocks on its own. Such an upstream checks
+    OpenAI translator sends thinking text as ``reasoning_content``, which no
+    signature guards. Such an upstream checks
     a thinking block's signature, and one written by another model -- or by the
     translator, which signs nothing -- is not its own. Applies once the session
     has changed models: until then every block in the history is the session

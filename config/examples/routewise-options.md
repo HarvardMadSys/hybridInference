@@ -4,7 +4,7 @@ Every RouteWise option and its default. Set them in `router_params` of a
 `router: routewise` model in the model catalog (Admin → Routing → Models).
 `models.routewise.json` is a runnable example catalog, and
 `route-capacity-reference.json` shows optional quota and concurrency route
-shapes. The [routing guide](../../docs/developer/routing.md#routewise) explains
+shapes. The [routing guide](../../docs/operator/routing.md#routewise) explains
 the options; `apps/backend/routing/routewise/config.py` defines them.
 
 | Option | Default |
@@ -41,7 +41,6 @@ the options; `apps/backend/routing/routewise/config.py` defines them.
 | `routewise_probe_idle_threshold_sec` | `900.0` |
 | `routewise_probe_max_concurrency` | `1` |
 | `decision_metadata_candidate_detail` | `False` |
-| `prefix_cache_cost_adjustment_enabled` | `False` |
 
 Once the catalog is stored in Admin, start a gateway from this checkout with:
 

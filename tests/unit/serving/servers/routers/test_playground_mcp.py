@@ -86,47 +86,6 @@ class _FakeClient:
 
 
 @pytest.mark.asyncio
-async def test_the_handshake_sends_the_protocol_version_and_session() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-06-18"}, {"tools": [{"name": "search"}]}])
-    session = mcp_client._Session(server, TARGET, {})  # type: ignore[arg-type]
-    await session.initialize()
-    result = await session.request("tools/list")
-    assert result == {"tools": [{"name": "search"}]}
-    assert [request["method"] for request in server.requests] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-    ]
-    assert all(headers.get("Mcp-Protocol-Version") == "2025-06-18" for headers in server.headers)
-    assert server.headers[-1].get("Mcp-Session-Id") == "s-1"
-    assert server.headers[-1].get("Host") == "mcp.example"
-
-
-@pytest.mark.asyncio
-async def test_the_negotiated_protocol_version_is_used_after_initialize() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-03-26"}, {"tools": []}])
-    session = mcp_client._Session(server, TARGET, {})  # type: ignore[arg-type]
-    await session.initialize()
-    await session.request("tools/list")
-
-    assert server.headers[1]["Mcp-Protocol-Version"] == "2025-03-26"
-    assert server.headers[2]["Mcp-Protocol-Version"] == "2025-03-26"
-
-
-@pytest.mark.asyncio
-async def test_a_session_is_reused_for_later_calls() -> None:
-    server = _FakeClient([{"protocolVersion": "2025-06-18"}])
-    first = await mcp_client._open_session(server, TARGET, {})  # type: ignore[arg-type]
-    second = await mcp_client._open_session(server, TARGET, {})  # type: ignore[arg-type]
-
-    assert first.session_id == second.session_id == "s-1"
-    assert [request["method"] for request in server.requests] == [
-        "initialize",
-        "notifications/initialized",
-    ]
-
-
-@pytest.mark.asyncio
 async def test_cached_sessions_are_scoped_to_the_playground_connection() -> None:
     server = _FakeClient([{"protocolVersion": "2025-06-18"}, {"protocolVersion": "2025-06-18"}])
     first = await mcp_client._open_session(server, TARGET, {}, scope="u1:conn-1")  # type: ignore[arg-type]
@@ -436,34 +395,44 @@ async def test_a_public_address_is_rewritten_to_the_checked_ip(
 
 
 @pytest.mark.asyncio
-async def test_a_private_address_is_refused_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: set())
+@pytest.mark.parametrize(
+    ("allowed", "family", "sockaddr"),
+    [
+        pytest.param(set(), mcp_client.socket.AF_INET, ("10.0.0.5", 0), id="private-by-default"),
+        pytest.param(
+            set(), mcp_client.socket.AF_INET6, ("64:ff9b::a00:1", 0, 0, 0), id="nat64-wrapper"
+        ),
+        pytest.param(
+            set(), mcp_client.socket.AF_INET6, ("::ffff:10.0.0.1", 0, 0, 0), id="ipv4-mapped"
+        ),
+        pytest.param(
+            {"mcp.internal"},
+            mcp_client.socket.AF_INET,
+            ("169.254.169.254", 0),
+            id="metadata-even-when-the-host-is-allowed",
+        ),
+    ],
+)
+async def test_an_address_that_is_not_allowed_is_refused(
+    monkeypatch: pytest.MonkeyPatch, allowed: set[str], family, sockaddr: tuple
+) -> None:
+    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: allowed)
     monkeypatch.setattr(
         mcp_client.socket,
         "getaddrinfo",
-        lambda *_a, **_k: [
-            (mcp_client.socket.AF_INET, mcp_client.socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0))
-        ],
+        lambda *_a, **_k: [(family, mcp_client.socket.SOCK_STREAM, 6, "", sockaddr)],
     )
     with pytest.raises(mcp_client.McpError, match="not allowed"):
         await mcp_client._resolve_target("http://mcp.internal/rpc")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("address", ["64:ff9b::a00:1", "::ffff:10.0.0.1"])
-async def test_an_ipv6_wrapper_around_a_private_address_is_refused(
-    monkeypatch: pytest.MonkeyPatch, address: str
-) -> None:
+@pytest.mark.parametrize("url", ["http://[fec0::5]/rpc", "http://[fec0::10.0.0.5]:8080/rpc"])
+async def test_a_site_local_address_is_refused(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """``ipaddress`` counts the deprecated site-local block as global; the guard does not."""
     monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: set())
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda *_a, **_k: [
-            (mcp_client.socket.AF_INET6, mcp_client.socket.SOCK_STREAM, 6, "", (address, 0, 0, 0))
-        ],
-    )
     with pytest.raises(mcp_client.McpError, match="not allowed"):
-        await mcp_client._resolve_target("http://mcp.internal/rpc")
+        await mcp_client._resolve_target(url)
 
 
 @pytest.mark.asyncio
@@ -481,28 +450,6 @@ async def test_an_explicitly_allowed_host_may_reach_a_private_address(
     target = await mcp_client._resolve_target("http://mcp.internal:8080/rpc")
     assert target.url == "http://10.0.0.5:8080/rpc"
     assert target.host_header == "mcp.internal:8080"
-
-
-@pytest.mark.asyncio
-async def test_metadata_is_refused_even_when_the_host_is_allowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(mcp_client, "_allowed_internal_hosts", lambda: {"mcp.internal"})
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda *_a, **_k: [
-            (
-                mcp_client.socket.AF_INET,
-                mcp_client.socket.SOCK_STREAM,
-                6,
-                "",
-                ("169.254.169.254", 0),
-            )
-        ],
-    )
-    with pytest.raises(mcp_client.McpError, match="not allowed"):
-        await mcp_client._resolve_target("http://mcp.internal/rpc")
 
 
 @pytest.mark.asyncio

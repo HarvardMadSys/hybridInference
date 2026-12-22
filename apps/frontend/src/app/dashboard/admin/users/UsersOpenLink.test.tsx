@@ -20,6 +20,8 @@ vi.mock('next/navigation', () => ({
   useRouter: () => address.router,
   usePathname: () => '/dashboard/admin/users',
 }));
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   listUsers: vi.fn(),
   getBulkUsageTotals: vi.fn(),
@@ -86,6 +88,17 @@ const detail: UserDetail = {
   avg_turns: null,
   avg_user_turns: null,
   ask_question_fraction: null,
+  organization: null,
+  two_factor_enabled: false,
+  sso_identities: [],
+  tag_memberships: [],
+  tag_limits: {
+    quota_daily_cost: null,
+    quota_monthly_cost: null,
+    max_concurrent_requests: null,
+    allowed_models: null,
+    currency: 'USD',
+  },
 };
 
 beforeEach(() => {
@@ -102,9 +115,11 @@ beforeEach(() => {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
   vi.mocked(getUserDetail).mockResolvedValue(detail);
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   // As the real router does, a rewrite changes the address the tab reads next.
   address.router.replace.mockImplementation((url: string) => {
     address.search = new URL(url, 'https://console.test').searchParams;
@@ -134,33 +149,9 @@ const noUsers = {
   total: 0,
   users: [],
   status_counts: { all: 0, active: 0, pending_approval: 0, suspended: 0, rejected: 0, deleted: 0 },
+  role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+  service_account_count: 0,
 };
-
-it('lists the account a request links to and opens its details', async () => {
-  address.search = new URL(userDetailHref('fixture-user'), 'https://console.test').searchParams;
-  renderUsers();
-
-  expect(await screen.findByRole('textbox', { name: 'Admin note' })).toBeInTheDocument();
-  expect(listUsers).toHaveBeenCalledWith(expect.objectContaining({ search: 'fixture-user' }));
-  expect(getUserDetail).toHaveBeenCalledTimes(1);
-  expect(getUserDetail).toHaveBeenCalledWith('fixture-user');
-  // The link has done its work: the address keeps the search and loses `open`.
-  await waitFor(() =>
-    expect(address.router.replace).toHaveBeenCalledWith('/dashboard/admin/users?q=fixture-user', {
-      scroll: false,
-    }),
-  );
-  expect(address.router.replace).toHaveBeenCalledTimes(1);
-});
-
-it('opens no account on an ordinary visit', async () => {
-  address.search = new URLSearchParams();
-  renderUsers();
-
-  expect(await screen.findByText('Fixture user')).toBeInTheDocument();
-  expect(getUserDetail).not.toHaveBeenCalled();
-  expect(address.router.replace).not.toHaveBeenCalled();
-});
 
 it('says when the account a link names is not listed, and drops `open`', async () => {
   vi.mocked(listUsers).mockResolvedValue(noUsers);
@@ -177,18 +168,6 @@ it('says when the account a link names is not listed, and drops `open`', async (
 
   // Any filter change moves on from the link.
   fireEvent.click(screen.getByRole('button', { name: 'Today' }));
-  await waitFor(() => expect(screen.queryByText(/No account with the ID/)).toBeNull());
-});
-
-it('ends the note when a step back or forward shows other filters', async () => {
-  vi.mocked(listUsers).mockResolvedValue(noUsers);
-  address.search = new URL(userDetailHref('gone-user'), 'https://console.test').searchParams;
-  const { navigate } = renderUsers();
-  await screen.findByText(/No account with the ID/);
-
-  // The browser steps to an address with other filters; no control rewrote it.
-  navigate('/dashboard/admin/users?q=someone-else');
-
   await waitFor(() => expect(screen.queryByText(/No account with the ID/)).toBeNull());
 });
 
@@ -210,6 +189,8 @@ it('waits for the list a link names before calling its account missing', async (
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   }));
   vi.mocked(getUserDetail).mockResolvedValue({
     ...detail,

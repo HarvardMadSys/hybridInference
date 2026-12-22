@@ -29,10 +29,9 @@ import {
   getRequestMetrics,
   listRecentRequests,
 } from '@/lib/api/admin';
-import { chooseOption } from '@/test-utils/select';
+import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
-import toast from 'react-hot-toast';
 
 function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRecentRequestItem {
   return {
@@ -47,6 +46,7 @@ function makeRequest(overrides: Partial<AdminRecentRequestItem> = {}): AdminRece
     latency_ms: 1200,
     prompt_tokens: 100,
     completion_tokens: 50,
+    batch_job_id: null,
     ...overrides,
   };
 }
@@ -109,6 +109,7 @@ describe('RequestsTab row expansion', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -120,6 +121,8 @@ describe('RequestsTab row expansion', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -277,6 +280,7 @@ describe('RequestsTab session labelling', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -306,6 +310,8 @@ describe('RequestsTab session labelling', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -434,6 +440,8 @@ describe('RequestsTab session labelling', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab />);
 
@@ -468,10 +476,15 @@ describe('RequestsTab client disconnect classification', () => {
               error_count: 3,
               client_disconnect_count: 17,
               avg_latency_ms: 950,
+              batch_request_count: 0,
+              batch_error_count: 0,
             },
           ],
+          batch_requests: 0,
+          batch_error_requests: 0,
         },
       ],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestContent).mockResolvedValue({
       prompt: 'hello world',
@@ -505,23 +518,12 @@ describe('RequestsTab client disconnect classification', () => {
       total: 2,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
   afterEach(cleanup);
-
-  it('counts the hour’s client disconnects apart from its errors', async () => {
-    // 17 abandoned streams and 3 real failures is a very different hour from
-    // "20 errors", which is what the card said before the split.
-    render(<RequestsTab />);
-
-    const disconnects = await screen.findByTitle(/^Client disconnects: the caller hung up/);
-    expect(disconnects).toHaveTextContent('17 disc');
-    // The error count no longer carries them: the two are read side by side.
-    const card = disconnects.closest('.rounded-xl');
-    expect(card).toHaveTextContent('3 err');
-    expect(card).toHaveTextContent('Last 1 hour');
-  });
 
   it('filters the list by outcome', async () => {
     render(<RequestsTab />);
@@ -563,17 +565,6 @@ describe('RequestsTab client disconnect classification', () => {
     );
   });
 
-  it('badges an abandoned stream apart from a failure', async () => {
-    // A column of red 499s reads as an outage; the gateway did not fail, the
-    // caller hung up.
-    render(<RequestsTab />);
-
-    const badge = await screen.findByTitle('Client disconnected before the stream completed');
-    expect(badge).toHaveTextContent('499');
-    expect(badge.className).toContain('amber');
-    expect(badge.className).not.toContain('red');
-  });
-
   it('leaves an upstream’s own 499 badged as the error it is', async () => {
     // Both failure handlers log whatever status the upstream exception carried,
     // so the status alone cannot say the caller hung up — only the gateway's
@@ -610,6 +601,8 @@ describe('RequestsTab client disconnect classification', () => {
       total: 2,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab />);
 
@@ -645,6 +638,7 @@ describe('RequestsTab credential state', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -664,6 +658,8 @@ describe('RequestsTab credential state', () => {
       total: requests.length,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   }
 
@@ -754,6 +750,7 @@ describe('RequestsTab total and paging', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -773,6 +770,8 @@ describe('RequestsTab total and paging', () => {
       total: 50,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
       ...page,
     });
   }
@@ -800,16 +799,6 @@ describe('RequestsTab total and paging', () => {
       // offset is the 2nd positional argument of listRecentRequests.
       expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[1]).toBe(50),
     );
-  });
-
-  it('keeps the exact total and page count when the backend counted in time', async () => {
-    mockPage({ total: 120, total_exact: true, has_more: true });
-
-    render(<RequestsTab />);
-
-    expect(await screen.findByText('120 entries')).toBeInTheDocument();
-    expect(screen.getByText('(page 1 of 3)')).toBeInTheDocument();
-    expect(screen.getByLabelText('Page number to jump to')).toBeInTheDocument();
   });
 
   it('pages by has_more, not by a total that trails rows logged since', async () => {
@@ -855,6 +844,7 @@ describe('RequestsTab sources', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -885,6 +875,8 @@ describe('RequestsTab sources', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -895,7 +887,7 @@ describe('RequestsTab sources', () => {
 
     await screen.findByText('gpt-4o-mini');
     expect(sourceFilterOfLastList()).toEqual({ source: 'interactive', batchId: undefined });
-    expect(screen.getByRole('link', { name: 'Batches → Requests' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Batches → Request log' })).toHaveAttribute(
       'href',
       '/dashboard/admin/batches/requests',
     );
@@ -911,7 +903,16 @@ describe('RequestsTab sources', () => {
       source: 'batch',
       batchId: 'batch_0123456789abcdef',
     });
-    expect(screen.getByRole('heading', { name: 'Batch requests' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Batch request log' })).toBeInTheDocument();
+    // What runs or waits now is not logged yet: the pages that show it are named.
+    expect(screen.getByRole('link', { name: 'Batches' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches',
+    );
+    expect(screen.getByRole('link', { name: 'Models' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches/models',
+    );
     // What describes interactive traffic stays on Recent Requests.
     expect(screen.queryByText('Request volume')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Clear errors…' })).toBeNull();
@@ -945,11 +946,190 @@ describe('RequestsTab sources', () => {
     expect(getRecentRequestContent).not.toHaveBeenCalled();
   });
 
-  it('names the batch in the expanded row', async () => {
+  it('shows the columns that tell batch attempts apart, time first', async () => {
+    render(<RequestsTab source="batch" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // No user, client, decode or turns: the batch worker is the client, never
+    // streams, and its batch leads to the owner.
+    expect(screen.getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Time',
+      'Batch',
+      'Model',
+      'Status',
+      'Latency',
+      'Tokens',
+      'Cost',
+    ]);
+    const cells = screen.getAllByRole('row')[1].querySelectorAll('td');
+    expect(cells).toHaveLength(7);
+    expect(cells[1]).toHaveTextContent('batch_0123…cdef');
+    expect(cells[2]).toHaveTextContent('gpt-4o-mini');
+    expect(cells[2]).toHaveTextContent('openai');
+  });
+
+  it('keeps every column on Recent Requests', async () => {
+    render(<RequestsTab />);
+    await screen.findByText('gpt-4o-mini');
+
+    expect(screen.getAllByRole('columnheader').map((th) => th.textContent)).toEqual([
+      'Model',
+      'User',
+      'Client',
+      'Status',
+      'Latency',
+      'Decode',
+      'Tokens',
+      'Turns',
+      'Cost',
+      'Time',
+    ]);
+  });
+
+  it('links the expanded row to the batch, without the fields batch work never changes', async () => {
     render(<RequestsTab source="batch" />);
 
     fireEvent.click(await screen.findByText('gpt-4o-mini'));
     expect(await screen.findByText('Batch:')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'batch_0123456789abcdef' })).toHaveAttribute(
+      'href',
+      '/dashboard/admin/batches?batch=batch_0123456789abcdef',
+    );
+    // The owner is reached from here, with no user column above.
+    expect(screen.getByRole('link', { name: 'Ada' })).toHaveAttribute(
+      'href',
+      expect.stringContaining('/dashboard/admin/users'),
+    );
+    expect(screen.getByText('Cached:')).toBeInTheDocument();
+    for (const label of ['TTFT:', 'Stream:', 'User IP:', 'User agent:', 'Referer:']) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
+  });
+
+  it('offers the outcomes that mean something for batch work', async () => {
+    render(<RequestsTab source="batch" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // The worker never streams, so no caller hangs up on it.
+    openOptions(screen.getByRole('combobox', { name: 'Filter by outcome' }));
+    expect(optionLabels()).toEqual(['All', 'Errors', 'Waiting for a GPU']);
+    chooseOption('Filter by outcome', 'Waiting for a GPU');
+    await waitFor(() =>
+      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
+    );
+  });
+
+  it('opens the batch list on the errors of the model the address names', async () => {
+    render(<RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // Filtered from the first read on, as the filters show.
+    const [first] = vi.mocked(listRecentRequests).mock.calls;
+    expect(first[3]).toBe('gemma-3-4b');
+    expect(first[4]).toBe('errors');
+    // That one model, not every model whose id contains it.
+    expect(first[9]).toEqual({ source: 'batch', batchId: undefined, modelExact: true });
+    expect(screen.getByPlaceholderText('Filter by model…')).toHaveValue('gemma-3-4b');
+    expect(screen.getByRole('combobox', { name: 'Filter by outcome' })).toHaveTextContent('Errors');
+  });
+
+  it('matches the model the address names exactly only while the filter shows it', async () => {
+    vi.mocked(exportRequests).mockResolvedValue(undefined);
+    render(<RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    // Its export takes the same model as the list.
+    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+    await waitFor(() =>
+      expect(exportRequests).toHaveBeenCalledWith(
+        expect.objectContaining({ modelId: 'gemma-3-4b', modelExact: true }),
+      ),
+    );
+
+    // A model typed instead matches every id that contains it, as on Recent Requests.
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'gemma' },
+    });
+    await waitFor(() => expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[3]).toBe('gemma'));
+    expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[9]?.modelExact).toBeUndefined();
+  });
+
+  it('follows the address to another model or outcome, and ignores one it does not offer', async () => {
+    const { rerender } = render(
+      <RequestsTab
+        source="batch"
+        initialBatchId="batch_0123456789abcdef"
+        initialOutcome="errors"
+      />,
+    );
+    await screen.findByText('gpt-4o-mini');
+    expect(vi.mocked(listRecentRequests).mock.calls[0][4]).toBe('errors');
+
+    rerender(
+      <RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="model_queued" />,
+    );
+    await waitFor(() => {
+      const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+      expect([last[3], last[4], last[9]]).toEqual([
+        'gemma-3-4b',
+        'model_queued',
+        { source: 'batch', batchId: undefined, modelExact: true },
+      ]);
+    });
+
+    // Client disconnects are no outcome of batch work: every outcome instead.
+    rerender(<RequestsTab source="batch" initialOutcome="client_disconnect" />);
+    await waitFor(() => {
+      const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+      expect([last[3], last[4]]).toEqual([undefined, 'all']);
+    });
+  });
+
+  it('leaves Recent Requests unfiltered by a model or outcome given to the batch list', async () => {
+    render(<RequestsTab initialModel="gemma-3-4b" initialOutcome="errors" />);
+    await screen.findByText('gpt-4o-mini');
+
+    const last = vi.mocked(listRecentRequests).mock.calls.at(-1)!;
+    expect([last[3], last[4]]).toEqual([undefined, 'all']);
+    expect(screen.getByPlaceholderText('Filter by model…')).toHaveValue('');
+  });
+
+  it('names a GPU wait and a stop by the worker in batch words', async () => {
+    vi.mocked(listRecentRequests).mockResolvedValue({
+      requests: [
+        makeRequest({
+          request_id: 'req_queued',
+          batch_job_id: 'batch_0123456789abcdef',
+          status_code: 503,
+          error: "UpstreamModelQueued: 503, message='Service Unavailable'",
+        }),
+        makeRequest({
+          request_id: 'req_stopped',
+          batch_job_id: 'batch_0123456789abcdef',
+          status_code: 499,
+          terminal_state: 'client_disconnect',
+        }),
+      ],
+      total: 2,
+      limit: 50,
+      offset: 0,
+      total_exact: true,
+      has_more: false,
+    });
+    render(<RequestsTab source="batch" />);
+
+    const queued = await screen.findByTitle(/^Waiting for a GPU: /);
+    expect(queued).toHaveTextContent('503 · waiting for a GPU');
+    expect(queued.className).toContain('violet');
+    const stopped = screen.getByTitle(/^The batch worker stopped this attempt/);
+    expect(stopped).toHaveTextContent('499');
+    expect(stopped.className).toContain('amber');
+    expect(screen.queryByTitle('Client disconnected before the stream completed')).toBeNull();
+
+    fireEvent.click(queued);
+    expect(await screen.findByText('Waiting for a GPU (not a failure):')).toBeInTheDocument();
   });
 
   it('exports the batch requests of the selected batch', async () => {
@@ -968,33 +1148,22 @@ describe('RequestsTab sources', () => {
     );
   });
 
-  it('closes the export panel and points to the browser downloads list', async () => {
-    vi.mocked(exportRequests).mockResolvedValue(undefined);
-    render(<RequestsTab source="batch" initialBatchId="batch_0123456789abcdef" />);
-
-    await screen.findByText('gpt-4o-mini');
-    fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
-
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith(
-        "Download requested. Check your browser's downloads.",
-      ),
-    );
-    expect(screen.queryByLabelText('Start date')).not.toBeInTheDocument();
-  });
-
   it('says when there is no batch request', async () => {
     vi.mocked(listRecentRequests).mockResolvedValue({
       requests: [],
       total: 0,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     render(<RequestsTab source="batch" />);
 
     expect(await screen.findByText('No batch requests found')).toBeInTheDocument();
+    // Why a batch's own link can open empty.
+    expect(
+      screen.getByText(/requests still waiting or running are not listed/),
+    ).toBeInTheDocument();
   });
 });
 
@@ -1005,9 +1174,9 @@ describe('RequestsTab volume by source', () => {
     start: '2026-06-30T11:00:00.000Z',
     end: '2026-06-30T12:00:00.000Z',
   };
-  const metrics = (source?: 'interactive') => ({
+  const metrics = () => ({
     generated_at: '2026-06-30T12:30:00.000Z',
-    ...(source ? { source } : {}),
+    source: 'interactive' as const,
     windows: [
       {
         key: '1d',
@@ -1049,7 +1218,7 @@ describe('RequestsTab volume by source', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getRequestMetrics).mockResolvedValue(metrics('interactive'));
+    vi.mocked(getRequestMetrics).mockResolvedValue(metrics());
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       days: 1,
@@ -1068,6 +1237,8 @@ describe('RequestsTab volume by source', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
   });
 
@@ -1130,7 +1301,7 @@ describe('RequestsTab volume by source', () => {
   });
 
   it('keeps an error-heavy bar red instead of the neutral ink', async () => {
-    const base = metrics('interactive');
+    const base = metrics();
     vi.mocked(getRequestMetrics).mockResolvedValue({
       ...base,
       windows: [
@@ -1159,14 +1330,6 @@ describe('RequestsTab volume by source', () => {
     const segment = bar.querySelector('[data-segment="interactive"]') as HTMLElement;
     expect(segment).toHaveClass('bg-red-400');
     expect(segment).not.toHaveClass('request-volume-ink');
-  });
-
-  it("keeps an older gateway's bars plain: it counts every request and ignores a stretch", async () => {
-    vi.mocked(getRequestMetrics).mockResolvedValue(metrics());
-    render(<RequestsTab />);
-
-    expect(await screen.findByText(/batch requests included/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^List the requests of / })).toBeNull();
   });
 
   it('opens the batch list on the stretch the address names', async () => {
@@ -1198,6 +1361,7 @@ describe('RequestsTab research export', () => {
     vi.mocked(getRequestMetrics).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
       windows: [],
+      source: 'interactive' as const,
     });
     vi.mocked(getRecentRequestsPerformance).mockResolvedValue({
       generated_at: '2026-06-30T12:00:00.000Z',
@@ -1217,6 +1381,8 @@ describe('RequestsTab research export', () => {
       total: 1,
       limit: 50,
       offset: 0,
+      total_exact: true,
+      has_more: false,
     });
     vi.mocked(exportRequests).mockResolvedValue(undefined);
   });

@@ -1,0 +1,391 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/duplicate-accounts.md:1
+msgid "Duplicate accounts"
+msgstr "重复账户"
+
+#: ../operator/duplicate-accounts.md:3
+msgid ""
+"When each account gets its own quota, some people make several. The "
+"duplicate-account scan finds accounts that may belong to one person, such"
+" as sign-ups from one address minutes apart, or one browser signed in to "
+"several accounts. Run it under **Users → Duplicate accounts** in the "
+"admin console, or through the [admin API](#admin-api). It only reports, "
+"with the evidence for each group; it changes no account."
+msgstr ""
+"当每个账户都有自己的额度时，就会有人注册多个。重复账户扫描会找出可能属于同一个人的账户，例如几分钟内从同一地址注册的账户，或在同一个浏览器中登录的多个账户。在管理控制台的"
+" **Users → Duplicate accounts** 下运行它，或使用[管理 API](#admin-"
+"api)。它只出报告，并附上每个分组的依据；不会改动任何账户。"
+
+#: ../operator/duplicate-accounts.md:5
+msgid "Running a scan"
+msgstr "运行扫描"
+
+#: ../operator/duplicate-accounts.md:7
+msgid ""
+"Choose a window (1 to 90 days, 14 by default) and press **Scan**. Groups "
+"are listed by score, each with its members (oldest first, with status, "
+"role, requests in the window and sign-up date). **Why these accounts** "
+"lists each linked pair and its evidence."
+msgstr ""
+"选择一个时间窗口（1 到 90 天，默认 14 天），然后点击 "
+"**Scan**。分组按得分排列，每个分组列出其成员（最早的在前，附状态、角色、窗口内的请求数和注册日期）。**Why these "
+"accounts** 列出每一对关联账户及其依据。"
+
+#: ../operator/duplicate-accounts.md:9
+msgid ""
+"A scan reads every request in the window. If it can't finish within 50 "
+"seconds, including any wait for another scan, it stops and asks for a "
+"shorter window. Each gateway process runs one scan at a time, and reuses "
+"a window's result for 30 seconds whatever the `min_score` or `limit`."
+msgstr ""
+"一次扫描会读取窗口内的全部请求。如果它无法在 50 "
+"秒内完成（包括等待另一次扫描的时间），就会停止并提示你缩短窗口。每个网关进程同一时间只运行一次扫描，并在 30 秒内复用同一窗口的结果，不论 "
+"`min_score` 或 `limit` 取何值。"
+
+#: ../operator/duplicate-accounts.md:11
+msgid "The evidence"
+msgstr "依据"
+
+#: ../operator/duplicate-accounts.md
+msgid "Evidence"
+msgstr "依据"
+
+#: ../operator/duplicate-accounts.md
+msgid "Weight"
+msgstr "权重"
+
+#: ../operator/duplicate-accounts.md
+msgid "Two accounts that"
+msgstr "两个账户"
+
+#: ../operator/duplicate-accounts.md
+msgid "`same_browser`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "8"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "are signed in together on one browser of the console"
+msgstr "在控制台的同一个浏览器中同时登录"
+
+#: ../operator/duplicate-accounts.md
+msgid "`email_alias`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "6"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "have email addresses that reach one mailbox"
+msgstr "邮箱地址指向同一个邮箱"
+
+#: ../operator/duplicate-accounts.md
+msgid "`signup_burst`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "3"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "registered from one address within 60 minutes of each other"
+msgstr "在 60 分钟之内先后从同一地址注册"
+
+#: ../operator/duplicate-accounts.md
+msgid "`signup_ip`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "registered from one address"
+msgstr "从同一地址注册"
+
+#: ../operator/duplicate-accounts.md
+msgid "`login_ip`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "both signed in from one address"
+msgstr "都从同一地址登录过"
+
+#: ../operator/duplicate-accounts.md
+msgid "`cross_ip`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid ""
+"split one address: one sent API requests from it, the other registered or"
+" signed in from it"
+msgstr "共用一个地址：一个从这里发送 API 请求，另一个从这里注册或登录"
+
+#: ../operator/duplicate-accounts.md
+msgid "`co_active`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid ""
+"sent requests from one address in the same clock hour, in at least 2 "
+"different hours"
+msgstr "在同一个整点小时内从同一地址发送请求，且这样的小时至少有 2 个"
+
+#: ../operator/duplicate-accounts.md
+msgid "`request_ip`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "2"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "both sent at least 2 API requests from one address"
+msgstr "都从同一地址发送过至少 2 个 API 请求"
+
+#: ../operator/duplicate-accounts.md
+msgid "`activity_profile`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid ""
+"are active at the same hours of the week (cosine similarity of at least "
+"0.9, with at least 10 active hours each)"
+msgstr "在一周中的相同时段活跃（余弦相似度至少为 0.9，且各自至少有 10 个活跃小时）"
+
+#: ../operator/duplicate-accounts.md
+msgid "`same_client`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid ""
+"used one uncommon client: a User-Agent at most 3 accounts used in the "
+"window, with at least 2 requests each"
+msgstr "使用同一个不常见的客户端：窗口内至多 3 个账户使用过的 User-Agent，且各自至少发送了 2 个请求"
+
+#: ../operator/duplicate-accounts.md:26
+msgid ""
+"An **address** is an IPv4 address or an IPv6 /64, since temporary IPv6 "
+"addresses change within the /64."
+msgstr "**地址**指一个 IPv4 地址或一个 IPv6 /64，因为临时 IPv6 地址会在 /64 内变化。"
+
+#: ../operator/duplicate-accounts.md:27
+msgid ""
+"A **registration** is a self-service sign-up by email, phone or single "
+"sign-on, not an account an administrator created. A **sign-in** is a "
+"successful one."
+msgstr "**注册**指通过邮箱、手机号或单点登录的自助注册，不包括管理员创建的账户。**登录**只计成功的登录。"
+
+#: ../operator/duplicate-accounts.md:28
+msgid ""
+"Two emails reach one mailbox if they match after dropping everything from"
+" a `+` in the local part, and at Gmail also the dots (`googlemail.com` "
+"counts as `gmail.com`): `jane.doe+test@example.com` matches "
+"`jane.doe@example.com`, and `jane.doe` and `janedoe` are one Gmail "
+"mailbox."
+msgstr ""
+"两个邮箱在去掉本地部分中从 `+` 起的全部内容后相同，就视为同一个邮箱；在 Gmail 还会去掉点号（`googlemail.com` 视同 "
+"`gmail.com`）：`jane.doe+test@example.com` 与 `jane.doe@example.com` "
+"相匹配，`jane.doe` 和 `janedoe` 是同一个 Gmail 邮箱。"
+
+#: ../operator/duplicate-accounts.md:29
+msgid ""
+"`activity_profile` and `same_client` only strengthen pairs that other "
+"evidence already links."
+msgstr "`activity_profile` 和 `same_client` 只会加强已被其他依据关联的账户对。"
+
+#: ../operator/duplicate-accounts.md:31
+msgid "From links to groups"
+msgstr "从关联到分组"
+
+#: ../operator/duplicate-accounts.md:33
+msgid ""
+"Each kind of evidence counts once per pair, however many addresses it "
+"appears on. Two accounts join a group when their evidence reaches 5. No "
+"single kind of address evidence does, but any two do, even on one "
+"address, so two people behind one router who both sign in and use the API"
+" form a group at the lowest score. A group linked only by shared "
+"addresses is marked **Shared addresses only** (`address_only` in the "
+"API); same-hour use counts as sharing, but a signup burst, identity or "
+"behaviour evidence doesn't."
+msgstr ""
+"每种依据对一对账户只计一次，不论它出现在多少个地址上。两个账户之间的依据达到 5 时，它们归入同一分组。任何单独一种地址依据都达不到 "
+"5，但任意两种都可以，哪怕在同一个地址上，因此同一个路由器后面都登录并使用 API 的两个人会以最低得分组成一个分组。只由共用地址关联的分组标注为"
+" **Shared addresses only**（API 中为 "
+"`address_only`）；在相同时段使用算作共用，但集中注册、身份或行为依据不算。"
+
+#: ../operator/duplicate-accounts.md:35
+msgid ""
+"A group's score sums the weights of all its linked pairs, including pairs"
+" too weak to merge alone; a chain of weak links can't pull strangers "
+"together."
+msgstr "分组的得分是其中所有关联账户对的权重之和，包括不足以单独合并的账户对；一串弱关联无法把互不相识的人拉到一起。"
+
+#: ../operator/duplicate-accounts.md:37
+msgid ""
+"A group of more than 10 accounts is usually a shared network. The scan "
+"raises the bar inside it until the parts are plausible; parts that stay "
+"that large are listed separately as linked too loosely. Groups held "
+"together by same-mailbox or same-browser evidence are reported whole, "
+"however large."
+msgstr ""
+"超过 10 "
+"个账户的分组通常是共享网络。扫描会在其内部逐步提高门槛，直到各部分都合理；仍然这么大的部分会单独列出，归为关联过于松散。由同一邮箱或同一浏览器依据维系的分组不论多大都会完整报告。"
+
+#: ../operator/duplicate-accounts.md:39
+msgid "Shared networks and the operator's own accounts"
+msgstr "共享网络与运营方自己的账户"
+
+#: ../operator/duplicate-accounts.md:41
+msgid ""
+"An address used by more than 5 accounts in the window links nobody, and a"
+" browser holding more than 10 accounts is treated as a shared computer. "
+"The result counts what was set aside."
+msgstr "窗口内被超过 5 个账户使用过的地址不关联任何人，登录了超过 10 个账户的浏览器被视为共用电脑。结果会统计被搁置的数量。"
+
+#: ../operator/duplicate-accounts.md:42
+msgid ""
+"Administrator, internal and service accounts are never linked, but they "
+"count towards an address's 5, so addresses your staff use count as "
+"shared."
+msgstr "管理员、内部和服务账户永远不会被关联，但它们计入地址的 5 个账户，因此员工使用的地址会被视为共用。"
+
+#: ../operator/duplicate-accounts.md:43
+msgid ""
+"Requests sent on an account's behalf (batch work, cloud-agent sandboxes, "
+"synthetic probes) are skipped, and so are addresses the gateway couldn't "
+"attribute to a client (see [Trusted Proxies and Client IPs](trusted-"
+"proxies-and-client-ips.md)). Private addresses count, since the gateway "
+"records them only for networks authorized as direct clients."
+msgstr ""
+"代表账户发送的请求（批处理任务、云端 agent 沙箱、合成探测请求）会被跳过，网关无法归属到某个客户端的地址（见[可信代理与客户端 IP"
+"](trusted-proxies-and-client-"
+"ips.md)）也会被跳过。私有地址会被计入，因为网关只为被授权为直连客户端的网络记录它们。"
+
+#: ../operator/duplicate-accounts.md:45
+msgid "The window"
+msgstr "时间窗口"
+
+#: ../operator/duplicate-accounts.md:47
+msgid ""
+"Registrations, sign-ins and requests count only inside the window. "
+"Browsers and mailboxes link accounts if either one was active in the "
+"window, so a dormant account sharing a mailbox with an active one is "
+"still reported. `same_browser` reflects the browsers accounts are signed "
+"in to now."
+msgstr ""
+"注册、登录和请求只计入窗口之内的。浏览器和邮箱只要其中一个账户在窗口内活跃过就会关联账户，因此与活跃账户共用邮箱的休眠账户仍会被报告。`same_browser`"
+" 反映的是账户目前登录着的浏览器。"
+
+#: ../operator/duplicate-accounts.md:49
+msgid "Caveats"
+msgstr "注意事项"
+
+#: ../operator/duplicate-accounts.md:51
+msgid ""
+"Households, labs and small offices share an address and may sign up the "
+"same day, and the console lets one person sign in to several accounts on "
+"purpose. Read the evidence before acting."
+msgstr "家庭、实验室和小办公室会共用一个地址，也可能在同一天注册，而控制台也有意允许一个人登录多个账户。采取行动之前，先读一读依据。"
+
+#: ../operator/duplicate-accounts.md:52
+msgid ""
+"The scan reads where and when accounts registered, signed in and sent "
+"requests. If you run it, say so in your privacy policy, and use it as "
+"input to a person's decision, not as grounds for automated enforcement."
+msgstr "扫描会读取账户在何时、何地注册、登录和发送请求。如果你运行它，请在隐私政策中说明，并把结果作为人工决策的参考，而不是自动处罚的依据。"
+
+#: ../operator/duplicate-accounts.md:54
+msgid "Admin API"
+msgstr "管理 API"
+
+#: ../operator/duplicate-accounts.md:56
+msgid ""
+"`GET /admin/users/duplicate-accounts` needs admin authentication (a "
+"console session or `ADMIN_TOKEN`)."
+msgstr "`GET /admin/users/duplicate-accounts` 需要管理员认证（控制台会话或 `ADMIN_TOKEN`）。"
+
+#: ../operator/duplicate-accounts.md
+msgid "Parameter"
+msgstr "参数"
+
+#: ../operator/duplicate-accounts.md
+msgid "Default"
+msgstr "默认值"
+
+#: ../operator/duplicate-accounts.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../operator/duplicate-accounts.md
+msgid "`days`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "14"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "The window, 1 to 90 days"
+msgstr "时间窗口，1 到 90 天"
+
+#: ../operator/duplicate-accounts.md
+msgid "`min_score`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "5"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "Leave out groups scoring below this, 1 to 100"
+msgstr "略去得分低于此值的分组，1 到 100"
+
+#: ../operator/duplicate-accounts.md
+msgid "`limit`"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "100"
+msgstr ""
+
+#: ../operator/duplicate-accounts.md
+msgid "List at most this many groups, 1 to 500"
+msgstr "最多列出这么多个分组，1 到 500"
+
+#: ../operator/duplicate-accounts.md:64
+msgid ""
+"The response has `accounts_scanned` (active accounts, excluding the "
+"operator's own), `shared_addresses`, `shared_browsers`, `total_groups`, "
+"`groups` and `oversized`. Each group has `score`, `user_ids`, `signals` "
+"(strongest first), `address_only`, `members` and `links`; each link lists"
+" its `evidence` with `kind`, `weight`, `addresses` (empty for identity "
+"and behaviour evidence) and a one-sentence `detail`. A scan that runs out"
+" of time returns 504."
+msgstr ""
+"响应包含 "
+"`accounts_scanned`（活跃账户数，不含运营方自己的账户）、`shared_addresses`、`shared_browsers`、`total_groups`、`groups`"
+" 和 `oversized`。每个分组包含 "
+"`score`、`user_ids`、`signals`（最强的在前）、`address_only`、`members` 和 "
+"`links`；每条关联列出其 `evidence`，包括 "
+"`kind`、`weight`、`addresses`（身份类和行为类依据为空）和一句话的 `detail`。超时的扫描返回 504。"

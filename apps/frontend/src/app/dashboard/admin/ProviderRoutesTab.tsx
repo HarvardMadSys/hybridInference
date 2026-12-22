@@ -1,9 +1,18 @@
 'use client';
 
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
 import { useMoney } from '@/lib/hooks/useMoney';
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
   OffloadRoute,
@@ -55,7 +64,18 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { writeEach } from '@/components/features/admin/confirm/writeEach';
+import { ROUTING_MODELS_PATH } from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
+import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
+import { DecisionDisclosure } from './DecisionTimeline';
+import { NimbusDecisionsPanel } from './NimbusDecisionsPanel';
+import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
+import {
+  NimbusRemoteSettings,
+  remoteDraft,
+  readNimbusPolicy,
+  type RemoteDraft,
+} from './NimbusRemoteSettings';
 import { OffloadRoutePanel } from './OffloadRoutePanel';
 import { RouteDeploymentField, inferDeploymentType } from './RouteDeploymentField';
 import {
@@ -193,24 +213,54 @@ const MODEL_ROLE_OPTIONS: Array<{ value: Role; label: string }> = [
   { value: 'free', label: 'All users' },
 ];
 
-// The gateway's own reason. The shared mapping reads any 409 as a signup
-// conflict ("This email is already registered"), which would hide why a route
-// edit, disable or delete was refused.
+// The gateway's own reason. The shared mapping puts the sign-in pages' text in
+// place of some sentences (one that names an invalid token reads "Invalid or
+// expired token"), which would hide why a route edit, disable or delete was
+// refused.
 function routeErrorMessage(err: unknown) {
   return err instanceof APIError && err.message ? err.message : getErrorMessage(err);
 }
 
 /**
- * Whether the gateway asks the administrator to confirm a route save: it would
- * send the provider's stored keys to a host, port or scheme none of the
- * provider's routes uses.
+ * Whether the gateway asks the administrator to confirm a route write: a save
+ * would send the provider's stored keys to a host, port or scheme none of the
+ * provider's routes uses, a new model would be open to accounts other than
+ * administrators, or a deletion would take a model out of the model catalog.
  */
 function asksForConfirmation(err: unknown) {
   return err instanceof APIError && err.code === 'ADMIN_CONFIRMATION_REQUIRED';
 }
 
+/**
+ * What a route save's confirmation says when the save changes more than where
+ * the provider's keys go. Without one, it asks about the keys' new address.
+ */
+interface RouteSavePrompt {
+  title: string;
+  /** What the save does, in a sentence or two the password request follows. */
+  body: ReactNode;
+  confirmLabel: string;
+  /** Why Confirm did nothing: no password was entered. */
+  missingPassword: string;
+}
+
 function routeKey(route: Pick<ProviderRoute, 'model_id' | 'route_id'>) {
   return `${route.model_id}\u0000${route.route_id}`;
+}
+
+/**
+ * `routes` with the model-wide levels of `fresh`'s model taken from `fresh`.
+ *
+ * A save answers with the one row it changed, but the levels `/v1/models`
+ * lists for the model can change with it, and every row of the model carries
+ * them. The server computed `fresh`'s after the change, so they hold for all.
+ */
+function withModelLevels(routes: ProviderRoute[], fresh: ProviderRoute): ProviderRoute[] {
+  return routes.map((route) =>
+    route.model_id === fresh.model_id
+      ? { ...route, model_reasoning_efforts_published: fresh.model_reasoning_efforts_published }
+      : route,
+  );
 }
 
 function routeWeightKey(route: Pick<RouteWeight, 'model_id' | 'endpoint_id'>) {
@@ -256,13 +306,20 @@ function parseWeightDraft(value: string) {
 }
 
 function keyLabel(route: ProviderRoute) {
+  // A custom provider connected without a key: there is no default key to name.
+  if (route.api_key.source === 'none') return 'No key';
   if (route.api_key.source === 'default') return `Configured default ${route.api_key.provider} key`;
   const label = route.api_key.label ? `${route.api_key.label} · ` : '';
   return `${label}${route.api_key.key_prefix ?? route.api_key.source}`;
 }
 
-function defaultKeyOptionLabel(provider: string) {
-  return provider ? `Configured default ${provider} key` : 'No provider selected';
+/**
+ * The key picker's first choice, which picks no key of its own: the provider's
+ * default key, or no key at all for a provider that serves without one.
+ */
+function defaultKeyOptionLabel(provider: string, servesWithoutKey: boolean) {
+  if (!provider) return 'No provider selected';
+  return servesWithoutKey ? 'No key' : `Configured default ${provider} key`;
 }
 
 function noProviderOptionLabel(routeType: ProviderRouteType) {
@@ -287,7 +344,7 @@ function overrideNotApplied(route: ProviderRoute) {
 
 /** Why batch work may or may not use a route, for its badge and button. */
 function batchTitle(route: ProviderRoute): string {
-  const local = route.batch_allowed_default === true;
+  const local = route.batch_allowed_default;
   const where = local ? "one of the gateway's own servers" : "not one of the gateway's own servers";
   if (route.batch_allowed_choice == null) {
     return route.batch_allowed
@@ -314,11 +371,11 @@ function routeLimitLabel(route: ProviderRoute) {
 }
 
 function usesNimbusAdmission(route: ProviderRoute) {
-  return route.strategy === 'nimbus' && route.admission === 'nimbus';
+  return route.admission === 'nimbus';
 }
 
-function inactiveRouteTitle(route: ProviderRoute) {
-  if (route.strategy === 'nimbus') {
+function inactiveRouteTitle(route: ProviderRoute, showsWeight: boolean) {
+  if (route.strategy === 'nimbus' && !showsWeight) {
     return route.removed
       ? 'This route stays deleted after restarts. Restore returns it with its saved settings and enabled state.'
       : 'This route is excluded from routing.';
@@ -700,22 +757,14 @@ function createProviderOptionsFor(
 // Why a control that would drop an unsaved draft is unavailable for now.
 const HELD_FOR_DRAFTS = 'Save or discard the unsaved changes first';
 
-/** Whether the console can set this routing policy; catalog-configured `nimbus` models can also switch back to `nimbus`. */
-function isProviderRouteStrategy(value: string): value is ProviderRouteStrategy {
-  return value === 'fixed' || value === 'routewise';
-}
-
-function isSwitchableRouteStrategy(
-  value: string,
-  canSelectNimbus: boolean,
-): value is SwitchableRouteStrategy {
-  return isProviderRouteStrategy(value) || (canSelectNimbus && value === 'nimbus');
+function isSwitchableRouteStrategy(value: string): value is SwitchableRouteStrategy {
+  return value === 'fixed' || value === 'routewise' || value === 'nimbus';
 }
 
 // Why the routing policy of a model on a catalog-set router cannot be changed here.
 function catalogRouterHeld(router: string) {
   return (
-    `The model catalog sets the ${router} router. The console can only set fixed or ` +
+    `The model catalog sets the ${router} router. The console can only set Nimbus, fixed or ` +
     `routewise and could not switch the model back to ${router}, so change it in the catalog.`
   );
 }
@@ -725,7 +774,14 @@ function catalogRouterNote(router: string, modelId: string) {
   return `The ${router} router, set in the model catalog, decides how ${modelId}'s requests are split, not these weights alone.`;
 }
 
-export function ProviderRoutesTab() {
+/**
+ * Routing → Routes: each model's routes, and everything about one route --
+ * its target, its weight and what it accepts. `initialModel` (the page's
+ * `?model=`, as a model's card on Models links it) names the model it opens
+ * on; without one, or when the gateway lists no such model, it opens on the
+ * first.
+ */
+export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string } = {}) {
   const router = useRouter();
   const money = useMoney();
   const toast = useAccountToast();
@@ -743,6 +799,10 @@ export function ProviderRoutesTab() {
   >([]);
   const [openRouterProvidersLoading, setOpenRouterProvidersLoading] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
+  // The model a link asked for, chosen by the first load that succeeds.
+  const requestedModel = useRef(initialModel.trim());
+  // One the link asked for that the gateway does not list, said until another is chosen.
+  const [unlistedModel, setUnlistedModel] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [editingRoute, setEditingRoute] = useState<ProviderRoute | null>(null);
   // The edited route's capability fields as typed, saved with its other fields.
@@ -783,12 +843,20 @@ export function ProviderRoutesTab() {
   // A save that sends a provider's keys to a new host is confirmed in a
   // dialog; the password typed there, if any.
   const savePassword = useRef('');
+  // Deleting a catalog model's last route takes the model out of the model
+  // catalog, which is confirmed in the delete dialog: the password typed there.
+  const deletePassword = useRef('');
+  // Models whose route the gateway asked to confirm deleting although the
+  // console did not take it for a catalog model's last: asked for next time.
+  const catalogRemovalAsked = useRef(new Set<string>());
   const confirmsWithoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   // Fixed weights, the routing policy and a concurrency limit are edited in
   // place; Save writes their drafts.
   const [weightsError, setWeightsError] = useState<string | null>(null);
-  // The policy chosen for the selected model; null while it is the saved one.
+  const nimbus = useNimbusModel(selectedModel);
+  const [cloudDraft, setCloudDraft] = useState<RemoteDraft | null>(null);
+  const [editingEngine, setEditingEngine] = useState(false);
   const [draftStrategy, setDraftStrategy] = useState<SwitchableRouteStrategy | null>(null);
   const [strategyError, setStrategyError] = useState<string | null>(null);
   // Route key → why that row's concurrency limit could not be saved.
@@ -808,7 +876,6 @@ export function ProviderRoutesTab() {
   const [offloadRoutes, setOffloadRoutes] = useState<OffloadRoute[]>([]);
   const [offloadQueue, setOffloadQueue] = useState<OffloadQueueInfo | null>(null);
   const [offloadLoadError, setOffloadLoadError] = useState<string | null>(null);
-  const [nimbusDecisionsOpen, setNimbusDecisionsOpen] = useState(false);
 
   // Loaded on its own so a failure here costs the offload panel, not the whole
   // routes table. Refreshed after the edits that can change whether a stored
@@ -840,7 +907,11 @@ export function ProviderRoutesTab() {
       setProviderOptions(resp.provider_options);
       setOpenRouterProviderOptions(resp.openrouter_provider_options ?? []);
       const models = Array.from(new Set(resp.routes.map((route) => route.model_id))).sort();
-      setSelectedModel((current) => current || models[0] || '');
+      const requested = requestedModel.current;
+      requestedModel.current = '';
+      const listed = Boolean(requested) && models.includes(requested);
+      if (requested && !listed) setUnlistedModel(requested);
+      setSelectedModel((current) => current || (listed ? requested : models[0]) || '');
     } catch (err) {
       toast.error(`Failed to load provider routes: ${routeErrorMessage(err)}`);
     } finally {
@@ -857,9 +928,16 @@ export function ProviderRoutesTab() {
     () => Array.from(new Set(routes.map((route) => route.model_id))).sort(),
     [routes],
   );
+  // Dynamic Nimbus routes are managed as engine rows, even when inactive.
+  // Hide their active routing projection from generic route actions.
   const selectedRoutes = useMemo(
-    () => routes.filter((route) => route.model_id === selectedModel),
-    [routes, selectedModel],
+    () =>
+      routes.filter(
+        (route) =>
+          route.model_id === selectedModel &&
+          !nimbus.data?.model.engines.some((engine) => engine.route_id === route.route_id),
+      ),
+    [routes, selectedModel, nimbus.data?.model.engines],
   );
   const selectedQuotaRoutes = useMemo(
     () =>
@@ -950,29 +1028,38 @@ export function ProviderRoutesTab() {
   const selectedEffortPreset = selectedEffort && 'label' in selectedEffort ? selectedEffort : null;
   const selectedLegacyEffort =
     selectedEffort && 'reasoning_efforts_published' in selectedEffort ? selectedEffort : null;
-  const strategy = selectedRoutes[0]?.strategy ?? 'fixed';
+  // The scoped snapshot can be newer than the route list, particularly when
+  // another administrator changes policy while a process is being polled.
+  const dynamicEngineCount = nimbus.data?.model.engines.length ?? 0;
+  const strategy = nimbus.data?.strategy ?? selectedRoutes[0]?.strategy ?? 'fixed';
   const isRoutewise = strategy === 'routewise';
   const isFixed = strategy === 'fixed';
   const isNimbus = strategy === 'nimbus';
-  const usesRoutewise = isRoutewise || isNimbus;
+  const configuringNimbus = (draftStrategy ?? strategy) === 'nimbus';
+  const cloud = cloudDraft ?? (nimbus.data ? remoteDraft(nimbus.data) : null);
+  const nimbusUsesRoutewise =
+    isNimbus &&
+    (nimbus.data?.model.remote_strategy ?? selectedRoutes[0]?.remote_strategy) === 'routewise';
+  const usesRoutewise = isRoutewise || nimbusUsesRoutewise;
   const nimbusLocalRoutes = useMemo(
-    () =>
-      isNimbus
-        ? selectedRoutes.filter((route) => usesNimbusAdmission(route))
-        : EMPTY_PROVIDER_ROUTES,
-    [isNimbus, selectedRoutes],
+    () => selectedRoutes.filter(usesNimbusAdmission),
+    [selectedRoutes],
   );
   const nimbusRemoteRoutes = useMemo(
-    () =>
-      isNimbus
-        ? selectedRoutes.filter((route) => !usesNimbusAdmission(route))
-        : EMPTY_PROVIDER_ROUTES,
-    [isNimbus, selectedRoutes],
+    () => selectedRoutes.filter((route) => !usesNimbusAdmission(route)),
+    [selectedRoutes],
   );
+  const showNimbus =
+    isNimbus ||
+    configuringNimbus ||
+    editingEngine ||
+    dynamicEngineCount > 0 ||
+    nimbusLocalRoutes.length > 0 ||
+    !!nimbus.data?.instances.length;
   const nimbusShowLocalWeights = useMemo(
     () =>
       isNimbus &&
-      (nimbusLocalRoutes.length > 1 ||
+      (nimbusLocalRoutes.length + dynamicEngineCount > 1 ||
         nimbusLocalRoutes.some((route) => {
           const rw = routeWeightByKey.get(
             routeWeightKey({ model_id: route.model_id, endpoint_id: route.endpoint_id }),
@@ -981,19 +1068,14 @@ export function ProviderRoutesTab() {
             (rw?.effective_weight ?? route.effective_weight) !== 1 || rw?.override_weight != null
           );
         })),
-    [isNimbus, nimbusLocalRoutes, routeWeightByKey],
+    [isNimbus, nimbusLocalRoutes, dynamicEngineCount, routeWeightByKey],
   );
   const gridColumns =
     'lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,.9fr)_minmax(120px,.6fr)_minmax(80px,.5fr)_264px]';
   const nimbusLocalGridColumns = nimbusShowLocalWeights
     ? 'lg:grid-cols-[minmax(0,1.6fr)_minmax(0,.95fr)_minmax(176px,.9fr)_minmax(86px,.6fr)_minmax(120px,.7fr)]'
     : 'lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)_minmax(96px,.6fr)_minmax(120px,.7fr)]';
-  const canSelectNimbus =
-    strategy === 'nimbus' || selectedRoutes.some((route) => route.configured_strategy === 'nimbus');
-  // A router only the model catalog sets and the console cannot restore: shown
-  // as it is, and not switched from here. Catalog `nimbus` models can switch
-  // live between `nimbus`, `routewise`, and `fixed`.
-  const catalogRouter = isSwitchableRouteStrategy(strategy, canSelectNimbus) ? null : strategy;
+  const catalogRouter = isSwitchableRouteStrategy(strategy) ? null : strategy;
   // Only fixed routing uses offload routes (RouteWise and a catalog router such
   // as Nimbus do not), and the console refuses to switch a model that has one; a
   // fixed model needs a second route to offload to. The panel still appears
@@ -1016,6 +1098,8 @@ export function ProviderRoutesTab() {
   const showCreateLimits =
     createForm.routeType === 'quota' || createForm.routeType === 'concurrency' || showCreateWeight;
   const editingRuntimeRoute = editingRoute?.source === 'runtime';
+  // A live strategy switch does not release the catalog's engine and socket binding.
+  const editingLeaseRoute = editingRoute?.admission === 'nimbus';
   // A runtime quota route owns its local quota; a config route gets one only
   // while an override provider serves it.
   const editsLocalQuota =
@@ -1403,6 +1487,14 @@ export function ProviderRoutesTab() {
     return provider?.key_provider ?? createForm.upstreamProvider;
   }, [createForm.upstreamProvider, providerSelectBaseOptions]);
 
+  // Whether the provider chosen serves without a key: a custom provider
+  // connected without one, even one with no route yet. A route that picks no
+  // key of its own then sends none.
+  const servesWithoutKey =
+    optionFor(providerSelectBaseOptions, form.upstreamProvider)?.serves_without_key === true;
+  const createServesWithoutKey =
+    optionFor(providerSelectBaseOptions, createForm.upstreamProvider)?.serves_without_key === true;
+
   const createOpenRouterProviderOptions = useMemo(
     () =>
       openRouterProviderOptionsForCreate(
@@ -1644,7 +1736,9 @@ export function ProviderRoutesTab() {
 
   const updateRoute = useCallback((updated: ProviderRoute) => {
     setRoutes((current) =>
-      current.map((route) => (routeKey(route) === routeKey(updated) ? updated : route)),
+      withModelLevels(current, updated).map((route) =>
+        routeKey(route) === routeKey(updated) ? updated : route,
+      ),
     );
   }, []);
 
@@ -1859,14 +1953,16 @@ export function ProviderRoutesTab() {
   /**
    * Save a route, with `save(password)` making the write. When the gateway asks
    * the administrator to confirm -- the route would send the provider's stored
-   * keys to a host, port or scheme none of its routes uses -- the dialog asks
-   * for the password, or the code or single sign-on the account confirms with,
-   * and saves again with the answer; its failures stay in the dialog. Resolves
-   * to why the first save failed otherwise, as `confirmation.perform` does.
+   * keys to a host, port or scheme none of its routes uses, or `prompt` says
+   * what else the save changes -- the dialog asks for the password, or the
+   * code or single sign-on the account confirms with, and saves again with the
+   * answer; its failures stay in the dialog. Resolves to why the first save
+   * failed otherwise, as `confirmation.perform` does.
    */
   const performRouteSave = async (
     save: (password?: string) => Promise<void>,
     baseUrl: string,
+    prompt?: RouteSavePrompt,
   ): Promise<string | null> => {
     let asked = false;
     const failure = await confirmation.perform({
@@ -1882,15 +1978,21 @@ export function ProviderRoutesTab() {
     if (!asked) return failure;
     savePassword.current = '';
     confirmation.request({
-      title: "Send the provider's keys to a new address?",
-      confirmLabel: 'Save route',
+      title: prompt?.title ?? "Send the provider's keys to a new address?",
+      confirmLabel: prompt?.confirmLabel ?? 'Save route',
       busyLabel: 'Saving…',
       body: (
         <div className="space-y-2">
           <p>
-            Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which sends
-            the provider&apos;s stored API keys to a host, port or scheme none of its routes uses
-            yet.
+            {prompt ? (
+              prompt.body
+            ) : (
+              <>
+                Saving checks the route at <code className="text-[12px]">{baseUrl}</code>, which
+                sends the provider&apos;s stored API keys to a host, port or scheme none of its
+                routes uses yet.
+              </>
+            )}
             {confirmsWithoutPassword ? null : ' Confirm with your password.'}
           </p>
           <ReauthPassword valueRef={savePassword} label="Your password" />
@@ -1899,7 +2001,7 @@ export function ProviderRoutesTab() {
       run: async () => {
         const given = savePassword.current;
         if (!given && !confirmsWithoutPassword) {
-          throw new Error('Enter your password to save this route.');
+          throw new Error(prompt?.missingPassword ?? 'Enter your password to save this route.');
         }
         try {
           // An empty password: a code or a fresh single sign-on confirms instead.
@@ -2017,10 +2119,11 @@ export function ProviderRoutesTab() {
       const created = modelPayload
         ? await createProviderRouteModel({ ...modelPayload, ...confirmed })
         : await createProviderRouteCandidate(targetModel, { ...routePayload, ...confirmed });
-      setRoutes((current) => [...current, created]);
+      setRoutes((current) => [...withModelLevels(current, created), created]);
       if (model) {
         router.refresh();
         setSelectedModel(created.model_id);
+        setUnlistedModel(null);
         resetInlineDrafts();
       }
       setAddingRoute(false);
@@ -2028,7 +2131,49 @@ export function ProviderRoutesTab() {
       setVerifiedCreateSignature(null);
       toast.success(model ? 'Model created' : 'Provider route added');
     };
-    const failure = await performRouteSave(save, routePayload.base_url);
+    // A model accounts other than administrators may use is confirmed whether
+    // or not its route sends the provider's keys somewhere new. An admin-only
+    // model is confirmed too when an application has its id reserved, whose
+    // users reach it whatever its role, as well as when its route sends the
+    // keys somewhere new. Both come back with the same error code, and the
+    // console goes by the code, not by the words of the gateway's message, so
+    // its prompt names both.
+    const visibleTo = MODEL_ROLE_OPTIONS.find((option) => option.value === newModelRequiredRole);
+    const prompt: RouteSavePrompt | undefined =
+      modelPayload && newModelRequiredRole !== 'admin'
+        ? {
+            title: 'Create a model other accounts may use?',
+            body: (
+              <>
+                Once it is created, <code className="text-[12px]">{modelPayload.model_id}</code> is
+                visible to {(visibleTo?.label ?? newModelRequiredRole).toLowerCase()}: accounts
+                other than administrators may use it at once. Saving also checks its route at{' '}
+                <code className="text-[12px]">{routePayload.base_url}</code> with the
+                provider&apos;s stored API keys.
+              </>
+            ),
+            confirmLabel: 'Create model',
+            missingPassword: 'Enter your password to create this model.',
+          }
+        : modelPayload
+          ? {
+              title: 'Confirm creating this model?',
+              body: (
+                <>
+                  Saving checks the route at{' '}
+                  <code className="text-[12px]">{routePayload.base_url}</code> with the
+                  provider&apos;s stored API keys. Creating the model needs your confirmation when
+                  that sends the keys to a host, port or scheme none of the provider&apos;s routes
+                  uses yet, or when an application has{' '}
+                  <code className="text-[12px]">{modelPayload.model_id}</code> reserved: a reserved
+                  model serves every user of that application, whatever role it requires.
+                </>
+              ),
+              confirmLabel: 'Create model',
+              missingPassword: 'Enter your password to create this model.',
+            }
+          : undefined;
+    const failure = await performRouteSave(save, routePayload.base_url, prompt);
     if (failure) setCreateError(failure);
   };
 
@@ -2091,23 +2236,23 @@ export function ProviderRoutesTab() {
   // once none of them is a change, so this drops nothing unsaved.
   const resetInlineDrafts = () => {
     setDraftStrategy(null);
+    setCloudDraft(null);
     setStrategyError(null);
     setDraftWeights({});
     setWeightsError(null);
     setDraftConcurrencyLimits({});
     setConcurrencyErrors({});
-    setNimbusDecisionsOpen(false);
   };
 
-  // Fixed weights (and multi-engine Nimbus local weights): only real changes
-  // count, and an invalid draft is one, so Save can say what to fix. A deleted
-  // route shows no weight to edit.
+  // Both weighted Nimbus pools share one draft. An invalid draft counts as a
+  // change so Save can say what to fix. A deleted route has no weight to edit.
   const weightEditableRoutes = isRoutewise
     ? EMPTY_PROVIDER_ROUTES
     : isNimbus
-      ? nimbusShowLocalWeights
-        ? nimbusLocalRoutes
-        : EMPTY_PROVIDER_ROUTES
+      ? [
+          ...(nimbusShowLocalWeights ? nimbusLocalRoutes : []),
+          ...(nimbusUsesRoutewise ? [] : nimbusRemoteRoutes),
+        ]
       : selectedRoutes;
   const weightChanges = weightEditableRoutes.flatMap((route) => {
     if (route.removed) return [];
@@ -2137,7 +2282,13 @@ export function ProviderRoutesTab() {
     );
 
   const weightsChanged = weightChanges.length > 0;
-  const strategyChanged = draftStrategy !== null && draftStrategy !== strategy;
+  const nimbusLocalChanged =
+    isNimbus && weightChanges.some(({ route }) => usesNimbusAdmission(route));
+  const nimbusRemoteChanged = nimbusUsesRoutewise
+    ? limitsChanged
+    : isNimbus && weightChanges.some(({ route }) => !usesNimbusAdmission(route));
+  const strategyChanged =
+    (draftStrategy !== null && draftStrategy !== strategy) || cloudDraft !== null;
   const inlineChanged = weightsChanged || strategyChanged || limitsChanged;
   // The offload panel keeps drafts for the selected model too, and drops
   // them when it changes; it reports whether a draft is unsaved, a
@@ -2147,7 +2298,7 @@ export function ProviderRoutesTab() {
     (active: boolean) => setPanelEditing((prev) => ({ ...prev, offload: active })),
     [],
   );
-  const panelOpen = panelEditing.offload;
+  const panelOpen = panelEditing.offload || editingEngine;
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.
@@ -2208,48 +2359,91 @@ export function ProviderRoutesTab() {
     }
     const runtime = route.source === 'runtime';
     const lastRoute = selectedRoutes.filter((item) => !item.removed).length === 1;
-    const removesModel = !runtime && lastRoute;
+    if (lastRoute && dynamicEngineCount > 0) {
+      toast.error(
+        'Remove the local Nimbus engines before deleting this model. Stop managed processes first.',
+      );
+      return;
+    }
+    if (lastRoute && (editingEngine || cloudDraft)) {
+      toast.error('Save or discard the Nimbus changes before deleting this model.');
+      return;
+    }
+    // A catalog model lists its catalog routes, deleted ones too; a model
+    // created in the console lists runtime routes only. Deleting a catalog
+    // model's last route takes the model out of the model catalog, with who
+    // may use it, so the administrator confirms it.
+    const removesModel =
+      (lastRoute && selectedRoutes.some((item) => item.source !== 'runtime')) ||
+      catalogRemovalAsked.current.has(route.model_id);
     const restoredSettings =
-      isNimbus && !(usesNimbusAdmission(route) && nimbusShowLocalWeights)
-        ? 'saved settings'
-        : 'edits and weight';
+      isNimbus && !weightEditableRoutes.includes(route) ? 'saved settings' : 'edits and weight';
+    deletePassword.current = '';
     confirmation.request({
       title: `Delete ${runtime ? 'runtime' : 'config'} route ${route.route_id}?`,
       body: (
-        <p>
-          {runtime
-            ? lastRoute
-              ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
-              : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
-            : lastRoute
+        <div className="space-y-2">
+          <p>
+            {removesModel
               ? `It is the last route of ${route.model_id}, so the model is removed from the configuration. It stops serving now, stays gone after restarts, and cannot be undone.`
-              : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
-        </p>
+              : runtime
+                ? lastRoute
+                  ? `It is the last route of ${route.model_id}, so the model is deleted too. This cannot be undone.`
+                  : 'It stops serving now and its saved configuration is deleted from the database. This cannot be undone: add the route again to bring it back.'
+                : `It stops serving now and stays deleted after restarts. You can bring it back with Restore, together with its ${restoredSettings}. Reset config is different: it only discards edits.`}
+            {removesModel && !confirmsWithoutPassword ? ' Confirm with your password.' : null}
+          </p>
+          {removesModel ? <ReauthPassword valueRef={deletePassword} label="Your password" /> : null}
+        </div>
       ),
       confirmLabel: 'Delete',
       busyLabel: 'Deleting…',
       tone: 'danger',
       run: async () => {
+        const given = deletePassword.current;
+        if (removesModel && !given && !confirmsWithoutPassword) {
+          throw new Error('Enter your password to remove this model.');
+        }
+        // An empty password: a code or a fresh single sign-on confirms instead.
+        const password = removesModel ? given : undefined;
+        const remove = () =>
+          runtime
+            ? deleteProviderRouteCandidate(route.model_id, route.route_id, password)
+            : removeProviderRoute(route.model_id, route.route_id, password);
         const key = routeKey(route);
         setDeletingKey(key);
         try {
-          const updated = runtime
-            ? await deleteProviderRouteCandidate(route.model_id, route.route_id)
-            : await removeProviderRoute(route.model_id, route.route_id);
+          const updated = removesModel ? await spendSso(remove) : await remove();
+          deletePassword.current = '';
+          catalogRemovalAsked.current.delete(route.model_id);
           replaceModelRoutes(updated.model_id ?? route.model_id, updated.routes);
+          if (!updated.routes.length) {
+            // Stop polling and drop the deleted model's controls immediately.
+            setSelectedModel(models.find((model) => model !== route.model_id) ?? '');
+            resetInlineDrafts();
+          }
           setEditingRoute((current) => (current && routeKey(current) === key ? null : current));
           // A deleted route has no weight or limit to edit; Restore starts it afresh.
           dropWeightDraft(weightKeyFor(route));
           dropConcurrencyDraft(key);
           toast.success(
-            runtime
-              ? 'Provider route deleted'
-              : removesModel
-                ? 'Model removed from the configuration'
+            // The gateway's answer, not the console's view, says whether the model went.
+            removesModel && updated.routes.length === 0
+              ? 'Model removed from the configuration'
+              : runtime
+                ? 'Provider route deleted'
                 : 'Config route deleted; Restore brings it back',
           );
           refreshAfterRouteChange();
         } catch (err) {
+          if (!removesModel && asksForConfirmation(err)) {
+            // The route was the catalog model's last after all, which the
+            // console's view did not show: the next delete asks.
+            catalogRemovalAsked.current.add(route.model_id);
+            throw new Error(
+              'Removing this model from the model catalog needs your password. Cancel, then delete the route again to confirm it.',
+            );
+          }
           throw new Error(routeErrorMessage(err));
         } finally {
           setDeletingKey(null);
@@ -2285,7 +2479,7 @@ export function ProviderRoutesTab() {
   // (null). Acts on the click, as Disable does, unless it would leave the model
   // with no route batch work may use: its queued batch requests would then fail.
   const setRouteBatch = (route: ProviderRoute, allowed: boolean | null) => {
-    const willAllow = allowed ?? route.batch_allowed_default === true;
+    const willAllow = allowed ?? route.batch_allowed_default;
     const write = async () => {
       setBatchKey(routeKey(route));
       try {
@@ -2307,9 +2501,9 @@ export function ProviderRoutesTab() {
       }
     };
     const anotherBatchRoute = selectedRoutes.some(
-      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed === true,
+      (item) => routeKey(item) !== routeKey(route) && !item.removed && item.batch_allowed,
     );
-    if (!willAllow && route.batch_allowed === true && !anotherBatchRoute) {
+    if (!willAllow && route.batch_allowed && !anotherBatchRoute) {
       confirmation.request({
         title: `Stop batch work on ${route.model_id}?`,
         body: (
@@ -2370,23 +2564,76 @@ export function ProviderRoutesTab() {
     if (failure) toast.error(`Weight reset failed: ${failure}`);
   };
 
+  // Preserve unsaved cloud inputs across this administrator's local engine edits.
+  // Ordinary status polling must not move the version of an open draft.
+  const refreshEngines = (before: NimbusInstances, after: NimbusInstances) => {
+    setCloudDraft((draft) =>
+      draft &&
+      draft.version.epoch === before.epoch &&
+      draft.version.revision === before.revision &&
+      before.strategy === after.strategy &&
+      before.model.active === after.model.active &&
+      before.model.cloud_max_input_tokens === after.model.cloud_max_input_tokens &&
+      before.model.remote_strategy === after.model.remote_strategy &&
+      before.model.cloud_ttft?.fixed_ms === after.model.cloud_ttft?.fixed_ms &&
+      before.model.cloud_ttft?.per_input_token_ms === after.model.cloud_ttft?.per_input_token_ms
+        ? { ...draft, version: after }
+        : draft,
+    );
+    void loadRoutes();
+  };
+
   // Routing policy: chosen in place, written on Save.
   const discardStrategy = () => {
-    if (confirmation.busy) return;
+    if (confirmation.busy || editingEngine) return;
     setDraftStrategy(null);
+    setCloudDraft(null);
     setStrategyError(null);
   };
 
   const saveStrategy = async () => {
     const model = selectedModel;
-    const next = draftStrategy;
-    if (!model || next === null || next === strategy || policyHeld || catalogRouter) return;
+    const next = draftStrategy ?? strategy;
+    if (
+      !model ||
+      !strategyChanged ||
+      !isSwitchableRouteStrategy(next) ||
+      policyHeld ||
+      catalogRouter
+    )
+      return;
     setStrategyError(null);
     const failure = await confirmation.perform({
       key: `${model} routing policy`,
       run: async () => {
-        const updated = await updateProviderRouteStrategy(model, next);
-        replaceModelRoutes(updated.model_id ?? model, updated.routes);
+        if (isNimbus || next === 'nimbus' || dynamicEngineCount > 0 || cloudDraft !== null) {
+          if (!cloud || nimbus.isError)
+            throw new Error('Reload local engines before saving the routing policy.');
+          const { version } = cloud;
+          const { engines, remote_strategy, cloud_ttft, cloud_max_input_tokens } = version.model;
+          const input =
+            next === 'nimbus'
+              ? readNimbusPolicy(cloud)
+              : { strategy: next, engines, remote_strategy, cloud_ttft, cloud_max_input_tokens };
+          if (
+            next === 'nimbus' &&
+            !isNimbus &&
+            !engines.some((engine) => !engine.disabled && engine.weight > 0) &&
+            !nimbusLocalRoutes.some(
+              (route) => !route.removed && !route.disabled && effectiveWeightFor(route) > 0,
+            )
+          ) {
+            throw new Error(
+              'Add or enable a local engine with a positive weight before enabling Nimbus.',
+            );
+          }
+          await saveNimbusModel(version, model, input);
+          await Promise.all([loadRoutes(), nimbus.refetch()]);
+        } else {
+          const updated = await updateProviderRouteStrategy(model, next);
+          replaceModelRoutes(updated.model_id ?? model, updated.routes);
+          await nimbus.refetch();
+        }
         setEditingRoute(null);
         // Nothing else was changed (the save waits until it is not), so the
         // controls the new policy shows start from what is saved.
@@ -2703,7 +2950,7 @@ export function ProviderRoutesTab() {
                     ? 'inline-flex rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700'
                     : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
                 }
-                title={inactiveRouteTitle(route)}
+                title={inactiveRouteTitle(route, options.metricColumn === 'weight')}
               >
                 {routeRemoved ? 'Deleted' : 'Disabled'}
               </span>
@@ -2743,20 +2990,19 @@ export function ProviderRoutesTab() {
                 Offload
               </span>
             )}
-            {route.batch_allowed !== undefined &&
-              (route.batch_allowed || route.batch_allowed_choice === false) && (
-                <span
-                  className={
-                    route.batch_allowed
-                      ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
-                      : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
-                  }
-                  title={batchTitle(route)}
-                  data-testid={`batch-badge-${route.route_id}`}
-                >
-                  {route.batch_allowed ? 'Batch' : 'No batch'}
-                </span>
-              )}
+            {(route.batch_allowed || route.batch_allowed_choice === false) && (
+              <span
+                className={
+                  route.batch_allowed
+                    ? 'inline-flex rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700'
+                    : 'inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-600'
+                }
+                title={batchTitle(route)}
+                data-testid={`batch-badge-${route.route_id}`}
+              >
+                {route.batch_allowed ? 'Batch' : 'No batch'}
+              </span>
+            )}
             {route.capabilities_overridden && route.capabilities_baseline && (
               <span
                 className="inline-flex rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700"
@@ -2802,22 +3048,16 @@ export function ProviderRoutesTab() {
               >
                 Edit
               </button>
-              {route.batch_allowed !== undefined && (
-                <button
-                  type="button"
-                  onClick={() => setRouteBatch(route, !route.batch_allowed)}
-                  disabled={confirmation.busy}
-                  title={batchTitle(route)}
-                  aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
-                  className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
-                >
-                  {batchKey === key
-                    ? 'Saving…'
-                    : route.batch_allowed
-                      ? 'Stop batch'
-                      : 'Allow batch'}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setRouteBatch(route, !route.batch_allowed)}
+                disabled={confirmation.busy}
+                title={batchTitle(route)}
+                aria-label={`${route.batch_allowed ? 'Stop' : 'Allow'} batch work on ${route.route_id}`}
+                className="inline-flex min-h-8 items-center rounded-md px-2 text-[12px] font-medium text-gray-900 hover:bg-gray-100 disabled:opacity-50"
+              >
+                {batchKey === key ? 'Saving…' : route.batch_allowed ? 'Stop batch' : 'Allow batch'}
+              </button>
               {route.batch_allowed_choice != null && (
                 <button
                   type="button"
@@ -2881,6 +3121,7 @@ export function ProviderRoutesTab() {
             value={selectedModel}
             onValueChange={(next) => {
               setSelectedModel(next);
+              setUnlistedModel(null);
               resetInlineDrafts();
               setEditingRoute(null);
               setAddingRoute(false);
@@ -2915,7 +3156,8 @@ export function ProviderRoutesTab() {
               value={draftStrategy ?? strategy}
               // A draft only; Save changes writes it.
               onValueChange={(next) => {
-                if (catalogRouter || !isSwitchableRouteStrategy(next, canSelectNimbus)) return;
+                if (catalogRouter || !isSwitchableRouteStrategy(next)) return;
+                if (next !== 'nimbus') setCloudDraft(null);
                 setDraftStrategy(next === strategy ? null : next);
                 setStrategyError(null);
               }}
@@ -2926,13 +3168,15 @@ export function ProviderRoutesTab() {
                 !selectedModel ||
                 loading ||
                 confirmation.busy ||
+                editingEngine ||
+                !!cloudDraft ||
                 catalogRouter !== null ||
                 (!strategyChanged && policyHeld)
               }
               title={
                 catalogRouter
                   ? catalogRouterHeld(catalogRouter)
-                  : !strategyChanged && policyHeld
+                  : cloudDraft || editingEngine || (!strategyChanged && policyHeld)
                     ? HELD_FOR_DRAFTS
                     : undefined
               }
@@ -2940,18 +3184,18 @@ export function ProviderRoutesTab() {
                 catalogRouter
                   ? [{ value: catalogRouter, label: `${catalogRouter} (catalog)` }]
                   : [
-                      ...(canSelectNimbus ? [{ value: 'nimbus', label: 'Nimbus (catalog)' }] : []),
+                      { value: 'nimbus', label: 'Nimbus' },
                       { value: 'routewise', label: STRATEGY_LABELS.routewise },
                       { value: 'fixed', label: STRATEGY_LABELS.fixed },
                     ]
               }
               size="lg"
-              className={`mt-1 ${catalogRouter || canSelectNimbus ? 'w-44' : 'w-32'} font-medium ${
+              className={`mt-1 ${catalogRouter ? 'w-44' : 'w-32'} font-medium ${
                 strategyChanged ? '!border-amber-400' : ''
               }`}
             />
           </div>
-          {!isNimbus && (
+          {!showNimbus && (
             <button
               type="button"
               onClick={openAddForm}
@@ -2975,6 +3219,16 @@ export function ProviderRoutesTab() {
         </div>
       </div>
 
+      {unlistedModel ? (
+        <p
+          role="status"
+          className="rounded-lg bg-amber-50 px-3 py-2 text-[12px] text-amber-800 [overflow-wrap:anywhere]"
+        >
+          No routes are listed for {unlistedModel}. A model added to the model catalog is listed
+          here once the gateway has restarted.
+        </p>
+      ) : null}
+
       {selectedModel ? (
         <EditBar
           target={`${selectedModel} routing policy`}
@@ -2984,7 +3238,7 @@ export function ProviderRoutesTab() {
           // Several bars can be up at once; only the one being saved reads "Saving…",
           // and the others wait for it.
           busy={confirmation.savingKey === `${selectedModel} routing policy`}
-          held={confirmation.busy}
+          held={confirmation.busy || editingEngine}
           error={strategyError}
           // A weight, limit or panel draft made after the policy was chosen
           // would be dropped by the switch.
@@ -3031,31 +3285,29 @@ export function ProviderRoutesTab() {
         <div className="flex justify-center py-24">
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
         </div>
-      ) : selectedRoutes.length === 0 ? (
+      ) : selectedRoutes.length === 0 && !showNimbus ? (
         <div className="py-24 text-center">
           <p className="text-[13px] text-gray-500">No provider routes available.</p>
         </div>
-      ) : isNimbus ? (
+      ) : showNimbus ? (
         <div className="space-y-4">
           <section
             data-testid="nimbus-local-card"
             className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
-              weightsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+              nimbusLocalChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
             }`}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
-              <div className="flex items-center gap-2">
-                <h3 className="text-[14px] font-semibold text-gray-900">Local</h3>
-                <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
-                  Nimbus
-                </span>
-              </div>
-            </div>
-            {nimbusLocalRoutes.length === 0 ? (
-              <div className="px-4 py-6 text-center text-[13px] text-gray-400">
-                No local routes configured.
-              </div>
-            ) : (
+            <NimbusLocalEngines
+              key={selectedModel}
+              modelId={selectedModel}
+              query={nimbus}
+              strategy={isSwitchableRouteStrategy(strategy) ? strategy : 'fixed'}
+              writes={confirmation}
+              onRefresh={refreshEngines}
+              onEditingChange={setEditingEngine}
+              staticCount={nimbusLocalRoutes.length}
+            />
+            {nimbusLocalRoutes.length > 0 && (
               <>
                 <div
                   className={`hidden ${nimbusLocalGridColumns} gap-3 bg-gray-50 px-4 py-2 text-[12px] font-semibold uppercase tracking-wide text-gray-500 lg:grid`}
@@ -3077,9 +3329,17 @@ export function ProviderRoutesTab() {
                 </div>
               </>
             )}
+            {isNimbus && (
+              <DecisionDisclosure
+                key={`nimbus-decisions-${selectedModel}`}
+                title="Nimbus decisions"
+              >
+                <NimbusDecisionsPanel modelId={selectedModel} />
+              </DecisionDisclosure>
+            )}
           </section>
 
-          {nimbusShowLocalWeights && (
+          {nimbusUsesRoutewise && nimbusShowLocalWeights && (
             <EditBar
               target={`${selectedModel} weights`}
               changeCount={weightChanges.length}
@@ -3096,15 +3356,17 @@ export function ProviderRoutesTab() {
           <section
             data-testid="nimbus-remote-card"
             className={`overflow-hidden rounded-lg border bg-white text-[13px] ${
-              limitsChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
+              nimbusRemoteChanged ? 'border-gray-400 shadow-sm' : 'border-gray-200'
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-4 py-3">
               <div className="flex items-center gap-2">
                 <h3 className="text-[14px] font-semibold text-gray-900">Remote</h3>
-                <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
-                  RouteWise
-                </span>
+                {(!configuringNimbus || !cloud) && (
+                  <span className="inline-flex rounded bg-gray-100 px-1.5 py-0.5 text-[11px] font-medium text-gray-700">
+                    {usesRoutewise ? 'RouteWise' : 'Fixed'}
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -3117,6 +3379,16 @@ export function ProviderRoutesTab() {
                 Add provider
               </button>
             </div>
+            {configuringNimbus && cloud && (
+              <NimbusRemoteSettings
+                value={cloud}
+                disabled={editingEngine || confirmation.busy || nimbus.isError}
+                onChange={(draft) => {
+                  setCloudDraft(draft);
+                  setStrategyError(null);
+                }}
+              />
+            )}
             {nimbusRemoteRoutes.length === 0 ? (
               <div className="px-4 py-6 text-center text-[13px] text-gray-400">
                 No remote providers configured.
@@ -3129,7 +3401,7 @@ export function ProviderRoutesTab() {
                   <div>Candidate</div>
                   <div>Target</div>
                   <div>API key</div>
-                  <div>Limit</div>
+                  <div>{usesRoutewise ? 'Limit' : 'Weight'}</div>
                   <div>Status</div>
                   <div className="text-right">Actions</div>
                 </div>
@@ -3138,37 +3410,25 @@ export function ProviderRoutesTab() {
                     renderRouteRow(route, {
                       columns: gridColumns,
                       showCandidate: true,
-                      metricColumn: 'limit',
+                      metricColumn: usesRoutewise ? 'limit' : 'weight',
                     }),
                   )}
                 </div>
               </>
             )}
 
-            <div className="border-t border-gray-100">
-              <button
-                type="button"
-                aria-expanded={nimbusDecisionsOpen}
-                onClick={() => setNimbusDecisionsOpen((open) => !open)}
-                className="flex w-full items-center justify-between gap-2 bg-gray-50/70 px-4 py-2.5 text-left text-[13px] font-medium text-gray-800 transition hover:bg-gray-50"
+            {nimbusUsesRoutewise && (
+              <DecisionDisclosure
+                key={`routewise-decisions-${selectedModel}`}
+                title="RouteWise decisions"
               >
-                <span className="flex items-center gap-2">
-                  <span aria-hidden className="text-[11px] text-gray-400">
-                    {nimbusDecisionsOpen ? '▾' : '▸'}
-                  </span>
-                  <span>RouteWise decisions</span>
-                </span>
-              </button>
-              {nimbusDecisionsOpen && (
-                <div className="border-t border-gray-100">
-                  <RoutewiseDecisionsPanel
-                    modelId={selectedModel}
-                    quotaRoutes={selectedQuotaRoutes}
-                    embedded
-                  />
-                </div>
-              )}
-            </div>
+                <RoutewiseDecisionsPanel
+                  modelId={selectedModel}
+                  quotaRoutes={selectedQuotaRoutes}
+                  embedded
+                />
+              </DecisionDisclosure>
+            )}
           </section>
         </div>
       ) : (
@@ -3437,6 +3697,8 @@ export function ProviderRoutesTab() {
                   disabled={confirmation.busy}
                   effort={{
                     mappable: true,
+                    // A new route joins the model's others: their shared levels.
+                    modelLevels: createTargetRoutes[0]?.model_reasoning_efforts_published,
                     defaultMap: selectedEffortPreset?.reasoning_effort_map,
                     presetLabel: selectedEffortPreset?.label,
                     onRestore:
@@ -3476,7 +3738,9 @@ export function ProviderRoutesTab() {
                         {ROUTE_TYPE_LABELS[createForm.routeType]}
                       </output>
                       <p id="new-route-type-help" className="text-[11px] leading-5 text-gray-500">
-                        Quota and concurrency routes require the routewise routing policy.
+                        {isNimbus && !creatingModel
+                          ? 'Quota and concurrency routes require the Remote router to use RouteWise.'
+                          : 'Quota and concurrency routes require the routewise routing policy.'}
                       </p>
                     </>
                   )}
@@ -3528,7 +3792,10 @@ export function ProviderRoutesTab() {
                     }
                     disabled={createKeysLoading || confirmation.busy}
                     options={[
-                      { value: '', label: defaultKeyOptionLabel(createKeyProvider) },
+                      {
+                        value: '',
+                        label: defaultKeyOptionLabel(createKeyProvider, createServesWithoutKey),
+                      },
                       ...createKeyOptions.map((key) => ({
                         value: key.id ?? '',
                         label: `${key.label ? `${key.label} · ` : ''}${key.key_prefix} (${key.source})`,
@@ -3728,7 +3995,7 @@ export function ProviderRoutesTab() {
                         className="text-[12px] font-medium text-gray-500"
                         htmlFor="new-route-weight"
                       >
-                        {catalogRouter ? 'Weight' : 'Fixed weight'}
+                        {isNimbus || catalogRouter ? 'Weight' : 'Fixed weight'}
                       </label>
                       <input
                         id="new-route-weight"
@@ -3849,7 +4116,7 @@ export function ProviderRoutesTab() {
                     aria-required
                     size="lg"
                     className="mt-1 w-full"
-                    disabled={confirmation.busy}
+                    disabled={confirmation.busy || editingLeaseRoute}
                   />
                 </div>
                 <div>
@@ -3862,7 +4129,10 @@ export function ProviderRoutesTab() {
                     onValueChange={(apiKeyId) => setForm((current) => ({ ...current, apiKeyId }))}
                     disabled={keysLoading || confirmation.busy}
                     options={[
-                      { value: '', label: defaultKeyOptionLabel(keyProvider) },
+                      {
+                        value: '',
+                        label: defaultKeyOptionLabel(keyProvider, servesWithoutKey),
+                      },
                       ...keyOptions.map((key) => ({
                         value: key.id ?? '',
                         label: `${key.label ? `${key.label} · ` : ''}${key.key_prefix} (${key.source})`,
@@ -3874,6 +4144,23 @@ export function ProviderRoutesTab() {
                 </div>
               </div>
 
+              {editingLeaseRoute && (
+                <div className="mt-3 rounded-lg bg-gray-50 px-3 py-2 text-[12px] text-gray-600">
+                  <span className="font-medium text-gray-900">Nimbus</span> ·{' '}
+                  {editingRoute.nimbus_instance_id ? 'Managed instance' : 'External socket'}
+                  {!editingRoute.nimbus_instance_id && (
+                    <code className="ml-2 break-all">{editingRoute.admission_lease_socket}</code>
+                  )}
+                  <p className="mt-1">
+                    Edit static route bindings in the{' '}
+                    <Link href={ROUTING_MODELS_PATH} className="underline">
+                      model catalog
+                    </Link>
+                    .
+                  </p>
+                </div>
+              )}
+
               <div className="mt-3">
                 <label className="text-[12px] font-medium text-gray-500" htmlFor="route-base-url">
                   Base URL
@@ -3882,6 +4169,7 @@ export function ProviderRoutesTab() {
                   id="route-base-url"
                   type="url"
                   value={form.baseUrl}
+                  readOnly={editingLeaseRoute}
                   onChange={(event) =>
                     setForm((current) => ({
                       ...current,
@@ -3889,7 +4177,7 @@ export function ProviderRoutesTab() {
                       deploymentType: null,
                     }))
                   }
-                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white read-only:bg-gray-50 px-3 py-2 text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                   disabled={confirmation.busy}
                 />
@@ -3901,7 +4189,7 @@ export function ProviderRoutesTab() {
                 onChange={(deploymentType) =>
                   setForm((current) => ({ ...current, deploymentType }))
                 }
-                disabled={confirmation.busy}
+                disabled={confirmation.busy || editingLeaseRoute}
               />
 
               <div className="mt-3">
@@ -3915,10 +4203,11 @@ export function ProviderRoutesTab() {
                   id="route-provider-model-id"
                   type="text"
                   value={form.providerModelId}
+                  readOnly={editingLeaseRoute}
                   onChange={(event) =>
                     setForm((current) => ({ ...current, providerModelId: event.target.value }))
                   }
-                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-gray-200 bg-white read-only:bg-gray-50 px-3 py-2 font-mono text-[13px] focus:border-gray-400 focus:outline-none"
                   required
                   disabled={confirmation.busy}
                 />
@@ -4058,6 +4347,7 @@ export function ProviderRoutesTab() {
                       published: editEffortTargetChanged
                         ? (selectedLegacyEffort?.reasoning_efforts_published ?? null)
                         : (editingRoute.reasoning_efforts_published ?? null),
+                      modelLevels: editingRoute.model_reasoning_efforts_published,
                       defaultMap: editCapabilityDefaults.reasoning_effort_map,
                       presetLabel:
                         editEffortTargetChanged && !hasConfiguredEffortDefault

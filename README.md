@@ -1,209 +1,112 @@
-# HybridInference
+<p align="center">
+  <a href="https://seas.harvard.edu/"><img src=".github/images/harvard-seas.svg" width="258" alt="Harvard John A. Paulson School of Engineering and Applied Sciences" /></a>
+</p>
 
-HybridInference is an open-source, self-hosted LLM gateway for serving local
-models and external model APIs to a team. It is developed by the
-[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS.
+<h1 align="center">HybridInference</h1>
 
 <p align="center">
+  <b>A Hybrid LLM Inference Gateway for Local GPUs and Cloud APIs</b>
+</p>
+
+<p align="center">
+<a href="https://www.hybridinference.org/"><b>Website</b></a> |
+<a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
+<a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise</b></a> |
+<a href="https://github.com/HarvardMadSys/Nimbus"><b>Nimbus</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
-## Who It's For
+HybridInference is an open-source LLM gateway from the
+[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/). You host the gateway
+and point your OpenAI or Anthropic clients at a single endpoint. Each model
+can run locally, in the cloud, or both.
 
-Labs and teams that serve LLMs to their members from their own GPUs, external
-APIs, or both:
+## Why Hybrid?
 
-- [RouteWise](#routewise) picks a provider for each request by price and
-  measured time-to-first-token, within a cost budget you set.
-- One OpenAI-compatible endpoint covers vLLM, SGLang, Ollama and remote
-  providers, with several routes per model, weighted traffic splits and
-  health-aware fallback.
-- Users manage API keys and see their usage in a dashboard, and each
-  OpenAI-compatible response states what the request cost and how much of their
-  quota is left; admins run the gateway from an [admin console](#admin-console).
+When several coding agents start at once, requests can pile up on a shared
+GPU server. You could buy enough GPUs for the busiest hour, but many would
+sit idle the rest of the day. HybridInference lets you use your GPUs for
+steady traffic and pay for cloud inference as demand rises.
 
-## Admin Console
+- **[Nimbus](https://github.com/HarvardMadSys/Nimbus)** keeps cloud costs down
+  by offloading only when it predicts your GPUs would miss a latency target.
+  Even on a busy GPU, a request can wait locally if its first token will
+  arrive on time and active streams can maintain their target speed.
+- **[RouteWise](https://github.com/HarvardMadSys/RouteWise)** (EuroSys '27)
+  routes requests across multiple providers serving the same model. A single
+  knob (α) lets you choose a point on the cost–latency Pareto frontier.
+  With hedging enabled, RouteWise can send a backup request to another
+  provider if the first is slow to respond, reducing tail latency.
 
-Admins approve or suspend accounts, set daily quotas and per-user concurrency
-limits, and restrict model access. Provider credentials, model routes, routing
-weights, RouteWise settings and the gateway's own settings (SMTP, proxy trust,
-alerting and the rest) are edited in the console and stored in PostgreSQL, so a
-deployment's environment holds little more than its database connection.
-Provider pages show availability, latency and generation speed, with endpoint
-probes. Request logs show the user, provider, errors, token usage, cost,
-first-token latency, cached tokens and, for RouteWise, whether a backup request
-was sent and won.
+You can use either router on its own or let RouteWise choose the provider
+for each request Nimbus offloads.
 
-A fresh gateway starts with no models and shows **Ask admin to configure**. It
-reads no model, routing, alert, distribution or branding files; a deployment
-upgrading from old YAML files stores their settings in Admin, as
-[the upgrade notes](docs/developer/configuration.md#model-and-routing-documents-in-the-database)
-describe.
+## Deployment Scenarios
+
+| Personal | Team |
+|:---:|:---:|
+| <a href="https://www.hybridinference.org/tutorial/#personal"><img src=".github/images/scenario-personal.svg" width="390" alt="Personal setup guide. A workstation offloads requests to a cloud API." /></a> | <a href="https://www.hybridinference.org/tutorial/#company"><img src=".github/images/scenario-team.svg" width="390" alt="Team setup guide. RouteWise selects a cloud provider for offloaded requests." /></a> |
+| Run a model on your workstation, such as an NVIDIA DGX Spark. Offload requests to a cloud API serving the same model. | Share a GPU server with separate keys and quotas for each team. RouteWise selects a cloud provider for each offloaded request. |
 
 ## Quickstart
 
-### Gateway with the Web and Admin Consoles
-
-You need Git, Make, Python 3.11–3.13 and a running Docker daemon with Compose.
-The example runs the gateway, Postgres and both consoles against a simulated
-model provider; no GPU or provider key is needed.
+Try the [live demo](https://demo.hybridinference.org/) in your browser, or
+start your own gateway with Docker:
 
 ```bash
-git clone https://github.com/HarvardMadSys/hybridInference.git hybridinference
-cd hybridinference
-
-make up DISTRIBUTION=example
-make smoke DISTRIBUTION=example
-make demo DISTRIBUTION=example
+git clone https://github.com/HarvardMadSys/hybridInference.git
+cd hybridInference
+make up
 ```
 
-Open [localhost:13001/setup](http://localhost:13001/setup) and enter the
-one-time setup code from the backend log (or from
-`make logs s=backend DISTRIBUTION=example`):
+1. Open `http://localhost:3001` and enter the setup code printed in your terminal to create an admin account.
+2. In **Admin → Routing**, connect a local GPU server or cloud provider and create a model.
+3. In **API Keys**, create a key and point your client at `http://localhost:8080/v1`.
 
-```bash
-docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
-```
+To configure Nimbus and RouteWise, follow the
+[hybrid inference tutorial](https://www.hybridinference.org/tutorial/).
 
-Create the administrator with a username and a demo-only password: at least
-eight characters, with an uppercase letter, a lowercase letter and a number.
-Then create an API key under **API Keys**, or open **Chat** to try the model,
-which always replies `RUNNABLE_EXAMPLE_OK`. Administrators also get an
-**Admin** group: **Admin Console** holds the gateway's settings on its
-**Settings** tab, and **pgAdmin** needs the optional pgAdmin service, which the
-example does not start.
+## Features
 
-Stop the stack when you are done; its database volume is kept for the next run:
+- **Unified API.** Access local models and cloud APIs through a single endpoint
+  compatible with OpenAI and Anthropic SDKs, Claude Code, and other AI
+  applications.
+- **Hybrid inference.** Combine local GPU servers with cloud APIs. Nimbus and
+  RouteWise optimize latency and cost across local and cloud resources.
+- **Batch inference.** Use spare GPU capacity for offline workloads such as
+  large-scale evaluations. Batch requests yield to interactive traffic.
+- **Access and budgets.** Manage users, teams, and organizations with SSO,
+  model access controls, concurrency limits, and spending limits per account,
+  project, or API key.
+- **Centralized management.** Manage models, providers, credentials, and
+  routing policies through the admin console. Users can create API keys, track
+  usage, and interact with models through the web console.
+- **Full-stack observability.** Track request logs, routing decisions, latency,
+  cost, and usage analytics in the admin console. Monitor inference engine
+  throughput, KV-cache utilization, GPU utilization, and power consumption with
+  OpenInfra.
+- **Shadow experiments.** Evaluate new models, inference engines, and routing
+  algorithms on sampled production traffic without changing the responses users
+  receive.
 
-```bash
-make demo-down DISTRIBUTION=example
-```
+## Trusted by Industry and Research
 
-To connect real models, add a provider, credentials and routes in the
-[admin console](docs/developer/configuration.md#runtime-configuration-from-the-admin-console),
-or follow the [local server setup](docs/developer/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
-The full [Quickstart](docs/developer/router-tutorial.md) also covers API calls,
-request history, and resuming or resetting the example.
+<p>
+  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
+  &nbsp;
+  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
+</p>
 
-### Backend with an OpenRouter Key
+Harvard SEAS and Tencent SSV use HybridInference to run public inference
+services for research and education.
 
-For a backend-only setup against real models, install
-[Python and uv](docs/developer/installation.md#development-checkout-no-docker)
-and run this from the repository root. The reference catalog has two models
-served through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers a local
-server at `localhost:11434` and falls back to OpenRouter.
+## Citation
 
-```bash
-uv sync
-export OPENROUTER_API_KEY=sk-or-...
+If you use HybridInference, RouteWise or Nimbus in your research, please cite:
 
-PYTHONPATH=apps/backend \
-  MODEL_CATALOG="$(cat config/examples/models.openrouter.json)" \
-  ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
-  DB_ENABLED=false USER_AUTH_ENABLED=false \
-  uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
-```
-
-From another terminal:
-
-```bash
-curl localhost:8080/v1/models
-
-curl localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model": "llama-3.1-8b", "messages": [{"role": "user", "content": "hi"}]}'
-```
-
-## Start Here
-
-The developer documentation is at
-**[doc.hybridinference.org](https://doc.hybridinference.org/)**
-(also in [Simplified Chinese](https://doc.hybridinference.org/zh_CN/)). Edit
-its sources in [`docs/developer/`](docs/developer/), not a copy.
-
-| If you want to | Start here |
-|---|---|
-| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Quickstart](docs/developer/router-tutorial.md) |
-| Run your own gateway against real providers | [Installation](docs/developer/installation.md) |
-| Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
-| Add a model, a local server, or a new provider | [Adding a New Model](docs/developer/adding-models.md) |
-| Operate one in production | [Deployment Guide](docs/developer/deployment.md) |
-| Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
-| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md) |
-
-Report bugs and ask questions in the
-[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues);
-development discussion happens on
-[Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
-Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
-
-## RouteWise
-
-RouteWise decides which provider serves each request. `router: fixed` splits
-traffic by weights you choose; `router: routewise` instead solves a small
-cost-budgeted linear program per request over every provider that can serve the
-model, using their prices and the time-to-first-token it has measured from
-each. It samples that solution to pick a provider, and can send a hedged backup
-when the primary looks unlikely to meet the latency target. One knob,
-`budget_alpha`, moves the policy from "never spend more than the cheapest
-provider" to "spend up to the most expensive one if it buys latency".
-
-The algorithm is the MIT-licensed
-[`llm-routewise`](https://github.com/HarvardMadSys/RouteWise) library
-([documentation](https://harvardmadsys.github.io/RouteWise/)), a required
-dependency. It does no network I/O and reads no credentials, so any application
-can use it. This repository adds what running it against real providers takes:
-adapters, credentials, dispatch, health tracking, hedged execution and
-accounting.
-
-### Try it
-
-Two copies of the example's fake provider stand in for two providers of one
-model: premium answers at once and costs more, budget is cheap and starts 400 ms
-later. No account or database is needed.
-
-```bash
-F=distributions/example/fixtures/fake-openai-provider/server.py
-uv run python $F --port 18351 --response-text ROUTED_TO_PREMIUM &
-uv run python $F --port 18352 --response-text ROUTED_TO_BUDGET --ttft-delay-ms 400 &
-
-PYTHONPATH=apps/backend \
-  MODEL_CATALOG="$(cat config/examples/models.routewise.json)" \
-  ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
-  DB_ENABLED=false USER_AUTH_ENABLED=false \
-  uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
-```
-
-After about ten seconds, once both endpoints are measured, ask from another
-terminal. The reply names the provider RouteWise picked:
-
-```bash
-curl localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model": "routewise-demo", "messages": [{"role": "user", "content": "hi"}]}'
-```
-
-The example sets `budget_alpha: 0.0`, so every reply is `ROUTED_TO_BUDGET`: the
-linear program may not spend more than the cheapest provider. Set it to `1.0`
-in `config/examples/models.routewise.json`, restart, and wait another ten
-seconds (the restart discards the measurements): every reply becomes
-`ROUTED_TO_PREMIUM`, because the wider budget buys the 400 ms. Stop the fake
-providers afterwards; they hold ports 18351 and 18352:
-
-```bash
-pkill -f fake-openai-provider/server.py
-```
-
-[`config/examples/routewise-options.md`](config/examples/routewise-options.md)
-lists every option with its default; the
-[routing guide](docs/developer/routing.md#routewise) explains the configuration.
-
-### Citation
-
-The design is described in *RouteWise: Latency–Cost Optimization for
-Multi-Provider LLM Routing*, to appear at
-[EuroSys '27](https://2027.eurosys.org/):
+- *[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)* (EuroSys '27)
+- *[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*
 
 ```bibtex
 @inproceedings{tian2027routewise,
@@ -219,52 +122,30 @@ Multi-Provider LLM Routing*, to appear at
 }
 ```
 
-## Repository Map
-
-```text
-apps/
-  backend/
-    serving/      # FastAPI gateway, adapters, auth, storage, observability
-    routing/      # Routing strategies, routers, health, circuit breaker
-  frontend/       # Next.js web UI
-config/
-  examples/       # JSON examples the tutorials seed into settings; application
-                  # configuration lives in Admin and PostgreSQL
-distributions/    # Per-distribution overlays: identity, content, config
-                  # (including example/, the public runnable router example)
-tests/            # Unit, API, integration, and external tests
-ops/              # CI helpers, admin tools and sweeps, local dev scripts, backend-coupled DB analysis
-deploy/           # Docker, systemd and Kubernetes manifests
-docs/             # Developer docs and current design records
+```bibtex
+@misc{liu2026nimbus,
+  title         = {Hybrid Inference: Serving {LLMs} on Local {GPUs} with {SLO}-Aware Remote Offloading},
+  author        = {Glen Liu and Muxin Tian and Yiyu Liu and Zhaoyuan Su and Juncheng Yang},
+  year          = {2026},
+  eprint        = {2612.26123},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.DC},
+  url           = {https://arxiv.org/abs/2612.26123}
+}
 ```
 
-A deployment's identity, content and user-facing documentation live in its own
-overlay, so a fresh clone is nobody's gateway but your own.
+## Community
 
-## Provider Terms
+- [Join Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
+- Report bugs or request features in [GitHub Issues](https://github.com/HarvardMadSys/hybridInference/issues).
+  The [contributing guide](docs/developer/contributing.md) explains what to include.
 
-You connect providers with your own credentials; this project ships none, so
-each provider's terms bind you, not the gateway. Read them before you add a
-route. Some plans, notably the subscription and coding-plan tiers several
-providers offer, are licensed for individual personal use and forbid
-reselling, sharing or otherwise redistributing their capacity. The gateway will
-let you configure such a route, but that does not make it permitted: route a
-personally licensed plan only for your own personal, non-commercial or research
-use.
-
-## Trusted by Industry and Research
-
-HybridInference runs production inference services for AI labs, enterprises
-and universities.
-
-<p>
-  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
-  &nbsp;
-  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
-</p>
+Please [report security vulnerabilities privately](SECURITY.md).
 
 ## License
 
-This repository is licensed under the [MIT License](LICENSE). It covers the
-source code only and grants no rights to any third-party model, API or
-subscription you route to.
+The [MIT License](LICENSE) covers the source code only.
+
+Bring your own credentials and check each provider's terms before routing traffic.
+Many personal subscriptions and coding plans prohibit sharing or reselling
+access. Use them only for workloads the provider permits.

@@ -3,10 +3,22 @@
 There are no runtime file fallbacks. Secrets belong in separate secret settings;
 catalogs refer to them with ``${NAME}``, so the normal configuration export can
 carry a complete, editable catalog without disclosing credentials.
+
+A key names a credential when one of its words is a credential's (``api_key``,
+``token``, ``password``, ``secret``, ``authorization``, ``headers``) or its
+last word is ``cookie`` or ``cookies``: a browser session's cookie signs in as
+whoever it was copied from. A document saved before cookies counted may hold
+one inline. It stays in force (:func:`validate` with ``in_force``), but no write
+stores one again (:func:`inline_cookies`), and the Settings tab, backups and the
+audit log never show it (:func:`withhold_inline_cookies`). The public site
+configuration, which holds no credential at all, keeps the rule it had before
+cookies counted: a key there named like a cookie is not refused
+(:func:`_credentials`).
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -29,6 +41,9 @@ DOCUMENT_KEYS = {
 KEY_KINDS = {key: kind for kind, key in DOCUMENT_KEYS.items()}
 _REFERENCE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 _CREDENTIAL = re.compile(r"(^|_)(api_keys?|token|password|secret|authorization|headers)(_|$)", re.I)
+# The last word only: ``session_cookie_url``, where a cookie is copied from, and
+# ``cookie_name`` hold none.
+_COOKIE = re.compile(r"(^|_)cookies?$", re.I)
 # Per-token latency/price rates (e.g. ``per_token_ms``, ``per_input_token_ms``
 # in nimbus router parameters) name an LLM token unit, not a bearer token.
 _TOKEN_UNIT_METRIC = re.compile(
@@ -36,8 +51,8 @@ _TOKEN_UNIT_METRIC = re.compile(
 )
 
 
-def _is_credential_key(key: object) -> bool:
-    """Return whether a document key names a credential rather than an LLM token metric."""
+def _names_credential(key: object) -> bool:
+    """Return whether one of a key's words is a credential's, not an LLM token metric's."""
     normalized = str(key).replace("-", "_")
     matches = list(_CREDENTIAL.finditer(normalized))
     if not matches:
@@ -47,6 +62,29 @@ def _is_credential_key(key: object) -> bool:
         match.group(2).lower() != "token" or metric is None or match.start(2) < metric.start()
         for match in matches
     )
+
+
+def _is_cookie_key(key: object) -> bool:
+    """Return whether a document key names a cookie: its last word is ``cookie`` or ``cookies``."""
+    return _COOKIE.search(str(key).replace("-", "_")) is not None
+
+
+def _is_credential_key(key: object) -> bool:
+    """Return whether a document key names a credential, a cookie included."""
+    return _names_credential(key) or _is_cookie_key(key)
+
+
+def _credential_kind(key: object, outer: str | None) -> str | None:
+    """What the values under *key* are, inside a value that is *outer*.
+
+    ``credential`` under a key that names one, ``cookie`` under a cookie's key
+    and no other credential's, else what the enclosing value is.
+    """
+    if outer == "credential" or _names_credential(key):
+        return "credential"
+    if _is_cookie_key(key):
+        return "cookie"
+    return outer
 
 
 _TITLES = {
@@ -123,14 +161,19 @@ def without_model(document: dict[str, Any], model_id: str) -> tuple[dict[str, An
 
 
 def encode(value: dict[str, Any]) -> str:
-    """Encode JSON, preserving legacy YAML dates and rejecting non-finite numbers."""
+    """Encode JSON, preserving legacy YAML dates and rejecting non-finite numbers.
+
+    Keys keep the document's own order. A route's ``reasoning_effort_map``
+    publishes its levels in that order; sorting the keys would reorder them on
+    every save that goes through here.
+    """
 
     def scalar(item: Any) -> str:
         if isinstance(item, date):
             return item.isoformat()
         raise TypeError("Unsupported application document value")
 
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, default=scalar)
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, default=scalar)
 
 
 def get(kind: str, *, configured: bool = False) -> dict[str, Any]:
@@ -144,43 +187,278 @@ def get(kind: str, *, configured: bool = False) -> dict[str, Any]:
     return parse(reader(key) or "")
 
 
+#: Why a write refuses a credential typed inline: where it is, never its value.
+_INLINE = "{path} must reference a separate secret setting as ${{NAME}}"
+
+#: What the Settings tab shows in place of a cookie a document holds inline. Not
+#: a ``${NAME}`` reference, so a save that keeps it is refused, naming where it is.
+WITHHELD_COOKIE = "(withheld: store this cookie as a secret setting and write ${NAME} here)"
+
+
+def _is_reference(value: Any) -> bool:
+    return isinstance(value, str) and _REFERENCE.fullmatch(value) is not None
+
+
+class _ObjectPairs(list[tuple[str, Any]]):
+    """Raw JSON object ``(key, value)`` pairs, preserving duplicate keys for credential scans."""
+
+
+def _parse_document_and_duplicates(text: str) -> tuple[dict[str, Any], bool]:
+    """Parse *text* into a JSON object in one pass, noting whether any object repeated a key."""
+    if not text.strip():
+        return {}, False
+    duplicates = False
+
+    def hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal duplicates
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            duplicates = True
+        return result
+
+    try:
+        value = json.loads(text, object_pairs_hook=hook)
+    except (ValueError, TypeError):
+        raise DocumentError("must be a valid JSON object") from None
+    if not isinstance(value, dict):
+        raise DocumentError("must be a JSON object")
+    return value, duplicates
+
+
+def _parse_pairs(text: str) -> _ObjectPairs:
+    """Parse *text* preserving every ``(key, value)`` pair when duplicate keys exist."""
+    value = json.loads(text, object_pairs_hook=_ObjectPairs) if text.strip() else _ObjectPairs()
+    if not isinstance(value, _ObjectPairs):
+        raise DocumentError("must be a JSON object")
+    return value
+
+
 def _credentials(
-    value: Any, *, path: str = "", credential: bool = False, references: bool = True
+    value: Any,
+    *,
+    path: str = "",
+    kind: str | None = None,
+    references: bool = True,
+    in_force: bool = False,
 ) -> None:
     """Refuse a credential stored inline instead of in a secret setting.
 
     With *references* false the document holds no credentials at all, not even
-    a ``${NAME}`` reference: nothing would expand it.
+    a ``${NAME}`` reference: nothing would expand it. That is the public site
+    configuration, whose rule predates cookies and stays as it was: a value
+    under a key named like a cookie (and like no other credential), such as a
+    section's cookie policy, is left to its schema, which ignores a key it does
+    not define. Refused, a site configuration stored or set in the environment
+    before cookies counted would stop applying, and with it the site's identity
+    and its restrictions. With *in_force*, a cookie typed inline is let through
+    (:func:`validate`).
     """
-    if isinstance(value, dict):
-        for key, item in value.items():
+    if isinstance(value, (_ObjectPairs, dict)):
+        items = value if isinstance(value, _ObjectPairs) else value.items()
+        for key, item in items:
             _credentials(
                 item,
                 path=f"{path}/{key}",
-                credential=credential or _is_credential_key(key),
+                kind=_credential_kind(key, kind),
                 references=references,
+                in_force=in_force,
             )
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            _credentials(item, path=f"{path}/{index}", credential=credential, references=references)
-    elif credential and value:
+            _credentials(
+                item, path=f"{path}/{index}", kind=kind, references=references, in_force=in_force
+            )
+    elif kind and value:
         if not references:
+            if kind == "cookie":
+                return
             raise DocumentError(f"{path} names a credential, and this document holds none")
-        if not isinstance(value, str) or not _REFERENCE.fullmatch(value):
-            raise DocumentError(f"{path} must reference a separate secret setting as ${{NAME}}")
+        if not _is_reference(value) and not (in_force and kind == "cookie"):
+            raise DocumentError(_INLINE.format(path=path))
 
 
-def validate(key: str, text: str) -> None:
+def _scan_inline_cookies(
+    value: Any, found: list[str], path: str = "", kind: str | None = None
+) -> None:
+    """Record every inline cookie in *value*, including shadowed duplicate JSON keys."""
+    if isinstance(value, (_ObjectPairs, dict)):
+        items = value if isinstance(value, _ObjectPairs) else value.items()
+        for key, item in items:
+            _scan_inline_cookies(item, found, f"{path}/{key}", _credential_kind(key, kind))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _scan_inline_cookies(item, found, f"{path}/{index}", kind)
+    elif kind == "cookie" and value and not _is_reference(value):
+        found.append(path)
+
+
+def _without_inline_cookies(
+    value: Any, found: list[str], path: str = "", kind: str | None = None
+) -> Any:
+    """*value* with each cookie it holds inline replaced, and their places added to *found*."""
+    if isinstance(value, dict):
+        return {
+            key: _without_inline_cookies(item, found, f"{path}/{key}", _credential_kind(key, kind))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _without_inline_cookies(item, found, f"{path}/{index}", kind)
+            for index, item in enumerate(value)
+        ]
+    if kind == "cookie" and value and not _is_reference(value):
+        found.append(path)
+        return WITHHELD_COOKIE
+    return value
+
+
+def _cookies_inline(key: str, text: str | None) -> tuple[Any, list[str], bool]:
+    """The document *text* stored as *key* with its inline cookies withheld, and where they were.
+
+    ``(None, [], False)`` when *key* is no document that may hold a credential
+    reference, or *text* is not a JSON object.
+    """
+    kind = KEY_KINDS.get(key)
+    if kind is None or kind in ("distribution", "branding") or not (text or "").strip():
+        return None, [], False
+    try:
+        value, duplicates = _parse_document_and_duplicates(text or "")
+    except DocumentError:
+        return None, [], False
+    scrubbed_found: list[str] = []
+    scrubbed = _without_inline_cookies(value, scrubbed_found)
+    if not duplicates:
+        return scrubbed, scrubbed_found, False
+    raw_found: list[str] = []
+    _scan_inline_cookies(_parse_pairs(text or ""), raw_found)
+    return scrubbed, raw_found or scrubbed_found, True
+
+
+@functools.lru_cache(maxsize=64)
+def _inline_cookies_cached(key: str, text: str) -> tuple[str, ...]:
+    return tuple(_cookies_inline(key, text)[1])
+
+
+def inline_cookies(key: str, text: str | None) -> tuple[str, ...]:
+    """Where the document *text*, stored as *key*, holds a cookie inline: JSON pointers.
+
+    A cookie under a key that names no other credential (``session_cookies``,
+    ``cookie``), typed in rather than referenced as ``${NAME}``. Never a value.
+    Empty for any other setting, and for a document that holds none.
+    """
+    if not text:
+        return ()
+    return _inline_cookies_cached(key, text)
+
+
+def inline_cookie_problem(key: str, text: str | None) -> str | None:
+    """Why the document *text* cannot be stored as *key*: the first cookie it holds inline."""
+    found = inline_cookies(key, text)
+    if not found:
+        return None
+    more = f" ({len(found) - 1} more)" if len(found) > 1 else ""
+    return _INLINE.format(path=found[0]) + more
+
+
+@functools.lru_cache(maxsize=64)
+def withhold_inline_cookies(key: str, text: str) -> str:
+    """*text*, the document stored as *key*, with each cookie or shadowed duplicate key withheld.
+
+    Each inline cookie becomes :data:`WITHHELD_COOKIE`, and duplicate JSON keys
+    are collapsed via re-encoding so shadowed keys never travel to the console.
+    *text* itself when it holds neither.
+    """
+    value, found, duplicates = _cookies_inline(key, text)
+    if value is None:
+        return text
+    return encode(value) if (found or duplicates) else text
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_catalog_entry_problem(
+    text: str,
+    default_router: str | None,
+    _adapter_kinds: frozenset[str],
+    _processor_names: frozenset[str],
+) -> str | None:
+    try:
+        value = parse(text)
+    except DocumentError:
+        return None
+    from serving.servers.registry import catalog_entry_problems
+
+    problems = catalog_entry_problems(value, default_router=default_router)
+    if not problems:
+        return None
+    shown = list(problems[:_REASONS_SHOWN])
+    if len(problems) > _REASONS_SHOWN:
+        shown.append(f"{len(problems) - _REASONS_SHOWN} more")
+    return "; ".join(shown)
+
+
+def catalog_entry_problem(
+    key: str, text: str | None, *, default_router: str | None = None
+) -> str | None:
+    """Return why individual entries in a stored ``MODEL_CATALOG`` cannot be saved or served.
+
+    Empty for any other setting, for a blank or unreadable document (which
+    :func:`validate` already refuses at the top level), and when every entry
+    passes ``check_model_entry``. Names up to :data:`_REASONS_SHOWN` entries so
+    Admin can flag each offending model card at once.
+    """
+    if key != "MODEL_CATALOG" or not (text or "").strip():
+        return None
+    from serving.adapters.processors import _PROCESSOR_MAP
+    from serving.servers.registry import ADAPTER_FACTORIES
+
+    return _cached_catalog_entry_problem(
+        text or "",
+        default_router,
+        frozenset(ADAPTER_FACTORIES),
+        frozenset(_PROCESSOR_MAP),
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_catalog_in_force_error(text: str) -> str | None:
+    try:
+        value, duplicates = _parse_document_and_duplicates(text)
+        if duplicates:
+            _credentials(_parse_pairs(text), in_force=True)
+        check("models", value, in_force=True)
+    except DocumentError as exc:
+        return str(exc)
+    return None
+
+
+def validate(key: str, text: str, *, in_force: bool = False) -> None:
     """Validate a document without upstream I/O or mutating the running router.
+
+    With *in_force*, judge a document already stored or set in the environment,
+    which the gateway keeps serving, rather than one being saved: a cookie it
+    holds inline (:func:`inline_cookies`) is accepted, and individual invalid
+    entries in ``MODEL_CATALOG`` are isolated per model at registration rather
+    than dropping the entire catalog. Every other rule is the same.
 
     Raises:
         DocumentError: Naming where the problem is and what kind it is, never
             a value from the document, so Admin can show the message as it is.
     """
-    check(KEY_KINDS[key], parse(text))
+    if key == "MODEL_CATALOG" and in_force:
+        problem = _cached_catalog_in_force_error(text)
+        if problem is not None:
+            raise DocumentError(problem)
+        return
+    kind = KEY_KINDS[key]
+    value, duplicates = _parse_document_and_duplicates(text)
+    if duplicates and kind not in ("distribution", "branding"):
+        _credentials(_parse_pairs(text), in_force=in_force)
+    check(kind, value, in_force=in_force)
+    if duplicates and kind == "distribution":
+        _credentials(_parse_pairs(text), references=False)
 
 
-def check(kind: str, value: dict[str, Any]) -> None:
+def check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
     """Validate a document of *kind* that has already been read, as :func:`validate` does.
 
     The model catalog is held to the registry's own rules
@@ -195,7 +473,7 @@ def check(kind: str, value: dict[str, Any]) -> None:
     from serving.servers.registry import RegistryConfigError
 
     try:
-        _check(kind, value)
+        _check(kind, value, in_force=in_force)
     except DocumentError:
         raise
     except ValidationError as exc:
@@ -214,15 +492,15 @@ def check(kind: str, value: dict[str, Any]) -> None:
         raise DocumentError("numbers must be finite: JSON has no NaN or Infinity") from None
 
 
-def _check(kind: str, value: dict[str, Any]) -> None:
+def _check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
     # Branding's schema is closed, and its api_key_env_var is a displayed
     # variable name, not a secret. The site configuration is checked below.
     if kind not in ("distribution", "branding"):
-        _credentials(value)
+        _credentials(value, in_force=in_force)
     if kind == "models":
         from serving.servers.registry import check_models_document
 
-        check_models_document(value)
+        check_models_document(value, in_force=in_force)
     elif kind == "routing":
         from routing.config import routing_config_from_data
 
@@ -247,7 +525,8 @@ def _check(kind: str, value: dict[str, Any]) -> None:
         if problem := declared_currency_problem(currency):
             raise DocumentError(problem)
         # A public document: no credential belongs in it, not even under a
-        # key a section ignores.
+        # key a section ignores. A key named like a cookie is not refused
+        # here, as before cookies counted (see _credentials).
         _credentials(value, references=False)
     elif kind == "branding":
         from serving.config.branding import BrandingConfig

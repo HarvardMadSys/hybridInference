@@ -3,7 +3,7 @@
 The answer is ``200`` only after the transaction holding the batch committed.
 Nothing is queued in memory here: a request that cannot be committed now is
 answered with a retryable error, and the source resends the same events with
-the same ids. Contract: ``docs/developer/alert-history.md``.
+the same ids. Contract: ``docs/operator/alert-history.md``.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
@@ -27,9 +27,13 @@ from serving.observability.alert_history.wire import (
     IngestRequest,
     to_record,
 )
+from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.alert_history_auth import WriterCredential, require_history_writer
 from serving.storage import alert_history_store as store
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 router = APIRouter(prefix="/internal/alert-history", tags=["Internal"])
 logger = get_logger(__name__)
@@ -78,25 +82,6 @@ def _error(status_code: int, error_type: str, message: str, **extra: Any) -> JSO
     )
 
 
-async def _bounded_body(request: Request) -> bytes | None:
-    """The raw body, or ``None`` once it exceeds the limit (never buffered past it)."""
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            if int(declared) > MAX_BODY_BYTES:
-                return None
-        except ValueError:
-            return None
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX_BODY_BYTES:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
 def _details(exc: ValidationError) -> list[dict[str, Any]]:
     """Field paths and codes only: the submitted values are never echoed."""
     out = []
@@ -106,11 +91,73 @@ def _details(exc: ValidationError) -> list[dict[str, Any]]:
         out.append(
             {
                 "index": index,
-                "field": ".".join(str(part) for part in loc),
+                "field": _field(loc),
                 "code": str(item.get("type", "invalid")),
             }
         )
     return out
+
+
+def _field(path: Sequence[str | int]) -> str:
+    """A field path as the details give it: its parts joined with dots."""
+    return ".".join(str(part) for part in path)
+
+
+def _encodable(text: str) -> bool:
+    """Whether UTF-8 can encode *text*: whether it holds no lone surrogate."""
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _lone_surrogate_at(value: Any, path: tuple[str | int, ...]) -> tuple[str | int, ...] | None:
+    """The path of the first string in *value* that holds a lone surrogate, or ``None``.
+
+    A key that holds one cannot be named, so its path ends at the object the
+    key is in. The walk keeps its own stack, so any nesting ``json`` decoded
+    is walked.
+    """
+    stack: list[tuple[Any, tuple[str | int, ...]]] = [(value, path)]
+    while stack:
+        current, at = stack.pop()
+        if isinstance(current, str):
+            if not _encodable(current):
+                return at
+        elif isinstance(current, dict):
+            if not all(_encodable(key) for key in current):
+                return at
+            stack.extend((item, (*at, key)) for key, item in reversed(current.items()))
+        elif isinstance(current, list):
+            stack.extend((current[i], (*at, i)) for i in range(len(current) - 1, -1, -1))
+    return None
+
+
+def _invalid_unicode(parsed: Any) -> list[dict[str, Any]]:
+    r"""Where the decoded body holds a string that is not valid Unicode, as details.
+
+    JSON may escape one half of a UTF-16 surrogate pair without the other (a
+    lone ``\ud800``), and ``json`` decodes it to a string no UTF-8 can encode:
+    such an event could be neither digested nor stored. Each event at fault is
+    named by its index, as a validation error names it, so a source drops only
+    those events; anything else at fault is named with no index.
+    """
+    details: list[dict[str, Any]] = []
+    rest = parsed
+    events = parsed.get("events") if isinstance(parsed, dict) else None
+    if isinstance(events, list):
+        for index, event in enumerate(events):
+            at = _lone_surrogate_at(event, ("events", index))
+            if at is not None:
+                details.append({"index": index, "field": _field(at), "code": "string_unicode"})
+        rest = {key: value for key, value in parsed.items() if key != "events"}
+    at = _lone_surrogate_at(rest, ())
+    if at is not None:
+        details.append({"index": None, "field": _field(at), "code": "string_unicode"})
+    return details
 
 
 @router.post("/events")
@@ -125,7 +172,9 @@ async def ingest_events(
     # The body is read before any commit slot is taken, under its own budget,
     # so a slow sender cannot hold a database connection or stall the others.
     try:
-        body = await asyncio.wait_for(_bounded_body(request), timeout=BODY_READ_TIMEOUT_SEC)
+        body = await asyncio.wait_for(
+            read_bounded_body(request, MAX_BODY_BYTES), timeout=BODY_READ_TIMEOUT_SEC
+        )
     except TimeoutError:
         return _error(408, "request_timeout", "The body was not received in time.")
     if body is None:
@@ -134,6 +183,14 @@ async def ingest_events(
         return _error(422, "invalid_request", "The body is nested too deeply.", details=[])
     try:
         parsed = json.loads(body, parse_constant=_refuse_constant)
+        invalid = _invalid_unicode(parsed)
+        if invalid:
+            return _error(
+                422,
+                "invalid_request",
+                "The body holds a string that is not valid Unicode.",
+                details=invalid[:50],
+            )
         payload = IngestRequest.model_validate(parsed)
     except ValidationError as exc:
         return _error(

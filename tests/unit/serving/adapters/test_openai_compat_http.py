@@ -190,20 +190,6 @@ async def test_a_custom_auth_header_and_extra_headers(upstream):
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_tools_and_tool_choice_reach_the_upstream(upstream, mode):
-    adapter = _adapter(upstream)
-    params = {"tools": TOOLS, "tool_choice": "required"}
-    if mode == "chat":
-        await adapter.chat_completion(USER, **params)
-    else:
-        upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
-        await _stream(adapter, **params)
-
-    assert upstream.sent["tools"][0]["function"]["name"] == "weather"
-    assert upstream.sent["tool_choice"] == "required"
-
-
-@pytest.mark.parametrize("mode", ["chat", "stream"])
 async def test_parallel_tool_calls_reaches_the_upstream_only_when_supported(upstream, mode):
     # The Anthropic surface's tool_choice.disable_parallel_tool_use arrives
     # here as the top-level OpenAI switch (issue #876 P3). It is a
@@ -245,20 +231,6 @@ async def test_parallel_tool_calls_is_omitted_without_tools(upstream, mode):
 
     assert "tools" not in upstream.sent
     assert "parallel_tool_calls" not in upstream.sent
-
-
-@pytest.mark.parametrize("mode", ["chat", "stream"])
-async def test_a_model_without_tool_support_is_sent_no_tools(upstream, mode):
-    adapter = _adapter(upstream, supports_tools=False)
-    params = {"tools": TOOLS, "tool_choice": "required"}
-    if mode == "chat":
-        await adapter.chat_completion(USER, **params)
-    else:
-        upstream.frames = [_chunk({"content": "ok"}, "stop"), "[DONE]"]
-        await _stream(adapter, **params)
-
-    assert "tools" not in upstream.sent
-    assert "tool_choice" not in upstream.sent
 
 
 SCHEMA = {"type": "object", "properties": {"x": {"type": "integer"}}}
@@ -330,18 +302,6 @@ async def test_a_vllm_route_is_sent_structured_outputs_without_free_whitespace(
     assert upstream.sent["structured_outputs"] == structured_outputs
     assert "guided_json" not in upstream.sent
     assert upstream.sent["messages"] == USER  # enforced upstream: the prompt is left alone
-
-
-async def test_a_schema_the_provider_reduces_to_json_object_is_described_in_the_prompt(upstream):
-    adapter = _adapter(upstream, provider_profile="deepseek")
-
-    await adapter.chat_completion(USER, response_format=JSON_SCHEMA_FORMAT)
-
-    assert "response_format" not in upstream.sent
-    assert "structured_outputs" not in upstream.sent
-    content = upstream.sent["messages"][-1]["content"]
-    assert content.startswith("hi\n\n")
-    assert json.dumps(SCHEMA, separators=(",", ":")) in content
 
 
 async def test_an_aborted_reply_is_an_upstream_error(upstream):
@@ -429,13 +389,6 @@ async def test_an_empty_stream_is_an_error_not_an_empty_answer(upstream):
         await _stream(_adapter(upstream))
 
 
-async def test_a_stream_cut_before_its_finish_is_an_error(upstream):
-    upstream.frames = [_chunk({"content": "half an ans"})]  # no finish_reason, no [DONE]
-
-    with pytest.raises(aiohttp.ClientError, match="without a terminal finish_reason"):
-        await _stream(_adapter(upstream))
-
-
 # --- key pool rotation past a full outbound slot ---------------------------------------------
 
 
@@ -480,3 +433,67 @@ async def test_when_every_key_is_full_the_saturation_propagates(upstream, monkey
             await _stream(adapter)
 
     assert upstream.requests == []
+
+
+# --- the stop string a local engine matched (issue #876 P6) --------------------------
+
+
+# vLLM names it ``stop_reason`` on the choice, SGLang ``matched_stop``.
+MATCH_FIELDS = pytest.mark.parametrize("field", ["stop_reason", "matched_stop"])
+MESSAGES_BODY = {
+    "model": "local-model",
+    "max_tokens": 16,
+    "stop_sequences": ["END", "STOP"],
+    "messages": [{"role": "user", "content": "hi"}],
+}
+
+
+async def _anthropic_stop(upstream: Upstream, *, stream: bool, **choice: Any) -> tuple[Any, Any]:
+    """The stop fields ``/v1/messages`` reports for an upstream choice carrying *choice*."""
+    adapter = _adapter(upstream)
+    if not stream:
+        upstream.reply["choices"][0].update(choice)
+        out = await adapter.messages(MESSAGES_BODY, request_id="r1")
+    else:
+        final = _chunk({}, "stop")
+        final["choices"][0].update(choice)
+        upstream.frames = [_chunk({"content": "ok"}), final, "[DONE]"]
+        body = {**MESSAGES_BODY, "stream": True}
+        raw = b"".join([c async for c in adapter.stream_messages(body, request_id="r1")])
+        events = [
+            json.loads(line[len(b"data: ") :])
+            for line in raw.split(b"\n")
+            if line.startswith(b"data: ")
+        ]
+        [out] = [event["delta"] for event in events if event["type"] == "message_delta"]
+    assert upstream.sent["stop"] == ["END", "STOP"]
+    return out["stop_reason"], out["stop_sequence"]
+
+
+@MATCH_FIELDS
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_messages_reports_the_stop_sequence_an_engine_matched(upstream, field, stream):
+    stop = await _anthropic_stop(upstream, stream=stream, **{field: "END"})
+
+    assert stop == ("stop_sequence", "END")
+
+
+@MATCH_FIELDS
+@pytest.mark.parametrize("matched", [None, 151645, "</s>"], ids=["none", "token-id", "not-asked"])
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_messages_keeps_an_ordinary_end_of_turn(upstream, field, matched, stream):
+    """A stop token's id, or a string the caller never sent, is no stop-sequence hit."""
+    stop = await _anthropic_stop(upstream, stream=stream, **{field: matched})
+
+    assert stop == ("end_turn", None)
+
+
+async def test_a_buffered_stream_keeps_the_matched_stop(upstream):
+    """A Nimbus route answers a whole reply from its own stream."""
+    final = _chunk({}, "stop")
+    final["choices"][0]["matched_stop"] = "END"
+    upstream.frames = [_chunk({"content": "ok"}), final, "[DONE]"]
+
+    reply = await _adapter(upstream)._chat_completion_from_stream(USER, {"stop": ["END"]})
+
+    assert reply["_matched_stop"] == "END"

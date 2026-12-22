@@ -47,7 +47,7 @@ export function memberActions(member: OrganizationMember): {
   // member, an administrator of the platform too, which the role here does
   // not show. A removal stays the organization's to undo: an account it
   // removed can have become an administrator of the platform since.
-  if (member.protected ?? member.role === 'admin') {
+  if (member.protected) {
     return { limit: false, access: false, remove: false, restore: member.removed };
   }
   return {
@@ -169,8 +169,8 @@ function MemberProjects({
   const t = useT();
   const money = useMoney();
   const fmt = useFormatter();
-  const projects = detail.projects ?? [];
-  const keys = detail.keys ?? [];
+  const projects = detail.projects;
+  const keys = detail.keys;
   const thisMonth = (source: object) =>
     fill(t('organization.member.spent_this_month', '{amount} this month'), {
       amount: money.value(source, 'spent_month', { maximumFractionDigits: 2 }),
@@ -223,8 +223,8 @@ function MemberProjects({
  */
 function MemberModelsOff({ detail }: { detail: MemberDetail }) {
   const t = useT();
-  const platform = detail.platform_disabled_models ?? [];
-  const models = [...new Set([...(detail.disabled_models ?? []), ...platform])];
+  const platform = detail.platform_disabled_models;
+  const models = [...new Set([...detail.disabled_models, ...platform])];
   const title = t('organization.member.models_off', 'Disabled models');
   return (
     <section className={`${PANEL} p-4`} aria-label={title}>

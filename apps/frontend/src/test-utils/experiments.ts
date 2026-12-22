@@ -124,6 +124,9 @@ export function makeRoute(
     source: 'runtime',
     updated_at: null,
     updated_by: null,
+    batch_allowed: false,
+    batch_allowed_default: false,
+    batch_allowed_choice: null,
     ...overrides,
   };
 }

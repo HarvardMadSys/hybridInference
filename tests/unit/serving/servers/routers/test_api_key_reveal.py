@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.config.settings import get_settings
 from serving.servers.auth import encrypt_api_key
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import user_routes
 
@@ -74,7 +74,6 @@ def app(op_store, audit) -> FastAPI:
     app.include_router(user_routes.router)
     install_exception_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: None
     app.dependency_overrides[get_current_user] = lambda: {
         "user_id": "u-owner",
         "email": "owner@example.com",
@@ -104,7 +103,7 @@ async def test_the_listing_never_carries_a_full_key(app, monkeypatch):
     assert resp.status_code == 200
     keys = {item["key_prefix"]: item for item in resp.json()["keys"]}
     assert FULL_KEY not in resp.text
-    assert all(item["api_key"] is None for item in keys.values())
+    assert all("api_key" not in item for item in keys.values())
     assert {prefix: item["revealable"] for prefix, item in keys.items()} == {
         PREFIX: True,
         "hyi-revoked001": True,

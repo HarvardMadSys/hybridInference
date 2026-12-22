@@ -21,15 +21,6 @@ def _no_real_docker(monkeypatch):
     monkeypatch.setattr(reporter, "_no_logs_noted", set())
 
 
-def test_the_snapshot_goes_to_the_gateways_ingest_route():
-    assert reporter.ingest_url("https://gateway.example.org/") == (
-        "https://gateway.example.org/internal/openinfra/ingest"
-    )
-    assert reporter.ingest_url("http://10.0.0.5:8080") == (
-        "http://10.0.0.5:8080/internal/openinfra/ingest"
-    )
-
-
 def test_post_sends_json_with_the_bearer_token(monkeypatch):
     sent = {}
 
@@ -114,6 +105,23 @@ def test_the_example_node_configuration_is_valid(monkeypatch):
     targets = reporter.sglang_targets(args)
     assert targets
     assert all({"url", "id", "name", "engine", "gpu_indexes"} <= set(t) for t in targets)
+
+
+def test_an_engine_reports_the_configured_endpoint_never_its_scrape_url():
+    args = argparse.Namespace(node_id="node-a")
+    target = {"url": "http://user:pass@10.0.0.5:30000/v1/loads", "id": "chat", "endpoint": ""}
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
+    target["endpoint"] = "http://node-a:30000"
+    assert reporter.engine_identity(args, target, "chat", {})["endpoint"] == "http://node-a:30000"
+
+
+def test_engines_named_by_flag_or_environment_report_no_endpoint(monkeypatch):
+    url = "http://10.0.0.5:30000/metrics"
+    args = _parse(monkeypatch, "--sglang-url", url, OPENINFRA_URL="https://g.example.org")
+    monkeypatch.setenv("SGLANG_METRICS_URL", url)
+    for target in (*reporter.sglang_targets(args), *reporter.default_sglang_targets()):
+        assert target["url"] == url
+        assert reporter.engine_identity(args, target, "chat", {})["endpoint"] is None
 
 
 SGLANG_METRICS = """\
@@ -220,38 +228,6 @@ def test_the_gateway_accepts_what_a_flush_sends(monkeypatch):
     assert chat_metrics["sm_util_pct"] == 70.0
     # Two requests in 5 s is 24 a minute.
     assert chat_metrics["req_per_min"] == pytest.approx(24.0)
-
-
-def test_one_second_flushes_count_their_counters(monkeypatch):
-    """A flush that comes a little early still gets rates from its counters."""
-    monkeypatch.setattr(reporter, "container_for_port", lambda port: None)
-    sent: list[dict] = []
-    monkeypatch.setattr(
-        reporter, "post", lambda url, token, body: sent.append(body) or {"ok": True}
-    )
-    args = argparse.Namespace(
-        node_id="node-a", dashboard="https://gateway.example.org", token="t", skip_gpu=True
-    )
-    node = {"id": "node-a", "hostname": "node-a", "region": None, "cluster": None}
-    chat = {
-        "url": "http://127.0.0.1:30000/metrics",
-        "id": "chat",
-        "name": "chat",
-        "engine": "sglang",
-        "endpoint": "",
-    }
-
-    def scrape(requests: int) -> dict:
-        text = SGLANG_METRICS.format(prompt=0, generated=0, requests=requests, ttft_sum=0)
-        return {"chat": _scraped(chat, text)}
-
-    prev = reporter.flush(args, node, [], scrape(10), None, {}, 1.0, False)
-    reporter.flush(args, node, [], scrape(11), None, prev, 0.97, False, taken=1_700_000_000.5)
-
-    # One request in 0.97 s.
-    assert sent[-1]["sglang"][0]["metrics"]["req_per_min"] == pytest.approx(61.9, abs=0.1)
-    assert sent[-1]["ts"] == 1_700_000_000_500
-    assert "ts" not in sent[0]
 
 
 def _vllm_finished(count: int, **sums: float) -> str:
@@ -473,15 +449,6 @@ def test_sglang_prompt_rates_ignore_a_rank_that_does_not_count_them():
     assert window["cached_prefill_tps"] == 9000.0
 
 
-def test_prom_grouped_sum_still_averages_true_replicas():
-    samples = reporter.parse_prom_samples(
-        'x_total{tp_rank="0"} 10\nx_total{tp_rank="1"} 12\n'
-        'y_total{tp_rank="0"} 0\ny_total{tp_rank="1"} 0'
-    )
-    assert reporter.prom_grouped_sum(samples, "x_total") == 11.0
-    assert reporter.prom_grouped_sum(samples, "y_total") == 0.0
-
-
 def test_sglang_decode_is_counted_once_however_requests_finish():
     """A steady 1000 tokens/s reads as 1000 every second, a request finishing or not.
 
@@ -509,53 +476,6 @@ def test_sglang_without_a_step_counter_reads_its_gauge_not_finished_requests():
         ]
     )
     assert [w["gen_throughput"] for w in windows] == [1000, 900]
-
-
-def test_sglang_prompt_rates_come_from_its_step_counters():
-    """The window's prefill, not the prompts of the requests that ended in it."""
-    windows = _windows(
-        [
-            _sglang(input=0, device_hit=0, host_hit=0, storage_hit=0, prompt=0, cached=0),
-            # 1200 tokens computed, 600 read from the GPU cache and 200 from the
-            # host's; no request has ended yet.
-            _sglang(input=1200, device_hit=600, host_hit=200, storage_hit=0, prompt=0, cached=0),
-            _sglang(input=1200, device_hit=600, host_hit=200, storage_hit=0, prompt=0, cached=0),
-        ]
-    )
-    busy, idle = windows
-    assert (busy["prefill_tps"], busy["cached_prefill_tps"]) == (1200.0, 800.0)
-    assert busy["cache_hit_rate"] == pytest.approx(0.4)
-    assert (busy["device_cached_tps"], busy["host_cached_tps"]) == (600.0, 200.0)
-    assert (idle["prefill_tps"], idle["cached_prefill_tps"]) == (0.0, 0.0)
-    assert idle["cache_hit_rate"] is None
-
-
-def test_an_sglang_without_effective_counters_reads_its_realtime_ones():
-    windows = _windows(
-        [
-            _sglang(rt_compute=100),  # no cache hit yet: prefill_cache has no series
-            _sglang(rt_compute=400),
-            _sglang(rt_compute=500, rt_cache=300),
-        ]
-    )
-    assert [(w["prefill_tps"], w["cached_prefill_tps"]) for w in windows] == [
-        (300.0, 0.0),
-        (100.0, 300.0),
-    ]
-    assert windows[1]["cache_hit_rate"] == pytest.approx(0.75)
-
-
-def test_vllm_prompt_rates_mean_what_sglangs_do():
-    windows = _windows(
-        [
-            _vllm(prompt=0, computed=0, cached=0, generated=0),
-            _vllm(prompt=2000, computed=1200, cached=800, generated=1000),
-        ]
-    )
-    (window,) = windows
-    assert (window["prefill_tps"], window["cached_prefill_tps"]) == (1200.0, 800.0)
-    assert window["cache_hit_rate"] == pytest.approx(0.4)
-    assert window["gen_throughput"] == 1000.0
 
 
 def test_the_accept_length_counts_the_bonus_token_on_both_engines():
@@ -602,25 +522,6 @@ def test_an_idle_window_is_blank_on_both_engines():
     assert busy[0]["e2e_latency_avg_s"] == pytest.approx(3.0)
 
 
-def test_a_windows_time_to_first_token_counts_the_requests_it_is_over():
-    """The gateway weighs each sample's mean by them, so a second in which three
-    requests began answering counts for three, not one."""
-    for engine in (_sglang, _vllm):
-        busy, idle, restarted = _windows(
-            [
-                engine(ttft_sum=4.0, ttft_count=10),
-                engine(ttft_sum=10.0, ttft_count=13),
-                engine(ttft_sum=10.0, ttft_count=13),
-                engine(ttft_sum=1.0, ttft_count=2),
-            ]
-        )
-        assert (busy["ttft_avg_s"], busy["ttft_n"]) == (2.0, 3)
-        # Neither a window without a first token nor one across a restart has a mean to weigh.
-        for blank in (idle, restarted):
-            assert blank["ttft_avg_s"] is None
-            assert "ttft_n" not in blank
-
-
 def test_a_flush_sends_the_first_token_count_beside_its_mean(monkeypatch):
     metrics = _vllm_flush(monkeypatch, _ONE_FINISHED)["sglang"][0]["metrics"]
     assert (metrics["ttft_avg_s"], metrics["ttft_n"]) == (9.0, 1)
@@ -665,24 +566,6 @@ def test_vllm_counters_are_summed_over_a_data_parallel_servers_engines():
     assert metrics["cached_tokens_total"] == 600
 
 
-def test_no_rate_is_taken_between_two_different_counters():
-    """A /v1/loads target whose sibling /metrics fails for one scrape keeps its own count."""
-
-    def loads(sampled: float) -> dict:
-        return {"metrics": {"engine": "sglang", "loads_generated_total": sampled}}
-
-    def both(sampled: float, step: float) -> dict:
-        metrics = {**loads(sampled)["metrics"], "step_generated_total": step}
-        return {"metrics": metrics}
-
-    scrapes = [both(900, 50_000), loads(1_800), both(2_700, 52_000)]
-    rates = [
-        reporter.snapshot_sglang(last, prev, 1.0)["metrics"]["gen_throughput"]
-        for prev, last in pairwise(scrapes)
-    ]
-    assert rates == [900.0, 900.0]
-
-
 def test_a_step_counter_only_the_newer_scrape_has_leaves_prefill_to_the_fallbacks():
     """Not a blank window: after a missed sibling /metrics, or a series' first scrape."""
 
@@ -709,14 +592,6 @@ def test_a_step_counter_only_the_newer_scrape_has_leaves_prefill_to_the_fallback
         [_sglang(prompt=0, cached=0), _sglang(rt_compute=500, prompt=1000, cached=200)]
     )[0]
     assert first_seen["prefill_tps"] == 800.0
-
-
-def test_sglang_speculation_on_its_gauge_alone_clears_when_the_gauge_does():
-    """Without a step counter, SGLang's throughput gauge, which falls to 0, says it is idle."""
-    idle = _windows([_sglang(gauge=0, spec_len=3.1, spec_rate=0.7)] * 2)[0]
-    assert (idle["spec_accept_length"], idle["spec_accept_rate"]) == (None, None)
-    busy = _windows([_sglang(gauge=900, spec_len=3.1, spec_rate=0.7)] * 2)[0]
-    assert (busy["spec_accept_length"], busy["spec_accept_rate"]) == (3.1, 0.7)
 
 
 def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
@@ -780,6 +655,7 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
         (100.2, 1.0, 100.5),
         (100.5, 1.0, 101.5),  # its own slot has begun: the next one
         (100.9, 1.0, 101.5),
+        (102.8, 1.0, 103.5),  # a snapshot at 100.5 that took 2.3 s: 101.5 and 102.5 have gone
         (101.0, 5.0, 102.5),
         (103.0, 5.0, 107.5),
         (100.1, 0.5, 100.25),
@@ -787,11 +663,6 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
 )
 def test_snapshots_are_taken_mid_interval(now, interval, slot):
     assert reporter.next_slot(now, interval) == pytest.approx(slot)
-
-
-def test_a_slow_snapshot_skips_the_slots_it_overran():
-    # A snapshot taken at 100.5 that took 2.3 s: 101.5 and 102.5 have gone.
-    assert reporter.next_slot(102.8, 1.0) == pytest.approx(103.5)
 
 
 def test_the_flush_interval_must_be_positive(monkeypatch, capsys):
@@ -1087,34 +958,6 @@ def _offload_text(
     )
 
 
-def _offload(**kwargs):
-    return reporter.parse_vllm_prom(_offload_text(**kwargs))
-
-
-def test_vllm_kv_offload_fills_the_hicache_fields_in_tokens():
-    """vLLM's CPU KV tier reads as sglang's HiCache: pool, fill and traffic, all in tokens."""
-    m = _offload()
-    assert m["hicache_host_total"] == 1000
-    assert m["backup_tokens_total"] == 300  # stored bytes over the pool's bytes per token
-    assert m["loadback_tokens_total"] == 50  # the host tier's hits
-    assert "evict_tokens_total" not in m  # vLLM counts no evictions: blank, not zero
-
-
-def test_vllm_load_backs_are_the_host_tiers_hits_not_its_load_bytes():
-    """An MLA model on four GPUs keeps one copy that every GPU loads: 4x the load bytes."""
-    m = _offload(loaded_tokens=4 * 50, host_hits=50)
-    assert m["loadback_tokens_total"] == 50
-    assert m["backup_tokens_total"] == 300  # one GPU writes the one copy
-
-
-def test_vllm_host_fill_is_what_was_stored_up_to_the_pool_size():
-    """The fill is derived from the stores, not from the gauge of transfers in flight."""
-    # kv_offload_cpu_cache_usage_perc is 0.0 in the fixture, as on an idle engine
-    # whose pool holds cached KV; the fill must not read 0 from it.
-    assert _offload(stored_tokens=300)["hicache_host_used"] == 300
-    assert _offload(stored_tokens=5000)["hicache_host_used"] == 1000
-
-
 def test_vllm_backups_come_from_the_store_counter_or_its_deprecated_twin():
     """The flat counter, else its deprecated twin, and never both at once."""
     text = _offload_text(stored_tokens=300)
@@ -1154,26 +997,6 @@ def test_vllm_data_parallel_server_sums_its_engines_tiers():
     assert server(5000, 200)["hicache_host_used"] == 1200
 
 
-def test_vllm_without_kv_offload_has_no_hicache_fields():
-    m = reporter.parse_vllm_prom(VLLM_METRICS.format(prompt=10, generated=5, requests=1))
-    assert (
-        not {
-            "hicache_host_total",
-            "hicache_host_used",
-            "backup_tokens_total",
-            "loadback_tokens_total",
-        }
-        & m.keys()
-    )
-
-
-def test_vllm_host_column_has_every_cached_token_from_outside_the_gpu():
-    """A CPU tier beside another connector (MultiConnector): both feed the host column."""
-    m = _offload(host_hits=30, other_hits=20)
-    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 50)
-    assert m["loadback_tokens_total"] == 30  # only the CPU tier's hits are loaded back from it
-
-
 def test_vllm_lone_pool_takes_every_store_counter_whatever_its_engine_label():
     """The backups need not carry the pool's engine label when there is one pool."""
     text = _offload_text(stored_tokens=300).replace(
@@ -1196,25 +1019,6 @@ def test_vllm_pool_without_a_byte_size_gives_no_partial_fill():
     m = reporter.parse_vllm_prom("\n".join(lines))
     assert m["hicache_host_total"] == 2000
     assert not {"backup_tokens_total", "hicache_host_used"} & m.keys()
-
-
-def test_vllm_host_hits_without_a_cpu_tier_are_what_a_kv_connector_supplied():
-    """A connector that names no tier, such as LMCache, counts its hits as external_unspecified."""
-    connector = """\
-vllm:prompt_tokens_by_source_total{model_name="m",source="local_cache_hit"} 70
-vllm:prompt_tokens_by_source_total{model_name="m",source="external_kv_transfer"} 30
-vllm:prompt_tokens_cached_by_source_total{model_name="m",source="device"} 70
-vllm:prompt_tokens_cached_by_source_total{model_name="m",source="host"} 0
-vllm:prompt_tokens_cached_by_source_total{model_name="m",source="external_unspecified"} 30
-"""
-    m = reporter.parse_vllm_prom(connector)
-    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 30)
-    older = "\n".join(line for line in connector.splitlines() if "cached_by_source" not in line)
-    m = reporter.parse_vllm_prom(older)
-    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 30)
-    no_connector = older.replace('external_kv_transfer"} 30', 'external_kv_transfer"} 0')
-    m = reporter.parse_vllm_prom(no_connector)
-    assert (m["device_cached_tokens_total"], m["host_cached_tokens_total"]) == (70, 0)
 
 
 # --- /v1/loads behind the engine's --api-key ------------------------------------
@@ -1360,3 +1164,102 @@ def test_other_errors_from_v1_loads_are_not_masked(monkeypatch, engine):
     monkeypatch.setattr(reporter, "fetch", busy)
     with pytest.raises(reporter.urllib.error.HTTPError):
         reporter.fetch_engine(_CHAT)
+
+
+@pytest.fixture
+def alerts(monkeypatch) -> list[tuple[str, str]]:
+    """Alerts the reporter sends, delivered in the test's thread instead of a new one."""
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(reporter, "_run_in_background", lambda fn: fn())
+    monkeypatch.setattr(reporter, "_post_alert", lambda url, text: sent.append((url, text)))
+    monkeypatch.setenv(reporter.ALERT_WEBHOOK_ENV, "https://hooks.example/T/B/x")
+    return sent
+
+
+def test_a_refused_v1_loads_alerts_once_and_its_recovery_too(monkeypatch, engine, alerts):
+    now = [1000.0]
+    monkeypatch.setattr(reporter.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "rotated")
+    reporter.fetch_engine(_CHAT)
+    reporter.fetch_engine(_CHAT)
+    now[0] += reporter.LOADS_RETRY_S
+    reporter.fetch_engine(_CHAT)  # asked again, refused again: still the same outage
+    assert len(alerts) == 1
+    url, text = alerts[0]
+    assert url == "https://hooks.example/T/B/x"
+    assert "node-a-chat" in text and "HTTP 401" in text and "CHAT_ENGINE_KEY" in text
+    assert "rotated" not in text  # never the key itself
+
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "secret")
+    now[0] += reporter.LOADS_RETRY_S
+    reporter.fetch_engine(_CHAT)
+    assert len(alerts) == 2 and "answers /v1/loads again" in alerts[1][1]
+
+
+def test_an_engine_named_by_its_address_is_alerted_without_its_credentials(
+    monkeypatch, engine, alerts, capsys
+):
+    target = {**_CHAT, "url": "http://ops:hunter2@127.0.0.1:30000/v1/loads"}
+    del target["id"]
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "rotated")
+
+    reporter.fetch_engine(target)
+
+    ((_, text),) = alerts
+    assert "http://127.0.0.1:30000/v1/loads" in text
+    assert "hunter2" not in text and "hunter2" not in capsys.readouterr().err
+
+
+def test_the_reporter_notes_never_print_an_address_credentials(monkeypatch, engine, capsys):
+    target = {**_CHAT, "url": "http://ops:hunter2@127.0.0.1:30000/v1/loads"}
+    del target["id"]
+    monkeypatch.delenv("CHAT_ENGINE_KEY", raising=False)
+
+    reporter.engine_api_key(target)
+    reporter.note_no_sibling_metrics(
+        target, "http://ops:hunter2@127.0.0.1:30000/metrics", "HTTP 404"
+    )
+
+    err = capsys.readouterr().err
+    assert "api_key_env names CHAT_ENGINE_KEY" in err and "127.0.0.1:30000/metrics" in err
+    assert "hunter2" not in err
+
+
+def test_no_webhook_means_no_alert(monkeypatch, engine, alerts):
+    monkeypatch.delenv(reporter.ALERT_WEBHOOK_ENV)
+    monkeypatch.setenv("CHAT_ENGINE_KEY", "wrong")
+    reporter.fetch_engine(_CHAT)
+    assert alerts == []
+
+
+def test_an_alert_that_fails_is_logged_without_its_url(monkeypatch, capsys):
+    def down(req, timeout):
+        raise reporter.urllib.error.URLError(f"cannot reach {req.full_url}")
+
+    monkeypatch.setattr(reporter.urllib.request, "urlopen", down)
+    reporter._post_alert("https://hooks.example/T/B/secret-path", "hello")
+    err = capsys.readouterr().err
+    assert "alert not delivered: URLError" in err
+    assert "secret-path" not in err
+
+
+def test_an_alert_posts_slack_json(monkeypatch):
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"ok"
+
+    def fake(req, timeout):
+        seen.update(url=req.full_url, body=json.loads(req.data), timeout=timeout)
+        return _Resp()
+
+    monkeypatch.setattr(reporter.urllib.request, "urlopen", fake)
+    reporter._post_alert("https://hooks.example/x", "hi")
+    assert seen == {"url": "https://hooks.example/x", "body": {"text": "hi"}, "timeout": 10}

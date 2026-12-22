@@ -9,18 +9,58 @@ from typing import Any
 
 import aiohttp
 
+from serving.stream import new_completion_id
+from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
 
 from .base import BaseAdapter, UsageInfo
+from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
     UpstreamStreamError,
-    _key_pool_provider_label,
     _stream_error_message,
     _stream_error_status,
     completion_timeout_s,
 )
-from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
+
+
+def _usage_so_far(
+    *,
+    prompt_tokens: Any,
+    completion_tokens: Any,
+    total_tokens: Any,
+    reasoning_tokens: Any,
+    cached_tokens: Any,
+) -> dict[str, int] | None:
+    """A stream's usage metadata so far, OpenAI-shaped; None before it counts the prompt.
+
+    Only the counts the upstream reported, never raising on a malformed one.
+    ``thoughtsTokenCount`` is ``reasoning_tokens``, apart from the answer's
+    ``candidatesTokenCount``: billing adds the two unless the total says the
+    completion already includes it (``storage.utils.billable_output_tokens``).
+    """
+    prompt = optional_token_count(prompt_tokens)
+    if not prompt:
+        return None
+    usage = {
+        "prompt_tokens": prompt,
+        "completion_tokens": optional_token_count(completion_tokens) or 0,
+    }
+    for key, value in (
+        ("total_tokens", total_tokens),
+        ("reasoning_tokens", reasoning_tokens),
+        ("cache_read_tokens", cached_tokens),
+    ):
+        count = optional_token_count(value)
+        if count is not None and (count or key != "total_tokens"):
+            usage[key] = count
+    return usage
 
 
 class GeminiAdapter(BaseAdapter):
@@ -333,23 +373,6 @@ class GeminiAdapter(BaseAdapter):
 
         return {"toolConfig": cfg} if cfg else {}
 
-    async def _acquire_upstream_slot(self) -> UpstreamSlot:
-        """Take an outbound concurrency slot for this endpoint's provider account.
-
-        Single-key adapter (the key rides in a request header), so the bucket —
-        keyed on (provider label, key) — is fixed for the route. Raises
-        ``UpstreamSaturated`` when the account's allowance is already full,
-        which the router turns into a fallback to another endpoint. The
-        streaming path holds the slot for the whole body iteration, not just the
-        response open: concurrency means generations in flight.
-        """
-        return await acquire_upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
-
     def _auth_headers(self) -> dict[str, str]:
         """Return the header carrying the API key.
 
@@ -359,14 +382,13 @@ class GeminiAdapter(BaseAdapter):
         """
         return {"x-goog-api-key": self.config.api_key} if self.config.api_key else {}
 
+    async def _acquire_upstream_slot(self) -> UpstreamSlot:
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
+
     def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
         """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
-        return upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
         """Execute non-streaming chat completion with thinking and cache token extraction."""
@@ -515,6 +537,8 @@ class GeminiAdapter(BaseAdapter):
         self, messages: list[dict[str, Any]], **params
     ) -> AsyncGenerator[str, None]:
         """Execute streaming chat completion with thinking and cache token extraction."""
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
         request_body = self._convert_messages_to_gemini(messages)
 
         generation_config = self._apply_generation_config(params)
@@ -595,6 +619,39 @@ class GeminiAdapter(BaseAdapter):
                     ):
                         saw_end = True
 
+                    # Every frame's usage metadata counts everything so far,
+                    # the thinking the answer never shows included. Read before
+                    # the frame's output is yielded, and reported then, so a
+                    # stream the client leaves after this frame is billed these
+                    # counts (dispatch_watch.report_usage); the final usage
+                    # chunk below carries the last of them.
+                    if "usageMetadata" in data:
+                        usage_meta = data["usageMetadata"]
+                        prompt_tokens = usage_meta.get("promptTokenCount", prompt_tokens)
+                        reasoning_tokens = usage_meta.get("thoughtsTokenCount", reasoning_tokens)
+                        reasoning_reported = (
+                            reasoning_reported or "thoughtsTokenCount" in usage_meta
+                        )
+                        cached_tokens = usage_meta.get("cachedContentTokenCount", cached_tokens)
+                        cache_read_reported = (
+                            cache_read_reported or "cachedContentTokenCount" in usage_meta
+                        )
+                        completion_tokens_upstream = usage_meta.get(
+                            "candidatesTokenCount", completion_tokens_upstream
+                        )
+                        total_tokens_upstream = usage_meta.get(
+                            "totalTokenCount", total_tokens_upstream
+                        )
+                        usage_so_far = _usage_so_far(
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens_upstream,
+                            total_tokens=total_tokens_upstream,
+                            reasoning_tokens=reasoning_tokens if reasoning_reported else None,
+                            cached_tokens=cached_tokens if cache_read_reported else None,
+                        )
+                        if usage_so_far is not None:
+                            report_usage(usage_so_far)
+
                     emitted_any = False
                     # Reset per-frame: not every frame carries a candidate (blocked
                     # prompts, usage-only, or in-band error frames), and a stale value
@@ -620,7 +677,9 @@ class GeminiAdapter(BaseAdapter):
                             if "text" in part:
                                 text = part["text"]
                                 total_content += text
-                                yield self.format_stream_chunk(text, self.config.id)
+                                yield self.format_stream_chunk(
+                                    text, self.config.id, completion_id=completion_id
+                                )
                                 emitted_any = True
                             elif "functionCall" in part:
                                 # Mark that we detected a function call
@@ -676,7 +735,9 @@ class GeminiAdapter(BaseAdapter):
                             if isinstance(data.get(key), str) and data[key]:
                                 t = data[key]
                                 total_content += t
-                                yield self.format_stream_chunk(t, self.config.id)
+                                yield self.format_stream_chunk(
+                                    t, self.config.id, completion_id=completion_id
+                                )
                                 emitted_any = True
                                 break
 
@@ -685,27 +746,10 @@ class GeminiAdapter(BaseAdapter):
                     # emit at least one chunk to signal the response has started/completed
                     if not emitted_any and candidate and candidate.get("finishReason"):
                         # Emit an empty content delta to satisfy client expectations
-                        yield self.format_stream_chunk("", self.config.id)
+                        yield self.format_stream_chunk(
+                            "", self.config.id, completion_id=completion_id
+                        )
                         emitted_any = True
-
-                    # Extract all usage metadata from each chunk
-                    if "usageMetadata" in data:
-                        usage_meta = data["usageMetadata"]
-                        prompt_tokens = usage_meta.get("promptTokenCount", prompt_tokens)
-                        reasoning_tokens = usage_meta.get("thoughtsTokenCount", reasoning_tokens)
-                        reasoning_reported = (
-                            reasoning_reported or "thoughtsTokenCount" in usage_meta
-                        )
-                        cached_tokens = usage_meta.get("cachedContentTokenCount", cached_tokens)
-                        cache_read_reported = (
-                            cache_read_reported or "cachedContentTokenCount" in usage_meta
-                        )
-                        completion_tokens_upstream = usage_meta.get(
-                            "candidatesTokenCount", completion_tokens_upstream
-                        )
-                        total_tokens_upstream = usage_meta.get(
-                            "totalTokenCount", total_tokens_upstream
-                        )
 
                 except json.JSONDecodeError:
                     continue

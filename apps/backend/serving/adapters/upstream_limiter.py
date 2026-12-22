@@ -112,7 +112,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -120,6 +120,7 @@ import aiohttp
 from serving.adapters.base import (
     DeploymentType,
     ExplicitDeploymentType,
+    key_pool_provider_label,
     validate_deployment_type,
 )
 from serving.adapters.dispatch_watch import report_queued, report_sent
@@ -129,6 +130,7 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
 
@@ -163,23 +165,10 @@ class UpstreamQueueWaitExpired(UpstreamSaturated):
 
 
 class EngineDeclined(UpstreamSaturated):
-    """The admission process beside a self-hosted engine declined the request.
+    """Nimbus declined the lease before the gateway sent anything to the engine.
 
-    Raised by the OpenAI-compatible adapter for a route that declares such a
-    process (``ModelConfig.admission``) when it answers with its decline
-    instead of a response: it judged that the engine cannot serve the request
-    in time, and sent the engine nothing. The sibling of
-    :class:`UpstreamQueueWaitExpired`, with the engine's line kept by that
-    process instead of by this gateway, and a subclass for the same reason:
-    the request reached no engine, so every ``UpstreamSaturated`` reader (the
-    breaker exemption, the attempt telemetry) must treat it that way. It is
-    raised once the route has answered, never by
-    :meth:`UpstreamConcurrencyLimiter.acquire`, so it does not pass through
-    the adapter's rotation to another key.
-
-    Like its base it carries no ``status`` / ``status_code`` / ``code``: the
-    409 the process answered with is its own protocol, not a verdict on the
-    request, and a caller that surfaces this error chooses the status.
+    Handle this as saturation for breaker and attempt accounting. A decline
+    bypasses API key rotation and carries no HTTP status of its own.
 
     Attributes:
         decision: The process's reason, such as ``declined_at_cutoff``.
@@ -1190,3 +1179,23 @@ async def upstream_slot(
         # Idempotent; only reached without a release if the block exited in a
         # way neither branch above saw.
         slot.release()
+
+
+async def acquire_single_key_slot(config: Any) -> UpstreamSlot:
+    """Take an outbound concurrency slot for a single-key adapter config."""
+    return await acquire_upstream_slot(
+        key_pool_provider_label(config),
+        config.api_key,
+        base_url=config.base_url,
+        deployment_type=config.deployment_type,
+    )
+
+
+def single_key_upstream_slot(config: Any) -> AbstractAsyncContextManager[UpstreamSlot]:
+    """Return an ``async with`` guard holding an outbound slot for a single-key config."""
+    return upstream_slot(
+        key_pool_provider_label(config),
+        config.api_key,
+        base_url=config.base_url,
+        deployment_type=config.deployment_type,
+    )

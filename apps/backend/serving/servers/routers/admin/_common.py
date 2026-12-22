@@ -9,11 +9,41 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from routing.endpoints import endpoint_id_for_adapter
 from serving.schemas_admin import AdminHistogramBucket
+
+if TYPE_CHECKING:
+    import asyncpg
+
+    from serving.storage.base import OperationalStore
+
+
+# Nimbus and RouteWise use the same lookback windows and bucket widths, in seconds.
+DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
+    "24h": (86_400, 3_600),
+    "7d": (604_800, 21_600),
+    "30d": (2_592_000, 86_400),
+}
+
+
+def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
+    """Enforce the admin analytics routes' existing missing-database response."""
+    if pool is None:
+        raise HTTPException(500, "Database not configured")
+    return pool
+
+
+def require_audited_pool(
+    pool: asyncpg.Pool | None, op_store: OperationalStore | None
+) -> asyncpg.Pool:
+    """Require the audit writer before an analytics route accesses the data."""
+    if op_store is None:
+        raise HTTPException(500, "Database not configured")
+    return require_db_pool(pool)
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -203,17 +233,10 @@ REQUEST_OUTCOME_FILTERS: dict[str, str] = {
 }
 
 
-def resolve_request_outcome_filter(
-    outcome: str | None,
-    *,
-    errors_only: bool = False,
-) -> str:
+def resolve_request_outcome_filter(outcome: str | None) -> str:
     """Return the SQL predicate for a Recent Requests ``outcome`` filter.
 
-    Returns an empty string when no outcome predicate applies. ``outcome`` wins
-    over the older boolean ``errors_only``, which stays supported so existing
-    callers (and bookmarked admin URLs) keep working: it is exactly
-    ``outcome="errors"``.
+    Returns an empty string when no outcome predicate applies.
 
     Unlike the ``request_type`` filter, an unrecognized value is rejected rather
     than ignored. Silently dropping a mistyped outcome would answer "show me the
@@ -221,7 +244,7 @@ def resolve_request_outcome_filter(
     page has no way to tell it apart from a window with no disconnects in it.
     """
     if outcome is None or outcome == "":
-        return REQUEST_OUTCOME_FILTERS["errors"] if errors_only else ""
+        return ""
     try:
         return REQUEST_OUTCOME_FILTERS[outcome]
     except KeyError:
@@ -277,3 +300,21 @@ def request_source_is_batch(source: str | None) -> bool | None:
     if not predicate:
         return None
     return predicate == REQUEST_SOURCE_FILTERS["batch"]
+
+
+def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
+    """Return ``(adapter, weight, endpoint_id)`` tuples for *route* before runtime filters."""
+    raw_adapters = getattr(route, "raw_adapters", None)
+    if raw_adapters:
+        return list(raw_adapters)
+    return [
+        (adapter, float(weight), endpoint_id_for_adapter(adapter))
+        for adapter, weight in route.adapters
+    ]
+
+
+def nimbus_engine(adapter: Any) -> dict | None:
+    """Return the runtime binding for an adapter owned by the Nimbus model editor."""
+    metadata = getattr(adapter.config, "route_metadata", None) or {}
+    engine = metadata.get("nimbus_engine")
+    return engine if isinstance(engine, dict) else None

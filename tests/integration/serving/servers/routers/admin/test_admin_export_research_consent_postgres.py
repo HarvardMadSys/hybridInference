@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -69,14 +68,16 @@ async def _records(pool, *, research_consent: bool) -> list[dict]:
     filters = export.ExportFilters(
         start_time=DAY[0], end_time=DAY[1], research_consent=research_consent
     )
-    db_logger = SimpleNamespace(pool=pool, log_admin_action=AsyncMock())
+    store = AsyncMock()
     response = await export._export_response(
         Request({"type": "http", "method": "GET", "path": "/admin/export/requests"}),
         filters,
         actor=ADMIN_ACTOR,
-        db_logger=db_logger,
+        pool=pool,
+        op_store=store,
         via="direct",
     )
+    store.log_admin_action.assert_awaited_once()
     body = "".join([chunk async for chunk in response.body_iterator])
     return [json.loads(line) for line in body.splitlines() if line]
 

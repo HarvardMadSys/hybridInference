@@ -9,12 +9,20 @@ untouched.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 import pytest
 import pytest_asyncio
 
+from serving.adapters import OpenAICompatAdapter
+from serving.adapters.dispatch_watch import report_sent
+from serving.stream import done_sentinel
+from tests.fixtures.completions import _wait_for_db_log_kwargs
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 REASONING_MODEL = "test-reasoner"
+REASONING_ALIAS = "test-reasoner-latest"
 FAST_MODEL = "qwen3.6-35b"
 
 # A user turn carrying Claude Code's tool-permission/safety-classifier signature.
@@ -40,14 +48,13 @@ def _enable_reroute(monkeypatch, enabled: bool = True):
 
 
 @pytest_asyncio.fixture
-async def reroute_client(mock_db_logger, mock_operational_store, mock_log_store):
+async def reroute_client(mock_db_pools, mock_operational_store, mock_log_store):
     """Anthropic test client whose router has a reasoning model + a fast reroute target."""
     from contextlib import asynccontextmanager
 
     from fastapi import FastAPI, Header, HTTPException
 
     from routing.routers import FixedRouter
-    from serving.adapters import OpenAICompatAdapter
     from serving.adapters.base import ModelConfig
     from serving.servers.auth import verify_api_key
     from serving.servers.concurrency import enforce_user_concurrency
@@ -76,12 +83,16 @@ async def reroute_client(mock_db_logger, mock_operational_store, mock_log_store)
     )
 
     re = FixedRouter()
-    re.register_route(REASONING_MODEL, [(OpenAICompatAdapter(reasoner_cfg), 1.0)])
+    re.register_route(
+        REASONING_MODEL,
+        [(OpenAICompatAdapter(reasoner_cfg), 1.0)],
+        aliases=[REASONING_ALIAS],
+    )
     re.register_route(FAST_MODEL, [(OpenAICompatAdapter(fast_cfg), 1.0)])
 
     services = AppServices(
         router=re,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,
@@ -168,17 +179,96 @@ async def test_small_budget_reasoning_call_is_rerouted(reroute_client, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_large_budget_reasoning_call_passes_through(reroute_client, monkeypatch):
-    captured = _patch_upstream(monkeypatch)
+@pytest.mark.parametrize("asked", [REASONING_MODEL, REASONING_ALIAS])
+async def test_a_rerouted_call_logs_what_was_asked_for_beside_what_served_it(
+    reroute_client, mock_log_store, monkeypatch, asked
+):
+    _patch_upstream(monkeypatch)
     _enable_reroute(monkeypatch)
+    body = {"model": asked, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert r.status_code == 200
+
+    row = await _wait_for_db_log_kwargs(mock_log_store)
+    assert row is not None
+    assert row["served_model_id"] == FAST_MODEL
+    assert row["provider"] == "sglang"
+    # The row is billed under the model that served it; the metadata keeps the
+    # name the client sent (docs/developer/architecture.md, Storage).
+    assert row["model_id"] == FAST_MODEL
+    assert row["metadata"]["alias_input"] == asked
+    assert row["metadata"]["reroute"]["from"] == asked
+    assert row["metadata"]["reroute"]["to"] == FAST_MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize(
+    "ends",
+    [None, RuntimeError("down"), asyncio.CancelledError()],
+    ids=["served", "failed", "cancelled"],
+)
+async def test_a_catalog_alias_logs_the_model_behind_it(
+    reroute_client, mock_log_store, monkeypatch, stream, ends
+):
+    """On every way a request can end, since each writes its row in its own place."""
+
+    async def chat_completion(self, messages, **params):
+        report_sent()
+        if ends is not None:
+            raise ends
+        return self.format_response(content="ok", model=self.config.id)
+
+    async def stream_chat_completion(self, messages, **params):
+        report_sent()
+        yield self.format_stream_chunk(model=self.config.id, content="ok")
+        if ends is not None:
+            raise ends
+        yield done_sentinel()
+
+    monkeypatch.setattr(OpenAICompatAdapter, "chat_completion", chat_completion)
+    monkeypatch.setattr(OpenAICompatAdapter, "stream_chat_completion", stream_chat_completion)
     body = {
-        "model": REASONING_MODEL,
+        "model": REASONING_ALIAS,
         "max_tokens": 4000,
         "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    }
+    # A cancellation comes out of the in-process transport.
+    with contextlib.suppress(Exception, asyncio.CancelledError):
+        await reroute_client.post("/v1/messages", json=body, headers=_auth())
+
+    row = await _wait_for_db_log_kwargs(mock_log_store)
+    assert row is not None
+    assert (row["status_code"] == 502) == isinstance(ends, RuntimeError)
+    assert (row["model_id"], row["served_model_id"]) == (REASONING_ALIAS, REASONING_MODEL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_tokens", "content", "enabled"),
+    [
+        # The reasoner handles its own large-budget request.
+        pytest.param(4000, "hi", True, id="large-budget"),
+        # A tool-permission/safety verdict must be adjudicated by the caller's
+        # chosen model.
+        pytest.param(64, SAFETY_PREAMBLE, True, id="tool-safety-check"),
+        # With the admin toggle off, even an eligible call is not rerouted.
+        pytest.param(64, "hi", False, id="toggle-off"),
+    ],
+)
+async def test_a_reasoning_call_stays_on_the_reasoner(
+    reroute_client, monkeypatch, max_tokens, content, enabled
+):
+    captured = _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch, enabled=enabled)
+    body = {
+        "model": REASONING_MODEL,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": content}],
     }
     r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # No reroute: the reasoner handles its own large-budget request.
     assert captured["json"]["model"] == REASONING_MODEL
     assert "example-reasoner.test" in captured["url"]
 
@@ -201,38 +291,6 @@ async def test_small_budget_non_reasoning_call_passes_through(reroute_client, mo
 
 
 @pytest.mark.asyncio
-async def test_tool_safety_check_is_never_rerouted(reroute_client, monkeypatch):
-    """A small-budget reasoning call that IS a tool-permission/safety check stays put."""
-    captured = _patch_upstream(monkeypatch)
-    _enable_reroute(monkeypatch)
-    body = {
-        "model": REASONING_MODEL,
-        "max_tokens": 64,
-        "messages": [{"role": "user", "content": SAFETY_PREAMBLE}],
-    }
-    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    # The safety verdict must be adjudicated by the caller's chosen model.
-    assert captured["json"]["model"] == REASONING_MODEL
-    assert "example-reasoner.test" in captured["url"]
-
-
-@pytest.mark.asyncio
-async def test_disabled_toggle_skips_reroute(reroute_client, monkeypatch):
-    """With the admin toggle off, even an eligible call is not rerouted."""
-    captured = _patch_upstream(monkeypatch)
-    _enable_reroute(monkeypatch, enabled=False)
-    body = {
-        "model": REASONING_MODEL,
-        "max_tokens": 64,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    assert captured["json"]["model"] == REASONING_MODEL
-
-
-@pytest.mark.asyncio
 async def test_the_reroute_target_holds_the_prompt_to_its_offload_routes_max_input(monkeypatch):
     """The reroute resolves another model for the same prompt, so its offload rules apply.
 
@@ -243,7 +301,6 @@ async def test_the_reroute_target_holds_the_prompt_to_its_offload_routes_max_inp
     from routing.endpoints import endpoint_id_for_adapter
     from routing.offload import OffloadPolicy
     from routing.routers import FixedRouter
-    from serving.adapters import OpenAICompatAdapter
     from serving.adapters.base import ModelConfig
     from serving.servers.routers import anthropic_messages
 

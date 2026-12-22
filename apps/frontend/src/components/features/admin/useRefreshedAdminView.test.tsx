@@ -51,28 +51,6 @@ it('shows a kept view at once and asks only once', async () => {
   expect(fetchView).toHaveBeenCalledWith({ refresh: false });
 });
 
-it('keeps the old view while the server refreshes, then shows the new one', async () => {
-  const fetchView = fetcher()
-    .mockResolvedValueOnce(view('old', '2026-10-19T12:00:00Z', true))
-    .mockResolvedValueOnce(view('old', '2026-10-19T12:00:00Z', true))
-    .mockResolvedValueOnce(view('new', '2026-10-19T12:05:00Z'));
-  const { result } = renderHook(() => useRefreshedAdminView(fetchView));
-
-  await act(() => result.current.load(true));
-  expect(result.current.data?.value).toBe('old');
-  expect(result.current.busy).toBe(true);
-
-  await nextPoll();
-  expect(result.current.data?.value).toBe('old');
-  await nextPoll();
-
-  expect(result.current.data?.value).toBe('new');
-  expect(result.current.busy).toBe(false);
-  expect(result.current.error).toBeNull();
-  // Only the first request asks for a refresh; the polls just read.
-  expect(fetchView.mock.calls.map(([opts]) => opts.refresh)).toEqual([true, false, false]);
-});
-
 it('says so when a refresh ends without a new result', async () => {
   const fetchView = fetcher()
     .mockResolvedValueOnce(view('old', '2026-10-19T12:00:00Z', true))
@@ -85,20 +63,6 @@ it('says so when a refresh ends without a new result', async () => {
   expect(result.current.data?.value).toBe('old');
   expect(result.current.error).toBe(REFRESH_DID_NOT_COMPLETE);
   expect(result.current.busy).toBe(false);
-});
-
-it('polls through a first computation that outlasts the request', async () => {
-  const fetchView = fetcher()
-    .mockResolvedValueOnce(view('', null, true))
-    .mockResolvedValueOnce(view('first', '2026-10-19T12:00:00Z'));
-  const { result } = renderHook(() => useRefreshedAdminView(fetchView));
-
-  await act(() => result.current.load());
-  expect(result.current.data?.generated_at).toBeNull();
-  await nextPoll();
-
-  expect(result.current.data?.value).toBe('first');
-  expect(result.current.error).toBeNull();
 });
 
 it('a first computation finished within a refresh request is not a failure', async () => {

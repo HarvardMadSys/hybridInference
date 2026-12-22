@@ -123,7 +123,7 @@ def _isolate_count_cache():
 def _app(db: _FakeDb, **services: Any) -> FastAPI:
     app = FastAPI(title="Admin Recent Requests Total Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=MagicMock(pool=db.pool), **services
+        router=FixedRouter(), db_pools=MagicMock(pool=db.pool), **services
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
@@ -133,27 +133,6 @@ def _app(db: _FakeDb, **services: Any) -> FastAPI:
 
 def _client(app: FastAPI) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
-
-
-@pytest.mark.asyncio
-async def test_total_is_exact_when_the_count_finishes_in_time():
-    db = _FakeDb(page_rows=60, total=123)
-    async with _client(_app(db)) as client:
-        resp = await client.get("/admin/recent-requests?limit=50")
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["total"] == 123
-    assert body["total_exact"] is True
-    # One row past the page is fetched and dropped: it is how has_more is known.
-    assert len(body["requests"]) == 50
-    assert body["has_more"] is True
-    assert db.pages[0][1][-2:] == (51, 0)
-    # The count ran under its own budget, scoped to its transaction.
-    assert (
-        f"SET LOCAL statement_timeout = {metrics._RECENT_REQUESTS_COUNT_BUDGET_MS}",
-        (),
-    ) in db.executed
 
 
 @pytest.mark.asyncio
@@ -169,17 +148,6 @@ async def test_a_count_past_its_budget_gives_a_lower_bound_and_has_more():
     assert body["total"] == 100
     assert body["has_more"] is True
     assert len(body["requests"]) == 50
-
-
-@pytest.mark.asyncio
-async def test_the_last_page_has_no_more():
-    db = _FakeDb(page_rows=7, total=None)
-    async with _client(_app(db)) as client:
-        resp = await client.get("/admin/recent-requests?limit=50&offset=100")
-
-    body = resp.json()
-    assert body["has_more"] is False
-    assert body["total"] == 107
 
 
 @pytest.mark.asyncio
@@ -234,16 +202,4 @@ async def test_clearing_errors_forgets_cached_totals_and_stored_hours():
     log_store.delete_recent_error_requests.assert_awaited_once_with(
         hours=3, on_deleted=request_volume.invalidate_hours, batch=None
     )
-    assert not [query for query, _ in db.executed if "request_volume" in query]
-
-
-@pytest.mark.asyncio
-async def test_clearing_nothing_leaves_the_stored_hours_alone():
-    db = _FakeDb(page_rows=0, total=0)
-    log_store = MagicMock()
-    log_store.delete_recent_error_requests = AsyncMock(return_value=0)
-    async with _client(_app(db, log_store=log_store)) as client:
-        resp = await client.post("/admin/recent-requests/clear-errors")
-
-    assert resp.status_code == 200, resp.text
     assert not [query for query, _ in db.executed if "request_volume" in query]

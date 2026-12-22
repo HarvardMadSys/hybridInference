@@ -31,6 +31,7 @@ from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import anthropic_messages, completions, models
 from serving.storage.base import OperationalStore
 from tests.fixtures.completions import DummyAdapter, _mk_cfg
+from tests.fixtures.on_behalf import on_behalf_request
 
 AGENT = "agent.example.org"
 RESERVED = "reserved-model"
@@ -61,13 +62,13 @@ def _key_ctx(application: str | None) -> dict:
     return ctx
 
 
-def _app(router_cls, user_ctx: dict | None, mock_db_logger) -> FastAPI:
+def _app(router_cls, user_ctx: dict | None, mock_db_pools) -> FastAPI:
     router_exec = FixedRouter()
     for model in (RESERVED, OPEN):
         router_exec.register_route(model, [(DummyAdapter(_mk_cfg(model)), 1.0)])
 
     app = FastAPI()
-    app.state.services = AppServices(router=router_exec, db_logger=mock_db_logger)
+    app.state.services = AppServices(router=router_exec, db_pools=mock_db_pools)
     install_error_handlers(app)
     app.dependency_overrides[verify_api_key] = lambda: user_ctx
     app.dependency_overrides[optional_verify_api_key] = lambda: user_ctx
@@ -106,8 +107,8 @@ _SURFACES = (
 
 
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_the_applications_key_can_call_the_model(module, path, body, mock_db_logger):
-    app = _app(module, _key_ctx(AGENT), mock_db_logger)
+async def test_the_applications_key_can_call_the_model(module, path, body, mock_db_pools):
+    app = _app(module, _key_ctx(AGENT), mock_db_pools)
 
     for model in (RESERVED, OPEN):
         assert (await _post(app, path, body(model))).status_code != status.HTTP_404_NOT_FOUND
@@ -116,9 +117,9 @@ async def test_the_applications_key_can_call_the_model(module, path, body, mock_
 @pytest.mark.parametrize("application", [None, "other.example.org"])
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_any_other_key_is_told_the_model_does_not_exist(
-    module, path, body, application, mock_db_logger
+    module, path, body, application, mock_db_pools
 ):
-    app = _app(module, _key_ctx(application), mock_db_logger)
+    app = _app(module, _key_ctx(application), mock_db_pools)
 
     refused = await _post(app, path, body(RESERVED))
     unknown = await _post(app, path, body("no-such-model"))
@@ -132,10 +133,10 @@ async def test_any_other_key_is_told_the_model_does_not_exist(
     assert (await _post(app, path, body(OPEN))).status_code != status.HTTP_404_NOT_FOUND
 
 
-async def test_the_model_listing_shows_the_model_to_the_applications_key_only(mock_db_logger):
-    assert await _listed(_app(models, _key_ctx(AGENT), mock_db_logger)) == [RESERVED, OPEN]
+async def test_the_model_listing_shows_the_model_to_the_applications_key_only(mock_db_pools):
+    assert await _listed(_app(models, _key_ctx(AGENT), mock_db_pools)) == [RESERVED, OPEN]
     for user_ctx in (_key_ctx(None), _key_ctx("other.example.org"), None):
-        assert await _listed(_app(models, user_ctx, mock_db_logger)) == [OPEN]
+        assert await _listed(_app(models, user_ctx, mock_db_pools)) == [OPEN]
 
 
 # --- where the application comes from ------------------------------------------
@@ -175,6 +176,8 @@ def _store(row: dict) -> MagicMock:
     store.get_user_cost_today = AsyncMock(return_value=0.0)
     store.get_key_spend = AsyncMock(return_value=(0.0, 0.0))
     store.update_key_last_used = AsyncMock()
+    # An account no live key answers for records no quota and holds no key rows.
+    store.get_account_quota = AsyncMock(return_value=None)
     return store
 
 
@@ -185,8 +188,17 @@ def _request(secret: str | None) -> MagicMock:
 
 
 async def _verify(store, *, secret: str | None = SECRET, x_on_behalf_of: str | None = None) -> dict:
+    # A request made on someone's behalf is the docs assistant's, with the
+    # gateway's own assertion for it (tests/fixtures/on_behalf.py).
+    request = (
+        _request(secret)
+        if x_on_behalf_of is None
+        else on_behalf_request(
+            x_on_behalf_of, headers={} if secret is None else {SECRET_HEADER: secret}
+        )
+    )
     return await verify_api_key(
-        request=_request(secret),
+        request=request,
         authorization=f"Bearer {KEY}",
         x_api_key=None,
         x_on_behalf_of=x_on_behalf_of,
@@ -254,7 +266,7 @@ async def test_a_request_on_behalf_of_someone_else_names_no_application(monkeypa
 
 
 async def test_an_internal_model_reserved_for_the_application_serves_its_free_users(
-    mock_db_logger,
+    mock_db_pools,
 ):
     """Kept for internal accounts everywhere else; offered to every user of the application."""
     router_exec = FixedRouter()
@@ -265,7 +277,7 @@ async def test_an_internal_model_reserved_for_the_application_serves_its_free_us
 
     def app_for(user_ctx):
         app = FastAPI()
-        app.state.services = AppServices(router=router_exec, db_logger=mock_db_logger)
+        app.state.services = AppServices(router=router_exec, db_pools=mock_db_pools)
         install_error_handlers(app)
         app.dependency_overrides[verify_api_key] = lambda: user_ctx
         app.dependency_overrides[optional_verify_api_key] = lambda: user_ctx

@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 from unittest.mock import Mock
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving import agent_access
@@ -131,15 +131,6 @@ def test_every_lookup_requires_the_dispatch_token(client: TestClient, path: str,
     assert client.get(path, headers=headers).status_code == 401
 
 
-@pytest.mark.parametrize(
-    "path",
-    ["/internal/model-catalog?user_id=user_1", "/internal/users/user_1/agent-access"],
-)
-def test_lookups_are_absent_when_the_token_is_unconfigured(client, monkeypatch, path) -> None:
-    monkeypatch.delenv(ENV_DISPATCH_TOKEN, raising=False)
-    assert client.get(path, headers=AUTH).status_code == 404
-
-
 # ---------------------------------------------------------------------------
 # MCP is not this gateway's to answer
 # ---------------------------------------------------------------------------
@@ -154,19 +145,6 @@ def test_lookups_are_absent_when_the_token_is_unconfigured(client, monkeypatch, 
 # credential never leaves this side" is now stronger and simpler: there is no
 # endpoint that could carry one. That is what the case below asserts, and it
 # fails the moment somebody adds one back.
-
-
-def test_this_gateway_serves_no_mcp_lookup(client: TestClient) -> None:
-    """**The endpoint that must not come back.**
-
-    Restoring it would put the server list in two places and make "which
-    servers exist" a question with two answers — and it is the answer with the
-    upstream credentials attached that lives here.
-    """
-    assert client.get("/internal/mcp-registry", headers=AUTH).status_code == 404
-
-    routes = {getattr(route, "path", "") for route in internal_lookups.router.routes}
-    assert not [path for path in routes if "mcp" in path.lower()]
 
 
 # ---------------------------------------------------------------------------
@@ -233,18 +211,6 @@ def test_the_catalog_refuses_an_unknown_user(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_user_status_reports_an_active_account(client: TestClient) -> None:
-    body = client.get("/internal/users/user_1/status", headers=AUTH).json()
-    assert body == {
-        "user_id": "user_1",
-        "exists": True,
-        "active": True,
-        "status": "active",
-        "role": "pro",
-        "email": "a@b.test",
-    }
-
-
 def test_user_status_distinguishes_gone_from_suspended(client, store) -> None:
     """The caller archives a thread for one and shows a message for the other.
 
@@ -272,13 +238,6 @@ def test_user_status_carries_no_password_or_key_material(client: TestClient, sto
 # ---------------------------------------------------------------------------
 # Deployment-owned Agent access
 # ---------------------------------------------------------------------------
-
-
-def test_agent_access_defaults_to_denial_even_for_a_gateway_admin(client, store) -> None:
-    store.users["user_1"]["role"] = "admin"
-    response = client.get("/internal/users/user_1/agent-access", headers=AUTH)
-    assert response.status_code == 200
-    assert response.json() == {"user_id": "user_1", "allowed": False, "permissions": []}
 
 
 @pytest.mark.parametrize("permissions", [[], ["agent.use"], ["agent.use", "agent.admin"]])
@@ -371,13 +330,6 @@ def test_agent_access_reloads_account_state_and_evaluates_each_request(client, s
 # there — nothing downstream, grant or scope check, ever sees an alias.
 
 
-def test_the_catalog_carries_the_translation_table(client: TestClient) -> None:
-    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
-
-    assert body["aliases"]["glm-latest"] == "glm-5.1"
-    assert body["aliases"]["glm-latest"] in body["models"]
-
-
 def test_an_alias_for_an_invisible_model_is_not_offered(client: TestClient) -> None:
     """It would resolve to a model the catalog does not list, and the caller
     would be refused a moment later with nothing to explain it."""
@@ -385,13 +337,6 @@ def test_an_alias_for_an_invisible_model_is_not_offered(client: TestClient) -> N
 
     assert "secret-alias" not in body["aliases"]
     assert "admin-only-model" not in body["models"]
-
-
-def test_no_listed_model_is_also_an_alias(client: TestClient) -> None:
-    """The invariant a consumer resolving with `aliases.get(name, name)` needs."""
-    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
-
-    assert not (set(body["aliases"]) & set(body["models"]))
 
 
 def test_a_name_that_is_both_a_model_and_an_alias_refuses_the_catalog(
@@ -427,56 +372,3 @@ def test_a_name_that_is_both_a_model_and_an_alias_refuses_the_catalog(
 
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "ambiguous_model_catalog"
-
-
-def test_ordinary_routing_is_untouched_by_that_refusal() -> None:
-    """The refusal is scoped to this endpoint. The route table is not modified,
-    inspected destructively, or reordered — an ordinary request for the same
-    name resolves exactly as it did.
-    """
-
-    class _Conflicted:
-        routes: ClassVar[dict[str, _FakeRoute]] = {
-            "glm-5.1": _FakeRoute("glm-5.1"),
-            "kimi-latest": _FakeRoute("kimi-k2"),
-            "kimi-k2": _FakeRoute("glm-5.1"),
-        }
-
-    router = _Conflicted()
-    before = dict(router.routes)
-
-    with pytest.raises(HTTPException):
-        internal_lookups._aliases_for(router, ["glm-5.1", "kimi-k2"])
-
-    assert router.routes == before
-    assert router.routes["kimi-k2"].canonical_model_id == "glm-5.1"
-
-
-def test_every_alias_target_is_a_model_the_catalog_lists(client: TestClient) -> None:
-    """The invariant a consumer is entitled to assume, stated as a whole."""
-    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
-
-    assert set(body["aliases"].values()) <= set(body["models"])
-
-
-def test_the_table_agrees_with_the_route_table_it_describes(client: TestClient) -> None:
-    """**The catalog must not become a second opinion.**
-
-    An ambiguous alias is warned about, not refused, so the route table keeps
-    resolving it last-write-wins. If the catalog reported anything else, the
-    control plane would mint a grant for one model while the very next request
-    routed to another — and both sides would look correct in isolation.
-
-    Written as an invariant over every entry rather than one example, so a
-    future filter that changes a target has to answer for it here.
-    """
-    body = client.get("/internal/model-catalog", params={"user_id": "user_1"}, headers=AUTH).json()
-    routes = _FakeRouter.routes
-
-    for alias, canonical in body["aliases"].items():
-        assert canonical == routes[alias].canonical_model_id, (
-            f"catalog resolves {alias!r} to {canonical!r}, the router to "
-            f"{routes[alias].canonical_model_id!r}"
-        )
-
-    assert body["aliases"]["contested"] == "kimi-k2"

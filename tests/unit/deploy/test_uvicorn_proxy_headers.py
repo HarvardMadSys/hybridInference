@@ -64,8 +64,9 @@ def _uvicorn_launch_lines(path: Path) -> list[str]:
 
 def _scan_deploy_tree() -> dict[Path, list[str]]:
     launches: dict[Path, list[str]] = {}
-    paths = [*DEPLOY.rglob("*"), REPO / "README.md"]
-    paths.extend((REPO / "docs" / "developer").glob("*.md"))
+    paths = [*DEPLOY.rglob("*"), REPO / "README.md", REPO / "ROUTING.md"]
+    for guide in ("user", "operator", "developer"):
+        paths.extend((REPO / "docs" / guide).glob("*.md"))
     paths.extend((REPO / "distributions" / "example").glob("*.md"))
     paths.extend((REPO / "config" / "examples").rglob("*"))
     for path in sorted(paths):

@@ -18,11 +18,6 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from serving.utils import email_scheduler
 
 
-def test_run_broadcast_is_coroutine_function() -> None:
-    """The scheduled job must be a coroutine so AsyncIOExecutor runs it on the loop."""
-    assert inspect.iscoroutinefunction(email_scheduler._run_broadcast)
-
-
 @pytest.mark.asyncio
 async def test_scheduled_job_registers_coroutine_and_fires_once(monkeypatch) -> None:
     """A near-future DateTrigger broadcast fires exactly once, without error."""

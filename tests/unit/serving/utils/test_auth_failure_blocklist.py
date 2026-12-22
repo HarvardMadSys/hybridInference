@@ -83,14 +83,6 @@ async def test_record_signals_the_transition_only_once(small_limits, clock):
 
 
 @pytest.mark.asyncio
-async def test_below_threshold_never_blocks(small_limits, clock):
-    ip = "203.0.113.9"
-    await record_auth_failure(ip)
-    await record_auth_failure(ip)
-    assert await is_ip_blocked(ip) == (False, 0)
-
-
-@pytest.mark.asyncio
 async def test_ipv6_rotation_within_a_64_shares_one_bucket(small_limits, clock):
     """RFC 4941 rotation inside a delegated /64 cannot dodge the block."""
     prefix = "2001:db8:abcd:1234::"

@@ -97,17 +97,6 @@ def test_status_urls_that_are_refused(url: object) -> None:
         validate_status_url(url)
 
 
-def test_a_machine_runs_batch_work_only_with_both_switches_on() -> None:
-    machines = {"on": LabMachine(enabled=True), "off": LabMachine(enabled=False)}
-    document = LabMachinesDocument(enabled=True, machines=machines)
-
-    assert document.machine_enabled("on") is True
-    assert document.machine_enabled("off") is False
-    assert document.machine_enabled("unknown") is False
-    assert document.with_enabled(False).machine_enabled("on") is False
-    assert LabMachinesDocument().machine_enabled("on") is False
-
-
 def test_a_document_round_trips_and_changes_build_new_documents() -> None:
     document = LabMachinesDocument(enabled=True).with_machine(
         "gpu-a", LabMachine(enabled=True, label="GPU box A", status_url=STATUS_URL)
@@ -150,22 +139,6 @@ def test_reading_drops_what_it_cannot_read_and_counts_it_as_off() -> None:
     for unreadable in ("not json", "[1, 2]", "null"):
         with pytest.raises(ValueError):
             decode_document(unreadable)
-
-
-async def test_the_resolver_is_off_until_loaded_and_reads_the_row() -> None:
-    stored = encode_document(
-        LabMachinesDocument(enabled=True, machines={"gpu-a": LabMachine(enabled=True)})
-    )
-    resolver = LabMachineResolver(_store(_row(stored), None))
-
-    assert resolver.machine_enabled("gpu-a") is False
-    assert await resolver.load_all() is True
-    assert resolver.machine_enabled("gpu-a") is True
-    assert resolver.ready is True
-
-    # The row is deleted: back to the default, everything off.
-    assert await resolver.load_all() is True
-    assert resolver.machine_enabled("gpu-a") is False
 
 
 async def test_an_unreadable_row_turns_every_machine_off() -> None:

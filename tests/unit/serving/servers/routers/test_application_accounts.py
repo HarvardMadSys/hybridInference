@@ -15,12 +15,13 @@ from fastapi.testclient import TestClient
 
 from serving.config.settings import get_settings
 from serving.exceptions import (
+    AccountKeysExpiredError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
     KeyOwnerSuspendedError,
 )
 from serving.reserved_models import ENV_APPLICATION_SECRETS, SECRET_HEADER
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import application_accounts as router_module, user_routes
 from serving.utils import key_exchange_rate_limit
@@ -160,6 +161,7 @@ class FakeStore:
         self.keys: list[dict[str, Any]] = []
         self.suspended_organizations: dict[str, dict[str, Any]] = {}
         self.fresh_reads: list[bool] = []
+        self.audit_rows: list[dict[str, Any]] = []
 
     async def application_account_user(self, *, application: str, handle_hash: str) -> str | None:
         return self.bindings.get((application, handle_hash))
@@ -235,15 +237,8 @@ class FakeStore:
         self.keys.append(row)
         return {"id": row["id"], "created_at": datetime.now(UTC)}
 
-
-class AuditLog:
-    """Stands in for the audit store: records each action."""
-
-    def __init__(self) -> None:
-        self.rows: list[dict[str, Any]] = []
-
     async def log_admin_action(self, **kwargs: Any) -> None:
-        self.rows.append(kwargs)
+        self.audit_rows.append(kwargs)
 
 
 #: An account that signed up here, which no handle may ever reach.
@@ -265,19 +260,13 @@ def store() -> FakeStore:
 
 
 @pytest.fixture
-def audit() -> AuditLog:
-    return AuditLog()
-
-
-@pytest.fixture
-def client(monkeypatch, store: FakeStore, audit: AuditLog) -> TestClient:
+def client(monkeypatch, store: FakeStore) -> TestClient:
     monkeypatch.setenv("API_KEY_SECRET", "unit-test-secret")
     get_settings.cache_clear()
     app = FastAPI()
     app.include_router(router_module.router)
     install_error_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: audit
     yield TestClient(app)
     get_settings.cache_clear()
 
@@ -299,7 +288,7 @@ def _bound(store: FakeStore, handle: str = HANDLE, application: str = APP) -> st
     return store.bindings[(application, handle_hash(handle))]
 
 
-def test_a_new_handle_gets_an_account_and_a_key_on_it(client, store, audit) -> None:
+def test_a_new_handle_gets_an_account_and_a_key_on_it(client, store) -> None:
     response = _ask(client)
 
     assert response.status_code == 200, response.text
@@ -332,7 +321,7 @@ def test_a_new_handle_gets_an_account_and_a_key_on_it(client, store, audit) -> N
         "callback_host": APP,
     }
 
-    (row,) = audit.rows
+    (row,) = store.audit_rows
     assert row["action"] == "create_key"
     assert row["details"] == {
         "actor": "application_account",
@@ -346,7 +335,7 @@ def test_a_new_handle_gets_an_account_and_a_key_on_it(client, store, audit) -> N
 
 
 def test_the_same_handle_comes_back_to_its_account_holding_only_the_newest_key(
-    client, store, audit
+    client, store
 ) -> None:
     first = _ask(client).json()["key"]
     second = _ask(client).json()["key"]
@@ -356,8 +345,8 @@ def test_the_same_handle_comes_back_to_its_account_holding_only_the_newest_key(
     assert len(store.users) == 2, "one account made, beside the member's"
     assert [k["key_prefix"] for k in store.active(user_id)] == [second[:12]]
     assert [k["status"] for k in store.keys] == ["revoked", "active"]
-    assert audit.rows[1]["details"]["account_made"] is False
-    assert audit.rows[1]["details"]["keys_revoked"] == 1
+    assert store.audit_rows[1]["details"]["account_made"] is False
+    assert store.audit_rows[1]["details"]["keys_revoked"] == 1
 
 
 def test_each_handle_is_its_own_account_and_never_an_existing_one(client, store) -> None:
@@ -486,6 +475,22 @@ def test_an_account_suspended_while_its_key_waits_for_the_lock_gets_none(client,
     response = _ask(client)
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
+
+
+def test_an_account_whose_keys_have_expired_gets_none_and_keeps_its_key(client, store) -> None:
+    """The new key would be expired from the start; the one it would replace stays as it is."""
+    assert _ask(client).status_code == 200
+    before = [dict(key) for key in store.keys]
+
+    async def create_key(**kwargs: Any) -> dict[str, Any]:
+        raise AccountKeysExpiredError
+
+    store.create_key = create_key
+    response = _ask(client)
+
+    assert response.status_code == 403
+    assert response.json()["error"] == "access_denied"
+    assert store.keys == before
 
 
 def test_the_key_ceiling_applies(client, store, monkeypatch) -> None:

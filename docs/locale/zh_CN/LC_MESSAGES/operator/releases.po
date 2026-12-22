@@ -1,0 +1,276 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:51+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/releases.md:1
+msgid "Releases and upgrades"
+msgstr "发布与升级"
+
+#: ../operator/releases.md:3
+msgid ""
+"Run a gateway from a published release, not from `dev`, where "
+"contributions land. See also [Installation](installation.md) and "
+"[Deployment](deployment.md)."
+msgstr ""
+"请基于已发布的版本运行网关，不要用 "
+"`dev`，那是贡献代码合入的地方。另见[安装](installation.md)和[部署](deployment.md)。"
+
+#: ../operator/releases.md:6
+msgid "Release identity and support"
+msgstr "版本标识与支持"
+
+#: ../operator/releases.md:8
+msgid ""
+"Releases are [GitHub "
+"releases](https://github.com/HarvardMadSys/hybridInference/releases) "
+"tagged with the UTC date, `YYYYMMDD`, plus `.1`, `.2` and so on for "
+"further releases that day: dated snapshots with no semantic-version "
+"promise. A maintainer cuts one by moving `main` up to a commit on `dev`, "
+"and the `Release` workflow publishes it with generated notes."
+msgstr ""
+"版本以 [GitHub "
+"release](https://github.com/HarvardMadSys/hybridInference/releases) "
+"形式发布，标签为 UTC 日期 `YYYYMMDD`，同一天再发布则加 `.1`、`.2` "
+"等后缀：它们是带日期的快照，不承诺语义化版本兼容。维护者把 `main` 前移到 `dev` 上的某个提交即发布一个版本，`Release` "
+"工作流随后带上自动生成的说明发布它。"
+
+#: ../operator/releases.md:14
+msgid ""
+"To identify a build, use a date tag (a fixed snapshot with release notes)"
+" or a full commit SHA, plus any local modifications; `main` and `dev` "
+"move. An image digest (`image@sha256:…`) pins the exact container "
+"artifact, which may differ from the host checkout."
+msgstr ""
+"要标识一个构建，请用日期标签（带发布说明的固定快照）或完整的提交 SHA，并附上本地改动；`main` 和 `dev` "
+"会移动。镜像摘要（`image@sha256:…`）固定确切的容器产物，它可能和主机上检出的代码不一致。"
+
+#: ../operator/releases.md:19
+msgid ""
+"Only releases get images: when `main` moves and CI passes, the backend "
+"and console images are published as `sha-<full-sha>` plus short-SHA "
+"aliases (older ones as `dev-<full-sha>`). Build an unreleased `dev` "
+"commit from source. The `0.1.0` in `pyproject.toml` and "
+"`apps/frontend/package.json` identifies no build."
+msgstr ""
+"只有发布版本才有镜像：`main` 前移且 CI 通过后，后端和控制台镜像以 `sha-<full-sha>` 标签加短 SHA "
+"别名发布（较早的镜像用 `dev-<full-sha>`）。未发布的 `dev` 提交请从源码构建。`pyproject.toml` 和 "
+"`apps/frontend/package.json` 里的 `0.1.0` 不标识任何构建。"
+
+#: ../operator/releases.md:25
+msgid "Checking where an image came from"
+msgstr "确认镜像的来源"
+
+#: ../operator/releases.md:27
+msgid ""
+"Release runs build both images from source, even when the commit's tag "
+"already exists, use no build cache (a run on `main` could read cache that"
+" `dev` runs wrote), and sign the build provenance. A tag or the "
+"`org.opencontainers.image.revision` label is only what the pusher wrote, "
+"so before you pin a digest, check that this repository's CI built it from"
+" `main`:"
+msgstr ""
+"发布运行总是从源码构建两个镜像，即使该提交的标签已经存在；不使用构建缓存（`main` 上的运行可能读到 `dev` "
+"上的运行写入的缓存）；并为构建来源签名。标签或 `org.opencontainers.image.revision` "
+"标注只代表推送者写入的内容，所以固定一个摘要之前，请确认它是本仓库的 CI 从 `main` 构建的："
+
+#: ../operator/releases.md:41
+msgid ""
+"Images from before signing began have no signature. Release runs (and "
+"their re-runs) whose commit's `.github/workflows/ci.yml` lacks `no-cache:"
+" true` on the image builds used the cache: their images pass the check, "
+"but a layer may come from a `dev` run, so prefer a release built without "
+"it."
+msgstr ""
+"开始签名之前发布的镜像没有签名。如果某次发布运行（及其重新运行）所在提交的 `.github/workflows/ci.yml` "
+"没有为镜像构建设置 `no-cache: true`，它就使用了缓存：这样的镜像能通过检查，但某一层可能来自 `dev` "
+"上的运行，所以请优先使用不带缓存构建的版本。"
+
+#: ../operator/releases.md:46
+msgid "Include the version in a bug report"
+msgstr "在 bug 报告中附上版本"
+
+#: ../operator/releases.md:48
+msgid ""
+"Report against the latest release when you can; fixes reach only later "
+"releases, with no LTS branch, backports or response-time commitment. For "
+"an older version, give its exact revision and say whether the latest "
+"release is affected. Security issues follow [the security "
+"policy](https://github.com/HarvardMadSys/hybridInference/blob/dev/SECURITY.md)."
+" In the checkout used to build or start the service, run:"
+msgstr ""
+"尽量基于最新版本报告问题；修复只会进入后续版本，没有 LTS "
+"分支、回移或响应时间承诺。报告旧版本的问题时，请附上确切修订，并说明最新版本是否也受影响。安全问题请按[安全策略](https://github.com/HarvardMadSys/hybridInference/blob/dev/SECURITY.md)报告。在用于构建或启动服务的检出目录中运行："
+
+#: ../operator/releases.md:61
+msgid ""
+"If the second command fails (HEAD isn't a tag), report the SHA. Mention "
+"local changes without pasting secrets or private configuration. For the "
+"Compose stack, add the running images (adjust the container names) and "
+"any pinned digests:"
+msgstr ""
+"如果第二条命令报错（HEAD 不是标签），报告 SHA 即可。说明本地改动时不要贴出密钥或私有配置。对于 Compose "
+"服务栈，再附上正在运行的镜像（按需调整容器名）和所有固定的摘要："
+
+#: ../operator/releases.md:71
+msgid ""
+"The console footer shows its build SHA if one was supplied (`build dev` "
+"or `local build` means none); the backend revision is separate."
+msgstr "构建时提供了 SHA 的话，控制台页脚会显示它（`build dev` 或 `local build` 表示没有提供）；后端修订需要单独报告。"
+
+#: ../operator/releases.md:74
+msgid "Compatibility and breaking changes"
+msgstr "兼容性与破坏性变更"
+
+#: ../operator/releases.md:76
+msgid ""
+"Before upgrading, read the notes and linked PRs of every release between "
+"yours and the target, and check the endpoints, streaming and model "
+"settings your clients use: date tags promise no compatibility, and OpenAI"
+" compatibility doesn't cover every provider extension."
+msgstr ""
+"升级之前，请阅读当前版本与目标版本之间每个版本的说明和关联 PR，并检查客户端用到的接口、流式输出和模型设置：日期标签不承诺兼容，OpenAI "
+"兼容也不涵盖每个 provider 扩展。"
+
+#: ../operator/releases.md:81
+msgid ""
+"A PR that changes an HTTP contract, authentication, a setting or "
+"configuration document, a default or the schema states the old and new "
+"behavior, who must act, the configuration or migration steps, and whether"
+" the previous version can still use the resulting data. Breaking changes "
+"are marked in the PR and the release notes; generated commit summaries "
+"don't cover upgrades."
+msgstr ""
+"改动 HTTP 约定、认证、某个设置项或配置文档、某个默认值或 schema 的 PR "
+"要写明新旧行为、谁需要采取行动、配置或迁移步骤，以及旧版本能否继续使用改动后的数据。破坏性变更会在 PR "
+"和发布说明中标出；自动生成的提交摘要不涉及升级方法。"
+
+#: ../operator/releases.md:87
+msgid "Upgrade and rollback"
+msgstr "升级与回滚"
+
+#: ../operator/releases.md:89
+msgid ""
+"Record the current and target revisions, the backend and console image "
+"identities, and the active distribution. Keep the previous images so a "
+"rollback needs no rebuild."
+msgstr "记录当前和目标修订、后端和控制台镜像的标识以及当前发行版。保留旧镜像，回滚时就不必重新构建。"
+
+#: ../operator/releases.md:92
+msgid ""
+"Read the target's configuration requirements and merge them into the "
+"deployment's existing `.env`, overlay and secrets; don't replace those "
+"with example files. An upgrade never rotates secrets. If you rotate one: "
+"changing `JWT_SECRET_KEY` signs everyone out, changing `API_KEY_SECRET` "
+"breaks every API key, and changing `ERASURE_FENCE_SECRET` (or "
+"`API_KEY_SECRET` while it stands in for it) stops the backend from "
+"starting. Keep the `.env` you upgraded from until rollback is no longer "
+"an option ([Upgrading a deployment that kept its settings in "
+"`.env`](deployment.md#upgrading-a-deployment-that-kept-its-settings-in-"
+"env))."
+msgstr ""
+"阅读目标版本的配置要求，并把它们合并进部署现有的 `.env`、overlay 和密钥，不要用示例文件替换。升级从不轮换密钥。如果你自己轮换：更改"
+" `JWT_SECRET_KEY` 会让所有人退出登录，更改 `API_KEY_SECRET` 会让所有 API key 失效，更改 "
+"`ERASURE_FENCE_SECRET`（或在它沿用 `API_KEY_SECRET` "
+"时更改后者）会让后端无法启动。在不再可能回滚之前，保留升级前的 `.env`（[保留在 `.env` "
+"中设置的部署如何升级](deployment.md#upgrading-a-deployment-that-kept-its-settings-"
+"in-env)）。"
+
+#: ../operator/releases.md:100
+msgid ""
+"Back up each database and check the backup restores "
+"([Backup](database.md#backup)). The backup holds the stored secrets in "
+"plaintext; protect it like them."
+msgstr "备份每个数据库，并确认备份能够恢复（[备份](database.md#backup)）。备份中以明文保存着已存储的密钥，要像保护密钥本身一样保护它。"
+
+#: ../operator/releases.md:103
+msgid ""
+"Rehearse on a separate deployment with its own storage: migrate with the "
+"new image ([How the schema is created](database.md#how-the-schema-is-"
+"created)), start it, and check the startup logs, `/health/ready`, sign-"
+"in, an existing API key, a routed request and streaming. Repeat the "
+"checks with the previous image on the migrated database, which is what a "
+"failed deploy falls back to."
+msgstr ""
+"在使用独立存储的部署上演练：先用新镜像执行迁移（[schema 如何创建](database.md#how-the-schema-is-"
+"created)），再启动它，检查启动日志、`/health/ready`、登录、一个已有的 API "
+"key、一次路由请求和流式输出。然后在迁移后的数据库上用旧镜像重复这些检查，部署失败时退回的就是它。"
+
+#: ../operator/releases.md:108
+msgid ""
+"Deploy: migrate with the new image while the old one serves, and restart "
+"only once that succeeds. On a stack built from source, `make build` "
+"rebuilds, migrates and recreates the services; `make restart` does none "
+"of that ([What a change actually requires](deployment.md#what-a-change-"
+"actually-requires))."
+msgstr ""
+"部署：在旧版本继续服务时用新镜像执行迁移，成功后再重启。对从源码构建的服务栈，`make build` 会重新构建、迁移并重建服务；`make "
+"restart` 这些都不做（[一项改动实际需要什么](deployment.md#what-a-change-actually-"
+"requires)）。"
+
+#: ../operator/releases.md:113
+msgid ""
+"`make deploy` instead deploys published images by digest and restores the"
+" previous ones if acceptance fails ([Diagnostics, deployment and "
+"recovery](deployment.md#diagnostics-deployment-and-recovery)). Check the "
+"running image identities and repeat the rehearsal checks before sending "
+"normal traffic."
+msgstr ""
+"`make deploy` 则按摘要部署已发布的镜像，验收失败时恢复旧镜像（[诊断、部署与恢复](deployment.md"
+"#diagnostics-deployment-and-recovery)）。在放入正常流量之前，检查运行中的镜像标识并重复演练时的检查。"
+
+#: ../operator/releases.md:119
+msgid ""
+"Coming from a release that read site identity, branding and alert rules "
+"from files, store them in the database too; until then the new release "
+"serves neutral site settings and built-in alert thresholds ([Model and "
+"routing documents in the database](configuration.md#model-and-routing-"
+"documents-in-the-database))."
+msgstr ""
+"如果你从一个从文件读取站点标识、品牌和告警规则的版本升级，也要把它们保存到数据库中；在此之前，新版本使用中性的站点设置和内置告警阈值（[数据库中的模型与路由文档](configuration.md"
+"#model-and-routing-documents-in-the-database)）。"
+
+#: ../operator/releases.md:124
+msgid "Rolling back"
+msgstr "回滚"
+
+#: ../operator/releases.md:126
+msgid ""
+"Migrations keep the previous release working on the new schema, so a "
+"rollback restores the previous images and configuration without running "
+"their migrations. `make rollback` returns to the images the last accepted"
+" `make deploy` replaced. Roll back only to a release with database-backed"
+" configuration: Compose no longer passes the variables older releases "
+"read their files through."
+msgstr ""
+"迁移会让旧版本在新 schema 上继续可用，所以回滚就是恢复旧镜像和配置，而不运行它们的迁移。`make rollback` "
+"回到最近一次通过验收的 `make deploy` 所替换的镜像。只回滚到配置保存在数据库中的版本：Compose "
+"不再传入旧版本用来读取配置文件的那些变量。"
+
+#: ../operator/releases.md:133
+msgid ""
+"A release whose migration drops something older code uses says so in its "
+"notes, and older backends then refuse to start on that database. Going "
+"back past it means restoring the pre-upgrade backup and losing later "
+"writes. There's no schema downgrade, and deleting a volume is a reset, "
+"not a rollback."
+msgstr ""
+"如果某个版本的迁移删除了旧代码还在用的东西，它的发布说明会写明，旧后端随后会拒绝在该数据库上启动。要回退到这样的版本之前，只能恢复升级前的备份，之后的写入会丢失。没有"
+" schema 降级命令；删除卷是重置，不是回滚。"

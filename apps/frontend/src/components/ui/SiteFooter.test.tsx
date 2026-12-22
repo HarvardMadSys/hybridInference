@@ -21,6 +21,7 @@ const configuredBranding = {
   statusUrl: 'https://status.example.test/',
   githubUrl: 'https://github.com/example/repo',
   team: [{ name: 'A', affiliations: [] }],
+  footerLinks: [] as { label: string; url: string }[],
 };
 
 let brandingOverride: Record<string, unknown> = configuredBranding;
@@ -78,16 +79,21 @@ describe('SiteFooter', () => {
     ).toBeTruthy();
   });
 
-  it('includes a footer link to the terms page', () => {
+  it('adds distribution footer links after the built-in entries', () => {
+    brandingOverride = {
+      ...configuredBranding,
+      footerLinks: [{ label: 'Example Program', url: 'https://program.example.test/' }],
+    };
     render(<SiteFooter />);
 
-    expect(screen.getByRole('link', { name: /terms/i })).toHaveAttribute('href', '/terms');
-  });
-
-  it('includes a footer link to the team page', () => {
-    render(<SiteFooter />);
-
-    expect(screen.getByRole('link', { name: /team/i })).toHaveAttribute('href', '/team');
+    const programLink = screen.getByRole('link', { name: 'Example Program' });
+    expect(programLink).toHaveAttribute('href', 'https://program.example.test/');
+    expect(programLink).toHaveAttribute('target', '_blank');
+    expect(programLink).toHaveAttribute('rel', 'noopener noreferrer');
+    expect(
+      screen.getByRole('link', { name: 'GitHub' }).compareDocumentPosition(programLink) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   it('omits links a deployment has not configured, without stranding separators', () => {

@@ -1,4 +1,4 @@
-"""Admin view of an on-demand model host's queue: Admin -> Batches -> Model queue.
+"""Admin view of an on-demand model host's queue: Admin -> Batches -> Models.
 
 An on-demand host serves a model only once its scheduler gives the model's job
 a GPU (a Slurm cluster's queue, for example), and until then answers its
@@ -8,7 +8,7 @@ that queue at a status address, ``MODEL_QUEUE_STATUS_URL``. This view reads it,
 names this gateway's models routed to each served model, and counts the batch
 requests waiting for them.
 
-The status is JSON (``docs/developer/add-local-model.md`` describes it): the
+The status is JSON (``docs/operator/add-local-model.md`` describes it): the
 host's ``cluster`` and ``scheduler`` names, ``refreshed_at`` (its last read of
 the scheduler's queue), and ``models``, each with its served name, ``state``
 (``serving``, ``loading``, ``queued`` or ``idle``) and ``jobs``. Times are epoch

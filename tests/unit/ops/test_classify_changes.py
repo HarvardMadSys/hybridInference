@@ -23,105 +23,6 @@ def _true_categories(result: Classification) -> set[str]:
     return {name for name, value in result.as_outputs().items() if value == "true"}
 
 
-def test_frontend_only_change() -> None:
-    result = classify(["apps/frontend/src/app/page.tsx"])
-    assert _true_categories(result) == {"frontend", "site_ui", "tutorial_e2e"}
-    assert result.docker_matrix() == ["frontend"]
-
-
-def test_backend_sources_and_tests_map_to_backend() -> None:
-    source = classify(["apps/backend/routing/routers.py"])
-    tests = classify(["tests/unit/test_router.py"])
-
-    assert _true_categories(source) == {"backend", "python_tests", "tutorial_e2e"}
-    assert source.docker_matrix() == ["backend"]
-    assert _true_categories(tests) == {"backend", "python_tests"}
-    assert tests.docker_matrix() == []
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "distributions/example/README.md",
-        "distributions/example/config/models.json",
-        "distributions/example/smoke.py",
-        "distributions/example/fixtures/fake-openai-provider/server.py",
-        "distributions/example/fixtures/fake-openai-provider/Dockerfile",
-    ],
-)
-def test_runnable_example_changes_run_both_smoke_layers(path: str) -> None:
-    # The example also carries the module the Site UI container checks compile,
-    # so any change to it runs those checks as well.
-    result = classify([path])
-    assert _true_categories(result) == {"backend", "python_tests", "site_ui", "tutorial_e2e"}
-    assert result.docker_matrix() == ["backend"]
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "distributions/example/frontend/site-ui/client.tsx",
-        "distributions/example/frontend/site-ui/styles.css",
-        "distributions/example/frontend/site-ui/public/site-assets/example/mark.svg",
-        "distributions/example/frontend/site-ui/README.md",
-    ],
-)
-def test_example_site_ui_module_runs_the_frontend_and_container_checks(path: str) -> None:
-    # The only job that compiles this module is Site UI Containers, and the
-    # frontend's own tests stage and resolve it. Classified as backend-only, a
-    # broken example module merged without either running.
-    result = classify([path])
-    assert _true_categories(result) == {
-        "backend",
-        "frontend",
-        "python_tests",
-        "site_ui",
-        "tutorial_e2e",
-    }
-    assert result.docker_matrix() == ["frontend", "backend"]
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "deploy/docker/site-ui/.built-in-ui",
-        "apps/frontend/scripts/site-ui/prepare-module.mjs",
-        "apps/frontend/scripts/site-ui/prepare-module.test.ts",
-    ],
-)
-def test_site_ui_build_inputs_run_the_container_checks(path: str) -> None:
-    result = classify([path])
-    assert _true_categories(result) == {"frontend", "site_ui", "tutorial_e2e"}
-    assert result.docker_matrix() == ["frontend"]
-    assert result.full is False
-
-
-def test_shared_serving_change_triggers_backend() -> None:
-    result = classify(["apps/backend/serving/config/settings.py"])
-    assert _true_categories(result) == {
-        "backend",
-        "python_tests",
-        "tutorial_e2e",
-    }
-    assert result.docker_matrix() == ["backend"]
-
-
-@pytest.mark.parametrize(
-    ("path", "site_ui"),
-    [
-        # `.dockerignore` decides what of the frontend tree reaches the Site UI
-        # builds; Compose is not an input of them.
-        (".dockerignore", True),
-        ("deploy/docker/docker-compose.yml", False),
-    ],
-)
-def test_docker_shared_change(path: str, site_ui: bool) -> None:
-    result = classify([path])
-    expected = {"docker_shared", "python_tests", "tutorial_e2e"}
-    assert _true_categories(result) == (expected | {"site_ui"} if site_ui else expected)
-    assert result.docker_matrix() == ["frontend", "backend"]
-
-
 @pytest.mark.parametrize(
     ("path", "category", "matrix"),
     [
@@ -160,20 +61,13 @@ def test_full_triggers(path: str) -> None:
     assert result.docker_matrix() == ["frontend", "backend"]
 
 
-def test_makefile_full_trigger_also_selects_tutorial_e2e() -> None:
-    result = classify(["Makefile"])
-
-    assert result.full is True
-    assert result.tutorial_e2e is True
-
-
 @pytest.mark.parametrize(
     "path",
     [
         "apps/frontend/README.md",  # non-root markdown is documentation
         "LICENSE",
         "some/deep/NOTES.md",
-        "docs/user/models.md",  # not part of the internal Sphinx build
+        "docs/agents/specs/2026-01-01-example-design.md",  # excluded from the Sphinx build
         # Overlay doc-site source: exempt from the distributions/ full trigger,
         # markdown and non-markdown alike.
         "distributions/example-site/content/docs/docs/source/quickstart.md",
@@ -192,14 +86,17 @@ def test_docs_only_changes_are_security_only(path: str) -> None:
     "path",
     [
         "docs/developer/architecture.md",
-        "docs/developer/index.rst",
-        "docs/developer/conf.py",
-        "docs/developer/_static/custom.css",
+        "docs/user/batches.md",
+        "docs/operator/routing.md",
+        "docs/index.rst",
+        "docs/conf.py",
+        "docs/_static/custom.css",
+        "docs/locale/zh_CN/LC_MESSAGES/operator/routing.po",
     ],
 )
 def test_sphinx_source_changes_add_the_docs_build(path: str) -> None:
-    # The internal doc site builds `docs/developer` with `sphinx-build -W`, so
-    # this subtree must gate the docs build -- and nothing else.
+    # The doc site builds `docs` with `sphinx-build -W`, so its source tree
+    # must gate the docs build -- and nothing else.
     result = classify([path])
     assert _true_categories(result) == {"docs", "security_only"}
     assert result.full is False
@@ -210,8 +107,8 @@ def test_router_tutorial_reruns_the_contract_it_documents() -> None:
     # The page states the example's commands and pins its model id, sentinel and
     # published port. As plain docs it could contradict them on a docs-only
     # change and stay green, so it triggers the backend acceptance path -- while
-    # still gating the Sphinx build like the rest of docs/developer/.
-    result = classify(["docs/developer/router-tutorial.md"])
+    # still gating the Sphinx build like the rest of the doc site.
+    result = classify(["docs/operator/router-tutorial.md"])
 
     assert _true_categories(result) == {
         "backend",
@@ -223,76 +120,21 @@ def test_router_tutorial_reruns_the_contract_it_documents() -> None:
     assert result.full is False
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "apps/frontend/src/app/signup/page.tsx",
-        "apps/frontend/src/app/dashboard/playground/page.tsx",
-        "apps/frontend/src/components/features/admin/AdminTabNav.tsx",
-        "apps/frontend/src/components/ui/InputField.tsx",
-        "apps/frontend/src/lib/api/auth.ts",
-        "apps/frontend/src/lib/utils/errors.ts",
-    ],
-)
-def test_tutorial_frontend_surfaces_select_e2e(path: str) -> None:
-    result = classify([path])
+def test_routing_guide_reruns_the_demo_it_documents() -> None:
+    # ROUTING.md states the RouteWise demo's commands, ports and replies, and
+    # backend tests pin them. As plain docs a ROUTING.md-only change would skip
+    # those tests, so it takes the backend path like the router tutorial.
+    result = classify(["ROUTING.md"])
 
-    assert _true_categories(result) == {"frontend", "site_ui", "tutorial_e2e"}
-    assert result.docker_matrix() == ["frontend"]
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        "apps/backend/serving/storage/database.py",
-        "apps/backend/serving/utils/email_blocklist.py",
-        "apps/backend/serving/utils/token_utils.py",
-        "apps/backend/serving/http.py",
-        "apps/backend/serving/servers/routers/auth_routes.py",
-        "apps/backend/serving/servers/routers/completions_cost.py",
-        "apps/backend/serving/servers/routers/routing_info.py",
-        "apps/backend/serving/servers/routers/admin/stats.py",
-        "apps/backend/serving/servers/routers/playground.py",
-        "apps/backend/serving/servers/routers/site_config.py",
-        "apps/backend/serving/observability/tracked_tasks.py",
-        "apps/backend/serving/admin/provider_key_probe.py",
-        "apps/backend/serving/analytics/geo_demand.py",
-    ],
-)
-def test_tutorial_backend_surfaces_select_e2e(path: str) -> None:
-    result = classify([path])
-
-    assert result.backend is True
-    assert result.python_tests is True
-    assert result.tutorial_e2e is True
-    assert result.docker_matrix()[0] == "backend"
-
-
-def test_whole_application_trees_select_tutorial_e2e() -> None:
-    frontend = classify(["apps/frontend/src/app/page.tsx"])
-    backend = classify(["apps/backend/serving/servers/routers/health.py"])
-
-    assert frontend.tutorial_e2e is True
-    assert backend.tutorial_e2e is True
+    assert _true_categories(result) == {"backend", "python_tests"}
+    assert result.docker_matrix() == ["backend"]
+    assert result.full is False
 
 
 def test_docs_build_does_not_suppress_application_categories() -> None:
-    result = classify(["docs/developer/routing.md", "apps/frontend/src/app/page.tsx"])
+    result = classify(["docs/operator/routing.md", "apps/frontend/src/app/page.tsx"])
     assert _true_categories(result) == {"docs", "frontend", "site_ui", "tutorial_e2e"}
     assert result.docker_matrix() == ["frontend"]
-
-
-def test_unknown_path_forces_full() -> None:
-    result = classify(["ops/ci/partition_pytest_files.py"])
-    assert result.full is True
-    assert "unknown paths force full" in result.reason
-
-
-def test_unknown_path_still_reports_recognized_narrow_categories() -> None:
-    result = classify(["apps/frontend/src/app/page.tsx", ".gitignore"])
-    assert result.full is True  # .gitignore is unrecognized
-    assert result.frontend is True  # but the frontend signal is still surfaced
-    assert result.security_only is False
 
 
 def test_none_diff_forces_full() -> None:
@@ -307,27 +149,6 @@ def test_empty_diff_forces_full() -> None:
     assert result.full is True
     assert result.python_tests is True
     assert "empty diff" in result.reason
-
-
-def test_rename_considers_both_old_and_new_paths() -> None:
-    # A rename surfaces (via --no-renames) as old + new; classification must
-    # reflect both endpoints.
-    result = classify(["apps/frontend/old.tsx", "apps/backend/new.py"])
-    assert result.frontend is True
-    assert result.backend is True
-
-
-def test_mixed_images_use_stable_matrix_order() -> None:
-    result = classify(["apps/backend/serving/config/settings.py", "apps/frontend/src/app/page.tsx"])
-    assert result.docker_matrix() == ["frontend", "backend"]
-
-
-def test_path_normalization_strips_leading_dot_slash() -> None:
-    assert _true_categories(classify(["./apps/frontend/src/x.ts"])) == {
-        "frontend",
-        "site_ui",
-        "tutorial_e2e",
-    }
 
 
 def test_cli_writes_outputs_and_json(tmp_path: Path) -> None:

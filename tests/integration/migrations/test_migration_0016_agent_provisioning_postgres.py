@@ -23,7 +23,7 @@ async def test_an_existing_key_gains_no_scope_and_the_tables_arrive_empty(scratc
             "VALUES ('h-old', 'hyi-old', 'u-old', 'u-old')"
         )
 
-    await mig.upgrade(scratch)
+    await mig.upgrade(scratch, "0016_agent_provisioning")
 
     async with mig.connected(scratch) as conn:
         column = await conn.fetchrow(

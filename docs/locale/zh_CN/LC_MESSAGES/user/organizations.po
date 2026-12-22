@@ -1,0 +1,587 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:46+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../user/organizations.md:1
+msgid "Managing Your Organization"
+msgstr "管理你的机构"
+
+#: ../user/organizations.md:3
+msgid ""
+"An organization groups the accounts of one university or company, whose "
+"members sign in through its single sign-on. Its administrators see "
+"members' usage and manage them, which gives no access to the gateway's "
+"**Admin** console. The gateway's operator creates the organization, "
+"appoints its administrators and sets its monthly limit; see "
+"[Organizations](../operator/organizations.md)."
+msgstr ""
+"机构把一所大学或一家公司的账号归在一起，其成员通过机构的单点登录登录。机构管理员可以查看成员的用量并管理他们，但这不提供网关 **Admin** "
+"控制台的访问权限。网关的运营方创建机构、指定它的管理员并设置它的每月上限；见[机构](../operator/organizations.md)。"
+
+#: ../user/organizations.md:10
+msgid "What an organization administrator sees"
+msgstr "机构管理员能看到什么"
+
+#: ../user/organizations.md:12
+msgid ""
+"Administrators get an entry named after their organization under "
+"**Organization** in the console's navigation, which opens the "
+"organization console."
+msgstr "管理员在控制台导航的 **Organization** 下有一个以其机构名称命名的入口，它打开机构控制台。"
+
+#: ../user/organizations.md:16
+msgid ""
+"Its pages read routes under `/user/organization`, which scripts can call "
+"with your console session's access token. The organization is always your"
+" own, and any other caller gets a 403."
+msgstr ""
+"这些页面读取 `/user/organization` "
+"下的路由，脚本也可以用你控制台会话的访问令牌调用它们。机构永远是你自己所属的那个，其他调用者一律得到 403。"
+
+#: ../user/organizations.md
+msgid "Page"
+msgstr "页面"
+
+#: ../user/organizations.md
+msgid "Route"
+msgstr "路由"
+
+#: ../user/organizations.md
+msgid "Shows"
+msgstr "显示内容"
+
+#: ../user/organizations.md
+msgid "**Settings**"
+msgstr "**Settings**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization`"
+msgstr "`GET /user/organization`"
+
+#: ../user/organizations.md
+msgid ""
+"The organization: name, SSO connections, administrators, limits and this "
+"month's spend"
+msgstr "机构：名称、SSO 连接、管理员、上限和本月花费"
+
+#: ../user/organizations.md
+msgid "**Overview**"
+msgstr "**Overview**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/overview`"
+msgstr "`GET /user/organization/overview`"
+
+#: ../user/organizations.md
+msgid ""
+"Totals for the period: spend, requests, tokens and the number of members "
+"with requests. A daily series. For one day, an hourly series up to the "
+"current hour; `granularity=hour` also gives hours over 7 days. Per model:"
+" requests, errors, input, output and cached tokens, and spend. The 5 "
+"members who spent most"
+msgstr ""
+"所选时间段的合计：花费、请求数、token "
+"数、有请求的成员数。按天的序列。时间段为一天时，按小时到当前小时为止；`granularity=hour` 时 7 "
+"天也按小时。每个模型的请求数、错误数、输入 token、输出 token、缓存 token 和花费。花费最高的 5 个成员"
+
+#: ../user/organizations.md
+msgid "**Members**"
+msgstr "**Members**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/members`"
+msgstr "`GET /user/organization/members`"
+
+#: ../user/organizations.md
+msgid ""
+"One row per member: name, email, role, status, last request, and spend "
+"for today, the last 7 days, this month (with the monthly limit) and all "
+"time. Takes `period`, `search`, `status`, `limit_state`, `spent_today`, "
+"`min_cost_today`, `min_cost_month`, `sort_by`, `order`, `limit` and "
+"`offset`"
+msgstr ""
+"每个成员一行：名称、邮箱、角色、状态、最近一次请求，以及今天、最近 7 天、本月（附每月上限）和全部时间的花费。接受 "
+"`period`、`search`、`status`、`limit_state`、`spent_today`、`min_cost_today`、`min_cost_month`、`sort_by`、`order`、`limit`"
+" 和 `offset`"
+
+#: ../user/organizations.md
+msgid "**Members**, the two cards"
+msgstr "**Members**，两张卡片"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/members/summary`"
+msgstr "`GET /user/organization/members/summary`"
+
+#: ../user/organizations.md
+msgid ""
+"Members near or over their monthly limit, and the members who spent most "
+"today: the count, and the first 5"
+msgstr "接近或超过每月上限的成员，以及今日花费最高的成员：人数，和前 5 个"
+
+#: ../user/organizations.md
+msgid "**Members**, a member's panel"
+msgstr "**Members**，成员的面板"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`GET /user/organization/members/{user_id}`"
+msgstr "`GET /user/organization/members/{user_id}`"
+
+#: ../user/organizations.md
+msgid ""
+"One member: the same figures, spend for each of the last 30 days and for "
+"each model, and recent requests. Whether the account has an API key, a "
+"second factor and a verified email. Its projects and API keys by name, "
+"with their spend. The models turned off for it"
+msgstr ""
+"单个成员：同样的数字，最近 30 天每天的花费和每个模型的花费，以及最近的请求。账号是否有 API "
+"key、是否开了两步验证、邮箱是否已验证。它的项目和 API key（只显示名称）及各自的花费。对它关闭的模型"
+
+#: ../user/organizations.md
+msgid "**Usage**, the four cards"
+msgstr "**Usage**，四张卡片"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/usage/volume`"
+msgstr "`GET /user/organization/usage/volume`"
+
+#: ../user/organizations.md
+msgid ""
+"Requests in the last hour, day, week and month: how many succeeded, how "
+"many failed, and the average latency"
+msgstr "最近一小时、一天、一周、一个月的请求：成功多少、失败多少，以及平均延迟"
+
+#: ../user/organizations.md
+msgid "**Usage → Requests**"
+msgstr "**Usage → Requests**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/usage/requests`"
+msgstr "`GET /user/organization/usage/requests`"
+
+#: ../user/organizations.md
+msgid ""
+"One row per request, newest first: time, member, project, API key name, "
+"model, status code, tokens and cost. Takes `search`, `model`, `status`, "
+"`limit`, and `before` for the next page"
+msgstr ""
+"每条请求一行，最新的在前：时间、成员、项目、API key 名称、模型、状态码、token 数和费用。可带 "
+"`search`、`model`、`status`、`limit`，以及取下一页用的 `before`"
+
+#: ../user/organizations.md
+msgid "**Usage → By model**"
+msgstr "**Usage → By model**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/usage/models`"
+msgstr "`GET /user/organization/usage/models`"
+
+#: ../user/organizations.md
+msgid "Requests, errors, tokens and spend per model"
+msgstr "每个模型的请求数、错误数、token 数和花费"
+
+#: ../user/organizations.md
+msgid "**Usage → By member**"
+msgstr "**Usage → By member**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/usage/members`"
+msgstr "`GET /user/organization/usage/members`"
+
+#: ../user/organizations.md
+msgid "Requests, tokens and spend per member"
+msgstr "每个成员的请求数、token 数和花费"
+
+#: ../user/organizations.md
+msgid "**Audit log**"
+msgstr "**Audit log**"
+
+#: ../user/organizations.md
+msgid "`GET /user/organization/audit-log`"
+msgstr "`GET /user/organization/audit-log`"
+
+#: ../user/organizations.md
+msgid ""
+"Management actions in this organization with their details, including the"
+" old and new value of each change. Takes `category`, `member`, `search`, "
+"`limit` and `offset`"
+msgstr ""
+"这个机构的管理操作及其详情，包括每次修改的旧值和新值。可带 `category`、`member`、`search`、`limit` 和 "
+"`offset`"
+
+#: ../user/organizations.md:33
+msgid "Periods, filters and money"
+msgstr "时间段、筛选和金额"
+
+#: ../user/organizations.md:35
+msgid ""
+"`period` is `1d`, `7d` or `30d`: the last 1, 7 or 30 UTC days, including "
+"today. Without it the audit log shows everything, and the member list "
+"leaves its per-period requests, tokens and spend `null`."
+msgstr ""
+"`period` 取 `1d`、`7d` 或 `30d`：包括今天在内最近 1、7 或 30 个 UTC "
+"日。不带它时，审计日志显示全部记录，成员列表中按时段统计的请求数、token 和花费为 `null`。"
+
+#: ../user/organizations.md:38
+msgid ""
+"A member's four spend columns (today, 7 days, this month, all time) "
+"ignore `period`. They match **Admin → Users**, and \"this month\" is the "
+"UTC calendar month, as for account quotas."
+msgstr ""
+"成员的四个花费列（今天、7 天、本月、全部）不受 `period` 影响。它们与 **Admin → Users** "
+"一致，“本月”和账号配额一样，指 UTC 自然月。"
+
+#: ../user/organizations.md:41
+#, no-python-format
+msgid ""
+"`limit_state=near` keeps members at 80% or more of their monthly limit, "
+"and `limit_state=over` those at 100% or more. The **Members** cards count"
+" these and `spent_today=true` (members who spent anything today)."
+msgstr ""
+"`limit_state=near` 保留花费达到每月上限 80% 及以上的成员，`limit_state=over` 保留达到 100% "
+"及以上的成员。**Members** 页的卡片统计这两类成员以及 `spent_today=true`（今天有花费的成员）。"
+
+#: ../user/organizations.md:44
+msgid ""
+"`min_cost_today` and `min_cost_month` are in USD, or in the ledger "
+"currency passed as `currency`. Money fields follow [Accounting "
+"Currency](../operator/accounting.md): `*_usd` fields, plus native amounts"
+" with `currency` on a non-USD ledger."
+msgstr ""
+"`min_cost_today` 和 `min_cost_month` 以 USD 为单位，或以作为 `currency` "
+"传入的账本币种为单位。金额字段遵循[记账币种](../operator/accounting.md)：`*_usd` 字段；在非 USD "
+"账本上，还有带 `currency` 的账本币种金额。"
+
+#: ../user/organizations.md:49
+msgid ""
+"Figures start when an account joined. Earlier requests, and their models,"
+" projects and key names, never appear. Spend is counted per UTC day, so "
+"the joining day counts in full, but this month's spend, the figure "
+"compared with the monthly limit, always covers the whole month."
+msgstr ""
+"数据从账号加入时开始统计。更早的请求及其模型、项目和 key 名称都不会出现。花费按 UTC "
+"日统计，所以加入当天整天计入；但本月花费（与每月上限比较的数值）始终覆盖整个月。"
+
+#: ../user/organizations.md:54
+msgid ""
+"The organization console never shows request content (prompts, responses,"
+" tools, error text), API key values or prefixes, source addresses, non-"
+"members or other organizations, deployment configuration, or SSO client "
+"secrets."
+msgstr ""
+"机构控制台从不显示请求内容（提示词、响应、工具、错误文本）、API key 的值或前缀、来源地址、非成员或其他机构、部署配置，以及 SSO "
+"客户端密钥。"
+
+#: ../user/organizations.md:58
+msgid "What an organization administrator can change"
+msgstr "机构管理员能修改什么"
+
+#: ../user/organizations.md:60
+msgid ""
+"Click a member on **Members** to open their panel, with **Set monthly "
+"limit**, **Models**, **Revoke** for an API key, **Remove from "
+"organization** and **Restore member**. **Settings** has the default "
+"monthly limit. The routes:"
+msgstr ""
+"在 **Members** 页点击一个成员即可打开其面板，面板里有 **Set monthly limit**、**Models**、对某个 "
+"API key 的 **Revoke**、**Remove from organization** 和 **Restore "
+"member**。默认每月上限在 **Settings** 页。对应的路由如下："
+
+#: ../user/organizations.md
+msgid "What it does"
+msgstr "作用"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`PUT /user/organization/members/{user_id}/monthly-limit`"
+msgstr "`PUT /user/organization/members/{user_id}/monthly-limit`"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "Sets a member's monthly limit. `{\"monthly_limit_usd\": null}` clears it"
+msgstr "设置一个成员的每月上限。传 `{\"monthly_limit_usd\": null}` 清除"
+
+#: ../user/organizations.md
+msgid "`PUT /user/organization/default-member-limit`"
+msgstr "`PUT /user/organization/default-member-limit`"
+
+#: ../user/organizations.md
+msgid "Sets the default monthly limit for members. `null` clears it"
+msgstr "设置成员的默认每月上限。传 `null` 清除"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`POST /user/organization/members/{user_id}/remove`"
+msgstr "`POST /user/organization/members/{user_id}/remove`"
+
+#: ../user/organizations.md
+msgid "Removes a member"
+msgstr "移除一个成员"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`POST /user/organization/members/{user_id}/restore`"
+msgstr "`POST /user/organization/members/{user_id}/restore`"
+
+#: ../user/organizations.md
+msgid "Restores a member the organization removed"
+msgstr "恢复一个被机构移除的成员"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`PUT /user/organization/members/{user_id}/models`"
+msgstr "`PUT /user/organization/members/{user_id}/models`"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid ""
+"Sets the models turned off for a member. `{\"disabled_models\": []}` "
+"turns none off"
+msgstr "设置对某个成员关闭的模型。`{\"disabled_models\": []}` 表示一个也不关"
+
+#: ../user/organizations.md
+#, python-brace-format
+msgid "`POST /user/organization/members/{user_id}/keys/{key_id}/revoke`"
+msgstr "`POST /user/organization/members/{user_id}/keys/{key_id}/revoke`"
+
+#: ../user/organizations.md
+msgid "Revokes one of a member's API keys"
+msgstr "作废某个成员的一把 API key"
+
+#: ../user/organizations.md:73
+msgid ""
+"Other organization administrators, accounts with the gateway's `admin` "
+"role and you yourself are protected: routes aimed at them return 409, "
+"their rows have `protected: true`, their panels show no actions, and the "
+"default limit doesn't apply to them."
+msgstr ""
+"其他机构管理员、拥有网关 `admin` 角色的账号以及你自己都受保护：针对他们的路由返回 409，他们那一行带有 `protected: "
+"true`，面板里不显示任何操作，默认上限也不作用于他们。"
+
+#: ../user/organizations.md:78
+msgid "Turn a model off, and revoke a key"
+msgstr "关闭模型，作废 key"
+
+#: ../user/organizations.md:80
+msgid "You can only take away what the operator allows, never add."
+msgstr "你只能收回运营方允许的东西，不能增加。"
+
+#: ../user/organizations.md:82
+#, python-brace-format
+msgid ""
+"**Models.** Your organization's list of models turned off for a member "
+"sits beside the operator's list in **Admin → Users**, which you can read "
+"but not change. A model on either list is refused. `GET "
+"/user/organization/members/{user_id}/models` returns both lists and the "
+"models the operator allows, which are the ones you can turn off. For "
+"protected accounts it returns 409."
+msgstr ""
+"**模型**。你的机构为成员关闭的模型清单，与运营方在 **Admin → Users** "
+"中的清单并列，后者你能看到但不能修改。两份清单中任一份里的模型都会被拒绝。`GET "
+"/user/organization/members/{user_id}/models` "
+"返回这两份清单，以及运营方允许的模型（也就是你可以关闭的模型）。对受保护的账号，它返回 409。"
+
+#: ../user/organizations.md:88
+msgid ""
+"**API keys.** You can revoke a member's key, as its owner can. It stays "
+"revoked; the member can create another. `key_id` is the key's `id` in the"
+" panel, which lists keys the account had as a member, not keys revoked "
+"before it joined."
+msgstr ""
+"**API key**。你可以作废成员的 key，和 key 的主人一样。作废的 key 不会恢复；成员可以新建一把。`key_id` "
+"是面板中那把 key 的 `id`，面板列出账号作为成员期间拥有的 key，不列出它加入之前就已作废的 key。"
+
+#: ../user/organizations.md:93
+msgid "Remove and restore a member"
+msgstr "移除和恢复成员"
+
+#: ../user/organizations.md:95
+msgid ""
+"Removing a member suspends the account, as **Admin → Users** does: no "
+"more sign-in, including SSO, sessions end and API keys are revoked. Usage"
+" history stays. Restoring reactivates the account, but the member has to "
+"create new keys."
+msgstr ""
+"移除成员会停用这个账号，和 **Admin → Users** 一样：不能再登录（包括 SSO），会话结束，API key "
+"被作废。用量历史会保留。恢复会让账号重新可用，但成员需要新建 key。"
+
+#: ../user/organizations.md:100
+msgid ""
+"You can restore only members your organization removed. If the operator "
+"suspended the account, only the operator can reactivate it, and a member "
+"the operator reactivates shows as active to you too. An account can't be "
+"suspended twice: to take over the suspension of a member you removed, the"
+" operator writes a suspension message for it in **Admin → Users**, and "
+"you can no longer restore it."
+msgstr ""
+"你只能恢复被你的机构移除的成员。如果是运营方停用了账号，只有运营方能让它重新可用；运营方恢复的成员在你这里也显示为可用。一个账号不能被停用两次：要接管你移除的某个成员的停用，运营方需要在"
+" **Admin → Users** 中为它写一条停用说明，之后你就不能再恢复它。"
+
+#: ../user/organizations.md:107
+msgid ""
+"The gateway isn't told when your identity provider disables someone. They"
+" can't sign in, having no password, but open sessions and API keys keep "
+"working until an administrator removes the member."
+msgstr "你的身份提供方停用某人时，网关不会得到通知。由于没有密码，这个人无法再登录，但在管理员移除该成员之前，已打开的会话和 API key 仍然有效。"
+
+#: ../user/organizations.md:111
+msgid "Limits"
+msgstr "上限"
+
+#: ../user/organizations.md:113
+msgid ""
+"A member's request must fit under the limits of its API key, project and "
+"account, then the organization's monthly limit."
+msgstr "成员的请求要先满足它的 API key、项目和账号各自的上限，再满足机构的每月上限。"
+
+#: ../user/organizations.md
+msgid "Limit"
+msgstr "上限"
+
+#: ../user/organizations.md
+msgid "Who sets it"
+msgstr "由谁设置"
+
+#: ../user/organizations.md
+msgid "Applies to"
+msgstr "作用于"
+
+#: ../user/organizations.md
+msgid "The organization's monthly limit"
+msgstr "机构的每月上限"
+
+#: ../user/organizations.md
+msgid "The gateway's operator, with `monthly_limit_usd`"
+msgstr "网关运营方，用 `monthly_limit_usd`"
+
+#: ../user/organizations.md
+msgid "Everything the members are charged in a calendar month in UTC"
+msgstr "全体成员在 UTC 一个自然月内被计的所有费用"
+
+#: ../user/organizations.md
+msgid "The default monthly limit for members"
+msgstr "成员的默认每月上限"
+
+#: ../user/organizations.md
+msgid "You, an organization administrator"
+msgstr "你，即机构管理员"
+
+#: ../user/organizations.md
+msgid ""
+"Each member without a limit of their own. Not organization "
+"administrators, and not accounts with the `admin` role"
+msgstr "每个没有单独设置上限的成员。不包括机构管理员，也不包括拥有 `admin` 角色的账号"
+
+#: ../user/organizations.md
+msgid "A member's monthly limit"
+msgstr "成员的每月上限"
+
+#: ../user/organizations.md
+msgid "That member"
+msgstr "这个成员"
+
+#: ../user/organizations.md
+msgid "An account's monthly quota"
+msgstr "账号的每月配额"
+
+#: ../user/organizations.md
+msgid "The gateway's operator, in **Admin → Users**"
+msgstr "网关运营方，在 **Admin → Users** 里"
+
+#: ../user/organizations.md
+msgid "That account, member or not"
+msgstr "这个账号，无论是不是成员"
+
+#: ../user/organizations.md:123
+msgid ""
+"The lowest applicable limit wins. You can see the operator's quota in a "
+"member's row but not raise a member above it, and you can't set a member "
+"limit or the default above the organization's limit. If the operator "
+"later lowers the organization's limit, your limits stay as they are. "
+"Daily quotas come from the account's role or **Admin → Users**, untouched"
+" by the organization."
+msgstr ""
+"以适用上限中最低的为准。你能在成员那一行看到运营方的配额，但不能把成员的上限提到它之上，也不能把成员上限或默认上限设得高于机构的上限。如果运营方之后调低机构的上限，你设的上限保持不变。每日配额来自账号的角色或"
+" **Admin → Users**，机构不影响它。"
+
+#: ../user/organizations.md:129
+msgid "When a request is refused"
+msgstr "请求被拒绝时"
+
+#: ../user/organizations.md:131
+msgid ""
+"A request over the organization's limit gets a 429 with `scope` "
+"`organization`, naming the organization and when the month resets. It "
+"shows no amounts, since any member can receive it:"
+msgstr ""
+"超出机构上限的请求得到 `scope` 为 `organization` 的 "
+"429，其中有机构的名称和本月重置的时间。它不显示任何金额，因为每个成员都可能收到它："
+
+#: ../user/organizations.md:149
+msgid ""
+"A member over their own limit, or the operator's quota, gets the ordinary"
+" account refusal with `scope` `account`."
+msgstr "超出自己的上限或运营方配额的成员，得到的是普通的账号拒绝响应，其中 `scope` 为 `account`。"
+
+#: ../user/organizations.md:152
+msgid "Things to know"
+msgstr "需要了解的几点"
+
+#: ../user/organizations.md:154
+msgid ""
+"What an account was charged before it joined doesn't count against the "
+"organization."
+msgstr "账号在加入之前被计的费用，不计入机构。"
+
+#: ../user/organizations.md:156
+msgid ""
+"Limit, role and model changes apply within 60 seconds; a revoked key "
+"stops within 30."
+msgstr "上限、角色和模型的修改在 60 秒内生效；作废的 key 在 30 秒内失效。"
+
+#: ../user/organizations.md:158
+msgid ""
+"Concurrent requests can overshoot the limit. Each gateway process sees "
+"only its own in-flight requests and unwritten costs, so with N worker "
+"processes the overshoot can reach about N times what the organization has"
+" left. With many members, this matters more than for one account."
+msgstr ""
+"并发请求可能让用量超出上限。每个网关进程只看得到自己正在处理的请求和尚未写入的费用，所以有 N 个 worker "
+"进程时，超出量最多可达机构剩余额度的约 N 倍。成员很多时，这一点比单个账号更值得注意。"
+
+#: ../user/organizations.md:162
+msgid ""
+"Members' batches wait while the organization is at its limit, and resume "
+"when it's raised or the month resets."
+msgstr "机构达到上限期间，成员的批量任务会等待；上限调高或本月重置后继续。"
+
+#: ../user/organizations.md:164
+msgid ""
+"Balance endpoints such as `GET /v1/usage` don't report the organization's"
+" limit."
+msgstr "`GET /v1/usage` 等余额端点不报告机构的上限。"
+
+#: ../user/organizations.md:166
+msgid ""
+"On a non-USD ledger, send limits in the ledger currency as "
+"`monthly_limit` with `currency`. The operator's offline currency "
+"migration converts existing organizations' limits."
+msgstr "在非 USD 账本上，用 `monthly_limit` 加 `currency` 以账本币种传上限。运营方的离线币种迁移会换算已有机构的上限。"

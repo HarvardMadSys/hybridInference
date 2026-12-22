@@ -46,6 +46,21 @@ const PAGE_SIZE_KEY = 'admin.users.pageSize';
 const HIDDEN_COLUMNS_KEY = 'admin.users.hiddenColumns';
 const DEFAULT_PAGE_SIZE = PAGE_SIZE_OPTIONS[1]; // 100
 
+/**
+ * The page size saved in an earlier session, or the default. Read as the tab
+ * first renders, before the list is fetched: read after it, a saved size
+ * other than the default fetched the list twice, first at the default size.
+ * The tab renders only in the browser (behind `ProtectedRoute`); the guard
+ * keeps a render without `window` at the default.
+ */
+function savedPageSize(): number {
+  if (typeof window === 'undefined') return DEFAULT_PAGE_SIZE;
+  const saved = Number(window.localStorage.getItem(PAGE_SIZE_KEY));
+  return PAGE_SIZE_OPTIONS.includes(saved as (typeof PAGE_SIZE_OPTIONS)[number])
+    ? saved
+    : DEFAULT_PAGE_SIZE;
+}
+
 /** Up to three names, then how many more: "a, b, c and 4 more". */
 function listLabels(labels: string[]): string {
   return labels.length <= 3
@@ -79,7 +94,7 @@ export default function UsersTab() {
   // Pagination state. `page` is zero-based; `pageSize` is persisted across
   // sessions like `density`. Filter changes reset back to the first page.
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = useState<number>(savedPageSize);
 
   // In Next.js App Router, useSearchParams() is reactive: it returns a new
   // object on every URL change (including browser back/forward). Sync
@@ -129,13 +144,7 @@ export default function UsersTab() {
     localStorage.setItem(DENSITY_KEY, density);
   }, [density]);
 
-  // Persisted page size
-  useEffect(() => {
-    const saved = Number(localStorage.getItem(PAGE_SIZE_KEY));
-    if (PAGE_SIZE_OPTIONS.includes(saved as (typeof PAGE_SIZE_OPTIONS)[number])) {
-      setPageSize(saved);
-    }
-  }, []);
+  // Persisted page size (read by `savedPageSize` as the tab first renders)
   useEffect(() => {
     localStorage.setItem(PAGE_SIZE_KEY, String(pageSize));
   }, [pageSize]);
@@ -201,9 +210,8 @@ export default function UsersTab() {
     setMissingOpenUser((missing) => (missing && missing.filters !== filters ? null : missing));
   }, [filters]);
   const missingOpenUserId = missingOpenUser?.filters === filters ? missingOpenUser.id : null;
-  // The list leaves out every all-time total its sort does not need; they are
-  // read for the page in bulk. A token sum is asked for only when the list left
-  // it out (null): an older gateway has none at all (undefined).
+  // The list leaves out (null) every all-time total its sort does not need;
+  // they are read for the page in bulk.
   const usageTotalsQuery = useBulkUsageTotals(
     users
       .filter(
@@ -316,10 +324,14 @@ export default function UsersTab() {
   // is thrown, not toasted: UserTable shows it in the confirmation that asked
   // for the write or beside the save that made it, and toasts it otherwise.
   const labelOf = (id: string) => userAccountLabel(users.find((u) => u.id === id)) || id;
+  // A `password` confirms an action that takes an administrator away, or one
+  // that makes an account with a role above free active again (UserTable asks
+  // for it; '' when a code or a fresh single sign-on confirms). For any other
+  // there is none, and the request is the one it always was.
   const handlers = {
-    onApprove: async (id: string) => {
+    onApprove: async (id: string, password?: string) => {
       const label = labelOf(id);
-      await approveUser(id);
+      await (password === undefined ? approveUser(id) : approveUser(id, undefined, password));
       toast.success(`Approved ${label}`);
       void refreshUsers();
     },
@@ -327,16 +339,28 @@ export default function UsersTab() {
       const result = await batchApproveUsers(ids);
       void refreshUsers();
       // Users someone else approved, rejected or deleted meanwhile are left
-      // alone by the server and reported here.
-      const skipped = result.skipped.map((s) => labelOf(s.user_id));
+      // alone by the server and reported here. So is one that approving would
+      // give a role above free: it is approved on its own, which asks the
+      // administrator to confirm.
+      const skipped = result.skipped
+        .filter((s) => s.reason !== 'needs_confirmation')
+        .map((s) => labelOf(s.user_id));
+      const confirmedAlone = result.skipped
+        .filter((s) => s.reason === 'needs_confirmation')
+        .map((s) => labelOf(s.user_id));
+      const oneAtATime = confirmedAlone.length === 1 ? 'on its own' : 'one at a time';
       const approved = result.approved.length;
       if (approved === 0) {
         // Nothing was written: say so in the confirmation, as a failed write does.
-        throw new Error(
-          `None of the selected users was approved: ${listLabels(skipped)} ${
-            skipped.length === 1 ? 'is' : 'are'
-          } no longer pending.`,
-        );
+        const why = [
+          ...(skipped.length > 0
+            ? [`${listLabels(skipped)} ${skipped.length === 1 ? 'is' : 'are'} no longer pending`]
+            : []),
+          ...(confirmedAlone.length > 0
+            ? [`approve ${listLabels(confirmedAlone)} ${oneAtATime}, which asks you to confirm`]
+            : []),
+        ];
+        throw new Error(`None of the selected users was approved: ${why.join('; ')}.`);
       }
       toast.success(
         approved === 1
@@ -346,10 +370,15 @@ export default function UsersTab() {
       if (skipped.length > 0) {
         toast.error(`Not approved, no longer pending: ${listLabels(skipped)}`);
       }
+      if (confirmedAlone.length > 0) {
+        toast.error(
+          `Not approved, needs your confirmation: approve ${listLabels(confirmedAlone)} ${oneAtATime}`,
+        );
+      }
     },
-    onReject: async (id: string, reason: string) => {
+    onReject: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await rejectUser(id, reason);
+      await (password === undefined ? rejectUser(id, reason) : rejectUser(id, reason, password));
       toast.success(`Rejected ${label}`);
       void refreshUsers();
     },
@@ -358,31 +387,34 @@ export default function UsersTab() {
       toast.success('Saved');
       void refreshUsers();
     },
-    onSuspend: async (id: string, suspensionMessage?: string | null) => {
+    onSuspend: async (id: string, suspensionMessage?: string | null, password?: string) => {
       // Always send suspension_message (null when blank) so re-suspending
       // clears any stale message from a prior suspension.
       await updateUser(id, {
         status: 'suspended',
         suspension_message: suspensionMessage ?? null,
+        ...(password !== undefined ? { password } : {}),
       });
       toast.success('Suspended');
       void refreshUsers();
     },
-    onResume: async (id: string) => {
+    onResume: async (id: string, password?: string) => {
       const label = labelOf(id);
-      await resumeUser(id);
+      await (password === undefined ? resumeUser(id) : resumeUser(id, undefined, password));
       toast.success(`Resumed ${label}`);
       void refreshUsers();
     },
-    onDelete: async (id: string, reason: string) => {
+    onDelete: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await deleteUser(id, reason);
+      await (password === undefined ? deleteUser(id, reason) : deleteUser(id, reason, password));
       toast.success(`Deleted ${label}`);
       void refreshUsers();
     },
-    onHardDelete: async (id: string, reason: string) => {
+    onHardDelete: async (id: string, reason: string, password?: string) => {
       const label = labelOf(id);
-      await hardDeleteUser(id, reason || undefined);
+      await (password === undefined
+        ? hardDeleteUser(id, reason || undefined)
+        : hardDeleteUser(id, reason || undefined, password));
       toast.success(`Permanently deleted ${label}`);
       void refreshUsers();
     },

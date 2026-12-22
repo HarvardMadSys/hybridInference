@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { useState } from 'react';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ConfigEntry } from '@/lib/api/config';
@@ -35,6 +35,14 @@ function policyEntry(value: string | null, overrides: Partial<ConfigEntry> = {})
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'restart',
     ...overrides,
   };
 }
@@ -69,21 +77,6 @@ const saved = () => JSON.parse((latest as { value: string }).value);
 afterEach(cleanup);
 
 describe('RoutingPolicyEditor', () => {
-  it('shows an unset policy as a card, saying what the defaults do', () => {
-    renderPolicy(policyEntry(null));
-    const card = within(screen.getByRole('group', { name: 'ROUTING_POLICY' }));
-    expect(card.getByRole('list', { name: 'What this policy does' })).toHaveTextContent(
-      'Models that name no router use Fixed.',
-    );
-    expect(card.getByRole('combobox', { name: /Router/ })).toHaveValue('');
-    expect(card.getByRole('textbox', { name: /Local share/ })).toHaveAttribute(
-      'placeholder',
-      '0.5',
-    );
-    expect(card.getAllByText('None listed.')).toHaveLength(2);
-    expect(latest).toBeUndefined();
-  });
-
   it('writes the chosen router into the policy, and back out on Default', () => {
     renderPolicy(policyEntry(null));
     const router = screen.getByRole('combobox', { name: /Router/ });

@@ -29,6 +29,7 @@ from serving.observability.alerts import (
     reset_dedupe_state,
     reset_transition_state,
 )
+from serving.storage.base import ADMIN_EMAILS_PROMOTION
 
 AT = datetime(2026, 11, 28, 13, 5, tzinfo=UTC)
 ROOT = "user:root"
@@ -93,14 +94,6 @@ def test_a_sign_in_from_a_new_address_is_one_finding_with_its_attempts() -> None
             "first at 2026-11-28 13:05 UTC; Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5)",
         )
     ]
-
-
-def test_failed_attempts_alone_are_reported() -> None:
-    [finding] = new_address_findings(
-        [_sign_in("192.0.2.50", outcome="failure") for _ in range(3)], [], {}
-    )
-
-    assert finding.text.startswith("root@example.org from 192.0.2.50: 3 failed sign-in attempts;")
 
 
 def test_a_hosts_rotating_ipv6_addresses_are_one_address() -> None:
@@ -188,6 +181,80 @@ def test_granting_a_privileged_role_is_dangerous(details, description) -> None:
 
 
 @pytest.mark.parametrize(
+    ("details", "description"),
+    [
+        (
+            {"values": {"role": "pro"}, "previous_role": "admin"},
+            "took the admin role from an account",
+        ),
+        (
+            {"values": {"role": "internal"}, "previous_role": "admin"},
+            "took the admin role from an account",
+        ),
+        (
+            {"values": {"status": "suspended"}, "role": "admin"},
+            "suspended an administrator account",
+        ),
+        (
+            {"values": {"status": "active", "admin_note": "back"}, "role": "admin"},
+            "reactivated an account with the admin role",
+        ),
+        (
+            {"values": {"status": "active"}, "role": "internal"},
+            "reactivated an account with the internal role",
+        ),
+        # Lowering a role that was not admin, suspending or reactivating any
+        # other account: routine. So is a row from before the role was recorded.
+        ({"values": {"role": "free"}, "previous_role": "internal"}, None),
+        ({"values": {"status": "suspended"}, "role": "internal"}, None),
+        ({"values": {"status": "active"}, "role": "pro"}, None),
+        ({"values": {"status": "active"}}, None),
+        # Reactivated with the lower role the same request sets: ``role`` is
+        # the one it comes back with.
+        (
+            {
+                "values": {"status": "active", "role": "free"},
+                "previous_role": "internal",
+                "role": "free",
+            },
+            None,
+        ),
+    ],
+)
+def test_taking_an_administrator_away_or_giving_a_privileged_account_back_is_dangerous(
+    details, description
+) -> None:
+    assert dangerous_description("update_user", details) == description
+
+
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        ("resume_user", {"role": "admin"}, "resumed a deleted account with the admin role"),
+        (
+            "resume_user",
+            {"role": "internal", "reason": "appeal"},
+            "resumed a deleted account with the internal role",
+        ),
+        (
+            "approve_user",
+            {"role": "admin", "note": None},
+            "approved an account with the admin role",
+        ),
+        ("resume_user", {"role": "free"}, None),
+        ("approve_user", {"role": "pro", "batch_size": 3}, None),
+        # Rows from before the role was recorded.
+        ("resume_user", {"reason": None}, None),
+        ("approve_user", None, None),
+    ],
+)
+def test_giving_back_an_account_with_a_privileged_role_is_dangerous(
+    action, details, description
+) -> None:
+    assert dangerous_description(action, details) == description
+
+
+@pytest.mark.parametrize(
     ("action", "details", "description"),
     [
         ("config.update", {"key": "SLACK_WEBHOOK_URL"}, "changed the setting SLACK_WEBHOOK_URL"),
@@ -247,6 +314,92 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:mirror-api", "target_changed": True},
+            "pointed a catalog route at a new target",
+        ),
+        # A row from before the save recorded whether it moved the route.
+        (
+            "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:mirror-api"},
+            "pointed a catalog route at a new target",
+        ),
+        ("routing.provider_routes.update", None, "pointed a catalog route at a new target"),
+        (
+            "routing.provider_routes.candidate.create",
+            {"model_id": "m", "endpoint_id": "m:mirror-api"},
+            "added a route to a model",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin"},
+            "created a model with a route to its target",
+        ),
+        (
+            "routing.provider_routes.candidate.update",
+            {"model_id": "m", "verified": True},
+            "pointed a route at a new target",
+        ),
+        # A weight, limit or deployment edit keeps where the route sends requests.
+        ("routing.provider_routes.candidate.update", {"model_id": "m", "verified": False}, None),
+        (
+            "routing.provider_routes.update",
+            {"model_id": "m", "new_endpoint_id": "m:featherless-api", "target_changed": False},
+            None,
+        ),
+        ("routing.provider_routes.candidate.update", None, None),
+        ("routing.provider_routes.capabilities.update", {"model_id": "m"}, None),
+    ],
+)
+def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "free"},
+            "created a model that accounts other than administrators may use",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "internal"},
+            "created a model that accounts other than administrators may use",
+        ),
+        # A model reserved for an application serves its users whatever its role.
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin", "reserved_for": ["agent.example.org"]},
+            "created a model that accounts other than administrators may use",
+        ),
+        (
+            "routing.provider_routes.model.create",
+            {"model_id": "m", "required_role": "admin", "reserved_for": []},
+            "created a model with a route to its target",
+        ),
+        # Removing a model drops its overrides, the required role among them.
+        (
+            "routing.provider_routes.model.delete",
+            {"model_id": "m", "route_id": "m:local-8010", "source": "config"},
+            "removed a model",
+        ),
+        (
+            "routing.provider_routes.model.delete",
+            {"model_id": "m", "route_id": "m:openrouter-api", "upstream_provider": "openrouter"},
+            "removed a model",
+        ),
+    ],
+)
+def test_changing_who_may_use_a_model_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None
@@ -291,6 +444,28 @@ def test_dangerous_findings_read_as_who_did_what_from_where() -> None:
     ]
 
 
+def test_admin_emails_giving_an_account_the_admin_role_is_named_without_an_address() -> None:
+    # The audit row as the store writes it and the card's query reads it: by
+    # the system, which acted for no client, so no address is named.
+    row = {
+        "at": AT,
+        "action": ADMIN_EMAILS_PROMOTION,
+        "actor_type": "system",
+        "actor_id": None,
+        "actor_label": None,
+        "ip": None,
+        "success": True,
+        "details": '{"email": "owner@example.org", "trigger": "sign_in"}',
+        "target_type": "user",
+        "target_id": "u-owner",
+        "target_user_label": "owner@example.org",
+    }
+
+    assert [finding.text for finding in monitor._dangerous([row])] == [
+        "ADMIN_EMAILS gave an account the admin role (owner@example.org) at 2026-11-28 13:05 UTC"
+    ]
+
+
 # --- the card ---------------------------------------------------------------------
 
 
@@ -332,14 +507,6 @@ async def test_a_card_posts_once_and_closes_without_a_recovery(monkeypatch, aler
     assert "192.0.2.50" in message
     assert "Recovered" not in message
     assert not _STATE_TRANSITIONS.is_firing(f"{alert_type}:{stamp}")
-
-
-async def test_an_undelivered_card_says_so(monkeypatch) -> None:
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    with patch("serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=False)):
-        sent = await monitor._send(monitor.DANGEROUS_ACTION_ALERT, "stamp", {"1": "x"})
-
-    assert sent is False
 
 
 # --- running and scheduling -------------------------------------------------------

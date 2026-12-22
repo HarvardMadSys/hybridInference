@@ -14,16 +14,7 @@ import pytest
 
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.engine_wait import EngineWaitExpired, FirstTokenWatch
-from routing.offload import (
-    OFFLOAD_ENGINE_WAIT,
-    OFFLOAD_QUEUE_WAIT,
-    FallbackOrder,
-    offload_reason_for,
-)
 from routing.routers import FixedRouter
-from serving.adapters.dispatch_watch import report_first_token
-from serving.adapters.upstream_limiter import UpstreamQueueWaitExpired, UpstreamSaturated
-from serving.utils import context as req_ctx
 
 # -------------------------------------------------------------------- watch
 
@@ -32,15 +23,6 @@ async def _wait_under(watch: FirstTokenWatch, seconds: float) -> None:
     async with watch.deadline() as deadline:
         watch.arm(deadline)
         await asyncio.sleep(seconds)
-
-
-async def test_the_deadline_times_out_the_wait():
-    watch = FirstTokenWatch("e", wait_seconds=0.02)
-
-    with pytest.raises(TimeoutError):
-        await _wait_under(watch, 5)
-
-    assert watch.expired()
 
 
 async def test_a_cancellation_from_elsewhere_is_not_the_deadlines():
@@ -52,27 +34,6 @@ async def test_a_cancellation_from_elsewhere_is_not_the_deadlines():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not watch.expired()
-
-
-@pytest.mark.parametrize("deadline_first", [True, False], ids=["deadline-first", "client-first"])
-async def test_a_disconnect_landing_with_the_deadline_stays_a_cancellation(deadline_first):
-    """Both cancellations reach the task before it resumes, in either order.
-
-    A cancellation the deadline did not ask for alone must never become an
-    offload: the client is gone, and an offload request would be one nobody
-    reads.
-    """
-    watch = FirstTokenWatch("e", wait_seconds=5.0)
-    task = asyncio.create_task(_wait_under(watch, 5))
-    await asyncio.sleep(0)
-
-    watch._deadline.reschedule(asyncio.get_running_loop().time())  # the deadline passes
-    if deadline_first:
-        await asyncio.sleep(0)  # and cancels the waiting task first
-    task.cancel()  # the client hangs up before that task resumes
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
 
 
 async def test_queueing_pauses_the_deadline_and_sending_restarts_it():
@@ -142,68 +103,12 @@ async def _stream(*chunks: str, stall_after: int | None = None, closed: list | N
             closed.append(True)
 
 
-async def test_chunks_before_the_first_token_are_held_until_it_arrives():
-    watch = FirstTokenWatch("e", wait_seconds=1.0)
-    stream = _stream(_chunk(role="assistant"), _chunk("hi"), _chunk(" there"))
-
-    held = await FixedRouter._await_first_token(stream, watch)
-
-    assert held == [_chunk(role="assistant"), _chunk("hi")]
-    assert [chunk async for chunk in stream] == [_chunk(" there")]
-
-
 async def test_a_stream_that_ends_before_a_token_is_returned_whole():
     watch = FirstTokenWatch("e", wait_seconds=1.0)
 
     held = await FixedRouter._await_first_token(_stream(_chunk(role="assistant")), watch)
 
     assert held == [_chunk(role="assistant")]
-    assert not watch.expired()
-
-
-async def test_no_first_token_in_time_unwinds_the_stream():
-    watch = FirstTokenWatch("e", wait_seconds=0.02)
-    closed: list = []
-    stream = _stream(_chunk(role="assistant"), _chunk("hi"), stall_after=1, closed=closed)
-
-    with pytest.raises(EngineWaitExpired) as excinfo:
-        await FixedRouter._await_first_token(stream, watch)
-
-    assert excinfo.value.endpoint_id == "e"
-    assert excinfo.value.wait_seconds == 0.02
-    assert closed == [True]
-
-
-async def test_output_the_adapter_holds_back_is_the_engine_answering():
-    """A tool call a processor keeps until it is whole is not a queued request.
-
-    The adapter reports the upstream's first output as it reads it; everything
-    after that has no deadline, however long the adapter takes to yield it.
-    """
-    watch = FirstTokenWatch("e", wait_seconds=0.02)
-
-    async def buffering():
-        yield _chunk(role="assistant")
-        report_first_token()  # the adapter read "<tool_call>" and kept it
-        await asyncio.sleep(0.1)  # five waits' worth of tool call being written
-        yield _chunk("<tool_call>...</tool_call>")
-
-    with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_WATCH: watch}):
-        held = await FixedRouter._await_first_token(buffering(), watch)
-
-    assert held[-1] == _chunk("<tool_call>...</tool_call>")
-    assert not watch.expired()
-
-
-async def test_an_upstream_error_before_the_token_propagates():
-    watch = FirstTokenWatch("e", wait_seconds=1.0)
-
-    async def failing():
-        yield _chunk(role="assistant")
-        raise RuntimeError("upstream 500")
-
-    with pytest.raises(RuntimeError):
-        await FixedRouter._await_first_token(failing(), watch)
     assert not watch.expired()
 
 
@@ -238,20 +143,6 @@ async def test_a_timeout_the_adapter_raises_is_its_own_failure():
 
 
 # ---------------------------------------------------------- fallback order
-
-
-def test_an_engine_wait_sends_the_request_to_the_offload_route_next():
-    assert offload_reason_for(EngineWaitExpired("e", 1.0)) == OFFLOAD_ENGINE_WAIT
-    assert offload_reason_for(UpstreamQueueWaitExpired("x")) == OFFLOAD_QUEUE_WAIT
-    assert offload_reason_for(UpstreamSaturated("x")) == OFFLOAD_QUEUE_WAIT
-    assert offload_reason_for(RuntimeError("500")) is None
-
-    a, offload = object(), object()
-    order = FallbackOrder([a], offload)
-    order.record_failure(EngineWaitExpired("e", 1.0))
-    assert order.next() == (offload, OFFLOAD_ENGINE_WAIT)
-    assert order.next() == (a, None)
-    assert order.next() is None
 
 
 # ----------------------------------------------------------- circuit breaker

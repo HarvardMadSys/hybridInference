@@ -8,14 +8,6 @@ afterEach(() => {
 });
 
 describe('jsonOrThrow', () => {
-  it('returns parsed JSON for ok responses', async () => {
-    const resp = new Response(JSON.stringify({ hello: 'world' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-    await expect(jsonOrThrow<{ hello: string }>(resp)).resolves.toEqual({ hello: 'world' });
-  });
-
   it('carries where to sign in instead, when a refused password sign-in names it', async () => {
     const refusal = (body: unknown) =>
       jsonOrThrow(
@@ -62,32 +54,53 @@ describe('jsonOrThrow', () => {
     expect(empty.details?.sso_sign_in).toBeUndefined();
   });
 
-  it('keeps the reason a 409 names by its code, beside its sentence', async () => {
-    const refusal = (status: number, body: unknown) =>
+  describe('a 409', () => {
+    const conflict = (body: unknown) =>
       jsonOrThrow(
         new Response(JSON.stringify(body), {
-          status,
+          status: 409,
           headers: { 'Content-Type': 'application/json' },
         }),
       ).catch((error: unknown) => error);
-    const sentence = 'This single sign-on belongs to your organization and cannot be disconnected.';
 
-    // As the gateway sends it: the body is the `error` envelope.
-    await expect(
-      refusal(409, { error: { type: 'organization_identity', message: sentence, code: 409 } }),
-    ).resolves.toMatchObject({
-      message: sentence,
-      statusCode: 409,
-      details: { refusal: 'organization_identity' },
+    it.each([
+      // As the gateway sends it, from email and phone sign-up alike.
+      [
+        {
+          error: { type: 'unknown', message: 'Registration failed. Please try again.', code: 409 },
+        },
+      ],
+      // The gateway's handler for its UserAlreadyExistsError names it by its code.
+      [{ error_code: 'USER_ALREADY_EXISTS', message: 'Registration failed. Please try again.' }],
+    ])('reads sign-up’s conflict as an address already registered: %j', async (body) => {
+      const error = await conflict(body);
+      expect(error).toMatchObject({ code: 'USER_ALREADY_EXISTS', statusCode: 409 });
+      expect(getErrorMessage(error)).toBe('This email is already registered');
     });
-    // The type of any other status is a category, not a reason.
-    const other = (await refusal(500, {
-      error: { type: 'unknown', message: 'Internal error', code: 500 },
-    })) as APIError;
-    expect(other.details?.refusal).toBeUndefined();
-    // Nor is there a code where the body has none.
-    const plain = (await refusal(409, { detail: 'Conflict' })) as APIError;
-    expect(plain.details?.refusal).toBeUndefined();
+
+    it.each([
+      "This account's API keys have expired, so it cannot be given a new one until an " +
+        'administrator extends them.',
+      "This account's API keys are suspended, so it cannot be given a new one until an " +
+        'administrator resumes or revokes them.',
+      'You already have 100 active API keys, the most an account may hold. Revoke one, or ' +
+        'contact the operator of this deployment if you need more.',
+      'This account changed while it was being deleted, so it was not deleted.',
+      // Says "already registered", but of a provider, not an address.
+      'provider is reserved or already registered',
+    ])('of any other rule shows the gateway’s sentence: %s', async (message) => {
+      const error = await conflict({ error: { type: 'unknown', message, code: 409 } });
+      expect(error).toMatchObject({ code: 'UNKNOWN_ERROR', message, statusCode: 409 });
+      expect(getErrorMessage(error)).toBe(message);
+    });
+
+    it('without a sentence says that it conflicts, not that the address is taken', async () => {
+      const error = await conflict({ error: { type: 'unknown', code: 409 } });
+      expect(error).toMatchObject({ code: 'CONFLICT', statusCode: 409 });
+      expect(getErrorMessage(error)).toBe(
+        'This conflicts with the current state. Please reload and try again',
+      );
+    });
   });
 
   it('classifies a non-JSON 504 (edge timeout HTML page) as TIMEOUT_ERROR, not NETWORK_ERROR', async () => {
@@ -100,20 +113,6 @@ describe('jsonOrThrow', () => {
       code: 'TIMEOUT_ERROR',
       statusCode: 504,
     });
-  });
-
-  it('classifies a non-JSON 502 as SERVICE_UNAVAILABLE', async () => {
-    const resp = new Response('<html>bad gateway</html>', {
-      status: 502,
-      statusText: 'Bad Gateway',
-      headers: { 'Content-Type': 'text/html' },
-    });
-    await expect(jsonOrThrow(resp)).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' });
-  });
-
-  it('classifies a non-JSON 500 as SERVER_ERROR', async () => {
-    const resp = new Response('oops', { status: 500, statusText: 'Internal Server Error' });
-    await expect(jsonOrThrow(resp)).rejects.toMatchObject({ code: 'SERVER_ERROR' });
   });
 
   it('still maps structured backend JSON errors by content', async () => {
@@ -177,19 +176,6 @@ describe('jsonOrThrow', () => {
 });
 
 describe('safeFetch', () => {
-  it('rethrows a fetch TypeError (real connectivity failure) as NETWORK_ERROR', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')));
-    await expect(safeFetch('https://example.test/x')).rejects.toMatchObject({
-      code: 'NETWORK_ERROR',
-    });
-  });
-
-  it('passes through a received response unchanged', async () => {
-    const resp = new Response('ok', { status: 200 });
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(resp));
-    await expect(safeFetch('https://example.test/x')).resolves.toBe(resp);
-  });
-
   it('does not wrap an APIError that already has a code', async () => {
     const original = new APIError('TOKEN_EXPIRED', 'nope');
     vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(original));

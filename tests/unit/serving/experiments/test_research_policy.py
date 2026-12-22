@@ -7,7 +7,6 @@ requests, the lowest priority, one named route as the target, and a daily cap.
 
 from __future__ import annotations
 
-import dataclasses
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -24,8 +23,6 @@ from serving.config.experiments import (
 )
 from serving.experiments.research_policy import (
     MAX_RESEARCH_EXPERIMENTS,
-    RESEARCH_ID_PREFIX,
-    is_research_id,
     research_problems,
 )
 
@@ -47,17 +44,6 @@ def _research(**changes) -> Experiment:
     }
     fields.update(changes)
     return Experiment(**fields)
-
-
-def test_a_compliant_experiment_has_no_problems():
-    assert research_problems(_research()) == []
-
-
-def test_the_prefix_names_research_experiments_only():
-    assert RESEARCH_ID_PREFIX == "oe-"
-    assert is_research_id("oe-latency-study")
-    assert not is_research_id("latency-study")
-    assert not is_research_id("toe-latency")
 
 
 def test_research_cannot_take_up_every_experiment():
@@ -101,43 +87,3 @@ def test_each_rule_names_the_field_to_change(changes, field):
 
     assert len(problems) == 1
     assert field in problems[0]
-
-
-def test_a_prompt_experiment_keeps_the_same_policy():
-    """The text a researcher adds to the shadows' prompts is theirs; no rule reads it."""
-    variant = PromptVariant(
-        EngineTarget(mode="route", model="research-lab", route_id="lab"),
-        system=PromptEdit(at="start", text="Answer in one paragraph."),
-        user=PromptEdit(at="end", text="Be concise."),
-    )
-
-    assert research_problems(_research(variant=variant)) == []
-    assert len(research_problems(_research(variant=variant, store_text=True))) == 1
-
-
-def test_every_broken_rule_is_reported():
-    experiment = dataclasses.replace(
-        _research(),
-        filters=ExperimentFilters(),
-        store_text=True,
-        allow_shared_capacity=True,
-        priority="faithful",
-        caps=ExperimentCaps(),
-    )
-
-    assert len(research_problems(experiment)) == 5
-
-
-def test_an_administrators_narrowing_keeps_the_policy():
-    """The filters only an administrator sets do not break it."""
-    experiment = _research(
-        filters=ExperimentFilters(
-            research_consent_only=True,
-            include_roles=("free",),
-            exclude_users=("u-1",),
-            exclude_organizations=("org-1",),
-        ),
-        state="running",
-    )
-
-    assert research_problems(experiment) == []

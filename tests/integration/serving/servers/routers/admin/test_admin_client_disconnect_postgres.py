@@ -72,7 +72,7 @@ def pg_dsn() -> str:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
+async def db_pools(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
     """A pool scoped to a private schema holding a fresh ``api_logs``.
 
     Schema-per-test rather than TRUNCATE: CI runs several files against one
@@ -163,9 +163,9 @@ async def _seed(conn: asyncpg.Connection) -> None:
 
 
 @pytest_asyncio.fixture
-async def client(db_logger: Any) -> AsyncGenerator[AsyncClient, None]:
+async def client(db_pools: Any) -> AsyncGenerator[AsyncClient, None]:
     app = FastAPI(title="Admin Client Disconnect Postgres Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=db_logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=db_pools)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
     transport = ASGITransport(app=app)
@@ -203,20 +203,15 @@ async def test_upstream_499_survives_in_errors_excluding_disconnects(client: Asy
 
 
 @pytest.mark.asyncio
-async def test_errors_still_covers_every_failure_including_disconnects(client: AsyncClient):
-    """``outcome=errors`` keeps the meaning ``errors_only`` always had."""
-    every_failure = {
+async def test_errors_covers_every_failure_including_disconnects(client: AsyncClient):
+    """``outcome=errors`` lists every failure, client disconnects included."""
+    assert await _ids(client, "errors") == {
         _GATEWAY_DISCONNECT,
         _UPSTREAM_499,
         _NULL_STATUS,
         _SERVER_ERROR,
         _OTHER_503,
     }
-    assert await _ids(client, "errors") == every_failure
-    # The legacy flag is the same predicate, so it selects the same rows.
-    resp = await client.get("/admin/recent-requests?errors_only=true&days=1")
-    assert resp.status_code == 200, resp.text
-    assert {row["request_id"] for row in resp.json()["requests"]} == every_failure
 
 
 @pytest.mark.asyncio

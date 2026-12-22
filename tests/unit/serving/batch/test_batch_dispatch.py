@@ -16,7 +16,6 @@ from unittest.mock import ANY, MagicMock
 import pytest
 
 from serving.batch.dispatch import BATCH_USER_AGENT, DispatchResult, dispatch_item
-from serving.schemas import ChatCompletionResponse
 from serving.utils import context as req_ctx
 from tests.fixtures.batch_dispatch import (
     MODEL,
@@ -61,35 +60,6 @@ async def _logged_row(services: AppServices) -> dict[str, Any]:
             return services.log_store.log_request.await_args.kwargs
         await asyncio.sleep(0.001)
     raise AssertionError("no request log row was written")
-
-
-async def test_item_runs_through_the_handler_and_reports_its_response():
-    upstream = _Upstream()
-    app, services = _setup(upstream)
-
-    result = await _dispatch(app, services, body=_body(stream=True))
-
-    assert result.status_code == 200
-    assert result.error is None
-    assert result.retryable is False
-    # The stored body asked to stream; the item ran as a plain completion.
-    assert len(upstream.calls) == 1
-    # Shaped as the route would have sent it: the response model, no internals.
-    assert result.response == ChatCompletionResponse.model_validate(result.response).model_dump(
-        mode="json", exclude_none=True
-    )
-    assert result.response["choices"][0]["message"]["content"] == "batch answer"
-    assert "_routing" not in result.response
-    # What the item was charged, as a live request's usage states it: 100
-    # prompt tokens at $1/M plus 50 completion tokens at $2/M. The owner's
-    # context here carries no gate reading, so there is no quota.
-    assert result.response["usage"] == {
-        "prompt_tokens": 100,
-        "completion_tokens": 50,
-        "total_tokens": 150,
-        "cost_usd": 0.0002,
-    }
-    assert (result.prompt_tokens, result.completion_tokens) == (100, 50)
 
 
 async def test_cost_and_request_id_are_captured_and_logged_against_the_batch():
@@ -334,6 +304,73 @@ async def test_no_available_route_is_reported_as_such_and_retried(monkeypatch):
     assert "circuit_open" not in result.error["message"]
     assert result.timed_out is False
     assert upstream.calls == []
+
+
+async def test_media_no_enabled_route_accepts_fails_the_item_without_a_retry(monkeypatch):
+    """No enabled route takes the item's media: a 400, which a retry cannot change.
+
+    Routing raises it only over a model's whole route; a batch range keeps the
+    503 above. Wherever it reaches the item, the item fails at once, and the
+    owner is told the model and the media, never an endpoint.
+    """
+    from unittest.mock import AsyncMock
+
+    from routing.routers import UnsupportedInputModalityError
+
+    upstream = _Upstream()
+    app, services = _setup(upstream)
+    monkeypatch.setattr(
+        services.router,
+        "chat_completion",
+        AsyncMock(
+            side_effect=UnsupportedInputModalityError(
+                f"No route for model {MODEL} accepts input modalities ['image']: "
+                f"filtered out {MODEL}:local-1",
+                model_id=MODEL,
+                modalities={"image"},
+            )
+        ),
+    )
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        400,
+        "invalid_request",
+        False,
+    )
+    assert result.error["message"].startswith(
+        f"Model '{MODEL}' has no enabled route that accepts image input"
+    )
+    assert "local-1" not in result.error["message"]
+    assert upstream.calls == []
+
+
+async def test_a_model_whose_route_has_no_key_left_is_reported_as_unavailable():
+    """Its only route lost its key: no route could take the item, as for open circuits.
+
+    The chat surface answers a route holding no key at all with 503 and the
+    generic "Internal server error", which in a result reads as a fault of the
+    gateway; the item says what it says when every circuit is open, and nothing
+    of the provider the operator's text names.
+    """
+    from serving.adapters.key_pool import KeyPoolEmpty
+
+    upstream = _Upstream(error=KeyPoolEmpty.for_provider("zai"))
+    app, services = _setup(upstream)
+
+    result = await _dispatch(app, services)
+
+    assert result.error is not None
+    assert (result.status_code, result.error["code"], result.retryable) == (
+        503,
+        "service_unavailable",
+        True,
+    )
+    assert result.error["message"] == f"No provider is currently available for model '{MODEL}'"
+    assert "zai" not in result.error["message"]
+    assert result.timed_out is False
 
 
 async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out():

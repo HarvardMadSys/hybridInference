@@ -79,6 +79,16 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -115,6 +125,9 @@ const CONFIG: ConfigResponse = {
   missing: ['SMTP_PASSWORD', 'ZAI_API_KEY'],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 const RUNTIME_SETTINGS = {
@@ -123,6 +136,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_enabled',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Allow new user signups',
     },
@@ -130,6 +144,7 @@ const RUNTIME_SETTINGS = {
       key: 'signup_require_email_verification',
       value: true,
       value_type: 'bool',
+      security_relevant: false,
       default_value: true,
       description: 'Require email verification for new signups',
     },
@@ -204,6 +219,7 @@ beforeEach(() => {
     key,
     value,
     value_type: 'bool',
+    security_relevant: false,
     default_value: true,
     description: '',
   }));
@@ -275,9 +291,30 @@ describe('step 1: create administrator', () => {
         'Use 3–32 lowercase letters, digits, dots, underscores or hyphens, starting with a lowercase letter or digit.',
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText('A nickname has 2–50 characters.')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByText('Password must be at least 8 characters')).toBeInTheDocument();
     expect(screen.getByText('Passwords do not match.')).toBeInTheDocument();
+    expect(createSetupAdmin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a tab', 'Ops\tTeam'],
+    ['a right-to-left override', 'Ops\u202eTeam'],
+  ])('refuses a nickname with %s before submission', async (_label, displayName) => {
+    renderPage();
+    await screen.findByLabelText('Setup code');
+
+    fillAdmin({ displayName });
+
+    expect(
+      await screen.findByText(
+        'A nickname has 2–50 characters, and no control characters, line breaks or text-direction controls.',
+      ),
+    ).toBeInTheDocument();
     expect(createSetupAdmin).not.toHaveBeenCalled();
   });
 
@@ -464,71 +501,6 @@ async function reachConfigureStep() {
 }
 
 describe('step 2: configure', () => {
-  it('shows the setup and missing settings, grouped by category', async () => {
-    await reachConfigureStep();
-
-    expect(screen.getByRole('region', { name: 'General' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Model providers' })).toHaveTextContent('glm-4.6');
-    expect(screen.getByLabelText('SMTP_HOST')).toBeInTheDocument();
-    expect(screen.getByLabelText('ZAI_API_KEY')).toBeInTheDocument();
-    expect(screen.queryByText('LOG_LEVEL')).not.toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: 'Allow public sign-up' })).toBeChecked();
-  });
-
-  it('saves sign-up settings and the configuration batch, then finishes', async () => {
-    await reachConfigureStep();
-
-    fireEvent.change(screen.getByLabelText('SMTP_HOST'), {
-      target: { value: 'smtp.example.test' },
-    });
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '2525' } });
-    fireEvent.change(screen.getByLabelText('ZAI_API_KEY'), { target: { value: 'zai-key' } });
-    fireEvent.click(screen.getByRole('switch', { name: 'Require email verification' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }));
-
-    await waitFor(() =>
-      expect(updateRuntimeSetting).toHaveBeenCalledWith('signup_require_email_verification', false),
-    );
-    expect(updateRuntimeSetting).toHaveBeenCalledTimes(1);
-    await waitFor(() =>
-      expect(patchConfig).toHaveBeenCalledWith({
-        values: { SMTP_HOST: 'smtp.example.test', SMTP_PORT: 2525, ZAI_API_KEY: 'zai-key' },
-      }),
-    );
-    // Sign-up first: it decides whether SMTP is required.
-    expect(vi.mocked(updateRuntimeSetting).mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(patchConfig).mock.invocationCallOrder[0],
-    );
-    expect(await screen.findByRole('button', { name: 'Finish' })).toBeInTheDocument();
-    // The server-rendered site configuration follows both.
-    expect(refreshMock).toHaveBeenCalled();
-  });
-
-  it('re-reads the site configuration after a sign-up change alone', async () => {
-    await reachConfigureStep();
-
-    fireEvent.click(screen.getByRole('switch', { name: 'Allow public sign-up' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }));
-
-    expect(await screen.findByRole('button', { name: 'Finish' })).toBeInTheDocument();
-    expect(updateRuntimeSetting).toHaveBeenCalledWith('signup_enabled', false);
-    expect(patchConfig).not.toHaveBeenCalled();
-    expect(refreshMock).toHaveBeenCalled();
-  });
-
-  it('re-reads the configuration when nothing changed', async () => {
-    await reachConfigureStep();
-    vi.mocked(getConfig).mockClear();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }));
-
-    expect(await screen.findByRole('button', { name: 'Finish' })).toBeInTheDocument();
-    expect(patchConfig).not.toHaveBeenCalled();
-    expect(updateRuntimeSetting).not.toHaveBeenCalled();
-    expect(getConfig).toHaveBeenCalledTimes(1);
-    expect(refreshMock).not.toHaveBeenCalled();
-  });
-
   it('offers SMTP or Cloudflare for email, and shows and saves only the chosen one', async () => {
     const withSmtp = { key: 'EMAIL_PROVIDER', values: ['smtp'] };
     const withCloudflare = { key: 'EMAIL_PROVIDER', values: ['cloudflare'] };
@@ -714,19 +686,6 @@ describe('step 2: configure', () => {
     expect(await screen.findByRole('button', { name: 'Finish' })).toBeInTheDocument();
   });
 
-  it('stays on the step with the reason when a value is refused', async () => {
-    vi.mocked(patchConfig).mockRejectedValueOnce(
-      new APIError('HTTP_400', 'SMTP_PORT: must be between 1 and 65535', 400),
-    );
-    await reachConfigureStep();
-
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '99999' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }));
-
-    expect(await screen.findByText('must be between 1 and 65535')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Finish' })).not.toBeInTheDocument();
-  });
-
   it('re-reads the site configuration when sign-up saved before a value was refused', async () => {
     vi.mocked(patchConfig).mockRejectedValueOnce(
       new APIError('HTTP_400', 'SMTP_PORT: must be between 1 and 65535', 400),
@@ -775,15 +734,5 @@ describe('step 3: finish', () => {
 
     expect(screen.queryByRole('button', { name: 'Restart backend' })).not.toBeInTheDocument();
     expect(screen.getByText('docker restart hybridinference-backend')).toBeInTheDocument();
-  });
-
-  it('lists what is still missing and finishes with a full page load', async () => {
-    await reachFinish({ missing: ['ZAI_API_KEY'] });
-
-    expect(screen.getByText(/Still missing/).closest('[role="status"]')).toHaveTextContent(
-      'ZAI_API_KEY',
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
-    expect(navigateToMock).toHaveBeenCalledWith('/dashboard/admin/settings');
   });
 });

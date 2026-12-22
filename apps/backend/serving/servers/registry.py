@@ -1,13 +1,11 @@
 """Model registry and configuration loader.
 
-This module builds provider adapters from configuration and registers them on a
-``FixedRouter``. Runtime catalogs come from Admin/database documents; explicit
-legacy file and environment registration functions remain compatibility APIs.
+This module builds provider adapters from the ``MODEL_CATALOG`` document and
+registers them on a ``FixedRouter``.
 """
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import logging
 import math
@@ -16,8 +14,6 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
-
-import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +34,7 @@ from serving.adapters import (
 from serving.adapters.base import (
     BaseAdapter,
     validate_admission,
+    validate_admission_lease_socket,
     validate_persisted_deployment_type,
 )
 from serving.adapters.reasoning_effort import (
@@ -53,25 +50,25 @@ from serving.config.provider_labels import DISPLAY_NAME_METADATA_KEY
 from serving.config.reasoning_effort_presets import find_reasoning_effort_preset
 from serving.model_access import default_required_role_for_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
+from serving.utils.ip_classification import is_public_unicast, parse_ip
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
-    from pathlib import Path
 
     from routing.routers import FixedRouter
 
 
 @dataclass
 class ModelRegistrationInfo:
-    """Per-model metadata returned from YAML registration.
+    """Per-model metadata returned from catalog registration.
 
     Attributes:
         model_id: Canonical model identifier.
         aliases: Alternate model_ids that share this model's route.
-        router: Strategy name from ``models.yaml`` ``router:`` field
+        router: Strategy name from the catalog entry's ``router`` field
             (e.g. ``"fixed"``, ``"routewise"``).  ``None`` means "use
-            ``default_router`` from routing.yaml".
-        router_params: Raw params dict from ``models.yaml`` ``router_params:``,
+            ``default_router`` from the routing policy".
+        router_params: Raw params dict from the entry's ``router_params``,
             passed to the strategy's Pydantic model by ``ModelRouterRegistry``.
             ``None`` means "use strategy defaults".
     """
@@ -84,7 +81,7 @@ class ModelRegistrationInfo:
 
 @dataclass
 class ModelLoadReport:
-    """What :func:`register_from_models_yaml` had to leave out, for callers to surface.
+    """What :func:`register_from_models_document` had to leave out, for callers to surface.
 
     Attributes:
         skipped_models: Models skipped because a setting their routes need is
@@ -144,13 +141,20 @@ _INTERNAL_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".cluster.loc
 
 
 def _is_non_public_or_internal_host(host: str) -> bool:
+    """Whether *host* is local, internal or not a public address.
+
+    An IP address is judged as every outbound guard judges it
+    (:func:`serving.utils.ip_classification.is_public_unicast`): IPv4 carried
+    in IPv6 by what it embeds, and site-local and the other special-purpose
+    IPv6 ranges as not public, whatever ``is_global`` says of them.
+    """
     if not host or host in _LOCAL_HOSTS:
         return True
     try:
-        ip = ipaddress.ip_address(host)
+        parse_ip(host)
     except ValueError:
         return "." not in host or host.endswith(_INTERNAL_HOST_SUFFIXES)
-    return not ip.is_global or ip.is_multicast
+    return not is_public_unicast(host)
 
 
 def normalize_legacy_catalog_deployment_types(raw_value: str) -> str | None:
@@ -371,6 +375,44 @@ def parse_openrouter_kind(kind: str) -> tuple[str, str | None]:
 # owns the endpoint -- a provider label in the catalog says nothing about it.
 _STREAM_USAGE_DEFAULT_KINDS = frozenset({"deepseek", "zai", "kimi", "minimax", "sglang", "vllm"})
 
+#: Why a route that hides its reasoning must ask for stream usage: the catalog
+#: refuses the declaration with it, and Admin's route editor a route it would
+#: copy the flag to.
+HIDES_REASONING_NEEDS_STREAM_USAGE = (
+    "hides_reasoning needs a route that asks for stream usage (include_usage_in_stream: "
+    "true): without that usage a stream that runs to its end is billed for its visible "
+    "text alone, less than one cut off before its end"
+)
+
+
+def _route_asks_for_stream_usage(base_kind: str, route: dict[str, Any]) -> bool:
+    """Whether the adapter a route declares asks its upstream for usage in a stream.
+
+    As :func:`_build_adapter` builds it: OpenRouter's adapter always asks; any
+    other kind asks when the route says ``include_usage_in_stream: true``, or,
+    for the kinds in :data:`_STREAM_USAGE_DEFAULT_KINDS`, unless it says
+    ``false``. A backend extension's factory is given the route's configuration
+    before those defaults, so on a kind it serves only the route's own ``true``
+    counts.
+    """
+    extension = base_kind in ADAPTER_FACTORIES
+    if base_kind == "openrouter" and not extension:
+        return True
+    if "include_usage_in_stream" in route:
+        return route["include_usage_in_stream"] is True
+    return base_kind in _STREAM_USAGE_DEFAULT_KINDS and not extension
+
+
+def adapter_asks_for_stream_usage(adapter: Any) -> bool:
+    """Whether a built adapter asks its upstream for usage in a stream.
+
+    The OpenAI-compatible adapter asks when its ``include_usage_in_stream`` is
+    on; OpenRouter's always asks (``OpenRouterAdapter._augment_payload``).
+    """
+    if isinstance(adapter, OpenRouterAdapter):
+        return True
+    return getattr(adapter.config, "include_usage_in_stream", False) is True
+
 
 #: The largest context or output length a catalog entry may declare.
 _MAX_TOKENS = 10_000_000
@@ -381,12 +423,9 @@ _MAX_TOKENS = 10_000_000
 _ROUTE_ONLY_FIELDS = {
     "deployment_type": "",
     "embeddings_path": "",
-    "admission": (
-        ": it states what answers at one address, the engine or an admission process beside it"
-    ),
-    "admission_json_formats": (
-        ": it states what one admission process passes on to the engine behind it"
-    ),
+    "admission": ": it identifies who manages admission to one engine",
+    "admission_lease_socket": ": it grants access to one SGLang engine",
+    "admission_json_formats": ": it states which formats one leased engine supports",
     "include_usage_in_stream": (
         ": whether an upstream answers stream_options.include_usage is a fact about "
         "one endpoint, not about every route a model has"
@@ -394,6 +433,10 @@ _ROUTE_ONLY_FIELDS = {
     "null_cache_details_means_miss": (
         ": it states that one server was started with cache reporting on, which "
         "cannot be true of every route a model has"
+    ),
+    "hides_reasoning": (
+        ": whether an upstream reasons unasked and streams none of it is a fact about "
+        "one endpoint, not about every route a model has"
     ),
     EFFORT_MAP_FIELD: ": it states which values one server accepts",
 }
@@ -423,7 +466,7 @@ def _json_type(value: object) -> str:
     return type(value).__name__
 
 
-def check_models_document(data: Any) -> list[Any]:
+def check_models_document(data: Any, *, in_force: bool = False) -> list[Any]:
     """Check a whole catalog the way :func:`check_model_entry` checks one entry.
 
     Keys other than ``models`` are left to their own readers (``auto``) or
@@ -431,11 +474,17 @@ def check_models_document(data: Any) -> list[Any]:
     keeps its anchor blocks. A name claimed by two models is registration's to
     warn about, not a reason to refuse the catalog.
 
+    With *in_force*, only the top-level document shape is required so an
+    already-stored catalog with one outdated entry keeps serving its valid
+    models and remains editable in Admin; writes keep ``in_force=False`` and
+    refuse any invalid entry.
+
     Returns:
         The model entries; an absent or null ``models`` is an empty catalog.
 
     Raises:
-        RegistryConfigError: The first entry registration would refuse.
+        RegistryConfigError: The catalog shape (or, unless *in_force*, the first
+            model entry) is not one registration accepts.
     """
     if not isinstance(data, dict):
         raise RegistryConfigError("the model catalog must be an object")
@@ -444,9 +493,31 @@ def check_models_document(data: Any) -> list[Any]:
         return []
     if not isinstance(models, list):
         raise RegistryConfigError("models must be a list")
-    for index, model in enumerate(models):
-        check_model_entry(model, index=index)
+    if not in_force:
+        for index, model in enumerate(models):
+            check_model_entry(model, index=index)
     return models
+
+
+def catalog_entry_problems(data: Any, *, default_router: str | None = None) -> list[str]:
+    """Return every per-model validation problem in *data*, in declaration order."""
+    if not isinstance(data, dict):
+        return ["the model catalog must be an object"]
+    models = data.get("models")
+    if models is None:
+        return []
+    if not isinstance(models, list):
+        return ["models must be a list"]
+    problems: list[str] = []
+    for index, model in enumerate(models):
+        try:
+            # Resolve inherited params only with the policy from the same snapshot.
+            if default_router and isinstance(model, dict) and model.get("router") is None:
+                model = {**model, "router": default_router}
+            check_model_entry(model, index=index)
+        except RegistryConfigError as exc:
+            problems.append(str(exc))
+    return problems
 
 
 def check_model_entry(model: Any, *, index: int = 0) -> None:
@@ -507,16 +578,30 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
     _check_lab_machine(model, model.get("route_metadata"), where)
     if model.get("router") is not None:
         _check_router(model["router"], model.get("router_params"), where)
+    elif model.get("router_params") is not None and not isinstance(model["router_params"], dict):
+        raise RegistryConfigError(f"router_params must be an object ({where})")
     routes = model.get("route")
     if not routes:
         # Registration gives a model without a route list one route of the
         # kind its provider names.
         _check_route(model, {}, where)
-        return
-    if not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
+        routes = []
+    elif not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
         raise RegistryConfigError(f"route must be a list of objects ({where})")
     for number, route in enumerate(routes, start=1):
         _check_route(model, route, f"{where}, route {number}")
+    if model.get("router") == "nimbus":
+        # Static Nimbus is built before runtime bindings are replayed. Check
+        # both pools here and let attach_route_table recheck after expansion.
+        if not any(route.get("admission") == "nimbus" for route in routes):
+            raise RegistryConfigError(
+                f'router: nimbus needs a route with admission: "nimbus" ({where})'
+            )
+        if not any(
+            route.get("admission") is None and route.get("deployment_type") != "self_hosted"
+            for route in routes
+        ):
+            raise RegistryConfigError(f"router: nimbus needs a cloud route ({where})")
 
 
 def _check_router(name: Any, params: Any, where: str) -> None:
@@ -540,14 +625,7 @@ def _check_router(name: Any, params: Any, where: str) -> None:
 
 
 def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
-    """Refuse an ``admission_json_formats`` that could not mean what it says.
-
-    It states what the admission process at the route passes on to its engine,
-    so it stands only beside an ``admission`` that names one (``null`` names
-    none), and as a real boolean, since a quoted ``"false"`` would read as on.
-    On, it also needs the model's ``supports_structured_output``, without which
-    the adapter sends the route no format to pass on.
-    """
+    """Only a leased route on a structured-output model can opt into JSON formats."""
     if "admission_json_formats" not in route:
         return
     value = route["admission_json_formats"]
@@ -564,6 +642,11 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
             "admission_json_formats needs the model's supports_structured_output, without "
             f"which the route is sent no response_format ({where})"
         )
+
+
+def catalog_model_type(model: dict[str, Any]) -> str:
+    """Resolve the model type used to choose the chat or embedding registry."""
+    return model.get("type") or model.get("model_type") or "chat"
 
 
 def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
@@ -603,12 +686,36 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             validate_persisted_deployment_type(route["deployment_type"])
         except ValueError as exc:
             raise RegistryConfigError(f"{exc} ({where})") from None
-    if "admission" in route:
-        try:
-            validate_admission(route["admission"])
-        except ValueError as exc:
-            raise RegistryConfigError(f"{exc} ({where})") from None
-    for flag in ("include_usage_in_stream", "null_cache_details_means_miss"):
+    try:
+        admission = validate_admission(route.get("admission"))
+        validate_admission_lease_socket(route.get("admission_lease_socket"), admission)
+    except ValueError as exc:
+        raise RegistryConfigError(f"{exc} ({where})") from None
+    if admission == "nimbus" and (
+        route.get("deployment_type") != "self_hosted"
+        or base_kind not in ("sglang", "openai_compat")
+        or base_kind in ADAPTER_FACTORIES
+        or catalog_model_type(model) != "chat"
+    ):
+        raise RegistryConfigError(
+            "admission_lease_socket requires a self_hosted SGLang chat route "
+            f"(kind: sglang or openai_compat) ({where})"
+        )
+    provider_type = route.get("provider_type")
+    if isinstance(provider_type, str):
+        provider_type = provider_type.strip().lower()
+    if model.get("router") == "nimbus" and provider_type in ("quota", "concurrency"):
+        if route.get("admission") == "nimbus":
+            raise RegistryConfigError(
+                f"Nimbus admission routes cannot use provider_type {provider_type!r} ({where})"
+            )
+        params = model.get("router_params")
+        if not isinstance(params, dict) or params.get("routewise") is None:
+            raise RegistryConfigError(
+                f"provider_type {provider_type!r} on router: nimbus requires "
+                f"router_params.routewise ({where})"
+            )
+    for flag in ("include_usage_in_stream", "null_cache_details_means_miss", "hides_reasoning"):
         # `bool("false")` is True: a quoted scalar would turn an explicit
         # opt-out into an opt-in with nothing in the log. null is refused too:
         # absent means "keep the kind default", which is not "explicitly off".
@@ -616,6 +723,20 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             raise RegistryConfigError(
                 f"{flag} must be a boolean, not {_json_type(route[flag])} ({where})"
             )
+    if route.get("hides_reasoning") and base_kind in _NATIVE_ADAPTER_KINDS:
+        # Those adapters read reasoning from the stream itself: a thinking
+        # block, or the usage a Gemini frame carries.
+        raise RegistryConfigError(
+            "hides_reasoning is read by the OpenAI-compatible adapter; this route's kind "
+            f"reports its reasoning itself ({where})"
+        )
+    if route.get("hides_reasoning") and not _route_asks_for_stream_usage(base_kind, route):
+        # A stream that finishes is billed the usage it ends with or, with
+        # none, the adapter's estimate of the text it read, which leaves the
+        # hidden reasoning out; the floor is only for a stream cut off before
+        # that usage. Without usage the route would bill a stream it lets
+        # finish less than one the client leaves.
+        raise RegistryConfigError(f"{HIDES_REASONING_NEEDS_STREAM_USAGE} ({where})")
     _check_admission_json_formats(model, route, where)
     if route.get("embeddings_path") is not None:
         _check_embeddings_path(route["embeddings_path"], where)
@@ -642,6 +763,11 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
             raise RegistryConfigError(
                 f"processor must be one of: {', '.join(sorted(_PROCESSOR_MAP))} ({where})"
             )
+    currency = (
+        route["pricing_currency"] if "pricing_currency" in route else model.get("pricing_currency")
+    )
+    if currency is not None and currency not in ("USD", "CNY"):
+        raise RegistryConfigError(f"pricing_currency must be USD or CNY ({where})")
     schedule = (
         route["pricing_schedule"] if "pricing_schedule" in route else model.get("pricing_schedule")
     )
@@ -679,7 +805,7 @@ def _check_lab_machine(model: dict[str, Any], metadata: Any, where: str) -> None
             f"route_metadata.{LAB_MACHINE_METADATA_KEY} must be a machine id matching "
             f"{LAB_MACHINE_ID_PATTERN} ({where})"
         )
-    if (model.get("type") or model.get("model_type") or "chat") == "embedding":
+    if catalog_model_type(model) == "embedding":
         raise RegistryConfigError(
             f"route_metadata.{LAB_MACHINE_METADATA_KEY} is for chat routes: an embedding "
             f"model's routes serve interactive requests directly ({where})"
@@ -1096,115 +1222,27 @@ def _register_key_adapters(providers: set[str], registrations: list[tuple[str, o
         dynamic_keys.register_adapter_for_provider(provider_key, adapter)
 
 
-def register_from_models_yaml(
-    router: FixedRouter,
-    path: Path,
-    embedding_adapters: dict[str, Any] | None = None,
-    *,
-    continue_on_missing_env: bool = False,
-    report: ModelLoadReport | None = None,
-) -> tuple[int, list[ModelRegistrationInfo]]:
-    """Register models and routes from a YAML configuration file.
-
-    Example schema::
-
-        models:
-            context_length: 131072
-            max_output_length: 8192
-            supports_tools: true
-            supports_structured_output: true
-            supported_params: [temperature, top_p, top_k, min_p, max_tokens, stop, seed]
-            aliases: ["test-model-instruct"]
-            route:
-              - kind: zai
-                weight: 1.0
-                base_url: ${LLAMA_BASE_URL}
-                api_key: ${LLAMA_API_KEY}
-              # Optional per-route relabelling: two endpoints of the same kind
-              # report as separate providers in api_logs and the dashboard.
-              - kind: vllm
-                weight: 1.0
-                provider: local-a
-                provider_display_name: "Local box A"
-                base_url: ${LOCAL_A_URL}
-
-    Args:
-        router: Executor to receive registered routes.
-        path: Path to the YAML configuration file.
-        embedding_adapters: Receives the embedding models' adapters.
-        continue_on_missing_env: Skip a model whose required setting is unset
-            instead of raising.
-        report: Receives the models skipped that way.
-
-    Returns:
-        Tuple of (count of registered route identifiers including aliases,
-        list of ModelRegistrationInfo for each model).
-    """
-    if not path.exists():
-        return 0, []
-    return register_from_models_text(
-        router,
-        path.read_text(),
-        embedding_adapters=embedding_adapters,
-        continue_on_missing_env=continue_on_missing_env,
-        report=report,
-        origin=str(path),
-    )
-
-
-def register_from_models_text(
-    router: FixedRouter,
-    text: str,
-    embedding_adapters: dict[str, Any] | None = None,
-    *,
-    continue_on_missing_env: bool = False,
-    report: ModelLoadReport | None = None,
-    origin: str = "the database route catalog",
-) -> tuple[int, list[ModelRegistrationInfo]]:
-    """Register models and routes from a YAML document.
-
-    Args:
-        router: Executor to receive registered routes.
-        text: YAML document. ``${VAR}`` references stay unresolved in the text
-            and resolve here, the same way the file loader resolves them.
-        embedding_adapters: Receives the embedding models' adapters.
-        continue_on_missing_env: Skip a model whose required setting is unset
-            instead of raising.
-        report: Receives the models skipped that way.
-        origin: Named in the skip logs. The file loader passes the path.
-
-    Returns:
-        Tuple of (count of registered route identifiers including aliases,
-        list of ModelRegistrationInfo for each model).
-    """
-    return register_from_models_document(
-        router,
-        yaml.safe_load(text) or {},
-        embedding_adapters=embedding_adapters,
-        continue_on_missing_env=continue_on_missing_env,
-        report=report,
-        origin=origin,
-    )
-
-
 def register_from_models_document(
     router: FixedRouter,
     data: dict[str, Any],
     embedding_adapters: dict[str, Any] | None = None,
     *,
     continue_on_missing_env: bool = False,
+    skip_invalid_entries: bool = False,
     report: ModelLoadReport | None = None,
     origin: str = "Admin model catalog",
     shared_db_key_providers: Collection[str] | None = None,
 ) -> tuple[int, list[ModelRegistrationInfo]]:
     """Register a database model document through the existing adapter boundary.
 
-    All of it or none of it. Every entry is checked (:func:`check_model_entry`)
-    and every adapter built before anything reaches *router*,
-    *embedding_adapters* or the provider-key registry, so an entry that cannot
-    register leaves them as they were instead of serving the models listed
-    before it. A model whose setting is unset is skipped instead, when
-    *continue_on_missing_env* allows.
+    By default (*skip_invalid_entries* false), registration is all or nothing:
+    every entry is checked (:func:`check_model_entry`) and every adapter built
+    before anything reaches *router*, *embedding_adapters* or the provider-key
+    registry, so an entry that cannot register leaves them as they were. When
+    *skip_invalid_entries* is true (startup loading an already-stored catalog),
+    invalid entries are logged and skipped individually so remaining valid
+    models and their router settings still load. A model whose setting is unset
+    is skipped instead, when *continue_on_missing_env* allows.
 
     *shared_db_key_providers* names the providers that hold active Keys-tab
     keys ``dynamic_keys.apply_db_keys_at_boot`` will inject into catalog routes
@@ -1215,15 +1253,15 @@ def register_from_models_document(
     the boot injection to fill.
 
     Raises:
-        RegistryConfigError: An entry cannot be registered; the message names
-            the model.
+        RegistryConfigError: The catalog shape is invalid, or an entry cannot be
+            registered and *skip_invalid_entries* is false.
         MissingEnvBackedKeyError: A setting a model needs is unset, and
             *continue_on_missing_env* is false.
     """
-    models: list[dict[str, Any]] = check_models_document(data)
+    models: list[dict[str, Any]] = check_models_document(data, in_force=skip_invalid_entries)
     count = 0
     model_infos: list[ModelRegistrationInfo] = []
-    # What registration writes, applied only once every model is built.
+    # What registration writes, applied only once every valid model is built.
     registrations: list[Callable[[], None]] = []
     # A model whose credential is unset is skipped, one warning per model, deep
     # in the log. Someone following the quickstart sees only an empty
@@ -1236,8 +1274,11 @@ def register_from_models_document(
     # second model to claim a name silently wins and the first one's alias
     # resolves to somebody else's model — with nothing anywhere saying so.
     alias_owner: dict[str, str] = {}
-    for m in models:
+    for index, m in enumerate(models):
         try:
+            if skip_invalid_entries:
+                check_model_entry(m, index=index)
+
             # ${VAR} expansion for base_url/api_key in both top-level and route
             # entries: the database-backed setting, then the environment, then
             # the setting's registered default (resolve_reference).
@@ -1487,6 +1528,13 @@ def register_from_models_document(
                 adapter_cfg["base_url"] = base_url
                 adapter_cfg["deployment_type"] = deployment_type
                 adapter_cfg["deployment_type_inferred"] = raw_deployment_type is None
+                # Whether the catalog stated the model's window and output limit
+                # (ModelConfig.token_limits_declared). Left out, a route serves
+                # with ModelConfig's defaults, which no request is capped at.
+                adapter_cfg["token_limits_declared"] = all(
+                    top_cfg.get(name) is not None
+                    for name in ("context_length", "max_output_length")
+                )
                 adapter_cfg["api_key"] = api_key
                 adapter_cfg["api_keys"] = api_keys
                 # Normalize bracket-form openrouter kind to base "openrouter" for the
@@ -1575,22 +1623,13 @@ def register_from_models_document(
                 else:
                     adapter_cfg.pop("null_cache_details_means_miss", None)
 
-                # Which admission process answers at this endpoint in the
-                # engine's place. Route-level only, like the flag above: it
-                # states what one address serves, and inherited by a cloud
-                # fallback it would have that route's 409s read as declines.
-                if "admission" in r:
-                    adapter_cfg["admission"] = r["admission"]
-                else:
-                    adapter_cfg.pop("admission", None)
-
-                # Whether that admission process passes a JSON response_format
-                # on to its engine. Route-level only, beside admission: it
-                # states what one process does (_check_admission_json_formats).
-                if "admission_json_formats" in r:
-                    adapter_cfg["admission_json_formats"] = r["admission_json_formats"]
-                else:
-                    adapter_cfg.pop("admission_json_formats", None)
+                # Admission belongs to one engine. A fallback must not inherit
+                # its socket or request leases for a different endpoint.
+                for key in ("admission", "admission_lease_socket", "admission_json_formats"):
+                    if key in r:
+                        adapter_cfg[key] = r[key]
+                    else:
+                        adapter_cfg.pop(key, None)
 
                 # Whether this upstream answers `stream_options.include_usage`
                 # with a final usage chunk. Route-level, because it is a fact
@@ -1606,6 +1645,15 @@ def register_from_models_document(
                 # normally does not.
                 if "include_usage_in_stream" in r:
                     adapter_cfg["include_usage_in_stream"] = r["include_usage_in_stream"]
+
+                # Whether this upstream reasons unasked and streams none of it
+                # (ModelConfig.hides_reasoning). Route-level only, like the flags
+                # above: the same model can have a route that shows its
+                # reasoning and one that hides it.
+                if "hides_reasoning" in r:
+                    adapter_cfg["hides_reasoning"] = r["hides_reasoning"]
+                else:
+                    adapter_cfg.pop("hides_reasoning", None)
 
                 # The route's strict public -> upstream reasoning-effort map
                 # (serving.adapters.reasoning_effort). Route-level ONLY: it is a
@@ -1779,7 +1827,7 @@ def register_from_models_document(
                 )
 
             # Determine model type: "embedding" models bypass FixedRouter
-            model_type = top_cfg.get("type") or top_cfg.get("model_type") or "chat"
+            model_type = catalog_model_type(top_cfg)
 
             model_id = str(top_cfg["id"])  # type: ignore
             aliases = (top_cfg.get("aliases") or []) or []
@@ -1882,18 +1930,46 @@ def register_from_models_document(
                     str(alias) for alias in (m.get("aliases") or [])
                 ]
             continue
-        except RegistryConfigError:
-            raise
+        except RegistryConfigError as exc:
+            if not skip_invalid_entries:
+                raise
+            logger.error("Skipping invalid model entry in %s: %s", origin, exc)
+            if report is not None and isinstance(m, dict):
+                raw_id = m.get("id")
+                if isinstance(raw_id, str) and raw_id.strip():
+                    raw_aliases = m.get("aliases")
+                    aliases = (
+                        [alias for alias in raw_aliases if isinstance(alias, str) and alias.strip()]
+                        if isinstance(raw_aliases, list)
+                        else []
+                    )
+                    report.skipped_models[raw_id] = aliases
+            continue
         except Exception as exc:
             # An adapter that would not build (a backend extension's factory,
             # say): name the model, as a refused entry is named.
-            raise RegistryConfigError(
-                f"model {m.get('id')!r} could not be registered: {exc!r}"
-            ) from exc
+            raw_id = m.get("id") if isinstance(m, dict) else None
+            wrapped = RegistryConfigError(f"model {raw_id!r} could not be registered: {exc!r}")
+            if not skip_invalid_entries:
+                raise wrapped from exc
+            logger.error("Skipping invalid model entry in %s: %s", origin, wrapped)
+            if report is not None and isinstance(raw_id, str) and raw_id.strip():
+                raw_aliases = m.get("aliases") if isinstance(m, dict) else None
+                aliases = (
+                    [alias for alias in raw_aliases if isinstance(alias, str) and alias.strip()]
+                    if isinstance(raw_aliases, list)
+                    else []
+                )
+                report.skipped_models[raw_id] = aliases
+            continue
 
-    # Every model is built: only now does anything reach the router.
+    # Every valid model is built: only now does anything reach the router.
     for register in registrations:
         register()
+    if report is not None and report.skipped_models:
+        served_ids = {info.model_id for info in model_infos}
+        for served_id in served_ids:
+            report.skipped_models.pop(served_id, None)
 
     if report is not None:
         report.unset_env_vars.update(unset_env_vars)

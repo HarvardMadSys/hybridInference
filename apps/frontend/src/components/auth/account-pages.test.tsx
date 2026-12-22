@@ -31,7 +31,9 @@ vi.mock('@/components/providers', () => ({
 
 vi.mock('@/lib/api/auth', () => ({
   signup: vi.fn(),
+  describeVerificationLink: vi.fn(),
   verifyEmail: vi.fn(),
+  confirmEmailBind: vi.fn(),
   forgotPassword: vi.fn(),
   resetPassword: vi.fn(),
   resendVerification: vi.fn(),
@@ -45,7 +47,7 @@ vi.mock('next/script', () => ({
   default: () => null,
 }));
 
-import { verifyEmail } from '@/lib/api/auth';
+import { describeVerificationLink } from '@/lib/api/auth';
 import { AUTH_DATA } from '@/components/auth/AuthForm';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
@@ -209,8 +211,11 @@ const SCENARIOS: Scenario[] = [
   {
     page: '/verify-email',
     async submit(wrap) {
-      // An expired link: the page offers to send a new one.
-      vi.mocked(verifyEmail).mockRejectedValueOnce(new Error('That link has expired.'));
+      // An expired link, refused as the page reads it: the page offers to send
+      // a new one.
+      vi.mocked(describeVerificationLink).mockRejectedValueOnce(
+        new Error('That link has expired.'),
+      );
       navigation.query = new URLSearchParams({ token: 'expired' });
       render(wrap(<VerifyEmailPage />));
       await screen.findByLabelText('Email');
@@ -303,7 +308,7 @@ describe('the data-auth hooks', () => {
     [
       '/verify-email, while the link is checked',
       async () => {
-        vi.mocked(verifyEmail).mockReturnValueOnce(new Promise(() => undefined));
+        vi.mocked(describeVerificationLink).mockReturnValueOnce(new Promise(() => undefined));
         navigation.query = new URLSearchParams({ token: 'pending' });
         render(<VerifyEmailPage />);
       },

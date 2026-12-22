@@ -35,6 +35,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving import organizations
 from serving.audit import AuditTarget
+from serving.auth.admin_emails import awaits_promotion
+from serving.auth.request_origin import require_console_origin
 from serving.auth.two_factor import (
     LOCK_EVERY_ATTEMPTS,
     LOCK_SECONDS,
@@ -73,7 +75,13 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/auth/two-factor", tags=["Authentication"])
+# Every request here that changes anything must come from the console:
+# serving.auth.request_origin.
+router = APIRouter(
+    prefix="/auth/two-factor",
+    tags=["Authentication"],
+    dependencies=[Depends(require_console_origin)],
+)
 
 _NOT_SET_UP = "Two-factor authentication is not set up for this account."
 _WRONG_CODE = "That code is not valid. Enter the current code from your authenticator app."
@@ -95,6 +103,24 @@ async def _account(op_store: Any, current_user: dict[str, Any]) -> dict[str, Any
     if not user_row:
         raise HTTPException(status_code=404, detail="User not found")
     return user_row
+
+
+def _required(current_user: dict[str, Any]) -> bool:
+    """Whether administrator access waits on this account's authenticator.
+
+    Where the deployment requires a second factor of administrators: for an
+    administrator, and for an ``ADMIN_EMAILS`` account still at its own role
+    with a verified address, which is made one only once it has an
+    authenticator (:mod:`serving.auth.admin_emails`).
+    """
+    return admin_two_factor_required() and (
+        bool(current_user["is_admin"])
+        or awaits_promotion(
+            current_user.get("email"),
+            current_user.get("role"),
+            current_user.get("email_verified"),
+        )
+    )
 
 
 def _held_off(until: datetime) -> HTTPException:
@@ -207,7 +233,13 @@ async def two_factor_status(
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
 ) -> TwoFactorStatusResponse:
-    """Say whether the account has an authenticator and whether this session owes a code."""
+    """Say whether the account has an authenticator and whether this session owes a code.
+
+    ``required`` is whether administrator access waits for one (:func:`_required`):
+    for an administrator, and for an ``ADMIN_EMAILS`` account, which is made
+    one only once it has an authenticator. The console shows either the
+    settings section that adds one.
+    """
     op_store = _store(op_store)
     user_id = current_user["user_id"]
     row = await op_store.get_two_factor(user_id)
@@ -216,7 +248,7 @@ async def two_factor_status(
     return TwoFactorStatusResponse(
         enabled=enabled,
         pending=bool(row and row.get("pending_session_id") == current_user.get("sid")),
-        required=bool(current_user["is_admin"]) and admin_two_factor_required(),
+        required=_required(current_user),
         session_verified=state.refusal(request_environment(request)) is None,
         recovery_codes_left=int(row["recovery_codes_left"]) if enabled else 0,
     )
@@ -425,19 +457,20 @@ async def remove_two_factor(
 ) -> TwoFactorStatusResponse:
     """Remove the account's authenticator and recovery codes; needs a recent code.
 
-    409 for an administrator where the deployment requires a second factor of
-    them: without one the account would have no administrator access left to
-    add it back with. Replace the device through ``/setup`` instead.
+    409 where administrator access waits on it (:func:`_required`, what the
+    status reports as ``required``, and the console then offers no way to turn
+    it off): an administrator would have no administrator access left to add
+    it back with, and an ``ADMIN_EMAILS`` account is made an administrator
+    through it. Replace the device through ``/setup`` instead.
     """
     op_store = _store(op_store)
     user_id = current_user["user_id"]
     if not has_authenticator(await op_store.get_two_factor(user_id)):
         raise HTTPException(status_code=409, detail=_NOT_SET_UP)
-    required = bool(current_user["is_admin"]) and admin_two_factor_required()
-    if required:
+    if _required(current_user):
         raise HTTPException(
             status_code=409,
-            detail="Administrators keep two-factor authentication on here. To change "
+            detail="Administrator access keeps two-factor authentication on here. To change "
             "devices, add the new authenticator; it replaces this one.",
         )
     await require_session_two_factor(

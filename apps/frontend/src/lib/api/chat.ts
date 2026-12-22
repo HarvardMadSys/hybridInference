@@ -12,6 +12,33 @@ interface ChatMessage {
   content: string;
 }
 
+// Only the question and the six turns before it reach the model
+// (MAX_HISTORY_MESSAGES in apps/backend/serving/rag/pipeline.py), and the
+// server refuses a turn longer than 32,000 characters or a request of more than
+// 50 turns (apps/backend/serving/servers/routers/rag.py), so a long
+// conversation sends only those six, each cut to that length. The page keeps
+// the question to that length as it is typed.
+const HISTORY_TURNS = 6;
+export const MAX_TURN_CHARS = 32_000;
+
+// The first `max` UTF-16 units of `text`, less the first half of a surrogate
+// pair the cut would split: alone it is no character, and the server would
+// take it into the conversation as one it cannot encode.
+function cutTurn(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+function turnsToSend(messages: ChatMessage[]): ChatMessage[] {
+  if (messages.length === 0) return messages;
+  const question = messages[messages.length - 1];
+  const history = messages
+    .slice(Math.max(0, messages.length - 1 - HISTORY_TURNS), -1)
+    .map((m) => ({ role: m.role, content: cutTurn(m.content, MAX_TURN_CHARS) }));
+  return [...history, question];
+}
+
 export interface RagSource {
   n: number;
   id: string;
@@ -74,7 +101,7 @@ export async function streamRagChat(opts: StreamRagChatOptions): Promise<void> {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      messages: opts.messages,
+      messages: turnsToSend(opts.messages),
       top_k: opts.topK,
       stream: true,
     }),

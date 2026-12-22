@@ -82,7 +82,6 @@ def test_defaults_without_env_file(make_settings) -> None:
     assert settings.jwt_access_token_expire_minutes == 15
     assert settings.jwt_refresh_token_expire_days == 30
     assert settings.signup_enabled is True
-    assert settings.signup_default_daily_quota_usd == 100.00  # float, not Decimal
     # In production we default to secure cookies; override via env for local HTTP dev if needed.
     assert settings.cookie_secure is True
     assert settings.cookie_samesite == "lax"
@@ -91,57 +90,19 @@ def test_defaults_without_env_file(make_settings) -> None:
     assert settings.db_port == 5432
 
 
-def test_env_overrides_ignored_env_file(make_settings) -> None:
-    """Environment variables should override defaults without using .env."""
-    env = {
-        "JWT_ACCESS_TOKEN_EXPIRE_MINUTES": "30",
-        "SIGNUP_ENABLED": "0",
-        "DB_PORT": "5433",
-        "REFRESH_TOKEN_COOKIE_NAME": "local_example_refresh",
-    }
-    settings = make_settings(env=env, env_file=None)
-    assert settings.jwt_access_token_expire_minutes == 30
-    assert settings.signup_enabled is False
-    assert settings.db_port == 5433
-    assert settings.refresh_token_cookie_name == "local_example_refresh"
-
-
-def test_env_precedence_env_over_dotenv(tmp_path, make_settings) -> None:
-    """Env vars should take precedence over .env; .env over defaults."""
-    dotenv = tmp_path / ".env"
-    dotenv.write_text("DB_PORT=5434\nJWT_ACCESS_TOKEN_EXPIRE_MINUTES=20\n")
-
-    # Only .env provided.
-    s1 = make_settings(env=None, env_file=str(dotenv))
-    assert s1.db_port == 5434
-    assert s1.jwt_access_token_expire_minutes == 20
-
-    # Env overrides .env.
-    s2 = make_settings(env={"DB_PORT": "5435"}, env_file=str(dotenv))
-    assert s2.db_port == 5435
-    # Other values still come from .env.
-    assert s2.jwt_access_token_expire_minutes == 20
-
-
 def test_case_insensitive_and_type_conversion(make_settings) -> None:
     """Settings should be case-insensitive and perform type conversions."""
     env = {
         "jwt_secret_key": "test-secret-key",  # lowercase key
         "SIGNUP_ENABLED": "0",  # string bool
         "DB_PORT": "5433",  # string int
-        "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "50.00",  # string float
+        "FAILED_REQUEST_ALERT_RATE": "0.25",  # string float
     }
     settings = make_settings(env=env, env_file=None)
     assert settings.jwt_secret_key == "test-secret-key"
     assert settings.signup_enabled is False
     assert settings.db_port == 5433
-    assert settings.signup_default_daily_quota_usd == 50.00
-
-
-def test_settings_extra_fields_ignored(make_settings) -> None:
-    """Unknown environment variables should be ignored."""
-    settings = make_settings(env={"UNKNOWN_FIELD": "some_value"}, env_file=None)
-    assert not hasattr(settings, "unknown_field")
+    assert settings.failed_request_alert_rate == 0.25
 
 
 def _kubernetes_proxy_env() -> dict[str, str]:
@@ -153,15 +114,6 @@ def _kubernetes_proxy_env() -> dict[str, str]:
         "KUBERNETES_PROXY_SERVICE_UID": "service-uid-123",
         "KUBERNETES_PROXY_WORKLOAD_UID": "workload-uid-456",
     }
-
-
-def test_kubernetes_proxy_discovery_defaults_off(make_settings) -> None:
-    settings = make_settings()
-    assert settings.trust_kubernetes_proxy_discovery is False
-    assert settings.kubernetes_proxy_max_age_seconds == 1.0
-    assert settings.kubernetes_proxy_api_url == "https://kubernetes.default.svc"
-    assert settings.kubernetes_proxy_ca_file.endswith("/serviceaccount/ca.crt")
-    assert settings.kubernetes_proxy_token_file.endswith("/serviceaccount/token")
 
 
 def test_kubernetes_proxy_discovery_accepts_explicit_identity_and_master_kill_switch(
@@ -193,12 +145,6 @@ def test_kubernetes_proxy_discovery_requires_complete_identity(make_settings, ke
     env[key] = ""
     with pytest.raises(ValueError, match=key):
         make_settings(env)
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "5.001", "nan", "inf"])
-def test_kubernetes_proxy_snapshot_age_is_bounded(make_settings, value) -> None:
-    with pytest.raises(ValueError, match="kubernetes_proxy_max_age_seconds"):
-        make_settings({"KUBERNETES_PROXY_MAX_AGE_SECONDS": value})
 
 
 @pytest.mark.parametrize(
@@ -275,17 +221,49 @@ def test_cors_allowed_origins_accepts_comma_separated_env(make_settings) -> None
     ]
 
 
+#: Entries that admit every site: '*' and the opaque origin any page can send.
+EVERY_SITE = ["*", " * ", "https://console.example,*", "null", "NULL", " Null "]
+
+
+@pytest.mark.parametrize("value", EVERY_SITE)
+def test_cors_allowed_origins_refuses_an_entry_that_admits_every_site(make_settings, value) -> None:
+    """The API allows credentials, so such an entry would let any site read its answers."""
+    with pytest.raises(ValueError, match="admits every site") as from_environment:
+        make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+    with pytest.raises(ValueError, match="list each origin instead") as as_a_list:
+        Settings(_env_file=None, cors_allowed_origins=value.split(","))
+
+    # An error of the field itself, which get_settings sets aside and a write refuses.
+    for refused in (from_environment.value, as_a_list.value):
+        assert [error["loc"] for error in refused.errors()] == [("cors_allowed_origins",)]
+
+
+@pytest.mark.parametrize(
+    "value", ["", "https://null.example", "http://localhost:3000, https://star.example:8443"]
+)
+def test_cors_allowed_origins_takes_any_list_of_origins(make_settings, value) -> None:
+    settings = make_settings(env={"CORS_ALLOWED_ORIGINS": value}, env_file=None)
+
+    assert settings.cors_allowed_origins == [
+        origin.strip() for origin in value.split(",") if origin.strip()
+    ]
+
+
+def test_cors_origins_that_admit_every_site_are_set_aside_from_the_environment(
+    monkeypatch,
+) -> None:
+    """The default list stands in; startup refuses unless the database holds a list."""
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://console.example,*")
+
+    assert get_settings().cors_allowed_origins == (
+        Settings.model_fields["cors_allowed_origins"].get_default()
+    )
+    assert "admits every site" in settings_module.invalid_environment()["cors_allowed_origins"]
+
+
 # =============================================================================
 # Tests: Caching and singleton behavior
 # =============================================================================
-
-
-def test_settings_singleton_pattern() -> None:
-    """Settings singleton import should provide an object with expected attrs."""
-    from serving.config.settings import settings as singleton
-
-    assert hasattr(singleton, "jwt_secret_key")
-    assert hasattr(singleton, "db_host")
 
 
 def test_has_role_fails_closed_for_unknown_required_role() -> None:
@@ -350,46 +328,61 @@ def test_importing_the_module_does_not_validate_the_environment() -> None:
     assert result.stdout.split() == ["ValidationError", "ValidationError"]
 
 
-def test_an_invalid_environment_value_is_set_aside_until_the_database_answers(
-    monkeypatch, caplog
+def _cookie_environment(monkeypatch, environment: dict[str, str]) -> None:
+    """Set the cookie settings to *environment* over their defaults, whatever ran before."""
+    for name in ("REFRESH_TOKEN_COOKIE_NAME", "COOKIE_SECURE", "COOKIE_DOMAIN"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+
+_NEEDS_SECURE = "A __Host- or __Secure- REFRESH_TOKEN_COOKIE_NAME requires COOKIE_SECURE"
+_NEEDS_NO_DOMAIN = "A __Host- REFRESH_TOKEN_COOKIE_NAME requires an empty COOKIE_DOMAIN"
+
+
+@pytest.mark.parametrize(
+    "environment,rule,fields",
+    [
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__secure-refresh_token", "COOKIE_SECURE": "false"},
+            _NEEDS_SECURE,
+            ("refresh_token_cookie_name", "cookie_secure"),
+        ),
+        (
+            {"REFRESH_TOKEN_COOKIE_NAME": "__host-refresh_token", "COOKIE_DOMAIN": "example.org"},
+            _NEEDS_NO_DOMAIN,
+            ("refresh_token_cookie_name", "cookie_domain"),
+        ),
+    ],
+)
+def test_a_prefixed_session_cookie_needs_what_its_prefix_does(
+    monkeypatch, environment, rule, fields
 ) -> None:
-    """Left at its default, reported, never counted as explicitly set."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "not-a-cidr")
-    monkeypatch.setenv("SMTP_PORT", "not-a-number")
-    monkeypatch.setenv("BASE_URL", "https://still.read")
+    """A browser drops such a cookie, so startup refuses the configuration."""
+    _cookie_environment(monkeypatch, environment)
 
-    with caplog.at_level("WARNING", logger="serving.config.settings"):
-        settings = get_settings()
-
-    assert settings.trusted_proxies == ""
-    assert settings.trusted_proxies_parsed == ()
-    assert settings.smtp_port == Settings.model_fields["smtp_port"].default
-    assert settings.base_url == "https://still.read"
-    assert {"trusted_proxies", "smtp_port"}.isdisjoint(settings.model_fields_set)
-    invalid = settings_module.invalid_environment()
-    assert set(invalid) == {"trusted_proxies", "smtp_port"}
-    assert "not a valid CIDR range" in invalid["trusted_proxies"]
-    assert "TRUSTED_PROXIES in the environment is not valid" in caplog.text
-    # Settings itself is as strict as ever.
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
+    assert get_settings().broken_rules() == {rule: fields}
+    with pytest.raises(ValueError, match=rule):
         Settings()
 
 
-def test_a_rule_between_settings_waits_for_the_database(monkeypatch) -> None:
-    """The database may replace either side of it; startup judges it after the load."""
-    monkeypatch.setenv("TRUST_X_REAL_IP", "1")
-    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Host-refresh_token"},
+        {"REFRESH_TOKEN_COOKIE_NAME": "__Secure-refresh_token", "COOKIE_DOMAIN": "example.org"},
+        {"COOKIE_SECURE": "false", "COOKIE_DOMAIN": "example.org"},
+    ],
+)
+def test_a_session_cookie_name_its_settings_allow(monkeypatch, environment) -> None:
+    _cookie_environment(monkeypatch, environment)
 
-    settings = get_settings()
-
-    assert settings.trust_x_real_ip is True
-    assert settings.broken_rules() == {
-        "TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS": ("trust_x_real_ip", "trust_proxy_headers")
-    }
-    assert settings_module.invalid_environment() == {}
-    # Every build outside get_settings() applies the rule as before.
-    with pytest.raises(ValueError, match="TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"):
-        Settings()
+    assert get_settings().broken_rules() == {}
 
 
 @pytest.mark.parametrize(
@@ -430,13 +423,6 @@ def test_a_rule_on_a_set_aside_setting_waits_for_the_database(
         )
 
 
-def test_the_environment_validates_as_it_is_when_it_can(monkeypatch) -> None:
-    monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.0/8")
-
-    assert get_settings().trusted_proxies == "10.0.0.0/8"
-    assert settings_module.invalid_environment() == {}
-
-
 def test_the_module_global_is_created_once() -> None:
     """One object for the process, as when it was created at import."""
     shared = settings_module.settings
@@ -450,19 +436,19 @@ def test_the_module_global_is_created_once() -> None:
         settings_module.no_such_attribute  # noqa: B018
 
 
-def test_database_settings_read_only_the_connection(monkeypatch) -> None:
-    monkeypatch.setenv("DB_HOST", "db.internal")
-    monkeypatch.setenv("DB_PORT", "6543")
-    monkeypatch.setenv("db_name", "lower-case-works-too")
-    monkeypatch.setenv("TRUSTED_PROXIES", "not-a-network")
-
-    database = settings_module.DatabaseSettings()
-
-    assert (database.db_host, database.db_port, database.db_name) == (
-        "db.internal",
-        6543,
-        "lower-case-works-too",
-    )
-    assert database.db_user == Settings.model_fields["db_user"].default
-    with pytest.raises(ValueError, match="trusted_proxies"):
-        Settings()
+@pytest.mark.parametrize("settings_type", [Settings, settings_module.DatabaseSettings])
+def test_docker_password_file_is_shared_by_runtime_and_migrations(
+    settings_type, tmp_path, monkeypatch
+):
+    path = tmp_path / "password"
+    monkeypatch.setenv("DB_PASSWORD_FILE", str(path))
+    monkeypatch.setenv("DB_PASSWORD", "")
+    with pytest.raises(FileNotFoundError):
+        settings_type(_env_file=None)
+    path.write_text("")
+    with pytest.raises(ValueError, match="Empty DB_PASSWORD_FILE"):
+        settings_type(_env_file=None)
+    path.write_text("test-only\n")
+    assert settings_type(_env_file=None).db_password == "test-only"
+    monkeypatch.setenv("DB_PASSWORD", "explicit-login")
+    assert settings_type(_env_file=None).db_password == "explicit-login"

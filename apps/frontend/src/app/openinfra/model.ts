@@ -76,17 +76,30 @@ export const MAX_POINTS = 86_400;
 /** The windows the gateway serves, in hours; a range is rounded up to one. */
 const WINDOWS = [0.25, 0.5, 1, 2, 3, 6, 12, 24, 48, 72, 168];
 
+/** The longest window, in hours, the gateway draws from its per-second samples. */
+const SAMPLE_HOURS = 24;
+/**
+ * The spacing of its 20-minute averages, in seconds: a longer window is drawn
+ * a multiple of it apart.
+ */
+const AVERAGE_GRAIN = 1200;
+
+/** The window the gateway serves for the last `hours`. */
+function servedWindow(hours: number): number {
+  return WINDOWS.find((w) => w >= hours) ?? 168;
+}
+
 /** The points a line has over the last `hours`, a point per `grain` seconds, as the gateway rounds the range. */
 function linePoints(hours: number, grain: number): number {
-  const window = WINDOWS.find((w) => w >= hours) ?? 168;
-  return (window * 3600) / grain;
+  return (servedWindow(hours) * 3600) / grain;
 }
 
 /**
  * Whether the last `hours` may be drawn a point per `grain` seconds by this
  * reader: freely (`open`), with the password (`password`), by an
  * administrator only (`admin`), or not at all (`refused`). An administrator
- * (`admin`) reads every spacing served without the password.
+ * (`admin`) reads every spacing served without the password. Past a day, only
+ * the 20-minute and hourly spacings are served.
  */
 export function grainAccess(
   hours: number,
@@ -94,6 +107,7 @@ export function grainAccess(
   admin = false,
 ): 'open' | 'password' | 'admin' | 'refused' {
   if (!admin && ADMIN_GRAINS.includes(grain)) return 'admin';
+  if (servedWindow(hours) > SAMPLE_HOURS && grain % AVERAGE_GRAIN !== 0) return 'refused';
   const points = linePoints(hours, grain);
   if (points > MAX_POINTS) return 'refused';
   if (admin) return 'open';
@@ -184,7 +198,7 @@ export interface DashboardView {
   kpis: ViewKpis;
   served: OpenInfraDashboard['served'];
   requests: OpenInfraDashboard['requests'];
-  request_shape?: OpenInfraDashboard['request_shape'];
+  request_shape: OpenInfraDashboard['request_shape'];
 }
 
 /** The snapshot's figures, plus the rates a deployment's tiles add. */
@@ -241,7 +255,7 @@ export function filterDash(data: OpenInfraDashboard, deployId: string): Dashboar
       ram_total_mb: sum(nodes.map((item) => item.mem_total_mb)),
     },
     requests: data.requests.filter((r) => r.server_id === server.id),
-    request_shape: data.request_shape && {
+    request_shape: {
       ...data.request_shape,
       servers: data.request_shape.servers.filter((s) => s.server_id === server.id),
     },
@@ -390,9 +404,9 @@ export interface DeploySummary {
  * `ttft_avg_s` is the mean over the requests that began answering in it, and
  * its `ttft_n` counts them, so each row weighs as much as the requests behind
  * it: a quiet minute with one slow prompt no longer counts as much as a busy
- * minute of fast ones, and the result follows the engine's own mean. Rows from
- * before there was a count (an older gateway, or a rollup it wrote) leave
- * every row weighing the same, as the mean did.
+ * minute of fast ones, and the result follows the engine's own mean. Rows
+ * stored before there was a count, rollups included, leave every row weighing
+ * the same, as the mean did.
  */
 export function meanTtft(rows: readonly OpenInfraHistoryRow[]): number | null {
   const values: number[] = [];

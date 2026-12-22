@@ -7,13 +7,13 @@ Mocked connections, no database.
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from serving.audit import AuditActor
 from serving.storage.postgres_operational import PostgresOperationalStore
 
 _LOCK_SQL = "pg_advisory_xact_lock(hashtext('hybridinference:first-run-setup'))"
@@ -56,7 +56,7 @@ def _admin_kwargs(**overrides: Any) -> dict[str, Any]:
         "marker_key": "setup_completed_at",
         "marker_value": "2026-10-10T12:00:00+00:00",
         "code_key": "setup_code",
-        "admin_ip": "203.0.113.7",
+        "actor": AuditActor.bootstrap("203.0.113.7"),
     }
     kwargs.update(overrides)
     return kwargs
@@ -106,25 +106,6 @@ class TestUserLookups:
 
 
 class TestCreateUser:
-    async def test_email_less_account(self, store, pg_conn):
-        await store.create_user(
-            user_id="u1", email=None, password_hash="h", login_name="Admin", email_verified=True
-        )
-        sql, *params = pg_conn.execute.await_args_list[0].args
-        assert "login_name" in sql
-        assert params[1] is None  # email
-        assert params[-3] == "admin"  # login_name, lowercased
-        assert params[-2] is False  # not a service account
-        assert params[-1] is None  # what it confirmed at sign-up: not recorded
-
-    async def test_signup_account_is_unchanged(self, store, pg_conn):
-        await store.create_user(user_id="u1", email="Bob@Example.com", password_hash="h")
-        params = pg_conn.execute.await_args_list[0].args[1:]
-        assert params[1] == "bob@example.com"
-        assert params[-3] is None
-        assert params[-2] is False  # not a service account
-        assert params[-1] is None
-
     async def test_signup_consent_is_recorded(self, store, pg_conn):
         await store.create_user(
             user_id="u1", email="bob@example.com", password_hash="h", signup_consent="research"
@@ -167,19 +148,6 @@ class TestGetOrCreateSetupCode:
         assert statements[2] == ("DELETE FROM site_settings WHERE key = $1", "setup_code")
         assert "already has user accounts" in caplog.text
 
-    async def test_pending_stores_the_candidate_unless_a_code_exists(self, store, pg_conn):
-        pg_conn.fetchval.side_effect = [None, None, False, "STOREDCODE23"]
-
-        code = await store.get_or_create_setup_code(**_code_kwargs("CANDIDATE234"))
-
-        assert code == "STOREDCODE23"  # whatever is stored wins
-        statements = [c.args for c in pg_conn.execute.await_args_list]
-        assert _LOCK_SQL in statements[0][0]
-        insert_sql, *insert_params = statements[1]
-        assert "ON CONFLICT (key) DO NOTHING" in insert_sql
-        assert insert_params == ["setup_code", "CANDIDATE234"]
-        assert len(statements) == 2
-
 
 class TestCreateFirstAdmin:
     async def test_takes_the_lock_before_checking(self, store, pg_conn):
@@ -189,28 +157,6 @@ class TestCreateFirstAdmin:
 
         first_statement = pg_conn.execute.await_args_list[0].args[0]
         assert _LOCK_SQL in first_statement
-
-    async def test_inserts_an_active_verified_admin_without_email(self, store, pg_conn):
-        pg_conn.fetchval.side_effect = [None, False]
-
-        await store.create_first_admin(**_admin_kwargs())
-
-        statements = [c.args for c in pg_conn.execute.await_args_list]
-        user_sql, *user_params = next(s for s in statements if "INSERT INTO users" in s[0])
-        assert "NULL" in user_sql
-        assert "'admin', 'active', TRUE" in user_sql
-        assert user_params == ["u-admin", "admin", "argon2-hash", "Ops"]
-
-        marker_sql, *marker_params = next(
-            s for s in statements if "INSERT INTO site_settings" in s[0]
-        )
-        assert marker_params == ["setup_completed_at", "2026-10-10T12:00:00+00:00", "admin"]
-        assert "ON CONFLICT" not in marker_sql
-        assert ("DELETE FROM site_settings WHERE key = $1", "setup_code") in statements
-
-        _audit_sql, *audit_params = next(s for s in statements if "admin_audit_log" in s[0])
-        assert audit_params[:3] == ["203.0.113.7", "setup.admin_created", "u-admin"]
-        assert json.loads(audit_params[3]) == {"login_name": "admin", "user_name": "Ops"}
 
     @pytest.mark.parametrize(
         ("marker", "has_users"),

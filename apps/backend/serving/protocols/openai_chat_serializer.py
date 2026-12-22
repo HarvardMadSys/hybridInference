@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
+#: Top-level key under which an adapter hands the Messages translator the stop
+#: string its engine matched. Internal like ``_routing``: OpenAI's schema has no
+#: such field, so the chat surface strips it.
+MATCHED_STOP_KEY = "_matched_stop"
+
+
 class SerializerMode(str, Enum):  # noqa: UP042 -- StrEnum changes str()/format(); convert after review
     """Public chat completions serializer modes."""
 
@@ -58,7 +64,8 @@ def resolve_mode(headers: Mapping[str, str]) -> SerializerMode:
 def sanitize_chunk(chunk_json: dict, mode: SerializerMode) -> SanitizeResult:
     """Sanitize a parsed chunk for the public API.
 
-    - Always strips _routing (internal metadata, never sent to client).
+    - Always strips _routing and _matched_stop (internal metadata, never sent
+      to client).
     - Drops chunks that were pure routing-metadata (no choices, no usage)
       so the synthetic ``_routing`` chunk emitted by FixedRouter never
       reaches the client.
@@ -71,6 +78,7 @@ def sanitize_chunk(chunk_json: dict, mode: SerializerMode) -> SanitizeResult:
     """
     usage_data = chunk_json.get("usage")
     routing_info = chunk_json.pop("_routing", None)
+    chunk_json.pop(MATCHED_STOP_KEY, None)
 
     # Suppress synthetic routing-only chunks (no choices, no usage). These are
     # emitted by FixedRouter.stream_chat_completion and RouteWiseRouter so
@@ -135,12 +143,13 @@ def sanitize_chunk(chunk_json: dict, mode: SerializerMode) -> SanitizeResult:
 def sanitize_response(response_json: dict, mode: SerializerMode) -> SanitizeResponseResult:
     """Sanitize a non-streaming chat completion response for the public API.
 
-    - Always strips `_routing`.
+    - Always strips `_routing` and `_matched_stop`.
     - In strict mode: removes message reasoning fields.
     - In passthrough mode: preserves message reasoning fields.
     """
     sanitized = dict(response_json)
     routing_info = sanitized.pop("_routing", None)
+    sanitized.pop(MATCHED_STOP_KEY, None)
 
     if mode == SerializerMode.REASONING_PASSTHROUGH:
         return SanitizeResponseResult(response_json=sanitized, routing_info=routing_info)

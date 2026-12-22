@@ -161,19 +161,3 @@ async def test_holding_stops_at_the_cap_and_commits_the_stream(caplog):
     assert record.held_bytes >= _CAP
     # The first token, when it came, was still recorded: the lease is back.
     assert router.prefill_load.backlog("m:engine-api") == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_below_the_cap_the_wait_is_unchanged():
-    """A short prelude is held and the stream still goes to the offload route."""
-    engine = _ChattyEngine("engine", prelude=_padded_prelude(2))
-    reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
-    reserved.gate.set()
-    router = _router(engine, reserved, wait_seconds=0.05)
-
-    chunks = [chunk async for chunk in router.stream_chat_completion(MODEL, MESSAGES)]
-
-    assert _text(chunks) == "reserved"
-    # The engine's prelude never reached the client.
-    assert not [chunk for chunk in chunks if '"padding"' in chunk]

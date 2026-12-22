@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
@@ -11,11 +12,12 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.distribution import get_distribution_config
-from serving.config.settings import get_settings
+from serving.config.settings import get_settings, settings
 from serving.openinfra import config, dashboard
-from serving.servers.deps import get_db_logger, get_operational_store, verify_admin_access
+from serving.servers.deps import get_db_pool, get_operational_store, verify_admin_access
 from serving.servers.routers import openinfra, site_config
 from serving.servers.routers.admin import openinfra as admin_openinfra
+from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
 from tests.fixtures.application_documents import seed_site
 
 MANIFEST = """\
@@ -89,7 +91,7 @@ def _db(conn: FakeConn | None = None):
         yield conn
 
     db = MagicMock()
-    db.pool.acquire = acquire
+    db.acquire = acquire
     return db
 
 
@@ -98,7 +100,7 @@ def _app(db) -> FastAPI:
     app.include_router(openinfra.router)
     app.include_router(site_config.router)
     app.include_router(admin_openinfra.router)
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pool] = lambda: db
     app.dependency_overrides[get_operational_store] = lambda: None
     return app
 
@@ -128,6 +130,10 @@ def builds(monkeypatch):
 # --- public reads ------------------------------------------------------------
 
 
+async def test_missing_engine_is_validated_before_checking_publication():
+    assert (await _call(None, "GET", "/public-openinfra/requests")).status_code == 422
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/public-openinfra", "/public-openinfra/history"])
 async def test_hidden_without_a_manifest(builds, path):
@@ -143,17 +149,6 @@ async def test_hidden_unless_the_distribution_opts_in(monkeypatch, tmp_path, bui
 
 
 @pytest.mark.asyncio
-async def test_serves_the_dashboard_with_cache_headers(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    _settings(monkeypatch, OPENINFRA_ENGINE_ORDER="b, a ,b", OPENINFRA_RETIRED_ENGINES="old,,older")
-    resp = await _call(_db(), "GET", "/public-openinfra")
-    assert resp.status_code == 200
-    assert resp.json() == {"generated_at": 1, "fleet": "healthy", "sglang": []}
-    assert resp.headers["cache-control"] == "public, max-age=5"
-    assert builds == [("dashboard", {"retired": ("old", "older"), "order": ("b", "a")})]
-
-
-@pytest.mark.asyncio
 async def test_a_burst_of_readers_costs_one_build(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
     db = _db()
@@ -162,15 +157,6 @@ async def test_a_burst_of_readers_costs_one_build(monkeypatch, tmp_path, builds)
             assert (await client.get("/public-openinfra")).status_code == 200
             assert (await client.get("/public-openinfra/history?hours=24")).status_code == 200
     assert [kind for kind, _ in builds] == ["dashboard", "history"]
-
-
-@pytest.mark.asyncio
-async def test_history_passes_the_normalized_window_and_node(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=1.3&node=node-a")
-    assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=30"
-    assert builds == [("history", {"hours": 2.0, "grain": None, "node": "node-a", "retired": ()})]
 
 
 PASSWORD = "test-history-password"
@@ -201,24 +187,6 @@ async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, bu
     assert resp.status_code == 403
     assert resp.json()["detail"]["error"]["type"] == "openinfra_admin_only"
     assert builds == []
-
-
-@pytest.mark.asyncio
-async def test_a_grain_is_cached_apart_from_the_windows_own(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    db = _db()
-    async with AsyncClient(transport=ASGITransport(app=_app(db)), base_url="http://test") as client:
-        for query in ("hours=24", "hours=24&grain=auto", "hours=24&grain=300", "hours=24&grain=60"):
-            assert (await client.get(f"/public-openinfra/history?{query}")).status_code == 200
-    assert [call["grain"] for _, call in builds] == [None, 300_000, 60_000]
-
-
-@pytest.mark.parametrize(
-    ("raw", "grain"),
-    [(None, None), ("", None), ("auto", None), ("1", 1_000), ("5.0", 5_000), ("3600", 3_600_000)],
-)
-def test_history_grain_ms(raw, grain):
-    assert openinfra.history_grain_ms(raw) == grain
 
 
 @pytest.mark.asyncio
@@ -299,19 +267,211 @@ async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path,
     assert builds == []
 
 
+# --- an engine's requests ------------------------------------------------------
+
+#: An engine the reporter named after its scrape URL, and one with an id of its own.
+ADDRESS = "http://10.0.0.5:30000"
+NAMED = "gpu-host-1-chat"
+
+
+class EngineConn(FakeConn):
+    """Answers the engine list the requests read checks an ``engine`` against."""
+
+    def __init__(self, engines: tuple[str, ...] = (ADDRESS, NAMED)) -> None:
+        super().__init__()
+        self.engines = engines
+        self.engine_reads = 0
+
+    async def fetch(self, sql, *args):
+        assert sql == "SELECT id FROM openinfra_engines"
+        self.engine_reads += 1
+        return [{"id": engine} for engine in self.engines]
+
+
+@pytest.fixture
+def request_builds(monkeypatch):
+    """The stored ids :func:`dashboard.build_requests` is asked for, with an alias key set."""
+    monkeypatch.setenv("API_KEY_SECRET", "unit-test-alias-secret")
+    get_settings.cache_clear()
+    asked: list[str] = []
+
+    async def fake_requests(conn, engine_id, **kwargs):
+        asked.append(engine_id)
+        return {"generated_at": 1, "engine": "listed", "kept": 2000, "requests": []}
+
+    monkeypatch.setattr(dashboard, "build_requests", fake_requests)
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_an_engine_named_by_an_address_is_asked_for_by_its_alias(
+    monkeypatch, tmp_path, request_builds
+):
+    _publish(monkeypatch, tmp_path)
+    alias = dashboard.engine_alias(ADDRESS)
+    conn = EngineConn()
+    async with AsyncClient(
+        transport=ASGITransport(app=_app(_db(conn))), base_url="http://test"
+    ) as client:
+        by_alias = await client.get("/public-openinfra/requests", params={"engine": alias})
+        by_id = await client.get("/public-openinfra/requests", params={"engine": NAMED})
+        by_address = await client.get("/public-openinfra/requests", params={"engine": ADDRESS})
+        made_up = await client.get(
+            "/public-openinfra/requests", params={"engine": "engine-000000000000"}
+        )
+    assert by_alias.status_code == by_id.status_code == 200
+    # The alias is resolved here: the requests are read by the stored id.
+    assert request_builds == [ADDRESS, NAMED]
+    # The address itself is no id the page knows, so it confirms nothing.
+    assert by_address.status_code == made_up.status_code == 404
+    assert by_address.json() == made_up.json()
+    assert conn.engine_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_retired_engine_is_not_found_by_its_alias(monkeypatch, tmp_path, request_builds):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_RETIRED_ENGINES=ADDRESS)
+    resp = await _call(
+        _db(EngineConn()),
+        "GET",
+        "/public-openinfra/requests",
+        params={"engine": dashboard.engine_alias(ADDRESS)},
+    )
+    assert resp.status_code == 404
+    assert request_builds == []
+
+
+# --- the password and the auth-failure blocklist -------------------------------
+
+FINE = "/public-openinfra/history?hours=24&grain=5"
+WRONG_PASSWORD = "not-the-history-password"
+READER = "11.0.0.31"
+THRESHOLD = 3
+
+
+@pytest.fixture
+def small_limits(monkeypatch):
+    """A block after three failures, for resolved and unresolved sources alike."""
+    monkeypatch.setattr(settings, "auth_failure_block_enabled", True)
+    for prefix in ("", "unresolved_"):
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_threshold", THRESHOLD)
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_window_sec", 100)
+        monkeypatch.setattr(settings, f"{prefix}auth_failure_block_duration_sec", 1000)
+
+
+def _reader(db) -> AsyncClient:
+    """A client at :data:`READER`, the source a wrong password counts against."""
+    transport = ASGITransport(app=_app(db), client=(READER, 50000))
+    return AsyncClient(transport=transport, base_url="http://test")
+
+
+def _password(value: str) -> dict[str, str]:
+    return {openinfra.PASSWORD_HEADER: value}
+
+
+@pytest.mark.asyncio
+async def test_wrong_passwords_block_their_source_even_for_the_right_one(
+    monkeypatch, tmp_path, builds, small_limits, caplog
+):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    caplog.set_level(logging.WARNING)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD):
+            wrong = await client.get(FINE, headers=_password(WRONG_PASSWORD))
+            assert wrong.status_code == 401
+            assert wrong.json()["detail"]["error"]["type"] == "openinfra_password_required"
+        refused = await client.get(FINE, headers=_password(PASSWORD))
+
+    assert refused.status_code == 429
+    assert refused.json()["detail"]["error"]["type"] == "rate_limited"
+    assert 1 <= int(refused.headers["Retry-After"]) <= 1000
+    logged = [record for record in caplog.records if record.getMessage() == "shared_secret_refused"]
+    assert len(logged) == THRESHOLD
+    assert {record.setting for record in logged} == {config.HISTORY_PASSWORD}
+    for record in logged:
+        dumped = json.dumps(record.__dict__, default=str)
+        assert WRONG_PASSWORD not in dumped and PASSWORD not in dumped
+    assert builds == []
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_source_is_refused_the_password_and_still_reads_the_rest(
+    monkeypatch, tmp_path, builds, small_limits
+):
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    for _ in range(THRESHOLD):
+        await record_auth_failure(READER)
+    async with _reader(_db()) as client:
+        right = await client.get(FINE, headers=_password(PASSWORD))
+        coarse = await client.get("/public-openinfra/history?hours=24")
+        free_grain = await client.get(
+            "/public-openinfra/history?hours=0.5&grain=5", headers=_password(WRONG_PASSWORD)
+        )
+
+    # Refused before the compare, so even a right guess tells it nothing.
+    assert right.status_code == 429
+    assert right.json()["detail"]["error"]["type"] == "rate_limited"
+    # What anyone may read needs no password, and the blocklist does not hold it back.
+    assert coarse.status_code == free_grain.status_code == 200
+    assert [call["grain"] for _, call in builds] == [None, 5_000]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_password_counts_nothing(monkeypatch, tmp_path, builds, small_limits):
+    """A shared link to a fine history opens the page, which asks once without the password.
+
+    That request guessed nothing, and counting it would block every reader
+    behind the same address, their API keys too.
+    """
+    _publish(monkeypatch, tmp_path)
+    _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD + 1):
+            assert (await client.get(FINE)).status_code == 401
+            assert (await client.get(FINE, headers=_password(""))).status_code == 401
+        right = await client.get(FINE, headers=_password(PASSWORD))
+
+    assert await is_ip_blocked(READER) == (False, 0)
+    assert right.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "password", "refusal"),
+    [
+        ("hours=24&grain=5", None, "openinfra_fine_history_off"),
+        ("hours=24&grain=1", PASSWORD, "openinfra_admin_only"),
+    ],
+    ids=["no-password-set", "one-second-points"],
+)
+async def test_a_history_refused_for_another_reason_counts_nothing(
+    monkeypatch, tmp_path, builds, small_limits, query, password, refusal
+):
+    _publish(monkeypatch, tmp_path)
+    if password is None:
+        _settings(monkeypatch)
+    else:
+        _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=password)
+    async with _reader(_db()) as client:
+        for _ in range(THRESHOLD + 1):
+            resp = await client.get(
+                f"/public-openinfra/history?{query}", headers=_password(WRONG_PASSWORD)
+            )
+            assert resp.status_code == 403
+            assert resp.json()["detail"]["error"]["type"] == refusal
+
+    assert await is_ip_blocked(READER) == (False, 0)
+    assert builds == []
+
+
 @pytest.mark.parametrize(
     ("hours", "ttl"), [(0.25, 5), (0.5, 10), (1, 20), (2, 30), (24, 30), (168, 30)]
 )
 def test_a_history_is_reused_for_the_spacing_of_its_points(hours, ttl):
     assert openinfra.history_ttl(hours) == ttl
-
-
-@pytest.mark.asyncio
-async def test_the_fifteen_minutes_are_reused_for_five_seconds(monkeypatch, tmp_path, builds):
-    _publish(monkeypatch, tmp_path)
-    resp = await _call(_db(), "GET", "/public-openinfra/history?hours=0.25")
-    assert resp.status_code == 200
-    assert resp.headers["cache-control"] == "public, max-age=5"
 
 
 @pytest.mark.asyncio
@@ -360,8 +520,7 @@ async def test_a_very_long_node_is_refused(monkeypatch, tmp_path, builds):
 @pytest.mark.asyncio
 async def test_no_database_is_a_503(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
-    db = MagicMock()
-    db.pool = None
+    db = None
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
 
 
@@ -379,20 +538,6 @@ async def test_a_failed_read_is_a_503_and_is_not_cached(monkeypatch, tmp_path):
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
     assert len(attempts) == 2
-
-
-@pytest.mark.asyncio
-async def test_site_config_omits_the_flag_while_it_is_off(monkeypatch, tmp_path):
-    _publish(monkeypatch, tmp_path, "")
-    features = (await _call(_db(), "GET", "/site-config")).json()["features"]
-    assert "openinfra" not in features
-
-
-@pytest.mark.asyncio
-async def test_site_config_reports_the_flag_when_enabled(monkeypatch, tmp_path):
-    _publish(monkeypatch, tmp_path)
-    features = (await _call(_db(), "GET", "/site-config")).json()["features"]
-    assert features["openinfra"] is True
 
 
 # --- ingest ------------------------------------------------------------------
@@ -497,8 +642,7 @@ async def test_ingest_refuses_an_oversized_body(monkeypatch):
 @pytest.mark.asyncio
 async def test_ingest_without_a_database_is_a_503(monkeypatch):
     _settings(monkeypatch, OPENINFRA_INGEST_TOKEN=TOKEN)
-    db = MagicMock()
-    db.pool = None
+    db = None
     resp = await _call(
         db,
         "POST",

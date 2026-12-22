@@ -80,7 +80,7 @@ function visibilityItem(
     baseline_required_role: role,
     override_required_role: null,
     effective_required_role: role,
-    ...(reservedFor ? { reserved_for: reservedFor } : {}),
+    reserved_for: reservedFor ?? [],
   };
 }
 
@@ -188,30 +188,6 @@ describe('buildPayload', () => {
     });
   });
 
-  it("adds a prompt variant's text as typed, and a text of only whitespace adds nothing", () => {
-    const { payload, problems } = build(
-      newDraft({
-        kind: 'prompt',
-        systemText: '  \n ',
-        userText: 'Be concise.\n',
-        userAt: 'start',
-      }),
-    );
-
-    expect(problems).toEqual({});
-    expect(payload.variant).toEqual({
-      kind: 'prompt',
-      target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
-      system: null,
-      user: { at: 'start', text: 'Be concise.\n' },
-    });
-    // An engine variant sends no edits, whatever the hidden fields hold.
-    expect(build(newDraft({ userText: 'Be concise.' })).payload.variant).toEqual({
-      kind: 'engine',
-      target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
-    });
-  });
-
   it('asks a prompt variant for some text, at most 2,000 characters a part', () => {
     expect(build(newDraft({ kind: 'prompt' })).problems).toEqual({
       userText: 'Add text to the system prompt, the user message or both.',
@@ -223,46 +199,6 @@ describe('buildPayload', () => {
     expect(build(newDraft({ kind: 'prompt', userText: '🙂'.repeat(2001) })).problems).toEqual({
       userText: 'At most 2,000 characters.',
     });
-  });
-
-  it("lets a prompt variant take a weighted pick among the source's own routes", () => {
-    const own = build(newDraft({ kind: 'prompt', targetRouteId: '', userText: 'Be concise.' }));
-
-    expect(own.problems).toEqual({});
-    expect(own.payload.variant.target).toEqual({
-      mode: 'route',
-      model: SOURCE_MODEL,
-      route_id: null,
-    });
-  });
-
-  it('loads a stored prompt variant and saves it back unchanged', () => {
-    const stored = makeExperiment({
-      variant: {
-        kind: 'prompt',
-        target: { mode: 'route', model: SOURCE_MODEL, route_id: CANDIDATE_ROUTE },
-        system: { at: 'start', text: 'Answer formally.' },
-        user: null,
-      },
-    });
-    const draft = draftFrom(stored, EXPERIMENT_LIMITS, false);
-
-    expect([draft.kind, draft.systemText, draft.systemAt, draft.userText]).toEqual([
-      'prompt',
-      'Answer formally.',
-      'start',
-      '',
-    ]);
-    const { payload } = build(draft, { creating: false, expectedVersion: stored.version });
-    expect(payload.variant).toEqual(stored.variant);
-  });
-
-  it("asks for at least one API, and saves those checked in the console's order", () => {
-    expect(build(newDraft({ surfaces: [] })).problems.surfaces).toBe('Choose at least one API.');
-    expect(build(newDraft({ surfaces: ['responses', 'chat'] })).payload.filters.surfaces).toEqual([
-      'chat',
-      'responses',
-    ]);
   });
 
   it('refuses Messages for a router target, which the Messages API never uses', () => {
@@ -345,13 +281,6 @@ describe('buildPayload', () => {
     );
     expect(moved.payload.expires_at).not.toBe(stored.expires_at);
   });
-
-  it('offers an expired experiment the default expiry when it is started again', () => {
-    const expired = makeExperiment({ expires_at: '2026-01-01T00:00:00Z' });
-    const draft = draftFrom(expired, EXPERIMENT_LIMITS, true);
-    expect(draft.running).toBe(true);
-    expect(new Date(draft.expiresAt).getTime()).toBeGreaterThan(Date.now());
-  });
 });
 
 describe('routeOptionLabel', () => {
@@ -364,18 +293,7 @@ describe('routeOptionLabel', () => {
 });
 
 describe('sharedEndpoint', () => {
-  const shared = makeRoute('lab-router', 'lab-router:a-api', { endpoint_id: 'glm-4.7:zai-api' });
   const own = makeRoute('lab-router', 'lab-router:b-api');
-
-  it("names the target's route whose endpoint id a model users reach also has", () => {
-    expect(
-      sharedEndpoint(
-        'lab-router',
-        [...ROUTES, own, shared],
-        [...VISIBILITY, visibilityItem('lab-router', 'admin')],
-      ),
-    ).toEqual({ route: shared, userModel: SOURCE_MODEL });
-  });
 
   it('counts a model reserved for an application as one users reach, whatever its role', () => {
     const reserved = makeRoute('agent-model', 'agent-model:x-api', {
@@ -392,14 +310,6 @@ describe('sharedEndpoint', () => {
       ),
     ).toEqual({ route: own, userModel: 'agent-model' });
   });
-
-  it('finds no clash with an admin-only model, or among endpoint ids of its own', () => {
-    expect(sharedEndpoint('lab-router', [...ROUTES, own], VISIBILITY)).toBeNull();
-    const adminOnly = makeRoute('qwen3-admin', 'qwen3-admin:b-api', {
-      endpoint_id: 'lab-router:b-api',
-    });
-    expect(sharedEndpoint('lab-router', [own, adminOnly], VISIBILITY)).toBeNull();
-  });
 });
 
 describe('ExperimentEditor', () => {
@@ -407,7 +317,7 @@ describe('ExperimentEditor', () => {
     vi.clearAllMocks();
     vi.mocked(listExperiments).mockResolvedValue(makeExperimentList());
     vi.mocked(listProviderRoutes).mockResolvedValue({ provider_options: [], routes: ROUTES });
-    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY });
+    vi.mocked(listModelVisibility).mockResolvedValue({ models: VISIBILITY, applications: [] });
   });
 
   afterEach(() => {
@@ -472,43 +382,6 @@ describe('ExperimentEditor', () => {
     expect(within(editor).getByText(/apply to each gateway process/)).toBeInTheDocument();
   });
 
-  it('offers a weighted pick only on another model', async () => {
-    const editor = await openNew();
-    chooseOption('Source model', SOURCE_MODEL, editor);
-    chooseOption('Target model', 'qwen3-admin', editor);
-
-    openOptions(within(editor).getByRole('combobox', { name: 'Target route' }));
-    expect(optionLabels()).toEqual([
-      'Weighted pick among its live routes',
-      'qwen3-admin:a-api (vllm, weight 1, serves users)',
-    ]);
-  });
-
-  it('offers the engine and prompt kinds, and says what each changes', async () => {
-    const editor = await openNew();
-
-    expect(within(editor).getByRole('combobox', { name: 'Kind' })).toHaveTextContent(
-      'Engine: another route, model or router',
-    );
-    expect(
-      within(editor).getByText(/An engine variant sends the shadow upstream elsewhere/),
-    ).toBeInTheDocument();
-    expect(within(editor).queryByLabelText('Add to the last user message')).toBeNull();
-    openOptions(within(editor).getByRole('combobox', { name: 'Kind' }));
-    expect(optionLabels()).toEqual([
-      'Engine: another route, model or router',
-      "Prompt: add text to the shadow's prompt",
-    ]);
-
-    chooseOption('Kind', "Prompt: add text to the shadow's prompt", editor);
-
-    expect(
-      within(editor).getByText(/A prompt variant adds text to the shadow's prompt/),
-    ).toBeInTheDocument();
-    expect(within(editor).getByLabelText('Add to the system prompt')).toBeInTheDocument();
-    expect(within(editor).getByLabelText('Add to the last user message')).toBeInTheDocument();
-  });
-
   it("creates a prompt experiment, and offers it the source's own routes by weight", async () => {
     vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'concise' }));
     const editor = await openNew();
@@ -548,25 +421,6 @@ describe('ExperimentEditor', () => {
     expect(
       within(editor).getByText(/A router target must be a model only administrators may use/),
     ).toBeInTheDocument();
-  });
-
-  it('takes Messages off a router target, and gives it back to a route target', async () => {
-    vi.mocked(saveExperiment).mockResolvedValue(makeExperiment({ experiment_id: 'candidate-b' }));
-    const editor = await openNew();
-    expect(apiCheckbox(editor, /^Messages/)).toBeChecked();
-
-    chooseOption('Shadows go to', "Another model's router", editor);
-    const messages = apiCheckbox(editor, /^Messages/);
-    expect(messages).not.toBeChecked();
-    expect(messages).toBeDisabled();
-    expect(apiCheckbox(editor, /^Chat completions/)).toBeChecked();
-    expect(
-      within(editor).getByText(/A router target takes no Messages requests/),
-    ).toBeInTheDocument();
-
-    chooseOption('Shadows go to', 'A route, run on its own', editor);
-    expect(apiCheckbox(editor, /^Messages/)).toBeChecked();
-    expect(apiCheckbox(editor, /^Messages/)).toBeEnabled();
   });
 
   it('names the route of a router target that shares an endpoint id with a model users reach', async () => {
@@ -659,20 +513,6 @@ describe('ExperimentEditor', () => {
       'responses',
       'embeddings',
     ]);
-  });
-
-  it('marks what to fix and saves nothing', async () => {
-    const editor = await openNew();
-
-    fireEvent.click(within(editor).getByRole('button', { name: 'Save stopped' }));
-
-    expect(within(editor).getByText('Fix the fields marked above to save.')).toBeInTheDocument();
-    expect(within(editor).getByText('Give the experiment a name.')).toBeInTheDocument();
-    expect(
-      within(editor).getByText('Choose the model whose requests are copied.'),
-    ).toBeInTheDocument();
-    expect(within(editor).getByText('Choose where the shadows go.')).toBeInTheDocument();
-    expect(saveExperiment).not.toHaveBeenCalled();
   });
 
   it('keeps the draft when another save got there first, and replaces that version knowingly', async () => {

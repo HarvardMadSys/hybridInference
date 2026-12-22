@@ -241,13 +241,15 @@ def _reset_app_config():
     end the worker process at the next lifespan teardown.
     """
     from serving.config import app_config
-    from serving.servers import model_availability, restart
+    from serving.servers import idle_connection, model_availability, restart
 
     app_config.reset_state()
+    idle_connection._forget_idle_timeout()
     model_availability.reset()
     restart.reset()
     yield
     app_config.reset_state()
+    idle_connection._forget_idle_timeout()
     model_availability.reset()
     restart.reset()
 
@@ -266,6 +268,23 @@ def _reset_dynamic_keys_registry():
     dynamic_keys.reset()
     yield
     dynamic_keys.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_provider_registry():
+    """Clear the in-process custom provider definitions between tests.
+
+    ``serving.adapters.provider_registry`` keeps them process-global, and a
+    test that saves, restores or boots a provider definition registers it. Left
+    registered, a later test reads that name as a custom provider, not as the
+    unknown name it means (an OpenRouter pin, say), while the key registry,
+    reset above, no longer knows it.
+    """
+    from serving.adapters import provider_registry
+
+    provider_registry.reset()
+    yield
+    provider_registry.reset()
 
 
 @pytest.fixture(autouse=True)
@@ -298,6 +317,58 @@ def _reset_auth_failure_block():
     reset_auth_failure_block_state()
     yield
     reset_auth_failure_block_state()
+
+
+@pytest.fixture(autouse=True)
+def _reset_unresolved_hosts():
+    """Let each test's route rebuilds look up every host afresh.
+
+    A rebuild that could not resolve a route's host refuses it again without a
+    lookup for a minute (``serving.servers.routers.admin.provider_routes``), in
+    a process-wide table: without this, a name one test's stand-in resolver
+    failed would stay unresolved for the next test in that worker. The table
+    is empty until the module is imported, so a test that never imports it
+    does not pay for the import here.
+    """
+
+    def forget() -> None:
+        module = sys.modules.get("serving.servers.routers.admin.provider_routes")
+        if module is not None:
+            module.reset_unresolved_host_state()
+
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
+def _unhurried_structured_output_checks(monkeypatch):
+    """Let every reply check against a ``response_format`` schema finish.
+
+    The checks of one request share a few milliseconds
+    (``serving.protocols.structured_output``), and on a loaded runner the
+    thread can wait longer than that between two steps of an ordinary check,
+    which then holds its reply only to being JSON: a test expecting a mismatch
+    would fail at random. The tests of those limits set them again
+    (``tests.fixtures.structured_output``).
+    """
+    from tests.fixtures.structured_output import lift_limits
+
+    lift_limits(monkeypatch)
+
+
+@pytest.fixture
+def untraced():
+    """Run the test with this thread's coverage tracer removed (``tests.fixtures.timing``).
+
+    For tests that bound the CPU time of pure-Python work, or run long
+    pure-Python loops, which the tracer inflates several times over. Lines
+    such a test alone reaches no longer count toward coverage.
+    """
+    from tests.fixtures.timing import untraced as untraced_block
+
+    with untraced_block():
+        yield
 
 
 @pytest.fixture(autouse=True)

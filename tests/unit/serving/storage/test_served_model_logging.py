@@ -9,36 +9,9 @@ from tests.fixtures.api_log_capture import (
     _store_with_capture,
 )
 
-# conn.execute is called as (sql, $1, $2, ...), so args[0] is the SQL string and
-# placeholder $N maps to args[N]. served_model_id is $34, served_endpoint_id $35.
 MODEL_ID_ARG = 2
 SERVED_MODEL_ARG = 34
 SERVED_ENDPOINT_ARG = 35
-
-
-@pytest.mark.asyncio
-async def test_served_model_defaults_to_model_id_and_endpoint_from_metadata():
-    store, conn = _store_with_capture()
-    await _log(store, metadata={"endpoint_id": "zhipu:api.z.ai:443"})
-    args = conn.execute.await_args.args
-    assert args[SERVED_MODEL_ARG] == "glm-5.1"  # defaults to model_id
-    assert args[SERVED_ENDPOINT_ARG] == "zhipu:api.z.ai:443"
-
-
-@pytest.mark.asyncio
-async def test_served_model_id_override_is_recorded():
-    """When the served model diverges (alias/reroute), it is logged distinctly."""
-    store, conn = _store_with_capture()
-    await _log(
-        store,
-        model_id="minimax-m3",
-        served_model_id="qwen3.6-35b",
-        metadata={"endpoint_id": "sglang:gpu-1:8000"},
-    )
-    args = conn.execute.await_args.args
-    assert args[MODEL_ID_ARG] == "minimax-m3"  # requested model_id is unchanged
-    assert args[SERVED_MODEL_ARG] == "qwen3.6-35b"  # served model recorded
-    assert args[SERVED_ENDPOINT_ARG] == "sglang:gpu-1:8000"
 
 
 @pytest.mark.asyncio
@@ -54,3 +27,17 @@ async def test_served_endpoint_falls_back_to_base_url_then_provider():
     await _log(store2, provider="minimax", metadata={})
     args2 = conn2.execute.await_args.args
     assert args2[SERVED_ENDPOINT_ARG] == "minimax"
+
+
+@pytest.mark.asyncio
+async def test_served_model_is_kept_apart_from_the_name_asked_for():
+    store, conn = _store_with_capture()
+    await _log(store, model_id="glm-latest", served_model_id="glm-5.1")
+    args = conn.execute.await_args.args
+    assert (args[MODEL_ID_ARG], args[SERVED_MODEL_ARG]) == ("glm-latest", "glm-5.1")
+
+    # Without one, the row names the model it was logged under.
+    store2, conn2 = _store_with_capture()
+    await _log(store2, model_id="glm-5.1")
+    args2 = conn2.execute.await_args.args
+    assert args2[SERVED_MODEL_ARG] == "glm-5.1"

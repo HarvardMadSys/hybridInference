@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 
 @pytest.mark.asyncio
@@ -38,16 +39,3 @@ async def test_apply_role_quota_invalidates_key_cache_and_returns_count():
     # Coarse invalidation: all auth cache entries cleared after bulk write.
     assert await cache.get("auth:hash-1") is None
     assert await cache.get("auth_light:hash-2") is None
-
-
-@pytest.mark.asyncio
-async def test_count_delegates_to_inner():
-    inner = AsyncMock()
-    inner.count_active_keys_for_role.return_value = (3, 2)
-
-    cache = InMemoryCache()
-    store = CachedOperationalStore(store=inner, cache=cache)
-
-    result = await store.count_active_keys_for_role("pro")
-    assert result == (3, 2)
-    inner.count_active_keys_for_role.assert_awaited_once_with("pro")

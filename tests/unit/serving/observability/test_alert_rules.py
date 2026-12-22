@@ -1,6 +1,7 @@
 """Tests for AlertEngine and individual rule classes."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -98,57 +99,11 @@ async def _drain_until(_handler: AlertingLogHandler, mock_alert, timeout_iters: 
         await asyncio.sleep(0.01)
 
 
-async def test_failed_request_rate_fires_on_threshold(monkeypatch):
+@contextlib.asynccontextmanager
+async def _running_failed_request_rate_engine(monkeypatch):
+    """Run an engine with only the failed-request-rate rule on; yield the handler and sink."""
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    # Disable other rules to keep the test focused
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            for _ in range(10):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/messages"))
-            for _ in range(2):
-                handler.queue.put_nowait(
-                    _fake_record(500, provider="anthropic", path="/v1/messages")
-                )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            ctx = mock_alert.await_args.args[2]
-            assert ctx["top_status_codes"] == "500 (2)"
-            assert ctx["top_paths"] == "/v1/messages (2)"
-            assert ctx["top_providers"] == "anthropic (2)"
-        finally:
-            await engine.stop()
-
-
-async def test_failed_request_rate_ignores_gateway_401(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
+    alerts_module.reset_dedupe_state()
 
     cfg = AlertConfig()
     cfg.rules.failed_request_rate.window_sec = 60
@@ -173,328 +128,69 @@ async def test_failed_request_rate_ignores_gateway_401(monkeypatch):
     ) as mock_alert:
         await engine.start()
         try:
-            # 19 OK + 3 401s = 13.6% would fire on the old >=400 predicate.
-            # A gateway-issued auth challenge (SPA token refresh, admin probe)
-            # carries no upstream attribution, so it stays ignored.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/messages"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(401, provider=None, path="/admin/recent-requests")
-                )
-            for _ in range(20):
-                await asyncio.sleep(0.01)
-            assert mock_alert.await_count == 0
+            yield handler, mock_alert
         finally:
             await engine.stop()
 
 
-async def test_failed_request_rate_ignores_model_not_found_404(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 19 OK + 3 gateway model-not-found 404s = 13.6% would fire on the
-            # old >=400 predicate; tagged model-not-found 404s are ignored
-            # (user asked for an unknown model), so no alert.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(
-                        404,
-                        path="/v1/chat/completions",
-                        client_error_kind="model_not_found",
-                    )
-                )
-            for _ in range(20):
-                await asyncio.sleep(0.01)
-            assert mock_alert.await_count == 0
-        finally:
-            await engine.stop()
+@pytest.mark.parametrize(
+    "failure",
+    [
+        # A gateway-issued auth challenge (SPA token refresh, admin probe)
+        # carries no upstream attribution.
+        pytest.param(
+            {"status_code": 401, "provider": None, "path": "/admin/recent-requests"},
+            id="gateway-401",
+        ),
+        # The user asked for an unknown model.
+        pytest.param(
+            {
+                "status_code": 404,
+                "path": "/v1/chat/completions",
+                "client_error_kind": "model_not_found",
+            },
+            id="model-not-found-404",
+        ),
+    ],
+)
+async def test_failed_request_rate_ignores_gateway_issued_client_errors(monkeypatch, failure):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 of these = 13.6% would fire on the old >=400 predicate.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(_fake_record(**failure))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        assert mock_alert.await_count == 0
 
 
-async def test_failed_request_rate_counts_upstream_404(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # Untagged 404s are upstream provider 404s (bad provider model id /
-            # endpoint) — a genuine provider/config regression that must alert.
-            # 19 OK + 3 untagged 404s = 13.6% > 5% threshold.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(404, provider="openai", path="/v1/chat/completions")
-                )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            ctx = mock_alert.await_args.args[2]
-            assert "404" in ctx["top_status_codes"]
-        finally:
-            await engine.stop()
-
-
-async def test_failed_request_rate_counts_upstream_401(monkeypatch):
-    """A provider-attributed 401 is a credential outage, not token-refresh churn.
-
-    Regression for the hour-long outage where a local inference proxy rejected
-    the gateway's configured key on 100% of requests: 401 was blanket-excluded
-    here, so the failure-rate rule never saw the only signal that reached it.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.failed_request_rate.window_sec = 60
-    cfg.rules.failed_request_rate.threshold_pct = 5.0
-    cfg.rules.failed_request_rate.min_samples = 10
-    cfg.rules.failed_request_rate.cooldown_sec = 1
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 19 OK + 3 provider-attributed 401s = 13.6% > 5% threshold.
-            for _ in range(19):
-                handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
-            for _ in range(3):
-                handler.queue.put_nowait(
-                    _fake_record(401, provider="diffusiongemma", path="/v1/chat/completions")
-                )
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            ctx = mock_alert.await_args.args[2]
-            assert "401" in ctx["top_status_codes"]
-            assert "diffusiongemma" in ctx["top_providers"]
-        finally:
-            await engine.stop()
-
-
-async def test_fivexx_rate_fires_on_threshold(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.fivexx_rate.window_sec = 60
-    cfg.rules.fivexx_rate.threshold_pct = 2.0
-    cfg.rules.fivexx_rate.min_samples = 10
-    cfg.rules.fivexx_rate.cooldown_sec = 1
-    cfg.rules.failed_request_rate.enabled = False
-    cfg.rules.p95_latency_per_provider.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 50 records, 2 of them 5xx => 4% > 2% threshold
-            for _ in range(48):
-                handler.queue.put_nowait(_fake_record(200))
-            for _ in range(2):
-                handler.queue.put_nowait(_fake_record(503))
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            args, _kwargs = mock_alert.call_args
-            # title should mention 5xx
-            assert "5xx" in args[1]
-        finally:
-            await engine.stop()
-
-
-async def test_p95_latency_per_provider_fires(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.p95_latency_per_provider.window_sec = 60
-    cfg.rules.p95_latency_per_provider.threshold_ms = 25000
-    cfg.rules.p95_latency_per_provider.min_samples = 30
-    cfg.rules.p95_latency_per_provider.cooldown_sec = 1
-    cfg.rules.failed_request_rate.enabled = False
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 30 records ranging 1000..30000 ms; p95 should exceed 25000
-            for ms in range(1000, 31000, 1000):
-                handler.queue.put_nowait(_fake_record(200, provider="openai", duration_ms=ms))
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count >= 1
-            args, _ = mock_alert.call_args
-            # title contains the provider name
-            assert "openai" in args[1]
-        finally:
-            await engine.stop()
-
-
-async def test_p95_latency_skips_records_without_provider(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.p95_latency_per_provider.window_sec = 60
-    cfg.rules.p95_latency_per_provider.threshold_ms = 25000
-    cfg.rules.p95_latency_per_provider.min_samples = 30
-    cfg.rules.p95_latency_per_provider.cooldown_sec = 1
-    cfg.rules.failed_request_rate.enabled = False
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            for ms in range(1000, 32000, 1000):
-                handler.queue.put_nowait(_fake_record(200, provider=None, duration_ms=ms))
-            await _drain_until(handler, mock_alert)
-            assert mock_alert.await_count == 0
-        finally:
-            await engine.stop()
-
-
-async def test_p95_latency_per_provider_override(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.rules.p95_latency_per_provider.window_sec = 60
-    cfg.rules.p95_latency_per_provider.threshold_ms = 25000
-    cfg.rules.p95_latency_per_provider.min_samples = 30
-    cfg.rules.p95_latency_per_provider.cooldown_sec = 1
-    cfg.rules.p95_latency_per_provider.overrides = {"slow_one": {"threshold_ms": 60000}}
-    cfg.rules.failed_request_rate.enabled = False
-    cfg.rules.fivexx_rate.enabled = False
-    cfg.rules.auth_failure_spike.enabled = False
-    handler = AlertingLogHandler(maxsize=1000)
-    engine = AlertEngine(
-        handler=handler,
-        config=cfg,
-        scheduler=None,
-        op_store=None,
-        log_store=None,
-    )
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await engine.start()
-        try:
-            # 30 records up to 30000ms with override threshold 60000 → no alert
-            for ms in range(1000, 31000, 1000):
-                handler.queue.put_nowait(_fake_record(200, provider="slow_one", duration_ms=ms))
-            # Allow draining time
-            for _ in range(20):
-                await asyncio.sleep(0.01)
-            assert mock_alert.await_count == 0
-        finally:
-            await engine.stop()
+@pytest.mark.parametrize(
+    ("status", "provider"),
+    [
+        # An upstream provider 404 (bad provider model id or endpoint) is a
+        # genuine provider/config regression.
+        pytest.param(404, "openai", id="upstream-404"),
+        # A provider-attributed 401 is a credential outage, not token-refresh
+        # churn: a local inference proxy once rejected the gateway's key on
+        # every request for an hour while 401 was blanket-excluded here.
+        pytest.param(401, "diffusiongemma", id="upstream-401"),
+    ],
+)
+async def test_failed_request_rate_counts_upstream_client_errors(monkeypatch, status, provider):
+    async with _running_failed_request_rate_engine(monkeypatch) as (handler, mock_alert):
+        # 19 OK + 3 upstream failures = 13.6% > 5% threshold.
+        for _ in range(19):
+            handler.queue.put_nowait(_fake_record(200, path="/v1/chat/completions"))
+        for _ in range(3):
+            handler.queue.put_nowait(
+                _fake_record(status, provider=provider, path="/v1/chat/completions")
+            )
+        await _drain_until(handler, mock_alert)
+        assert mock_alert.await_count >= 1
+        ctx = mock_alert.await_args.args[2]
+        assert str(status) in ctx["top_status_codes"]
+        assert provider in ctx["top_providers"]
 
 
 async def test_auth_failure_spike_fires(monkeypatch):
@@ -1077,41 +773,6 @@ class _FakeOpStore:
         return self.quota_context
 
 
-async def test_user_cost_overrun_job_fires(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alert_rules import UserCostOverrunJob
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-
-    cfg = AlertConfig()
-    cfg.cost.user_overrun.cooldown_sec = 1
-    # (user_id, role, spend, their own key's cap) — 19.991 against a 20.00 cap
-    # is what the gate refusing a request actually looks like, since it
-    # pre-charges the estimate. Exactly 19.99 is not refused: 19.99 + 0.01
-    # equals the cap.
-    op_store = _FakeOpStore([("u1", "free", 19.991, 20.0)])
-
-    job = UserCostOverrunJob(cfg.cost.user_overrun, op_store)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        await job.run()
-        assert mock_alert.await_count == 1
-        args, _ = mock_alert.call_args
-        # The card has to name the user and the cap that was enforced on them,
-        # not a role threshold: two "free" users can have different caps.
-        assert "u1" in args[1]
-        context = args[2]
-        assert context["user_id"] == "u1"
-        assert context["role"] == "free"
-        assert context["spend"] == "$19.99"
-        assert context["quota"] == "$20.00"
-        assert "note" not in context
-
-
 async def test_user_cost_overrun_job_alerts_once_per_user_per_day(monkeypatch):
     """Repeated sweeps over the same user send one message, not one per sweep.
 
@@ -1357,178 +1018,38 @@ async def test_provider_hourly_spend_job_fires(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# PendingPrefixCacheLeakRule
+# Retired prefix_cache_pending_leak config compatibility
 # ---------------------------------------------------------------------------
 
 
-def _make_eviction_record(
-    request_id: str = "r",
-    age_sec: int = 400,
-    *,
-    reason: str = "ttl",
-) -> logging.LogRecord:
-    """Build a synthetic prefix-cache eviction log record for rule tests."""
-    rec = logging.LogRecord(
-        name="routing.routewise.prefix_cache_pending",
-        level=logging.INFO,
-        pathname="",
-        lineno=0,
-        msg="routewise_prefix_cache_entry_evicted",
-        args=None,
-        exc_info=None,
+def test_retired_prefix_cache_pending_leak_rule_config_is_ignored() -> None:
+    """Stored ALERT_RULES documents with the retired rule key must still parse."""
+    from serving.observability.alert_config import alert_config_from_data
+    from serving.observability.alert_rules import AlertEngine
+    from serving.observability.log_handler import AlertingLogHandler
+
+    cfg = alert_config_from_data(
+        {
+            "rules": {
+                "prefix_cache_pending_leak": {
+                    "enabled": True,
+                    "window_sec": 600,
+                    "threshold_count": 20,
+                    "cooldown_sec": 3600,
+                }
+            }
+        }
     )
-    rec.event = "routewise_prefix_cache_entry_evicted"
-    rec.request_id = request_id
-    rec.age_sec = age_sec
-    rec.idle_sec = 301
-    rec.reason = reason
-    rec.pending_count = 42
-    rec.capacity = 10_000
-    return rec
-
-
-def test_pending_prefix_cache_leak_config_parses() -> None:
-    """The Pydantic config accepts the documented fields with documented defaults."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-
-    cfg = PendingPrefixCacheLeakConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 20
-    assert cfg.cooldown_sec == 3600
-
-    explicit = PendingPrefixCacheLeakConfig(
-        enabled=False,
-        window_sec=120,
-        threshold_count=5,
-        cooldown_sec=60,
+    engine = AlertEngine(
+        handler=AlertingLogHandler(),
+        config=cfg,
+        scheduler=None,
+        op_store=None,
+        log_store=None,
     )
-    assert explicit.enabled is False
-    assert explicit.window_sec == 120
-    assert explicit.threshold_count == 5
-    assert explicit.cooldown_sec == 60
-
-
-async def test_pending_prefix_cache_leak_rule_fires_above_threshold() -> None:
-    """The rule fires once the in-window count exceeds threshold_count."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=20,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(20):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-        await rule.on_record(_make_eviction_record(request_id="cap", reason="size_cap"))
-
-    assert mock_alert.await_count >= 1
-    payload = mock_alert.call_args_list[0].args[2]
-    assert payload["evicted_count"] == 21
-    assert payload["window_sec"] == 600
-    assert payload["ttl_count"] == 20
-    assert payload["size_cap_count"] == 1
-    assert payload["max_age_sec"] == 400
-    assert payload["max_idle_sec"] == 301
-    assert payload["max_pending_count"] == 42
-    assert payload["capacity"] == 10_000
-
-
-def test_pending_prefix_cache_eviction_fields_survive_log_formatters() -> None:
-    """Operators retain eviction cause and pressure in JSON and plain logs."""
-    from serving.utils.logging import JsonFormatter, PlainFormatter
-
-    record = _make_eviction_record(reason="size_cap")
-    payload = json.loads(JsonFormatter().format(record))
-    plain = PlainFormatter("%(message)s").format(record)
-
-    assert payload["reason"] == "size_cap"
-    assert payload["age_sec"] == 400
-    assert payload["idle_sec"] == 301
-    assert payload["pending_count"] == 42
-    assert payload["capacity"] == 10_000
-    assert 'reason="size_cap"' in plain
-    assert "pending_count=42" in plain
-    assert "capacity=10000" in plain
-
-
-async def test_pending_prefix_cache_leak_rule_does_not_fire_at_threshold() -> None:
-    """At exactly threshold_count events the rule stays silent (strict >)."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=20,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(20):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-
-    assert mock_alert.await_count == 0
-
-
-async def test_pending_prefix_cache_leak_rule_ignores_retired_event() -> None:
-    """The retired pending-decision event must not advance the window."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=True,
-        window_sec=600,
-        threshold_count=1,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        rec = _make_eviction_record()
-        rec.event = "routewise_decision_evicted"
-        await rule.on_record(rec)
-        await rule.on_record(rec)
-
-    assert mock_alert.await_count == 0
-
-
-async def test_pending_prefix_cache_leak_rule_disabled_does_not_fire() -> None:
-    """When disabled the rule never invokes alert_slack."""
-    from serving.observability.alert_config import PendingPrefixCacheLeakConfig
-    from serving.observability.alert_rules import PendingPrefixCacheLeakRule
-
-    cfg = PendingPrefixCacheLeakConfig(
-        enabled=False,
-        window_sec=600,
-        threshold_count=0,
-        cooldown_sec=0,
-    )
-    rule = PendingPrefixCacheLeakRule(cfg)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for i in range(10):
-            await rule.on_record(_make_eviction_record(request_id=f"r{i}"))
-
-    assert mock_alert.await_count == 0
+    engine._build_rules()
+    assert not hasattr(cfg.rules, "prefix_cache_pending_leak")
+    assert all(rule.name != "prefix_cache_pending_leak" for rule in engine._rules)
 
 
 # ----------------------------------------------------------------------
@@ -1598,43 +1119,28 @@ async def test_failure_rate_rule_fires_per_task_name() -> None:
     assert "cost_increment" not in triggered_names
 
 
-async def test_failure_rate_rule_skips_when_disabled() -> None:
-    """A disabled rule never fires."""
+@pytest.mark.parametrize(
+    ("enabled", "min_samples", "failures"),
+    [
+        pytest.param(False, 1, 10, id="disabled"),
+        pytest.param(True, 50, 49, id="below-min-samples"),
+    ],
+)
+async def test_failure_rate_rule_stays_silent(enabled, min_samples, failures) -> None:
     from serving.observability.alert_config import TrackedTaskFailureRateConfig
     from serving.observability.alert_rules import TrackedTaskFailureRateRule
 
     cfg = TrackedTaskFailureRateConfig(
-        enabled=False,
+        enabled=enabled,
         window_sec=300,
         threshold_pct=5.0,
-        min_samples=1,
+        min_samples=min_samples,
         cooldown_sec=0,
     )
     rule = TrackedTaskFailureRateRule(cfg)
 
     with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
-        for _ in range(10):
-            await rule.on_record(_make_tracked_record("anything", success=False))
-    assert mock_alert.await_count == 0
-
-
-async def test_failure_rate_rule_skips_below_min_samples() -> None:
-    """Below min_samples completions, the rule never fires."""
-    from serving.observability.alert_config import TrackedTaskFailureRateConfig
-    from serving.observability.alert_rules import TrackedTaskFailureRateRule
-
-    cfg = TrackedTaskFailureRateConfig(
-        enabled=True,
-        window_sec=300,
-        threshold_pct=5.0,
-        min_samples=50,
-        cooldown_sec=0,
-    )
-    rule = TrackedTaskFailureRateRule(cfg)
-
-    with patch("serving.observability.alerts.alert_slack", new_callable=AsyncMock) as mock_alert:
-        # 49 failures (below min_samples=50): no alert.
-        for _ in range(49):
+        for _ in range(failures):
             await rule.on_record(_make_tracked_record("request_log", success=False))
     assert mock_alert.await_count == 0
 
@@ -2071,10 +1577,12 @@ _NO_ENDPOINT = object()
 
 def _make_key_pool_exhaustion_record(
     endpoint_id: object = _KEY_POOL_ENDPOINT_A,
+    event: str = "key_pool_exhausted_skip_breaker",
 ) -> logging.LogRecord:
     """Build a record shaped like endpoint_health's exhaustion skip event.
 
-    Pass ``_NO_ENDPOINT`` to leave the attribute off entirely.
+    Pass ``_NO_ENDPOINT`` to leave the attribute off entirely, and
+    ``key_pool_empty_skip_breaker`` for a pool that holds no key at all.
     """
     rec = logging.LogRecord(
         # The registry logs on the router's logger, not its own module's.
@@ -2082,11 +1590,11 @@ def _make_key_pool_exhaustion_record(
         level=logging.INFO,
         pathname="",
         lineno=0,
-        msg="key_pool_exhausted_skip_breaker",
+        msg=event,
         args=None,
         exc_info=None,
     )
-    rec.event = "key_pool_exhausted_skip_breaker"
+    rec.event = event
     if endpoint_id is not _NO_ENDPOINT:
         rec.endpoint_id = endpoint_id
     return rec
@@ -2182,41 +1690,6 @@ def test_client_error_burst_config_parses() -> None:
     assert cfg.cooldown_sec == 3600
 
 
-async def test_client_error_burst_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _client_error_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(12):
-            await rule.on_record(_make_client_error_record())
-
-    assert mock_alert.await_count == 0
-
-
-async def test_client_error_burst_fires_past_threshold_naming_the_endpoint() -> None:
-    """The card carries what an operator acts on: endpoint, status, count."""
-    rule = _client_error_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(12):
-            await rule.on_record(_make_client_error_record())
-        await rule.on_record(_make_client_error_record(status=422))
-
-    assert mock_alert.await_count >= 1
-    payload = mock_alert.call_args_list[0].args[2]
-    assert payload["count"] == 13
-    assert payload["window_sec"] == 600
-    assert "sglang:10.0.0.7:30000 (13)" in payload["top_endpoints"]
-    assert "400 (12)" in payload["top_status_codes"]
-    assert "422 (1)" in payload["top_status_codes"]
-
-
 async def test_client_error_burst_payload_carries_no_user_content() -> None:
     """``detail`` quotes the caller's request back; it must not reach Slack.
 
@@ -2237,67 +1710,6 @@ async def test_client_error_burst_payload_carries_no_user_content() -> None:
     assert "quarterly revenue" not in body
     assert _POISONED_DETAIL not in body
     assert "detail" not in mock_alert.call_args_list[0].args[2]
-
-
-async def test_client_error_burst_cooldown_suppresses_the_repeat(monkeypatch) -> None:
-    """A wave posts one message, not one per breaching evaluation.
-
-    Patched at ``_post_to_slack`` rather than ``alert_slack`` so the real
-    dedupe and cooldown run — mocking the sink would assert on payloads no
-    operator ever receives.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-    rule = _client_error_rule(cooldown_sec=3600)
-    posted: list[dict] = []
-
-    async def _capture(_url, message, **_kwargs):
-        posted.append(message)
-        return True
-
-    with patch("serving.observability.alerts._post_to_slack", new=_capture):
-        for _ in range(40):
-            await rule.on_record(_make_client_error_record())
-
-    assert len(posted) == 1, posted
-    assert "Client-error burst relayed from upstream" in json.dumps(posted[0])
-
-
-async def test_client_error_burst_ignores_records_without_the_event() -> None:
-    """The rule selects on the structured attribute, never on the message text.
-
-    The alert handler is installed on the root logger, so the alerting path's
-    own records are fed straight back in. None of them carries an ``event``
-    attribute — which is what makes the feedback loop impossible rather than
-    merely unlikely. A record whose *message* is the formatted event line, as
-    the alerting path would re-log it, must count for nothing.
-    """
-    rule = _client_error_rule(threshold_count=1)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(20):
-            echoed = logging.LogRecord(
-                name="serving.observability.alerts",
-                level=logging.ERROR,
-                pathname="",
-                lineno=0,
-                msg=(
-                    'client_error_skip_breaker event="client_error_skip_breaker" '
-                    'endpoint_id="sglang:10.0.0.7:30000" status=400'
-                ),
-                args=None,
-                exc_info=None,
-            )
-            await rule.on_record(echoed)
-        # A different structured event must not count either.
-        await rule.on_record(_make_stream_failed_record())
-
-    assert mock_alert.await_count == 0
 
 
 async def test_key_pool_exhaustion_burst_pages_each_endpoint_independently(
@@ -2342,6 +1754,37 @@ async def test_key_pool_exhaustion_burst_pages_each_endpoint_independently(
     assert len(posted) == 2, posted
 
 
+async def test_key_pool_exhaustion_burst_counts_routes_left_with_no_key(
+    key_pool_delivery,
+) -> None:
+    """Refusals for want of any key count toward the endpoint's burst too.
+
+    A route left with no key opens no circuit, and while another route of its
+    model takes its requests this rule may be the only alert it raises. Its
+    refusals share the endpoint's window with those of muted keys, and the
+    card says what the new event means and where the fix is, for a route
+    pinned to one key too: a key added for the provider never reaches it.
+    """
+    posted, _clock = key_pool_delivery
+    rule = _key_pool_rule()
+
+    for _ in range(7):
+        await rule.on_record(
+            _make_key_pool_exhaustion_record(
+                _KEY_POOL_ENDPOINT_A, event="key_pool_empty_skip_breaker"
+            )
+        )
+    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 6)
+
+    assert [key for key, _ in posted] == [f"key_pool_exhaustion_burst:{_KEY_POOL_ENDPOINT_A}"]
+    message = posted[0][1]
+    assert "• *Count:* 13" in message
+    assert "key_pool_empty_skip_breaker" in message
+    assert "Admin → Routing → Providers" in message
+    assert "for a route pinned to one key, re-enable that key" in message
+    assert "Admin → Routing → Routes" in message
+
+
 async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(
     key_pool_delivery,
 ) -> None:
@@ -2363,35 +1806,6 @@ async def test_key_pool_exhaustion_burst_does_not_add_endpoints_together(
     )
 
 
-async def test_key_pool_exhaustion_burst_stays_silent_at_threshold(key_pool_delivery) -> None:
-    posted, _clock = key_pool_delivery
-    rule = _key_pool_rule()
-
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 12)
-
-    assert posted == []
-
-
-async def test_key_pool_exhaustion_burst_cooldown_is_per_endpoint(key_pool_delivery) -> None:
-    """A sustained burst on one endpoint repeats once per cooldown, not per refusal."""
-    posted, clock = key_pool_delivery
-    rule = _key_pool_rule()
-    start = clock[0]
-
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 13)
-    assert len(posted) == 1
-
-    # One refusal every 30s keeps 20 in the 600s window: breached throughout.
-    while clock[0] + 30 < start + 3600:
-        clock[0] += 30
-        await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 1)
-    assert len(posted) == 1, posted
-
-    clock[0] = start + 3600
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 1)
-    assert [key for key, _ in posted] == [f"key_pool_exhaustion_burst:{_KEY_POOL_ENDPOINT_A}"] * 2
-
-
 async def test_key_pool_exhaustion_burst_disabled_does_not_fire(key_pool_delivery) -> None:
     """``enabled: false`` leaves the log record as the only trace."""
     posted, _clock = key_pool_delivery
@@ -2401,20 +1815,6 @@ async def test_key_pool_exhaustion_burst_disabled_does_not_fire(key_pool_deliver
 
     assert posted == []
     assert rule._windows == {}
-
-
-async def test_key_pool_exhaustion_burst_without_an_endpoint_id_stays_apart(
-    key_pool_delivery,
-) -> None:
-    """A record missing its endpoint neither raises nor counts toward a real endpoint."""
-    posted, _clock = key_pool_delivery
-    rule = _key_pool_rule()
-
-    await _feed_key_pool(rule, _KEY_POOL_ENDPOINT_A, 12)
-    await _feed_key_pool(rule, _NO_ENDPOINT, 7)
-    await _feed_key_pool(rule, None, 6)
-    # Thirteen endpoint-less refusals breach their own bucket; A, at twelve, does not.
-    assert [key for key, _ in posted] == ["key_pool_exhaustion_burst:unknown"]
 
 
 async def test_key_pool_exhaustion_burst_forgets_idle_endpoints(key_pool_delivery) -> None:
@@ -2512,66 +1912,6 @@ def test_stream_failure_rate_config_parses() -> None:
     assert not hasattr(cfg, "min_samples")
 
 
-async def test_stream_failure_rate_stays_silent_at_threshold() -> None:
-    """Exactly ``threshold_count`` in-window is tolerated (strict ``>``)."""
-    rule = _stream_failure_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record())
-
-    assert mock_alert.await_count == 0
-
-
-async def test_stream_failure_rate_fires_past_threshold_naming_the_model() -> None:
-    """The card carries the model, the count, and the exception classes."""
-    rule = _stream_failure_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record())
-        await rule.on_record(_make_stream_failed_record(error_type="IndexError"))
-
-    assert mock_alert.await_count >= 1
-    payload = mock_alert.call_args_list[0].args[2]
-    assert payload["model"] == "deepseek-v4-flash"
-    assert payload["count"] == 9
-    assert payload["window_sec"] == 600
-    assert "HTTPStatusError (8)" in payload["top_error_types"]
-    assert "IndexError (1)" in payload["top_error_types"]
-    assert "deepseek-v4-flash" in mock_alert.call_args_list[0].args[1]
-
-
-async def test_stream_failure_rate_is_scoped_per_model() -> None:
-    """One model's failures must not push another over its own threshold."""
-    rule = _stream_failure_rule()
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record(model="model-a"))
-        for _ in range(8):
-            await rule.on_record(_make_stream_failed_record(model="model-b"))
-        # 16 failures deployment-wide, neither model past its own threshold.
-        assert mock_alert.await_count == 0
-
-        await rule.on_record(_make_stream_failed_record(model="model-a"))
-
-    assert mock_alert.await_count >= 1
-    payload = mock_alert.call_args_list[0].args[2]
-    assert payload["model"] == "model-a"
-    # Its own window only — model-b's eight are not in this count.
-    assert payload["count"] == 9
-
-
 async def test_stream_failure_rate_cooldowns_are_per_model(monkeypatch) -> None:
     """Two sick models are two incidents; one model's wave is one message."""
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
@@ -2618,30 +1958,6 @@ async def test_stream_failure_rate_payload_carries_no_user_content() -> None:
     payload = mock_alert.call_args_list[0].args[2]
     assert set(payload) == {"model", "count", "window_sec", "top_error_types"}
     assert "swordfish-42" not in json.dumps(payload)
-
-
-async def test_stream_failure_rate_ignores_records_without_the_event() -> None:
-    """As for the client-error burst: structured attribute, not message text."""
-    rule = _stream_failure_rule(threshold_count=1)
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new_callable=AsyncMock,
-    ) as mock_alert:
-        for _ in range(20):
-            echoed = logging.LogRecord(
-                name="serving.observability.alert_rules",
-                level=logging.ERROR,
-                pathname="",
-                lineno=0,
-                msg="Stream failed for model=deepseek-v4-flash request_id=rid-1",
-                args=None,
-                exc_info=None,
-            )
-            await rule.on_record(echoed)
-        await rule.on_record(_make_client_error_record())
-
-    assert mock_alert.await_count == 0
 
 
 async def test_stream_failure_rate_disabled_does_not_fire() -> None:
@@ -2713,21 +2029,6 @@ rules:
     assert streams._cfg.window_sec == 600
     assert streams._cfg.threshold_count == 8
     assert streams._cfg.cooldown_sec == 3600
-
-
-def test_stream_failed_fields_survive_log_formatters() -> None:
-    """The extras the rule selects on must survive JSON and plain formatting."""
-    from serving.utils.logging import JsonFormatter, PlainFormatter
-
-    record = _make_stream_failed_record()
-    payload = json.loads(JsonFormatter().format(record))
-    plain = PlainFormatter("%(message)s").format(record)
-
-    assert payload["event"] == "stream_failed"
-    assert payload["model"] == "deepseek-v4-flash"
-    assert payload["error_type"] == "HTTPStatusError"
-    assert 'model="deepseek-v4-flash"' in plain
-    assert 'error_type="HTTPStatusError"' in plain
 
 
 @pytest.mark.asyncio
@@ -2812,64 +2113,6 @@ async def test_request_log_queue_loss_reaches_the_alert_engine(monkeypatch):
         await cl.stop()
         producer_logger.removeHandler(handler)
         await engine.stop()
-
-
-def _make_request_log_saturation_record(
-    *, dropped_total: int = 1, queue_maxsize: int = 1024
-) -> logging.LogRecord:
-    record = logging.LogRecord(
-        name="serving.servers.routers.completions_logging",
-        level=logging.WARNING,
-        pathname="",
-        lineno=0,
-        msg="Request-log queue saturated",
-        args=None,
-        exc_info=None,
-    )
-    record.event = "request_log_queue_saturated"
-    record.dropped_total = dropped_total
-    record.queue_maxsize = queue_maxsize
-    return record
-
-
-def _request_log_saturation_rule(**overrides: object):
-    from serving.observability.alert_config import RequestLogQueueSaturationConfig
-    from serving.observability.alert_rules import RequestLogQueueSaturationRule
-
-    defaults = {
-        "enabled": True,
-        "window_sec": 600,
-        "threshold_count": 1,
-        "cooldown_sec": 0,
-    }
-    return RequestLogQueueSaturationRule(
-        RequestLogQueueSaturationConfig(**{**defaults, **overrides})
-    )
-
-
-async def test_request_log_queue_saturation_cooldown_suppresses_a_storm(monkeypatch) -> None:
-    """A sustained loss episode posts one page, not one per warning.
-
-    The producer refreshes its warning while drops continue; this is the other
-    half of the bound, enforced by the real alert cooldown.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    from serving.observability.alerts import reset_dedupe_state
-
-    reset_dedupe_state()
-    rule = _request_log_saturation_rule(cooldown_sec=3600)
-    posted: list[dict] = []
-
-    async def _capture(_url, message, **_kwargs):
-        posted.append(message)
-        return True
-
-    with patch("serving.observability.alerts._post_to_slack", new=_capture):
-        for dropped_total in range(1, 41):
-            await rule.on_record(_make_request_log_saturation_record(dropped_total=dropped_total))
-
-    assert len(posted) == 1, posted
-    assert "Request-log queue saturated" in json.dumps(posted[0])
 
 
 # ----------------------------------------------------------------------

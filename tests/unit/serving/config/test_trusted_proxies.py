@@ -35,11 +35,6 @@ def test_trusted_direct_client_networks_parse():
     )
 
 
-def test_trusted_direct_client_networks_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_direct_client_networks entry"):
-        Settings(trusted_direct_client_networks="not-a-cidr")
-
-
 def test_forwarding_trust_flags_are_typed_settings():
     s = Settings(
         trust_proxy_headers=True,
@@ -52,60 +47,66 @@ def test_forwarding_trust_flags_are_typed_settings():
     assert s.trust_x_real_ip is True
 
 
-def test_cloudflare_trust_requires_master_switch():
-    with pytest.raises(ValueError, match="TRUST_CLOUDFLARE_HEADERS requires TRUST_PROXY_HEADERS"):
-        Settings(
-            trust_cloudflare_headers=True,
-            trusted_cloudflare_networks="172.16.0.0/12",
-        )
+@pytest.mark.parametrize(
+    ("flags", "match"),
+    [
+        pytest.param(
+            {"trust_cloudflare_headers": True, "trusted_cloudflare_networks": "172.16.0.0/12"},
+            "TRUST_CLOUDFLARE_HEADERS requires TRUST_PROXY_HEADERS",
+            id="cloudflare-requires-master-switch",
+        ),
+        pytest.param(
+            {"trust_proxy_headers": True, "trust_cloudflare_headers": True},
+            "TRUST_CLOUDFLARE_HEADERS requires TRUSTED_CLOUDFLARE_NETWORKS",
+            id="cloudflare-requires-authorized-networks",
+        ),
+        pytest.param(
+            {"trust_x_real_ip": True},
+            "TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS",
+            id="x-real-ip-requires-master-switch",
+        ),
+    ],
+)
+def test_a_trust_flag_without_what_it_requires_fails(flags, match):
+    with pytest.raises(ValueError, match=match):
+        Settings(**flags)
 
 
-def test_cloudflare_trust_requires_authorized_networks():
-    with pytest.raises(
-        ValueError, match="TRUST_CLOUDFLARE_HEADERS requires TRUSTED_CLOUDFLARE_NETWORKS"
-    ):
-        Settings(trust_proxy_headers=True, trust_cloudflare_headers=True)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("trusted_proxies", "not-a-cidr", id="proxies-invalid-cidr"),
+        # A host address must not silently widen an authorized proxy range.
+        pytest.param("trusted_proxies", "172.19.0.2/24", id="proxies-unaligned-network"),
+        pytest.param("trusted_cloudflare_networks", "not-a-cidr", id="cloudflare-invalid-cidr"),
+        # A host address must not silently widen Cloudflare authorization.
+        pytest.param(
+            "trusted_cloudflare_networks", "172.19.0.2/24", id="cloudflare-unaligned-network"
+        ),
+        pytest.param(
+            "trusted_direct_client_networks", "not-a-cidr", id="direct-client-invalid-cidr"
+        ),
+    ],
+)
+def test_an_invalid_network_entry_fails(field, value):
+    with pytest.raises(ValueError, match=f"{field} entry"):
+        Settings(**{field: value})
 
 
-def test_x_real_ip_trust_requires_master_switch():
-    with pytest.raises(ValueError, match="TRUST_X_REAL_IP requires TRUST_PROXY_HEADERS"):
-        Settings(trust_x_real_ip=True)
-
-
-def test_trusted_proxies_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
-        Settings(trusted_proxies="not-a-cidr")
-
-
-def test_trusted_proxies_unaligned_network_fails():
-    """A host address must not silently widen an authorized proxy range."""
-    with pytest.raises(ValueError, match="trusted_proxies entry"):
-        Settings(trusted_proxies="172.19.0.2/24")
-
-
-def test_trusted_cloudflare_invalid_cidr_fails():
-    with pytest.raises(ValueError, match="trusted_cloudflare_networks entry"):
-        Settings(trusted_cloudflare_networks="not-a-cidr")
-
-
-def test_trusted_cloudflare_unaligned_network_fails():
-    """A host address must not silently widen Cloudflare authorization."""
-    with pytest.raises(ValueError, match="trusted_cloudflare_networks entry"):
-        Settings(trusted_cloudflare_networks="172.19.0.2/24")
-
-
-def test_trusted_proxies_empty_env_var(monkeypatch):
-    """Empty TRUSTED_PROXIES env var produces no trusted networks."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "")
+@pytest.mark.parametrize(
+    ("value", "networks"),
+    [
+        # An empty TRUSTED_PROXIES env var, as operators write it in .env,
+        # produces no trusted networks.
+        pytest.param("", 0, id="empty"),
+        # Whitespace is handled in env var parsing.
+        pytest.param(" 172.16.0.0/12 , 10.0.0.0/8 ", 2, id="whitespace"),
+    ],
+)
+def test_trusted_proxies_env_var(monkeypatch, value, networks):
+    monkeypatch.setenv("TRUSTED_PROXIES", value)
     s = Settings()
-    assert s.trusted_proxies_parsed == ()
-
-
-def test_trusted_proxies_env_var_with_whitespace(monkeypatch):
-    """Whitespace is handled in env var parsing."""
-    monkeypatch.setenv("TRUSTED_PROXIES", " 172.16.0.0/12 , 10.0.0.0/8 ")
-    s = Settings()
-    assert len(s.trusted_proxies_parsed) == 2
+    assert len(s.trusted_proxies_parsed) == networks
 
 
 def test_both_settings_from_env(monkeypatch):

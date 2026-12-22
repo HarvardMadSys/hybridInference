@@ -1,41 +1,41 @@
 # Contributing
 
-HybridInference is MIT-licensed (see `LICENSE`), and bug reports, feature
-requests and design proposals are welcome in the
-[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues). This
-page covers how to report an issue or propose a feature, and how maintainers,
-invited contributors and fork developers set up, test and submit changes.
+HybridInference is MIT-licensed (see `LICENSE`). Bug reports, feature requests
+and design proposals are welcome in the
+[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues).
 
-For security reasons, code changes in this repository are authored and reviewed
-by the maintainers and invited contributors. **Unsolicited pull requests are
-closed without review**; open an issue instead.
+For security reasons, only maintainers and invited contributors write and
+review code. **Unsolicited pull requests are closed without review**, so open
+an issue instead. Invitations go only to people with earlier open-source
+contributions. [Development process](development-process.md)
+covers review, merging and the weekly and monthly reviews.
 
 ## Reporting bugs and proposing features
 
-- **Bug reports**: open a
+- A
   [Bug report](https://github.com/HarvardMadSys/hybridInference/issues/new?template=bug_report.yml)
-  with the commit SHA or image digest, redacted configuration, logs, and steps
-  a maintainer can replay without follow-up questions. If you have already
-  isolated the root cause or a failing test, include it in the issue.
-- **Feature requests**: open a
+  needs the commit SHA or image digest, your configuration with secrets
+  removed, the logs, and steps a maintainer can replay without asking you
+  anything. Add the root cause or a failing test if you have one.
+- A
   [Feature request](https://github.com/HarvardMadSys/hybridInference/issues/new?template=feature_request.yml)
-  describing the problem, the behavior you want, and any alternatives you
-  tried. Feel free to include a suggested design, affected modules, or a
-  detailed specification or prompt for a coding agent.
-- **Design proposals**: for a change that affects routing semantics, the
-  database schema or a public HTTP surface, open an
+  describes the problem, the behavior you want and the alternatives you tried.
+  Optionally add a design, the affected modules, or a spec or prompt for a
+  coding agent.
+- An
   [RFC](https://github.com/HarvardMadSys/hybridInference/issues/new?template=rfc.yml)
-  so the design can be agreed on first.
-- **Questions and security**: ask usage questions in
-  [Discussions](https://github.com/HarvardMadSys/hybridInference/discussions),
-  and report security vulnerabilities privately through
-  [GitHub Security Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new)
-  rather than in a public issue.
+  comes first for a change to routing semantics, the database schema or a
+  public HTTP surface.
+- Ask usage questions in
+  [Discussions](https://github.com/HarvardMadSys/hybridInference/discussions).
+  Report a security vulnerability privately through
+  [GitHub Security Advisories](https://github.com/HarvardMadSys/hybridInference/security/advisories/new),
+  never in a public issue.
 
 ## Getting set up
 
-The sections below cover local development, tests and pull-request checks for
-maintainers, invited contributors and anyone modifying their own fork.
+The rest of this page is for maintainers, invited contributors and anyone
+changing their own fork.
 
 ```bash
 git clone <your-fork-url> hybridinference
@@ -46,39 +46,34 @@ git switch -c yourname/tests/routing-config-defaults upstream/dev
 make setup-dev
 ```
 
-Replace `yourname` with your GitHub username. To keep your main checkout free,
-create the branch in a [worktree](https://git-scm.com/docs/git-worktree)
-instead: `git worktree add -b <branch> ../hybridinference-<feature> upstream/dev`.
-If you cloned upstream rather than a fork, start from `origin/dev` and push to
-your fork remote.
+Use your GitHub username for `yourname`. From a clone of upstream rather than a
+fork, branch from `origin/dev` and push to your fork's remote. A
+[worktree](https://git-scm.com/docs/git-worktree) keeps your main checkout
+free: `git worktree add -b <branch> ../hybridinference-<feature> upstream/dev`.
 
 `make setup-dev` creates `.venv` on Python 3.12, installs the project editable
-with the `dev` dependency group, and installs the pre-commit hooks;
-[Installation](installation.md) has the full prerequisites. Every `make` target
-that runs Python goes through `uv run`; override it if you need to, for example
+with the `dev` dependency group, and installs the pre-commit hooks
+([Installation](../operator/installation.md) lists the prerequisites). Python
+`make` targets run through `uv run`; override it with `UV_RUN`, as in
 `make lint UV_RUN="uv run --active"`.
 
 ## Your first contribution
 
-This walkthrough is an onboarding exercise for new lab members and invited
-contributors (such as candidates completing an assigned task).
+This is for new lab members and invited contributors, such as candidates on
+an assigned task. Run the [Quickstart](../operator/router-tutorial.md) or the
+[source development setup](../operator/installation.md#development-checkout-no-docker)
+first (a local example deployment is enough) so setup problems don't look like
+your bugs. Search the issues and tests, then pick something small: a
+reproducible bug, an untested configuration case, a confusing instruction. A
+larger feature needs a feature request first.
 
-Run the [Quickstart](router-tutorial.md) or the
-[source development setup](installation.md#development-checkout-no-docker)
-first, so you can tell a failure your change causes from a setup problem. A
-local example deployment is enough. Pick a small reproducible bug, an
-uncovered configuration case or a confusing instruction, and search the issues
-and tests first. For a larger feature, open a feature request to agree on the
-behavior before writing it.
-
-For a first exercise, test a routing-policy endpoint that uses an
-environment-variable default, such as
-`${TEST_ROUTING_ENDPOINT:-https://default.example}`. Read `_expand_env_value`
-and `load_routing_config` in `apps/backend/routing/config.py`, and the tests in
-`tests/unit/routing/test_config.py`. The gateway keeps its routing policy in the
-database as JSON; `load_routing_config` parses the same structure from a file,
-which keeps the test self-contained. An unset variable should give the default
-URL, and a set one should override it:
+For example, test a routing-policy endpoint whose value is
+`${TEST_ROUTING_ENDPOINT:-https://default.example}`: unset, the variable gives
+the default URL; set, it wins. The code is `_expand_env_value` and
+`load_routing_config` in `apps/backend/routing/config.py`, tested in
+`tests/unit/routing/test_config.py`. The gateway keeps its routing policy in
+the database, but `load_routing_config` parses the same JSON from a file, so
+the test is self-contained:
 
 ```python
 @pytest.mark.parametrize("endpoint", [None, "https://override.example"])
@@ -99,27 +94,26 @@ def test_endpoint_env_default(tmp_path, monkeypatch, endpoint):
     assert config.remote_deployment[0].models == ["example-chat"]
 ```
 
-Add it only if the case is still uncovered. For a bug fix, make the regression
-test fail on the original code first, then change the smallest responsible
-function until it passes. Run the focused tests while editing:
+Add it only if the case isn't covered. For a bug fix, make the regression test
+fail on the original code first, then fix the smallest function responsible.
+Run the focused tests:
 
 ```bash
 uv run pytest -q tests/unit/routing/test_config.py
 ```
 
-For a runtime change, repeat the affected request against your local gateway.
-With the Quickstart's example running, `make build s=backend DISTRIBUTION=example`
-rebuilds the backend, and `make smoke DISTRIBUTION=example` checks health, the
-model list and a routed completion. A passing smoke does not show that your bug
-is fixed, so exercise the changed behavior too.
+For a runtime change, also repeat the affected request against your local
+gateway. With the Quickstart's example running,
+`make build s=backend DISTRIBUTION=example` rebuilds the backend.
+`make smoke DISTRIBUTION=example` checks only health, the model list and a
+routed completion, so try the changed behavior yourself.
 
-Before opening the pull request, run `make format`, `make lint` and `make test`,
-plus the [frontend](#frontend) or [documentation](#documentation) checks when
-relevant, and review `git diff`. Push to your fork and open a pull request
-against upstream `dev`, with a title such as
-`test(routing): cover endpoint environment defaults`. In the template, list the
-behavior covered and the checks you ran; for a bug fix, add the reproduction
-and the before and after result.
+Then run `make format`, `make lint`, `make test` and any
+[frontend](#frontend) or [documentation](#documentation) checks, read your
+`git diff`, and open the pull request from your fork against upstream `dev`,
+titled like `test(routing): cover endpoint environment defaults`. In the
+template, list the behavior covered and the checks run, plus, for a bug fix,
+the reproduction and the before and after results.
 
 ## Repository layout
 
@@ -144,9 +138,9 @@ deploy/
   kubernetes/     example RBAC for discovering a proxy Pod's address
   systemd/        unit files for host-level deployments
   public-paths.json  the public path table
-docs/
-  developer/      this guide (MyST Markdown, built with Sphinx)
-  agents/         design specs and plans
+docs/             the doc site (MyST Markdown, built with Sphinx): user/,
+                  operator/ and developer/ guides, locale/ translations
+  agents/         design specs and plans, not part of the site
 ops/              maintenance and CI helper scripts (admin, ci, db, dev), and
                   the OpenInfra reporter that GPU hosts run (openinfra)
 tests/            unit/ and integration/ mirror apps/backend; external/ and
@@ -167,24 +161,20 @@ The backend packages, `serving` and `routing`, are rooted at `apps/backend`.
 | `make check` | `lint` + `test` |
 | `make all` | `format` + `check` |
 
-Nothing type-checks the backend. Tooling enforces style: ruff (line length
-100, target `py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH`
-and `RUF`) and pydocstyle (Google convention), which skips `tests`, `.venv`,
-`node_modules`, `apps/frontend`, `ops` and `docs` and so enforces docstrings in
-`apps/backend`.
+Nothing type-checks the backend. Ruff enforces style (line length 100, target
+`py311`, rules `E`, `W`, `F`, `I`, `UP`, `B`, `C4`, `SIM`, `TCH` and `RUF`).
+pydocstyle checks Google-convention docstrings in `apps/backend` only (it skips
+`tests`, `.venv`, `node_modules`, `apps/frontend`, `ops` and `docs`).
 
-The pre-commit hooks (`pre-commit run --all-files` runs them on the whole tree)
-cover ruff at the version CI uses, pydocstyle, `gitleaks` secret scanning, the
-standard whitespace, YAML, JSON and TOML checks, and eslint and prettier for
-`apps/frontend`.
-
-Before opening a pull request, run `make format` and make sure `make test`
-passes.
+The pre-commit hooks run ruff at the version CI uses, pydocstyle, `gitleaks`
+secret scanning, the standard whitespace, YAML, JSON and TOML checks, and
+eslint and prettier for `apps/frontend`. `pre-commit run --all-files` runs them
+on the whole tree.
 
 ## Tests
 
-A test's marker decides its tier; the directories are a convention. The markers
-declared in `pyproject.toml` are `unit`, `integration`, `external` and
+A test's marker decides its tier; the directories are only a convention.
+`pyproject.toml` declares the markers `unit`, `integration`, `external` and
 `dbtest`, and `--strict-markers` makes any other marker an error.
 
 | Tier | Lives in | Marker | In `make test`? |
@@ -193,27 +183,19 @@ declared in `pyproject.toml` are `unit`, `integration`, `external` and
 | Needs a live Postgres | mostly `tests/integration/` | `dbtest` | no |
 | Hits live external servers | `tests/external/` | `external` | no |
 
-Inside `tests/unit/` and `tests/integration/`, the directories mirror
-`apps/backend`: a test goes in the directory of the package whose code it
-exercises. The tests of `serving/storage/` are in `tests/unit/serving/storage/`,
-and a test that sends a request through an HTTP route belongs to the router
-that serves it, under `tests/unit/serving/servers/routers/`. Three directories
-cover the rest of the repository: `deploy/`, `ops/`, and `repo/` for the
-documentation, repository-wide scans and the suite's own helpers. A test that
-needs PostgreSQL takes the same path under `tests/integration/`. Shared
-fixtures are in `tests/fixtures/`, and `tests/fixtures/server_app.py` holds the
-app and client fixtures the `serving/servers/` tests use in both tiers.
+`tests/unit/` and `tests/integration/` mirror `apps/backend`: `serving/storage/`
+is tested in `tests/unit/serving/storage/`, and an HTTP-route test goes with
+its router under `tests/unit/serving/servers/routers/`. `deploy/`, `ops/` and
+`repo/` (documentation, repository-wide scans, the suite's helpers) cover the
+rest. Shared fixtures live in `tests/fixtures/`; `server_app.py` there has the
+app and client fixtures for the `serving/servers/` tests in both tiers.
+`testpaths` is `["tests", "distributions"]`, so overlay tests run by default.
 
-A test module does not import another one: imported by its dotted path, it
-loads a second time beside the copy pytest collected. Helpers and fixtures that
-several modules share go in `tests/fixtures/`, and
-`tests/unit/repo/test_tests_mirror_backend.py` fails on such an import. To use a
-shared fixture, a module binds it under its name, as in
-`store = grant_auth.store`; imported by name instead, it makes ruff report each
-test parameter of that name as a redefinition (F811).
-
-`testpaths` is `["tests", "distributions"]`, so tests an overlay ships run in
-the default suite too.
+A test module never imports another: it would load a second time beside
+pytest's copy, and `tests/unit/repo/test_tests_mirror_backend.py` fails. Put
+shared code in `tests/fixtures/`, and bind a shared fixture under its name
+(`store = grant_auth.store`); a `from` import makes ruff flag every test
+parameter of that name as a redefinition (F811).
 
 ```bash
 make test                              # the default suite
@@ -229,11 +211,10 @@ uv run pytest -m dbtest tests/integration/                 # one tier
 ```
 
 The `dbtest` tier needs PostgreSQL. With Docker, `make test-db-local` needs no
-setup: it starts one container for the whole machine
-(`hybridinference-test-postgres` on `127.0.0.1:54329`, data in memory), gives
-each checkout its own database, prepares it, and runs the tier with one worker
-per CPU, up to eight. The container and databases are kept, so a re-run takes
-about 15 seconds.
+setup: it starts one container per machine (`hybridinference-test-postgres` on
+`127.0.0.1:54329`, data in memory), gives each checkout its own prepared
+database, and runs the tier with one worker per CPU, up to eight. The container
+and databases are kept, so a re-run takes about 15 seconds.
 
 ```bash
 make test-db-local                                     # the dbtest tier
@@ -244,10 +225,10 @@ make test-db-local-clean                               # drop removed worktrees'
 make test-db-local-down                                # remove the container: every checkout's databases
 ```
 
-Otherwise, every test finds the database through `tests/fixtures/postgres.py`,
-from `TEST_DB_HOST`, `TEST_DB_PORT`, `TEST_DB_USER`, `TEST_DB_PASSWORD` and
-`TEST_DB_NAME` (defaults `localhost:5432`, `postgres`/`postgres`,
-`hybridinference_test_db`). Starting the database container is enough:
+Otherwise `tests/fixtures/postgres.py` reads `TEST_DB_HOST`, `TEST_DB_PORT`,
+`TEST_DB_USER`, `TEST_DB_PASSWORD` and `TEST_DB_NAME` (defaults
+`localhost:5432`, `postgres`/`postgres`, `hybridinference_test_db`), and the
+Compose database is enough:
 
 ```bash
 docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d postgres
@@ -255,17 +236,16 @@ docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d postgre
 
 Each test process creates and migrates its own database on first use;
 `uv run python -m tests.fixtures.postgres prepare --workers N` does it up front
-before a run with `-n N`. `make test-db` sets `TEST_DB_REQUIRED=1`, as CI does:
-a database test that cannot connect then fails instead of skipping, and
-`TEST_DB_HOST` and `TEST_DB_PORT` must be set.
+for `-n N`. `make test-db` sets `TEST_DB_REQUIRED=1`, as CI does: a database
+test that can't connect fails instead of skipping, and `TEST_DB_HOST` and
+`TEST_DB_PORT` must be set.
 
-`make test` runs files in parallel. Run serially to debug one failure, but
-check a suspected environment leak under `-n auto` as well: leaks between files
-show up only in the parallel run.
+`make test` runs files in parallel. Debug a single failure serially, but
+leaks between files show up only under `-n auto`.
 
 ### Frontend
 
-The console's gates are separate from the Python ones:
+The console's gates:
 
 ```bash
 make frontend-install       # npm ci
@@ -282,74 +262,87 @@ CI also runs `npm run format:check` (prettier) and
 
 ## Documentation
 
-These pages are MyST Markdown built by Sphinx from `docs/developer/`, with
-`docs/developer/index.rst` as the root toctree. Before pushing, run the checks
-CI runs:
+The docs are MyST Markdown built by Sphinx from `docs/`. The toctrees in
+`docs/index.rst` list every page in three guides:
+
+| Directory | Write for | For example |
+|---|---|---|
+| `docs/user/` | people with an account on a gateway who call its API, build applications on it or manage an organization in the console | sending requests, running batches, connecting Claude Code |
+| `docs/operator/` | people who install, configure and run a gateway | adding models, routing, single sign-on, deployment, backups |
+| `docs/developer/` | people who change the gateway's code | architecture, adapters, routing internals, contributing |
+
+Split a topic that spans two readers and link the halves. Shared terms go in
+`docs/glossary.md`. Add each new page to a toctree in `docs/index.rst` under
+its guide's caption: an unlisted page is a warning, and warnings fail the
+build. Design records in `docs/agents/` aren't part of the site. Before you
+push, run what CI runs:
 
 ```bash
 make docs-verify
 ```
 
-It builds the English and Chinese sites with warnings as errors, checks local
-links, and checks that no translation has fallen back to English. `make docs`
-builds the site alone. Add a new page to `docs/developer/index.rst`; an orphan
-page is a warning, and warnings fail the build.
+The docs targets use `uv` to run the `docs` dependency group in an isolated
+Python 3.13 environment. This leaves the gateway’s `.venv` unchanged.
 
-The build also publishes an [llms.txt](https://llmstxt.org) index for language
-models at the site root, `llms-full.txt` with every page's Markdown in one
-file, and each page as Markdown next to its HTML (`routing.md` beside
-`routing.html`). The [sphinx-llm](https://pypi.org/project/sphinx-llm/)
-extension writes them during `make docs`, so a new page needs nothing more.
+`make docs-verify` builds the English and Chinese sites with warnings as errors and checks
+local links and that no translation has fallen back to English. `make docs`
+builds only the site, into `docs/build/html`. Its
+[sphinx-llm](https://pypi.org/project/sphinx-llm/) extension also publishes an
+[llms.txt](https://llmstxt.org) index, `llms-full.txt` with every page's
+Markdown, and each page's Markdown beside its HTML (`routing.md` next to
+`routing.html`), new pages included.
 
 ### Writing a page
 
-Most readers arrive from a search or the sidebar with one task in mind:
-
-- **Say who the page is for and what they can do after reading it**, in the
-  first paragraph.
-- **Lead with the action or the answer.** Put exceptions and edge cases after
-  it, and do not open a section with what the software lacks.
-- **Name a file only when the reader will open or edit it.** Do not cite
-  functions or line numbers to prove a statement; tests and review do that.
-- **Describe the software as it is now.** What changed and how you checked
-  belong in the pull request or the release notes.
-- **Leave out the details of any one installation**: its hosts, model ids,
-  accounts and measurements belong in that distribution's own documentation.
-- **Use the words in the [Glossary](glossary.md)**, and add a new term there
-  first.
-- **Keep a paragraph to one idea.** When it piles up conditions, make it a list
-  or a table.
-- **When a setting does not do what its name suggests, say so in one
-  sentence**, add it to
-  [Settings that currently have no effect](configuration.md#settings-that-currently-have-no-effect),
+- Write like a helpful colleague: "you", active voice, everyday words, short
+  sentences, contractions. No marketing, exclamation marks, filler, or
+  "simply" and "just" for a hard step.
+- Open with a sentence or two that say what the page covers, so readers know
+  at once whether they're in the right place. Skip "This page shows you how".
+- Lead with the action or the answer, then the exceptions. Don't open a
+  section with what the software lacks. Give the short reason for a rule that
+  would otherwise look arbitrary.
+- Write for the guide's reader. User pages don't explain internals; operator
+  pages name a source file only if the operator will open or edit it;
+  developer pages name code freely but don't cite functions or line numbers as
+  proof.
+- Describe the software as it is now; history and verification go in the
+  pull request or release notes.
+- Leave out any one installation's hosts, model ids, accounts and
+  measurements.
+- Use the [Glossary](../glossary.md)'s words, adding new terms there first.
+- Keep a paragraph to one idea; turn a pile of conditions into a list or a
+  table.
+- When a setting doesn't do what its name suggests, say so in one sentence, add
+  it to
+  [Settings that currently have no effect](../operator/configuration.md#settings-that-currently-have-no-effect),
   and open an issue.
 
 ### Translations
 
-The site is published in English and Chinese, and a translation is attached to
-each English paragraph. Update the Chinese in the same pull request;
-[Translating the Docs and the Console](translations.md) explains how.
+The site is published in English and Chinese, one translation per English
+paragraph. Update the Chinese in the same pull request as the English, in the
+page's catalog `docs/locale/zh_CN/LC_MESSAGES/<guide>/<page>.po`; see
+[Translating the Docs and the Console](translations.md).
 
 ## Proposing a change
 
-- **Pull requests are for maintainers and invited contributors.** Unsolicited
-  pull requests are closed without review; if a maintainer invited you to open
-  one from a fork, link the issue or name the inviting maintainer in the
-  description.
-- **Branch off `dev`, not `main`.** Pull requests target `dev`; CI runs on pull
-  requests against `main` and `dev`.
-- **Name branches `<user>/<scope>/<feature-name>`**, e.g.
+- If a maintainer invited you to open a pull request from a fork, link the
+  issue or name that maintainer in the description.
+- Branch off `dev`, not `main`, and target your pull request at `dev`. Never
+  commit to `main` or `dev` directly. CI runs on pull requests against `main`
+  and `dev`.
+- Name branches `<user>/<scope>/<feature-name>`, for example
   `jane/routing/weighted-fallback`.
-- **Write commit and pull-request titles as conventional commits**:
-  `type(scope): summary`, e.g. `fix(routing): keep the fallback route on 429`.
-  Each pull request is squashed into one commit on `dev`, so its title becomes
-  the commit subject.
-- Keep a pull request to one feature or fix, update the docs in the same change,
-  and add tests for new behavior.
-- Call out changes to API behavior, configuration, defaults or database schema,
-  with migration steps and rollback limits. See
-  [Releases and upgrades](releases.md#compatibility-and-breaking-changes).
-- Do not commit to `main` or `dev` directly.
+- Write commit and pull-request titles as conventional commits,
+  `type(scope): summary`, for example
+  `fix(routing): keep the fallback route on 429`. Each pull request is squashed
+  into one commit on `dev`, so its title becomes the commit subject.
+- Keep a pull request to one feature or fix, with tests for new behavior and
+  the docs updated in the same change.
+- Call out changes to API behavior, configuration, defaults or the database
+  schema, with migration steps and any limits on rolling back. See
+  [Releases and upgrades](../operator/releases.md#compatibility-and-breaking-changes).
 
 ### What CI will run
 
@@ -363,14 +356,12 @@ paths a pull request touches:
 | Site UI Containers | builds the frontend image with no module and with the example's Site UI module, requires a module build that lacks its context to fail, and checks how the running example serves its assets |
 | Docs Build | `make docs-verify` |
 | `test` | pytest in four shards for the default selection, plus a `db` shard that runs the `dbtest` tier against PostgreSQL |
-| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against the exported production requirements |
+| Security Scan | `gitleaks detect` over the tree, then `pip-audit` against every exported requirement, development and documentation tools included |
 | `docker-build` | builds the affected images, then starts the runnable example and smokes it |
 | Tutorial E2E | runs the Quickstart's `make up` → `make smoke` → `make demo` → `make demo-smoke` sequence |
 | CI Gate | aggregates the results of the jobs above into one check |
 
-Because CI runs `dbtest`, a change can pass `make test` and fail in CI. When you
-touch storage (`apps/backend/serving/storage/`), SQL, the schema, auth or a
+CI runs `dbtest`, which `make test` skips. If you touch storage (`apps/backend/serving/storage/`), SQL, the schema, auth or a
 database test, run `make test-db-local`, or `make test-db` against your own
-PostgreSQL, before you push. If a pull request shows no CI run at all, check it
-for a merge conflict: a conflicted pull request does not trigger the
-`pull_request` workflow.
+PostgreSQL, before you push. A merge conflict stops the `pull_request`
+workflow, so a pull request with no CI run may have one.

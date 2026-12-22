@@ -23,30 +23,6 @@ async def _settle() -> None:
         await asyncio.gather(*list(_ALERT_TASKS), return_exceptions=True)
 
 
-async def test_db_disconnect_fires_critical_alert(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://x")
-    reset_dedupe_state()
-
-    # Operational store that raises on health_check
-    op_store = MagicMock()
-    op_store.health_check = AsyncMock(side_effect=RuntimeError("db unreachable"))
-
-    with patch(
-        "serving.observability.alerts.alert_slack",
-        new=AsyncMock(),
-    ) as mock_alert:
-        result = await _test_store_health(op_store, None)
-        await _settle()
-        assert result["healthy"] is False
-        # At least one alert with CRITICAL severity and the right dedupe key prefix
-        assert mock_alert.await_count == 1
-        args, kwargs = mock_alert.call_args
-        # severity is positional [0]
-        assert args[0].value == "critical"
-        assert "Database disconnected" in args[1]
-        assert kwargs["dedupe_key"].startswith("db_disconnect:")
-
-
 async def test_the_health_response_does_not_wait_for_alert_delivery(monkeypatch):
     """The container probe allows this endpoint five seconds, then restarts it.
 

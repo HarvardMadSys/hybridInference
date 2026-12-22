@@ -1,7 +1,7 @@
 """Application bootstrap utilities.
 
 This module centralizes initialization and shutdown of core services such as
-the routing executor, model registry, and database logger. It is intentionally
+the routing executor, model registry, and database pools. It is intentionally
 free of HTTP concerns so it can be imported from multiple entry points
 (e.g., CLI tools, tests, or the FastAPI app factory).
 """
@@ -13,7 +13,7 @@ import contextlib
 import datetime as dt
 import functools
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
@@ -23,19 +23,27 @@ from routing.dependencies import RouterBuildDependencies
 from routing.endpoint_health import EndpointHealthRegistry
 from routing.manager import RoutingManager
 from routing.model_router_registry import ModelRouterRegistry
+from routing.nimbus import NimbusRoutingError
 from routing.routers import FixedRouter, ManagedRouter
 from serving import spend_ledger
+from serving.adapters.nimbus_lease import close_nimbus_lease_clients
 from serving.auto_mode import AutoMode, auto_mode_from_document
 from serving.batch.model_limits import BatchModelLimits
 from serving.config import app_config, live as live_config
 from serving.config.app_config_store import AppConfigStore, connect as connect_app_config
 from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
-from serving.config.documents import check as check_document, get as get_document
+from serving.config.documents import (
+    catalog_entry_problem,
+    check as check_document,
+    describe_validation_error,
+    get as get_document,
+)
 from serving.config.experiments import RETENTION_DAYS_KEY, ExperimentResolver
 from serving.config.lab_machines import LabMachineResolver
 from serving.config.model_concurrency import ModelConcurrencyResolver
 from serving.config.model_visibility import ModelVisibilityResolver
+from serving.config.nimbus_instances import reconcile_manager
 from serving.config.offload_routes import AppliedOffloadPolicies, OffloadRouteResolver
 from serving.config.route_states import RouteStateResolver
 from serving.config.settings import get_settings
@@ -46,6 +54,7 @@ from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
 from serving.servers.routewise_compat import (
+    ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
     RouteWiseRouter,
     RouteWiseSettingsResolver,
@@ -60,13 +69,14 @@ from serving.storage.accounting_schema import (
 from serving.storage.batch_file_store import BatchFileStore
 from serving.storage.batch_store import BatchStore
 from serving.storage.batch_webhook_store import BatchWebhookStore
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
-from serving.storage.database import DatabaseLogger
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.storage.erasure_fence import ErasureFenceUnavailable
 from serving.storage.experiment_store import (
     ExperimentStore,
     register_retention_job as register_experiment_retention_job,
 )
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.storage.responses_store import ResponseStore
@@ -75,7 +85,7 @@ from serving.utils.logging import get_logger, setup_logging
 
 from .concurrency import UserConcurrencyLimiter
 from .deps import AppServices, database_enabled
-from .model_availability import record_skipped_models
+from .model_availability import record_skipped_model, record_skipped_models
 from .registry import (
     ModelLoadReport,
     ModelRegistrationInfo,
@@ -93,7 +103,7 @@ logger = get_logger(__name__)
 # garbage collector can cancel mid-flight tasks.
 _BACKGROUND_TASKS: set = set()
 
-# The boot-time configuration load retries like the database logger does.
+# The boot-time configuration load uses the same retry policy as pool initialization.
 _CONFIG_LOAD_ATTEMPTS = 3
 _CONFIG_LOAD_RETRY_DELAY = 2  # seconds
 
@@ -118,23 +128,51 @@ class _RouteWiseRouterTypeError(TypeError):
 
 @dataclass(slots=True)
 class _EffectiveRouteRefreshState:
-    """Remember a failed rebuild so a later unchanged reload retries it."""
+    """Serialize snapshot publication and remember a failed RouteWise rebuild."""
 
     rebuild_pending: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _effective_refresh_state(resolver: Any) -> _EffectiveRouteRefreshState:
+    """Share one lock and rebuild flag across periodic and admin reloads."""
+    state = getattr(resolver, "_effective_refresh_state", None)
+    if state is None:
+        state = _EffectiveRouteRefreshState()
+        resolver._effective_refresh_state = state
+    return state
 
 
 async def _reload_effective_route_state(
     resolver: Any,
     model_router_registry: ModelRouterRegistry | None,
-    refresh_state: _EffectiveRouteRefreshState,
+    refresh_state: _EffectiveRouteRefreshState | None = None,
 ) -> bool:
     """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
-    refresh_state.rebuild_pending = bool(await resolver.load_all()) or refresh_state.rebuild_pending
-    if refresh_state.rebuild_pending:
+    if refresh_state is None:
+        refresh_state = _effective_refresh_state(resolver)
+    # Concurrent reads can publish an older snapshot over a newer one or make
+    # the weight resolver discard the newer read as a concurrent admin write.
+    async with refresh_state.lock:
+        if await resolver.load_all():
+            refresh_state.rebuild_pending = True
+        if not refresh_state.rebuild_pending:
+            return False
         rebuild_cached_routewise_routers(model_router_registry)
         refresh_state.rebuild_pending = False
         return True
-    return False
+
+
+async def reload_effective_route_resolvers(services: Any) -> None:
+    """Apply committed weights and exclusions before publishing new route tables."""
+    registry = getattr(services, "model_router_registry", None)
+    offload = getattr(services, "offload_route_resolver", None)
+    if offload is not None:
+        await offload.load_all()
+    for attr in ("weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"):
+        resolver = getattr(services, attr, None)
+        if callable(getattr(resolver, "load_all", None)):
+            await _reload_effective_route_state(resolver, registry)
 
 
 def _collect_routewise_routers(
@@ -154,10 +192,18 @@ def _collect_routewise_routers(
             continue
         owner = model_router_registry.get_router(info.model_id)
         routewise_router = routewise_router_for(owner)
-        if routewise_router is None or not isinstance(owner, ManagedRouter):
+        if not isinstance(owner, ManagedRouter) or (
+            routewise_router is None
+            and (strategy == "routewise" or getattr(owner, "uses_cloud_routewise", False))
+        ):
             raise _RouteWiseRouterTypeError(
                 f"{strategy} strategy returned {type(owner).__name__} for model {info.model_id!r}"
             )
+        if id(owner) not in managed_ids:
+            managed_routers.append(owner)
+            managed_ids.add(id(owner))
+        if routewise_router is None:
+            continue
         model_ids_by_router.setdefault(id(routewise_router), set()).update(
             [info.model_id, *info.aliases]
         )
@@ -170,9 +216,6 @@ def _collect_routewise_routers(
                 overrides[donor_id] = info.model_id
         if all(id(existing) != id(routewise_router) for existing in routewise_routers):
             routewise_routers.append(routewise_router)
-        if id(owner) not in managed_ids:
-            managed_routers.append(owner)
-            managed_ids.add(id(owner))
     return routewise_routers, model_ids_by_router, donor_overrides_by_router
 
 
@@ -220,6 +263,74 @@ def _report_route_weight_divergence(router: Any | None) -> None:
         logger.warning("Route weight divergence report failed", exc_info=True)
 
 
+def _spawn_background_task(coro: Awaitable[Any]) -> asyncio.Task[Any]:
+    """Schedule *coro* on the running loop and keep a strong reference until done."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
+def _spawn_nonfatal_backfill(label: str, action: Callable[[], Awaitable[Any]]) -> asyncio.Task[Any]:
+    """Run a startup backfill in the background, logging failures as non-fatal warnings."""
+
+    async def _run() -> None:
+        try:
+            await action()
+        except Exception as bf_exc:
+            logger.warning(f"{label} backfill failed (non-fatal): {bf_exc}")
+
+    return _spawn_background_task(_run())
+
+
+async def _run_periodic_refresh(
+    action: Callable[[], Awaitable[Any]],
+    *,
+    interval_seconds: float,
+    failure_message: str,
+) -> None:
+    """Sleep *interval_seconds* then run *action* forever, logging non-fatal errors."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await action()
+        except Exception:
+            logger.warning(failure_message, exc_info=True)
+
+
+async def _run_effective_route_refresh(
+    resolver: Any,
+    model_router_registry: ModelRouterRegistry | None,
+    *,
+    interval_seconds: float,
+    rebuild_pending: bool,
+    router: Any | None,
+    failure_message: str,
+) -> None:
+    """Periodically reload an effective-route resolver and report weight divergence."""
+    refresh_state = _effective_refresh_state(resolver)
+    if rebuild_pending:
+        refresh_state.rebuild_pending = True
+
+    async def _step() -> None:
+        changed = await _reload_effective_route_state(
+            resolver,
+            model_router_registry,
+            refresh_state,
+        )
+        if changed:
+            # The report itself is deduplicated on the divergence set, so a
+            # reload that changed a model this router does not serve costs
+            # one walk of the route table and no log line.
+            _report_route_weight_divergence(router)
+
+    await _run_periodic_refresh(
+        _step,
+        interval_seconds=interval_seconds,
+        failure_message=failure_message,
+    )
+
+
 async def _refresh_weight_override_snapshots(
     resolver: WeightOverrideResolver,
     model_router_registry: ModelRouterRegistry | None = None,
@@ -229,22 +340,14 @@ async def _refresh_weight_override_snapshots(
     router: Any | None = None,
 ) -> None:
     """Periodically reload route weight overrides so workers converge after admin edits."""
-    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            changed = await _reload_effective_route_state(
-                resolver,
-                model_router_registry,
-                refresh_state,
-            )
-            if changed:
-                # The report itself is deduplicated on the divergence set, so a
-                # reload that changed a model this router does not serve costs
-                # one walk of the route table and no log line.
-                _report_route_weight_divergence(router)
-        except Exception:
-            logger.warning("Route weight override snapshot refresh failed", exc_info=True)
+    await _run_effective_route_refresh(
+        resolver,
+        model_router_registry,
+        interval_seconds=interval_seconds,
+        rebuild_pending=rebuild_pending,
+        router=router,
+        failure_message="Route weight override snapshot refresh failed",
+    )
 
 
 async def _refresh_disabled_provider_snapshots(
@@ -256,19 +359,14 @@ async def _refresh_disabled_provider_snapshots(
     router: Any | None = None,
 ) -> None:
     """Periodically reload the disabled-provider set so workers converge after admin edits."""
-    refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            changed = await _reload_effective_route_state(
-                resolver,
-                model_router_registry,
-                refresh_state,
-            )
-            if changed:
-                _report_route_weight_divergence(router)
-        except Exception:
-            logger.warning("Disabled provider snapshot refresh failed", exc_info=True)
+    await _run_effective_route_refresh(
+        resolver,
+        model_router_registry,
+        interval_seconds=interval_seconds,
+        rebuild_pending=rebuild_pending,
+        router=router,
+        failure_message="Disabled provider snapshot refresh failed",
+    )
 
 
 async def _refresh_route_state_snapshots(
@@ -288,7 +386,7 @@ async def _refresh_route_state_snapshots(
     same pass drop a config model the stored catalog no longer lists, which
     is how a model removed on another process leaves this one.
     """
-    refresh_state = _EffectiveRouteRefreshState()
+    refresh_state = _effective_refresh_state(resolver)
     while True:
         await asyncio.sleep(interval_seconds)
         try:
@@ -364,12 +462,11 @@ async def _refresh_batch_route_snapshots(
     No RouteWise rebuild follows a change: a batch request's routes are worked
     out from the snapshot when it is dispatched.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Batch route snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Batch route snapshot refresh failed",
+    )
 
 
 async def _refresh_lab_machine_snapshots(
@@ -378,12 +475,11 @@ async def _refresh_lab_machine_snapshots(
     interval_seconds: float = 10.0,
 ) -> None:
     """Periodically reload the lab machine switches so workers converge after admin edits."""
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Lab machine switch refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Lab machine switch refresh failed",
+    )
 
 
 async def _load_lab_machines(store: Any) -> LabMachineResolver:
@@ -435,12 +531,11 @@ async def _refresh_offload_route_snapshots(
     No RouteWise rebuild follows a change: offload is a FixedRouter behavior,
     read from the resolver on each request, and RouteWise ignores it.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Offload route snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Offload route snapshot refresh failed",
+    )
 
 
 async def _refresh_experiment_snapshots(
@@ -454,12 +549,11 @@ async def _refresh_experiment_snapshots(
     minute old (``ExperimentResolver.ready``), so an experiment stopped through
     another process is not left running here.
     """
-    while True:
-        await asyncio.sleep(interval_seconds)
-        try:
-            await resolver.load_all()
-        except Exception:
-            logger.warning("Experiment snapshot refresh failed", exc_info=True)
+    await _run_periodic_refresh(
+        resolver.load_all,
+        interval_seconds=interval_seconds,
+        failure_message="Experiment snapshot refresh failed",
+    )
 
 
 def _experiments_retention_days(runtime_settings: Any) -> Callable[[], int | None]:
@@ -705,11 +799,10 @@ async def _bootstrap_routewise_from_probe_samples(
 async def _load_app_config() -> None:
     """Load the database-backed configuration before anything reads a setting.
 
-    Runs on a short-lived connection of its own, ahead of the database logger,
-    because the logger itself is configured from it (``DB_STORE_FULL_CONTENT``,
-    the erasure-fence secret). Retried like the logger's own startup; a database
-    that stays unreachable leaves the gateway on its environment values, as it
-    ran before the configuration moved into the database.
+    Use a short-lived connection because the pools need the erasure-fence
+    secret at startup and the log store reads ``DB_STORE_FULL_CONTENT``.
+    This uses the same retry policy as pool initialization. If the database
+    stays unreachable, the gateway falls back to its environment settings.
 
     Raises:
         app_config.ConfigBootstrapError: The stored configuration cannot be
@@ -792,18 +885,13 @@ def _start_live_config(pool: Any) -> None:
         live_config.COORDINATOR.submit(snapshot)
 
 
-def _init_db_logger() -> DatabaseLogger | None:
-    """Initialize PostgreSQL database logger from environment configuration.
-
-    Returns:
-        Optional[DatabaseLogger]: A PostgreSQL logger instance or None when
-        database logging is explicitly disabled.
-    """
+def _init_db_pools() -> DatabasePools | None:
+    """Build the PostgreSQL pool owner unless the database is disabled."""
     # Allow explicit opt-out via DB_ENABLED=false. The predicate lives in deps
     # because the 503 an operator sees when auth has no store depends on the
     # same answer, and two spellings of it would eventually disagree.
     if not database_enabled():
-        logger.info("Database logging disabled via DB_ENABLED=false")
+        logger.info("Database disabled via DB_ENABLED=false")
         return None
 
     try:
@@ -819,26 +907,25 @@ def _init_db_logger() -> DatabaseLogger | None:
             "password": settings.db_password,
         }
         logger.debug(
-            f"Initializing PostgreSQL logger: "
+            f"Initializing PostgreSQL pools: "
             f"{db_config['user']}@{db_config['host']}:{db_config['port']}/{db_config['database']}"
         )
         logger.info(f"Database privacy: store_full_content={settings.db_store_full_content}")
         from serving.storage.erasure_fence import resolve_fence_secret
 
-        return DatabaseLogger(
+        return DatabasePools(
             db_config,
-            store_full_prompts=settings.db_store_full_content,
             fence_secret=resolve_fence_secret(settings.erasure_fence_secret),
         )
     except ErasureFenceUnavailable:
         # Missing or invalid fence-secret configuration is a privacy-boundary
-        # failure. It must not be converted into a missing logger, because an
+        # failure. It must not be converted into missing pools, because an
         # auth-disabled process would otherwise continue without protected
         # persistence and an auth-enabled process would fail later in less
         # obvious ways.
         raise
     except Exception as exc:
-        logger.warning(f"Failed to create database logger: {exc}")
+        logger.warning(f"Failed to create database pools: {exc}")
         return None
 
 
@@ -871,18 +958,17 @@ async def _init_router_and_models(
     *,
     shared_db_key_providers: frozenset[str] | None = None,
 ) -> tuple[dict, list[ModelRegistrationInfo]]:
-    """Register the models of the Admin/database catalog: all of them, or none.
+    """Register the valid models of the Admin/database catalog without failing startup.
 
     Supports hybrid mode where a single model can have multiple adapters
     (e.g., local VLLM and remote API) for failover and load balancing.
 
     A stored catalog never stops startup: Admin, where it is corrected, runs
     in this process, so a catalog every worker refused to start on would lock
-    the administrator out with it. One that cannot be read or registered
-    registers nothing instead -- an ERROR names the model and what is wrong,
-    and the console asks an administrator to configure the deployment. Never
-    a part of it: that would drop the models after the bad entry, and the
-    RouteWise settings of those before it, without a word.
+    the administrator out with it. A catalog whose top-level JSON or credential
+    rules fail registers nothing; individual invalid model entries are logged
+    and skipped so every remaining valid model and its router settings keep
+    serving while an administrator fixes or removes the broken entry.
 
     *shared_db_key_providers* is :func:`_shared_db_key_providers`, passed to
     the registry so a route left with no key at all is not registered.
@@ -896,18 +982,21 @@ async def _init_router_and_models(
         # Empty configuration registers no models; Admin runtime models load below.
         stored_models = get_document("models")
         # Admin's check, for a catalog that did not pass through Admin: one
-        # that holds an inline credential, say, is not served either.
-        check_document("models", stored_models)
+        # that holds an inline credential, say, is not served either. A cookie
+        # typed inline before cookies counted as credentials still is; Admin
+        # refuses to save one. Individual invalid model entries are isolated
+        # per model by register_from_models_document below.
+        check_document("models", stored_models, in_force=True)
         registered, model_infos = register_from_models_document(
             router,
             stored_models,
             embedding_adapters=embedding_adapters,
             continue_on_missing_env=True,
+            skip_invalid_entries=True,
             report=load_report,
             shared_db_key_providers=shared_db_key_providers,
         )
     except Exception as exc:
-        # Registration is all or nothing, so nothing of the catalog is served.
         logger.error(
             "The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: "
             f"{str(exc) or repr(exc)}. No model from it is served until an administrator "
@@ -918,7 +1007,9 @@ async def _init_router_and_models(
     if registered:
         logger.info(f"Registered {registered} routes from the database route catalog")
     elif not load_report.skipped_models:
-        problem = app_config.validation_problem("MODEL_CATALOG")
+        problem = app_config.validation_problem("MODEL_CATALOG") or catalog_entry_problem(
+            "MODEL_CATALOG", app_config.config_value("MODEL_CATALOG")
+        )
         logger.error(
             "The database route catalog has no models"
             + (f" (the stored one cannot be used: {problem})" if problem else "")
@@ -1094,7 +1185,7 @@ async def initialize() -> AppServices:
 
     Loads environment variables, sets up logging, constructs the router,
     registers models, optionally applies routing weights, and initializes
-    database logging.
+    database pools and stores.
 
     Returns:
         AppServices: A typed container with initialized services.
@@ -1140,24 +1231,26 @@ async def initialize() -> AppServices:
     router = FixedRouter(health_registry=endpoint_health_registry)
 
     settings = get_settings()
-    db_logger = _init_db_logger()
-    if db_logger:
+    db_pools = _init_db_pools()
+    pool = None
+    if db_pools:
         max_retries = 3
         retry_delay = 2  # seconds
         for attempt in range(max_retries):
             try:
-                await db_logger.initialize()
+                await db_pools.initialize()
+                pool = db_pools.pool
                 # Checked again on the pool everything else uses: the
                 # configuration load may have run without the database.
-                await require_schema(db_logger.pool)
+                await require_schema(pool)
                 # The native accounting columns and triggers come from their own
                 # revision; verify them read-only so a database that reached a
                 # head this code does not know cannot start without a ledger.
-                await require_accounting_schema(db_logger.pool)
+                await require_accounting_schema(pool)
                 # Bind the policy before any scheduler, router warm-up or instance
                 # capability snapshot can observe the process default (USD).
                 policy_reader = CachedOperationalStore(
-                    PostgresOperationalStore(db_logger.pool), InMemoryCache()
+                    PostgresOperationalStore(pool), InMemoryCache()
                 )
                 try:
                     await _bind_accounting_policy(policy_reader)
@@ -1166,18 +1259,18 @@ async def initialize() -> AppServices:
                 # The spend accounting mode, once, for this process's life.
                 from serving.shared_spend import mode as spend_mode
 
-                await spend_mode.load(db_logger.pool)
+                await spend_mode.load(pool)
                 logger.info(
                     "Spend accounting mode: %s",
                     spend_mode.current(),
                     extra={"event": "spend_accounting_mode", "mode": spend_mode.current()},
                 )
-                logger.info("Database logger initialized successfully")
+                logger.info("Database pools initialized successfully")
                 # Start broadcast email scheduler. Tear it down if rehydration
                 # fails to avoid a half-initialized scheduler running in background.
-                if db_logger.pool:
+                if pool:
                     try:
-                        email_scheduler.start_scheduler(db_logger.pool)
+                        email_scheduler.start_scheduler(pool)
                         await email_scheduler.rehydrate_scheduled_broadcasts()
                         # Provider-stats hourly rollup
                         from serving.admin.geo_demand_rollup import (
@@ -1204,22 +1297,22 @@ async def initialize() -> AppServices:
 
                         sched = email_scheduler.get_scheduler()
                         if sched is not None:
-                            register_rollup_job(sched, db_logger.pool)
-                            register_geo_rollup_job(sched, db_logger.pool)
-                            register_request_volume_job(sched, db_logger.pool)
-                            user_usage_rollup.register_rollup_job(sched, db_logger.pool)
-                            daily_activity_rollup.register_rollup_job(sched, db_logger.pool)
+                            register_rollup_job(sched, pool)
+                            register_geo_rollup_job(sched, pool)
+                            register_request_volume_job(sched, pool)
+                            user_usage_rollup.register_rollup_job(sched, pool)
+                            daily_activity_rollup.register_rollup_job(sched, pool)
                             # Stored Responses past their retention, hourly.
-                            register_responses_retention_job(sched, db_logger.pool)
+                            register_responses_retention_job(sched, pool)
                             # The rows of ended console sessions, hourly.
-                            session_retention.register_retention_job(sched, db_logger.pool)
+                            session_retention.register_retention_job(sched, pool)
                             # The user tags' automatic rules (``unattended``),
                             # every ten minutes.
                             from serving.admin.user_tag_detector import (
                                 register_detector_job,
                             )
 
-                            register_detector_job(sched, db_logger.pool)
+                            register_detector_job(sched, pool)
 
                             # Administrators' new sign-in addresses and
                             # dangerous actions, reported hourly through the
@@ -1228,7 +1321,7 @@ async def initialize() -> AppServices:
                                 register_monitor_job,
                             )
 
-                            register_monitor_job(sched, db_logger.pool)
+                            register_monitor_job(sched, pool)
 
                             # The daily alert report, with the alerts held
                             # for it (concurrency limits, rejected
@@ -1237,7 +1330,7 @@ async def initialize() -> AppServices:
                                 register_report_job,
                             )
 
-                            register_report_job(sched, db_logger.pool)
+                            register_report_job(sched, pool)
 
                             # The daily user portraits: an hourly check that
                             # scans yesterday once its hour has come (off
@@ -1246,7 +1339,7 @@ async def initialize() -> AppServices:
                                 register_portraits_job,
                             )
 
-                            register_portraits_job(sched, db_logger.pool)
+                            register_portraits_job(sched, pool)
 
                             # The OpenInfra rollups, weekly archives and
                             # retention, every five minutes.
@@ -1254,7 +1347,7 @@ async def initialize() -> AppServices:
                                 register_maintenance_job,
                             )
 
-                            register_maintenance_job(sched, db_logger.pool)
+                            register_maintenance_job(sched, pool)
 
                             # Failed-request alerter: one job, paused while
                             # neither SLACK_WEBHOOK_URL nor
@@ -1263,7 +1356,7 @@ async def initialize() -> AppServices:
                                 register_alerter_job,
                             )
 
-                            register_alerter_job(db_logger.pool)
+                            register_alerter_job(pool)
                         else:
                             if alert_runtime.current().detector_enabled:
                                 logger.warning(
@@ -1280,35 +1373,27 @@ async def initialize() -> AppServices:
                         # a complete table. Run in the background so a slow 30-day
                         # aggregation on a large api_logs table cannot block
                         # server startup or trip readiness checks.
-                        async def _run_backfill(pool=db_logger.pool):
+                        async def _run_provider_stats_backfill(p=pool):
                             try:
-                                await backfill_provider_stats(pool, days=30)
+                                await backfill_provider_stats(p, days=30)
                             except Exception as bf_exc:
                                 logger.warning(
                                     f"provider-stats backfill failed (non-fatal): {bf_exc}"
                                 )
                             try:
-                                await backfill_token_columns(pool, days=30)
+                                await backfill_token_columns(p, days=30)
                             except Exception as bf_exc:
                                 logger.warning(
                                     f"provider-stats token backfill failed (non-fatal): {bf_exc}"
                                 )
 
-                        _bf_task = asyncio.create_task(_run_backfill())
-                        _BACKGROUND_TASKS.add(_bf_task)
-                        _bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_background_task(_run_provider_stats_backfill())
 
                         # Geo coverage backfills in its own task, independently
                         # of the provider-stats backfill above.
-                        async def _run_geo_backfill(pool=db_logger.pool):
-                            try:
-                                await backfill_geo_demand(pool, days=90)
-                            except Exception as bf_exc:
-                                logger.warning(f"geo-demand backfill failed (non-fatal): {bf_exc}")
-
-                        _geo_bf_task = asyncio.create_task(_run_geo_backfill())
-                        _BACKGROUND_TASKS.add(_geo_bf_task)
-                        _geo_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "geo-demand", lambda p=pool: backfill_geo_demand(p, days=90)
+                        )
 
                         # Store the completed hours the admin Request volume
                         # cards read and the table lacks: a month of them on the
@@ -1316,46 +1401,25 @@ async def initialize() -> AppServices:
                         # counts changes, otherwise those that ended while the
                         # server was down. Counting them here keeps that work
                         # out of an admin's page load.
-                        async def _run_request_volume_backfill(pool=db_logger.pool):
-                            try:
-                                await backfill_request_volume(pool)
-                            except Exception as bf_exc:
-                                logger.warning(
-                                    f"request-volume backfill failed (non-fatal): {bf_exc}"
-                                )
-
-                        _volume_bf_task = asyncio.create_task(_run_request_volume_backfill())
-                        _BACKGROUND_TASKS.add(_volume_bf_task)
-                        _volume_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "request-volume", lambda p=pool: backfill_request_volume(p)
+                        )
 
                         # The days of the Analytics growth series (the last 95) the
                         # rollup lacks, the same way.
-                        async def _run_daily_activity_backfill(pool=db_logger.pool):
-                            try:
-                                await daily_activity_rollup.backfill_missing(pool)
-                            except Exception as bf_exc:
-                                logger.warning(
-                                    f"daily-activity backfill failed (non-fatal): {bf_exc}"
-                                )
-
-                        _activity_bf_task = asyncio.create_task(_run_daily_activity_backfill())
-                        _BACKGROUND_TASKS.add(_activity_bf_task)
-                        _activity_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "daily-activity",
+                            lambda p=pool: daily_activity_rollup.backfill_missing(p),
+                        )
 
                         # Store the completed days the Users table's all-time
                         # request and token totals read and the table lacks: the
                         # whole history on the first start with the table,
                         # otherwise the days that ended while the server was
                         # down. Until then the totals count those days live.
-                        async def _run_user_usage_backfill(pool=db_logger.pool):
-                            try:
-                                await user_usage_rollup.backfill_missing(pool)
-                            except Exception as bf_exc:
-                                logger.warning(f"user-usage backfill failed (non-fatal): {bf_exc}")
-
-                        _usage_bf_task = asyncio.create_task(_run_user_usage_backfill())
-                        _BACKGROUND_TASKS.add(_usage_bf_task)
-                        _usage_bf_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_nonfatal_backfill(
+                            "user-usage", lambda p=pool: user_usage_rollup.backfill_missing(p)
+                        )
 
                         # Routing → Performance's percentile and TTFT-scatter views
                         # take seconds to minutes over a large api_logs and are
@@ -1367,9 +1431,7 @@ async def initialize() -> AppServices:
                             warm_performance_caches,
                         )
 
-                        _perf_warm_task = asyncio.create_task(warm_performance_caches(db_logger))
-                        _BACKGROUND_TASKS.add(_perf_warm_task)
-                        _perf_warm_task.add_done_callback(_BACKGROUND_TASKS.discard)
+                        _spawn_background_task(warm_performance_caches(pool))
                     except Exception as sched_exc:
                         logger.error(f"Email scheduler startup failed: {sched_exc}")
                         try:
@@ -1386,10 +1448,13 @@ async def initialize() -> AppServices:
                 # is transient. Nor is a ledger without its native accounting
                 # columns: serving would degrade to an unusable ledger.
                 # Propagate instead of retrying and eventually starting without
-                # a logger.
-                await db_logger.cleanup()
+                # a working database.
+                await db_pools.cleanup()
                 raise
             except Exception as exc:
+                # A check after initialize() may fail with both pools open.
+                await db_pools.cleanup()
+                pool = None
                 if attempt < max_retries - 1:
                     logger.warning(
                         f"Database initialization failed (attempt {attempt + 1}/{max_retries}): "
@@ -1398,27 +1463,25 @@ async def initialize() -> AppServices:
                     await asyncio.sleep(retry_delay)
                 else:
                     logger.error(
-                        f"Database logger failed to initialize after {max_retries} attempts: "
-                        f"{_describe_exc(exc)}. Service will start without database logging."
+                        f"Database pools failed to initialize after {max_retries} attempts: "
+                        f"{_describe_exc(exc)}. Service will start without a database."
                     )
-                    db_logger = None
+                    db_pools = None
 
-    if db_logger is None:
+    if db_pools is None:
         await _bind_accounting_policy(None)
 
-    # Administrator writes and the refresh loop use the logger's pool.
-    if db_logger and db_logger.pool:
-        app_config.attach(AppConfigStore(db_logger.pool))
-    _start_live_config(db_logger.pool if db_logger else None)
+    # Administrator writes and the refresh loop use the general pool.
+    if pool is not None:
+        app_config.attach(AppConfigStore(pool))
+    _start_live_config(pool)
 
     # Models into router. Which providers hold Keys-tab keys is read first: a
     # catalog route whose key setting an administrator cleared serves on them,
     # and one that would get none is not registered at all.
     embedding_adapters, model_infos = await _init_router_and_models(
         router,
-        shared_db_key_providers=await _shared_db_key_providers(
-            db_logger.pool if db_logger else None
-        ),
+        shared_db_key_providers=await _shared_db_key_providers(pool),
     )
 
     # Routing manager (optional)
@@ -1481,19 +1544,59 @@ async def initialize() -> AppServices:
     model_router_transition_locks: dict[str, asyncio.Lock] = {}
 
     # Eagerly construct routers for every known model so config errors
-    # (bad strategy name, bad router_params) surface at boot, not on the
-    # first request. Fail-fast per-model: a bad config for one model must
-    # not silently disable the registry for all models.
+    # (bad strategy name, bad router_params, missing required routes after env
+    # expansion) surface at boot, not on the first request. Isolate per-model
+    # configuration errors so one broken model cannot take down the gateway or
+    # fall back to FixedRouter: unregister that model and record it as skipped.
+    from pydantic import ValidationError
+
+    valid_model_infos: list[ModelRegistrationInfo] = []
     for info in model_infos:
         try:
             model_router_registry.get_router(info.model_id)
             for alias in info.aliases:
                 model_router_registry.get_router(alias)
+        except (ValueError, NimbusRoutingError) as exc:
+            reason = (
+                describe_validation_error(exc)
+                if isinstance(exc, ValidationError)
+                else app_config._validator_problem(exc)
+            )
+            logger.error(
+                "Skipping model %r because its router could not be initialized: %s",
+                info.model_id,
+                reason,
+            )
+            # Embeddings dispatch outside the chat route table. Remove both
+            # the adapter and its gate, respecting aliases owned by a sibling.
+            for name in (info.model_id, *info.aliases):
+                if (chat := router.routes.get(name)) and chat.canonical_model_id == info.model_id:
+                    router.routes.pop(name)
+                if (
+                    gate := router.embedding_routes.get(name)
+                ) and gate.canonical_model_id == info.model_id:
+                    router.embedding_routes.pop(name)
+                    embedding_adapters.pop(name, None)
+            models_config.pop(info.model_id, None)
+            for alias in info.aliases:
+                if alias_to_model.get(alias) == info.model_id:
+                    models_config.pop(alias, None)
+                    alias_to_model.pop(alias, None)
+            unregister = getattr(model_router_registry, "unregister_model", None)
+            if callable(unregister):
+                unregister(info.model_id)
+            record_skipped_model(info.model_id, info.aliases)
+            app_config.record_router_failure(
+                info.model_id, nimbus=isinstance(exc, NimbusRoutingError)
+            )
+            continue
         except Exception as exc:
             logger.error(
                 f"ModelRouterRegistry initialization failed for model '{info.model_id}': {exc}"
             )
             raise
+        valid_model_infos.append(info)
+    model_infos = valid_model_infos
     rw_models = [
         i.model_id
         for i in model_infos
@@ -1517,21 +1620,15 @@ async def initialize() -> AppServices:
     batch_store = None
     batch_model_limits = None
 
-    if db_logger and db_logger.pool:
-        # Resolve the erasure-fence derivation secret. Fail closed: if no
-        # secret is available, the hard-delete endpoint cannot guarantee
-        # the #1421 invariant, so we raise at startup rather than silently
-        # degrading to the pre-#1421 racy behavior.
-        from serving.storage.erasure_fence import resolve_fence_secret
+    if db_pools is not None and pool is not None:
+        # Use the very same secret whose fingerprint was verified at startup.
+        fence_secret = db_pools.fence_secret
 
-        fence_secret = resolve_fence_secret(settings.erasure_fence_secret)
-
-        # The lookups a request makes before it is served read through the
-        # logger's request pool, which nothing else uses, so slow work on the
-        # general pool cannot hold up authentication (serving.storage.pools).
+        # Keep authentication and budget checks off the general pool, where
+        # slow background work could otherwise delay incoming requests.
         pg_operational = PostgresOperationalStore(
-            db_logger.pool,
-            request_pool=getattr(db_logger, "request_pool", None),
+            pool,
+            request_pool=db_pools.request_pool,
             fence_secret=fence_secret,
         )
         await pg_operational.initialize()
@@ -1543,7 +1640,7 @@ async def initialize() -> AppServices:
             # ledger through this store, or the process does not start.
             shared_ledger.ledger_for(operational_store)
         log_store = PostgresLogStore(
-            db_logger.pool,
+            pool,
             store_full_prompts=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1555,7 +1652,7 @@ async def initialize() -> AppServices:
 
         async def _run_project_backfill() -> None:
             try:
-                async with db_logger.pool.acquire() as conn:
+                async with pool.acquire() as conn:
                     accounts = await backfill_projects(conn)
                     key_quotas = await reconcile_key_quota_copies(conn)
                 logger.info(
@@ -1569,9 +1666,7 @@ async def initialize() -> AppServices:
             except Exception:
                 logger.warning("Project backfill failed", exc_info=True)
 
-        _project_backfill_task = asyncio.create_task(_run_project_backfill())
-        _BACKGROUND_TASKS.add(_project_backfill_task)
-        _project_backfill_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_run_project_backfill())
         # The Responses store is always constructed so reads, deletes and the
         # hard-delete purge work on any pre-existing rows. *Writing* new
         # responses is gated on the same privacy switch as prompt/response
@@ -1581,7 +1676,7 @@ async def initialize() -> AppServices:
         # Its saves check the erasure fence, as the log store's writes do: a
         # stream that outlives its account's hard delete stores nothing.
         responses_store = ResponseStore(
-            db_logger.pool,
+            pool,
             persist_enabled=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1594,7 +1689,7 @@ async def initialize() -> AppServices:
         # reach them, whatever runs. Text follows the same privacy switch as the
         # request log; its writes check the erasure fence.
         experiment_store = ExperimentStore(
-            db_logger.pool,
+            pool,
             persist_text=settings.db_store_full_content,
             fence_secret=fence_secret,
         )
@@ -1602,7 +1697,7 @@ async def initialize() -> AppServices:
         # BATCH_ENABLED says, so the surface can be turned on at runtime and the
         # hard-delete purge reaches stored batches. The per-model caps an
         # administrator sets are read through a short-lived cache in front of it.
-        batch_store = BatchStore(db_logger.pool)
+        batch_store = BatchStore(pool)
         batch_model_limits = BatchModelLimits(batch_store)
         logger.info("Batch store initialized (Postgres)")
     for rw in routewise_routers:
@@ -1708,6 +1803,7 @@ async def initialize() -> AppServices:
                 _config_managed_provider_names,
                 _configured_provider_specs,
                 config_route_provider_labels,
+                warn_of_custom_providers_under_reserved_names,
             )
 
             config_specs = _configured_provider_specs()
@@ -1716,6 +1812,7 @@ async def initialize() -> AppServices:
                 reserved_providers=_config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
+            warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider definitions at boot: {exc}")
         try:
@@ -1853,9 +1950,9 @@ async def initialize() -> AppServices:
                 init_runtime_settings,
             )
 
-            if db_logger and db_logger.pool:
+            if pool is not None:
                 try:
-                    await import_environment_values(db_logger.pool)
+                    await import_environment_values(pool)
                 except Exception:
                     logger.warning("Runtime settings environment import failed", exc_info=True)
             runtime_settings = init_runtime_settings(operational_store)
@@ -1892,7 +1989,7 @@ async def initialize() -> AppServices:
     offload_route_refresh_task = None
     experiment_resolver: ExperimentResolver | None = None
     experiment_refresh_task = None
-    if operational_store is not None:
+    if operational_store is not None and ROUTEWISE_AVAILABLE:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
                 operational_store,
@@ -1909,6 +2006,7 @@ async def initialize() -> AppServices:
             logger.info("Per-model RouteWise settings resolver initialized")
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings initialization failed: {exc}")
+    if operational_store is not None:
         try:
             model_visibility_resolver = ModelVisibilityResolver(operational_store)
             logger.info("Model visibility resolver initialized")
@@ -1935,7 +2033,7 @@ async def initialize() -> AppServices:
                     "Initial RouteWise weight snapshot rebuild failed; will retry",
                     exc_info=True,
                 )
-            weight_override_refresh_task = asyncio.create_task(
+            weight_override_refresh_task = _spawn_background_task(
                 _refresh_weight_override_snapshots(
                     weight_override_resolver,
                     model_router_registry,
@@ -1943,8 +2041,6 @@ async def initialize() -> AppServices:
                     router=router,
                 )
             )
-            _BACKGROUND_TASKS.add(weight_override_refresh_task)
-            weight_override_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
             logger.info("Route weight override resolver initialized")
         except Exception as exc:
             logger.warning(f"Route weight override resolver initialization failed: {exc}")
@@ -1961,7 +2057,7 @@ async def initialize() -> AppServices:
                     "Initial RouteWise disabled-provider rebuild failed; will retry",
                     exc_info=True,
                 )
-            disabled_provider_refresh_task = asyncio.create_task(
+            disabled_provider_refresh_task = _spawn_background_task(
                 _refresh_disabled_provider_snapshots(
                     disabled_provider_resolver,
                     model_router_registry,
@@ -1969,13 +2065,11 @@ async def initialize() -> AppServices:
                     router=router,
                 )
             )
-            _BACKGROUND_TASKS.add(disabled_provider_refresh_task)
-            disabled_provider_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
             logger.info("Disabled provider resolver initialized")
         except Exception as exc:
             logger.warning(f"Disabled provider resolver initialization failed: {exc}")
         if route_state_resolver is not None:
-            route_state_refresh_task = asyncio.create_task(
+            route_state_refresh_task = _spawn_background_task(
                 _refresh_route_state_snapshots(
                     route_state_resolver,
                     model_router_registry,
@@ -1984,8 +2078,6 @@ async def initialize() -> AppServices:
                     services=provider_route_services,
                 )
             )
-            _BACKGROUND_TASKS.add(route_state_refresh_task)
-            route_state_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         # Attached even when the first load fails: an empty snapshot routes
         # exactly as a gateway without offload routes does, and the refresh loop
         # picks the stored policies up on its next pass instead of leaving them
@@ -2004,11 +2096,9 @@ async def initialize() -> AppServices:
         router.offload_policy_resolver = AppliedOffloadPolicies(
             offload_route_resolver, model_router_registry, router
         )
-        offload_route_refresh_task = asyncio.create_task(
+        offload_route_refresh_task = _spawn_background_task(
             _refresh_offload_route_snapshots(offload_route_resolver)
         )
-        _BACKGROUND_TASKS.add(offload_route_refresh_task)
-        offload_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         logger.info("Offload route resolver initialized")
 
         # Experiments (serving/config/experiments.py). Attached even when the
@@ -2022,22 +2112,15 @@ async def initialize() -> AppServices:
                 "Experiment snapshot load failed; retrying in the background",
                 exc_info=True,
             )
-        experiment_refresh_task = asyncio.create_task(
+        experiment_refresh_task = _spawn_background_task(
             _refresh_experiment_snapshots(experiment_resolver)
         )
-        _BACKGROUND_TASKS.add(experiment_refresh_task)
-        experiment_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
         # Their results past the retention, and those of deleted experiments, hourly.
         experiment_scheduler = email_scheduler.get_scheduler()
-        if (
-            experiment_store is not None
-            and db_logger is not None
-            and db_logger.pool is not None
-            and experiment_scheduler is not None
-        ):
+        if experiment_store is not None and pool is not None and experiment_scheduler is not None:
             register_experiment_retention_job(
                 experiment_scheduler,
-                db_logger.pool,
+                pool,
                 retention_days=_experiments_retention_days(runtime_settings),
                 live_experiment_ids=experiment_resolver.stored_experiment_ids,
             )
@@ -2046,19 +2129,11 @@ async def initialize() -> AppServices:
         # Which routes batch work may use (serving/config/batch_routes.py), and
         # the switches lab routes need (serving/config/lab_machines.py).
         lab_machine_resolver = await _load_lab_machines(operational_store)
-        lab_machine_refresh_task = asyncio.create_task(
-            _refresh_lab_machine_snapshots(lab_machine_resolver)
-        )
-        _BACKGROUND_TASKS.add(lab_machine_refresh_task)
-        lab_machine_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_refresh_lab_machine_snapshots(lab_machine_resolver))
         batch_route_resolver = await _attach_batch_routes(
             router, operational_store, lab_machine_resolver
         )
-        batch_route_refresh_task = asyncio.create_task(
-            _refresh_batch_route_snapshots(batch_route_resolver)
-        )
-        _BACKGROUND_TASKS.add(batch_route_refresh_task)
-        batch_route_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
+        _spawn_background_task(_refresh_batch_route_snapshots(batch_route_resolver))
 
     # Say which routes the operational store just took out of service. Both
     # resolvers are attached by now, so this is the first moment the effective
@@ -2163,15 +2238,13 @@ async def initialize() -> AppServices:
             logger.warning(f"Managed router start() failed: {exc}")
 
     if routewise_settings_resolver is not None:
-        routewise_settings_refresh_task = asyncio.create_task(
+        routewise_settings_refresh_task = _spawn_background_task(
             _refresh_routewise_model_settings(
                 routewise_settings_resolver,
                 model_router_registry,
                 model_router_transition_locks,
             )
         )
-        _BACKGROUND_TASKS.add(routewise_settings_refresh_task)
-        routewise_settings_refresh_task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     # Every worker re-reads the stored configuration and the runtime settings,
     # so a write made through one of them reaches the others.
@@ -2186,7 +2259,7 @@ async def initialize() -> AppServices:
     services = AppServices(
         router=router,
         embedding_adapters=embedding_adapters or None,
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=routing_manager,
@@ -2226,12 +2299,21 @@ async def initialize() -> AppServices:
         offload_route_refresh_task=offload_route_refresh_task,
         experiment_refresh_task=experiment_refresh_task,
     )
-    if operational_store is not None and db_logger is not None and db_logger.pool is not None:
+    if operational_store is not None and pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
 
-        services.routing_sync = RoutingSynchronizer(services, db_logger.pool)
+        services.routing_sync = RoutingSynchronizer(services, pool)
         await services.routing_sync.start()
     await _start_experiments(services)
+    if operational_store is not None:
+        await reconcile_manager(operational_store)
+        services.nimbus_refresh_task = _spawn_background_task(
+            _run_periodic_refresh(
+                functools.partial(reconcile_manager, operational_store),
+                interval_seconds=10,
+                failure_message="Nimbus manager refresh failed",
+            )
+        )
     return services
 
 
@@ -2383,6 +2465,10 @@ async def shutdown(services: AppServices) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await services.routewise_settings_refresh_task
 
+    if services.nimbus_refresh_task is not None:
+        services.nimbus_refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await services.nimbus_refresh_task
     await app_config.stop_refresh()
     # No snapshot arrives any more: stop applying, retire what was replaced
     # and report this process stopped. The state in use stays published for
@@ -2446,10 +2532,10 @@ async def shutdown(services: AppServices) -> None:
         except Exception as exc:
             logger.error(f"Operational store cleanup failed: {exc}")
 
-    # Database logger
-    if services.db_logger:
+    # Database pools
+    if services.db_pools:
         try:
-            await services.db_logger.cleanup()
+            await services.db_pools.cleanup()
         except Exception as exc:
             logger.error(f"DB cleanup failed: {exc}")
 
@@ -2511,6 +2597,9 @@ async def shutdown(services: AppServices) -> None:
     # above has stopped, so it waits for sends still in flight, writes its open
     # buckets and drains within its budget. Its pool is its own.
     await alert_history_runtime.stop_runtime()
+
+    with contextlib.suppress(Exception):
+        await close_nimbus_lease_clients()
 
     # Close shared HTTP client
     with contextlib.suppress(Exception):

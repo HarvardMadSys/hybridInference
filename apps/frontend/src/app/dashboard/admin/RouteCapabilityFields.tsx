@@ -1,6 +1,7 @@
 import type { Change } from '@/components/features/admin/confirm/ChangeList';
 import { Select } from '@/components/ui/Select';
 import type { ProviderRoute, RouteCapabilities, RuntimeModelCapabilities } from '@/lib/api/admin';
+import { nonStandardEffortLevels, STANDARD_EFFORT_LEVELS } from '@/lib/utils/reasoningEffort';
 
 export type DeclaredChoice = '' | 'yes' | 'no';
 
@@ -294,6 +295,12 @@ export type RouteEffortContext = {
   mappable: boolean;
   /** The public levels the live route offers clients now (`null`: unknown). */
   published?: string[] | null;
+  /**
+   * The public levels `/v1/models` lists for the whole model now: only those
+   * every route takes (`null`: none, while any route's levels are unknown).
+   * Omitted for a new model, which lists nothing yet.
+   */
+  modelLevels?: string[] | null;
   /** The map the route has without a console value, kept when no rows are set. */
   defaultMap?: EffortMap | null;
   presetLabel?: string | null;
@@ -348,6 +355,19 @@ function ReasoningEffortFields({
       : defaultMap || context?.source === 'configured'
         ? 'Route configuration'
         : null;
+  const modelLevels = context?.modelLevels;
+  // A model lists only the levels every route takes, so a level this route
+  // leaves out is one the model's listing loses.
+  const dropped =
+    levels && modelLevels ? modelLevels.filter((level) => !levels.includes(level)) : [];
+  // A route whose levels are unknown leaves the model listing none at all.
+  // Only `null` says so: a new route's are not known here, and it may still
+  // take the model's catalog levels.
+  const losesAll = levels === null && Boolean(modelLevels?.length);
+  const unusual = nonStandardEffortLevels(
+    rows.map((row) => row.publicLevel.trim()).filter((level) => level !== ''),
+  );
+  const suggestionsId = `${idPrefix}-effort-suggestions`;
   return (
     <div className="mt-4" role="group" aria-labelledby={labelId}>
       <p id={labelId} className="text-[12px] font-medium text-gray-500">
@@ -361,14 +381,41 @@ function ReasoningEffortFields({
             : 'This route offers no effort choices. The model keeps its usual thinking behavior.'}
       </p>
       {source && <p className="mt-1 text-[11px] text-gray-500">{source}</p>}
+      {modelLevels !== undefined && (
+        <p className="mt-1 text-[11px] leading-5 text-gray-500">
+          {modelLevels === null
+            ? 'The model lists no levels in /v1/models while any of its routes has unknown levels.'
+            : modelLevels.length
+              ? `The model lists ${modelLevels.join(', ')} in /v1/models, the levels all its routes take.`
+              : 'The model lists no levels in /v1/models.'}
+        </p>
+      )}
+      {dropped.length > 0 && (
+        <p className="mt-1 text-[11px] leading-5 text-amber-700">
+          This route does not take {listWords(dropped)}, which the model lists now. A model lists
+          only the levels every one of its routes takes.
+        </p>
+      )}
+      {losesAll && modelLevels && (
+        <p className="mt-1 text-[11px] leading-5 text-amber-700">
+          This route&apos;s levels are unknown, so the model would stop listing{' '}
+          {listWords(modelLevels)} in /v1/models. Add a mapping to keep them.
+        </p>
+      )}
       <details className="mt-2 rounded-lg border border-gray-200 px-3 py-2">
         <summary className="cursor-pointer text-[12px] font-medium text-gray-700">
           Advanced mapping
         </summary>
         <p className="mt-2 text-[11px] leading-5 text-gray-500">
-          Map each public choice to the value sent upstream as reasoning_effort. A custom mapping
-          replaces the default and limits the route to the public levels listed here.
+          Map each public level, the name clients send, to the value sent upstream as
+          reasoning_effort. The standard names are {STANDARD_EFFORT_LEVELS.join(', ')}. A custom
+          mapping replaces the default and limits the route to the public levels listed here.
         </p>
+        <datalist id={suggestionsId}>
+          {STANDARD_EFFORT_LEVELS.map((level) => (
+            <option key={level} value={level} />
+          ))}
+        </datalist>
         {rows.length === 0 && defaultMap && (
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <span className="text-[12px] text-gray-700">{describeEffortMap(defaultMap)}</span>
@@ -387,6 +434,7 @@ function ReasoningEffortFields({
             <input
               aria-label={`Public level ${index + 1}`}
               placeholder="Public level, e.g. high"
+              list={suggestionsId}
               value={row.publicLevel}
               onChange={(event) => update(index, { publicLevel: event.target.value })}
               disabled={disabled}
@@ -424,6 +472,13 @@ function ReasoningEffortFields({
           </button>
         )}
         {error && <p className="mt-1 text-[11px] leading-5 text-red-600">{error}</p>}
+        {unusual.length > 0 && (
+          <p className="mt-1 text-[11px] leading-5 text-amber-700">
+            {unusual.length === 1 ? 'Not a standard name' : 'Not standard names'}:{' '}
+            {listWords(unusual)}. Most clients offer only the standard names, and the Anthropic
+            model list shows only low, medium, high, xhigh and max.
+          </p>
+        )}
         {context?.onRestore && (
           <button
             type="button"

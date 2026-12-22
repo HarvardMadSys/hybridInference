@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
+import socket
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +17,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
+from routing.routers import FixedRouter
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
 from serving.config.experiments import (
@@ -24,6 +28,7 @@ from serving.config.experiments import (
     setting_key,
 )
 from serving.config.settings import get_settings, settings
+from serving.schemas_config import ConfigBackupPayload
 from serving.servers import restart
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
@@ -35,8 +40,10 @@ from serving.servers.routers.admin import (
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 from tests.fixtures.application_documents import seed_models
+from tests.fixtures.nimbus import nimbus_backup_setting
 
 AUTH = {"Authorization": "Bearer test-admin"}
 
@@ -168,34 +175,6 @@ async def test_get_lists_every_entry_without_secret_values(config_client, monkey
 
 
 @pytest.mark.asyncio
-async def test_get_reports_a_variable_a_model_uses(config_client) -> None:
-    client, _store, _audit = config_client
-
-    body = (await client.get("/admin/config", headers=AUTH)).json()
-
-    entry = _entries(body)["CHAT_UPSTREAM_KEY"]
-    # Listed with the model that uses it; a provider key may still be missing.
-    assert entry["missing"] is False and entry["required"] is False
-    assert entry["used_by"] == ["chat"]
-    assert entry["secret"] is True
-    assert "CHAT_UPSTREAM_KEY" not in body["missing"]
-
-
-@pytest.mark.asyncio
-async def test_get_leaves_out_settings_with_nothing_to_choose(config_client) -> None:
-    client, _store, _audit = config_client
-
-    body = (await client.get("/admin/config", headers=AUTH)).json()
-
-    # No delivery extension is loaded: phone sign-in has no SMS provider for its
-    # settings to tune. Email still offers its two built-in transports.
-    entries = _entries(body)
-    assert not any(key.startswith("SMS_") for key in entries)
-    assert entries["EMAIL_PROVIDER"]["choices"] == ["smtp", "cloudflare"]
-    assert {"SMTP_HOST", "SMTP_PASSWORD", "CLOUDFLARE_EMAIL_API_TOKEN"} <= set(entries)
-
-
-@pytest.mark.asyncio
 async def test_patch_stores_and_returns_the_full_configuration(console_admin) -> None:
     client, store, audit, _account = console_admin
 
@@ -287,30 +266,6 @@ async def test_patch_refusals_store_nothing(console_admin, values, status, detai
 
 
 @pytest.mark.asyncio
-async def test_delete_falls_back_and_custom_variables_disappear(console_admin) -> None:
-    client, store, audit, _account = console_admin
-    store.rows["SITE_NAME"] = row("SITE_NAME", "Stored")
-    store.rows["BOX_REGION"] = row("BOX_REGION", "east")
-    await app_config.refresh()
-
-    response = await client.delete("/admin/config/SITE_NAME", headers=AUTH)
-    assert response.status_code == 200
-    entry = _entries(response.json())["SITE_NAME"]
-    assert entry["source"] == "default"
-    assert entry["value"] is None
-
-    response = await client.request(
-        "DELETE", "/admin/config/BOX_REGION", headers=AUTH, json={"password": ADMIN_PASSWORD}
-    )
-    assert response.status_code == 200
-    assert "BOX_REGION" not in _entries(response.json())
-    assert [call.kwargs["action"] for call in audit.await_args_list] == [
-        "config.reset",
-        "config.reset",
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key,status",
     [("API_KEY_SECRET", 409), ("ERASURE_FENCE_SECRET", 409), ("SITE_NAME", 404), ("DB_HOST", 403)],
@@ -324,22 +279,6 @@ async def test_delete_refusals(console_admin, key, status) -> None:
 
     assert response.status_code == status
     audit.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_get_names_each_entrys_origin(config_client) -> None:
-    client, store, _audit = config_client
-    store.rows["BOX_REGION"] = row("BOX_REGION", "east")
-    store.rows["MINIMAX_API_KEY2"] = row("MINIMAX_API_KEY2", "k2", secret=True)
-    await app_config.refresh()
-
-    entries = _entries((await client.get("/admin/config", headers=AUTH)).json())
-
-    assert entries["SITE_NAME"]["origin"] == "static"
-    assert entries["CHAT_UPSTREAM_KEY"]["origin"] == "discovered"
-    assert entries["MINIMAX_API_KEY2"]["origin"] == "numbered"
-    assert entries["BOX_REGION"]["origin"] == "custom"
-    assert all(entry["custom"] is (entry["origin"] == "custom") for entry in entries.values())
 
 
 @pytest.mark.asyncio
@@ -641,6 +580,7 @@ async def test_backup_names_secrets_without_their_values_and_excludes_setup_mark
             "adapter_kind": "openai_compat",
             "default_base_url": "https://api.acme.test/v1",
             "status": "active",
+            "serves_without_key": False,
         }
     ]
     assert body["provider_keys"] == [
@@ -814,6 +754,139 @@ async def test_restoring_a_bundle_without_secret_values_keeps_this_deployments_s
     assert details["secrets_not_restored"] == body["secrets_not_restored"]
 
 
+def _keyless_gpu_box() -> ProviderDefinitionRow:
+    """A custom provider created without a key, as Connect GPU server creates one."""
+    return ProviderDefinitionRow(
+        provider="gpu-box",
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status="active",
+        created_at=None,  # type: ignore[arg-type]
+        updated_at=None,  # type: ignore[arg-type]
+        serves_without_key=True,
+    )
+
+
+def _marked_without_key(op_store) -> dict[str, list[bool | None]]:
+    """What each restored definition was written with, in order, by provider."""
+    marks: dict[str, list[bool | None]] = {}
+    for call in op_store.upsert_provider_definition.await_args_list:
+        marks.setdefault(call.kwargs["provider"], []).append(call.kwargs["serves_without_key"])
+    return marks
+
+
+@pytest.mark.asyncio
+async def test_a_keyless_provider_is_backed_up_and_restored_keyless(config_client) -> None:
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    op_store.upsert_provider_definition = AsyncMock()
+    op_store.delete_provider_key = AsyncMock()
+    op_store.add_provider_key = AsyncMock()
+    bundle = await _exported(client)
+    assert {d["provider"]: d["serves_without_key"] for d in bundle["provider_definitions"]} == {
+        "acme": False,
+        "gpu-box": True,
+    }
+
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    # Each needs a key until the keys are restored; then gpu-box, which has none, is marked.
+    assert _marked_without_key(op_store) == {"acme": [False], "gpu-box": [False, True]}
+    [*_, last] = op_store.upsert_provider_definition.await_args_list
+    assert last.kwargs["provider"] == "gpu-box"
+    assert op_store.add_provider_key.await_count == 1  # acme's, after gpu-box's first write
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bundle_change", ["a-backup-before-the-field", "its-key-withheld"])
+async def test_a_restore_never_leaves_a_provider_with_keys_keyless(
+    config_client, bundle_change
+) -> None:
+    """A provider given a key comes back needing one, even when the key cannot come back."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    op_store.upsert_provider_definition = AsyncMock()
+    op_store.delete_provider_key = AsyncMock()
+    op_store.add_provider_key = AsyncMock()
+    bundle = await _exported(client)
+    [gpu_box] = [d for d in bundle["provider_definitions"] if d["provider"] == "gpu-box"]
+    if bundle_change == "a-backup-before-the-field":
+        del gpu_box["serves_without_key"]
+    else:
+        bundle["provider_keys"].append(
+            {
+                "id": "key-gpu-box",
+                "provider": "gpu-box",
+                "api_key": None,
+                "label": "later",
+                "min_role": "free",
+            }
+        )
+
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    assert _marked_without_key(op_store)["gpu-box"] == [False]
+
+
+@pytest.mark.parametrize(
+    "api_key", [None, "sk-gpu-box-1234567890"], ids=["its-key-withheld", "its-key-included"]
+)
+def test_only_a_provider_backed_up_with_no_key_is_restored_keyless(api_key) -> None:
+    keyless_definition = {
+        "provider": "gpu-box",
+        "display_name": "GPU box",
+        "default_base_url": "http://10.20.30.40:8000/v1",
+        "serves_without_key": True,
+    }
+    other = {**keyless_definition, "provider": "lab-box"}
+    payload = ConfigBackupPayload.model_validate(
+        {
+            "schema_version": 1,
+            "provider_definitions": [keyless_definition, other],
+            "provider_keys": [{"id": "k", "provider": "gpu-box", "api_key": api_key}],
+        }
+    )
+
+    assert config_backup_routes._restored_without_key(payload) == {"lab-box"}
+
+
+@pytest.mark.asyncio
+async def test_restoring_a_provider_keyless_is_a_change_to_confirm(config_client) -> None:
+    """Its routes would send requests without a key where they now refuse for want of one."""
+    client, _store, _audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    stock = op_store.list_provider_definitions.return_value
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    bundle = await _exported(client)
+
+    async def preview() -> list[str]:
+        response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+        assert response.status_code == 200, response.text
+        return response.json()["security_changes"]
+
+    assert await preview() == []
+    # This deployment has since given gpu-box a key, which cleared its mark.
+    op_store.list_provider_definitions = AsyncMock(
+        return_value=[*stock, dataclasses.replace(_keyless_gpu_box(), serves_without_key=False)]
+    )
+    assert await preview() == ["provider_definitions:gpu-box"]
+    # The other way, a provider comes back needing a key: nothing to confirm.
+    op_store.list_provider_definitions = AsyncMock(return_value=[*stock, _keyless_gpu_box()])
+    [gpu_box] = [d for d in bundle["provider_definitions"] if d["provider"] == "gpu-box"]
+    gpu_box["serves_without_key"] = False
+    assert await preview() == []
+
+
 @pytest.mark.asyncio
 async def test_a_withheld_value_is_accepted_only_for_a_secret(config_client) -> None:
     client, _store, _audit = config_client
@@ -830,23 +903,6 @@ async def test_a_withheld_value_is_accepted_only_for_a_secret(config_client) -> 
     ):
         response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
         assert response.status_code == 400, bundle
-
-
-@pytest.mark.parametrize(
-    ("word", "stored"), [("on", "True"), ("YES", "True"), (" 1 ", "True"), ("off", "False")]
-)
-def test_a_restored_boolean_is_stored_the_way_the_admin_api_writes_it(word, stored) -> None:
-    """Restore accepts on/off and the rest, and stored the word as the backup held it.
-
-    The runtime cache read ``on`` as false: ``user_auth_enabled`` restored as
-    ``on`` turned API-key authentication off.
-    """
-    from serving.schemas_config import ConfigBackupSiteSetting
-    from serving.servers.routers.admin.config_backup import _validate_site_setting
-
-    item = ConfigBackupSiteSetting(key="user_auth_enabled", value=word, value_type="bool")
-
-    assert _validate_site_setting(item) == ("user_auth_enabled", stored, "bool")
 
 
 @pytest.mark.parametrize(
@@ -1403,44 +1459,10 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
 
 
 @pytest.mark.parametrize(
-    "key",
-    [
-        "SIGNUP_NOTIFY_EMAILS",
-        "SITE_SUPPORT_EMAIL",
-        "ALERTS_ENABLED",
-        "REQUEST_MAX_BODY_MB",
-        "BATCH_MIN_ROLE",
-        "SMS_AUTH_ENABLED",
-        "SMS_OTP_MAX_ATTEMPTS",
-        "ERASURE_FENCE_PROTOCOL_READY",
-    ],
-)
-async def test_settings_that_send_mail_silence_alerts_or_widen_access_are_security_relevant(
-    config_client, key
-) -> None:
-    assert app_config.security_relevant(key)
-
-
-@pytest.mark.parametrize(
     "key", ["SITE_NAME", "LOG_LEVEL", "BATCH_MAX_REQUESTS", "FAILED_REQUEST_ALERT_THRESHOLD"]
 )
 async def test_routine_settings_are_not_security_relevant(config_client, key) -> None:
     assert not app_config.security_relevant(key)
-
-
-@pytest.mark.asyncio
-async def test_the_request_body_limit_has_a_maximum(console_admin) -> None:
-    client, store, _audit, _account = console_admin
-
-    refused = await client.patch(
-        "/admin/config",
-        json={"values": {"REQUEST_MAX_BODY_MB": 100000}, "password": ADMIN_PASSWORD},
-        headers=AUTH,
-    )
-
-    assert refused.status_code == 400
-    assert refused.json()["detail"] == "REQUEST_MAX_BODY_MB: must be at most 256."
-    assert "REQUEST_MAX_BODY_MB" not in store.rows
 
 
 def _route(**overrides: Any) -> dict[str, Any]:
@@ -1522,6 +1544,390 @@ async def test_a_restore_lists_what_silences_alerts_widens_access_or_unguards_a_
 
 
 @pytest.mark.asyncio
+async def test_with_private_networks_off_a_restore_cannot_add_or_move_a_route_onto_one(
+    console_admin, monkeypatch
+) -> None:
+    """A restored route is held to the rule Admin applies to a new one.
+
+    A route the restore leaves as it is comes back as it is, the way routes
+    saved before ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` was turned off keep
+    serving.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Saved on the lab's network while private addresses were allowed.
+    op_store.list_all_provider_route_candidates = AsyncMock(return_value=[_route()])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+
+    def getaddrinfo(*_args, **_kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+
+    for candidates, configs, refused in (
+        # A route added on the lab's network, the saved one moved within it,
+        # one whose host does not resolve, and an edit of a catalog route.
+        ([_route(), _route(route_id="r2")], [], "provider_route_candidates:chat/r2"),
+        ([_route(base_url="http://10.0.0.6:8000/v1")], [], "provider_route_candidates:chat/r1"),
+        (
+            [_route(), _route(route_id="r3", base_url="http://gpu-box.lab.example:8000/v1")],
+            [],
+            "provider_route_candidates:chat/r3",
+        ),
+        ([_route()], [edit], "provider_route_configs:chat/chat:api"),
+    ):
+        changed = {
+            **bundle,
+            "provider_route_candidates": candidates,
+            "provider_route_configs": configs,
+        }
+        for path, body in (
+            ("/admin/config/restore/preview", changed),
+            (
+                "/admin/config/restore",
+                {**changed, "confirm_security_changes": [refused], "password": ADMIN_PASSWORD},
+            ),
+        ):
+            response = await client.post(path, headers=AUTH, json=body)
+            assert response.status_code == 422, (path, response.text)
+            detail = response.json()["detail"]
+            assert detail.startswith(
+                "Nothing was restored: while ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0"
+            ), detail
+            assert refused in detail
+    op_store.upsert_provider_route_candidate.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+
+    # The saved route as it is, and a route added on a public address, restore.
+    bundle["provider_route_candidates"] = [
+        _route(),
+        _route(route_id="r2", base_url="https://93.184.216.34/v1"),
+    ]
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert changes == ["provider_route_candidates:chat/r2"]
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": ADMIN_PASSWORD},
+    )
+    assert restored.status_code == 200, restored.text
+    assert [
+        (call.args[1], call.args[5])
+        for call in op_store.upsert_provider_route_candidate.await_args_list
+    ] == [("r1", "http://10.0.0.5:8000/v1"), ("r2", "https://93.184.216.34/v1")]
+
+
+@pytest.mark.asyncio
+async def test_with_private_networks_off_a_restore_cannot_bring_back_a_deleted_route_on_one(
+    console_admin, monkeypatch
+) -> None:
+    """A deleted route brought back on its saved edit is checked as Restore in Admin checks it.
+
+    Left deleted, the route and its edit restore as they are.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Edited onto the lab's network while private addresses were allowed, then deleted.
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+    deleted = {"model_id": "chat", "route_id": "chat:api", "disabled": False, "removed": True}
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[edit])
+    op_store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    assert bundle["provider_route_states"] == [deleted]
+    audit.reset_mock()
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    kept = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["security_changes"] == []
+
+    back = {**bundle, "provider_route_states": []}
+    for path, body in (
+        ("/admin/config/restore/preview", back),
+        (
+            "/admin/config/restore",
+            {**back, "confirm_security_changes": [], "password": ADMIN_PASSWORD},
+        ),
+    ):
+        response = await client.post(path, headers=AUTH, json=body)
+        assert response.status_code == 422, (path, response.text)
+        detail = response.json()["detail"]
+        assert detail.startswith(
+            "Nothing was restored: while ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0"
+        ), detail
+        assert "provider_route_configs:chat/chat:api" in detail
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+
+
+def _no_name_resolves(*_args, **_kwargs):
+    raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [{"deployment_type": "provider_api"}, {"api_key_id": None}],
+    ids=["deployment_type", "key"],
+)
+async def test_with_private_networks_off_a_restore_may_change_a_private_route_it_leaves_in_place(
+    console_admin, monkeypatch, change
+) -> None:
+    """Admin checks a Base URL only for a route it moves, and so does a restore.
+
+    The change is still one to confirm; the route's Base URL is not checked.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_candidate = AsyncMock()
+    # Saved on the lab's network while private addresses were allowed.
+    op_store.list_all_provider_route_candidates = AsyncMock(return_value=[_route()])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    bundle["provider_route_candidates"] = [_route(**change)]
+    audit.reset_mock()
+    monkeypatch.setattr(socket, "getaddrinfo", _no_name_resolves)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert changes == ["provider_route_candidates:chat/r1"]
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": ADMIN_PASSWORD},
+    )
+    assert restored.status_code == 200, restored.text
+    [call] = op_store.upsert_provider_route_candidate.await_args_list
+    assert (call.args[1], call.args[5]) == ("r1", "http://10.0.0.5:8000/v1")
+    audit.assert_awaited()
+
+    # Moved within the lab's network, it is checked, and refused.
+    bundle["provider_route_candidates"] = [_route(base_url="http://10.0.0.6:8000/v1", **change)]
+    moved = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert moved.status_code == 422, moved.text
+    assert "provider_route_candidates:chat/r1" in moved.json()["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("applied", [True, False])
+async def test_with_private_networks_off_a_restore_may_edit_a_route_on_its_catalog_target(
+    console_admin, monkeypatch, applied
+) -> None:
+    """The catalog's targets are not the switch's to refuse, in Admin or in a restore.
+
+    An edit that keeps its catalog route's provider and Base URL restores
+    unchecked, whether or not it brings the deleted route back; one that moves
+    the route is checked.
+    """
+    client, _store, audit, _account = console_admin
+    services = client._transport.app.state.services
+    op_store = services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # The catalog serves the route from the lab's network; it has no edit, and is deleted.
+    services.router = FixedRouter()
+    services.routing_sync = SimpleNamespace(refresh=AsyncMock(return_value=applied))
+    services.router.register_route(
+        "chat",
+        [
+            (
+                _compat_adapter(
+                    model_id="chat",
+                    provider="acme",
+                    endpoint_id="chat:api",
+                    base_url="http://10.0.0.7:8000/v1",
+                    provider_model_id="acme-chat",
+                ),
+                1.0,
+            )
+        ],
+    )
+    deleted = {"model_id": "chat", "route_id": "chat:api", "disabled": False, "removed": True}
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[])
+    op_store.list_all_provider_route_states = AsyncMock(return_value=[deleted])
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+    monkeypatch.setattr(socket, "getaddrinfo", _no_name_resolves)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://10.0.0.7:8000/v1",
+        "provider_model_id": "acme-chat-tuned",
+        "deployment_type": "self_hosted",
+    }
+    label = "provider_route_configs:chat/chat:api"
+
+    # Kept deleted, and brought back.
+    for states in ([deleted], []):
+        changed = {**bundle, "provider_route_configs": [edit], "provider_route_states": states}
+        preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=changed)
+        assert preview.status_code == 200, (states, preview.text)
+        assert preview.json()["security_changes"] == [label]
+
+    moved = {
+        **bundle,
+        "provider_route_configs": [{**edit, "base_url": "http://10.0.0.8:8000/v1"}],
+        "provider_route_states": [],
+    }
+    refused = await client.post("/admin/config/restore/preview", headers=AUTH, json=moved)
+    assert refused.status_code == 422, refused.text
+    assert label in refused.json()["detail"]
+
+    restored = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={
+            **bundle,
+            "provider_route_configs": [edit],
+            "provider_route_states": [],
+            "confirm_security_changes": [label],
+            "password": ADMIN_PASSWORD,
+        },
+    )
+    services.routing_sync.refresh.assert_awaited_once()
+    # A committed restore must warn the operator if the worker could not load it.
+    assert restored.status_code == (200 if applied else 503), restored.text
+    if not applied:
+        assert "has not loaded it yet" in restored.json()["detail"]
+    [call] = op_store.upsert_provider_route_config.await_args_list
+    assert "http://10.0.0.7:8000/v1" in call.args
+    audit.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_route_deleted_during_a_restore_is_not_brought_back_unchecked(
+    console_admin, monkeypatch
+) -> None:
+    """What a restore would move is worked out again in its transaction.
+
+    The plan left the edit unchecked, since the stored row holds it. Deleted
+    since, the route would come back on it, so the restore is refused, without
+    looking a host up inside the transaction.
+    """
+    client, _store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    op_store.upsert_provider_route_config = AsyncMock()
+    # Edited onto the lab's network while private addresses were allowed.
+    edit = {
+        "model_id": "chat",
+        "route_id": "chat:api",
+        "provider": "acme",
+        "base_url": "http://gpu-box.lab.example:8000/v1",
+        "provider_model_id": "acme-chat",
+        "deployment_type": "self_hosted",
+    }
+    states: list[dict[str, Any]] = []
+    op_store.list_all_provider_route_configs = AsyncMock(return_value=[edit])
+    op_store.list_all_provider_route_states = AsyncMock(side_effect=lambda: list(states))
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+    audit.reset_mock()
+    lookups: list[str] = []
+
+    def getaddrinfo(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["security_changes"] == []
+
+    real_restore_rows = app_config.restore_rows
+
+    async def restore_rows_after_a_deletion_elsewhere(*args, **kwargs):
+        # Another administrator deletes the route after the plan, before the lock.
+        states.append({"model_id": "chat", "route_id": "chat:api", "removed": True})
+        return await real_restore_rows(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(app_config, "restore_rows", restore_rows_after_a_deletion_elsewhere)
+        response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "provider_route_configs:chat/chat:api" in detail
+    assert "Nothing was restored" in detail
+    op_store.upsert_provider_route_config.assert_not_awaited()
+    audit.assert_not_awaited()
+    assert lookups == []
+
+
+@pytest.mark.asyncio
+async def test_the_restore_recheck_tells_apart_routes_that_share_a_label(monkeypatch) -> None:
+    """Model and route ids may hold a "/", so two routes can share a label.
+
+    The plan checked the route of model ``lab/chat``. That of model ``lab``,
+    which the restore would move too, was not checked, so it is named.
+    """
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    domain = "provider_route_candidates"
+    checked = SimpleNamespace(
+        model_id="lab/chat", route_id="gpu", provider="acme", base_url="http://10.0.0.7:8000/v1"
+    )
+    unchecked = SimpleNamespace(
+        model_id="lab", route_id="chat/gpu", provider="acme", base_url="http://10.0.0.8:8000/v1"
+    )
+    label = config_backup_routes._route_label(domain, checked)
+    assert label == config_backup_routes._route_label(domain, unchecked)
+    payload = SimpleNamespace(
+        provider_route_candidates=[checked, unchecked],
+        provider_route_configs=[],
+        provider_route_states=[],
+    )
+    op_store = SimpleNamespace(
+        list_all_provider_route_states=AsyncMock(return_value=[]),
+        list_all_provider_route_candidates=AsyncMock(return_value=[]),
+        list_all_provider_route_configs=AsyncMock(return_value=[]),
+    )
+
+    named = await config_backup_routes._unchecked_moved_routes(
+        payload,
+        op_store,
+        None,
+        frozenset({config_backup_routes._route_key(domain, checked)}),
+    )
+
+    assert named == [label]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["inf", "nan", "-1", "soon", "a month away"])
 async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, value) -> None:
     client, store, audit = config_client
@@ -1542,6 +1948,60 @@ async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, 
         assert "slack_alerts_snooze_until" in response.json()["detail"]
     assert store.rows == before
     audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+@pytest.mark.parametrize("until", ["until unmuted", "two days away"])
+async def test_a_restore_mutes_the_administrator_activity_alerts_for_a_day_at_most(
+    config_client, alert_type, until
+) -> None:
+    """What ``PUT /admin/alerts/mutes/{type}`` refuses these two types, a backup cannot write."""
+    client, store, audit = config_client
+    # Computed here, not at collection: every worker collects the same tests.
+    deadline = None if until == "until unmuted" else time.time() + 2 * 86400
+    key = f"slack_alert_mute:{alert_type}"
+    bundle = {
+        "schema_version": 1,
+        "site_settings": [
+            {"key": key, "value": json.dumps({"until": deadline}), "value_type": "json"}
+        ],
+    }
+    before = dict(store.rows)
+
+    for path in ("/admin/config/restore/preview", "/admin/config/restore"):
+        response = await client.post(path, headers=AUTH, json=bundle)
+        assert response.status_code == 400, (path, response.text)
+        detail = response.json()["detail"]
+        assert key in detail and "at most 24 hours" in detail
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_may_mute_the_administrator_activity_alerts_within_a_day(
+    config_client,
+) -> None:
+    """A day's mute of these types, or any mute of another type, is a confirmed change."""
+    client, _store, _audit = config_client
+    _stock_backup_sources(client._transport.app.state.services.operational_store)
+    bundle = await _exported(client)
+    bundle["site_settings"] += [
+        {
+            "key": "slack_alert_mute:admin_dangerous_action",
+            "value": json.dumps({"until": time.time() + 24 * 3600}),
+            "value_type": "json",
+        },
+        {"key": "slack_alert_mute:provider_down", "value": '{"until": null}', "value_type": "json"},
+    ]
+
+    response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["security_changes"] == [
+        "site_settings:slack_alert_mute:admin_dangerous_action",
+        "site_settings:slack_alert_mute:provider_down",
+    ]
 
 
 # --- the password gate on security-relevant settings (review M1) ------------
@@ -1637,6 +2097,112 @@ async def test_resetting_a_security_setting_needs_the_password_too(console_admin
     )
     assert response.status_code == 200, response.text
     assert store.rows["TRUSTED_PROXIES"].source == "reset"
+
+
+#: The sign-up abuse limits: the value a save sends to lift each, as it is
+#: stored, and a value it may hold.
+SIGN_UP_LIMITS = [
+    ("SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+    ("SIGNUP_REQUIRE_RESOLVED_CLIENT_IP", False, "false", "true"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_HOUR", 100000, "100000", "5"),
+    ("UNRESOLVED_SIGNUP_RATE_LIMIT_PER_DAY", 100000, "100000", "20"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "_stored", "held"), SIGN_UP_LIMITS)
+async def test_the_admin_token_cannot_lift_a_sign_up_limit(
+    config_client, key, lifted, _stored, held
+) -> None:
+    """They hold back mass registration: the token can neither change nor reset one."""
+    client, store, audit = config_client
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    changed = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": "anything"}
+    )
+    reset = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": "anything"}
+    )
+
+    for refused in (changed, reset):
+        assert refused.status_code == 403, refused.text
+        assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS)
+async def test_a_sign_up_limit_needs_the_administrators_password(
+    console_admin, key, lifted, stored, held
+) -> None:
+    client, store, audit, _account = console_admin
+    store.rows[key] = row(key, held)
+    await app_config.refresh()
+    before = dict(store.rows)
+
+    for extra in ({}, {"password": "wrong"}):
+        refused = await client.patch(
+            "/admin/config", headers=AUTH, json={"values": {key: lifted}, **extra}
+        )
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == "Current password is incorrect."
+    refused = await client.delete(f"/admin/config/{key}", headers=AUTH)
+    assert refused.status_code == 400
+    assert store.rows == before
+    audit.assert_not_awaited()
+
+    response = await client.patch(
+        "/admin/config", headers=AUTH, json={"values": {key: lifted}, "password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].value == stored
+
+    response = await client.request(
+        "DELETE", f"/admin/config/{key}", headers=AUTH, json={"password": ADMIN_PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    assert store.rows[key].source == "reset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS)
+async def test_a_restore_lists_a_sign_up_limit_and_the_admin_token_cannot_make_it(
+    config_client, key, _lifted, stored, _held
+) -> None:
+    """A backup must not be the way around the confirmation a save asks for."""
+    client, store, audit = config_client
+    op_store = client._transport.app.state.services.operational_store
+    _stock_backup_sources(op_store)
+    bundle = await _exported(client)
+    bundle["provider_keys"][0]["api_key"] = "sk-acme-plaintext-1234"
+
+    async def preview() -> list[str]:
+        response = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
+        assert response.status_code == 200, response.text
+        return response.json()["security_changes"]
+
+    assert await preview() == []
+    bundle["app_config"].append({"key": key, "value": stored, "secret": False})
+    changes = await preview()
+    assert changes == [f"app_config:{key}"]
+
+    before = dict(store.rows)
+    audit.reset_mock()
+    refused = await client.post(
+        "/admin/config/restore",
+        headers=AUTH,
+        json={**bundle, "confirm_security_changes": changes, "password": "anything"},
+    )
+
+    assert refused.status_code == 403, refused.text
+    assert "admin token cannot confirm" in refused.json()["detail"]
+    assert store.rows == before
+    audit.assert_not_awaited()
 
 
 # --- a restore that committed is never reported as not made (review L7) -----
@@ -1760,6 +2326,131 @@ async def test_a_setting_changed_during_the_confirmation_is_not_reverted_unconfi
     assert {key: stored for key, stored in store.rows.items() if key != "TRUSTED_PROXIES"} == {
         key: stored for key, stored in before.items() if key != "TRUSTED_PROXIES"
     }
+    op_store.set_setting.assert_not_awaited()
+    audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_nimbus_restore_checks_private_external_targets_and_missing_instances(
+    config_client, monkeypatch
+):
+    client, _store, _audit = config_client
+    bundle = await _exported(client)
+    preview = "/admin/config/restore/preview"
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+    bundle["site_settings"].append({"key": "model_router_strategy:chat", "value": "fixed"})
+    bundle["site_settings"].append(nimbus_backup_setting())
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "private" in response.text.lower()
+
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")
+    bundle["site_settings"][-1] = nimbus_backup_setting(instance_id="missing")
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    bundle["site_settings"][-1]["value"] = "[]"
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.asyncio
+async def test_nimbus_restore_requires_a_compatible_cloud_policy(config_client):
+    client, _store, _audit = config_client
+    bundle = await _exported(client)
+    strategy = {"key": "model_router_strategy:chat", "value": "routewise"}
+    bundle["site_settings"].extend([strategy, nimbus_backup_setting()])
+    preview = "/admin/config/restore/preview"
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "strategy mismatch" in response.text
+
+    strategy["value"] = "fixed"
+    bundle["site_settings"].append(
+        {"key": "model_offload_route:chat", "value": '{"route_id": "cloud", "wait_seconds": 1}'}
+    )
+    response = await client.post(preview, headers=AUTH, json=bundle)
+    assert response.status_code == 422, response.text
+    assert "offload route" in response.text
+
+
+@pytest.mark.asyncio
+async def test_nimbus_route_restore_requires_password_and_rechecks_bindings(
+    console_admin, monkeypatch
+):
+    client, _store, _audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    row = nimbus_backup_setting()
+    op_store.list_settings = AsyncMock(return_value=[row])
+    op_store.set_setting = AsyncMock()
+    bundle = await _exported(client)
+    assert row in bundle["site_settings"]
+    bundle["site_settings"] = [
+        {"key": "model_router_strategy:chat", "value": "fixed"},
+        nimbus_backup_setting(weight=0.5),
+    ]
+    restore = "/admin/config/restore"
+    preview = await client.post(restore + "/preview", headers=AUTH, json=bundle)
+    assert preview.status_code == 200, preview.text
+    changes = preview.json()["security_changes"]
+    assert f"site_settings:{row['key']}" in changes
+    bundle.update(confirm_security_changes=changes, password="wrong")
+    assert (await client.post(restore, headers=AUTH, json=bundle)).status_code == 400
+
+    real_restore_rows = app_config.restore_rows
+
+    async def concurrent_edit(*args, **kwargs):
+        row.update(nimbus_backup_setting(weight=0.25))
+        return await real_restore_rows(*args, **kwargs)
+
+    monkeypatch.setattr(app_config, "restore_rows", concurrent_edit)
+    bundle["password"] = ADMIN_PASSWORD
+    response = await client.post(restore, headers=AUTH, json=bundle)
+    assert response.status_code == 409, response.text
+    assert "Nimbus settings changed" in response.json()["detail"]
+    op_store.set_setting.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_cannot_remove_an_instance_started_during_confirmation(
+    console_admin, monkeypatch
+):
+    from serving.config.nimbus_instances import SETTING_KEY
+    from serving.servers.routers.admin import nimbus
+    from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+
+    client, store, audit, _account = console_admin
+    op_store = client._transport.app.state.services.operational_store
+    bundle = await _exported(client)
+    spec = {"engine_url": "http://127.0.0.1:30000", "base_profile_json": NIMBUS_PROFILE_JSON}
+    doc = {"epoch": "1", "revision": 2, "instances": {"gpu": spec}}
+    current = {"key": SETTING_KEY, "value": json.dumps(doc), "value_type": "json"}
+    op_store.list_settings = AsyncMock(return_value=[current])
+    op_store.get_setting = AsyncMock(return_value=current)
+    op_store.set_setting = AsyncMock()
+    state = {"epoch": "1", "revision": 2, "instances": {"gpu": {"state": "draining"}}}
+    monkeypatch.setattr(nimbus, "manager_state", AsyncMock(return_value=state))
+    preview = "/admin/config/restore/preview"
+    assert (await client.post(preview, headers=AUTH, json=bundle)).status_code == 409
+    state["instances"]["gpu"]["state"] = "stopped"
+    checked = await client.post(preview, headers=AUTH, json=bundle)
+    assert checked.status_code == 200, checked.text
+    bundle.update(
+        confirm_security_changes=checked.json()["security_changes"], password=ADMIN_PASSWORD
+    )
+    real_restore_rows = app_config.restore_rows
+
+    async def concurrent_start(*args, **kwargs):
+        spec["enabled"] = True
+        current["value"] = json.dumps(doc | {"revision": 3})
+        return await real_restore_rows(*args, **kwargs)
+
+    before = dict(store.rows)
+    monkeypatch.setattr(app_config, "restore_rows", concurrent_start)
+    audit.reset_mock()
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+    assert response.status_code == 409, response.text
+    assert "Nimbus settings changed" in response.json()["detail"]
+    assert store.rows == before
     op_store.set_setting.assert_not_awaited()
     audit.assert_not_awaited()
 

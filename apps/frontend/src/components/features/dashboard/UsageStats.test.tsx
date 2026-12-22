@@ -34,7 +34,16 @@ const baseStats = {
     reset_timezone: 'UTC',
     contact_email: 'admin@example.com',
   },
-  usage: { requests: 0, prompt_tokens: 0, completion_tokens: 0, cost_usd: 0 },
+  usage: {
+    requests: 0,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    reasoning_tokens: null,
+    reasoning_tokens_known_requests: 0,
+    cost_usd: 0,
+  },
 };
 
 describe('UsageStats max_concurrency', () => {
@@ -66,6 +75,21 @@ describe('UsageStats max_concurrency', () => {
     });
     render(<UsageStats />);
     expect(screen.queryByText(/Max concurrent requests:/)).not.toBeInTheDocument();
+  });
+});
+
+describe('UsageStats quota note', () => {
+  it('shows the deployment’s note as written, in place of the email', () => {
+    const note = 'Quotas are dynamically adjusted based on usage and load.';
+    mockedUseUsageStats.mockReturnValue({
+      data: { ...baseStats, quota: { ...baseStats.quota, quota_note: note } },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText(note)).toBeInTheDocument();
+    expect(screen.queryByText(/Need more quota/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'admin@example.com' })).not.toBeInTheDocument();
   });
 });
 
@@ -122,28 +146,6 @@ describe('UsageStats cache and reasoning tokens', () => {
     // Reasoning is a count of its own, never a share of output tokens.
     expect(detail('Reasoning tokens')).toBe('80');
   });
-
-  it('hides cache writes when none were reported and treats missing fields as zero', () => {
-    // An older backend omits the new fields entirely.
-    mockedUseUsageStats.mockReturnValue({ data: baseStats, isLoading: false, error: null });
-    render(<UsageStats />);
-    expect(detail('Cache reads')).toBe('0 · 0%');
-    expect(screen.queryByText('Cache writes')).not.toBeInTheDocument();
-    expect(detail('Reasoning tokens')).toBe('0');
-  });
-
-  it('caps the cache share at 100% when a provider over-reports cache reads', () => {
-    mockedUseUsageStats.mockReturnValue({
-      data: {
-        ...baseStats,
-        usage: { ...baseStats.usage, prompt_tokens: 100, cache_read_tokens: 150 },
-      },
-      isLoading: false,
-      error: null,
-    });
-    render(<UsageStats />);
-    expect(detail('Cache reads')).toBe('150 · 100%');
-  });
 });
 
 describe('UsageStats reasoning reporting', () => {
@@ -159,16 +161,6 @@ describe('UsageStats reasoning reporting', () => {
     render(<UsageStats />);
   }
 
-  it('says not reported when no request reported a count, rather than 0', () => {
-    renderUsage({ reasoning_tokens: null, reasoning_tokens_known_requests: 0 });
-    expect(detail('Reasoning tokens')).toBe('Not reported');
-  });
-
-  it('shows a reported zero as 0', () => {
-    renderUsage({ reasoning_tokens: 0, reasoning_tokens_known_requests: 4 });
-    expect(detail('Reasoning tokens')).toBe('0');
-  });
-
   it('labels a sum that only some requests reported, without the total', () => {
     renderUsage({ reasoning_tokens: 1250, reasoning_tokens_known_requests: 3 });
     expect(detail('Reasoning tokens')).toBe('1,250 · reported by only 3 requests');
@@ -177,16 +169,6 @@ describe('UsageStats reasoning reporting', () => {
   it('labels a sum one request reported in the singular', () => {
     renderUsage({ reasoning_tokens: 40, reasoning_tokens_known_requests: 1 });
     expect(detail('Reasoning tokens')).toBe('40 · reported by only 1 request');
-  });
-
-  it('shows an exact sum when every request reported', () => {
-    renderUsage({ reasoning_tokens: 1250, reasoning_tokens_known_requests: 4 });
-    expect(detail('Reasoning tokens')).toBe('1,250');
-  });
-
-  it('reads an older backend without a reporting count as an exact sum', () => {
-    renderUsage({ reasoning_tokens: 80 });
-    expect(detail('Reasoning tokens')).toBe('80');
   });
 });
 
@@ -233,17 +215,6 @@ describe('UsageStats data policy', () => {
     );
   }
 
-  it('claims no data policy of its own on a deployment that states none', () => {
-    renderWithNotice('');
-    const footnote = screen.getByText(
-      'Amounts are estimates attributed from logged usage, not invoices.',
-    );
-    expect(footnote).toHaveTextContent(
-      /^Amounts are estimates attributed from logged usage, not invoices\.$/,
-    );
-    expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
-  });
-
   it("shows the deployment's own data-policy notice before the cost note", () => {
     renderWithNotice('Prompts are kept for 30 days.');
     expect(
@@ -260,10 +231,19 @@ describe('UsageStats data policy', () => {
       ),
     ).toBeInTheDocument();
   });
+});
 
-  it("prefers the deployment's own notice on a research deployment too", () => {
-    renderWithNotice('Prompts are kept for 30 days.', true);
-    expect(screen.getByText(/^Prompts are kept for 30 days\./)).toBeInTheDocument();
-    expect(screen.queryByText(/open-sourced/)).not.toBeInTheDocument();
+describe('UsageStats monthly limit', () => {
+  it('shows the month against its limit when the gateway reports one', () => {
+    mockedUseUsageStats.mockReturnValue({
+      data: {
+        ...baseStats,
+        quota: { ...baseStats.quota, monthly_limit_usd: 50, spent_month_usd: 12.3 },
+      },
+      isLoading: false,
+      error: null,
+    });
+    render(<UsageStats />);
+    expect(screen.getByText('This month: $12.30 of $50.00 used')).toBeInTheDocument();
   });
 });

@@ -346,7 +346,9 @@ class JsonFormatter(logging.Formatter):
 
 _QUIET_PATHS = frozenset({"/health", "/health/deep", "/health/ready", "/metrics"})
 #: Paths whose successful requests are not logged either: OpenInfra's reporters
-#: post every second from every GPU host. A refusal is still logged.
+#: post every second from every GPU host. A refusal is still logged. Read by
+#: uvicorn's access log filter and by the request log middleware, which logs
+#: such a request at DEBUG.
 _QUIET_WHEN_OK_PATHS = frozenset({"/internal/openinfra/ingest"})
 
 

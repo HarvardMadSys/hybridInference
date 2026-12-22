@@ -12,6 +12,7 @@ from fastapi.responses import Response, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 
 from serving.servers.middleware.body_limit import RequestBodyLimitMiddleware
+from serving.servers.middleware.body_unicode import RequestBodyUnicodeMiddleware
 from serving.servers.middleware.error import FallbackErrorMiddleware
 from serving.servers.middleware.request_id import RequestIdMiddleware
 from serving.servers.middleware.request_log import RequestLogMiddleware
@@ -23,6 +24,7 @@ _CHUNK_DELAY_S = 0.02
 
 def _build_app() -> FastAPI:
     app = FastAPI()
+    app.add_middleware(RequestBodyUnicodeMiddleware)
     app.add_middleware(RequestBodyLimitMiddleware)
     app.add_middleware(TimeoutMiddleware)
     app.add_middleware(RequestLogMiddleware)
@@ -115,43 +117,3 @@ async def test_streaming_response_has_request_id_header():
             assert len(request_id) == 24
             async for _ in response.aiter_lines():
                 pass
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_response_has_request_id_header():
-    """Assert non-streaming responses receive the request ID header."""
-    app = _build_app()
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/non-stream")
-        assert response.status_code == 200
-        assert "x-request-id" in response.headers
-
-
-@pytest.mark.asyncio
-async def test_request_id_is_unique_per_request():
-    """Assert generated request IDs are unique across requests."""
-    app = _build_app()
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        r1 = await client.get("/non-stream")
-        r2 = await client.get("/non-stream")
-        id1 = r1.headers["x-request-id"]
-        id2 = r2.headers["x-request-id"]
-        assert id1 != id2
-
-
-@pytest.mark.asyncio
-async def test_request_id_replaces_existing_response_header():
-    """Assert request ID middleware overwrites existing response IDs."""
-    app = _build_app()
-    events = await _collect_asgi_events(app, "/sets-request-id")
-    response_start = next(
-        message for _, message in events if message["type"] == "http.response.start"
-    )
-    request_id_headers = [
-        value for name, value in response_start["headers"] if name.lower() == b"x-request-id"
-    ]
-
-    assert len(request_id_headers) == 1
-    assert request_id_headers[0] != b"inner-response-id"

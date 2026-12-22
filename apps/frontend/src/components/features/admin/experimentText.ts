@@ -1,7 +1,7 @@
 /**
  * Labels and number formats shared by the Experiments tab: the experiments
  * table, the editor, the results, the summary and the samples. The gateway's
- * codes are kept as they are in the API (`docs/developer/experiments.md`); a
+ * codes are kept as they are in the API (`docs/operator/experiments.md`); a
  * code this file does not know is shown as sent, so a newer gateway never
  * shows a blank.
  */

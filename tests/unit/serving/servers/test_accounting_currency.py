@@ -17,6 +17,7 @@ from serving import accounting, pricing as pricing_module, spend_ledger
 from serving.accounting import AccountingPolicy, get_accounting_policy
 from serving.adapters.base import ModelConfig
 from serving.audit import AuditActor
+from serving.auth import on_behalf
 from serving.config.settings import get_settings
 from serving.grants import mint_grant_token
 from serving.pricing import (
@@ -34,6 +35,7 @@ from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.utils import context as req_ctx, password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
+from tests.fixtures.on_behalf import CHAT_PATH, on_behalf_request
 
 
 @pytest.fixture(autouse=True)
@@ -594,26 +596,6 @@ async def test_the_auth_lookups_native_spend_is_used_without_another_query(monke
 
 
 @pytest.mark.asyncio
-async def test_a_stored_keys_native_budget_stops_queued_work(monkeypatch):
-    store = AsyncMock()
-    store.get_auth_context_by_key_hash.return_value = _native_identity(
-        budget_monthly_usd=999, budget_monthly_amount=Decimal("2")
-    )
-    store.get_user_cost_today_amount.return_value = Decimal("0")
-    store.get_key_spend_amount.return_value = (Decimal("0"), Decimal("1.95"))
-    monkeypatch.setattr(auth, "is_user_auth_enabled", lambda: True)
-
-    with pytest.raises(auth.StoredKeyQuotaExceeded) as exc:
-        await auth.authenticate_stored_key("test-hash", store)
-
-    assert (exc.value.scope, exc.value.window) == ("key", "month")
-    assert exc.value.quota_usd == pytest.approx(2 / 6.718)
-    # Validating a batch spends nothing and is not gated.
-    context = await auth.authenticate_stored_key("test-hash", store, check_quota=False)
-    assert context["quota_daily_cost"] == Decimal("1000")
-
-
-@pytest.mark.asyncio
 async def test_batch_management_records_the_native_refusal_for_create(monkeypatch):
     store = AsyncMock()
     store.get_auth_context_by_key_hash.return_value = _native_identity(
@@ -685,8 +667,8 @@ def test_native_key_budget_input_is_exact_and_its_usd_equivalent_fits_the_column
 
 
 @pytest.mark.asyncio
-async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkeypatch):
-    from serving.servers.deps import get_current_user, get_db_logger
+async def test_the_key_settings_route_stores_and_audits_the_native_budget():
+    from serving.servers.deps import get_current_user
     from serving.servers.routers import user_routes
 
     store = AsyncMock()
@@ -701,13 +683,10 @@ async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkey
             "allowed_models": None,
         },
     )
-    log_admin_action = AsyncMock()
-    monkeypatch.setattr(user_routes, "log_admin_action", log_admin_action)
     app = FastAPI()
     app.include_router(user_routes.router)
     app.state.services = AppServices(router=FixedRouter(), operational_store=store, log_store=None)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: None
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "native-user", "role": "pro"}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -728,30 +707,10 @@ async def test_the_key_settings_route_stores_and_audits_the_native_budget(monkey
     body = response.json()
     assert body["currency"] == "CNY"
     assert body["budget_daily"] == 50 and body["budget_daily_usd"] == 7.4427
-    changed = log_admin_action.await_args.kwargs["details"]["changed"]
+    store.log_admin_action.assert_awaited_once()
+    changed = store.log_admin_action.await_args.kwargs["details"]["changed"]
     assert changed["budget_daily"] == {"from": None, "to": Decimal("50")}
     assert changed["budget_daily_usd"] == {"from": None, "to": 7.4427}
-
-
-def test_usd_key_responses_keep_their_upstream_shape(monkeypatch):
-    from serving.schemas_auth import APIKeyListItem, APIKeyUpdateResponse
-
-    monkeypatch.setattr(accounting, "_policy", AccountingPolicy())
-    update = APIKeyUpdateResponse(key_prefix="p", budget_daily_usd=5.0).model_dump()
-    assert update == {
-        "key_prefix": "p",
-        "name": None,
-        "budget_daily_usd": 5.0,
-        "budget_monthly_usd": None,
-        "allowed_models": None,
-    }
-    item = APIKeyListItem(
-        key_prefix="p",
-        key_masked="p…",
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-        status="active",
-    ).model_dump()
-    assert "currency" not in item and "budget_daily" not in item and "spent_today" not in item
 
 
 @pytest.mark.asyncio
@@ -767,6 +726,13 @@ async def test_service_impersonation_keeps_the_users_exact_native_quota(monkeypa
         }
     ]
     monkeypatch.setattr(auth, "_impersonation_service_key_hashes", lambda: frozenset({"synthetic"}))
-    effective = await auth._resolve_effective_identity({}, "synthetic", "native-target", store)
+    effective = await auth._resolve_effective_identity(
+        {"id": 7, "user_id": "docs-service", "role": "pro"},
+        "synthetic",
+        "native-target",
+        store,
+        request=on_behalf_request("native-target"),
+        route=on_behalf.ROUTES[CHAT_PATH],
+    )
     assert effective["quota_daily_cost_amount"] == Decimal("1.234567890123")
     assert effective["quota_monthly_cost_amount"] == Decimal("2.345678901234")

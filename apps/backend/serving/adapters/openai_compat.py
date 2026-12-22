@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -16,24 +16,42 @@ from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
+from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
-from serving.stream import StreamText, done_sentinel
+from serving.stream import StreamText, done_sentinel, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,
     merge_leading_system_messages,
     move_tool_media,
 )
-from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
+from serving.utils.tokens import (
+    default_output_limit,
+    dispatched_output_cap,
+    estimate_prompt_tokens_bounded,
+    estimate_text_tokens,
+)
 
-from .base import BaseAdapter, UsageInfo
-from .dispatch_watch import report_first_token
-from .engine_admission import admission_headers
-from .key_pool import KeyPool, KeyPoolExhausted, KeyPoolRoleRestricted, ReleaseOutcome
+from .base import (
+    BaseAdapter,
+    UsageInfo,
+    key_pool_provider_label as _key_pool_provider_label,
+)
+from .dispatch_watch import report_first_token, report_hidden_reasoning, report_withheld_output
+from .engine_admission import SESSION_HEADER, admission_session
+from .key_pool import (
+    KeyPool,
+    KeyPoolEmpty,
+    KeyPoolExhausted,
+    KeyPoolRoleRestricted,
+    ReleaseOutcome,
+)
+from .nimbus_lease import complete_lease, engine_lease, lease_token_count
 from .processors import get_processor
 from .profiles import (
     ProviderProfile,
     default_chat_path,
+    drop_reasoning_only_turns,
     extract_tool_calls_for_profile,
     filter_response_format,
     filter_sampling_params,
@@ -47,7 +65,6 @@ from .profiles import (
 )
 from .reasoning_effort import EFFORT_PARAM, EffortContract, effort_contract, translate_effort
 from .upstream_limiter import (
-    EngineDeclined,
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
@@ -57,11 +74,16 @@ from .upstream_limiter import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
+    from llm_nimbus.server.leases import ClientLease
+
 logger = get_logger(__name__)
 
 _INCOMPLETE_STREAM_ERROR = (
     "Upstream stream ended without a terminal finish_reason or [DONE] sentinel"
 )
+
+#: The body fields an OpenAI-compatible upstream reads as the output limit.
+_OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
 
 
 def _stream_payload(chunk: Any) -> dict[str, Any] | None:
@@ -194,6 +216,52 @@ def _frame_has_output(choices: Any) -> bool:
         if delta.get("tool_calls") or delta.get("function_call"):
             return True
     return False
+
+
+def _reasoning_control(payload: Mapping[str, Any]) -> bool | None:
+    """Whether a request body turns the upstream's reasoning on or off; None when it says neither.
+
+    Read from the body as sent, the route's ``extra_body`` included:
+    ``reasoning_effort`` (OpenAI and most compatible APIs) is on unless it is
+    ``"none"``; a ``reasoning`` object (OpenRouter's) is on unless it says
+    ``"enabled": false`` or ``"effort": "none"``, ``"exclude": true`` among
+    the ways to say on; a ``thinking`` object is on unless its ``type`` is
+    ``"disabled"``. A control that turns reasoning on wins over one that turns
+    it off.
+    """
+    said_off = False
+    effort = payload.get(EFFORT_PARAM)
+    if isinstance(effort, str):
+        if effort.strip().lower() != "none":
+            return True
+        said_off = True
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        effort = reasoning.get("effort")
+        if reasoning.get("enabled") is False or (
+            isinstance(effort, str) and effort.strip().lower() == "none"
+        ):
+            said_off = True
+        else:
+            return True
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        kind = thinking.get("type")
+        if isinstance(kind, str) and kind.strip().lower() == "disabled":
+            said_off = True
+        else:
+            return True
+    return False if said_off else None
+
+
+def asks_for_reasoning(payload: Mapping[str, Any], *, by_default: bool = False) -> bool:
+    """Whether the upstream reasons for a request body as sent (:func:`_reasoning_control`).
+
+    A body that says neither leaves it to the route: *by_default* is a route's
+    ``hides_reasoning``, an upstream that reasons unless told not to.
+    """
+    control = _reasoning_control(payload)
+    return by_default if control is None else control
 
 
 # Total timeout (seconds) for a non-streaming upstream completion POST. The old
@@ -476,37 +544,6 @@ def _pool_affinity_key() -> str | None:
     return ctx.get("auth_key_hash") or "_anon"
 
 
-def _key_pool_provider_label(config: Any) -> str:
-    """Return a stable operator-facing provider label for key-pool errors/logs."""
-    provider = getattr(config, "provider", None)
-    if isinstance(provider, str) and provider.strip():
-        return provider.strip()
-
-    metadata = getattr(config, "route_metadata", None)
-    if isinstance(metadata, dict):
-        for key in ("key_provider", "upstream_provider", "route_provider", "provider"):
-            value = metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-
-    base_url = getattr(config, "base_url", None)
-    if isinstance(base_url, str) and base_url.strip():
-        try:
-            host = (urlsplit(base_url).hostname or "").lower()
-        except ValueError:
-            host = ""
-        for known in ("openrouter", "featherless", "chutes", "minimax", "ollama"):
-            if known in host:
-                return known
-        if host:
-            return host
-
-    endpoint_id = getattr(config, "endpoint_id", None)
-    if isinstance(endpoint_id, str) and endpoint_id.strip():
-        return endpoint_id.strip()
-    return "unknown"
-
-
 def unpack_first_choice(
     response: dict[str, Any], provider: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -557,12 +594,30 @@ def unpack_first_choice(
     return choice, message
 
 
+def _matched_stop(choice: Any) -> str | None:
+    """Return the stop string a local engine says ended this choice, if any.
+
+    OpenAI's ``finish_reason: "stop"`` covers both a finished turn and a matched
+    stop string. vLLM tells them apart with ``stop_reason`` on the choice, SGLang
+    with ``matched_stop``. Either may instead hold the id of a stop token, which
+    is an ordinary end of turn.
+    """
+    if not isinstance(choice, dict):
+        return None
+    for key in ("stop_reason", "matched_stop"):
+        value = choice.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
     """Return the first non-empty reasoning string from a message or delta dict.
 
     OpenAI-compatible upstreams disagree on the field name for chain-of-thought
-    output: DeepSeek and vLLM emit ``reasoning_content``, OpenRouter emits
-    ``reasoning``, and several providers emit ``thinking``. Non-string values
+    output: DeepSeek, SGLang and llama-server emit ``reasoning_content``;
+    OpenRouter, Ollama and current vLLM releases emit ``reasoning``; and several
+    providers emit ``thinking``. Non-string values
     (such as structured reasoning arrays/objects) are ignored so callers always
     receive ``str | None``.
     """
@@ -592,6 +647,8 @@ class OpenAICompatAdapter(BaseAdapter):
     #: ``_apply_supported_passthrough_params`` forwards it, translated on a
     #: route with a ``reasoning_effort_map``.
     forwards_reasoning_effort = True
+    #: ``_apply_supported_passthrough_params`` forwards it.
+    forwards_logprob_token_ids = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -638,20 +695,23 @@ class OpenAICompatAdapter(BaseAdapter):
     def _no_usable_key_error(self, provider: str, role: str | None) -> KeyPoolExhausted:
         """Build the pre-flight "no key for this caller" error, typed by cause.
 
-        Must classify the same way ``KeyPool.acquire`` does — "could this pool serve
-        an unrestricted caller right now" — because the two errors are accounted for
-        differently: a role-restricted refusal is exempt from endpoint health, a
-        genuine exhaustion is not. ``acquire`` asks its cooldown-aware selector, so
-        asking the cooldown-blind ``size`` here would mislabel the case where every
-        key is muted (an endpoint problem) as a tier problem, and quietly excuse it
-        from the breaker.
+        Must classify the same way ``KeyPool.acquire`` does, because the surfaces
+        and the health logs tell the errors apart. A pool holding no key at all
+        (or no pool) is ``KeyPoolEmpty`` whatever the caller's role: nothing is
+        configured to send, and the surfaces answer 503 for it rather than 429.
+        Otherwise the question is "could this pool serve an unrestricted caller
+        right now": ``acquire`` asks its cooldown-aware selector, so asking the
+        cooldown-blind ``size`` here would mislabel the case where every key is
+        muted (an endpoint problem) as a tier problem.
         """
+        pool = self._key_pool
+        if pool is None or pool.size() <= 0:
+            return KeyPoolEmpty.for_provider(provider)
         message = (
             f"No active API keys for provider {provider!r} available to "
             f"role={role or 'unrestricted'}"
         )
-        pool = self._key_pool
-        if pool is not None and role is not None and pool.can_serve_role(None):
+        if role is not None and pool.can_serve_role(None):
             return KeyPoolRoleRestricted(message)
         return KeyPoolExhausted(message)
 
@@ -762,8 +822,12 @@ class OpenAICompatAdapter(BaseAdapter):
             "presence_penalty",
             # Self-hosted vLLM/sglang return them; most hosted APIs do not, so
             # only models whose supported_params declare them send them.
+            # logprob_token_ids is vLLM's alone, and a chat request that
+            # carries it never reaches a route that would drop it here
+            # (serving.adapters.base.logprob_token_ids_refusal).
             "logprobs",
             "top_logprobs",
+            "logprob_token_ids",
             "reasoning_effort",
             "thinking",
             "tool_stream",
@@ -831,6 +895,7 @@ class OpenAICompatAdapter(BaseAdapter):
         messages = merge_leading_system_messages(messages)
         messages = move_tool_media(messages)
         messages = normalize_messages_for_profile(self._usage_profile, messages)
+        messages = drop_reasoning_only_turns(self._get_model_identifier(), messages)
         messages = _sanitize_tool_call_arguments(
             messages,
             endpoint_id=getattr(self.config, "endpoint_id", None) or self.config.provider,
@@ -920,44 +985,9 @@ class OpenAICompatAdapter(BaseAdapter):
         if isinstance(extra_headers, dict):
             headers.update(extra_headers)
 
-        # What the admission process answering at this route is told about the
-        # request: last, so a configured header cannot stand in for it.
-        if self.config.admission == "nimbus":
-            headers.update(admission_headers())
-
+        if self.config.admission == "nimbus" and (session := admission_session()):
+            headers[SESSION_HEADER] = session
         return headers
-
-    def _engine_declined(self, exc: BaseException) -> EngineDeclined | None:
-        """Return the decline ``exc`` carries from this route's admission process, or None.
-
-        Only a route that declares such a process (``ModelConfig.admission``) is
-        read this way, and only its 409 whose body has a ``nimbus`` object. Any
-        other answer, and the same answer from a route that declares nothing,
-        stays the upstream error it is.
-        """
-        if self.config.admission != "nimbus":
-            return None
-        if not isinstance(exc, aiohttp.ClientResponseError) or exc.status != 409:
-            return None
-        try:
-            answer = json.loads(getattr(exc, "error_body", "") or "")
-        except ValueError:
-            return None
-        told = answer.get("nimbus") if isinstance(answer, dict) else None
-        if not isinstance(told, dict):
-            return None
-        decision = told.get("decision")
-        left = told.get("ttft_left_ms")
-        engine_request_id = told.get("request_id")
-        return EngineDeclined(
-            decision if isinstance(decision, str) and decision else "declined",
-            ttft_left_ms=(
-                float(left)
-                if isinstance(left, (int, float)) and not isinstance(left, bool)
-                else None
-            ),
-            engine_request_id=engine_request_id if isinstance(engine_request_id, str) else None,
-        )
 
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
         """Take an outbound concurrency slot for the key this request will use.
@@ -1187,10 +1217,11 @@ class OpenAICompatAdapter(BaseAdapter):
             )
             return response
 
-        # Loop exhausted: every key errored in this call, or the pool had no
-        # usable keys to begin with (size 0 — e.g. the only key was disabled).
-        # Raise the last error if we saw one, else a controlled KeyPoolExhausted
-        # so the router gets a clean upstream-failure signal (not an assertion).
+        # Loop exhausted: every key errored in this call. Raise the last error
+        # if we saw one, else a controlled KeyPoolExhausted, typed by cause as
+        # the pre-flight check above types it (a pool with no key at all never
+        # reaches the loop), so the router gets a clean upstream-failure signal
+        # rather than an assertion.
         logger.warning(
             "key_pool_exhausted",
             extra={
@@ -1201,10 +1232,15 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if last_error is not None:
             raise last_error
-        raise KeyPoolExhausted(f"No usable API keys for provider {provider!r}")
+        raise self._no_usable_key_error(provider, role)
 
     async def _open_stream_with_pool(
-        self, url: str, payload: dict[str, Any], timeout: Any = None
+        self,
+        url: str,
+        payload: dict[str, Any],
+        timeout: Any = None,
+        *,
+        grant: ClientLease | None = None,
     ) -> AsyncGenerator[tuple[Any, Any, str, UpstreamSlot], None]:
         """Open a streaming POST with sequential key-pool rotation on opening errors.
 
@@ -1234,13 +1270,27 @@ class OpenAICompatAdapter(BaseAdapter):
         (duplicate generation / double billing). Mid-stream errors are handled by
         the streaming consumer, not here.
         """
+
+        def open_stream(headers: dict[str, str]) -> AsyncIterator[str]:
+            if grant is not None:
+                # A grant's rid belongs to exactly one POST, including when a
+                # stale connection fails before we read response headers.
+                try:
+                    grant.sent()
+                except OSError as exc:
+                    raise aiohttp.ClientConnectionError(
+                        "Nimbus grant expired before dispatch"
+                    ) from exc
+                return self.http.stream_post(
+                    url=url, json=payload, headers=headers, timeout=timeout, single_attempt=True
+                )
+            return self.http.stream_post(url=url, json=payload, headers=headers, timeout=timeout)
+
         if self._key_pool is None:
             headers = self._build_headers()
             slot = await self._acquire_upstream_slot(self.config.api_key)
-            stream_iter = self.http.stream_post(
-                url=url, json=payload, headers=headers, timeout=timeout
-            )
             try:
+                stream_iter = open_stream(headers)
                 first = await stream_iter.__anext__()
             except StopAsyncIteration:
                 # Empty stream is incomplete. Yield no lease/chunk so the
@@ -1308,10 +1358,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     continue
 
             headers = self._build_headers(api_key_override=api_key)
-            stream_iter = self.http.stream_post(
-                url=url, json=payload, headers=headers, timeout=timeout
-            )
             try:
+                stream_iter = open_stream(headers)
                 first = await stream_iter.__anext__()
             except StopAsyncIteration:
                 # A 2xx response with no stream events is incomplete. Do not
@@ -1333,13 +1381,13 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
                 return
             except aiohttp.ClientResponseError as e:
-                # Status error — raised by the client before any response body
-                # byte is read, so re-issuing the request on another key is safe.
+                # A single-use Nimbus grant cannot rotate after a POST. Tell
+                # the pool to cool down a failed key for the next grant instead.
                 slot.release(status_code=e.status)
-                outcome = self._key_pool.release(lease, status_code=e.status, tried=tried)
-                if outcome is ReleaseOutcome.PROPAGATE:
-                    # Nothing to rotate to: request-scoped error, or a transient
-                    # error on the last usable key — propagate.
+                outcome = self._key_pool.release(
+                    lease, status_code=e.status, tried=() if grant is not None else tried
+                )
+                if grant is not None or outcome is ReleaseOutcome.PROPAGATE:
                     raise
                 # Rotated off this key (muted only if it was the last one this
                 # caller could have used); open on the next.
@@ -1384,9 +1432,9 @@ class OpenAICompatAdapter(BaseAdapter):
             yield stream_iter, lease, first, slot
             return
 
-        # Loop exhausted — every key errored on open, or the pool had no usable
-        # keys (size 0). Raise the last error if any, else a controlled
-        # KeyPoolExhausted rather than an AssertionError.
+        # Loop exhausted — every key errored on open. Raise the last error if
+        # any, else a controlled KeyPoolExhausted typed by cause, as on the
+        # non-streaming path, rather than an AssertionError.
         logger.warning(
             "key_pool_exhausted",
             extra={
@@ -1397,7 +1445,7 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if last_error is not None:
             raise last_error
-        raise KeyPoolExhausted(f"No usable API keys for provider {provider!r}")
+        raise self._no_usable_key_error(provider, role)
 
     def _build_url(self) -> str:
         """Build full endpoint URL (standard OpenAI path)."""
@@ -1510,6 +1558,36 @@ class OpenAICompatAdapter(BaseAdapter):
         """
         return payload
 
+    def _apply_default_output_limit(self, payload: dict[str, Any]) -> None:
+        """Send the route's declared output limit with a request that names none, if it fits.
+
+        Without ``max_tokens`` an engine generates until its context window is
+        full: a model caught in a repetition loop streamed hundreds of
+        thousands of tokens past ``max_output_length``, holding a decode slot
+        and the caller's concurrency slot all the while, and charging the
+        caller output it never used. The Anthropic adapters always send a
+        limit. This one sends ``max_output_length`` when the route declared its
+        window and output limit (``ModelConfig.token_limits_declared``), the
+        payload about to go upstream -- the client's parameters and the route's
+        ``extra_body`` -- names no output limit, and
+        :func:`~serving.utils.tokens.default_output_limit` finds room for it
+        beside the prompt. Otherwise it sends nothing, as before: ModelConfig's
+        own defaults are no fact about the upstream, and an engine refuses a
+        request whose prompt and ``max_tokens`` exceed its window.
+        """
+        if getattr(self.config, "token_limits_declared", False) is not True:
+            return
+        if any(field in payload for field in _OUTPUT_LIMIT_FIELDS):
+            return
+        limit = default_output_limit(
+            payload.get("messages") or [],
+            tools=payload.get("tools"),
+            context_length=self.config.context_length,
+            max_output_length=self.config.max_output_length,
+        )
+        if limit:
+            payload["max_tokens"] = limit
+
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
     ) -> dict[str, Any]:
@@ -1522,9 +1600,7 @@ class OpenAICompatAdapter(BaseAdapter):
         Returns:
             OpenAI-compatible response dict
         """
-        # An admission process serves streams only, and its queue reads a closed
-        # connection as a cancellation: the request goes as a stream, and the
-        # reply is put together here.
+        # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
             return await self._chat_completion_from_stream(messages, params)
 
@@ -1555,6 +1631,7 @@ class OpenAICompatAdapter(BaseAdapter):
         self._apply_response_format(payload, params, stream=False)
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=False)
+        self._apply_default_output_limit(payload)
 
         # Make request
         url = self._build_url()
@@ -1570,13 +1647,7 @@ class OpenAICompatAdapter(BaseAdapter):
         if _log_payload:
             logger.debug(f"[OpenAICompat] Payload: {payload}")
 
-        try:
-            response = await self._post_with_pool(url, payload)
-        except aiohttp.ClientResponseError as exc:
-            declined = self._engine_declined(exc)
-            if declined is None:
-                raise
-            raise declined from exc
+        response = await self._post_with_pool(url, payload)
 
         # Process output format (e.g. remove XML tags)
         processor = get_processor(self._processor_model_id, override=self._processor_override)
@@ -1620,6 +1691,13 @@ class OpenAICompatAdapter(BaseAdapter):
                 payload["tool_choice"] = tool_choice
 
         self._apply_supported_passthrough_params(payload, params, effort=effort)
+        # Whether the upstream reasons for this request: a reasoning control
+        # the body sends, the route's extra_body included, or a route that
+        # reasons unless told not to (hides_reasoning). Then an answer with no
+        # reasoning text before it was reasoned out of sight (format_and_yield).
+        reasoning_asked = asks_for_reasoning(
+            payload, by_default=getattr(self.config, "hides_reasoning", False) is True
+        )
 
         self._apply_response_format(payload, params, stream=True)
         if getattr(self.config, "include_usage_in_stream", False):
@@ -1627,16 +1705,57 @@ class OpenAICompatAdapter(BaseAdapter):
             payload["stream_options"] = {**existing_options, "include_usage": True}
         self._apply_upstream_priority(payload)
         payload = self._augment_payload(payload, stream=True)
-
+        self._apply_default_output_limit(payload)
         url = self._build_url()
+        stream_timeout = self._build_stream_timeout()
+        admission = (
+            engine_lease(
+                self.config.admission_lease_socket,
+                payload,
+                url,
+                timeout=stream_timeout.sock_read if stream_timeout else None,
+            )
+            if self.config.admission == "nimbus"
+            else nullcontext()
+        )
+        async with (
+            admission as grant,
+            aclosing(
+                self._stream_prepared(
+                    url, payload, cleaned_messages, reasoning_asked, grant, stream_timeout
+                )
+            ) as stream,
+        ):
+            async for chunk in stream:
+                yield chunk
+
+    async def _stream_prepared(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        cleaned_messages: list[dict[str, Any]],
+        reasoning_asked: bool,
+        grant: ClientLease | None,
+        stream_timeout: aiohttp.ClientTimeout | None,
+    ) -> AsyncGenerator[str, None]:
+        counted = 0
+        # What reasoning out of sight may cost: the output limit as sent, read
+        # from the payload that goes upstream, never from the client's body.
+        output_cap = dispatched_output_cap(
+            payload,
+            *_OUTPUT_LIMIT_FIELDS,
+            route_limit=self.config.max_output_length,
+        )
+
         # NOTE: headers are built per-attempt inside _open_stream_with_pool
 
         # Fresh processor per request — avoids shared mutable state across concurrent streams
         processor = get_processor(self._processor_model_id, override=self._processor_override)
 
         # The output so far, for the usage estimate when the upstream reports
-        # none: content and reasoning, and tool-call names and arguments. Kept
-        # as ``StreamText``, read once at the end -- appending to a string the
+        # none: content and reasoning, the text the processor withheld (a
+        # stripped <think> block), and tool-call names and arguments. Kept as
+        # ``StreamText``, read once at the end -- appending to a string the
         # closure below rebinds copies all of it on every token, quadratic in
         # the answer.
         content_text = StreamText()
@@ -1648,10 +1767,18 @@ class OpenAICompatAdapter(BaseAdapter):
         saw_tool_calls = False
         saw_done = False
         saw_terminal_finish_reason = False
+        matched_stop: str | None = None
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
+        # Whether reasoning text came before the answer, and whether the answer
+        # was reported as reasoned out of sight (dispatch_watch).
+        saw_reasoning = False
+        hidden_reported = False
 
         # Helper to yield formatted chunks from processed data
         def format_and_yield(processed_chunk: dict[str, Any]) -> str | None:
             nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
+            nonlocal saw_reasoning, hidden_reported
 
             choices = processed_chunk.get("choices") or []
 
@@ -1692,6 +1819,20 @@ class OpenAICompatAdapter(BaseAdapter):
                 delta.get("tool_calls")
             )
 
+            if has_reasoning:
+                saw_reasoning = True
+            elif (
+                reasoning_asked
+                and not saw_reasoning
+                and not hidden_reported
+                and (has_tool_calls or (isinstance(content, str) and bool(content)))
+            ):
+                # The upstream was asked to reason and answers with no reasoning
+                # text before it: its reasoning tokens come only with the usage
+                # at the end of the stream, which a cut-off stream never gets.
+                hidden_reported = True
+                report_hidden_reasoning(output_cap)
+
             if has_reasoning or has_tool_calls:
                 if has_tool_calls:
                     saw_tool_calls = True
@@ -1718,11 +1859,10 @@ class OpenAICompatAdapter(BaseAdapter):
                 return self.format_stream_chunk(
                     content=content,
                     model=self.config.id,
+                    completion_id=completion_id,
                 )
 
             return None
-
-        stream_timeout = self._build_stream_timeout()
 
         # Open the stream via the key-pool-aware helper. The helper rotates
         # keys on opening errors BEFORE the first chunk is yielded; once we
@@ -1736,22 +1876,17 @@ class OpenAICompatAdapter(BaseAdapter):
         active_lease = None
         active_slot: UpstreamSlot | None = None
 
-        try:
-            async for it, lease, first, slot in self._open_stream_with_pool(
-                url, payload, timeout=stream_timeout
-            ):
-                stream_iter = it
-                active_lease = lease
-                active_slot = slot
-                primed = first
-                break  # helper yields exactly once
-        except aiohttp.ClientResponseError as exc:
-            # The route answered before any output, with its admission
-            # process's decline: nothing was sent to the engine.
-            declined = self._engine_declined(exc)
-            if declined is None:
-                raise
-            raise declined from exc
+        async for it, lease, first, slot in self._open_stream_with_pool(
+            url,
+            payload,
+            timeout=stream_timeout,
+            **({"grant": grant} if grant is not None else {}),
+        ):
+            stream_iter = it
+            active_lease = lease
+            active_slot = slot
+            primed = first
+            break  # helper yields exactly once
 
         idle_timeout = get_stream_idle_timeout_seconds(self._usage_profile)
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
@@ -1847,18 +1982,54 @@ class OpenAICompatAdapter(BaseAdapter):
                             for choice in raw_choices
                         ):
                             saw_terminal_finish_reason = True
+                            # Read off the engine's own frame: a processor may
+                            # rebuild the choice without it.
+                            matched_stop = _matched_stop(raw_choices[0]) or matched_stop
 
                         # The engine has started answering, even if the processor
                         # below holds this output back: a router waiting on a
                         # first token must hear it now, not when the processor
                         # lets something through (``dispatch_watch``), and the
                         # engine's next held request can go.
-                        if not saw_output and _frame_has_output(raw_choices):
+                        has_output = (grant is not None or not saw_output) and _frame_has_output(
+                            raw_choices
+                        )
+                        if grant is not None:
+                            # SGLang reports cumulative counts, including merged
+                            # tokens. Measure before processors buffer or hide output.
+                            usage = data.pop("usage", None)
+                            total = None
+                            if isinstance(usage, dict) and usage:
+                                upstream_usage = usage
+                                pt = lease_token_count(usage.get("prompt_tokens"))
+                                if pt is not None:
+                                    prompt_tokens_override = pt
+                                total = lease_token_count(usage.get("completion_tokens"))
+                            if has_output and total is None and upstream_usage:
+                                # Earlier usage no longer covers the whole reply.
+                                upstream_usage.pop("completion_tokens", None)
+                                upstream_usage.pop("total_tokens", None)
+                            produced = (
+                                max(0, total - counted) if total is not None else int(has_output)
+                            )
+                            try:
+                                counted = grant.observe(produced)
+                            except OSError as exc:
+                                abandoned = True  # Losing the grant says nothing about the key.
+                                raise aiohttp.ClientConnectionError("Nimbus lease lost") from exc
+                        if not saw_output and has_output:
                             saw_output = True
                             report_first_token(active_slot)
 
                         # Process output format (returns a list of chunks)
                         processed_chunks = processor.process_stream_chunk(data)
+                        # Generated and billed upstream, but never relayed: told
+                        # before this frame's output goes on, so a stream cut
+                        # off after it is billed for it too.
+                        withheld = processor.take_withheld()
+                        if withheld:
+                            content_text.append(withheld)
+                            report_withheld_output(withheld)
 
                         for p_chunk in processed_chunks:
                             formatted = format_and_yield(p_chunk)
@@ -1873,6 +2044,8 @@ class OpenAICompatAdapter(BaseAdapter):
                 # Surfacing it as an upstream error keeps partial content
                 # observable without fabricating a normal final chunk + [DONE].
                 raise aiohttp.ClientError(_INCOMPLETE_STREAM_ERROR)
+            if grant is not None:
+                complete_lease(grant, counted, upstream_usage, prompt_tokens_override)
         except UpstreamStreamIdleError as exc:
             # The mid-stream idle detector fired. Mute the key and propagate --
             # the router charges the endpoint a ``stream_exception``, which is
@@ -1948,9 +2121,18 @@ class OpenAICompatAdapter(BaseAdapter):
                     },
                 )
 
+            if grant is not None and stream_iter is not None:
+                # Also close when the primed frame failed or the downstream
+                # consumer stopped pulling before the next read.
+                await stream_iter.aclose()
+
         # Flush processor buffer at end of stream
         # This is crucial for buffered tool calls (e.g. GLM XML, Qwen XML)
         final_chunks = processor.flush()
+        withheld = processor.take_withheld()
+        if withheld:
+            content_text.append(withheld)
+            report_withheld_output(withheld)
         for p_chunk in final_chunks:
             formatted = format_and_yield(p_chunk)
             if formatted:
@@ -1979,6 +2161,7 @@ class OpenAICompatAdapter(BaseAdapter):
             finish_reason=finish_reason,
             usage_info=usage_info,
             upstream_provider=upstream_provider_name,
+            matched_stop=matched_stop,
         )
         yield final_chunk_str
         yield done_sentinel()
@@ -2023,21 +2206,15 @@ class OpenAICompatAdapter(BaseAdapter):
     async def _chat_completion_from_stream(
         self, messages: list[dict[str, Any]], params: dict[str, Any]
     ) -> dict[str, Any]:
-        """Serve a non-streaming request from a route that only streams.
-
-        The request is sent as this adapter's own stream, so everything that
-        path does still happens -- the key and the outbound slot, the output
-        processor, the usage the stream ends with, a decline raised before any
-        output -- and the chunks are put together into the reply a
-        non-streaming call returns: the text, the reasoning, the tool calls by
-        index, the finish reason, and the usage.
-        """
+        """Buffer the SGLang stream while reporting progress on the lease."""
+        logprob_tokens: list[Any] = []
         text: list[str] = []
         reasoning: list[str] = []
         calls: dict[int, dict[str, Any]] = {}
         finish_reason = "stop"
         usage: dict[str, Any] | None = None
         stream_routing: dict[str, Any] | None = None
+        matched_stop: str | None = None
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
@@ -2048,6 +2225,7 @@ class OpenAICompatAdapter(BaseAdapter):
                     usage = payload["usage"]
                 if isinstance(payload.get("_routing"), dict):
                     stream_routing = {**(stream_routing or {}), **payload["_routing"]}
+                matched_stop = payload.get(MATCHED_STOP_KEY) or matched_stop
                 for choice in payload.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
@@ -2059,6 +2237,9 @@ class OpenAICompatAdapter(BaseAdapter):
                         reasoning.append(thought)
                     for call in delta.get("tool_calls") or ():
                         _merge_tool_call(calls, call)
+                    logprobs = choice.get("logprobs")
+                    if isinstance(logprobs, dict) and isinstance(logprobs.get("content"), list):
+                        logprob_tokens.extend(logprobs["content"])
                     if choice.get("finish_reason"):
                         finish_reason = choice["finish_reason"]
         tool_calls = [calls[index] for index in sorted(calls)]
@@ -2069,10 +2250,14 @@ class OpenAICompatAdapter(BaseAdapter):
             reasoning_content="".join(reasoning) if reasoning else None,
             finish_reason=finish_reason,
         )
+        if logprob_tokens:
+            response["choices"][0]["logprobs"] = {"content": logprob_tokens}
         if usage is not None:
             response["usage"] = usage
         if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):
             response["_routing"] = stream_routing
+        if matched_stop:
+            response[MATCHED_STOP_KEY] = matched_stop
         return response
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -2094,6 +2279,8 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if choice.get("logprobs") is not None:
             formatted["choices"][0]["logprobs"] = choice["logprobs"]
+        if matched_stop := _matched_stop(choice):
+            formatted[MATCHED_STOP_KEY] = matched_stop
         return formatted
 
     def _parse_usage(self, usage_data: dict[str, Any]) -> UsageInfo:
@@ -2143,6 +2330,7 @@ class OpenAICompatAdapter(BaseAdapter):
         finish_reason: str,
         usage_info: UsageInfo | None = None,
         upstream_provider: str | None = None,
+        matched_stop: str | None = None,
     ) -> str:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
@@ -2162,4 +2350,6 @@ class OpenAICompatAdapter(BaseAdapter):
             "usage": usage,
             "_routing": routing,
         }
+        if matched_stop:
+            chunk[MATCHED_STOP_KEY] = matched_stop
         return f"data: {json.dumps(chunk)}\n\n"

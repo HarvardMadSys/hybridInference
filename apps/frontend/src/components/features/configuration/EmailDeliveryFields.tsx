@@ -163,7 +163,7 @@ function ProviderPicker({
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
-  const choices = entry.choices ?? [];
+  const choices = entry.choices;
   // A saved value no loaded transport answers to still shows, and cannot be chosen again.
   const options = choices.includes(value) || !value ? choices : [...choices, value];
   return (

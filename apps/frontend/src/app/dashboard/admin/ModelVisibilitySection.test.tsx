@@ -42,6 +42,7 @@ type QueuedUpdate = {
   baseline_required_role: Role;
   override_required_role: Role | null;
   effective_required_role: Role;
+  reserved_for: string[];
 };
 
 function createTestQueryClient() {
@@ -77,8 +78,10 @@ describe('ModelVisibilitySection', () => {
           baseline_required_role: 'free',
           override_required_role: null,
           effective_required_role: 'free',
+          reserved_for: [],
         },
       ],
+      applications: [],
     });
 
     renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
@@ -106,8 +109,10 @@ describe('ModelVisibilitySection', () => {
             baseline_required_role: 'free',
             override_required_role: null,
             effective_required_role: 'free',
+            reserved_for: [],
           },
         ],
+        applications: [],
       });
 
     renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
@@ -130,14 +135,17 @@ describe('ModelVisibilitySection', () => {
         baseline_required_role: 'free' as Role,
         override_required_role: null,
         effective_required_role: 'free' as Role,
+        reserved_for: [],
       },
       {
         model_id: 'claude-3-5-sonnet',
         baseline_required_role: 'pro' as Role,
         override_required_role: 'internal' as Role,
         effective_required_role: 'internal' as Role,
+        reserved_for: [],
       },
     ],
+    applications: [],
   };
 
   function updated(modelId: string, role: Role | null): QueuedUpdate {
@@ -146,6 +154,7 @@ describe('ModelVisibilitySection', () => {
       baseline_required_role: 'free',
       override_required_role: role,
       effective_required_role: role ?? 'free',
+      reserved_for: [],
     };
   }
 

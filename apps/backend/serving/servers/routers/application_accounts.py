@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.exceptions import (
+    AccountKeysExpiredError,
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
     KeyOwnerSuspendedError,
@@ -29,8 +30,12 @@ from serving.exceptions import (
 from serving.reserved_models import SECRET_HEADER, application_secret_matches
 from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.routers import user_routes
+from serving.servers.routers.key_authorization import (
+    NO_STORE_HEADERS as _NO_STORE,
+    oauth_token_error as _error,
+)
 from serving.setup_state import refresh_setup_state
 from serving.utils.application_accounts import (
     account_applications,
@@ -58,20 +63,6 @@ _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed requests from this address. Try again later."
 _ACCOUNT_LIMIT = "This application made as many accounts this hour as it may. Try again later."
 
-#: A response that carries a key must never be stored on the way.
-_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-
-
-def _error(
-    status_code: int, error: str, description: str, headers: dict[str, str] | None = None
-) -> HTTPException:
-    """An error in OAuth's token-endpoint shape (RFC 6749 section 5.2)."""
-    return HTTPException(
-        status_code=status_code,
-        detail={"error": error, "error_description": description},
-        headers={**_NO_STORE, **(headers or {})},
-    )
-
 
 class ApplicationAccountRequest(BaseModel):
     """An application asking for a key on its user's account.
@@ -90,7 +81,6 @@ async def application_account_key(
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Answer an API key on the account an application's handle stands for.
 
@@ -106,7 +96,6 @@ async def application_account_key(
         request: The incoming request, for the secret and the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
-        db_logger: Audit log writer.
 
     Returns:
         ``key``, the full API key.
@@ -193,7 +182,12 @@ async def application_account_key(
             "key_limit_reached",
             "This account already holds the most active API keys it may.",
         ) from exc
-    except (ProjectNotFoundError, KeyOwnerSuspendedError) as exc:
+    except (ProjectNotFoundError, KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
+        # Also while an administrator has the account's keys suspended
+        # (AccountKeysSuspendedError): a new key must not undo that. Nor once
+        # the expiry set on them has passed (AccountKeysExpiredError): the new
+        # key would be expired from the start, and the older ones it replaces
+        # stay as they are.
         raise _error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
     revoked = 0
     if issued.key_id is not None:
@@ -206,7 +200,7 @@ async def application_account_key(
         extra={"user_id": user["id"], "key_prefix": issued.key_prefix, "made": made},
     )
     await log_admin_action(
-        db_logger,
+        store,
         action="create_key",
         details={
             "actor": "application_account",

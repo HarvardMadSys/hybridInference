@@ -9,14 +9,23 @@ import pytest
 from serving.config import app_config
 from serving.config.app_config_registry import static_entries
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
-from serving.config.documents import DOCUMENT_KEYS, get
+from serving.config.documents import DOCUMENT_KEYS, WITHHELD_COOKIE, get
 from serving.config.settings import get_settings
-from serving.schemas_config import ConfigEntryItem
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 INLINE = "inline-provider-credential"
 INVALID_CATALOG = json.dumps({"models": [{"id": "one", "api_key": INLINE}]})
 VALID_CATALOG = json.dumps({"models": [{"id": "one", "provider": "vllm", "api_key": "${ONE_KEY}"}]})
+COOKIE = "sid=inline-browser-session"
+#: Saved before cookies counted as credentials: a deployment's extension reads
+#: ``session_cookies`` from the catalog.
+COOKIE_CATALOG = json.dumps(
+    {
+        "models": [{"id": "one", "provider": "vllm", "api_key": "${ONE_KEY}"}],
+        "session_cookies": {"chat": COOKIE, "kept": "${KEPT_COOKIE}"},
+    }
+)
+REFERENCED_CATALOG = COOKIE_CATALOG.replace(COOKIE, "${CHAT_COOKIE}")
 
 
 @pytest.fixture(autouse=True)
@@ -62,20 +71,6 @@ async def test_the_model_catalog_has_a_category_of_its_own_and_still_asks_for_a_
         assert entries[key]["security_relevant"] is True, key
 
 
-async def test_the_console_learns_which_settings_are_documents_to_edit_as_fields():
-    """Only the JSON objects: not a secret JSON list, not a PEM, not an ordinary setting."""
-    await load()
-    entries = app_config.describe()["entries"]
-
-    documents = sorted(entry["key"] for entry in entries if entry["document"])
-    assert documents == sorted(DOCUMENT_KEYS.values())
-    by_key = {entry["key"]: entry for entry in entries}
-    for key in ("ALERT_HISTORY_READ_CREDENTIALS", "IDENTITY_JWT_RETIRING_PUBLIC_KEYS", "SITE_NAME"):
-        assert by_key[key]["document"] is False, key
-    # The API keeps the field, so a console can rely on it.
-    assert ConfigEntryItem.model_validate(by_key["MODEL_CATALOG"]).document is True
-
-
 # --- the reason Admin gives ---------------------------------------------------
 
 
@@ -100,56 +95,7 @@ async def test_a_reason_never_repeats_a_reference_the_validator_expanded(monkeyp
     assert "private-endpoint-credential" not in refused.value.detail
 
 
-async def test_a_stored_policy_naming_no_strategy_is_reported_instead_of_served():
-    """Saved before the check existed, it failed every startup; now the default policy applies."""
-    await load([row("ROUTING_POLICY", json.dumps({"default_router": "fixd"}))])
-
-    assert get("routing") == {}
-    entries = {entry["key"]: entry for entry in app_config.describe()["entries"]}
-    assert entries["ROUTING_POLICY"]["invalid"].startswith(
-        "/default_router names no routing strategy"
-    )
-
-
 # --- documents from the environment -------------------------------------------
-
-
-async def test_an_invalid_environment_document_is_neither_imported_nor_served(monkeypatch, caplog):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        store = await load(bootstrap=True)
-    assert "MODEL_CATALOG" not in store.rows
-    assert "Not importing invalid MODEL_CATALOG from the environment" in caplog.text
-    assert INLINE not in caplog.text
-    # It counts as unset: never served, inline credential and all.
-    assert app_config.config_value("MODEL_CATALOG") is None
-    assert get("models") == {}
-
-
-async def test_a_valid_environment_document_is_still_imported(monkeypatch):
-    monkeypatch.setenv("MODEL_CATALOG", VALID_CATALOG)
-    store = await load(bootstrap=True)
-    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
-    assert get("models")["models"][0]["api_key"] == "${ONE_KEY}"
-
-
-async def test_startup_refuses_an_invalid_environment_document_nothing_replaces(monkeypatch):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    await load()
-    with pytest.raises(app_config.ConfigBootstrapError) as refused:
-        app_config.require_valid_environment()
-    assert "MODEL_CATALOG: /models/0/api_key must reference" in str(refused.value)
-    assert INLINE not in str(refused.value)
-
-
-async def test_a_valid_stored_document_wins_over_an_invalid_environment_one(monkeypatch, caplog):
-    monkeypatch.setenv("MODEL_CATALOG", INVALID_CATALOG)
-    await load([row("MODEL_CATALOG", VALID_CATALOG)])
-    with caplog.at_level("WARNING", logger="serving.config.app_config"):
-        app_config.require_valid_environment()
-    assert "Ignoring invalid MODEL_CATALOG from the environment" in caplog.text
-    assert INLINE not in caplog.text
-    assert get("models")["models"][0]["api_key"] == "${ONE_KEY}"
 
 
 async def test_a_reset_cannot_put_an_invalid_environment_document_back_in_force(monkeypatch):
@@ -226,10 +172,325 @@ async def test_a_restore_keeps_the_documents_and_credentials_a_backup_predates()
     assert summary.changed == ("SITE_NAME",)
 
 
-async def test_a_restore_still_replaces_a_document_the_backup_names():
-    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
-    replacement = json.dumps({"models": []})
-    await app_config.restore_rows(
-        [{"key": "MODEL_CATALOG", "value": replacement, "source": "admin"}], updated_by="restore"
+# --- a cookie a document holds inline --------------------------------------------
+
+
+def _described(key: str) -> dict:
+    return next(entry for entry in app_config.describe()["entries"] if entry["key"] == key)
+
+
+async def test_a_stored_catalog_holding_a_cookie_inline_keeps_serving_unseen(caplog):
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+
+    # In force as it is stored, the cookie included, for whatever reads it.
+    assert app_config.validation_problem("MODEL_CATALOG") is None
+    assert get("models")["session_cookies"]["chat"] == COOKIE
+    # Never on the Settings tab, which shows where it is.
+    entry = _described("MODEL_CATALOG")
+    assert entry["invalid"] is None
+    assert entry["source"] == "database"
+    assert json.loads(entry["value"])["session_cookies"] == {
+        "chat": WITHHELD_COOKIE,
+        "kept": "${KEPT_COOKIE}",
+    }
+    assert COOKIE not in json.dumps(app_config.describe(), default=str)
+    # Nor in the log, which names the place.
+    assert "Stored MODEL_CATALOG holds a cookie inline at /session_cookies/chat" in caplog.text
+    assert COOKIE not in caplog.text
+
+
+async def test_no_write_stores_a_cookie_inline():
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    shown = _described("MODEL_CATALOG")["value"]
+    for text in (COOKIE_CATALOG, shown):
+        with pytest.raises(app_config.ConfigUpdateError) as refused:
+            await app_config.update({"MODEL_CATALOG": text}, updated_by="admin")
+        assert refused.value.status_code == 400
+        assert refused.value.detail == (
+            "MODEL_CATALOG: /session_cookies/chat must reference a separate secret setting "
+            "as ${NAME}."
+        )
+    assert store.rows["MODEL_CATALOG"].value == COOKIE_CATALOG
+
+    await app_config.update(
+        {"MODEL_CATALOG": REFERENCED_CATALOG, "CHAT_COOKIE": COOKIE}, updated_by="admin"
     )
-    assert store.rows["MODEL_CATALOG"].value == replacement
+    assert store.rows["MODEL_CATALOG"].value == REFERENCED_CATALOG
+    # The setting the cookie moved to is secret by its name.
+    assert _described("CHAT_COOKIE")["secret"] is True
+    assert COOKIE not in json.dumps(app_config.describe(), default=str)
+
+
+async def test_backups_and_the_audit_log_withhold_a_cookie_held_inline():
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+
+    exported = await app_config.export_rows()
+    [catalog] = [item for item in exported if item["key"] == "MODEL_CATALOG"]
+    assert (catalog["value"], catalog["secret"], catalog["is_set"]) == (None, True, True)
+    assert COOKIE not in json.dumps(exported)
+    # Restoring that backup keeps the catalog stored here.
+    await app_config.restore_rows(exported, updated_by="restore")
+    assert store.rows["MODEL_CATALOG"].value == COOKIE_CATALOG
+
+    [change] = await app_config.update({"MODEL_CATALOG": VALID_CATALOG}, updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+
+
+async def test_the_audit_log_withholds_a_cookie_held_inline_that_a_reset_removes():
+    await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    change = await app_config.delete("MODEL_CATALOG", updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+
+
+async def test_a_restore_does_not_store_a_cookie_inline():
+    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": COOKIE_CATALOG, "source": "admin"}],
+            updated_by="restore",
+        )
+    assert refused.value.detail == (
+        "MODEL_CATALOG: /session_cookies/chat must reference a separate secret setting as ${NAME}."
+    )
+    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
+
+
+async def test_an_environment_catalog_holding_a_cookie_inline_applies_without_being_imported(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("MODEL_CATALOG", COOKIE_CATALOG)
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        store = await load(bootstrap=True)
+    app_config.require_valid_environment()
+
+    assert "MODEL_CATALOG" not in store.rows
+    assert (
+        "Not importing MODEL_CATALOG from the environment: /session_cookies/chat must "
+        "reference a separate secret setting as ${NAME}"
+    ) in caplog.text
+    assert COOKIE not in caplog.text
+    assert get("models")["session_cookies"]["chat"] == COOKIE
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "environment"
+    assert COOKIE not in entry["value"]
+
+
+async def test_restoring_an_edited_full_backup_shows_the_document_again():
+    """A backup marks the catalog secret to withhold its cookie, not because it is one.
+
+    Edited to reference the cookie, it is restored as any document: on the
+    Settings tab and in ordinary backups. A row's secret flag is one-way, so
+    the backup's mark carried over would have hidden the catalog for good.
+    """
+    store = await load([row("MODEL_CATALOG", COOKIE_CATALOG)])
+    full = await app_config.export_rows(include_secret_values=True)
+    [catalog] = [item for item in full if item["key"] == "MODEL_CATALOG"]
+    assert (catalog["secret"], catalog["value"]) == (True, COOKIE_CATALOG)
+
+    catalog["value"] = REFERENCED_CATALOG
+    moved = {"key": "CHAT_COOKIE", "value": COOKIE, "secret": True, "source": "admin"}
+    await app_config.restore_rows([*full, moved], updated_by="restore")
+
+    assert store.rows["MODEL_CATALOG"].value == REFERENCED_CATALOG
+    assert store.rows["MODEL_CATALOG"].secret is False
+    entry = _described("MODEL_CATALOG")
+    assert (entry["secret"], entry["value"]) == (False, REFERENCED_CATALOG)
+    exported = await app_config.export_rows()
+    [after] = [item for item in exported if item["key"] == "MODEL_CATALOG"]
+    assert (after["secret"], after["value"]) == (False, REFERENCED_CATALOG)
+    assert COOKIE not in json.dumps(exported)
+
+
+# --- the site configuration keeps the rule it had --------------------------------
+
+#: Its ``site`` section keeps a cookie policy under a key the schema ignores,
+#: named like a cookie: no credential, in the one document that holds none.
+COOKIE_POLICY_SITE = json.dumps(
+    {
+        "schema_version": 1,
+        "distribution": {"id": "example-site", "display_name": "Example"},
+        "site": {"public_base_url": "https://example.test", "cookies": "essential-only"},
+        "features": {"public_signup": False},
+    }
+)
+
+
+async def test_a_stored_site_configuration_with_a_key_named_like_a_cookie_still_applies(caplog):
+    """Stored before cookies counted as credentials, it is served, shown and saved as before.
+
+    Refused, the site would have the neutral identity and closed signup.
+    """
+    with caplog.at_level("WARNING"):
+        store = await load([row("SITE_CONFIGURATION", COOKIE_POLICY_SITE)])
+
+    assert app_config.validation_problem("SITE_CONFIGURATION") is None
+    config = get_active_distribution_config()
+    assert (config.distribution.id, config.features.public_signup) == ("example-site", False)
+    entry = _described("SITE_CONFIGURATION")
+    assert (entry["source"], entry["invalid"], entry["value"]) == (
+        "database",
+        None,
+        COOKIE_POLICY_SITE,
+    )
+    assert "Ignoring stored SITE_CONFIGURATION" not in caplog.text
+    assert "public site configuration is not valid" not in caplog.text
+
+    changed = COOKIE_POLICY_SITE.replace('"Example"', '"Changed"')
+    await app_config.update({"SITE_CONFIGURATION": changed}, updated_by="admin")
+    assert store.rows["SITE_CONFIGURATION"].value == changed
+    exported = await app_config.export_rows()
+    [site] = [item for item in exported if item["key"] == "SITE_CONFIGURATION"]
+    assert (site["secret"], site["value"]) == (False, changed)
+
+
+async def test_an_environment_site_configuration_with_a_key_named_like_a_cookie_is_imported(
+    monkeypatch,
+):
+    """Refused, it would stop the gateway from starting, with nothing stored in its place."""
+    monkeypatch.setenv("SITE_CONFIGURATION", COOKIE_POLICY_SITE)
+    store = await load(bootstrap=True)
+    app_config.require_valid_environment()
+
+    assert store.rows["SITE_CONFIGURATION"].value == COOKIE_POLICY_SITE
+    assert get_active_distribution_config().distribution.id == "example-site"
+
+
+# --- a stored catalog with an outdated model entry stays editable in Admin -----
+
+LEGACY_NIMBUS_CATALOG = json.dumps(
+    {
+        "models": [
+            {"id": "kept-chat", "provider": "vllm", "base_url": "http://localhost:9/v1"},
+            {
+                "id": "glm-5.3-flash-l4",
+                "provider": "sglang",
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 800, "per_input_token_ms": 0.04}},
+                "route": [
+                    {
+                        "kind": "sglang",
+                        "base_url": "http://127.0.0.1:30000/v1",
+                        "deployment_type": "self_hosted",
+                        "admission": "nimbus",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "https://provider.example/v1",
+                        "deployment_type": "provider_api",
+                    },
+                ],
+            },
+        ]
+    }
+)
+
+
+async def test_a_stored_catalog_with_an_invalid_model_entry_stays_visible_for_repair(caplog):
+    """Valid models stay in force and Admin receives the full catalog to remove the bad entry."""
+    from serving.config import nimbus_catalog
+
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        store = await load([row("MODEL_CATALOG", LEGACY_NIMBUS_CATALOG)])
+
+    assert [m["id"] for m in get("models")["models"]] == ["kept-chat", "glm-5.3-flash-l4"]
+    assert nimbus_catalog.socket_models() == {}
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "database"
+    assert entry["value"] == LEGACY_NIMBUS_CATALOG
+    assert entry["invalid"] == (
+        'admission: "nimbus" requires an absolute Unix socket path in '
+        "admission_lease_socket (model 'glm-5.3-flash-l4', route 1)"
+    )
+    assert "Stored MODEL_CATALOG has invalid model entries" in caplog.text
+
+    # Saving without fixing or removing the broken model is still refused.
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.update({"MODEL_CATALOG": LEGACY_NIMBUS_CATALOG}, updated_by="admin")
+    assert refused.value.status_code == 400
+    assert "glm-5.3-flash-l4" in refused.value.detail
+
+    # Removing the broken model saves cleanly and clears the invalid notice.
+    repaired = json.dumps({"models": [json.loads(LEGACY_NIMBUS_CATALOG)["models"][0]]})
+    [change] = await app_config.update({"MODEL_CATALOG": repaired}, updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+    assert store.rows["MODEL_CATALOG"].value == repaired
+    after = _described("MODEL_CATALOG")
+    assert (after["invalid"], after["value"]) == (None, repaired)
+
+
+@pytest.mark.parametrize(("keep", "reason"), [(0, "cloud route"), (1, "admission")])
+async def test_nimbus_requires_both_pools_on_save_and_restore(keep, reason):
+    document = json.loads(LEGACY_NIMBUS_CATALOG)
+    model = document["models"][1]
+    model["route"][0]["admission_lease_socket"] = "/tmp/test.sock"
+    model["route"] = [model["route"][keep]]
+    raw = json.dumps(document)
+    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
+    await load([row("MODEL_CATALOG", raw)])
+    assert reason in _described("MODEL_CATALOG")["invalid"]
+
+
+async def test_implicit_router_validates_against_the_proposed_policy():
+    store = await load()
+    model = {"id": "implicit", "provider": "vllm", "router_params": {"local_fraction": 2}}
+    raw = json.dumps({"models": [model]})
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    assert "MODEL_CATALOG" not in store.rows
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    model["router_params"] = {"latency_slo_sec": 2.5}
+    valid = json.dumps({"models": [model]})
+    await app_config.update(
+        {"MODEL_CATALOG": valid, "ROUTING_POLICY": '{"default_router":"routewise"}'},
+        updated_by="admin",
+    )
+    assert _described("MODEL_CATALOG")["invalid"] is None
+    with pytest.raises(app_config.ConfigUpdateError, match="latency_slo_sec"):
+        await app_config.update({"ROUTING_POLICY": "{}"}, updated_by="admin")
+    await app_config.update({"ROUTING_POLICY": "{}", "ENABLE_ROUTEWISE": True}, updated_by="admin")
+    assert _described("MODEL_CATALOG")["invalid"] is None
+
+
+async def test_invalid_implicit_params_are_not_imported(monkeypatch):
+    raw = '{"models":[{"id":"bad","provider":"vllm","router_params":{"local_fraction":2}}]}'
+    monkeypatch.setenv("MODEL_CATALOG", raw)
+    store = await load(bootstrap=True)
+    assert "MODEL_CATALOG" not in store.rows
+    assert "local_fraction" in _described("MODEL_CATALOG")["invalid"]
+
+
+async def test_duplicate_json_keys_cannot_smuggle_inline_credentials_or_cookies():
+    shadowed_key = (
+        '{"models": [{"id": "one", "provider": "vllm", '
+        f'"api_key": "{INLINE}", "api_key": "${{ONE_KEY}}"'
+        "}]}"
+    )
+    await load([row("MODEL_CATALOG", shadowed_key)])
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "default"
+    assert entry["value"] is None
+    assert (
+        entry["invalid"] == "/models/0/api_key must reference a separate secret setting as ${NAME}"
+    )
+    assert INLINE not in json.dumps(app_config.describe(), default=str)
+
+    shadowed_cookie = (
+        '{"models": [{"id": "one", "provider": "vllm"}], '
+        f'"session_cookies": {{"chat": "{COOKIE}", "chat": "${{CHAT_COOKIE}}"}}}}'
+    )
+    await load([row("MODEL_CATALOG", shadowed_cookie)])
+    cookie_entry = _described("MODEL_CATALOG")
+    assert COOKIE not in cookie_entry["value"]
+    with pytest.raises(app_config.ConfigUpdateError):
+        await app_config.update({"MODEL_CATALOG": shadowed_cookie}, updated_by="admin")

@@ -56,33 +56,20 @@ class TestPasswordValidation:
         assert is_valid is True
         assert error is None
 
-    def test_validate_password_too_short(self):
-        """Test that password too short fails validation."""
-        is_valid, error = validate_password_strength("Short1!")
+    @pytest.mark.parametrize(
+        ("password", "reason"),
+        [
+            pytest.param("Short1!", "8 characters", id="too-short"),
+            pytest.param("securepass123!", "uppercase", id="no-uppercase"),
+            pytest.param("SECUREPASS123!", "lowercase", id="no-lowercase"),
+            pytest.param("SecurePassword!", "number", id="no-number"),
+        ],
+    )
+    def test_weak_password_fails_validation(self, password, reason):
+        is_valid, error = validate_password_strength(password)
 
         assert is_valid is False
-        assert "8 characters" in error
-
-    def test_validate_password_no_uppercase(self):
-        """Test that password without uppercase fails validation."""
-        is_valid, error = validate_password_strength("securepass123!")
-
-        assert is_valid is False
-        assert "uppercase" in error.lower()
-
-    def test_validate_password_no_lowercase(self):
-        """Test that password without lowercase fails validation."""
-        is_valid, error = validate_password_strength("SECUREPASS123!")
-
-        assert is_valid is False
-        assert "lowercase" in error.lower()
-
-    def test_validate_password_no_number(self):
-        """Test that password without number fails validation."""
-        is_valid, error = validate_password_strength("SecurePassword!")
-
-        assert is_valid is False
-        assert "number" in error.lower()
+        assert reason in error
 
 
 async def _until(condition, timeout: float = 5.0) -> None:

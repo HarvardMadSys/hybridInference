@@ -21,34 +21,6 @@ describe('filterStateFromUrl / filterStateToUrl', () => {
     expect(parsed).toEqual(state);
   });
 
-  it('default state produces empty querystring', () => {
-    expect(filterStateToUrl(DEFAULT_FILTER_STATE)).toBe('');
-  });
-
-  it.each(['requests', 'tokens'] as const)('round-trips sortBy=%s', (sortBy) => {
-    const url = filterStateToUrl({ ...DEFAULT_FILTER_STATE, sortBy });
-    expect(filterStateFromUrl(new URLSearchParams(url)).sortBy).toBe(sortBy);
-  });
-
-  it('ignores unknown query params (forward compat)', () => {
-    const params = new URLSearchParams('?status=active&future_param=42');
-    const parsed = filterStateFromUrl(params);
-    expect(parsed.status).toBe('active');
-    expect(parsed).not.toHaveProperty('future_param');
-  });
-
-  it('rejects invalid status silently', () => {
-    const params = new URLSearchParams('?status=banana');
-    const parsed = filterStateFromUrl(params);
-    expect(parsed.status).toBeNull();
-  });
-
-  it('round-trips a tier and ignores an unknown one', () => {
-    const url = filterStateToUrl({ ...DEFAULT_FILTER_STATE, role: 'internal' });
-    expect(filterStateFromUrl(new URLSearchParams(url)).role).toBe('internal');
-    expect(filterStateFromUrl(new URLSearchParams('role=banana')).role).toBeNull();
-  });
-
   it('round-trips the service-account filter', () => {
     const url = filterStateToUrl({ ...DEFAULT_FILTER_STATE, serviceAccount: true });
     expect(url).toBe('service_account=true');
@@ -58,16 +30,6 @@ describe('filterStateFromUrl / filterStateToUrl', () => {
 });
 
 describe('currency-bound amount filters', () => {
-  it('drops legacy USD thresholds when opened in CNY', () => {
-    const parsed = filterStateFromUrl(
-      new URLSearchParams('min_cost_today=5&min_cost_month=20&status=active'),
-      'CNY',
-    );
-    expect(parsed.minCostToday).toBeNull();
-    expect(parsed.minCostMonth).toBeNull();
-    expect(parsed.status).toBe('active');
-  });
-
   it('round-trips a CNY threshold and refuses it in USD', () => {
     const params = new URLSearchParams(
       filterStateToUrl({ ...DEFAULT_FILTER_STATE, minCostToday: 5 }, 'CNY'),

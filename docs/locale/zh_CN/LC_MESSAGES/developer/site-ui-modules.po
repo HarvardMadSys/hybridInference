@@ -1,0 +1,1053 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:47+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../developer/site-ui-modules.md:1
+msgid "Site UI Modules"
+msgstr "Site UI 模块"
+
+#: ../developer/site-ui-modules.md:3
+msgid ""
+"A Site UI module is a small tree of React components that replaces a "
+"distribution's public pages (the landing page, the frame around the "
+"account pages, the legal page), compiled into the frontend image beside "
+"the shared application, which still provides the console and the session."
+" If configuration and branding are enough, see [Distribution "
+"customization](../operator/distribution-customization.md)."
+msgstr ""
+"Site UI 模块是一小组 React "
+"组件，用来替换某个发行版的公共页面（落地页、账户页面的外框、法律页面），与共享应用一起编译进前端镜像，控制台和会话仍由共享应用提供。如果配置和品牌设置已经足够，请看[发行版定制](../operator"
+"/distribution-customization.md)。"
+
+#: ../developer/site-ui-modules.md:17
+msgid ""
+"Pin both `C` (upstream) and `U` (the distribution's UI) for a release. "
+"The module is never swapped at runtime, so changing its components, "
+"stylesheet or wording needs a new frontend image; runtime branding it "
+"reads still changes live."
+msgstr ""
+"每次发布都要同时固定 `C`（上游）和 `U`（发行版的 "
+"UI）。模块绝不会在运行时替换，所以修改它的组件、样式表或文案需要新的前端镜像；它读取的运行时品牌设置仍会即时生效。"
+
+#: ../developer/site-ui-modules.md:22
+msgid "What a module can and cannot change"
+msgstr "模块能改什么、不能改什么"
+
+#: ../developer/site-ui-modules.md
+msgid "The module owns"
+msgstr "模块负责"
+
+#: ../developer/site-ui-modules.md
+msgid "The shared application keeps"
+msgstr "共享应用保留"
+
+#: ../developer/site-ui-modules.md
+msgid "the home page, if it exports one"
+msgstr "模块导出的首页"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"dashboard, chat, admin, team and authorize pages, and the `/agents` proxy"
+" integration"
+msgstr "仪表盘、聊天、管理后台、团队和授权页面，以及 `/agents` 代理集成"
+
+#: ../developer/site-ui-modules.md
+msgid "the frame around the account pages, and where each field's parts go"
+msgstr "账号页面外壳，以及每个字段各部分的位置"
+
+#: ../developer/site-ui-modules.md
+msgid "the account forms, their fields, validation and submit calls"
+msgstr "账号表单、字段、验证与提交请求"
+
+#: ../developer/site-ui-modules.md
+msgid "the legal text and the sign-up confirmations, if it ships its own"
+msgstr "模块自带的法律文本和注册确认项"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"the consent step, the consent flags sign-up sends, and the terms anchors "
+"the account pages link to"
+msgstr "注册同意步骤、注册时发送的同意标志，以及账号页面链接到的条款锚点"
+
+#: ../developer/site-ui-modules.md
+msgid "its own wording for the account pages"
+msgstr "它为账号页面写的文案"
+
+#: ../developer/site-ui-modules.md
+msgid "the schemas, error codes, session handling and redirect rules"
+msgstr "schema、错误码、会话处理和重定向规则"
+
+#: ../developer/site-ui-modules.md
+msgid "the public pages' titles, and the language of the pages it renders"
+msgstr "公开页面的标题，以及它渲染的页面用什么语言"
+
+#: ../developer/site-ui-modules.md
+msgid "every console page's title and language"
+msgstr "所有控制台页面的标题和语言"
+
+#: ../developer/site-ui-modules.md
+msgid "its own stylesheet and design assets"
+msgstr "它自己的样式表和设计资源"
+
+#: ../developer/site-ui-modules.md
+msgid "the runtime branding document and `/site-config`"
+msgstr "运行时品牌文档与 `/site-config`"
+
+#: ../developer/site-ui-modules.md:33
+msgid ""
+"A module changes how the public pages look and read, never who gets in. "
+"Sign-in, the registration gate, email verification, permissions, the "
+"session store, the proxy rules and the accessibility behavior of "
+"`AuthField`, `AuthNotice` and `AuthLoading` stay shared. A new route such"
+" as `/pricing`, a console redesign or a new authentication method is an "
+"application change."
+msgstr ""
+"模块改变的是公共页面的外观和文案，绝不改变谁能进入。登录、注册门槛、邮箱验证、权限、会话存储、代理规则以及 "
+"`AuthField`、`AuthNotice` 和 `AuthLoading` 的无障碍行为都保持共享。新增 `/pricing` "
+"这样的路由、重新设计控制台或新增认证方式，都属于应用层面的修改。"
+
+#: ../developer/site-ui-modules.md:39
+msgid ""
+"The host facade (interfaces in `apps/frontend/src/site-ui/contract.ts`, "
+"imports in `apps/frontend/src/site-ui/host.ts`) gives a module the public"
+" site configuration, resolved branding, enough session state to choose a "
+"sign-in or console link, and presentation types and helpers. It has no "
+"login, logout, token or other authentication operation."
+msgstr ""
+"宿主门面（接口在 `apps/frontend/src/site-ui/contract.ts`，导入在 `apps/frontend/src"
+"/site-"
+"ui/host.ts`）向模块提供公共站点配置、解析后的品牌设置、足以选择登录链接或控制台链接的会话状态，以及展示用的类型和辅助函数。它不提供登录、登出、令牌或任何其他认证操作。"
+
+#: ../developer/site-ui-modules.md:45
+msgid "What a module may import"
+msgstr "模块可以导入什么"
+
+#: ../developer/site-ui-modules.md:47
+msgid ""
+"A module may import `@site-ui/host`, `react`, `react/*`, `react-dom`, "
+"`next`, `next/*` and its own files. Anything else, `@/...` in particular,"
+" fails the build. The build checks each import by the real path webpack "
+"resolves it to, in every compilation, so these fail too:"
+msgstr ""
+"模块可以导入 `@site-ui/host`、`react`、`react/*`、`react-dom`、`next`、`next/*` "
+"以及它自己的文件。其他任何导入（尤其是 `@/...`）都会使构建失败。构建在每次编译中都按 webpack "
+"解析出的真实路径检查每个导入，所以下面这些情况同样会失败："
+
+#: ../developer/site-ui-modules.md:52
+msgid "a relative path or a symlink that leads out of the module;"
+msgstr "指向模块之外的相对路径或符号链接；"
+
+#: ../developer/site-ui-modules.md:53
+msgid ""
+"a framework subpath that walks back out, such as `next/../../src/site-"
+"ui/routes`;"
+msgstr "借助上级目录跳出框架包的子路径，例如 `next/../../src/site-ui/routes`；"
+
+#: ../developer/site-ui-modules.md:54
+msgid "a stylesheet `@import` or `url()` that leaves the module;"
+msgstr "指向模块之外的样式表 `@import` 或 `url()`；"
+
+#: ../developer/site-ui-modules.md:55
+msgid ""
+"a computed import (`require.context`, `import.meta.webpackContext` or an "
+"`import()` of a template literal) over a directory outside the module;"
+msgstr ""
+"对模块外目录的计算式导入（`require.context`、`import.meta.webpackContext`，或对模板字符串的 "
+"`import()`）；"
+
+#: ../developer/site-ui-modules.md:57
+msgid "a `data:` or `file:` URI, or a Node.js built-in;"
+msgstr "`data:` 或 `file:` URI，以及 Node.js 内置模块；"
+
+#: ../developer/site-ui-modules.md:58
+msgid ""
+"an inline loader other than Next.js's own, such as `!!raw-"
+"loader!./notes.txt`;"
+msgstr "Next.js 自带 loader 以外的内联 loader，例如 `!!raw-loader!./notes.txt`；"
+
+#: ../developer/site-ui-modules.md:59
+msgid ""
+"anything in a `node_modules` directory inside the module. Dependencies "
+"come from the application's lockfile, and staging does not copy that "
+"directory."
+msgstr "模块内任何 `node_modules` 目录中的内容。依赖来自应用的 lockfile，暂存（staging）时也不会复制该目录。"
+
+#: ../developer/site-ui-modules.md:62
+msgid ""
+"A source check lists all such problems at once when a module is staged "
+"and before every build, type check and test run. Files under `test/`, "
+"`tests/`, `__tests__/` or `__mocks__/`, and `vitest`, `jest` or "
+"`playwright` configuration, are exempt unless production code imports "
+"them. Every symlink must resolve inside the module."
+msgstr ""
+"暂存模块时，以及每次构建、类型检查和测试运行之前，源码检查会一次列出所有这类问题。`test/`、`tests/`、`__tests__/` 或 "
+"`__mocks__/` 下的文件，以及 `vitest`、`jest` 或 `playwright` "
+"配置，只要生产代码不导入它们就不受限制。每个符号链接都必须解析到模块内部。"
+
+#: ../developer/site-ui-modules.md:68
+msgid "A module is a directory"
+msgstr "模块是一个目录"
+
+#: ../developer/site-ui-modules.md:80
+#, python-brace-format
+msgid ""
+"The root layout loads `styles.css` on every page after the application's "
+"stylesheet, so a module rule beats an application rule of equal "
+"specificity; don't import it yourself. `server.ts` may be just `export "
+"{};` (see [Document language and page titles](#document-language-and-"
+"page-titles)). `client.tsx` exports:"
+msgstr ""
+"根布局在每个页面上于应用样式表之后加载 `styles.css`，所以模块规则会胜过同等优先级的应用规则；不要自己导入它。`server.ts` "
+"可以只是 `export {};`（见[文档语言和页面标题](#document-language-and-page-"
+"titles)）。`client.tsx` 导出："
+
+#: ../developer/site-ui-modules.md
+msgid "Export"
+msgstr "导出项"
+
+#: ../developer/site-ui-modules.md
+msgid "Required"
+msgstr "必填"
+
+#: ../developer/site-ui-modules.md
+msgid "What it means"
+msgstr "含义"
+
+#: ../developer/site-ui-modules.md
+msgid "`descriptor`"
+msgstr "`descriptor`"
+
+#: ../developer/site-ui-modules.md
+msgid "yes"
+msgstr "是"
+
+#: ../developer/site-ui-modules.md
+#, python-brace-format
+msgid ""
+"A named literal `{ siteUiApi, id, locale }`; all three values must match "
+"`site_ui_api`, `id` and `locale` in the manifest."
+msgstr ""
+"具名的对象字面量 `{ siteUiApi, id, locale }`；这三个值必须与 manifest 中的 "
+"`site_ui_api`、`id` 和 `locale` 分别一致。"
+
+#: ../developer/site-ui-modules.md
+msgid "`Landing`"
+msgstr "`Landing`"
+
+#: ../developer/site-ui-modules.md
+msgid "no"
+msgstr "否"
+
+#: ../developer/site-ui-modules.md
+msgid "Rendered at `/`. Supplying one replaces the console's home page."
+msgstr "在 `/` 渲染。提供它会替换控制台首页。"
+
+#: ../developer/site-ui-modules.md
+msgid "`AuthFrame`"
+msgstr "`AuthFrame`"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"The frame around `/login`, `/signup`, `/forgot-password`, `/reset-"
+"password`, `/verify-email`."
+msgstr ""
+"`/login`、`/signup`、`/forgot-password`、`/reset-password`、`/verify-email` "
+"的外壳。"
+
+#: ../developer/site-ui-modules.md
+msgid "`fieldLayout`"
+msgstr "`fieldLayout`"
+
+#: ../developer/site-ui-modules.md
+msgid "Where each account field's label, control, hint, error and action go."
+msgstr "每个账号字段的标签、控件、提示、错误和操作放在哪里。"
+
+#: ../developer/site-ui-modules.md
+msgid "`TermsFrame`"
+msgstr "`TermsFrame`"
+
+#: ../developer/site-ui-modules.md
+msgid "all three or none"
+msgstr "三个要么都提供，要么都不提供"
+
+#: ../developer/site-ui-modules.md
+msgid "The page around the module's legal text at `/terms`."
+msgstr "`/terms` 上包裹模块法律文本的页面外壳。"
+
+#: ../developer/site-ui-modules.md
+msgid "`TermsContent`"
+msgstr "`TermsContent`"
+
+#: ../developer/site-ui-modules.md
+msgid "The module's legal text, at `/terms` and in the sign-up consent step."
+msgstr "模块的法律文本，用于 `/terms` 和注册同意步骤。"
+
+#: ../developer/site-ui-modules.md
+msgid "`consentItems`"
+msgstr "`consentItems`"
+
+#: ../developer/site-ui-modules.md
+#, python-brace-format
+msgid ""
+"What the sign-up consent step asks a visitor to confirm: a non-empty list"
+" of `{ id, label, description? }`."
+msgstr "注册同意步骤要求访客确认的内容：一个非空的 `{ id, label, description? }` 列表。"
+
+#: ../developer/site-ui-modules.md
+msgid "`authAppearance`"
+msgstr "`authAppearance`"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"Deprecated class-map compatibility for the shared forms, supported "
+"throughout API v1."
+msgstr "已弃用：为兼容而保留的共享表单类名映射，整个 API v1 期间都继续支持。"
+
+#: ../developer/site-ui-modules.md
+msgid "`authMessages`"
+msgstr "`authMessages`"
+
+#: ../developer/site-ui-modules.md
+msgid "The deployment's wording for the account pages."
+msgstr "部署自己为账号页面写的文案。"
+
+#: ../developer/site-ui-modules.md:98
+msgid ""
+"Named exports only: a default export from `client.tsx` fails the build, "
+"as does a second file for the same entry (`client.js` beside "
+"`client.tsx`). `Landing: null` keeps the console's home page, and without"
+" `AuthFrame` the account pages sit in the console's container."
+msgstr ""
+"只能使用具名导出：`client.tsx` 中的默认导出会让构建失败，同一入口的第二个文件（`client.tsx` 旁边的 "
+"`client.js`）也会。`Landing: null` 保留控制台的首页；没有 `AuthFrame` 时，账户页面放在控制台的容器中。"
+
+#: ../developer/site-ui-modules.md:103
+msgid ""
+"`npm run type-check` and `next build` check `client.tsx` against "
+"`SiteUiClientModule` and `server.ts` against `SiteUiServerModule`, naming"
+" the export on a wrong type, a partial legal set or an empty "
+"`consentItems`. At load, the host rechecks what a cast or `any` hides (a "
+"component export that isn't a component, a partial legal set, "
+"`consentItems` that is empty, repeats an id or lacks an id or label) and "
+"refuses the module."
+msgstr ""
+"`npm run type-check` 和 `next build` 用 `SiteUiClientModule` 检查 "
+"`client.tsx`、用 `SiteUiServerModule` 检查 `server.ts`，遇到类型错误、不完整的法律文本组或空的 "
+"`consentItems` 时报错并指出导出名。加载时，宿主会重新检查类型断言或 `any` "
+"掩盖的问题（组件导出不是组件、法律文本组不完整、`consentItems` 为空、有重复 id 或缺少 id 或标签），并拒绝该模块。"
+
+#: ../developer/site-ui-modules.md:110
+msgid ""
+"**`next build` does not load the module.** Pages render on demand, so a "
+"mistake only the load-time check sees builds cleanly, then fails the "
+"first request and returns HTTP 500 on every page after that. Smoke-test "
+"each image before release (see [Testing a module](#testing-a-module))."
+msgstr ""
+"**`next build` "
+"不会加载模块**。页面按需渲染，所以只有加载时检查才能发现的错误会顺利通过构建，然后让第一个请求失败，此后每个页面都返回 HTTP "
+"500。发布前请对每个镜像做冒烟测试（见[测试模块](#testing-a-module)）。"
+
+#: ../developer/site-ui-modules.md:115
+msgid ""
+"**A frame draws the whole page.** `AuthFrame` and `TermsFrame` render "
+"their own header, `<main>` and footer; the host adds none. `AuthFrame` "
+"must render the shared form it receives as `children` and keep any "
+"`topbar` and `legal` nodes. Its headings and page identifier let one "
+"frame serve all five account routes."
+msgstr ""
+"**外框绘制整个页面**。`AuthFrame` 和 `TermsFrame` 渲染自己的页头、`<main>` "
+"和页脚，宿主不添加任何内容。`AuthFrame` 必须渲染它作为 `children` 收到的共享表单，并保留所有 `topbar` 和 "
+"`legal` 节点。它的标题和页面标识让一个外框就能用于全部五个账户路由。"
+
+#: ../developer/site-ui-modules.md:120
+msgid ""
+"A module without the legal set keeps the console's terms and "
+"confirmations: age and the terms, plus, with `signup_research_consent` "
+"on, the research version of the terms with research participation and "
+"data sharing. A module with it gets its `TermsContent` rendered wherever "
+"a visitor meets the terms, so they accept exactly what the site "
+"publishes:"
+msgstr ""
+"没有法律文本组的模块沿用控制台的条款和确认项：年龄和条款；开启 `signup_research_consent` "
+"时，还有包含研究参与和数据共享的研究版条款。有法律文本组的模块，会在访客接触条款的每个地方渲染它的 "
+"`TermsContent`，因此访客接受的正是站点发布的内容："
+
+#: ../developer/site-ui-modules.md:126
+msgid ""
+"at `/terms`, as the `children` of `TermsFrame` (`headingLevel` 2, "
+"`compact` false);"
+msgstr "在 `/terms`，作为 `TermsFrame` 的 `children`（`headingLevel` 2，`compact` false）；"
+
+#: ../developer/site-ui-modules.md:128
+msgid ""
+"in the sign-up consent step's scrolling box (`headingLevel` 3, `compact` "
+"true), where the module's `consentItems` replace the console's "
+"confirmations."
+msgstr ""
+"在注册同意步骤的滚动框中（`headingLevel` 3，`compact` true），此时模块的 `consentItems` "
+"替换控制台的确认项。"
+
+#: ../developer/site-ui-modules.md:132
+msgid ""
+"`TermsContent` renders only the legal body (sections and any preamble, "
+"such as a date); the frame owns the page heading. Give each section its "
+"`terms-s` anchor: the account pages link privacy to `/terms#terms-s5`."
+msgstr ""
+"`TermsContent` 只渲染法律正文（各节和任何前言，例如日期）；页面标题由外框负责。给每一节加上它的 `terms-s` "
+"锚点：账户页面把隐私链接到 `/terms#terms-s5`。"
+
+#: ../developer/site-ui-modules.md:136
+msgid ""
+"Type `consentItems` as `ConsentItems` (a plain `ConsentItem[]` doesn't "
+"promise one item and fails the type check), with unique `id`s. Items "
+"unlock once the visitor has read the terms to the end, and sign-up sends "
+"`accepted_tos` only when every item is checked. With "
+"`signup_research_consent` on, the checked items also count as research "
+"consent: sign-up sends `research_consent`, the gateway requires it, and "
+"the console asks an account that hasn't consented for the same items at "
+"its next sign-in, so the module's terms must then ask for research "
+"participation and data sharing."
+msgstr ""
+"把 `consentItems` 的类型写成 `ConsentItems`（普通的 `ConsentItem[]` "
+"不保证至少有一项，会让类型检查失败），并且 `id` 不能重复。访客读完条款后各项才会解锁，只有所有项都勾选时注册才会发送 "
+"`accepted_tos`。开启 `signup_research_consent` 时，勾选的项也算作研究同意：注册会发送 "
+"`research_consent`，网关要求它，控制台会在尚未同意的账户下次登录时要求同样的项，因此这时模块的条款必须征求研究参与和数据共享的同意。"
+
+#: ../developer/site-ui-modules.md:145
+msgid ""
+"`authMessages` changes wording, never validation or required fields. The "
+"host keeps only string values for keys in `AUTH_MESSAGE_KEYS`, so "
+"console-page wording (`auth.authorize.*`, `chat.*`) has no effect, and "
+"missing keys keep the defaults. Keep interpolation variables when you "
+"reword. The login method selector uses `auth.login.method_label`, "
+"`auth.login.password_method` and `auth.login.sms_method`; sign-up's email"
+" or phone choice uses `auth.phone.method_label`, "
+"`auth.phone.email_method` and `auth.phone.phone_method`. Write them in "
+"the module's language (the descriptor's `locale`, or English if empty): "
+"they apply only to pages in that language, and other readers get the "
+"console's own [translation](translations.md#translating-the-console)."
+msgstr ""
+"`authMessages` 只改变文案，绝不改变校验或必填字段。宿主只保留 `AUTH_MESSAGE_KEYS` "
+"中键的字符串值，所以控制台页面的文案（`auth.authorize.*`、`chat.*`）不起作用，缺少的键保留默认值。改写时保留插值变量。登录方式选择器使用"
+" `auth.login.method_label`、`auth.login.password_method` 和 "
+"`auth.login.sms_method`；注册时的邮箱或手机选择使用 "
+"`auth.phone.method_label`、`auth.phone.email_method` 和 "
+"`auth.phone.phone_method`。用模块的语言（描述符的 "
+"`locale`，为空时为英语）编写它们：它们只作用于该语言的页面，其他读者看到控制台自己的[翻译](translations.md"
+"#translating-the-console)。"
+
+#: ../developer/site-ui-modules.md:157
+msgid "Document language and page titles"
+msgstr "文档语言与页面标题"
+
+#: ../developer/site-ui-modules.md:159
+msgid ""
+"The server entry's optional `locale` sets `<html lang>` on the routes the"
+" module renders:"
+msgstr "服务端入口可选的 `locale` 会为模块渲染的路由设置 `<html lang>`："
+
+#: ../developer/site-ui-modules.md:162
+msgid "`/`, when it exports `Landing`;"
+msgstr "`/`，当模块导出 `Landing` 时；"
+
+#: ../developer/site-ui-modules.md:163
+msgid "the five account pages, when it exports `AuthFrame`;"
+msgstr "五个账号页面，当模块导出 `AuthFrame` 时；"
+
+#: ../developer/site-ui-modules.md:164
+msgid "`/terms`, when it exports the legal set."
+msgstr "`/terms`，当模块导出法律文本组时。"
+
+#: ../developer/site-ui-modules.md:166
+msgid ""
+"Other routes, and all of them when `locale` is empty or omitted, use the "
+"reader's console language: English unless the reader or browser asks for "
+"another shipped language. The attribute follows client-side navigation."
+msgstr ""
+"其他路由，以及 `locale` "
+"为空或省略时的所有路由，使用读者的控制台语言：除非读者或浏览器要求另一种已提供的语言，否则为英语。该属性会随客户端导航更新。"
+
+#: ../developer/site-ui-modules.md:170
+msgid ""
+"The optional `metaMessages` sets the seven public routes' titles and "
+"descriptions, with keys `meta.<page>.title` and `meta.<page>.description`"
+" for `<page>` in `home`, `login`, `signup`, `forgot`, `reset`, `verify` "
+"and `terms` (`META_MESSAGE_KEYS` in `contract.ts`), filtered like "
+"`authMessages`."
+msgstr ""
+"可选的 `metaMessages` 设置七个公共路由的标题和描述，键为 `meta.<page>.title` 和 "
+"`meta.<page>.description`，其中 `<page>` 取 "
+"`home`、`login`、`signup`、`forgot`、`reset`、`verify` 和 `terms`（见 "
+"`contract.ts` 中的 `META_MESSAGE_KEYS`），过滤方式与 `authMessages` 相同。"
+
+#: ../developer/site-ui-modules.md:175
+msgid ""
+"`meta.home.title` is the whole document title. Other titles show as "
+"`<title> | <site name>`."
+msgstr "`meta.home.title` 是完整的文档标题。其他标题显示为 `<title> | <site name>`。"
+
+#: ../developer/site-ui-modules.md:177
+#, python-brace-format
+msgid "Values may use `{app_name}`."
+msgstr "值可以使用 `{app_name}`。"
+
+#: ../developer/site-ui-modules.md:178
+msgid ""
+"Whichever routes the module renders, a page it doesn't word keeps its "
+"default: the site's title and description, or \"Terms of Service\" for "
+"`/terms`."
+msgstr "无论模块渲染哪些路由，它没有提供文案的页面都保留默认值：站点的标题和描述，`/terms` 则为 \"Terms of Service\"。"
+
+#: ../developer/site-ui-modules.md:181
+msgid ""
+"Console pages keep their English titles, and icons come from runtime "
+"branding."
+msgstr "控制台页面保留英文标题，图标来自运行时品牌。"
+
+#: ../developer/site-ui-modules.md:184
+msgid "Building an image with a module"
+msgstr "使用模块构建镜像"
+
+#: ../developer/site-ui-modules.md:186
+msgid ""
+"The official frontend Dockerfile takes the module as a Buildx named "
+"context:"
+msgstr "官方前端 Dockerfile 通过 Buildx 命名上下文接收模块："
+
+#: ../developer/site-ui-modules.md
+msgid "Input"
+msgstr "输入"
+
+#: ../developer/site-ui-modules.md
+msgid "Default"
+msgstr "默认值"
+
+#: ../developer/site-ui-modules.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../developer/site-ui-modules.md
+msgid "`site-ui` context"
+msgstr "`site-ui` 上下文"
+
+#: ../developer/site-ui-modules.md
+msgid "the built-in marker"
+msgstr "内置标记"
+
+#: ../developer/site-ui-modules.md
+msgid "no external module; the neutral UI"
+msgstr "没有外部模块，使用默认 UI"
+
+#: ../developer/site-ui-modules.md
+msgid "`SITE_UI_SUBDIR`"
+msgstr "`SITE_UI_SUBDIR`"
+
+#: ../developer/site-ui-modules.md
+msgid "`.`"
+msgstr "`.`"
+
+#: ../developer/site-ui-modules.md
+msgid "the module's directory inside the context"
+msgstr "上下文中的模块目录"
+
+#: ../developer/site-ui-modules.md
+msgid "`SITE_UI_API`"
+msgstr "`SITE_UI_API`"
+
+#: ../developer/site-ui-modules.md
+msgid "unset"
+msgstr "未设置"
+
+#: ../developer/site-ui-modules.md
+msgid "required with an external module; must be `1`"
+msgstr "使用外部模块时必填，必须为 `1`"
+
+#: ../developer/site-ui-modules.md:212
+msgid ""
+"A distribution can pass its whole `frontend/` tree as the context with "
+"`SITE_UI_SUBDIR=site-ui`, keeping the module and its build inputs in one "
+"pinned tree. The build never quietly falls back to the neutral UI; these "
+"fail:"
+msgstr ""
+"发行版可以用 `SITE_UI_SUBDIR=site-ui` 把整个 `frontend/` "
+"目录树作为上下文传入，把模块及其构建输入放在同一个固定的目录树中。构建绝不会悄悄退回中性 UI；以下情况会失败："
+
+#: ../developer/site-ui-modules.md:216
+msgid "an external context without a module;"
+msgstr "外部上下文中没有模块；"
+
+#: ../developer/site-ui-modules.md:217
+msgid ""
+"`SITE_UI_API`, or a `SITE_UI_SUBDIR` other than `.`, without `--build-"
+"context site-ui=...`;"
+msgstr ""
+"设置了 `SITE_UI_API`，或者 `SITE_UI_SUBDIR` 不是 `.`，却没有 `--build-context site-"
+"ui=...`；"
+
+#: ../developer/site-ui-modules.md:219
+msgid ""
+"a module that declares a `SITE_UI_API` revision this checkout doesn't "
+"implement (the resolver refuses it)."
+msgstr "模块声明的 `SITE_UI_API` 版本是当前检出的代码没有实现的（解析器会拒绝它）。"
+
+#: ../developer/site-ui-modules.md:222
+msgid "Local development"
+msgstr "本地开发"
+
+#: ../developer/site-ui-modules.md:224
+msgid ""
+"To stage a module locally without Docker, start a gateway first (every "
+"page reads its `/site-config`) and set `BACKEND_INTERNAL_URL` if it isn't"
+" at `http://backend:8080`:"
+msgstr ""
+"要在不用 Docker 的情况下在本地暂存模块，先启动一个网关（每个页面都会读取它的 `/site-config`），如果它不在 "
+"`http://backend:8080`，就设置 `BACKEND_INTERNAL_URL`："
+
+#: ../developer/site-ui-modules.md:238
+msgid ""
+"Staging empties `--into`, so it must be a dedicated directory that "
+"doesn't overlap `--context` and isn't or doesn't contain `--app`. Staging"
+" doesn't select the module for later commands, so pass the variables to "
+"each. To skip staging, point at the module directly:"
+msgstr ""
+"暂存会清空 `--into`，所以它必须是一个专用目录，不能与 `--context` 重叠，也不能等于或包含 "
+"`--app`。暂存不会为后续命令选定模块，所以每条命令都要传入这些变量。要跳过暂存，可以直接指向模块："
+
+#: ../developer/site-ui-modules.md:248
+msgid ""
+"A relative `SITE_UI_DIR` resolves against `apps/frontend`; Tailwind scans"
+" the module's directory as well as `src/`. `SITE_ASSETS_DIR` serves the "
+"module's assets in development (an image packages them). For the neutral "
+"UI again, stop the server and run:"
+msgstr ""
+"相对的 `SITE_UI_DIR` 相对于 `apps/frontend` 解析；Tailwind 会扫描模块目录以及 "
+"`src/`。`SITE_ASSETS_DIR` 在开发时提供模块的资源（镜像会把它们打包）。要换回中性 UI，停止服务器并运行："
+
+#: ../developer/site-ui-modules.md:257
+msgid ""
+"The resolver writes `src/site-ui/active/` and `tsconfig.generated.json` "
+"so the bundler, type checker and test runner share one selection; don't "
+"edit them. Type checking reaches module code only through its entries' "
+"imports, and the application lints none of it, so the distribution's "
+"repository must check the module's tests and tooling. Reference an "
+"unimported declaration file (one with an ambient `declare module`, say) "
+"from an entry with `/// <reference path=\"./types.d.ts\" />`."
+msgstr ""
+"解析器写入 `src/site-ui/active/` 和 "
+"`tsconfig.generated.json`，让打包器、类型检查器和测试运行器共用同一个选择；不要编辑它们。类型检查只能通过入口的导入到达模块代码，应用也不对其做任何"
+" lint，所以发行版的仓库必须自行检查模块的测试和工具链。未被导入的声明文件（例如含有环境 `declare module` "
+"的文件）要在入口中用 `/// <reference path=\"./types.d.ts\" />` 引用。"
+
+#: ../developer/site-ui-modules.md:265
+msgid "Assets"
+msgstr "资源"
+
+#: ../developer/site-ui-modules.md:267
+msgid ""
+"Put a module's images in `public/site-assets/<module-id>/`. The image "
+"build packages them in `site-assets/<module-id>/` next to the standalone "
+"server, not in `public/`, which Next.js would serve before the `/site-"
+"assets` route. The build fails on:"
+msgstr ""
+"把模块的图片放在 `public/site-assets/<module-id>/`。镜像构建把它们打包到独立服务器旁边的 `site-"
+"assets/<module-id>/` 中，而不是 `public/`，否则 Next.js 会先于 `/site-assets` "
+"路由提供它们。以下情况会让构建失败："
+
+#: ../developer/site-ui-modules.md:272
+msgid "an asset outside the module's own id;"
+msgstr "静态资源不在模块自己的 id 下；"
+
+#: ../developer/site-ui-modules.md:273
+msgid "an asset at a path the application already ships;"
+msgstr "静态资源的路径与应用已有的文件相同；"
+
+#: ../developer/site-ui-modules.md:274
+msgid "a bundle that still has files under `public/site-assets/<module-id>/`."
+msgstr "打包结果中 `public/site-assets/<module-id>/` 下仍有文件。"
+
+#: ../developer/site-ui-modules.md:276
+msgid ""
+"`/site-assets/*` serves image files only (AVIF, GIF, ICO, JPEG, PNG, SVG "
+"and WebP, up to 20 MB), with a five-minute revalidating cache policy and "
+"`nosniff`, and sandboxes an SVG with a `Content-Security-Policy` header. "
+"Test an asset by its URL, not the file."
+msgstr ""
+"`/site-assets/*` 只提供图片文件（AVIF、GIF、ICO、JPEG、PNG、SVG 和 WebP，最大 20 "
+"MB），使用五分钟的重新验证缓存策略和 `nosniff`，并用 `Content-Security-Policy` 头把 SVG "
+"放进沙箱。测试静态资源时，请测试它的 URL，而不是文件。"
+
+#: ../developer/site-ui-modules.md:281
+msgid ""
+"The route reads `SITE_ASSETS_DIR` first and the image's copy second, file"
+" by file, so a mounted branding directory overrides the module's files "
+"and a deployment that mounts nothing still serves a complete site. "
+"`SITE_ASSETS_DIR` must be an absolute path readable by the console's uid "
+"1000 (`0755` directories and `0644` files are enough); an unreadable file"
+" counts as missing. Relative symlinks are copied as links and work inside"
+" the module, but the route won't serve a link whose target is outside its"
+" directory."
+msgstr ""
+"该路由逐个文件地先读 "
+"`SITE_ASSETS_DIR`，再读镜像中的副本，所以挂载的品牌目录会覆盖模块的文件，而不挂载任何东西的部署仍能提供完整的站点。`SITE_ASSETS_DIR`"
+" 必须是控制台的 uid 1000 可读的绝对路径（目录 `0755`、文件 `0644` "
+"就够了）；不可读的文件视为缺失。相对符号链接会作为链接复制，在模块内部可以使用，但该路由不会提供目标在其目录之外的链接。"
+
+#: ../developer/site-ui-modules.md:289
+msgid ""
+"Under every page's `Content-Security-Policy` "
+"(`apps/frontend/src/lib/security/contentSecurityPolicy.ts`), module "
+"markup runs no inline `<script>` or script from another host, loads "
+"stylesheets and fonts from the console's origin, and loads images from "
+"`/site-assets` or over HTTPS. Anything more needs a policy change."
+msgstr ""
+"在每个页面的 `Content-Security-"
+"Policy`（`apps/frontend/src/lib/security/contentSecurityPolicy.ts`）下，模块标记不运行内联"
+" `<script>` 或来自其他主机的脚本，只从控制台的源加载样式表和字体，从 `/site-assets` 或通过 HTTPS "
+"加载图片。超出这些范围需要修改策略。"
+
+#: ../developer/site-ui-modules.md:295
+msgid "Styling the shared forms"
+msgstr "共享表单样式"
+
+#: ../developer/site-ui-modules.md:297
+msgid ""
+"The shared account forms render their own markup and default styling. "
+"Style them through `data-auth` attributes and rearrange them with "
+"`fieldLayout`."
+msgstr "共享的账户表单渲染自己的标记和默认样式。通过 `data-auth` 属性给它们设置样式，用 `fieldLayout` 重新排列。"
+
+#: ../developer/site-ui-modules.md
+msgid "Attribute"
+msgstr "属性"
+
+#: ../developer/site-ui-modules.md
+msgid "On"
+msgstr "所在元素"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"form\"`"
+msgstr "`data-auth=\"form\"`"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"the body of an account page: its `<form>`, or the box a result or the "
+"sign-up consent step sits in"
+msgstr "账号页面的主体：页面的 `<form>`，或者放结果、放注册同意步骤的那个容器"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"field\"`"
+msgstr "`data-auth=\"field\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "each field's wrapper"
+msgstr "每个字段的外层元素"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"label\"` / `\"control\"`"
+msgstr "`data-auth=\"label\"` / `\"control\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "the label, and each input or textarea"
+msgstr "标签，以及每个输入框或文本域"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"hint\"` / `\"error\"`"
+msgstr "`data-auth=\"hint\"` / `\"error\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "the hint and the error paragraph"
+msgstr "提示与错误段落"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"notice\"`"
+msgstr "`data-auth=\"notice\"`"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"an info, error or success notice; a button inside one is `[data-"
+"auth=\"notice\"] button`"
+msgstr "信息、错误或成功提示；提示内的按钮可用 `[data-auth=\"notice\"] button` 选中"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"submit\"`"
+msgstr "`data-auth=\"submit\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "the page's primary button, or the link that stands in for it"
+msgstr "页面的主按钮，或代替主按钮的链接"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"field-action\"`"
+msgstr "`data-auth=\"field-action\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "the wrapper around a field's own action, such as the forgot-password link"
+msgstr "字段自身操作（如忘记密码链接）的外层元素"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"secondary-actions\"`"
+msgstr "`data-auth=\"secondary-actions\"`"
+
+#: ../developer/site-ui-modules.md
+msgid ""
+"alternative actions, including the method selector and links on `/verify-"
+"email`"
+msgstr "备选操作，包括方式选择器以及 `/verify-email` 上的链接"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"consent\"`"
+msgstr "`data-auth=\"consent\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "each sign-up confirmation: the label holding its checkbox and sentence"
+msgstr "每个注册确认项：包含复选框及其说明文字的标签"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"consent-section\"`"
+msgstr "`data-auth=\"consent-section\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "each section of the sign-up consent step"
+msgstr "注册同意步骤中的每个分区"
+
+#: ../developer/site-ui-modules.md
+msgid "`data-auth=\"loading\"`"
+msgstr "`data-auth=\"loading\"`"
+
+#: ../developer/site-ui-modules.md
+msgid "the resolving-session region"
+msgstr "正在解析会话时显示的区域"
+
+#: ../developer/site-ui-modules.md:314
+msgid ""
+"For states, select on `aria-invalid`, `disabled`, `aria-busy`, `data-"
+"auth-error` and `data-auth-tone`. The login and sign-up method group has "
+"`data-auth-method-selector`, its buttons marking the selected method with"
+" `aria-pressed`. These attributes are contract: added, never repurposed."
+msgstr ""
+"针对状态，可以选择 `aria-invalid`、`disabled`、`aria-busy`、`data-auth-error` 和 "
+"`data-auth-tone`。登录和注册的方式组带有 `data-auth-method-selector`，其按钮用 `aria-"
+"pressed` 标记选中的方式。这些属性属于契约：只会新增，绝不挪作他用。"
+
+#: ../developer/site-ui-modules.md:319
+msgid ""
+"`fieldLayout` receives the shared control, hint, error and action nodes, "
+"plus the label text and `htmlFor` id. It must render every node, "
+"associate the label with that id, and keep the `data-auth=\"field\"` and "
+"`data-auth=\"label\"` hooks. The control already has `aria-describedby` "
+"for the hint (`<id>-hint`) and error (`<id>-error`), and `aria-"
+"invalid=\"true\"` while the error shows, so any arrangement that renders "
+"every node stays accessible. The field action may sit after the control "
+"(the neutral layout) or beside the label."
+msgstr ""
+"`fieldLayout` 接收共享的控件、提示、错误和操作节点，以及标签文本和 `htmlFor` id。它必须渲染每个节点，把标签关联到该 "
+"id，并保留 `data-auth=\"field\"` 和 `data-auth=\"label\"` "
+"钩子。控件已经带有指向提示（`<id>-hint`）和错误（`<id>-error`）的 `aria-describedby`，在显示错误时带有 "
+"`aria-invalid=\"true\"`，所以任何渲染了全部节点的排列都保持无障碍。字段操作可以放在控件之后（中性布局）或标签旁边。"
+
+#: ../developer/site-ui-modules.md:327
+msgid ""
+"The deprecated `authAppearance` class map (class names only) lasts as "
+"long as API v1 and goes only in a later API revision, with a migration "
+"guide. Style new work with `data-auth` and state selectors."
+msgstr ""
+"已弃用的 `authAppearance` 类名映射（仅类名）在 API v1 存续期间一直保留，只会在之后的 API "
+"修订中移除，并附带迁移指南。新的样式请使用 `data-auth` 和状态选择器。"
+
+#: ../developer/site-ui-modules.md:331
+msgid ""
+"**A module's CSS may affect only the pages it owns.** A rule on `body`, "
+"`:root` or a bare element selector restyles the console too, and no check"
+" catches it. Scope every rule under a root class on the module's own "
+"shell."
+msgstr ""
+"**模块的 CSS 只能影响它自己拥有的页面**。作用于 `body`、`:root` "
+"或裸元素选择器的规则也会改变控制台的样式，而且没有任何检查能发现。把每条规则都限定在模块自己外壳上的一个根类之下。"
+
+#: ../developer/site-ui-modules.md:335
+msgid "When a module component fails"
+msgstr "模块组件出错时"
+
+#: ../developer/site-ui-modules.md:337
+msgid ""
+"A throwing module component (`Landing`, `AuthFrame`, `fieldLayout`, "
+"`TermsFrame` or `TermsContent`) takes down only its own page. The route "
+"error page (`app/error.tsx`) shows a neutral message and a **Try again** "
+"button inside the console's header and footer, and never falls back to "
+"the console's terms or confirmations. React renders no error boundary on "
+"the server, so the first response is still an error (HTTP 500, or HTTP "
+"200 with a loading state on `/login`, `/reset-password` and `/verify-"
+"email`): a status code alone doesn't prove a page works. A module that "
+"fails its load-time check takes down every page, because the root layout "
+"loads it."
+msgstr ""
+"抛出异常的模块组件（`Landing`、`AuthFrame`、`fieldLayout`、`TermsFrame` 或 "
+"`TermsContent`）只会让它自己的页面出错。路由错误页（`app/error.tsx`）在控制台的页头和页脚之间显示一条中性消息和一个 "
+"**Try again** 按钮，绝不会退回控制台的条款或确认项。React 在服务端不渲染错误边界，所以第一个响应仍然是错误（HTTP "
+"500，或者在 `/login`、`/reset-password` 和 `/verify-email` 上是带加载状态的 HTTP "
+"200）：仅凭状态码不能证明页面正常。未通过加载时检查的模块会让每个页面都出错，因为根布局会加载它。"
+
+#: ../developer/site-ui-modules.md:347
+msgid "Compatibility"
+msgstr "兼容性"
+
+#: ../developer/site-ui-modules.md:349
+msgid ""
+"Adding a module doesn't change the console's pages, schemas or session "
+"handling."
+msgstr "添加模块不会改变控制台的页面、schema 或会话处理。"
+
+#: ../developer/site-ui-modules.md:351
+msgid ""
+"Removing an optional export is safe: without `Landing`, the console's "
+"home page comes back. The legal set is removed whole; dropping only one "
+"of its exports fails the type check."
+msgstr "移除一个可选导出是安全的：没有 `Landing` 时，控制台的首页会回来。法律文本组只能整体移除；只去掉其中一个导出会让类型检查失败。"
+
+#: ../developer/site-ui-modules.md:354
+msgid ""
+"Renaming or removing an export, changing a prop's meaning, repurposing a "
+"`data-auth` value, or renaming a key in `authMessages` or `metaMessages` "
+"(or changing its interpolation variables) is a breaking change and needs "
+"a new API revision. Adding an optional key or attribute is compatible."
+msgstr ""
+"重命名或移除导出、改变某个 prop 的含义、把某个 `data-auth` 值挪作他用，或者重命名 `authMessages` 或 "
+"`metaMessages` 中的键（或改变其插值变量），都属于破坏性变更，需要新的 API 版本。新增可选的键或属性则是兼容的。"
+
+#: ../developer/site-ui-modules.md:359
+msgid "Testing a module"
+msgstr "测试模块"
+
+#: ../developer/site-ui-modules.md:361
+msgid ""
+"These checks run against the built-in neutral module and the public "
+"example. For your own module, pass the same module selection variables as"
+" in local development:"
+msgstr "这些检查针对内置的中性模块和公开示例运行。对你自己的模块，传入与本地开发时相同的模块选择变量："
+
+#: ../developer/site-ui-modules.md:372
+msgid ""
+"Then check by hand the shared forms' normal, invalid, loading and "
+"keyboard states, every public page your module supplies, and the console "
+"for style leakage. Finally smoke-test the built image behind a gateway, "
+"requesting `/`, the five account pages and `/terms`; the load-time check "
+"first runs here."
+msgstr ""
+"然后手动检查共享表单的正常、无效、加载和键盘状态，你的模块提供的每个公共页面，以及控制台是否有样式泄漏。最后在网关之后对构建出的镜像做冒烟测试，请求"
+" `/`、五个账户页面和 `/terms`；加载时检查在这里第一次运行。"
+
+#: ../developer/site-ui-modules.md:377
+msgid ""
+"From the repository root, build the neutral image and the public example "
+"the same way (needs Docker and network access):"
+msgstr "在仓库根目录用同样的方式构建中性镜像和公开示例（需要 Docker 和网络访问）："
+
+#: ../developer/site-ui-modules.md:390
+msgid ""
+"The first manifest must report `kind: \"neutral\"`, and the second `id: "
+"\"example\"`. CI runs both builds on every console or example-module "
+"change and checks the example image's assets. It never builds your "
+"module, so test your own image and assets."
+msgstr ""
+"第一个清单必须报告 `kind: \"neutral\"`，第二个必须报告 `id: "
+"\"example\"`。每次控制台或示例模块发生修改时，CI "
+"都会运行这两个构建并检查示例镜像的资源。它从不构建你的模块，所以请自己测试你的镜像和资源。"
+
+#: ../developer/site-ui-modules.md:395
+msgid "Maintaining the host"
+msgstr "维护宿主"
+
+#: ../developer/site-ui-modules.md:397
+msgid ""
+"For changes to the Site UI support itself. Paths are under "
+"`apps/frontend/src/site-ui/` unless noted."
+msgstr "适用于修改 Site UI 支持本身。除非另有说明，路径都在 `apps/frontend/src/site-ui/` 下。"
+
+#: ../developer/site-ui-modules.md:400
+msgid ""
+"`resolve.js` selects the module and writes the generated files; "
+"`prepare.js` runs it before the npm dev, build, type-check and test "
+"scripts. Webpack, TypeScript, Vitest and Tailwind read that selection, so"
+" tests cover what the image compiles. A bare `tsc` on the base project "
+"misses the module; use `npm run type-check`."
+msgstr ""
+"`resolve.js` 选择模块并写入生成的文件；`prepare.js` 在 npm 的 dev、build、type-check 和 "
+"test 脚本之前运行它。Webpack、TypeScript、Vitest 和 Tailwind "
+"都读取这个选择，所以测试覆盖的正是镜像编译的内容。在基础项目上直接运行 `tsc` 会漏掉模块；请使用 `npm run type-check`。"
+
+#: ../developer/site-ui-modules.md:405
+msgid ""
+"`containment.js` enforces the import rule in every webpack compilation. "
+"`verify-imports.js`, the earlier source check, may miss what that guard "
+"catches but must never reject a module it accepts."
+msgstr ""
+"`containment.js` 在每次 webpack 编译中强制执行导入规则。较早运行的源码检查 `verify-imports.js` "
+"可能漏掉该防护能发现的问题，但绝不能拒绝它接受的模块。"
+
+#: ../developer/site-ui-modules.md:408
+msgid ""
+"`module.tsx` checks the client module as it loads, normalizes its "
+"optional exports and filters `authMessages`. `meta.ts` filters "
+"`metaMessages`."
+msgstr ""
+"`module.tsx` 在加载时检查客户端模块，规范化它的可选导出并过滤 `authMessages`。`meta.ts` 过滤 "
+"`metaMessages`。"
+
+#: ../developer/site-ui-modules.md:410
+msgid ""
+"`moduleRendersRoute()` in `SiteUiBoundary.tsx` decides which routes the "
+"module renders, from its exports and never from a distribution id. The "
+"page chrome (`PublicRouteBoundary.tsx`), the document language "
+"(`SiteDocument.tsx`) and the error page read it. `routes.ts` has the "
+"closed list of public routes."
+msgstr ""
+"`SiteUiBoundary.tsx` 中的 `moduleRendersRoute()` 根据模块的导出（绝不根据发行版 "
+"id）决定模块渲染哪些路由。页面外壳（`PublicRouteBoundary.tsx`）、文档语言（`SiteDocument.tsx`）和错误页都读取它。`routes.ts`"
+" 包含公共路由的封闭列表。"
+
+#: ../developer/site-ui-modules.md:414
+msgid ""
+"`apps/frontend/scripts/site-ui/prepare-module.mjs` stages a module from a"
+" build context and, after `next build`, assembles the standalone bundle "
+"and its assets."
+msgstr ""
+"`apps/frontend/scripts/site-ui/prepare-module.mjs` 从构建上下文中暂存模块，并在 `next "
+"build` 之后组装独立运行的包及其静态资源。"
+
+#: ../developer/site-ui-modules.md:417
+msgid ""
+"`apps/frontend/tests/fixtures/site-ui-demo/` is a small independent "
+"module that exists to expose coupling. Don't add a distribution-specific "
+"branch to shared code to make it pass."
+msgstr ""
+"`apps/frontend/tests/fixtures/site-ui-demo/` "
+"是一个独立的小模块，用来暴露耦合。不要为了让它通过而在共享代码中添加特定于发行版的分支。"
+
+#: ../developer/site-ui-modules.md:421
+msgid ""
+"These checks hold a module to the interface but aren't a sandbox: a "
+"compiled-in module could reach around the host facade, and nothing proves"
+" its runtime behavior, CSS scope or accessibility. After changing the "
+"wiring, check rendered pages in a browser, because tests of the generated"
+" files can't show that the browser got the styles."
+msgstr ""
+"这些检查让模块遵守接口，但并不是沙箱：编译进来的模块可以绕过宿主门面，也没有任何东西能证明它的运行时行为、CSS "
+"作用范围或无障碍性。修改接线之后，请在浏览器中检查渲染出的页面，因为对生成文件的测试无法说明浏览器拿到了样式。"

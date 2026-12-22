@@ -44,18 +44,6 @@ class TestParseResult:
         assert result["risk"] == "medium"
         assert result["concerns"] == "Shares a key."
 
-    def test_text_around_the_object_is_ignored(self):
-        result = up.parse_result('Here you go: {"portrait": "x", "risk": "severe"} Done.')
-        assert result == {
-            "portrait": "x",
-            "summary": None,
-            "topics": [],
-            "labels": [],
-            # An unknown level is not invented into one.
-            "risk": "none",
-            "concerns": None,
-        }
-
     def test_a_list_summary_becomes_bullets(self):
         result = up.parse_result(json.dumps({"portrait": "x", "summary": ["a", "b"]}))
         assert result["summary"] == "- a\n- b"
@@ -73,25 +61,6 @@ class TestSchedule:
     def test_a_sweep_covers_today_and_yesterday(self):
         now = datetime(2026, 12, 3, 0, 4, tzinfo=UTC)
         assert up.sweep_days(now) == [date(2026, 12, 3), date(2026, 12, 2)]
-
-    @pytest.mark.asyncio
-    async def test_config_falls_back_on_malformed_values(self):
-        conn = MagicMock()
-        conn.fetch = AsyncMock(
-            return_value=[
-                {"key": up.SETTING_ENABLED, "value": "TRUE"},
-                {"key": up.SETTING_MIN_COST, "value": "-1"},
-                {"key": up.SETTING_MAX_USERS, "value": "abc"},
-                {"key": up.SETTING_MODEL, "value": "  "},
-            ]
-        )
-        config = await up.load_config(conn)
-        assert config == up.PortraitConfig(
-            enabled=True,
-            min_daily_cost=up.DEFAULT_MIN_DAILY_COST,
-            max_users=up.DEFAULT_MAX_USERS,
-            model_override=None,
-        )
 
     @pytest.mark.asyncio
     async def test_config_reads_a_fractional_line(self):

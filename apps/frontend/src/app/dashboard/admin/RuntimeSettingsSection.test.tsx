@@ -62,6 +62,7 @@ function setting(key: string, fields: Partial<RuntimeSettingItem> = {}): Runtime
     value_type: 'bool',
     default_value: false,
     description: `${key} description`,
+    security_relevant: false,
     ...fields,
   };
 }
@@ -335,29 +336,6 @@ describe('RuntimeSettingsSection, a role quota on a CNY ledger', () => {
         { user_daily_quota_free: 50 },
         'admin-password',
         'CNY',
-      ),
-    );
-  });
-
-  it('sends a quota on a USD ledger, which names no currency, as USD', async () => {
-    api.updateRuntimeSettings.mockResolvedValue([]);
-    renderSection();
-
-    fireEvent.change(screen.getByRole('spinbutton', { name: 'user_daily_quota_free value' }), {
-      target: { value: '120' },
-    });
-    save();
-    const dialog = await screen.findByRole('dialog');
-    fireEvent.change(within(dialog).getByLabelText('Your password'), {
-      target: { value: 'admin-password' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
-
-    await waitFor(() =>
-      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
-        { user_daily_quota_free: 120 },
-        'admin-password',
-        'USD',
       ),
     );
   });

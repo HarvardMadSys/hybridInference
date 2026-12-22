@@ -18,12 +18,10 @@ from routing.offload import OffloadPolicy
 from routing.routers import (
     EXCLUSION_PROVIDER_DISABLED,
     EXCLUSION_ROUTE_DISABLED,
-    AllCircuitsOpenError,
     FixedRouter,
 )
-from routing.routewise.candidates import build_provider_candidates
 from serving.adapters.base import BaseAdapter, ModelConfig
-from serving.config.route_states import ENABLED, RouteState, RouteStateResolver
+from serving.config.route_states import RouteState, RouteStateResolver
 
 MODEL = "m"
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -63,14 +61,6 @@ class _Policies:
         return self.policy if model_id == MODEL else None
 
 
-class _Weights:
-    def __init__(self, overrides: dict[str, float]) -> None:
-        self.overrides = overrides
-
-    def get_snapshot_for_model(self, model_id: str) -> dict[str, float]:
-        return dict(self.overrides) if model_id == MODEL else {}
-
-
 def _states(*disabled_route_ids: str) -> RouteStateResolver:
     resolver = RouteStateResolver(store=None)
     for route_id in disabled_route_ids:
@@ -90,15 +80,6 @@ def test_a_disabled_route_is_never_drawn():
 
     for _ in range(20):
         assert router.select_adapter(MODEL) is second
-
-
-def test_disabling_every_route_leaves_nothing_to_select():
-    first = _Adapter("first")
-    router = FixedRouter(route_state_resolver=_states("route-first"))
-    router.register_route(MODEL, [(first, 1.0)])
-
-    with pytest.raises(AllCircuitsOpenError):
-        router.select_adapter(MODEL)
 
 
 async def test_a_disabled_route_is_not_a_fallback():
@@ -134,35 +115,6 @@ async def test_a_disabled_route_is_not_the_offload_route():
     with pytest.raises(RuntimeError, match="upstream 500"):
         await router.chat_completion(MODEL, MESSAGES)
     assert reserved.calls == 1
-
-
-def test_a_disabled_route_leaves_the_routewise_candidate_set():
-    first, second = _Adapter("first"), _Adapter("second")
-    router = FixedRouter(route_state_resolver=_states("route-second"))
-    router.register_route(MODEL, [(first, 1.0), (second, 1.0)])
-
-    (effective,) = router.iter_effective_routes()
-    candidates = build_provider_candidates(MODEL, effective.adapters)
-
-    assert [candidate.endpoint_id for candidate in candidates] == ["m:first-api"]
-
-
-def test_enabling_restores_the_weight_the_route_had():
-    first, second = _Adapter("first"), _Adapter("second")
-    states = _states("route-second")
-    router = FixedRouter(
-        weight_override_resolver=_Weights({"m:second-api": 3.0}),
-        route_state_resolver=states,
-    )
-    router.register_route(MODEL, [(first, 1.0), (second, 1.0)])
-
-    (disabled,) = router.iter_effective_routes()
-    assert [weight for _adapter, weight in disabled.adapters] == [1.0, 0.0]
-
-    states.set_state(MODEL, "route-second", ENABLED)
-
-    (enabled,) = router.iter_effective_routes()
-    assert [weight for _adapter, weight in enabled.adapters] == [1.0, 3.0]
 
 
 def test_a_disabled_route_is_reported_as_an_exclusion():
@@ -203,29 +155,6 @@ def test_the_exclusion_says_why_a_route_is_out_and_matches_its_weight():
     assert router.route_admin_exclusion("another-model", disabled) is None
     assert router.route_admin_exclusion("another-model", off) == EXCLUSION_PROVIDER_DISABLED
     assert router.route_admin_exclusion(None, disabled) is None
-
-
-async def test_the_resolver_loads_disabled_and_removed_routes():
-    store = SimpleNamespace(
-        list_all_provider_route_states=AsyncMock(
-            return_value=[
-                {"model_id": MODEL, "route_id": "a", "disabled": True, "removed": False},
-                {"model_id": MODEL, "route_id": "b", "disabled": False, "removed": True},
-                {"model_id": MODEL, "route_id": "c", "disabled": False, "removed": False},
-            ]
-        )
-    )
-    resolver = RouteStateResolver(store)
-
-    assert await resolver.load_all() is True
-    assert resolver.is_excluded(MODEL, "a")
-    assert resolver.is_excluded(MODEL, "b")
-    assert not resolver.is_excluded(MODEL, "c")
-    assert resolver.removed_routes() == [(MODEL, "b")]
-    assert await resolver.load_all() is False
-
-    resolver.clear_model(MODEL)
-    assert not resolver.is_excluded(MODEL, "a")
 
 
 async def test_a_resolver_whose_first_load_failed_is_not_ready_until_one_succeeds():

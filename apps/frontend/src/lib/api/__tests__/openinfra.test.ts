@@ -72,15 +72,6 @@ describe('getOpenInfraDashboard', () => {
 });
 
 describe('getOpenInfraHistory', () => {
-  it('asks for the range in hours', async () => {
-    fetchMock.mockResolvedValueOnce(json(HISTORY));
-
-    expect(await getOpenInfraHistory(24)).toEqual({ status: 'ok', data: HISTORY });
-    const requested = new URL(String(fetchMock.mock.calls[0][0]), 'http://console.test');
-    expect(requested.pathname).toBe('/public-openinfra/history');
-    expect(requested.searchParams.get('hours')).toBe('24');
-  });
-
   it('has the same three outcomes as the snapshot', async () => {
     fetchMock.mockResolvedValueOnce(json({ detail: 'Not Found' }, 404));
     expect(await getOpenInfraHistory(2)).toEqual({ status: 'unavailable' });

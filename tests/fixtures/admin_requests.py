@@ -79,6 +79,9 @@ class _Pool:
         conn.fetch = AsyncMock(side_effect=self._fetch)
         conn.fetchrow = AsyncMock(side_effect=self._fetchrow)
         conn.execute = AsyncMock(return_value="OK")
+        #: The one connection every ``acquire()`` yields: its ``execute`` calls
+        #: are the settings a read ran under.
+        self.conn = conn
         acquire = MagicMock()
         acquire.__aenter__ = AsyncMock(return_value=conn)
         acquire.__aexit__ = AsyncMock(return_value=None)
@@ -99,10 +102,10 @@ class _Pool:
 
 def _app(pool: _Pool, **services: Any) -> FastAPI:
     app = FastAPI(title="Admin request source filter test")
-    db_logger = MagicMock(pool=pool.pool)
-    db_logger.log_admin_action = AsyncMock()
+    db_pools = MagicMock(pool=pool.pool)
+    services.setdefault("operational_store", AsyncMock())
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=db_logger, **services
+        router=FixedRouter(), db_pools=db_pools, **services
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR

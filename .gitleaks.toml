@@ -59,7 +59,7 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Error-scrubbing tests need recognisable but fake provider key strings."
+description = "Error-scrubbing tests need recognisable but fake provider key strings and an opaque token."
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^tests/unit/serving/test_error_scrubbing\.py$''']
@@ -68,6 +68,7 @@ regexes = [
   '''^sk-proj-ABC123DEF456GHI789$''',
   '''^sk-proj-ABC123DEF456GHI789\.$''',
   '''^sk-1234567890$''',
+  '''^4f9c2a17e0b84d6c9a1b3e5f7d2c8a6b$''',
 ]
 
 [[allowlists]]
@@ -90,12 +91,50 @@ regexes = [
 ]
 
 [[allowlists]]
-description = "Provider definition tests check that this dummy key never reaches the audit log."
+description = "Provider definition tests check that these dummy keys never reach the audit log or a warning."
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''^tests/unit/serving/servers/routers/admin/test_admin_provider_definitions\.py$''']
 regexes = [
   '''^sk-acme-secret-1234567890$''',
+  '''^sk-deepseek-env-secret-0123456789$''',
+]
+
+[[allowlists]]
+description = "Sign-up proof tests for ADMIN_EMAILS sign accounts up with these dummy passwords."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/integration/serving/servers/routers/test_admin_emails_proof_postgres\.py$''']
+regexes = [
+  '''^Owner-Pass-12345$''',
+  '''^Attacker-Pass-12345$''',
+]
+
+[[allowlists]]
+description = "Email bind tests sign an address's owner up with this dummy password."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/integration/serving/servers/routers/test_email_bind_postgres\.py$''']
+regexes = [
+  '''^Owner-Pass-12345$''',
+]
+
+[[allowlists]]
+description = "Verification link tests sign an account up with this dummy password."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/integration/serving/servers/routers/test_verify_email_link_postgres\.py$''']
+regexes = [
+  '''^Owner-Pass-12345$''',
+]
+
+[[allowlists]]
+description = "Provider route tests check that this dummy environment key never reaches a custom provider."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^tests/unit/serving/servers/routers/admin/test_admin_provider_routes\.py$''']
+regexes = [
+  '''^sk-deepseek-env-secret-1234567890$''',
 ]
 
 # These formats are issued by this project and are not in the default rules.

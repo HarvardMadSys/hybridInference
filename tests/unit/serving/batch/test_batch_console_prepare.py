@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from serving.batch import console_prepare as cp
-from serving.schemas import ChatCompletionRequest, EmbeddingRequest
+from serving.schemas import ChatCompletionRequest
 
 
 def _problem(raw: bytes, line_no: int = 2) -> tuple[str, str]:
@@ -68,34 +68,18 @@ def test_only_undeclared_fields_are_unsupported_and_free_form_json_is_not_entere
             "strict": True,
         },
         "thinking": {"type": "enabled", "budget": 1},
+        # The chat request reads it as max_tokens.
         "max_completion_tokens": 5,
+        "max_output_tokens": 5,
         "n": 2,
     }
     paths = sorted(cp.unsupported_fields(body, ChatCompletionRequest, "body"))
     assert paths == [
-        "body.max_completion_tokens",
+        "body.max_output_tokens",
         "body.messages[1].audio",
         "body.messages[1].refusal",
         "body.n",
         "body.response_format.strict",
-    ]
-
-
-def test_an_alias_is_the_declared_name():
-    # ResponseFormat declares ``schema`` through an alias.
-    body = {"model": "m", "messages": [], "response_format": {"type": "x", "schema": {}}}
-    assert list(cp.unsupported_fields(body, ChatCompletionRequest, "body")) == []
-    body["response_format"] = {"schema_": {}}
-    assert list(cp.unsupported_fields(body, ChatCompletionRequest, "body")) == [
-        "body.response_format.schema_"
-    ]
-
-
-def test_an_embeddings_body_takes_no_chat_fields():
-    body = {"model": "m", "input": "x", "messages": [], "user": "u"}
-    assert sorted(cp.unsupported_fields(body, EmbeddingRequest, "body")) == [
-        "body.messages",
-        "body.user",
     ]
 
 

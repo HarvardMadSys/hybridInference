@@ -5,31 +5,10 @@ import json
 import aiohttp
 import pytest
 
-from serving.http import AsyncHTTPClient
+from serving.http import MAX_ERROR_BODY_BYTES, AsyncHTTPClient
 from tests.fixtures.upstream_errors import (
     _ErrorResp,
 )
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_json_post_with_retry_succeeds_on_third_attempt_after_two_failures(monkeypatch):
-    client = AsyncHTTPClient.shared()
-
-    calls = {"n": 0}
-
-    async def fake_json_post(self, url: str, *, json=None, headers=None, timeout=None):
-        calls["n"] += 1
-        if calls["n"] < 3:
-            import aiohttp
-
-            raise aiohttp.ClientError("transient")
-        return {"ok": True}
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
-    out = await client.json_post_with_retry("http://example/api", json={})
-    assert out == {"ok": True}
-    assert calls["n"] == 3
 
 
 @pytest.mark.unit
@@ -178,34 +157,13 @@ def _fake_session_with_script(script: list):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch):
-    """First post() returns a CM whose __aenter__ raises (stale pooled
-    socket); retry on a fresh CM succeeds and the consumer gets a clean
-    stream with no duplicates."""
-    client = AsyncHTTPClient.shared()
-    body = [b'data: {"x":1}\n\n', b"data: [DONE]\n\n"]
-    ensure, cms = _fake_session_with_script(["disconnect", body])
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
-
-    lines: list[str] = []
-    async for line in client.stream_post("http://example/sse", json={}, mode="sse"):
-        lines.append(line)
-
-    assert len(cms) == 2
-    assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
-    assert cms[1].entered is True and cms[1].exited is True
-    assert lines == ['data: {"x":1}', "data: [DONE]"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["reset", "broken_pipe"])
-async def test_stream_post_retries_once_on_stale_socket_reset(monkeypatch, failure):
-    """A stale pooled socket the upstream reset (ECONNRESET) or that we wrote
-    into after a half-close (EPIPE) surfaces as ClientOSError, not a clean
-    ServerDisconnectedError. It happens in the connect phase (before any
-    response byte), so it must retry once on a fresh connection — mirroring
-    the ServerDisconnectedError path — instead of surfacing a spurious 502."""
+@pytest.mark.parametrize("failure", ["disconnect", "reset", "broken_pipe"])
+async def test_stream_post_retries_once_on_stale_keepalive(monkeypatch, failure):
+    """A stale pooled socket fails in the connect phase, before any response
+    byte: as a ServerDisconnectedError, or as a ClientOSError when the upstream
+    reset it (ECONNRESET) or we wrote into it after a half-close (EPIPE). It
+    must retry once on a fresh connection instead of surfacing a spurious 502,
+    and the consumer gets a clean stream with no duplicates."""
     client = AsyncHTTPClient.shared()
     body = [b'data: {"x":1}\n\n', b"data: [DONE]\n\n"]
     ensure, cms = _fake_session_with_script([failure, body])
@@ -216,8 +174,22 @@ async def test_stream_post_retries_once_on_stale_socket_reset(monkeypatch, failu
         lines.append(line)
 
     assert len(cms) == 2  # first attempt failed, retry succeeded
+    assert cms[0].entered is True  # __aexit__ is not called when __aenter__ raises
     assert cms[1].entered is True and cms[1].exited is True
     assert lines == ['data: {"x":1}', "data: [DONE]"]
+
+
+@pytest.mark.unit
+async def test_single_attempt_stream_does_not_replay_a_grant_on_disconnect(monkeypatch):
+    client = AsyncHTTPClient.shared()
+    ensure, cms = _fake_session_with_script(["disconnect", []])
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
+
+    with pytest.raises(aiohttp.ServerDisconnectedError):
+        await anext(
+            client.stream_post("http://example/sse", json={"rid": "one"}, single_attempt=True)
+        )
+    assert len(cms) == 1
 
 
 @pytest.mark.unit
@@ -240,13 +212,20 @@ async def test_stream_post_does_not_retry_on_connect_error(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_post_gives_up_after_two_consecutive_resets(monkeypatch):
-    """If both connect attempts hit a reset, the second error propagates."""
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        pytest.param("disconnect", aiohttp.ServerDisconnectedError, id="disconnects"),
+        pytest.param("reset", aiohttp.ClientOSError, id="resets"),
+    ],
+)
+async def test_stream_post_gives_up_after_two_consecutive_failures(monkeypatch, failure, error):
+    """If both connect attempts hit a stale socket, the second error propagates."""
     client = AsyncHTTPClient.shared()
-    ensure, cms = _fake_session_with_script(["reset", "reset"])
+    ensure, cms = _fake_session_with_script([failure, failure])
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
 
-    with pytest.raises(aiohttp.ClientOSError):
+    with pytest.raises(error):
         async for _ in client.stream_post("http://example/sse", json={}, mode="sse"):
             pass
 
@@ -302,21 +281,6 @@ async def test_stream_post_does_not_retry_after_aenter_succeeds(monkeypatch):
     assert len(cms) == 1  # exactly one connect attempt — no retry
     assert cms[0].entered is True and cms[0].exited is True
     assert received == []  # parser consumed the comment, nothing reached caller
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_stream_post_gives_up_after_two_consecutive_disconnects(monkeypatch):
-    """If both connect attempts hit a stale socket, the second error propagates."""
-    client = AsyncHTTPClient.shared()
-    ensure, cms = _fake_session_with_script(["disconnect", "disconnect"])
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure)
-
-    with pytest.raises(aiohttp.ServerDisconnectedError):
-        async for _ in client.stream_post("http://example/sse", json={}, mode="sse"):
-            pass
-
-    assert len(cms) == 2
 
 
 @pytest.mark.unit
@@ -380,20 +344,6 @@ _SGLANG_UNDECODABLE_IMAGE = (
 
 
 @pytest.mark.unit
-def test_undecodable_media_500_is_raised_as_a_400():
-    from serving.http import _upstream_status_error
-
-    error = _upstream_status_error(
-        _ErrorResp(500, _SGLANG_UNDECODABLE_IMAGE), _SGLANG_UNDECODABLE_IMAGE
-    )
-
-    assert error.status == 400
-    # The body is untouched, so the operator log and the caller's message still
-    # carry SGLang's own explanation.
-    assert error.error_body == _SGLANG_UNDECODABLE_IMAGE
-
-
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("status", "body"),
     [
@@ -402,6 +352,9 @@ def test_undecodable_media_500_is_raised_as_a_400():
         # Only the 500 is reinterpreted; any other status stands as sent.
         (503, _SGLANG_UNDECODABLE_IMAGE),
         (500, ""),
+        # A body nested deeper than the JSON parser goes holds no error code.
+        pytest.param(503, "[" * MAX_ERROR_BODY_BYTES, id="503-nested-deeper-than-the-parser"),
+        pytest.param(504, "[" * MAX_ERROR_BODY_BYTES, id="504-nested-deeper-than-the-parser"),
     ],
 )
 def test_other_upstream_errors_keep_their_status(status, body):

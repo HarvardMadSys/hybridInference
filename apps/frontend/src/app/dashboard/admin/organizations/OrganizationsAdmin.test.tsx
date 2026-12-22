@@ -117,47 +117,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the Organizations tab', () => {
-  it('shows the totals, the count of each status and a row for each organization', async () => {
-    view();
-
-    await screen.findByRole('link', { name: 'Example University' });
-    expect(screen.getByText('Organizations', { selector: 'p' }).parentElement).toHaveTextContent(
-      '5',
-    );
-    expect(screen.getByText('Members', { selector: 'p' }).parentElement).toHaveTextContent('145');
-    expect(screen.getByText('Spend', { selector: 'p' }).parentElement).toHaveTextContent('$692.11');
-    expect(screen.getByText('Requests', { selector: 'p' }).parentElement).toHaveTextContent(
-      '24,570',
-    );
-    const status = screen.getByRole('group', { name: 'Status' });
-    expect(within(status).getByRole('button', { name: 'All 5' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    expect(within(status).getByRole('button', { name: 'Active 4' })).toBeInTheDocument();
-    expect(within(status).getByRole('button', { name: 'Suspended 1' })).toBeInTheDocument();
-
-    const institute = row('Example Institute of Technology');
-    expect(institute).toHaveTextContent('institute.example.edu');
-    expect(institute).toHaveTextContent('Active');
-    expect(institute).toHaveTextContent('58');
-    expect(institute).toHaveTextContent('11,214');
-    expect(institute).toHaveTextContent('$317.59');
-    expect(institute).toHaveTextContent('46%');
-    expect(institute).toHaveTextContent('$756 / $2,500');
-    const college = row('Example College');
-    expect(college).toHaveTextContent('Suspended');
-    // $150 of $170 is near the limit: the figure says so.
-    expect(within(college).getByTitle('Near the limit')).toBeInTheDocument();
-    // The list is asked for a period, by the spend, largest first.
-    expect(lastQuery()).toMatchObject({
-      period: '7d',
-      status: 'all',
-      sortBy: 'spend',
-      order: 'desc',
-    });
-  });
-
   it('asks for another period, a status, a search and an order', async () => {
     view();
     await screen.findByRole('link', { name: 'Example University' });

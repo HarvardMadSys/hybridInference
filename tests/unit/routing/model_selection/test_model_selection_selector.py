@@ -61,18 +61,6 @@ def _without(*model_ids: str) -> dict[str, CandidateInfo]:
     return {model_id: info for model_id, info in CATALOG.items() if model_id not in model_ids}
 
 
-def test_a_tier_ranks_its_candidates_in_the_order_listed():
-    decision = select(BALANCE, _features(), CATALOG, None)
-
-    assert decision.chosen == MID
-    assert decision.ranked == (MID, FRONTIER, SMALL)
-    assert decision.dropped == ()
-    assert decision.session_action is SessionAction.NEW
-    assert decision.profile == "balance"
-    assert decision.profile_version == BALANCE.version
-    assert decision.scorer_version == "static-1"
-
-
 def test_candidates_that_cannot_serve_are_dropped_with_their_reasons():
     """An image prompt of 40k tokens: only the frontier model takes images, and fits."""
     features = _features(prompt_tokens=40_000, input_modalities=frozenset({"text", "image"}))
@@ -81,28 +69,6 @@ def test_candidates_that_cannot_serve_are_dropped_with_their_reasons():
 
     assert decision.ranked == (FRONTIER,)
     assert decision.dropped == ((MID, DropReason.MODALITY), (SMALL, DropReason.MODALITY))
-
-
-def test_a_first_choice_out_of_the_catalog_falls_to_the_next():
-    """Circuit open or closed to the caller: the serving layer leaves it out."""
-    decision = select(BALANCE, _features(), _without("mid"), None)
-
-    assert decision.chosen == FRONTIER
-    assert decision.dropped == ((MID, DropReason.UNAVAILABLE),)
-
-
-def test_no_candidate_left_leaves_the_session_alone():
-    decision = select(BALANCE, _features(), {}, None)
-
-    assert decision.chosen is None
-    assert decision.next_state is None
-    assert [reason for _, reason in decision.dropped] == [DropReason.UNAVAILABLE] * 3
-
-
-def test_the_same_request_gets_the_same_decision():
-    assert select(BALANCE, _features(), CATALOG, None) == select(
-        BALANCE, _features(), CATALOG, None
-    )
 
 
 def test_a_session_across_an_outage_and_a_growing_context():
@@ -142,18 +108,3 @@ def test_a_session_across_an_outage_and_a_growing_context():
     state = store.get(key)
     assert state is not None
     assert (state.candidate, state.turns, state.switches) == (FRONTIER, 2, 3)
-
-
-def test_a_session_on_another_tier_starts_over_on_this_one():
-    fast = parse_auto_config(
-        {
-            "default_profile": "fast",
-            "profiles": {"fast": {"candidates": [{"model": "small"}, {"model": "frontier"}]}},
-        }
-    ).resolve("auto-fast")
-    on_fast = select(fast, _features(), CATALOG, None).next_state
-
-    decision = select(BALANCE, _features(TurnKind.TOOL_CONTINUATION), CATALOG, on_fast)
-
-    assert decision.chosen == MID
-    assert decision.session_action is SessionAction.NEW

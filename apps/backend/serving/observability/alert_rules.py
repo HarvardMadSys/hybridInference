@@ -87,7 +87,6 @@ if TYPE_CHECKING:
         KeyPoolExhaustionBurstConfig,
         LatencyRule,
         OutboundDeliveryConfig,
-        PendingPrefixCacheLeakConfig,
         ProviderHourlySpend,
         RateRule,
         RequestLogQueueSaturationConfig,
@@ -1058,77 +1057,6 @@ class AuthIpBlockedRule:
         )
 
 
-class PendingPrefixCacheLeakRule:
-    """Alert when pending RouteWise prefix-cache evictions exceed a threshold.
-
-    Fires when more than ``threshold_count``
-    ``routewise_prefix_cache_entry_evicted`` events arrive within
-    ``window_sec``. A sustained crossing means pending prefix-cache state is
-    not being consumed before its lifetime or capacity bound is reached.
-    """
-
-    name = "prefix_cache_pending_leak"
-
-    def __init__(self, cfg: PendingPrefixCacheLeakConfig) -> None:
-        self._cfg = cfg
-        self._window = _SlidingWindow(cfg.window_sec)
-
-    async def on_record(self, record: logging.LogRecord) -> None:
-        """Update the window from a prefix-cache entry eviction event."""
-        if not self._cfg.enabled:
-            return
-        if getattr(record, "event", None) != "routewise_prefix_cache_entry_evicted":
-            return
-        now = time.time()
-        self._window.add(
-            now,
-            {
-                "reason": getattr(record, "reason", "unknown"),
-                "age_sec": getattr(record, "age_sec", None),
-                "idle_sec": getattr(record, "idle_sec", None),
-                "pending_count": getattr(record, "pending_count", None),
-                "capacity": getattr(record, "capacity", None),
-            },
-        )
-        count = self._window.count(now)
-
-        def breach_context() -> dict[str, Any]:
-            # A pass over the window, made only for a breached evaluation.
-            items = self._window.items(now)
-            reason_counts = collections.Counter(str(item["reason"]) for item in items)
-            ages = [item["age_sec"] for item in items if isinstance(item["age_sec"], (int, float))]
-            idle_times = [
-                item["idle_sec"] for item in items if isinstance(item["idle_sec"], (int, float))
-            ]
-            pending_counts = [
-                item["pending_count"] for item in items if isinstance(item["pending_count"], int)
-            ]
-            capacities = [item["capacity"] for item in items if isinstance(item["capacity"], int)]
-            return {
-                "evicted_count": count,
-                "window_sec": self._cfg.window_sec,
-                "ttl_count": reason_counts["ttl"],
-                "size_cap_count": reason_counts["size_cap"],
-                "max_age_sec": max(ages, default=0),
-                "max_idle_sec": max(idle_times, default=0),
-                "max_pending_count": max(pending_counts, default=0),
-                "capacity": max(capacities, default=0),
-            }
-
-        await alert_on_transition(
-            key="prefix_cache_pending_leak",
-            breached=count > self._cfg.threshold_count,
-            severity=AlertSeverity.WARN,
-            title="RouteWise pending prefix-cache entries leaking",
-            context=breach_context,
-            cooldown_sec=self._cfg.cooldown_sec,
-            # Its own window, not the longest rule's: a 60-second rule
-            # whose traffic stops should close on its own timescale.
-            stale_after=self._cfg.window_sec * _STALE_WINDOW_FACTOR,
-            now=now,
-        )
-
-
 class RequestLogQueueSaturationRule:
     """Alert when the bounded request-log queue discards report rows.
 
@@ -1225,7 +1153,9 @@ class TrackedTaskFailureRateRule:
     ``serving.observability.tracked_tasks.tracked_task`` helper and
     keeps a per-``task_name`` sliding window. Fires once the failure
     rate over the window exceeds ``threshold_pct`` and at least
-    ``min_samples`` completions are observed.
+    ``min_samples`` completions are observed. A success is a DEBUG record that
+    the helper hands to the alert handler even when the log level would drop it,
+    so the window holds every completion, not only the failures.
 
     Several of those tasks run once per request (``key_last_used``,
     ``cost_increment``), so the failures are a running count kept in step with
@@ -1380,9 +1310,8 @@ class ClientErrorBurstRule:
         await alert_on_transition(
             key="client_error_burst",
             # Strict ``>``: threshold_count is how many are tolerated, as in
-            # PendingPrefixCacheLeakRule and AuthFailureSpikeRule. (AuthIpBlocked
-            # reads its threshold the other way only because a default of 1 has
-            # to make one block a breach.)
+            # AuthFailureSpikeRule. (AuthIpBlocked reads its threshold the other
+            # way only because a default of 1 has to make one block a breach.)
             breached=(
                 count > self._cfg.threshold_count
                 and (callers_capped or callers >= self._cfg.min_distinct_callers)
@@ -1401,15 +1330,27 @@ class ClientErrorBurstRule:
         )
 
 
+#: The registry's log events for a key-pool refusal this rule counts
+#: (``routing.endpoint_health``): every key the caller may use muted or tried,
+#: and a pool holding no key at all. Tier-reserved refusals are left out: that
+#: pool is serving the tiers its keys are reserved for. A tuple, so a record
+#: whose ``event`` is unhashable is compared rather than raising.
+_KEY_POOL_REFUSAL_EVENTS = ("key_pool_exhausted_skip_breaker", "key_pool_empty_skip_breaker")
+
+
 class KeyPoolExhaustionBurstRule:
     """Alert when one endpoint's key-pool refusals pile up past the breaker.
 
     Fires when more than ``threshold_count`` ``key_pool_exhausted_skip_breaker``
-    events arrive for a single endpoint within ``window_sec``. The breaker
-    exemption is intentional: exhaustion happens before an upstream dispatch, so
-    it is not endpoint failure evidence. Provider-wide 402/403 incidents are also
-    exempt as client errors, which makes this rule their alerting surface after
-    the circuit no longer opens on the exhaustion echo.
+    or ``key_pool_empty_skip_breaker`` events arrive for a single endpoint
+    within ``window_sec``. The breaker exemption is intentional: exhaustion
+    happens before an upstream dispatch, so it is not endpoint failure evidence.
+    Provider-wide 402/403 incidents are also exempt as client errors, which makes
+    this rule their alerting surface after the circuit no longer opens on the
+    exhaustion echo. A route left with no key at all opens no circuit either:
+    while another route of its model takes its requests, this rule may be the
+    only alert it raises. With no route left, its requests fail with 503, which
+    the failed-request and 5xx-rate rules count as well.
 
     **Per endpoint**, in both the count and the incident key, because the page it
     stands in for -- ``circuit_open:<endpoint>`` -- was per endpoint. One shared
@@ -1431,7 +1372,7 @@ class KeyPoolExhaustionBurstRule:
         """Track breaker-exempt key-pool refusals per endpoint and alert on a burst."""
         if not self._cfg.enabled:
             return
-        if getattr(record, "event", None) != "key_pool_exhausted_skip_breaker":
+        if getattr(record, "event", None) not in _KEY_POOL_REFUSAL_EVENTS:
             return
         # ``record_failure`` always names the endpoint; the fallback only keeps a
         # malformed record from raising or from sharing a key with a real one.
@@ -1453,8 +1394,12 @@ class KeyPoolExhaustionBurstRule:
                     "key-pool exhaustion happens before an upstream dispatch and bypasses "
                     "the circuit breaker by design. Provider-wide 402/403 incidents can "
                     "produce these refusals without a circuit-open alert; inspect "
-                    "key-pool mutes and recent upstream statuses in logs. Endpoints "
-                    "sharing these keys are counted and paged separately"
+                    "key-pool mutes and recent upstream statuses in logs. A route left with "
+                    "no key logs key_pool_empty_skip_breaker and refuses every request until "
+                    "it holds one again: add or re-enable a key in Admin → Routing → "
+                    "Providers, or, for a route pinned to one key, re-enable that key or set "
+                    "another on the route in Admin → Routing → Routes. Endpoints sharing "
+                    "these keys are counted and paged separately"
                 ),
             }
 
@@ -1498,8 +1443,11 @@ class StreamFailureRateRule:
     handler. A client disconnect and a ``TimeoutMiddleware`` deadline both
     surface as ``asyncio.CancelledError`` / ``GeneratorExit``; those derive from
     ``BaseException``, not ``Exception``, so they fall through to the
-    ``_finalize_cancelled`` handler that follows and log nothing here. Every
-    event this rule counts is a stream that failed on its own.
+    ``_finalize_cancelled`` handler that follows and log nothing here. Nor do
+    requests refused for their own fault: a 400, 413 or 422 (a routing refusal
+    of the request's media, an upstream's context-length 400)
+    is logged as ``stream_refused`` instead (#2107). Every event this rule
+    counts is a stream that failed on its own.
     """
 
     name = "stream_failure_rate"
@@ -1623,6 +1571,9 @@ class OutboundDeliveryRule:
     bounce, a suppressed recipient: the provider took the request), starts the
     close (``settle_sec``). Silence closes nothing: a gateway that stops trying
     to send has not recovered, so the alert stays open until a message goes out.
+
+    Failures are counted per process: with several backend workers, each one
+    needs ``consecutive_failures`` of its own.
     """
 
     name = "outbound_delivery"
@@ -1672,7 +1623,7 @@ class OutboundDeliveryRule:
                 failure=(
                     "the transport's settings: nothing goes out until they change"
                     if failure == "settings"
-                    else "the transport (unreachable, rate-limited or failing)"
+                    else "the transport keeps failing or refusing messages; see the reason"
                 ),
                 reason=streak.reason or "not given; the backend log says why",
                 impact=_DELIVERY_IMPACT.get(channel, "messages are not reaching users"),
@@ -1978,7 +1929,6 @@ class AlertEngine:
         # No concurrency-exhausted rule: a user exhausting their per-user quota
         # or concurrency limit is expected user-facing rate limiting (429), not a
         # service fault, so it must never page Slack.
-        self._rules.append(PendingPrefixCacheLeakRule(self._config.rules.prefix_cache_pending_leak))
         self._rules.append(TrackedTaskFailureRateRule(self._config.rules.tracked_task_failure_rate))
         # The tracked-task rule cannot see a dropped row: no write was attempted.
         # This reads the queue's own loss warning. See RequestLogQueueSaturationRule.

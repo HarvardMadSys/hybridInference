@@ -1,17 +1,18 @@
-"""A nimbus model on /v1/messages: the admission process beside its engine first, the cloud once it declines.
+"""A Nimbus model on /v1/messages offloads a request once on a lease decline.
 
-This surface picks its own adapter, so it asks the model's nimbus router where
-(``NimbusRouter.surface_plan``) and tells the process what the router would. A
-request the process declines reached no engine, so it is served once more by the
-cloud, which writes the only log row, with the process's own reason.
+The Messages surface picks its own adapter using NimbusRouter.surface_plan.
+A decline reaches no local engine, so the cloud serves the request and writes
+the only log row, including Nimbus's reason for declining.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 MODEL = "qwen-local"
-PROCESS_URL = "http://localhost:18000/v1"
+ENGINE_URL = "http://localhost:18000/v1"
 PRICING = {"prompt": "0.6", "completion": "2.2", "image": "0", "request": "0"}
 CLOUD_TTFT = {"fixed_ms": 400, "per_input_token_ms": 0.1}
 TOOL = {"name": "read", "description": "Read a file", "input_schema": {"type": "object"}}
@@ -86,7 +87,7 @@ class _Route(BaseAdapter):
     def reached(self) -> int:
         return len(self.told)
 
-    def _asked(self) -> None:
+    async def _asked(self) -> None:
         self.told.append(req_ctx.get().get(req_ctx.UPSTREAM_ADMISSION))
         if self.answer_with is not None:
             raise self.answer_with
@@ -98,7 +99,7 @@ class _Route(BaseAdapter):
         raise NotImplementedError
 
     async def messages(self, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        self._asked()
+        await self._asked()
         return {
             "id": "msg_test",
             "type": "message",
@@ -112,7 +113,7 @@ class _Route(BaseAdapter):
     async def stream_messages(
         self, body: dict[str, Any], **_kwargs: Any
     ) -> AsyncGenerator[bytes, None]:
-        self._asked()
+        await self._asked()
         yield _event(
             "message_start",
             {
@@ -138,7 +139,13 @@ class _Route(BaseAdapter):
 @pytest.fixture
 def process() -> _Route:
     return _Route(
-        "engine", PROCESS_URL, f"{MODEL}:local-18000", admission="nimbus", supports_tools=True
+        "engine",
+        ENGINE_URL,
+        f"{MODEL}:local-18000",
+        admission="nimbus",
+        deployment_type="self_hosted",
+        admission_lease_socket="/run/nimbus/test.sock",
+        supports_tools=True,
     )
 
 
@@ -208,25 +215,10 @@ async def _post(client, *, stream: bool, **overrides: Any) -> tuple[int, str]:
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
-async def test_the_process_takes_the_request_before_a_cloud_route_listed_first(
-    anthropic_test_client, nimbus, process, cloud, logged, stream
-):
-    status, text = await _post(anthropic_test_client, stream=stream)
-
-    assert (status, text) == (200, "engine")
-    assert (process.reached, cloud.reached) == (1, 0)
-    [terms] = process.told
-    assert isinstance(terms, AdmissionTerms)
-    # The cloud's fixed 400 ms and a little for a short prompt's tokens.
-    assert 400.0 <= terms.remote_ttft_ms < 410.0
-    assert terms.request_id
-    assert [row["metadata"].get("offload") for row in logged] == [None]
-
-
-@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_declined_request_is_served_once_more_by_the_cloud(
     anthropic_test_client, nimbus, process, cloud, logged, stream, caplog
 ):
+    assert nimbus.cloud_routewise_router is None
     process.answer_with = EngineDeclined("declined_at_cutoff", ttft_left_ms=300.0)
 
     with caplog.at_level(logging.INFO, logger="serving.servers.routers.anthropic_messages"):
@@ -239,6 +231,7 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
     assert [(row["provider"], row["metadata"].get("offload")) for row in logged] == [
         ("cloud", "declined_at_cutoff")
     ]
+    assert logged[0]["metadata"]["nimbus"] == {"destination": "remote"}
     assert cloud.told == [None]
     # The line, as each formatter writes it, says which router and surface sent it.
     (record,) = [r for r in caplog.records if r.getMessage() == "route_offload"]
@@ -255,6 +248,50 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_decline_keeps_original_nimbus_owner_during_strategy_change(
+    anthropic_test_client,
+    anthropic_app_services,
+    nimbus,
+    process,
+    cloud,
+    logged,
+    stream,
+    monkeypatch,
+):
+    registry = anthropic_app_services.model_router_registry
+    planning = Mock(wraps=nimbus.surface_plan)
+    monkeypatch.setattr(nimbus, "surface_plan", planning)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    asked = process._asked
+
+    async def decline_after_switch():
+        await asked()
+        waiting.set()
+        await release.wait()
+        raise EngineDeclined("declined_at_cutoff")
+
+    monkeypatch.setattr(process, "_asked", decline_after_switch)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        request = tasks.create_task(_post(anthropic_test_client, stream=stream))
+        await waiting.wait()
+        registry.commit_router_strategy_change(
+            registry.prepare_router_strategy_change(MODEL, "fixed")
+        )
+        assert isinstance(registry.get_router(MODEL), FixedRouter)
+        release.set()
+
+    assert request.result() == (200, "cloud")
+    assert (process.reached, cloud.reached) == (1, 1)
+    # The table lists cloud first, so even a fresh Fixed lookup could pick it.
+    # Both passes must plan with the same Nimbus owner and request id.
+    assert [call.kwargs["request_id"] for call in planning.call_args_list] == [
+        logged[0]["request_id"],
+        logged[0]["request_id"],
+    ]
+    assert [row["metadata"]["offload"] for row in logged] == ["declined_at_cutoff"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_call_the_request_forces_never_reaches_the_process(
     anthropic_test_client, nimbus, process, cloud, logged, stream
 ):
@@ -265,23 +302,37 @@ async def test_a_call_the_request_forces_never_reaches_the_process(
     assert (status, text) == (200, "cloud")
     assert (process.reached, cloud.reached) == (0, 1)
     assert [row["metadata"].get("offload") for row in logged] == ["unsupported_local"]
+    assert logged[0]["metadata"]["nimbus"] == {"destination": "remote"}
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_tools_the_model_may_choose_to_call_go_to_the_process(
-    anthropic_test_client, nimbus, process, cloud
+    anthropic_test_client, nimbus, process, cloud, logged, stream
 ):
     status, text = await _post(
-        anthropic_test_client, stream=False, tools=[TOOL], tool_choice={"type": "auto"}
+        anthropic_test_client, stream=stream, tools=[TOOL], tool_choice={"type": "auto"}
     )
 
     assert (status, text) == (200, "engine")
     assert (process.reached, cloud.reached) == (1, 0)
+    assert [row["metadata"]["nimbus"] for row in logged] == [{"destination": "local"}]
+
+
+async def test_a_trusted_probe_is_not_counted_as_a_nimbus_decision(
+    anthropic_test_client, nimbus, logged
+):
+    resp = await anthropic_test_client.post(
+        "/v1/messages", json=_body(), headers={**_auth(), "x-probe": "synthetic"}
+    )
+    assert resp.status_code == 200
+    assert len(logged) == 1
+    assert "nimbus" not in logged[0]["metadata"]
 
 
 async def test_a_request_with_an_image_goes_to_a_cloud_route_that_reads_one(
     anthropic_test_client, nimbus, process, cloud, logged
 ):
-    # The process serves text only, so the request goes straight to the cloud
+    # The leased engine serves text only, so the request goes straight to the cloud
     # route that reads images, as one no local route can take.
     cloud.config.input_modalities = ["text", "image"]
     image = {
@@ -324,7 +375,13 @@ async def test_a_decline_nothing_carries_to_the_cloud_is_answered_overloaded(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_declined_request_with_no_usable_cloud_route_is_answered_503(
-    anthropic_test_client, anthropic_app_services, anthropic_compat_router, process, cloud, stream
+    anthropic_test_client,
+    anthropic_app_services,
+    anthropic_compat_router,
+    process,
+    cloud,
+    logged,
+    stream,
 ):
     # Over cloud_max_input_tokens: the process is told inf, and when it still
     # declines at its latest local start, the second pass has no cloud route and
@@ -358,6 +415,8 @@ async def test_a_declined_request_with_no_usable_cloud_route_is_answered_503(
         assert status == 503
         assert "overloaded_error" in body
     assert (process.reached, cloud.reached) == (1, 0)
+    assert len(logged) == 1
+    assert "nimbus" not in logged[0]["metadata"]
     [terms] = process.told
     assert isinstance(terms, AdmissionTerms)
     assert math.isinf(terms.remote_ttft_ms)

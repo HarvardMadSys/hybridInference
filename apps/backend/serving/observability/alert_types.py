@@ -215,15 +215,6 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         key_pattern="request_log_queue_saturation",
     ),
     AlertType(
-        id="prefix_cache_pending_leak",
-        label="RouteWise pending prefix-cache entries leaking",
-        description=(
-            "Pending RouteWise prefix-cache entries are being evicted before they are consumed."
-        ),
-        group="Platform",
-        key_pattern="prefix_cache_pending_leak",
-    ),
-    AlertType(
         id="outbound_delivery",
         label="Outbound email or SMS is not being delivered",
         description=(
@@ -338,14 +329,16 @@ def get_alert_type(type_id: str) -> AlertType | None:
 
 #: The administrator-activity monitor's own types
 #: (``serving.admin.admin_activity_monitor``). They watch what an administrator
-#: credential does, so that credential alone must not quiet them: muting one
-#: asks the signed-in administrator to confirm, for a bounded time, and only
-#: holds its findings back; the monitor reports them once the mute ends.
+#: credential does, so that credential alone must not quiet them: the global
+#: snooze does not hold them (``alert_slack`` sends them through it), and
+#: muting one asks the signed-in administrator to confirm, for a bounded time,
+#: and only holds its findings back; the monitor reports them once the mute ends.
 ADMIN_ACTIVITY_ALERT_TYPES: frozenset[str] = frozenset(
     {"admin_new_address", "admin_dangerous_action"}
 )
 
-#: The longest mute those types take, in seconds: well inside the monitor's
-#: catch-up window (``MAX_CATCH_UP``, a week), so what a mute held back is still
-#: reported when it ends.
+#: The longest mute those types take, in seconds, also when a configuration
+#: restore writes it: well inside what one of the monitor's cards lists one by
+#: one (``MAX_ITEMIZED``, a week), so what a mute held back is listed when it
+#: ends.
 ADMIN_ACTIVITY_MAX_MUTE_SECONDS = 24 * 60 * 60

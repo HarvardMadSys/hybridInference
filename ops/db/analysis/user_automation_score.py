@@ -27,52 +27,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import asyncpg
-import dotenv
 
 # The scoring methodology lives in the serving package so the CLI and the admin
-# dashboard share one implementation. Make ``apps/backend`` importable when this
-# script is run directly (python ops/db/analysis/user_automation_score.py).
-_BACKEND = Path(__file__).resolve().parents[3] / "apps" / "backend"
-if str(_BACKEND) not in sys.path:
-    sys.path.insert(0, str(_BACKEND))
+# dashboard share one implementation. Make ``apps/backend`` and the repo root
+# importable when this script is run directly (python ops/db/analysis/user_automation_score.py).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_BACKEND = _REPO_ROOT / "apps" / "backend"
+for _path in (_REPO_ROOT, _BACKEND):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+from ops.db._common import build_dsn as _dsn, load_env as _load_env
 from serving.analytics.automation_score import (
     MIN_REQUESTS,
     SIGNAL_WEIGHTS,
     score_users_from_logs,
 )
-
-
-def _load_env(env_path: str | None = None) -> None:
-    candidates = [
-        env_path,
-        os.environ.get("ENV_FILE"),
-        "/srv/hybridInference/.env",
-        str(Path(__file__).resolve().parents[3] / ".env"),
-    ]
-    for p in candidates:
-        if p and Path(p).is_file():
-            dotenv.load_dotenv(p, override=False)
-            return
-
-
-def _dsn() -> str:
-    user = os.environ.get("DB_USER")
-    if not user:
-        raise SystemExit(
-            "ERROR: DB_USER is not set. Load the .env file or set the environment variable."
-        )
-    return (
-        f"postgresql://{user}:{os.environ.get('DB_PASSWORD', '')}"
-        f"@{os.environ.get('DB_HOST', 'localhost')}:{os.environ.get('DB_PORT', '5432')}"
-        f"/{os.environ.get('DB_NAME', 'hybridinference')}"
-    )
 
 
 async def _gather(

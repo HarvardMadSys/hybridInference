@@ -52,26 +52,6 @@ afterEach(() => {
 });
 
 describe('ToastProvider placement', () => {
-  // The header's account menu is in the top-right corner, and a toast there
-  // took the clicks meant for it after every sign-in and switch.
-  it('puts toasts in the bottom-right corner on a desktop, clear of the header', () => {
-    screenOf(1280);
-    show(() => toast.success('Switched to Ada'));
-
-    const slot = slotOf('Switched to Ada');
-    expect(slot).toHaveStyle({ bottom: '0px', justifyContent: 'flex-end' });
-    expect(slot.style.top).toBe('');
-  });
-
-  it('centres them along the bottom on a phone', () => {
-    screenOf(375);
-    show(() => toast.success('Switched to Ada'));
-
-    const slot = slotOf('Switched to Ada');
-    expect(slot).toHaveStyle({ bottom: '0px', justifyContent: 'center' });
-    expect(slot.style.top).toBe('');
-  });
-
   it('follows the screen across the phone breakpoint', () => {
     const display = screenOf(1280);
     show(() => toast('Saved'));

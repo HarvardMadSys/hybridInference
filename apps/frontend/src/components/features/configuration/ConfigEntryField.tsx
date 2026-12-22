@@ -6,9 +6,11 @@ import { FIELD_INVALID, TEXT_FIELD } from '@/components/features/admin/adminStyl
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { Switch } from '@/components/ui/Switch';
 import type { ConfigEntry } from '@/lib/api/config';
+import { relTime } from '@/lib/utils/formatTime';
 
 import {
   canMarkSecret,
+  catalogWithheld,
   currentInput,
   draftError,
   hasStoredValue,
@@ -38,10 +40,10 @@ const BADGE_TONES: Record<BadgeTone, string> = {
 /**
  * Whether a saved change waits for a restart in the process that answered. A
  * key a live group owns is declared restart-required, and is until the group
- * is active; `apply_mode` says which applies now. An older backend omits it.
+ * is active; `apply_mode` says which applies now.
  */
 function appliesAfterRestart(entry: ConfigEntry): boolean {
-  return entry.apply_mode ? entry.apply_mode === 'restart' : entry.restart_required;
+  return entry.apply_mode === 'restart';
 }
 
 function configBadges(entry: ConfigEntry): Array<{ label: string; tone: BadgeTone }> {
@@ -65,20 +67,7 @@ function configBadges(entry: ConfigEntry): Array<{ label: string; tone: BadgeTon
 }
 
 function relativeTime(iso: string): string {
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return '';
-  const minutes = Math.floor((Date.now() - then) / 60_000);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d ago`;
-  return new Date(iso).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
+  return relTime(iso, { emptyLabel: '', invalidLabel: '', includeYear: true });
 }
 
 const INPUT_CLASS = TEXT_FIELD;
@@ -116,6 +105,8 @@ export function ConfigEntryField({
   resetPending = false,
   markSecretPending = false,
   disabled = false,
+  defaultRouter,
+  linkToRoutes = false,
 }: {
   entry: ConfigEntry;
   label?: string;
@@ -145,6 +136,13 @@ export function ConfigEntryField({
   /** "Mark as secret" is staged: the save marks it. */
   markSecretPending?: boolean;
   disabled?: boolean;
+  /** Resolved gateway `default_router` from `ROUTING_POLICY` (used by `ModelCatalogEditor`). */
+  defaultRouter?: string;
+  /**
+   * Link each catalog model to its routes on Routing → Routes (used by
+   * `ModelCatalogEditor`). Omitted in the setup wizard, which a link would leave.
+   */
+  linkToRoutes?: boolean;
 }) {
   const baseId = useId();
   const controlId = `${baseId}-control`;
@@ -163,7 +161,12 @@ export function ConfigEntryField({
       .join(' ') || undefined;
   // Also for a stored value the backend refused: that entry reports what
   // applies in its place, and the row is still there to remove.
-  const canReset = Boolean(onReset) && hasStoredValue(entry) && !entry.immutable && !locked;
+  const canReset =
+    Boolean(onReset) &&
+    hasStoredValue(entry) &&
+    !entry.immutable &&
+    !locked &&
+    (!catalogWithheld(entry) || draft !== undefined || resetPending);
   const offerMarkSecret = !resetPending && Boolean(onMarkSecret) && canMarkSecret(entry);
   // A JSON document edited as fields, or as JSON (see the text editor below).
   const documentEditor =
@@ -207,13 +210,13 @@ export function ConfigEntryField({
         onChange={onChange}
       />
     );
-  } else if (entry.type !== 'bool' && (entry.choices?.length ?? 0) > 1) {
+  } else if (entry.type !== 'bool' && entry.choices.length > 1) {
     // A choice, such as the email transport: its accepted values, and nothing to
     // mistype. The value is matched as the backend matches it, ignoring case
     // unless the setting is case-sensitive: a stored `info` is LOG_LEVEL's INFO.
     // A value that is none of them still shows, but cannot be chosen again.
     const value = String(currentInput(entry, draft));
-    const choices = entry.choices ?? [];
+    const choices = entry.choices;
     const shown = matchingChoice(entry, value) ?? value;
     const options: SelectOption[] = choices.map((choice) => ({ value: choice, label: choice }));
     if (shown && !choices.includes(shown)) {
@@ -272,24 +275,37 @@ export function ConfigEntryField({
     // So do the routing policy and the site configuration: one card, each
     // value under a readable name, and the site's features as switches.
     const Editor =
-      entry.key === 'MODEL_CATALOG'
-        ? ModelCatalogEditor
-        : entry.key === 'ROUTING_POLICY'
-          ? RoutingPolicyEditor
-          : entry.key === 'SITE_CONFIGURATION'
-            ? SiteConfigurationEditor
-            : DocumentEditor;
+      entry.key === 'ROUTING_POLICY'
+        ? RoutingPolicyEditor
+        : entry.key === 'SITE_CONFIGURATION'
+          ? SiteConfigurationEditor
+          : DocumentEditor;
     control = entry.document ? (
-      <Editor
-        entry={entry}
-        draft={draft}
-        onChange={onChange}
-        json={text}
-        labelId={labelId}
-        describedBy={describedBy}
-        serverError={serverError}
-        disabled={disabled}
-      />
+      entry.key === 'MODEL_CATALOG' ? (
+        <ModelCatalogEditor
+          entry={entry}
+          draft={draft}
+          onChange={onChange}
+          json={text}
+          labelId={labelId}
+          describedBy={describedBy}
+          serverError={serverError}
+          disabled={disabled}
+          defaultRouter={defaultRouter}
+          linkToRoutes={linkToRoutes}
+        />
+      ) : (
+        <Editor
+          entry={entry}
+          draft={draft}
+          onChange={onChange}
+          json={text}
+          labelId={labelId}
+          describedBy={describedBy}
+          serverError={serverError}
+          disabled={disabled}
+        />
+      )
     ) : (
       text
     );
@@ -441,7 +457,7 @@ export function ConfigEntryField({
               The environment also sets this variable; the database value wins. Remove it from .env.
             </p>
           ) : null}
-          {entry.invalid ? (
+          {entry.invalid && (entry.key !== 'MODEL_CATALOG' || catalogWithheld(entry)) ? (
             <p className="text-red-600">The stored value could not be applied: {entry.invalid}</p>
           ) : null}
           {entry.updated_at && !compact ? (

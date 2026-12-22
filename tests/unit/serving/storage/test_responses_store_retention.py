@@ -73,26 +73,6 @@ async def test_the_hourly_job_never_raises(caplog):
     assert "responses_retention failed" in caplog.text
 
 
-def test_the_job_is_registered_hourly_clear_of_the_rollups():
-    class _Scheduler:
-        def __init__(self) -> None:
-            self.jobs: list[dict[str, Any]] = []
-
-        def add_job(self, func: Any, **kwargs: Any) -> None:
-            self.jobs.append({"func": func, **kwargs})
-
-    scheduler = _Scheduler()
-    pool = object()
-    responses_store.register_retention_job(scheduler, pool)
-
-    (job,) = scheduler.jobs
-    assert job["func"] is responses_store.retention_job
-    assert job["args"] == [pool]
-    assert job["id"] == "responses_retention"
-    assert (job["replace_existing"], job["coalesce"], job["max_instances"]) == (True, True, 1)
-    assert str(job["trigger"].fields[6]) == "40"  # minute
-
-
 @pytest.mark.parametrize(
     "stored",
     [

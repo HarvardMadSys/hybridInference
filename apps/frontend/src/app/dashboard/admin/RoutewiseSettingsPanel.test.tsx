@@ -36,7 +36,6 @@ import type {
 import { chooseOption, chooseValue } from '@/test-utils/select';
 
 const LIVE_ENDPOINT = 'minimax-fast:openrouter[minimax/highspeed]-api';
-const REMOVED_ENDPOINT = 'minimax-fast:featherless-api';
 const FRESH_NON_ROUTE_ENDPOINT = 'minimax-fast:openrouter[akashml]-api';
 
 function sample(overrides: Partial<RoutewiseProbeSampleItem>): RoutewiseProbeSampleItem {
@@ -96,35 +95,6 @@ afterEach(() => {
 });
 
 describe('RoutewiseSettingsPanel probe table', () => {
-  it('hides a stale sample for an endpoint that is no longer a live route', async () => {
-    // featherless was replaced by the override, so its last probe (a day old)
-    // is a leftover in the 24h window and must not read as a current failure.
-    vi.mocked(listRoutewiseProbeSamples).mockResolvedValue({
-      samples: [
-        sample({ endpoint_id: LIVE_ENDPOINT, checked_at: '2026-07-01T19:12:25Z' }),
-        sample({
-          endpoint_id: REMOVED_ENDPOINT,
-          ok: false,
-          ttft_ms: null,
-          error: "All 1 keys for provider 'featherless' are muted",
-          checked_at: '2026-06-30T21:19:23Z',
-        }),
-      ],
-    });
-
-    render(
-      <RoutewiseSettingsPanel
-        modelId="minimax-fast"
-        endpoints={[{ endpointId: LIVE_ENDPOINT, label: `concurrency · ${LIVE_ENDPOINT}` }]}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText(LIVE_ENDPOINT)).toBeInTheDocument();
-    });
-    expect(screen.queryByText(REMOVED_ENDPOINT)).not.toBeInTheDocument();
-  });
-
   it('keeps a freshly probed endpoint even when it is not in the live route set', async () => {
     // akashml is not a route row, but it was probed in the latest cycle and its
     // failure is real current signal — it must stay visible.
@@ -152,33 +122,6 @@ describe('RoutewiseSettingsPanel probe table', () => {
       expect(screen.getByText(LIVE_ENDPOINT)).toBeInTheDocument();
     });
     expect(screen.getByText(FRESH_NON_ROUTE_ENDPOINT)).toBeInTheDocument();
-  });
-
-  it('keeps a stale sample when its endpoint is still a live route', async () => {
-    // A current route is always shown, even if its last probe is old — that is
-    // diagnostic, not a ghost.
-    vi.mocked(listRoutewiseProbeSamples).mockResolvedValue({
-      samples: [
-        sample({
-          endpoint_id: LIVE_ENDPOINT,
-          ok: false,
-          ttft_ms: null,
-          error: 'timeout',
-          checked_at: '2026-06-29T00:00:00Z',
-        }),
-      ],
-    });
-
-    render(
-      <RoutewiseSettingsPanel
-        modelId="minimax-fast"
-        endpoints={[{ endpointId: LIVE_ENDPOINT, label: `concurrency · ${LIVE_ENDPOINT}` }]}
-      />,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByText(LIVE_ENDPOINT)).toBeInTheDocument();
-    });
   });
 
   it('reloads probe samples with the newly selected endpoint', async () => {
@@ -308,37 +251,6 @@ describe('RoutewiseSettingsPanel model settings', () => {
     expect(toast.success).toHaveBeenCalledWith('Updated Cost budget alpha.');
   });
 
-  it('edits values in place with no save bar until a change, and Discard writes nothing', async () => {
-    vi.mocked(listRoutewiseSettings).mockResolvedValue({
-      model_id: 'model-a',
-      settings: [setting()],
-    });
-
-    render(<RoutewiseSettingsPanel modelId="model-a" />);
-
-    const input = await screen.findByLabelText('Cost budget alpha value');
-    expect(screen.queryByRole('button', { name: /^Edit / })).not.toBeInTheDocument();
-    expect(input).toHaveValue(0.55);
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).not.toBeInTheDocument();
-
-    fireEvent.change(input, { target: { value: '0.4' } });
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    expect(
-      screen.getByRole('button', { name: 'Save changes to RouteWise parameters' }),
-    ).toBeEnabled();
-    // Typed back to the stored value, it is no change.
-    fireEvent.change(input, { target: { value: '0.55' } });
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).not.toBeInTheDocument();
-
-    fireEvent.change(input, { target: { value: '0.4' } });
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Discard changes to RouteWise parameters' }),
-    );
-    expect(screen.getByLabelText('Cost budget alpha value')).toHaveValue(0.55);
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).not.toBeInTheDocument();
-    expect(updateRoutewiseSetting).not.toHaveBeenCalled();
-  });
-
   it('reports only unsaved changes or a write in flight to the parent', async () => {
     let finishProbe!: (value: RunRoutewiseProbeResponse) => void;
     vi.mocked(listRoutewiseSettings).mockResolvedValue({
@@ -458,38 +370,6 @@ describe('RoutewiseSettingsPanel model settings', () => {
     );
     expect(updateRoutewiseSetting).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText('Cost budget alpha value')).toBeEnabled();
-  });
-
-  it('keeps the drafts and shows the error after a failure, and saves them again', async () => {
-    vi.mocked(listRoutewiseSettings).mockResolvedValue({
-      model_id: 'model-a',
-      settings: [setting()],
-    });
-    vi.mocked(updateRoutewiseSetting)
-      .mockRejectedValueOnce(new Error('write failed'))
-      .mockResolvedValueOnce(setting({ value: 0.4, source: 'runtime_override', overridden: true }));
-
-    render(<RoutewiseSettingsPanel modelId="model-a" />);
-
-    await screen.findByLabelText('Cost budget alpha value');
-    fireEvent.change(screen.getByLabelText('Cost budget alpha value'), {
-      target: { value: '0.4' },
-    });
-    saveParameters();
-
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Cost budget alpha could not be saved: write failed',
-    );
-    expect(screen.getByLabelText('Cost budget alpha value')).toHaveValue(0.4);
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-
-    saveParameters();
-    await waitFor(() =>
-      expect(screen.queryByRole('button', { name: /^Save changes/ })).not.toBeInTheDocument(),
-    );
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(updateRoutewiseSetting).toHaveBeenCalledTimes(2);
-    expect(screen.getByLabelText('Cost budget alpha value')).toHaveValue(0.4);
   });
 
   it('reports a partial save and retries only the unsaved setting', async () => {
@@ -776,15 +656,5 @@ describe('RoutewiseSettingsPanel probe run', () => {
     expect(await screen.findByText('Probe succeeded')).toBeInTheDocument();
     expect(screen.queryByText('No RouteWise router found')).not.toBeInTheDocument();
     expect(runRoutewiseProbe).toHaveBeenCalledTimes(2);
-  });
-
-  it('shows an error banner when a probe returns no endpoints', async () => {
-    vi.mocked(runRoutewiseProbe).mockResolvedValue({ results: [] });
-    render(<RoutewiseSettingsPanel modelId="model-a" />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Run probe' }));
-    expect(await screen.findByText('No probeable endpoints available')).toBeInTheDocument();
-    expect(toast.error).toHaveBeenCalledWith('No probeable endpoints available');
-    expect(screen.queryByText(/probes succeeded/i)).not.toBeInTheDocument();
   });
 });

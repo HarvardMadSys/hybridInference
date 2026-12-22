@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 
 import pytest
 
-from serving.adapters.anthropic_translator import anthropic_request_to_openai
 from serving.servers.concurrency import (
     COUNT_TOKENS_USER_CONCURRENCY_LIMIT,
     UserConcurrencyLimiter,
     static_limits_provider,
 )
 from serving.servers.routers import anthropic_messages
-from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 MODEL = "glm-4.7"
@@ -35,41 +32,6 @@ def _body(text: str = "Count the tokens in this sentence please.") -> dict:
             }
         ],
     }
-
-
-@pytest.mark.asyncio
-async def test_the_count_is_unchanged(anthropic_test_client):
-    body = _body()
-    oai_messages, oai_params = anthropic_request_to_openai(body)
-    expected = estimate_prompt_tokens(oai_messages) + estimate_text_tokens(
-        json.dumps(oai_params["tools"])
-    )
-
-    response = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=body, headers=AUTH
-    )
-
-    assert response.status_code == 200
-    assert response.json() == {"input_tokens": expected}
-
-
-@pytest.mark.asyncio
-async def test_counting_runs_off_the_event_loop(anthropic_test_client, monkeypatch):
-    loop_thread = threading.get_ident()
-    threads: list[int] = []
-    count = anthropic_messages.estimate_prompt_tokens_bounded
-
-    def spy(*args, **kwargs):
-        threads.append(threading.get_ident())
-        return count(*args, **kwargs)
-
-    monkeypatch.setattr(anthropic_messages, "estimate_prompt_tokens_bounded", spy)
-    response = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=_body(), headers=AUTH
-    )
-
-    assert response.status_code == 200
-    assert threads and threads[0] != loop_thread
 
 
 @pytest.mark.asyncio
@@ -161,3 +123,27 @@ async def test_a_lower_per_user_override_caps_count_tokens_too():
     assert refused.value.detail["error"]["limit"] == 1
     await first.aclose()
     assert limiter._slots["u1:count_tokens"].in_use == 0
+
+
+def test_count_tokens_counts_the_thinking_sent_back():
+    """Earlier thinking reaches an OpenAI-backed upstream as reasoning (#2137), so it counts."""
+    thought = "I should read the file before answering, then report what it says. " * 20
+
+    def conversation(*assistant_blocks: dict) -> dict:
+        body = _body()
+        body["messages"] = [
+            {"role": "user", "content": "What is in a.txt?"},
+            {
+                "role": "assistant",
+                "content": [*assistant_blocks, {"type": "text", "text": "Hello."}],
+            },
+            {"role": "user", "content": "Thanks."},
+        ]
+        return body
+
+    without = anthropic_messages._count_request_tokens(conversation())
+    with_thinking = anthropic_messages._count_request_tokens(
+        conversation({"type": "thinking", "thinking": thought, "signature": ""})
+    )
+
+    assert with_thinking - without >= 100

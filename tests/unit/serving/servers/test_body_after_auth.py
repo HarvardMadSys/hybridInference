@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
 from serving.servers.request_body import json_body_after, validated_json_body
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 MiB = 1024 * 1024
 
@@ -162,6 +163,39 @@ async def test_a_decoded_body_is_not_decoded_again() -> None:
     assert decodes == 1
 
 
+@pytest.mark.asyncio
+async def test_the_helper_refuses_a_body_of_too_many_values_before_decoding_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """413 in the request body limit's own shape: the decoder never builds the values."""
+    decoded = record_decodes(monkeypatch)
+    response = await _post(
+        _pair(),
+        "/deferred",
+        content=with_too_many_values({"name": "x"}),
+        headers={"authorization": "Bearer ok", "content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    error = response.json()["detail"]["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert error["message"].startswith("Request body holds too many JSON values")
+    assert decoded == []
+
+
+@pytest.mark.asyncio
+async def test_the_helper_still_reads_a_long_text_full_of_commas() -> None:
+    """The values counted include a string's commas; a pasted table stays under the bound."""
+    table = "1,2,3,4\n" * (128 * 1024)  # 1 MiB of CSV, three commas a row
+    response = await _post(
+        _pair(),
+        "/deferred",
+        json={"name": table, "count": 3},
+        headers={"authorization": "Bearer ok"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"name": table, "count": 3}
+
+
 # --- the routes ----------------------------------------------------------------
 
 
@@ -252,6 +286,24 @@ async def test_embeddings_still_serves_a_valid_body_and_its_session() -> None:
     assert logged[0]["prompt"] == "hello"
     # The undeclared field is still read from the body as sent.
     assert logged[0]["metadata"]["session_id"] == "s-1"
+
+
+@pytest.mark.asyncio
+async def test_embeddings_refuses_a_body_of_too_many_values_before_decoding_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, logged = _embeddings_app()
+    decoded = record_decodes(monkeypatch)
+    response = await _post(
+        app,
+        "/v1/embeddings",
+        content=with_too_many_values({"model": "emb", "input": "hello"}),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"]["error"]["type"] == "request_too_large"
+    assert decoded == []
+    assert logged == []
 
 
 @pytest.mark.asyncio

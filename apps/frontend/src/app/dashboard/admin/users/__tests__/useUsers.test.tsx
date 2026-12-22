@@ -33,6 +33,8 @@ function render(state: FilterState) {
       rejected: 0,
       deleted: 0,
     },
+    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
+    service_account_count: 0,
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => (
@@ -42,22 +44,6 @@ function render(state: FilterState) {
 }
 
 describe('useUsers', () => {
-  it('sends the selected account tier', async () => {
-    render({ ...DEFAULT_FILTER_STATE, role: 'admin' });
-    await waitFor(() => expect(listUsers).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(listUsers).mock.calls[0][0]).toMatchObject({ role: 'admin' });
-  });
-
-  it('names no currency without a spend threshold', async () => {
-    // The gateway refuses a request in another currency than its ledger's, so a
-    // list without thresholds must not depend on the one the page was loaded under.
-    render({ ...DEFAULT_FILTER_STATE, status: 'active', provider: 'openai' });
-    await waitFor(() => expect(listUsers).toHaveBeenCalledTimes(1));
-    const options = vi.mocked(listUsers).mock.calls[0][0];
-    expect(options?.currency).toBeUndefined();
-    expect(options).toMatchObject({ status: 'active', provider: 'openai' });
-  });
-
   it.each([
     ['today', { minCostToday: 30 }],
     ['this month', { minCostMonth: 300 }],

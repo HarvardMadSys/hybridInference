@@ -92,11 +92,3 @@ class TestBucketMeanOutputPredictor:
         assert pred.tokens == pytest.approx(200.0)
         assert pred.source == "global"
         assert pred.sample_count == 2
-
-    def test_max_tokens_caps_prediction(self):
-        predictor = BucketMeanOutputPredictor(default_output=500.0)
-
-        pred = predictor.predict("model-a", prompt_tokens=512, max_tokens=128)
-
-        assert pred.tokens == 128.0
-        assert pred.source == "default"

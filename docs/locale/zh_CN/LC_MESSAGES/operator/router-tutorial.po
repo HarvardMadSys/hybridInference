@@ -1,0 +1,525 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 16:37+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/router-tutorial.md:1
+msgid "Quickstart"
+msgstr "快速开始"
+
+#: ../operator/router-tutorial.md:3
+msgid ""
+"Take a fresh clone to a working gateway on your own machine in three "
+"stages:"
+msgstr "分三个阶段，把一个全新的克隆变成在你自己机器上运行的网关："
+
+#: ../operator/router-tutorial.md:5
+msgid "Prove the routing chain with a deterministic fake provider."
+msgstr "用一个行为确定的假 provider 验证路由链路。"
+
+#: ../operator/router-tutorial.md:6
+msgid ""
+"Add the Web and Admin Consoles, Postgres, accounts, API keys and request "
+"history to the same running Compose project."
+msgstr "在同一个运行中的 Compose 项目里加入 Web 控制台和管理控制台、Postgres、账号、API key 和请求记录。"
+
+#: ../operator/router-tutorial.md:8
+msgid "Replace the fake provider with a local vLLM, SGLang or Ollama server."
+msgstr "用本地的 vLLM、SGLang 或 Ollama 服务器替换假 provider。"
+
+#: ../operator/router-tutorial.md:10
+msgid ""
+"The first two stages need no provider account, `.env` file, GPU, SMTP "
+"service or paid API key, and CI runs them on every relevant change. To "
+"run from a source checkout against real models, see "
+"[Installation](installation.md)."
+msgstr ""
+"前两个阶段不需要 provider 账号、`.env` 文件、GPU、SMTP 服务或付费 API key，CI "
+"会在每次相关改动上运行它们。要从源码检出运行并接入真实模型，见[安装](installation.md)。"
+
+#: ../operator/router-tutorial.md:14
+msgid "What you need"
+msgstr "需要准备什么"
+
+#: ../operator/router-tutorial.md:16
+msgid ""
+"Docker Engine 24+ with Compose v2 (`docker compose version`) and a "
+"running daemon (`docker info` must succeed). On macOS, start Docker "
+"Desktop or Colima, and clone into a directory Docker may share with "
+"containers."
+msgstr ""
+"Docker Engine 24+ 和 Compose v2（`docker compose "
+"version`），并且守护进程在运行（`docker info` 必须成功）。在 macOS 上，先启动 Docker Desktop 或 "
+"Colima，并克隆到 Docker 可以共享给容器的目录中。"
+
+#: ../operator/router-tutorial.md:19
+msgid "Git, curl, GNU Make, and Python 3.11–3.13 (3.12 recommended)."
+msgstr "Git、curl、GNU Make 和 Python 3.11–3.13（推荐 3.12）。"
+
+#: ../operator/router-tutorial.md:20
+msgid "Several GB of free disk."
+msgstr "几 GB 的空闲磁盘空间。"
+
+#: ../operator/router-tutorial.md:21
+msgid ""
+"Free loopback ports `18080` (backend), `13001` (frontend) and `15432` "
+"(Postgres); Stage 1 uses only `18080`. To change them, see [Port already "
+"in use](#port-already-in-use)."
+msgstr ""
+"空闲的回环端口 `18080`（后端）、`13001`（前端）和 `15432`（Postgres）；阶段 1 只用 "
+"`18080`。要换端口，见[端口已被占用](#port-already-in-use)。"
+
+#: ../operator/router-tutorial.md:25
+msgid ""
+"Node.js isn't needed (the frontend builds in Docker), and a GPU only for "
+"a GPU-backed server in Stage 3."
+msgstr "不需要 Node.js（前端在 Docker 里构建）；只有在阶段 3 选用 GPU 推理服务器时才需要 GPU。"
+
+#: ../operator/router-tutorial.md:28
+msgid "Stage 1: prove the router works"
+msgstr "阶段 1：确认路由能正常工作"
+
+#: ../operator/router-tutorial.md:37
+msgid ""
+"This starts `example-provider`, a deterministic OpenAI-compatible "
+"upstream, and `backend`, the gateway, with no database, frontend or "
+"authentication. Check `/health`, `/site-config`, `/v1/models` and a "
+"routed completion:"
+msgstr ""
+"这会启动 `example-provider`（一个行为确定的 OpenAI 兼容上游）和 "
+"`backend`（即网关），没有数据库、前端或鉴权。检查 `/health`、`/site-config`、`/v1/models` "
+"和一次经过路由的补全："
+
+#: ../operator/router-tutorial.md:49
+msgid "Inspect the gateway yourself"
+msgstr "自己动手检查网关"
+
+#: ../operator/router-tutorial.md:59
+msgid ""
+"Administrators also see the route count and database state (see [Health "
+"checks](deployment.md#health-checks))."
+msgstr "管理员还能看到路由数量和数据库状态（见[健康检查](deployment.md#health-checks)）。"
+
+#: ../operator/router-tutorial.md:66
+msgid ""
+"This lists `example-chat`. With no database, the example seeds "
+"`MODEL_CATALOG` from `distributions/example/config/models.json`; a real "
+"deployment configures the catalog in Admin. To try a change, edit the "
+"model's `name` there, rerun `make up DISTRIBUTION=example` and list the "
+"models again. Restore the file before Stage 2."
+msgstr ""
+"这会列出 `example-chat`。没有数据库时，示例从 `distributions/example/config/models.json`"
+" 初始化 `MODEL_CATALOG`；真实部署在 Admin 中配置模型目录。想试试修改，就编辑那里模型的 `name`，重新运行 `make"
+" up DISTRIBUTION=example`，再列出模型。进入阶段 2 之前把文件恢复原样。"
+
+#: ../operator/router-tutorial.md:78
+msgid ""
+"The reply, `RUNNABLE_EXAMPLE_OK`, comes only from the fake provider, so "
+"it proves the gateway routed `example-chat` to the provider's own model "
+"name. With `\"stream\":true` it arrives as `chat.completion.chunk` events"
+" ending in `data: [DONE]`:"
+msgstr ""
+"回复 `RUNNABLE_EXAMPLE_OK` 只会来自假 provider，所以它证明网关把 `example-chat` 路由到了 "
+"provider 自己的模型名。加上 `\"stream\":true`，同样的回答会以 `chat.completion.chunk` "
+"事件到达，以 `data: [DONE]` 结束："
+
+#: ../operator/router-tutorial.md:89
+msgid ""
+"`curl -s localhost:18080/routing` lists each model's routes with provider"
+" label and weight ([upstream URLs](routing.md#api-endpoints) are for "
+"administrators)."
+msgstr ""
+"`curl -s localhost:18080/routing` 会列出每个模型的路由及其 provider 标签和权重（[上游 "
+"URL](routing.md#api-endpoints) 只向管理员显示）。"
+
+#: ../operator/router-tutorial.md:92
+msgid "Leave the stack running; Stage 2 builds on it."
+msgstr "让这套服务保持运行；阶段 2 会在它的基础上继续。"
+
+#: ../operator/router-tutorial.md:94
+msgid "Stage 2: continue into the Web and Admin Consoles"
+msgstr "阶段 2：接入 Web 控制台和管理控制台"
+
+#: ../operator/router-tutorial.md:100
+msgid ""
+"This adds Postgres, with a volume used only by the example, recreates the"
+" backend against it with authentication on, and starts the frontend. On "
+"its first start, the backend generates the secrets for sessions and API "
+"keys, stores the example's settings, and logs a setup code, repeated at "
+"every start until setup is done:"
+msgstr ""
+"这会加入 Postgres（使用只供示例使用的卷），在其上以开启鉴权的方式重建后端，并启动前端。后端第一次启动时会生成用于会话和 API key "
+"的密钥，保存示例的设置项，并在日志中输出设置码；设置完成之前，每次启动都会再次输出："
+
+#: ../operator/router-tutorial.md:110
+msgid "Open <http://localhost:13001/setup> (or your `FRONTEND_PORT`):"
+msgstr "打开 <http://localhost:13001/setup>（或你的 `FRONTEND_PORT`）："
+
+#: ../operator/router-tutorial.md:112
+msgid ""
+"Enter the code and create the administrator `admin` with a demo-only "
+"password: at least eight characters, with upper and lower case and a "
+"number. The account has no email and signs in by username. A real "
+"deployment should use a hard-to-guess name (see [The first admin "
+"account](deployment.md#the-first-admin-account))."
+msgstr ""
+"输入设置码，创建管理员 "
+"`admin`，密码只用于演示：至少八个字符，包含大写字母、小写字母和数字。这个账号没有邮箱，用用户名登录。真实部署应选一个不易猜到的名字（见[第一个管理员账号](deployment.md"
+"#the-first-admin-account)）。"
+
+#: ../operator/router-tutorial.md:117
+msgid ""
+"Select **Save and continue**, then **Finish**; the example needs none of "
+"those settings."
+msgstr "选择 **Save and continue**，然后选择 **Finish**；这些设置项示例一个都不需要。"
+
+#: ../operator/router-tutorial.md:119
+msgid "In **API Keys**, create a key and copy it (**Show key** shows it later)."
+msgstr "在 **API Keys** 中创建一个 key 并复制（之后可用 **Show key** 再次查看）。"
+
+#: ../operator/router-tutorial.md:120
+msgid ""
+"In **Chat**, send a message to `example-chat`. The reply is "
+"`RUNNABLE_EXAMPLE_OK`."
+msgstr "在 **Chat** 中向 `example-chat` 发送一条消息。回复是 `RUNNABLE_EXAMPLE_OK`。"
+
+#: ../operator/router-tutorial.md:123
+msgid ""
+"Others can sign up at <http://localhost:13001/signup>; email verification"
+" is off. To add providers, keys and models, use the **Providers** and "
+"**Routing** tabs (see [Runtime configuration from the admin "
+"console](configuration.md#runtime-configuration-from-the-admin-console))."
+msgstr ""
+"其他人可以在 <http://localhost:13001/signup> 注册；邮箱验证已关闭。要添加 provider、key "
+"和模型，请使用 **Providers** 和 **Routing** 标签页（见[在管理控制台中做运行时配置](configuration.md"
+"#runtime-configuration-from-the-admin-console)）。"
+
+#: ../operator/router-tutorial.md:128
+msgid ""
+"The frontend forwards `/v1`, `/auth`, `/user` and `/admin` on port "
+"`13001` to the backend (`apps/frontend/next.config.js`), so you can call "
+"the API there:"
+msgstr ""
+"前端把 `13001` 端口上的 `/v1`、`/auth`、`/user` 和 `/admin` "
+"转发给后端（`apps/frontend/next.config.js`），所以可以在这里调用 API："
+
+#: ../operator/router-tutorial.md:140
+msgid ""
+"The request then appears on the **Requests** page. The **pgAdmin** link "
+"works only if you deploy pgAdmin separately."
+msgstr "之后这个请求会出现在 **Requests** 页面上。**pgAdmin** 链接只有单独部署了 pgAdmin 才能使用。"
+
+#: ../operator/router-tutorial.md:143
+msgid "Run the full-stack check:"
+msgstr "运行全栈检查："
+
+#: ../operator/router-tutorial.md:154
+msgid ""
+"It signs in as `admin` (finishing setup if you skipped the browser "
+"steps), exercises the console, playground, Admin API and request history,"
+" checks that a non-admin gets `403`, and recreates the backend to confirm"
+" the account, session and key survive. It prints no secrets and keeps the"
+" database."
+msgstr ""
+"它以 `admin` 身份登录（如果你跳过了浏览器中的步骤，会顺带完成设置），测试控制台、playground、Admin API "
+"和请求记录，确认非管理员收到 `403`，并重建后端，确认账号、会话和 key 依然有效。它不打印任何密钥，也不清空数据库。"
+
+#: ../operator/router-tutorial.md:159
+msgid "Stage 3: replace the fake provider with local inference"
+msgstr "阶段 3：把假 provider 换成本地推理"
+
+#: ../operator/router-tutorial.md:161
+msgid ""
+"Start an OpenAI-compatible server (vLLM, SGLang, Ollama or similar) on "
+"the host, listening where the backend container can reach it, such as "
+"`0.0.0.0:8000`; a server bound only to `127.0.0.1` is unreachable. "
+"`0.0.0.0` can expose an unauthenticated model server to your LAN, so "
+"firewall the port or bind a private interface Docker can reach."
+msgstr ""
+"在宿主机上启动一个 OpenAI 兼容的服务器（vLLM、SGLang、Ollama 或类似服务），监听后端容器能访问到的地址，例如 "
+"`0.0.0.0:8000`；只绑定在 `127.0.0.1` 上的服务器访问不到。`0.0.0.0` "
+"可能把未鉴权的模型服务器暴露给局域网，所以请用防火墙限制该端口，或者绑定一个 Docker 能访问到的私有网卡。"
+
+#: ../operator/router-tutorial.md:167
+msgid "In the Admin Console, open **Settings**, then **Providers**, and set:"
+msgstr "在管理控制台中打开 **Settings**，再打开 **Providers**，设置："
+
+#: ../operator/router-tutorial.md
+msgid "Setting"
+msgstr "设置项"
+
+#: ../operator/router-tutorial.md
+msgid "Value"
+msgstr "取值"
+
+#: ../operator/router-tutorial.md
+msgid "`EXAMPLE_UPSTREAM_BASE_URL`"
+msgstr ""
+
+#: ../operator/router-tutorial.md
+msgid "`http://host.docker.internal:8000/v1`"
+msgstr ""
+
+#: ../operator/router-tutorial.md
+msgid "`EXAMPLE_UPSTREAM_API_KEY`"
+msgstr ""
+
+#: ../operator/router-tutorial.md
+msgid "`local-placeholder`"
+msgstr ""
+
+#: ../operator/router-tutorial.md
+msgid "`EXAMPLE_UPSTREAM_MODEL`"
+msgstr ""
+
+#: ../operator/router-tutorial.md
+msgid "the model name your server serves"
+msgstr "你的服务器提供的模型名"
+
+#: ../operator/router-tutorial.md:175
+msgid ""
+"Select **Save changes**, then **Restart backend** when **Restart "
+"pending** appears (or run `make demo DISTRIBUTION=example`). Clients "
+"still request `example-chat`; the **Routing** tab shows the new base URL."
+msgstr ""
+"选择 **Save changes**，出现 **Restart pending** 时选择 **Restart backend**（或运行 "
+"`make demo DISTRIBUTION=example`）。客户端仍然请求 `example-chat`；**Routing** "
+"标签页会显示新的 base URL。"
+
+#: ../operator/router-tutorial.md:179
+msgid ""
+"Exporting `EXAMPLE_UPSTREAM_*` in your shell now changes nothing, since "
+"stored settings win (Settings marks them **Environment ignored**). To "
+"return to the fake provider, **Reset** the three settings and restart."
+msgstr ""
+"现在在 shell 中导出 `EXAMPLE_UPSTREAM_*` 不会有任何作用，因为已保存的设置项优先（Settings 会把它们标记为 "
+"**Environment ignored**）。要切回假 provider，在这三个设置项上选择 **Reset** 并重启。"
+
+#: ../operator/router-tutorial.md:183
+msgid ""
+"`EXAMPLE_UPSTREAM_API_KEY` is what the gateway sends the provider; "
+"`HYBRIDINFERENCE_API_KEY` is what clients send the gateway. Test the real"
+" model with **Chat** or the Stage 2 `curl`, not the smoke checks, which "
+"expect the fake reply."
+msgstr ""
+"`EXAMPLE_UPSTREAM_API_KEY` 是网关发给 provider 的；`HYBRIDINFERENCE_API_KEY` "
+"是客户端发给网关的。用 **Chat** 或阶段 2 的 `curl` 测试真实模型，不要用冒烟检查，它们期望的是假 provider "
+"的固定回复。"
+
+#: ../operator/router-tutorial.md:188
+msgid "What the example contains"
+msgstr "示例里有什么"
+
+#: ../operator/router-tutorial.md:190
+msgid "The example is one [distribution](../glossary.md#deployments):"
+msgstr "这个示例就是一个[发行版](../glossary.md#deployments)："
+
+#: ../operator/router-tutorial.md:208
+msgid ""
+"`distribution.json` has Stage 1's site settings (signup off); the demo's "
+"(signup on) are the `SITE_CONFIGURATION` in `deploy/docker-"
+"compose.demo.yml`. Both stages seed the catalog and routing policy from "
+"`config/`."
+msgstr ""
+"`distribution.json` 包含阶段 1 的站点设置（关闭注册）；演示环境的设置（开启注册）是 `deploy/docker-"
+"compose.demo.yml` 中的 `SITE_CONFIGURATION`。两个阶段都从 `config/` 初始化模型目录和路由策略。"
+
+#: ../operator/router-tutorial.md:211
+msgid ""
+"`docker-compose.yml` runs the fake provider and the backend. `docker-"
+"compose.demo.yml` adds Postgres, the console and the example's own "
+"database volume, where settings live after the first start. It never "
+"touches the `hybridinference_postgres_data` volume a real deployment "
+"uses."
+msgstr ""
+"`docker-compose.yml` 运行假 provider 和后端。`docker-compose.demo.yml` 加入 "
+"Postgres、控制台和示例专用的数据库卷，第一次启动后设置项就保存在那里。它不会碰真实部署使用的 "
+"`hybridinference_postgres_data` 卷。"
+
+#: ../operator/router-tutorial.md:215
+msgid "`EXAMPLE_OVERLAY` keeps a plain `make up` from picking the example."
+msgstr "`EXAMPLE_OVERLAY` 让普通的 `make up` 不会选中示例。"
+
+#: ../operator/router-tutorial.md:217
+msgid "Where to go next"
+msgstr "下一步"
+
+#: ../operator/router-tutorial.md:219
+msgid ""
+"To build your own deployment, copy this directory, delete "
+"`EXAMPLE_OVERLAY` and the fake provider, replace every local-only name "
+"and secret, and read [Distribution customization](distribution-"
+"customization.md)."
+msgstr ""
+"要搭建你自己的部署，复制这个目录，删除 `EXAMPLE_OVERLAY` 和假 "
+"provider，替换所有只用于本地的名称和密钥，然后阅读[发行版定制](distribution-customization.md)。"
+
+#: ../operator/router-tutorial.md:222
+msgid ""
+"[Configuration](configuration.md), [Adding a New Model](adding-"
+"models.md), [Routing](routing.md) and [Installation](installation.md)."
+msgstr ""
+"[配置](configuration.md)、[添加新模型](adding-"
+"models.md)、[路由](routing.md)和[安装](installation.md)。"
+
+#: ../operator/router-tutorial.md:225
+msgid "Stop, resume, and reset"
+msgstr "停止、恢复与重置"
+
+#: ../operator/router-tutorial.md:227
+msgid ""
+"After Stage 2 or 3, this stops everything but keeps the account, key, "
+"settings and history; `make demo DISTRIBUTION=example` resumes:"
+msgstr ""
+"在阶段 2 或 3 之后，下面的命令会停止所有服务，但保留账号、key、设置项和请求记录；用 `make demo "
+"DISTRIBUTION=example` 继续："
+
+#: ../operator/router-tutorial.md:234
+msgid ""
+"This deletes the example's data, including the administrator, secrets and"
+" settings, so the next `make demo` starts at first-run setup. It can't "
+"touch the production volume:"
+msgstr "下面的命令会删除示例的数据，包括管理员、密钥和设置项，之后的 `make demo` 会从首次运行设置开始。它碰不到生产数据卷："
+
+#: ../operator/router-tutorial.md:242
+msgid ""
+"After Stage 1 only, use `make down DISTRIBUTION=example`. Once Stage 2 "
+"has started, don't go back with `make up DISTRIBUTION=example`, which "
+"leaves a mix of services; reset instead."
+msgstr ""
+"如果只运行过阶段 1，请用 `make down DISTRIBUTION=example`。阶段 2 开始之后，不要用 `make up "
+"DISTRIBUTION=example` 退回，那样会留下一套混杂的服务；请改为重置。"
+
+#: ../operator/router-tutorial.md:246
+msgid "Troubleshooting"
+msgstr "故障排查"
+
+#: ../operator/router-tutorial.md:248
+msgid "Port already in use"
+msgstr "端口已被占用"
+
+#: ../operator/router-tutorial.md:250
+msgid "Pass the same overrides to every command:"
+msgstr "在每条命令上都传入同样的覆盖值："
+
+#: ../operator/router-tutorial.md:266
+msgid ""
+"Then use backend port `28080` in Stage 1 and frontend port `23001` "
+"afterwards. Keep the same ports for every later `make demo` or `make "
+"demo-smoke`: the first `make demo` stores links built from "
+"`FRONTEND_PORT` (`SITE_PUBLIC_BASE_URL`, `BASE_URL`, `FRONTEND_URL`), and"
+" a later port change doesn't update them. Fix them on the Settings tab, "
+"or reset the example."
+msgstr ""
+"然后在阶段 1 使用后端端口 `28080`，之后使用前端端口 `23001`。之后每次运行 `make demo` 或 `make demo-"
+"smoke` 都要用同样的端口：第一次 `make demo` 会保存由 `FRONTEND_PORT` "
+"生成的链接（`SITE_PUBLIC_BASE_URL`、`BASE_URL`、`FRONTEND_URL`），之后改端口不会更新它们。请在 "
+"Settings 标签页上修正，或者重置示例。"
+
+#: ../operator/router-tutorial.md:272
+msgid "The setup page rejects the code"
+msgstr "设置页面不接受设置码"
+
+#: ../operator/router-tutorial.md:274
+msgid ""
+"Use the code from the last line of the Stage 2 `docker logs` command; "
+"earlier lines may belong to a database you've reset. Wrong codes are rate"
+" limited, but the right one always works. No code in the log means setup "
+"is done: sign in."
+msgstr ""
+"使用阶段 2 中 `docker logs` "
+"命令输出的最后一行里的设置码；更早的行可能属于你已经重置掉的数据库。输错设置码会被限流，但正确的设置码总能通过。日志里没有设置码，说明设置已经完成：直接登录。"
+
+#: ../operator/router-tutorial.md:278
+msgid ""
+"The administrator has no email, so reset a forgotten password from the "
+"command line:"
+msgstr "管理员没有邮箱，所以忘记密码时请在命令行中重置："
+
+#: ../operator/router-tutorial.md:286
+msgid ""
+"It asks for the password twice and signs the account out everywhere; "
+"`--generate` prints a strong one instead."
+msgstr "它会让你输入两次密码，并让该账号在所有地方退出登录；加上 `--generate` 则改为输出一个强密码。"
+
+#: ../operator/router-tutorial.md:289
+msgid "Cannot connect to the Docker daemon"
+msgstr "无法连接 Docker daemon"
+
+#: ../operator/router-tutorial.md:291
+msgid ""
+"Start Docker Desktop or Colima, and wait until `docker info` prints a "
+"server section."
+msgstr "启动 Docker Desktop 或 Colima，等到 `docker info` 输出 server 部分。"
+
+#: ../operator/router-tutorial.md:294
+msgid "Empty `/v1/models`"
+msgstr "`/v1/models` 为空"
+
+#: ../operator/router-tutorial.md:296
+msgid ""
+"In Stage 1, check that you passed `DISTRIBUTION=example` and that the "
+"JSON seeds are valid, rerun `make up DISTRIBUTION=example`, and read "
+"`make logs s=backend DISTRIBUTION=example`. In Stage 2, check "
+"**Settings** and **Routing** in Admin, since stored values win over the "
+"seeds."
+msgstr ""
+"在阶段 1，确认你传入了 `DISTRIBUTION=example` 并且 JSON 初始配置有效，重新运行 `make up "
+"DISTRIBUTION=example`，然后查看 `make logs s=backend DISTRIBUTION=example`。在阶段"
+" 2，检查 Admin 中的 **Settings** 和 **Routing**，因为已保存的值优先于初始配置。"
+
+#: ../operator/router-tutorial.md:301
+msgid "`make up` chose another distribution"
+msgstr "`make up` 选中了别的发行版"
+
+#: ../operator/router-tutorial.md:303
+msgid ""
+"Always pass `DISTRIBUTION=example`. Without it, `make up` uses a real "
+"distribution if your checkout has one, and never the example."
+msgstr "始终传入 `DISTRIBUTION=example`。不传的话，如果你的检出中有真实发行版，`make up` 会使用它，并且绝不会使用示例。"
+
+#: ../operator/router-tutorial.md:306
+msgid "Start over after a partial run"
+msgstr "跑到一半后重新开始"
+
+#: ../operator/router-tutorial.md:308
+msgid ""
+"Run `make demo-reset DISTRIBUTION=example` and begin at Stage 1. Don't "
+"delete Docker volumes by pattern or prune other projects: you could lose "
+"unrelated data."
+msgstr ""
+"运行 `make demo-reset DISTRIBUTION=example`，从阶段 1 重新开始。不要按名称模式删除 Docker "
+"卷，也不要清理其他项目：你可能会丢掉无关的数据。"
+
+#: ../operator/router-tutorial.md:312
+msgid "Inspect a failed service"
+msgstr "查看出问题的服务"
+
+#: ../operator/router-tutorial.md:314
+msgid ""
+"`make logs DISTRIBUTION=example` follows every service of the example. "
+"For one:"
+msgstr "`make logs DISTRIBUTION=example` 会跟踪示例的所有服务。只看一个："
+
+#: ../operator/router-tutorial.md:320
+msgid ""
+"Use `frontend`, `postgres` or `example-provider` for the others; Ctrl-C "
+"stops."
+msgstr "其他服务用 `frontend`、`postgres` 或 `example-provider`；按 Ctrl-C 停止。"

@@ -18,6 +18,8 @@ dependencies = [
     "alembic>=1.16.0",
     "sqlalchemy[asyncio]>=2.0.0",
     "fastapi>=0.110.0",
+    "llm-nimbus>=0.3.0,<0.4",
+    "msgspec>=0.18",
     "llm-routewise>=0.2.0",
     "markdown-it-py>=3.0.0",
     "openai>=1.0.0",
@@ -40,6 +42,9 @@ dependencies = [
     "mcp>=2.3.0,<3",
 ]
 
+[project.optional-dependencies]
+nimbus-manager = ["llm-nimbus[server]>=0.3.0,<0.4"]
+
 [tool.setuptools.packages.find]
 where = ["apps/backend"]
 include = [
@@ -50,6 +55,11 @@ include = [
   "migrations",
   "migrations.*",
 ]
+
+# Data files read at import, for a wheel built from this tree (the image copies
+# the source instead).
+[tool.setuptools.package-data]
+serving = ["utils/disposable_email_domains.txt"]
 
 # For the `alembic` command in this checkout (`alembic revision`, `history`).
 # Deploys run `python -m migrations upgrade`, which needs no configuration.
@@ -135,13 +145,20 @@ dev = [
   "pytest-cov>=5.0.0",
   "pytest-asyncio>=0.23.0",
   "pytest-xdist>=3.6.0",
-  "sphinx>=8.1.3",
-  "myst-parser>=4.0.1",
-  "sphinx-rtd-theme>=3.0.2",
   "pytest-timeout>=2.3.0",
   # Not imported here: a floor for the copy virtualenv (via pre-commit) pulls in
   # (CVE-2026-112940 and related advisories, fixed in 4.2.1, which needs Python 3.11;
   # lock directories other local accounts can write, fixed in 4.3.0).
   "filelock>=4.3.0",
-  "sphinx-llm>=1.1.0,<1.2",
+]
+
+# Sphinx 9.2 supports patched Docutils and requires Python 3.13. Keep the
+# gateway and its development tools installable on Python 3.11 and 3.12.
+docs = [
+  "docutils>=0.23.1; python_version >= '3.13'",
+  "sphinx>=9.2; python_version >= '3.13'",
+  "myst-parser>=5.2; python_version >= '3.13'",
+  "shibuya>=2026.7.12; python_version >= '3.13'",
+  "sphinx-copybutton>=0.5.2; python_version >= '3.13'",
+  "sphinx-llm>=1.1.0,<1.2; python_version >= '3.13'",
 ]

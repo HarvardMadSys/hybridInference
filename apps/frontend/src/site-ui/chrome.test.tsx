@@ -36,6 +36,8 @@ vi.mock('@/components/providers/SiteConfigProvider', () => ({
     branding: { appName: 'Test Console', logoUrl: '', orgName: '' },
     distribution: { id: 'test', release: '' },
     features: { publicSignup: true, rag: false, agents: false, publicStats: false },
+    setup: { required: false },
+    configuration: { incomplete: false },
   }),
   useBranding: () => ({ appName: 'Test Console', logoUrl: '', orgName: '' }),
 }));
@@ -183,31 +185,6 @@ describe('chrome ownership on the neutral build', () => {
     expect(screen.getByTestId('console-header')).toBeInTheDocument();
     expect(screen.getByTestId('console-footer')).toBeInTheDocument();
   });
-
-  it('keeps the console chrome while the neutral module draws no page, on the two routes that were fixed first', () => {
-    useNeutralModule();
-    for (const route of ['/', '/terms']) {
-      cleanup();
-      renderAt(route);
-      expect(landmarks(), route).toEqual({ headers: 1, mains: 1, footers: 1 });
-    }
-  });
-
-  it('leaves a console route entirely alone', () => {
-    useNeutralModule();
-    renderAt('/dashboard');
-
-    expect(landmarks()).toEqual({ headers: 1, mains: 1, footers: 1 });
-  });
-
-  it('draws nothing around an unknown path, so the 404 is the 404', () => {
-    useNeutralModule();
-    renderAt('/definitely-not-a-page');
-
-    // A prefix match here would swallow every 404 into the home page.
-    expect(screen.getByTestId('console-header')).toBeInTheDocument();
-    expect(screen.getByText('BODY')).toBeInTheDocument();
-  });
 });
 
 describe('chrome ownership when a module draws whole pages', () => {
@@ -281,40 +258,10 @@ describe('the user console shell', () => {
     expect(landmarks()).toEqual({ headers: 1, mains: 1, footers: 0 });
     expect(screen.getByTestId('console-nav')).toBeInTheDocument();
   });
-
-  it('keeps the admin area out of the shell: it brings its own tabs', () => {
-    useNeutralModule();
-    session.signedIn = true;
-    renderAt('/dashboard/admin/users');
-
-    expect(landmarks()).toEqual({ headers: 1, mains: 1, footers: 1 });
-    expect(screen.queryByTestId('console-nav')).toBeNull();
-  });
 });
 
 describe('the account pages inside both module shapes', () => {
   afterEach(cleanup);
-
-  it('renders the shared form inside the console container when the module has no frame', () => {
-    useNeutralModule();
-    renderAt('/login', <AccountBody />);
-
-    const main = screen.getByRole('main');
-    // The form is in the console's `<main>` and there is no module frame around
-    // it — which is what "the container is the page" means concretely.
-    expect(within(main).getByText('FORM')).toBeInTheDocument();
-    expect(screen.queryByTestId('module-page')).toBeNull();
-  });
-
-  it('renders the shared form inside the module frame when the module supplies one', () => {
-    useFullPageModule();
-    renderAt('/login', <AccountBody />);
-
-    const page = screen.getByTestId('module-page');
-    expect(within(page).getByText('FORM')).toBeInTheDocument();
-    // And the console's own `<main>` is gone, so the form is not nested in two.
-    expect(screen.queryByTestId('console-header')).toBeNull();
-  });
 
   it.each([
     ['the console card', useNeutralModule],

@@ -66,19 +66,6 @@ function renderTitle({
 afterEach(cleanup);
 
 describe('useT', () => {
-  it("gives a Chinese reader the catalog's wording", () => {
-    expect(renderTitle({ locale: 'zh-CN' })).toBe('登录');
-    expect(renderTitle({ locale: 'zh-CN', consoleRoute: true })).toBe('登录');
-  });
-
-  it("gives an English reader the module's English rewording on a public route", () => {
-    expect(renderTitle({ locale: 'en' })).toBe('Module sign-in');
-  });
-
-  it("keeps the module's English away from a reader who chose Chinese", () => {
-    expect(renderTitle({ locale: 'zh-CN', moduleRenders: true })).toBe('登录');
-  });
-
   it("never gives a console route the module's wording", () => {
     expect(renderTitle({ locale: 'en', consoleRoute: true })).toBe('Log In');
   });

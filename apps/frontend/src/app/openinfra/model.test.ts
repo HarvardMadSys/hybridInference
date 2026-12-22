@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   bucketTokens,
-  deployFromHash,
   deploySummaries,
   filterDash,
   filterHist,
@@ -11,7 +10,6 @@ import {
   grainFromSearch,
   hoursFromSearch,
   kpisFromHist,
-  meanTtft,
   parseIndexes,
   preferLive,
   prefillDecodeTps,
@@ -43,8 +41,14 @@ describe('the address', () => {
     expect(grainAccess(6, 5)).toBe('open');
     expect(grainAccess(24, 5)).toBe('password');
     expect(grainAccess(168, 5)).toBe('refused');
-    expect(grainAccess(168, 60)).toBe('password');
-    expect(grainAccess(168, 300)).toBe('open');
+    // Past a day the gateway draws only its 20-minute and hourly averages.
+    expect(grainAccess(24, 300)).toBe('open');
+    expect(grainAccess(168, 60)).toBe('refused');
+    expect(grainAccess(168, 60, true)).toBe('refused');
+    expect(grainAccess(168, 300)).toBe('refused');
+    expect(grainAccess(30, 300)).toBe('refused');
+    expect(grainAccess(48, 1200)).toBe('open');
+    expect(grainAccess(168, 3600)).toBe('open');
     expect(hoursFromSearch('')).toBe(2);
     expect(hoursFromSearch('?hours=24')).toBe(24);
     expect(hoursFromSearch('?hours=168')).toBe(168);
@@ -53,14 +57,6 @@ describe('the address', () => {
     for (const bad of ['?hours=0.1', '?hours=200', '?hours=abc', '?hours=']) {
       expect(hoursFromSearch(bad), bad).toBe(2);
     }
-  });
-
-  it('names a deployment after #, decoded, with the old #fleet meaning none', () => {
-    expect(deployFromHash('#chat-model')).toBe('chat-model');
-    expect(deployFromHash('#chat%20model')).toBe('chat model');
-    expect(deployFromHash('#%E0%A4')).toBe('%E0%A4');
-    expect(deployFromHash('#fleet')).toBe('');
-    expect(deployFromHash('')).toBe('');
   });
 });
 
@@ -106,8 +102,8 @@ describe('a deployment’s view', () => {
     expect(view.gpus.map((g) => g.id)).toEqual(['node-a:2', 'node-a:3']);
     expect(view.sglang.map((s) => s.id)).toEqual(['node-a-code']);
     expect(view.requests.map((r) => r.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
-    expect(view.request_shape?.window_ms).toBe(3_600_000);
+    expect(view.request_shape.servers.map((s) => s.server_id)).toEqual(['node-a-code']);
+    expect(view.request_shape.window_ms).toBe(3_600_000);
     expect(view.kpis.gpus).toBe(2);
     expect(view.kpis.queue_reqs).toBe(9);
     expect(view.kpis.avg_utilization_pct).toBe(52.5);
@@ -119,13 +115,7 @@ describe('a deployment’s view', () => {
     const view = filterDash(data, '');
     expect(view.gpus).toHaveLength(6);
     expect(view.kpis).toBe(data.kpis);
-    expect(view.request_shape?.servers).toHaveLength(2);
-  });
-
-  it('has no request shape when the gateway sends none', () => {
-    const { request_shape: _shape, ...older } = dashboard();
-    expect(filterDash(older, 'code-model').request_shape).toBeUndefined();
-    expect(filterDash(older, '').request_shape).toBeUndefined();
+    expect(view.request_shape.servers).toHaveLength(2);
   });
 
   it('takes the history rows of the same node, GPUs and engine', () => {
@@ -298,17 +288,6 @@ describe('the overview', () => {
     expect(chat?.ttftS).toBeCloseTo(26 / 31);
     const k = kpisFromHist(filterDash(data, 'chat-model'), { ...hist, gpu: [], cpu: [] });
     expect(k.ttft_avg_s).toBeCloseTo(26 / 31);
-  });
-
-  it('weighs every TTFT point the same while one has no count', () => {
-    const rows = [
-      { ts: 0, ttft_avg_s: 0.2, ttft_n: 30 },
-      // A rollup written before there was a count.
-      { ts: 1, ttft_avg_s: 20, ttft_n: null },
-    ];
-    expect(meanTtft(rows)).toBeCloseTo(10.1);
-    expect(meanTtft([{ ts: 0, ttft_avg_s: null, ttft_n: 0 }])).toBeNull();
-    expect(meanTtft([])).toBeNull();
   });
 
   it('reports no rates for a deployment with no live engine', () => {

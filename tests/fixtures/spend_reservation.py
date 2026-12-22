@@ -18,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.servers.concurrency import (
     UserConcurrencyLimiter,
     enforce_user_concurrency,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_embedding_adapters,
@@ -67,7 +68,9 @@ def _app(store: MagicMock, limiter: UserConcurrencyLimiter, router: Any = None) 
     app.dependency_overrides[get_model_concurrency_resolver] = lambda: None
     app.dependency_overrides[get_embedding_adapters] = lambda: {}
 
+    # Each stands for a Chat Completions route: its admission reads the body as that API does.
     @app.post("/hold", dependencies=[Depends(enforce_user_concurrency)])
+    @estimated_as("chat")
     async def hold() -> dict[str, bool]:
         await app.state.gate.wait()
         return {"ok": True}
@@ -78,10 +81,12 @@ def _app(store: MagicMock, limiter: UserConcurrencyLimiter, router: Any = None) 
         yield b"two\n"
 
     @app.post("/stream", dependencies=[Depends(enforce_user_concurrency)])
+    @estimated_as("chat")
     async def stream() -> StreamingResponse:
         return StreamingResponse(body(), media_type="text/plain")
 
     @app.post("/raise", dependencies=[Depends(enforce_user_concurrency)])
+    @estimated_as("chat")
     async def boom() -> None:
         raise RuntimeError("boom")
 

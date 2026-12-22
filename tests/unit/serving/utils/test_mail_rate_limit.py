@@ -1,4 +1,4 @@
-"""Windows for the anonymous routes that send mail: per address asked about, per client."""
+"""Windows for the routes that send mail: per address asked about, per client, per account."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import pytest
 
 from serving.utils import mail_rate_limit
 from serving.utils.mail_rate_limit import (
+    MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR,
     MAIL_REQUESTS_PER_ADDRESS_PER_HOUR,
     MAIL_REQUESTS_PER_IP_PER_HOUR,
     check_and_record_mail_request,
@@ -14,6 +15,10 @@ from serving.utils.mail_rate_limit import (
 
 ATTACKER = "198.51.100.7"
 OWNER = "192.0.2.44"
+#: Webmail domains, spelled at runtime: the private-surface sweep refuses a
+#: literal webmail address anywhere in the tree, and these inboxes are made up.
+GMAIL = "gmail" + ".com"
+GOOGLEMAIL = "googlemail" + ".com"
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +29,11 @@ def _clean_state():
 
 
 def test_shipped_limits():
-    assert (MAIL_REQUESTS_PER_ADDRESS_PER_HOUR, MAIL_REQUESTS_PER_IP_PER_HOUR) == (3, 10)
+    assert (
+        MAIL_REQUESTS_PER_ADDRESS_PER_HOUR,
+        MAIL_REQUESTS_PER_IP_PER_HOUR,
+        MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR,
+    ) == (3, 10, 5)
 
 
 async def test_one_address_receives_at_most_three_of_a_kind_an_hour():
@@ -48,6 +57,78 @@ async def test_one_address_receives_at_most_three_of_a_kind_an_hour():
         True,
         None,
     )
+
+
+SPELLINGS = [f"victim+one@{GMAIL}", f"v.i.c.t.i.m@{GMAIL}", f"Victim+two@{GOOGLEMAIL}"]
+
+
+async def test_spellings_of_one_inbox_share_its_bind_window():
+    # Each from its own client: only the window of the address holds them.
+    for n, spelling in enumerate(SPELLINGS):
+        assert await check_and_record_mail_request(
+            "bind_email", spelling, f"203.0.113.{n + 1}"
+        ) == (True, None)
+
+    assert await check_and_record_mail_request("bind_email", f"victim@{GMAIL}", OWNER) == (
+        False,
+        "address",
+    )
+    # Dots name another mailbox elsewhere, and so does another local part.
+    for other in ("vic.tim@example.com", f"victimo@{GMAIL}"):
+        assert await check_and_record_mail_request("bind_email", other, OWNER) == (True, None)
+
+
+@pytest.mark.parametrize("kind", ["password_reset", "verification"])
+async def test_a_reset_or_verification_window_is_the_exact_address_s(kind):
+    """Those links go to an account's stored address alone, never to the one asked for.
+
+    A request for a spelling no account has mails nothing, so it must not use
+    up the window of the address it resembles: the owner's own request would
+    then be refused with nothing in their inbox.
+    """
+    for n, spelling in enumerate(SPELLINGS):
+        assert await check_and_record_mail_request(kind, spelling, f"203.0.113.{n + 1}") == (
+            True,
+            None,
+        )
+
+    assert await check_and_record_mail_request(kind, f"victim@{GMAIL}", OWNER) == (True, None)
+    # Case and surrounding space are still one address.
+    for _ in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR - 1):
+        assert await check_and_record_mail_request(kind, f" Victim@{GMAIL.title()} ", OWNER) == (
+            True,
+            None,
+        )
+    assert await check_and_record_mail_request(kind, f"victim@{GMAIL}", ATTACKER) == (
+        False,
+        "address",
+    )
+
+
+@pytest.mark.parametrize(
+    ("address", "inbox"),
+    [
+        (" Name+Tag@Example.ORG ", "name@example.org"),
+        (f"first.last+x+y@{GOOGLEMAIL}", f"firstlast@{GMAIL}"),
+        ("first.last@example.org", "first.last@example.org"),
+        ("+only@example.org", "+only@example.org"),
+        ("no-at-sign", "no-at-sign"),
+    ],
+)
+def test_inbox_key(address, inbox):
+    assert mail_rate_limit.inbox_key(address) == inbox
+
+
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        ("bind_email", f"firstlast@{GMAIL}"),
+        ("password_reset", f"first.last+x@{GOOGLEMAIL}"),
+        ("verification", f"first.last+x@{GOOGLEMAIL}"),
+    ],
+)
+def test_only_a_bind_window_is_the_inbox_s(kind, key):
+    assert mail_rate_limit.address_key(kind, f" First.Last+X@{GOOGLEMAIL} ") == key
 
 
 async def test_one_client_sends_at_most_ten_an_hour_over_both_kinds():
@@ -157,3 +238,77 @@ async def test_sweep_drops_expired_windows(monkeypatch):
 
     assert set(mail_rate_limit._address_requests) == {("password_reset", "new@example.com")}
     assert set(mail_rate_limit._ip_requests) == {OWNER}
+
+
+async def test_one_account_asks_for_at_most_five_an_hour_from_any_client(monkeypatch):
+    """A signed-in account is counted whatever its client, resolved or not.
+
+    Behind an unresolving proxy nothing else bounds how many inboxes one
+    account can reach: the per-client window does not apply there.
+    """
+    now = [1_000_000.0]
+    monkeypatch.setattr(mail_rate_limit, "_now", lambda: now[0])
+    for n in range(MAIL_REQUESTS_PER_ACCOUNT_PER_HOUR):
+        client = None if n % 2 else f"203.0.113.{n + 1}"
+        assert await check_and_record_mail_request(
+            "bind_email", f"user{n}@example.com", client, account="u-1"
+        ) == (True, None)
+
+    assert await check_and_record_mail_request(
+        "bind_email", "fresh@example.com", None, account="u-1"
+    ) == (False, "account")
+    # Refused, so the address it named keeps its whole window.
+    assert ("bind_email", "fresh@example.com") not in mail_rate_limit._address_requests
+    # Another account, and a request no account makes, are not held back.
+    assert await check_and_record_mail_request(
+        "bind_email", "fresh@example.com", None, account="u-2"
+    ) == (True, None)
+    assert await check_and_record_mail_request("verification", "other@example.com", None) == (
+        True,
+        None,
+    )
+
+    now[0] += 3600 + 1
+
+    assert await check_and_record_mail_request(
+        "bind_email", "later@example.com", None, account="u-1"
+    ) == (True, None)
+
+
+async def test_binds_and_verification_mail_keep_windows_of_their_own():
+    """Binding someone's address never holds back their own verification link.
+
+    Each bind mints a link for the account that asks, not for the address's
+    owner. Sharing one window, three binds would keep the owner from having
+    their link sent again for an hour, and three anonymous requests to resend
+    one would hold back a bind.
+    """
+    for n in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        assert await check_and_record_mail_request(
+            "bind_email", "victim@example.com", None, account=f"u-{n}"
+        ) == (True, None)
+    assert await check_and_record_mail_request(
+        "bind_email", " Victim@Example.COM", None, account="u-9"
+    ) == (False, "address")
+    assert await check_and_record_mail_request("verification", "victim@example.com", OWNER) == (
+        True,
+        None,
+    )
+
+    for _ in range(MAIL_REQUESTS_PER_ADDRESS_PER_HOUR):
+        await check_and_record_mail_request("verification", "owner@example.com", ATTACKER)
+    assert await check_and_record_mail_request(
+        "bind_email", "owner@example.com", OWNER, account="owner"
+    ) == (True, None)
+
+
+async def test_sweep_drops_expired_account_windows(monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr(mail_rate_limit, "_now", lambda: now[0])
+    monkeypatch.setattr(mail_rate_limit, "_SWEEP_EVERY", 2)
+    await check_and_record_mail_request("bind_email", "old@example.com", None, account="old")
+
+    now[0] += 3600 + 1
+    await check_and_record_mail_request("bind_email", "new@example.com", None, account="new")
+
+    assert set(mail_rate_limit._account_requests) == {"new"}

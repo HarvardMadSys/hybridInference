@@ -31,11 +31,16 @@ authentication included, so on these routes an anonymous caller's body is
 decoded before the 401; none of them takes more than a few KiB from a
 legitimate caller. The few control routes that do take a large body read it
 only once the caller is authenticated (:mod:`serving.servers.request_body`)
-and keep the general limit (:data:`AUTHENTICATED_BODY_PATHS`).
+and keep the general limit (:data:`AUTHENTICATED_BODY_PATHS`). The docs
+assistant under ``/v1/rag/`` gets a small limit of its own too
+(:data:`RAG_MAX_BODY_BYTES`): its bodies are a short conversation or one MCP
+message, decoded whole on the event loop.
 
-Registered as the innermost middleware, inside CORS, so the 413 carries the
-CORS headers a browser needs to read it, and inside the request-id and
-request-log middlewares, so it is logged like any other response.
+Registered inside every middleware but
+:mod:`~serving.servers.middleware.body_unicode`, which judges only a body this
+one let through: inside CORS, so the 413 carries the CORS headers a browser
+needs to read it, and inside the request-id and request-log middlewares, so it
+is logged like any other response.
 """
 
 from __future__ import annotations
@@ -74,6 +79,12 @@ CONTROL_MAX_BODY_BYTES = 256 * 1024
 #: a broadcast email, a site update.
 ADMIN_MAX_BODY_BYTES = _MIB
 
+#: The limit under ``/v1/rag/``: the docs assistant's chat and its MCP server.
+#: The console sends a question with the six turns before it, a few KiB to tens
+#: of KiB, and under 700 KiB even with every turn at the chat's length limit in
+#: three-byte characters; an MCP message names a tool and a query.
+RAG_MAX_BODY_BYTES = _MIB
+
 #: Path prefixes of the control routes, each with its limit.
 CONTROL_PREFIXES: tuple[tuple[str, int], ...] = (
     ("/admin/", ADMIN_MAX_BODY_BYTES),
@@ -82,6 +93,7 @@ CONTROL_PREFIXES: tuple[tuple[str, int], ...] = (
     ("/internal/", CONTROL_MAX_BODY_BYTES),
     ("/v1/identity/", CONTROL_MAX_BODY_BYTES),
     ("/v1/auth/", CONTROL_MAX_BODY_BYTES),
+    ("/v1/rag/", RAG_MAX_BODY_BYTES),
 )
 
 #: Control routes outside those prefixes, matched exactly.
@@ -169,13 +181,23 @@ def _describe(limit: int) -> str:
     return f"{limit} bytes"
 
 
+def too_large_detail(message: str) -> dict[str, Any]:
+    """The detail of an ``HTTPException`` that refuses a body as this middleware does.
+
+    For a refusal made once the body has been read: the 413's body here, which
+    the application's exception handler puts in the Anthropic envelope, type
+    ``request_too_large``, on those surfaces.
+    """
+    return _build_error_response(message, code=413, typ=_ERROR_TYPE)
+
+
 def _too_large_body(path: str, limit: int) -> bytes:
     message = f"Request body exceeds the size limit of {_describe(limit)}"
     content: dict[str, Any]
     if path.startswith(_ANTHROPIC_PATH_PREFIXES):
         content = {"type": "error", "error": {"type": _ERROR_TYPE, "message": message}}
     else:
-        content = _build_error_response(message, code=413, typ=_ERROR_TYPE)
+        content = too_large_detail(message)
     return json.dumps(content).encode()
 
 

@@ -23,52 +23,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import asyncpg
-import dotenv
 
-# Make the ``serving`` package importable when running from a source checkout
-# without an editable install (apps/backend is the package root).
-_BACKEND_ROOT = Path(__file__).resolve().parents[3] / "apps" / "backend"
-if _BACKEND_ROOT.is_dir() and str(_BACKEND_ROOT) not in sys.path:
-    sys.path.insert(0, str(_BACKEND_ROOT))
+# Make ``apps/backend`` and the repo root importable when running from a source
+# checkout without an editable install.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_BACKEND_ROOT = _REPO_ROOT / "apps" / "backend"
+for _path in (_REPO_ROOT, _BACKEND_ROOT):
+    if _path.is_dir() and str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+from ops.db._common import build_dsn as _dsn, load_env as _load_env
 from serving.utils.prompt_sampling import (
     as_payload_dict,
     system_opener,
     user_agent_from_metadata,
     user_messages,
 )
-
-
-def _load_env(env_path: str | None = None) -> None:
-    candidates = [
-        env_path,
-        os.environ.get("ENV_FILE"),
-        "/srv/hybridInference/.env",
-        str(Path(__file__).resolve().parents[3] / ".env"),
-    ]
-    for p in candidates:
-        if p and Path(p).is_file():
-            dotenv.load_dotenv(p, override=False)
-            return
-
-
-def _dsn() -> str:
-    user = os.environ.get("DB_USER")
-    if not user:
-        raise SystemExit(
-            "ERROR: DB_USER is not set. Load the .env file or set the environment variable."
-        )
-    return (
-        f"postgresql://{user}:{os.environ.get('DB_PASSWORD', '')}"
-        f"@{os.environ.get('DB_HOST', 'localhost')}:{os.environ.get('DB_PORT', '5432')}"
-        f"/{os.environ.get('DB_NAME', 'hybridinference')}"
-    )
 
 
 async def _sample(

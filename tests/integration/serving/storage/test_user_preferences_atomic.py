@@ -37,8 +37,8 @@ async def test_an_older_choice_waiting_on_the_row_does_not_land_over_a_newer_one
     auth_backend, test_user
 ):
     """The overlap that lost the newer choice: older request finishes last."""
-    store, _, db_logger, _ = auth_backend
-    pool = db_logger.pool
+    store, _, db_pools, _ = auth_backend
+    pool = db_pools.pool
     newer = _choice("zh-CN", T0 + timedelta(minutes=5))
 
     async with pool.acquire() as holder:
@@ -66,7 +66,7 @@ async def test_an_older_choice_waiting_on_the_row_does_not_land_over_a_newer_one
 
 @pytest.mark.asyncio
 async def test_concurrent_choices_leave_the_most_recent(auth_backend, test_user):
-    store, _, db_logger, _ = auth_backend
+    store, _, db_pools, _ = auth_backend
     moments = [T0 + timedelta(seconds=i) for i in range(20)]
     random.Random(7).shuffle(moments)
 
@@ -79,14 +79,14 @@ async def test_concurrent_choices_leave_the_most_recent(auth_backend, test_user)
         )
     )
 
-    stored = (await _stored(db_logger.pool, test_user["id"]))["locale"]
+    stored = (await _stored(db_pools.pool, test_user["id"]))["locale"]
     assert stored["chosen_at"] == _choice("en", max(moments))["chosen_at"]
 
 
 @pytest.mark.asyncio
 async def test_writes_to_different_keys_do_not_lose_each_other(auth_backend, test_user):
     """The other lost update: a whole-column write from a stale read."""
-    store, _, db_logger, _ = auth_backend
+    store, _, db_pools, _ = auth_backend
     layout = {"direct_models": ["m"], "direct_providers": {}, "e2e_models": []}
 
     for round_ in range(10):
@@ -96,26 +96,26 @@ async def test_writes_to_different_keys_do_not_lose_each_other(auth_backend, tes
             store.set_user_preference(test_user["id"], "llm_prober_layout", layout),
             store.set_user_preference(test_user["id"], "disabled_models", [f"m{round_}"]),
         )
-        stored = await _stored(db_logger.pool, test_user["id"])
+        stored = await _stored(db_pools.pool, test_user["id"])
         assert stored["locale"]["value"] == "zh-CN"
         assert stored["llm_prober_layout"] == layout
         assert stored["disabled_models"] == [f"m{round_}"]
 
     assert await store.delete_user_preference(test_user["id"], "llm_prober_layout")
-    stored = await _stored(db_logger.pool, test_user["id"])
+    stored = await _stored(db_pools.pool, test_user["id"])
     assert "llm_prober_layout" not in stored
     assert stored["locale"]["value"] == "zh-CN"
 
 
 @pytest.mark.asyncio
 async def test_a_row_without_an_object_and_a_missing_user(auth_backend, test_user):
-    store, _, db_logger, _ = auth_backend
-    await db_logger.pool.execute(
+    store, _, db_pools, _ = auth_backend
+    await db_pools.pool.execute(
         "UPDATE users SET preferences = 'null'::jsonb WHERE id = $1", test_user["id"]
     )
 
     assert await store.set_user_preference(test_user["id"], "disabled_models", ["a"])
-    assert (await _stored(db_logger.pool, test_user["id"])) == {"disabled_models": ["a"]}
+    assert (await _stored(db_pools.pool, test_user["id"])) == {"disabled_models": ["a"]}
 
     # A stored time that is not a timestamp counts as no choice, without an error.
     await store.set_user_preference(test_user["id"], "locale", {"value": "en", "chosen_at": "x"})
@@ -146,7 +146,7 @@ def _layout(names: int, length: int = 40) -> dict:
 async def test_a_write_that_would_overfill_the_document_is_refused_and_changes_nothing(
     auth_backend, test_user
 ):
-    store, _, db_logger, _ = auth_backend
+    store, _, db_pools, _ = auth_backend
     user_id = test_user["id"]
     await store.set_user_preference_if_newer(user_id, "locale", _choice("en", T0), T0)
     small = _layout(3)
@@ -162,7 +162,7 @@ async def test_a_write_that_would_overfill_the_document_is_refused_and_changes_n
             user_id, "llm_prober_layout", _layout(160), max_total_bytes=alone
         )
 
-    stored = await _stored(db_logger.pool, user_id)
+    stored = await _stored(db_pools.pool, user_id)
     assert stored["llm_prober_layout"] == small
     assert stored["locale"]["value"] == "en"
     # A missing user is still "no such user", not "too large".
@@ -176,9 +176,9 @@ async def test_lookups_carry_only_the_entries_a_request_reads(auth_backend, test
     from serving.servers.auth import hash_api_key
     from serving.storage.postgres_operational import PostgresOperationalStore
 
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
     # The statements themselves, without the cache in front of them.
-    store = PostgresOperationalStore(db_logger.pool)
+    store = PostgresOperationalStore(db_pools.pool)
     user_id = test_user_with_key["id"]
     key_hash = hash_api_key(test_user_with_key["api_key"])
     await store.set_user_preference(user_id, "disabled_models", ["m-off"])
@@ -200,7 +200,7 @@ async def test_lookups_carry_only_the_entries_a_request_reads(auth_backend, test
     assert (await store.get_user_preferences(user_id))["llm_prober_layout"] == _layout(5)
 
     # An account with none of these entries reads as an empty object, as before.
-    await db_logger.pool.execute(
+    await db_pools.pool.execute(
         "UPDATE users SET preferences = '\"x\"'::jsonb WHERE id = $1", user_id
     )
     assert (await store.get_auth_context_with_spend(key_hash))["preferences"] == {}
@@ -212,11 +212,11 @@ async def test_an_oversized_document_stored_earlier_reads_as_its_request_entries
     auth_backend, test_user
 ):
     """A layout saved before writes were bounded: no migration trims it, so reads must."""
-    store, _, db_logger, _ = auth_backend
+    store, _, db_pools, _ = auth_backend
     user_id = test_user["id"]
     await store.set_user_preference(user_id, "disabled_models", ["m-off"])
     await store.set_user_preference(user_id, "llm_prober_layout", _layout(20_000))
-    assert len(json.dumps(await _stored(db_logger.pool, user_id))) > 800_000
+    assert len(json.dumps(await _stored(db_pools.pool, user_id))) > 800_000
 
     assert await store.get_user_preferences(user_id) == {"disabled_models": ["m-off"]}
 

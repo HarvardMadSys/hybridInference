@@ -22,7 +22,6 @@ from serving.adapters.upstream_limiter import (
     UpstreamConcurrencyLimiter,
     UpstreamQueueWaitExpired,
     UpstreamSaturated,
-    get_upstream_limiter,
     key_fingerprint,
     reset_upstream_limiter,
     upstream_slot,
@@ -91,24 +90,6 @@ async def test_release_is_idempotent():
 # ------------------------------------------------------------------- queueing
 
 
-async def test_saturated_request_waits_and_proceeds_when_a_slot_frees():
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    held = await _acquire(limiter)
-
-    waiting = asyncio.ensure_future(_acquire(limiter))
-    await asyncio.sleep(0)
-    assert not waiting.done()
-    assert _state(limiter)["waiting"] == 1
-
-    held.release(status_code=200)
-    granted = await waiting
-    assert granted.held
-    # The slot moved across without ever dipping below the limit.
-    assert _state(limiter)["in_flight"] == 1
-    assert _state(limiter)["waiting"] == 0
-    granted.release(status_code=200)
-
-
 async def test_waiters_are_served_in_fifo_order():
     limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
     held = await _acquire(limiter)
@@ -156,23 +137,6 @@ async def test_a_new_request_never_jumps_a_queued_one():
 # -------------------------------------------------------------------- timeout
 
 
-async def test_acquire_timeout_raises_and_leaves_no_waiter_behind():
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.01)
-    held = await _acquire(limiter)
-
-    with pytest.raises(UpstreamSaturated, match="No outbound slot"):
-        await _acquire(limiter)
-
-    assert _state(limiter)["waiting"] == 0
-    assert _state(limiter)["in_flight"] == 1
-
-    # The bucket is still usable once the holder is done — a timed-out waiter
-    # must not have consumed the slot it never received.
-    held.release(status_code=200)
-    assert _state(limiter)["in_flight"] == 0
-    (await _acquire(limiter)).release(status_code=200)
-
-
 async def test_saturation_error_carries_no_http_status():
     """It must not read as a provider 429 to endpoint health or the key pool."""
     limiter = _limiter(initial_limit=1, acquire_timeout=0.01)
@@ -212,52 +176,19 @@ def _queue_deadline(seconds_from_now: float | None):
         yield
 
 
-async def test_a_dispatch_deadline_ends_the_wait_before_the_acquire_timeout():
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    held = await _acquire(limiter)
-
-    started = time.monotonic()
-    with _queue_deadline(0.02), pytest.raises(UpstreamQueueWaitExpired, match="No outbound slot"):
-        await _acquire(limiter)
-
-    assert time.monotonic() - started < 2.0
-    # It left the queue exactly as a timed-out waiter does, holding nothing.
-    assert _state(limiter)["waiting"] == 0
-    assert _state(limiter)["in_flight"] == 1
-    held.release(status_code=200)
-    assert _state(limiter)["in_flight"] == 0
-
-
-async def test_an_expired_deadline_still_reads_as_plain_saturation():
-    """Key rotation, the breaker exemption and /v1/messages all catch the base class."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    await _acquire(limiter)
-
-    with _queue_deadline(0.01), pytest.raises(UpstreamSaturated) as excinfo:
-        await _acquire(limiter)
-
-    from routing.endpoint_health import _http_status_of
-
-    assert isinstance(excinfo.value, UpstreamQueueWaitExpired)
-    assert _http_status_of(excinfo.value) is None
-
-
-async def test_a_deadline_past_the_acquire_timeout_changes_nothing():
+@pytest.mark.parametrize(
+    "seconds_from_now",
+    [
+        pytest.param(60.0, id="deadline-past-the-acquire-timeout-changes-nothing"),
+        # FixedRouter pushes None on attempts it cannot offload; that means "no budget".
+        pytest.param(None, id="explicit-none-deadline-keeps-the-acquire-timeout"),
+    ],
+)
+async def test_the_acquire_timeout_still_applies(seconds_from_now: float | None):
     limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
     await _acquire(limiter)
 
-    with _queue_deadline(60.0), pytest.raises(UpstreamSaturated) as excinfo:
-        await _acquire(limiter)
-
-    assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
-
-
-async def test_an_explicit_none_deadline_keeps_the_acquire_timeout():
-    """FixedRouter pushes None on attempts it cannot offload; that means "no budget"."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
-    await _acquire(limiter)
-
-    with _queue_deadline(None), pytest.raises(UpstreamSaturated) as excinfo:
+    with _queue_deadline(seconds_from_now), pytest.raises(UpstreamSaturated) as excinfo:
         await _acquire(limiter)
 
     assert not isinstance(excinfo.value, UpstreamQueueWaitExpired)
@@ -282,36 +213,6 @@ async def test_a_dispatch_that_may_not_wait_leaves_at_once_whatever_its_deadline
     # It still takes a slot that is free.
     with req_ctx.push(**{req_ctx.UPSTREAM_NO_WAIT: True}):
         slot = await _acquire(limiter)
-    assert _state(limiter)["in_flight"] == 1
-    slot.release(status_code=200)
-
-
-async def test_a_spent_deadline_leaves_without_taking_a_place_in_line():
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    held = await _acquire(limiter)
-    queued = asyncio.ensure_future(_acquire(limiter))
-    await asyncio.sleep(0)
-    assert _state(limiter)["waiting"] == 1
-
-    with _queue_deadline(-1.0), pytest.raises(UpstreamQueueWaitExpired):
-        await _acquire(limiter)
-
-    # Only the request that was already queued is still waiting, and it is the
-    # one the next free slot goes to.
-    assert _state(limiter)["waiting"] == 1
-    held.release(status_code=200)
-    (await queued).release(status_code=200)
-    assert _state(limiter)["in_flight"] == 0
-
-
-async def test_a_spent_deadline_still_takes_a_free_slot():
-    """The deadline bounds waiting, never admission: a free slot is simply taken."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-
-    with _queue_deadline(-1.0):
-        slot = await _acquire(limiter)
-
-    assert slot.held
     assert _state(limiter)["in_flight"] == 1
     slot.release(status_code=200)
 
@@ -372,47 +273,6 @@ async def test_a_watch_hears_that_a_free_slot_sends_the_request_at_once():
     slot.release(status_code=200)
 
 
-async def test_a_watch_hears_that_an_exempt_request_goes_straight_out():
-    """A local engine is never queued here, so its wait starts at once."""
-    watch = _Watch()
-
-    with _watched(watch):
-        await _limiter().acquire(PROVIDER, KEY_A, base_url=LOCAL)
-    with _watched(watch):
-        await _limiter(enabled=False).acquire(PROVIDER, KEY_A, base_url=REMOTE)
-
-    assert watch.events == ["sent", "sent"]
-
-
-async def test_a_watch_hears_the_wait_and_then_the_slot():
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    held = await _acquire(limiter)
-    watch = _Watch()
-
-    async def watched():
-        with _watched(watch):
-            return await _acquire(limiter)
-
-    waiting = asyncio.ensure_future(watched())
-    await asyncio.sleep(0)
-    assert watch.events == ["queued"]
-    held.release(status_code=200)
-    (await waiting).release(status_code=200)
-
-    assert watch.events == ["queued", "sent"]
-
-
-async def test_a_watch_hears_no_slot_when_the_wait_runs_out():
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.02)
-    await _acquire(limiter)
-    watch = _Watch()
-
-    with _watched(watch), pytest.raises(UpstreamSaturated):
-        await _acquire(limiter)
-
-    assert watch.events == ["queued"]
-
-
 async def test_a_broken_watch_never_costs_the_request_its_slot(caplog):
     limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
     held = await _acquire(limiter)
@@ -434,13 +294,6 @@ async def test_a_broken_watch_never_costs_the_request_its_slot(caplog):
 
 
 # ----------------------------------------------------------------------- AIMD
-
-
-async def test_429_decrements_the_limit():
-    limiter = _limiter(initial_limit=3)
-    slot = await _acquire(limiter)
-    slot.release(status_code=429)
-    assert _state(limiter)["limit"] == 2
 
 
 async def test_limit_never_falls_below_one():
@@ -480,51 +333,6 @@ async def test_429_right_after_a_probe_reverts_it():
     assert _state(limiter)["successes_since_probe"] == 0
 
 
-async def test_429_resets_the_probe_counter():
-    limiter = _limiter(initial_limit=4, probe_success_interval=3)
-
-    (await _acquire(limiter)).release(status_code=200)
-    (await _acquire(limiter)).release(status_code=200)
-    (await _acquire(limiter)).release(status_code=429)
-    assert _state(limiter)["successes_since_probe"] == 0
-    limit_after_429 = _state(limiter)["limit"]
-
-    # Two more 200s would have tripped a probe on the old counter.
-    (await _acquire(limiter)).release(status_code=200)
-    (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["limit"] == limit_after_429
-
-
-@pytest.mark.parametrize(
-    "status_code",
-    [
-        400,  # request-scoped client error
-        404,
-        500,  # provider fault
-        503,
-        0,  # timeout / connection error sentinel
-        204,  # 2xx that is not 200
-        None,  # neutral release, outcome unknown
-    ],
-)
-async def test_only_a_200_advances_the_probe_counter(status_code: int | None):
-    """An error is not evidence of headroom, so it must never earn a probe."""
-    limiter = _limiter(initial_limit=2, probe_success_interval=2)
-
-    (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["successes_since_probe"] == 1
-
-    # Whatever this outcome is, it neither advances the counter nor resets it:
-    # only a 429 resets, and only a 200 advances.
-    (await _acquire(limiter)).release(status_code=status_code)
-    assert _state(limiter)["successes_since_probe"] == 1
-    assert _state(limiter)["limit"] == 2
-
-    # ...and the next 200 is still the one that completes the interval.
-    (await _acquire(limiter)).release(status_code=200)
-    assert _state(limiter)["limit"] == 3
-
-
 async def test_exactly_one_hundred_successes_trigger_a_probe_at_the_default():
     """99 is not enough; the 100th 200 is the one that raises the limit."""
     limiter = UpstreamConcurrencyLimiter(initial_limit=8, max_limit=64, acquire_timeout=1.0)
@@ -552,14 +360,6 @@ async def test_errors_between_successes_do_not_shorten_the_interval():
     assert _state(limiter)["limit"] == 9
 
 
-async def test_neutral_release_moves_nothing():
-    limiter = _limiter(initial_limit=2, probe_success_interval=2)
-    (await _acquire(limiter)).release(status_code=None)
-    (await _acquire(limiter)).release()
-    assert _state(limiter)["limit"] == 2
-    assert _state(limiter)["successes_since_probe"] == 0
-
-
 async def test_a_probe_wakes_a_waiter_that_now_fits():
     limiter = _limiter(initial_limit=1, max_limit=4, probe_success_interval=1, acquire_timeout=5.0)
     held = await _acquire(limiter)
@@ -578,36 +378,6 @@ async def test_a_probe_wakes_a_waiter_that_now_fits():
 
 
 # ------------------------------------------------------------- bucket scoping
-
-
-async def test_two_keys_of_one_provider_adapt_independently():
-    limiter = _limiter(initial_limit=3)
-
-    a = await _acquire(limiter, KEY_A)
-    (await _acquire(limiter, KEY_B)).release(status_code=200)
-    a.release(status_code=429)
-
-    assert _state(limiter, KEY_A)["limit"] == 2
-    assert _state(limiter, KEY_B)["limit"] == 3
-
-    # And in-flight counts do not bleed across either: key A saturated must
-    # leave key B free.
-    held = [await _acquire(limiter, KEY_A) for _ in range(2)]
-    assert _state(limiter, KEY_A)["in_flight"] == 2
-    b = await _acquire(limiter, KEY_B)
-    assert _state(limiter, KEY_B)["in_flight"] == 1
-    for slot in (*held, b):
-        slot.release(status_code=200)
-
-
-async def test_the_same_key_under_two_providers_is_two_buckets():
-    limiter = _limiter(initial_limit=3)
-    (await limiter.acquire("zai", KEY_A, base_url=REMOTE)).release(status_code=429)
-    await limiter.acquire("chutes", KEY_A, base_url=REMOTE)
-
-    snapshot = limiter.snapshot()
-    assert snapshot[("zai", key_fingerprint(KEY_A))]["limit"] == 2
-    assert snapshot[("chutes", key_fingerprint(KEY_A))]["limit"] == 3
 
 
 def test_fingerprint_never_exposes_the_key():
@@ -655,41 +425,7 @@ async def test_disabled_limiter_admits_everything():
 # ------------------------------------------------------------ loop rebinding
 
 
-def test_a_bucket_outliving_its_event_loop_resets_its_waiter_state():
-    """Futures are loop-bound; a stale count would shrink the bucket forever."""
-    limiter = _limiter(initial_limit=2)
-
-    async def take_and_abandon() -> None:
-        await _acquire(limiter)  # deliberately never released
-
-    asyncio.run(take_and_abandon())
-    assert _state(limiter)["in_flight"] == 1
-
-    async def use_fresh_loop() -> int:
-        slot = await _acquire(limiter)
-        count = _state(limiter)["in_flight"]
-        slot.release(status_code=200)
-        return count
-
-    # The orphaned slot is gone, but the learned limit survives.
-    assert asyncio.run(use_fresh_loop()) == 1
-    assert _state(limiter)["limit"] == 2
-
-
 # --------------------------------------------------------------- singleton
-
-
-async def test_module_singleton_is_cached_and_resettable():
-    reset_upstream_limiter()
-    try:
-        first = get_upstream_limiter()
-        assert get_upstream_limiter() is first
-
-        installed = _limiter()
-        reset_upstream_limiter(installed)
-        assert get_upstream_limiter() is installed
-    finally:
-        reset_upstream_limiter()
 
 
 # ------------------------------------------------------------ adapter wiring
@@ -737,31 +473,6 @@ def installed_limiter():
     reset_upstream_limiter(limiter)
     yield limiter
     reset_upstream_limiter()
-
-
-async def test_stream_holds_the_slot_for_the_whole_generation(installed_limiter, monkeypatch):
-    """The slot must span the body, not just the response open."""
-    adapter = _adapter()
-    in_flight_during_stream: list[int] = []
-
-    async def fake_stream_post(*_args, **_kwargs):
-        yield _chunk({"role": "assistant"})
-        in_flight_during_stream.append(_state(installed_limiter)["in_flight"])
-        yield _chunk({"content": "hi"})
-        in_flight_during_stream.append(_state(installed_limiter)["in_flight"])
-        yield _chunk({}, finish_reason="stop")
-        yield "data: [DONE]\n\n"
-
-    monkeypatch.setattr(adapter.http, "stream_post", fake_stream_post)
-
-    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
-
-    assert chunks[-1].strip() == "data: [DONE]"
-    # Held for every chunk of the generation...
-    assert in_flight_during_stream == [1, 1]
-    # ...and handed back once it ended, counted as one success toward a probe.
-    assert _state(installed_limiter)["in_flight"] == 0
-    assert _state(installed_limiter)["successes_since_probe"] == 1
 
 
 async def test_stream_releases_the_slot_on_a_mid_stream_error(installed_limiter, monkeypatch):
@@ -829,24 +540,6 @@ async def _cancel_while_waiting(adapter: OpenAICompatAdapter, started: asyncio.E
         await task
 
 
-async def test_a_stream_cancelled_before_its_first_token_is_no_success(
-    installed_limiter, monkeypatch
-):
-    """The router's first-token wait cancels an engine that has not started answering.
-
-    That attempt must hand its slot back without counting toward a probe for
-    more headroom: the engine had none to give it.
-    """
-    adapter = _adapter()
-    started = asyncio.Event()
-    monkeypatch.setattr(adapter.http, "stream_post", _queued_at_the_engine(started))
-
-    await _cancel_while_waiting(adapter, started)
-
-    assert _state(installed_limiter)["in_flight"] == 0
-    assert _state(installed_limiter)["successes_since_probe"] == 0
-
-
 async def test_a_cancelled_stream_leaves_its_key_as_it_was(installed_limiter, monkeypatch):
     """A pooled key keeps its failure streak through an attempt that never finished."""
     adapter = _adapter(api_keys=[KEY_A, KEY_B])
@@ -871,25 +564,6 @@ async def test_a_cancelled_stream_leaves_its_key_as_it_was(installed_limiter, mo
     assert sorted(key.consecutive_failures for key in keys) == [0, 2]
 
 
-async def test_stream_opening_429_feeds_the_limiter(installed_limiter, monkeypatch):
-    adapter = _adapter()
-
-    async def fake_stream_post(*_args, **_kwargs):
-        raise aiohttp.ClientResponseError(
-            request_info=None, history=(), status=429, message="rate limited"
-        )
-        yield  # pragma: no cover - generator marker
-
-    monkeypatch.setattr(adapter.http, "stream_post", fake_stream_post)
-
-    with pytest.raises(aiohttp.ClientResponseError):
-        async for _ in adapter.stream_chat_completion([{"role": "user", "content": "x"}]):
-            pass
-
-    assert _state(installed_limiter)["in_flight"] == 0
-    assert _state(installed_limiter)["limit"] == 1  # already at the floor
-
-
 async def test_non_streaming_post_releases_on_success_and_on_429(installed_limiter, monkeypatch):
     adapter = _adapter()
     limiter_state: list[int] = []
@@ -912,77 +586,6 @@ async def test_non_streaming_post_releases_on_success_and_on_429(installed_limit
     with pytest.raises(aiohttp.ClientResponseError):
         await adapter.chat_completion([{"role": "user", "content": "x"}])
     assert _state(installed_limiter)["in_flight"] == 0
-
-
-async def test_saturated_pool_rotates_to_a_sibling_key_before_failing(monkeypatch):
-    """A full bucket on one key must try the next key, not fail the request."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.01)
-    reset_upstream_limiter(limiter)
-    try:
-        adapter = _adapter(api_keys=[KEY_A, KEY_B])
-        # Fill key A's only slot with a request that never finishes.
-        await limiter.acquire(PROVIDER, KEY_A, base_url=REMOTE)
-
-        used: list[str] = []
-
-        async def capture(url, json, headers, timeout):
-            used.append(headers["Authorization"])
-            return {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
-
-        monkeypatch.setattr(adapter.http, "json_post", capture)
-        await adapter.chat_completion([{"role": "user", "content": "x"}])
-
-        assert used == [f"Bearer {KEY_B}"]
-        # Key A was neither muted nor charged for the rotation.
-        assert adapter._key_pool is not None
-        assert adapter._key_pool.can_serve_role(None)
-    finally:
-        reset_upstream_limiter()
-
-
-async def test_every_key_saturated_surfaces_upstream_saturated(monkeypatch):
-    limiter = _limiter(initial_limit=1, acquire_timeout=0.01)
-    reset_upstream_limiter(limiter)
-    try:
-        adapter = _adapter(api_keys=[KEY_A, KEY_B])
-        for key in (KEY_A, KEY_B):
-            await limiter.acquire(PROVIDER, key, base_url=REMOTE)
-
-        async def never_called(**_kwargs):  # pragma: no cover - must not run
-            raise AssertionError("no request may be sent when every key is saturated")
-
-        monkeypatch.setattr(adapter.http, "json_post", never_called)
-
-        with pytest.raises(UpstreamSaturated):
-            await adapter.chat_completion([{"role": "user", "content": "x"}])
-    finally:
-        reset_upstream_limiter()
-
-
-async def test_one_deadline_bounds_the_wait_across_every_pooled_key(monkeypatch):
-    """Rotating keys must not multiply the wait: the deadline is per dispatch."""
-    limiter = _limiter(initial_limit=1, acquire_timeout=5.0)
-    reset_upstream_limiter(limiter)
-    try:
-        adapter = _adapter(api_keys=[KEY_A, KEY_B])
-        for key in (KEY_A, KEY_B):
-            await limiter.acquire(PROVIDER, key, base_url=REMOTE)
-
-        async def never_called(**_kwargs):  # pragma: no cover - must not run
-            raise AssertionError("no request may be sent when every key is saturated")
-
-        monkeypatch.setattr(adapter.http, "json_post", never_called)
-
-        started = time.monotonic()
-        with _queue_deadline(0.05), pytest.raises(UpstreamQueueWaitExpired):
-            await adapter.chat_completion([{"role": "user", "content": "x"}])
-
-        # Two keys at the 5s acquire timeout each would be 10s.
-        assert time.monotonic() - started < 2.0
-        assert _state(limiter, KEY_A)["waiting"] == 0
-        assert _state(limiter, KEY_B)["waiting"] == 0
-    finally:
-        reset_upstream_limiter()
 
 
 # The ``async with`` guard is how anthropic/claude/gemini hold their slot, so

@@ -61,6 +61,7 @@ function settingsResponse(
       key: SECTION_KEYS[section],
       value,
       value_type: 'bool',
+      security_relevant: false,
       default_value: section !== 'growth',
       description: 'Show this Analytics section.',
       min: null,
@@ -174,7 +175,7 @@ describe('AnalyticsTab overview', () => {
     },
   );
 
-  it('uses the existing defaults when an older backend omits the keys', async () => {
+  it('uses the defaults for switches the settings do not list', async () => {
     await act(async () => {
       render(<AnalyticsTab />);
     });

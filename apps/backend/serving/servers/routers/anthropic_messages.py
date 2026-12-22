@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
+import gc
 import json
+import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -29,6 +30,7 @@ import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from routing.backends import CloudBackend
 from routing.endpoint_health import failure_may_lose_prefix_cache
 from routing.endpoints import endpoint_id_for_adapter
 from routing.nimbus import NimbusRouter
@@ -43,11 +45,13 @@ from routing.protocols import RoutingRequestOptions
 from routing.routers import (
     AllCircuitsOpenError,
     TargetUnavailableError,
+    UnsupportedInputModalityError,
     adapter_supports_modalities,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
 from serving.adapters import dispatch_watch
+from serving.adapters.anthropic import unbilled_work_refusal
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
 from serving.adapters.anthropic_translator import (
     ATTEMPT_START_SINK_KEY,
@@ -60,9 +64,14 @@ from serving.adapters.anthropic_translator import (
     openai_response_to_anthropic,
     openai_usage_record,
 )
-from serving.adapters.dispatch_watch import DispatchRecord
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    OutputFloor,
+    hidden_reasoning_rate,
+)
 from serving.adapters.engine_admission import admission_context
-from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
+from serving.adapters.key_pool import KeyPool, KeyPoolEmpty, KeyPoolExhausted
 from serving.adapters.reasoning_effort import (
     ReasoningEffortRefused,
     effort_contract,
@@ -82,6 +91,7 @@ from serving.auto_mode import (
     session_key,
     strip_foreign_thinking,
 )
+from serving.batch.admission import MAX_JSON_DEPTH
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.batch.targets import AdapterRequirement
 from serving.config.app_config import config_value, on_change
@@ -118,6 +128,7 @@ from serving.servers.auth import (
 from serving.servers.concurrency import (
     enforce_count_tokens_concurrency,
     enforce_user_concurrency,
+    estimated_as,
 )
 from serving.servers.deps import (
     get_completions_logger,
@@ -127,8 +138,16 @@ from serving.servers.deps import (
     get_router,
 )
 from serving.servers.model_availability import model_not_found_detail
+from serving.servers.request_body import decode_json_body, take_json_body
 from serving.servers.routers.routing_info import RoutingInfo, merge_adapter_routing
+from serving.servers.routers.routing_refusal import (
+    NO_ROUTE_RETRY_AFTER_SECONDS,
+    no_route_refusal,
+    unsupported_modality_message,
+    unsupported_modality_refusal,
+)
 from serving.servers.routewise_compat import RouteWiseRouter
+from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.bounded_log import bound_rejected_log_payload
@@ -140,7 +159,11 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers, probe_marker_in
-from serving.utils.token_utils import optional_token_count, usage_count
+from serving.utils.token_utils import (
+    optional_token_count,
+    usage_count,
+    with_completion_at_least,
+)
 from serving.utils.tokens import (
     estimate_prompt_tokens_bounded,
     estimate_text_tokens,
@@ -237,6 +260,7 @@ _ERROR_TYPE_BY_STATUS = {
     401: "authentication_error",
     403: "permission_error",
     404: "not_found_error",
+    413: "request_too_large",
     429: "rate_limit_error",
     500: "api_error",
     502: "api_error",
@@ -365,25 +389,14 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
             headers=dict(exc.headers or {}),
         )
 
+    from serving.servers.middleware.error import log_http_error
     from serving.utils.errors import categorize_exception
 
     err_type = categorize_exception(exc)
-    log_fn = logger.error if exc.status_code >= 500 else logger.warning
-    log_fn(
-        "http_error",
-        extra={
-            "error_type": err_type,
-            "status_code": exc.status_code,
-            "path": request.url.path,
-            "method": request.method,
-            # Logged unconditionally, because the response below may not carry
-            # it: redaction is about the response only, and a detail the client
-            # never sees still has to be reconstructible from the log line that
-            # shares its X-Request-ID.
-            "detail": str(exc.detail)[:2000],
-        },
-        exc_info=exc if exc.status_code >= 500 else None,
-    )
+    # Under the neutral ``serving.servers.errors`` logger: this handler answers
+    # every path, not only this router's. The detail is logged whatever the
+    # response below carries.
+    log_http_error(request, exc, err_type)
 
     # ``safe_detail_text`` rather than ``str(exc.detail)`` on both arms below.
     # A string detail is developer-authored contract text and is kept verbatim
@@ -417,12 +430,51 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
 #: How many ``loc`` paths a 422 body will name. A caller controls how many
 #: validation errors one request produces -- a 500-element array of malformed
 #: objects yields 500 entries -- so the field list is capped to keep the
-#: response bounded. The log line below carries the full set either way.
+#: response bounded. The log line below carries more of them.
 _MAX_REPORTED_VALIDATION_FIELDS = 10
+
+#: How many validation errors the log line renders. It keeps 2,000 characters,
+#: which a few dozen fill, and a body can fail once per element it holds:
+#: rendering every one cost as much as the body held, to be cut to that.
+_MAX_LOGGED_VALIDATION_ERRORS = 64
+
+#: Most characters of one ``loc`` segment, or of an error's type or message,
+#: that the log line or the 422 renders, and most segments of a ``loc``. A
+#: ``dict[str, ...]`` field's key is a segment, and the caller's, of any length.
+_MAX_VALIDATION_TEXT_CHARS = 256
+_MAX_VALIDATION_LOC_PARTS = 32
+
+
+def _short(value: Any) -> Any:
+    """*value*, cut to :data:`_MAX_VALIDATION_TEXT_CHARS` if it is longer text."""
+    if isinstance(value, str) and len(value) > _MAX_VALIDATION_TEXT_CHARS:
+        return value[:_MAX_VALIDATION_TEXT_CHARS] + "…"
+    return value
+
+
+def _bounded_loc(loc: Any) -> Any:
+    """*loc* itself, or its first segments each cut short when it is longer than that."""
+    if not isinstance(loc, tuple | list):
+        return _short(loc)
+    if len(loc) <= _MAX_VALIDATION_LOC_PARTS and not any(
+        isinstance(part, str) and len(part) > _MAX_VALIDATION_TEXT_CHARS for part in loc
+    ):
+        return loc
+    return tuple(_short(part) for part in loc[:_MAX_VALIDATION_LOC_PARTS])
+
+
+def _logged_validation_error(error: Any) -> Any:
+    """The type, ``loc`` and message of one validation error, each bounded, for the log line."""
+    if not isinstance(error, dict):
+        return "<error>"
+    logged = {key: _short(error[key]) for key in ("type", "loc", "msg") if key in error}
+    if "loc" in logged:
+        logged["loc"] = _bounded_loc(error["loc"])
+    return logged
 
 
 def _validation_field_paths(errors: list[Any] | None) -> list[str]:
-    """Return the ``loc`` paths of a validation error, and nothing else.
+    r"""Return the ``loc`` paths of a validation error, and nothing else.
 
     Only ``loc`` is read. ``input`` (the caller's submitted value) and ``ctx``
     (which can embed that value in a custom validator's message) are never
@@ -433,12 +485,22 @@ def _validation_field_paths(errors: list[Any] | None) -> list[str]:
     caller-derived segment that can appear is a mapping *key* on a
     ``dict[str, ...]`` field -- a key name, never a value -- which is why
     publishing ``loc`` does not reopen the echo that publishing ``input`` was.
+
+    A character UTF-8 cannot encode, a lone surrogate from a JSON ``\ud800``
+    escape in such a key, comes back as that escape: sent as it came, it would
+    make the 422 impossible to render, and the caller would get a 500 instead.
+    Pydantic already replaces one in the paths it builds; a validation error
+    raised by hand carries whatever it was given.
     """
     paths: list[str] = []
-    for err in errors or []:
+    # The first errors only: errors that share their paths would be read to
+    # the end of a list as long as the body.
+    for err in (errors or [])[:_MAX_LOGGED_VALIDATION_ERRORS]:
         if not isinstance(err, dict):
             continue
-        path = ".".join(str(part) for part in (err.get("loc") or ()))
+        loc = _bounded_loc(err.get("loc") or ())
+        path = ".".join(str(part) for part in (loc if isinstance(loc, tuple | list) else (loc,)))
+        path = path.encode("utf-8", "backslashreplace").decode("utf-8")
         if path and path not in paths:
             paths.append(path)
         if len(paths) >= _MAX_REPORTED_VALIDATION_FIELDS:
@@ -533,12 +595,7 @@ async def anthropic_aware_validation_exception_handler(
     # on route names to identify credentials: mounts and future endpoints
     # must receive the same protection. ``ctx`` can carry submitted values too.
     detail = (
-        str(
-            [
-                {key: error[key] for key in ("type", "loc", "msg") if key in error}
-                for error in errors
-            ]
-        )
+        str([_logged_validation_error(error) for error in errors[:_MAX_LOGGED_VALIDATION_ERRORS]])
         if errors is not None
         else _unrenderable_validation_detail(exc, errors_failure)
     )
@@ -630,7 +687,8 @@ class _SpillCarry:
     The second pass is the same request, on the cloud routes only: it keeps the
     first pass's ``request_id`` and ``start``, so its log row counts the time
     the request waited at the process and matches its ``route_offload``
-    line. ``dispatched`` is set once the second pass claims a cloud route, after
+    line. It keeps its Nimbus owner across strategy changes. ``dispatched``
+    is set once the second pass claims a cloud route, after
     which it logs its own outcome. A failure before that is logged by the first
     pass, whose stream may already have answered 200.
     """
@@ -638,6 +696,7 @@ class _SpillCarry:
     request_id: str
     start: float
     offload: str
+    nimbus: NimbusRouter | None = None
     dispatched: bool = False
 
 
@@ -693,15 +752,11 @@ def _routewise_router(services: MessagesServices, canonical: str) -> RouteWiseRo
     return router if isinstance(router, RouteWiseRouter) else None
 
 
-class _RouteWiseMessagesDispatcher:
-    """Translate ``/v1/messages`` calls onto a :class:`RouteWiseRouter`.
+class _RoutedMessagesDispatcher:
+    """Translate Messages for a RouteWise model or an OpenAI-compatible Nimbus cloud pool.
 
-    Used for online ``router: routewise`` models and ``NimbusRouter`` cloud
-    offloads when every candidate route in scope speaks the OpenAI protocol
-    (``native_format == "openai"``). RouteWise owns per-attempt health claims,
-    circuit-breaker recording, reservations, hedging, and pre-first-token
-    re-solve fallback internally; this wrapper supplies the Anthropic<->OpenAI
-    envelope and records the resulting ``_routing`` metadata into ``usage_sink``.
+    The router owns selection, health claims and fallback. This wrapper converts
+    the protocol and carries the actual serving endpoint's metadata to the log.
     """
 
     native_format = "openai"
@@ -709,7 +764,7 @@ class _RouteWiseMessagesDispatcher:
     def __init__(
         self,
         *,
-        router: RouteWiseRouter,
+        router: RouteWiseRouter | CloudBackend,
         canonical: str,
         representative_adapter: Any,
         modalities: frozenset[str],
@@ -741,6 +796,7 @@ class _RouteWiseMessagesDispatcher:
         oai_params["routing_options"] = RoutingRequestOptions(
             required_modalities=self.modalities,
             endpoint_scope=self.endpoint_scope,
+            affinity=not isinstance(self.router, CloudBackend),
         )
         return oai_messages, oai_params
 
@@ -752,7 +808,7 @@ class _RouteWiseMessagesDispatcher:
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Dispatch a non-streaming Messages call through ``RouteWiseRouter``."""
+        """Dispatch a non-streaming Messages call through the selected router."""
         del extra_headers
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=False
@@ -764,7 +820,9 @@ class _RouteWiseMessagesDispatcher:
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
                 usage_sink[ROUTING_SINK_KEY] = dict(exc_routing)
             raise
-        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        resp = openai_response_to_anthropic(
+            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
+        )
         if usage_sink is not None and isinstance(oai_resp, dict):
             upstream_usage = oai_resp.get("usage")
             if isinstance(upstream_usage, dict) and upstream_usage:
@@ -782,7 +840,7 @@ class _RouteWiseMessagesDispatcher:
         usage_sink: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> AsyncGenerator[bytes, None]:
-        """Dispatch a streaming Messages call through ``RouteWiseRouter``."""
+        """Dispatch a streaming Messages call through the selected router."""
         del extra_headers
         oai_messages, oai_params = self._prepare_openai_call(
             body, request_id=request_id, stream=True
@@ -797,7 +855,9 @@ class _RouteWiseMessagesDispatcher:
         if usage_sink is not None:
             usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
         translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""), input_tokens_estimate=input_estimate
+            model=body.get("model", ""),
+            input_tokens_estimate=input_estimate,
+            stop_sequences=body.get("stop_sequences"),
         )
         upstream = self.router.stream_chat_completion(self.canonical, oai_messages, **oai_params)
         async with contextlib.aclosing(upstream) as upstream_iter:
@@ -1111,8 +1171,8 @@ def _pick_adapter_for_role(adapters, user_role: str):
 
     Falls back to the first candidate when none can serve the role, so the
     resulting error is the same one the caller would have seen before: the
-    request is genuinely unservable, and the adapter raises the 429 the handler
-    already maps.
+    request is genuinely unservable, and the adapter raises the key-pool error
+    the handler already maps (429, or 503 when the pool holds no key at all).
     """
     for entry in adapters:
         candidate = entry[0]
@@ -1366,8 +1426,9 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 # `supported_params` lists it (openai_compat). What was missing is the
 # translation and, more importantly, the domain check: the accepted values are
 # per-model (glm-5.3 takes low/high/max and has no medium), so a value this
-# model never declared is dropped here with a warning rather than sent upstream
-# to become a 400 nobody can trace back to a CLI flag.
+# model never declared is dropped here, and logged, rather than sent upstream
+# to become a 400 nobody can trace back to a CLI flag. The line is INFO: the
+# drop is the documented outcome, and a client can repeat it on every request.
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
@@ -1422,14 +1483,14 @@ def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> N
         body["reasoning_effort"] = effort
         return
     if not contract.forwards:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} does not support reasoning_effort"
         )
         return
     declared = contract.levels or ()
     if effort not in declared:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} declares {sorted(declared)}"
         )
@@ -1564,8 +1625,12 @@ def _schedule_log_store_task(
     user_id: str | None = None,
     completions_logger=None,
     charge: bool | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     """Schedule a background log store task (fire-and-forget).
+
+    ``served_model_id`` is the model that served the request where ``model_id``
+    is another name for it (a catalog alias).
 
     ``error`` is the user-facing, scrubbed message (also returned to the
     client). ``operator_error`` is the richer operator-facing cause (secrets and
@@ -1640,6 +1705,7 @@ def _schedule_log_store_task(
     log_payload: dict[str, Any] = {
         "request_id": request_id,
         "model_id": model_id,
+        "served_model_id": served_model_id,
         "provider": provider,
         "prompt": prompt_for_log,
         "response": response,
@@ -1862,7 +1928,7 @@ def _finalize_block(block: dict) -> None:
         raw = block.pop("_partial_json")
         try:
             block["input"] = json.loads(raw) if raw else block.get("input") or {}
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             if raw:
                 block["input"] = raw  # type: ignore[assignment]
 
@@ -1923,11 +1989,14 @@ def _estimate_request_input_tokens(request_payload: dict[str, Any] | None) -> in
     return estimate_prompt_tokens_bounded(est_messages, extra_texts=tool_texts)
 
 
-def _accumulated_output_text(response_acc: dict | None) -> str:
-    """Concatenate assistant text/thinking/tool-call JSON from the accumulated response.
+def _accumulated_output_text(response_acc: dict | None, *, thinking: bool = True) -> str:
+    """Concatenate assistant text, thinking and tool calls from the accumulated response.
 
     Used for an output-token estimate when the upstream omitted usage. Expects a
-    finalized accumulator (tool_use ``input`` already resolved).
+    finalized accumulator (tool_use ``input`` already resolved). A tool call
+    counts its name as well as its arguments, as the chat surface counts it:
+    the model generated both, and a call with no arguments is still an answer.
+    Thinking text is left out when *thinking* is false.
     """
     if not isinstance(response_acc, dict):
         return ""
@@ -1938,9 +2007,12 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
         btype = block.get("type")
         if btype == "text" and isinstance(block.get("text"), str):
             parts.append(block["text"])
-        elif btype == "thinking" and isinstance(block.get("thinking"), str):
+        elif btype == "thinking" and thinking and isinstance(block.get("thinking"), str):
             parts.append(block["thinking"])
         elif btype == "tool_use":
+            name = block.get("name")
+            if isinstance(name, str):
+                parts.append(name)
             inp = block.get("input")
             if isinstance(inp, str):
                 parts.append(inp)
@@ -1950,10 +2022,27 @@ def _accumulated_output_text(response_acc: dict | None) -> str:
     return "".join(parts)
 
 
+def _relayed_output(response_acc: dict | None) -> bool:
+    """Whether the stream relayed anything generated: text, thinking text or a tool call.
+
+    A tool call counts from the block that opens it, before any argument has
+    arrived: its name alone can be the answer (one tool per choice).
+    """
+    if not isinstance(response_acc, dict):
+        return False
+    return any(
+        isinstance(block, dict) and block.get("type") == "tool_use"
+        for block in response_acc.get("content") or []
+    ) or bool(_accumulated_output_text(response_acc))
+
+
 def _resolve_stream_usage(
     request_usage: dict[str, Any],
     response_acc: dict | None,
     request_payload: dict[str, Any] | None,
+    *,
+    output_floor: int = 0,
+    withheld_text: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Resolve the usage to log for a streaming request, recovering lost counts.
 
@@ -1977,7 +2066,11 @@ def _resolve_stream_usage(
       2. Estimate input tokens from the request payload (messages, system and
          tool definitions).
       3. Output: the larger of any observed count and an estimate from the
-         accumulated assistant content.
+         accumulated assistant content and *withheld_text* (generated text a
+         processor kept from the client, ``DispatchRecord.withheld_output``),
+         and at least *output_floor*: the floor a stream cut off after
+         reasoning it did not show is billed (:func:`_hidden_reasoning_floor`),
+         0 for any other.
 
     Returns ``(usage, estimated)`` where ``usage`` is the Anthropic-shaped dict
     and ``estimated`` is True when any field was filled by estimation.
@@ -2046,12 +2139,75 @@ def _resolve_stream_usage(
         value = acc_usage.get("output_tokens")
         if isinstance(value, int) and value > 0:
             observed_output = value
-    est_out = _bounded_text_tokens(_accumulated_output_text(response_acc))
+    est_out = max(
+        _bounded_text_tokens(_accumulated_output_text(response_acc) + withheld_text),
+        output_floor,
+    )
     base["output_tokens"] = max(observed_output, est_out)
     if est_out > observed_output:
         estimated = True
 
     return base, estimated
+
+
+def _hidden_reasoning_floor(response_acc: dict | None, dispatch: DispatchRecord) -> OutputFloor:
+    """The least output a stream cut off before its usage is billed, when it reasoned out of sight.
+
+    Anthropic bills thinking as output whether its text is omitted or
+    summarized, and counts it only in the terminal ``message_delta``; an
+    OpenAI-compatible upstream that reasons, asked or by default
+    (``hides_reasoning``), counts what it reasoned only in its final usage. A
+    stream cut off after part of the answer would otherwise be billed for its
+    relayed text alone. The adapter that read such reasoning reports it with
+    the most output its request let the upstream generate, as sent: the
+    ``max_tokens`` the native passthrough forwarded as the client wrote it, the
+    one a translated route sent after clamping it, or the route's
+    ``max_output_length`` when it sent none. Never a field of the client's body
+    that no upstream saw. Once anything generated -- answer, tool call or
+    thinking summary -- was relayed, the floor is that cap or, when less, what
+    the relayed attempt can have generated since it was sent at
+    ``HIDDEN_REASONING_TOKENS_PER_SECOND`` (``DispatchRecord.output_floor``);
+    :data:`NO_FLOOR` before then, and when no adapter reported hidden reasoning.
+    """
+    if not _relayed_output(response_acc):
+        return NO_FLOOR
+    return dispatch.output_floor(hidden_reasoning_rate())
+
+
+def _with_reported_usage(
+    request_usage: dict[str, Any],
+    reported: dict[str, Any] | None,
+    response_acc: dict | None,
+    *,
+    withheld_text: str = "",
+) -> tuple[dict[str, Any], bool]:
+    """*request_usage*, or the usage an adapter reported mid-stream when it flushed none.
+
+    A translated stream's adapter flushes the upstream's usage into the sink
+    only once the upstream finished. One that read the usage as it arrived
+    (``dispatch_watch.report_usage``: Gemini's usage metadata) has the counts so
+    far for a stream cut off before then. They are the upstream's, but its
+    completion count can trail what the stream relayed, or be missing, so the
+    completion is at least an estimate of the relayed output
+    (``token_utils.with_completion_at_least``): text and tool calls, and
+    thinking text and *withheld_text* (generated text a processor kept from
+    the client) unless a reasoning count was reported, which counts them.
+    Returns the usage and whether that estimate raised it.
+    """
+    if (
+        not reported
+        or OPENAI_USAGE_SINK_KEY in request_usage
+        or request_usage.get("input_tokens")
+        or request_usage.get("output_tokens")
+    ):
+        return request_usage, False
+    record = openai_usage_record(reported)
+    reasoning_counted = bool(record.get("reasoning_tokens"))
+    relayed = _accumulated_output_text(response_acc, thinking=not reasoning_counted)
+    if not reasoning_counted:
+        relayed += withheld_text
+    record, raised = with_completion_at_least(record, _bounded_text_tokens(relayed))
+    return {**request_usage, OPENAI_USAGE_SINK_KEY: record}, raised
 
 
 def _resolve_messages_log_routing(
@@ -2062,7 +2218,7 @@ def _resolve_messages_log_routing(
     router_exec: Any,
     canonical: str,
     request_id: str,
-    routewise_dispatched: bool,
+    router_dispatched: bool,
 ) -> tuple[str, dict[str, str], dict[str, Any], float | None, RoutingInfo | None]:
     """Resolve ``(provider, pricing, metadata, upstream_cost_usd, routing_info)`` for logging."""
     if isinstance(raw_routing, dict) and raw_routing:
@@ -2072,7 +2228,7 @@ def _resolve_messages_log_routing(
         )
         provider = routing_info.provider or (
             fallback_adapter.config.provider
-            if not routewise_dispatched and fallback_adapter is not None
+            if not router_dispatched and fallback_adapter is not None
             else "router"
         )
         pricing: dict[str, str] | None = None
@@ -2086,7 +2242,7 @@ def _resolve_messages_log_routing(
                     if endpoint_id_for_adapter(cand_adapter) == routing_info.endpoint_id:
                         pricing = effective_pricing(cand_adapter.config)
                         break
-            if pricing is None and not routewise_dispatched and fallback_adapter is not None:
+            if pricing is None and not router_dispatched and fallback_adapter is not None:
                 pricing = effective_pricing(fallback_adapter.config)
         raw_cost = raw_routing.get("upstream_cost_usd")
         upstream_cost_usd = (
@@ -2100,7 +2256,7 @@ def _resolve_messages_log_routing(
         }
         return provider, pricing or {}, merged_metadata, upstream_cost_usd, routing_info
 
-    if routewise_dispatched:
+    if router_dispatched:
         stripped_metadata = {k: v for k, v in base_metadata.items() if k != "endpoint_id"}
         return "router", {}, stripped_metadata, None, None
     return (
@@ -2184,6 +2340,7 @@ def _log_failure(
     completions_logger=None,
     provider: str | None = None,
     pricing: dict[str, str] | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
@@ -2191,6 +2348,7 @@ def _log_failure(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider if provider is not None else adapter.config.provider,
             usage={},
             latency_ms=latency_ms,
@@ -2225,6 +2383,7 @@ def _finalize_cancelled_message(
     completions_logger=None,
     provider_override: str | None = None,
     pricing_override: dict[str, str] | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -2279,6 +2438,7 @@ def _finalize_cancelled_message(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider_override
             if provider_override is not None
             else adapter.config.provider,
@@ -2298,50 +2458,121 @@ def _finalize_cancelled_message(
         logger.exception(f"[{request_id}] Logging a cancelled request failed")
 
 
-_SSE_LEFTOVER_CAP = 65536
+_SSE_MAX_FRAME_CHARS = MAX_FRAME_CHARS
+# Two consecutive SSE line endings (CRLF, lone CR, or LF). ``\r(?!\n)`` keeps
+# a single CRLF indivisible so the regex cannot backtrack and split ``\r\n``
+# into ``\r`` + ``\n``.
+_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)")
 
 
-def _parse_sse_chunk(buffer: bytes, raw: bytes) -> tuple[list[tuple[str, str]], bytes]:
-    r"""Extract complete SSE events from *buffer* + *raw*; return (events, leftover).
+class _MessagesSSEParser:
+    """Incremental SSE framing for ``/v1/messages`` stream accounting.
 
-    Events are delimited by a blank line; both ``\n\n`` and ``\r\n\r\n``
-    are recognized. The trailing partial event is returned as *leftover* so the
-    caller can prepend it to the next chunk. Leftover is capped at
-    ``_SSE_LEFTOVER_CAP`` bytes; a malformed stream without separators will be
-    discarded rather than grow without bound.
+    Wraps the shared linear-time :class:`SSEParser` so batched chunks, split
+    CRLF/UTF-8 sequences and large frames (such as buffered tool-call
+    arguments past 64 KiB) are parsed without quadratic rescanning or silent
+    truncation, while keeping accounting best-effort: an unterminated frame
+    past ``max_frame_chars`` is dropped until the next blank line rather than
+    disrupting the forwarded client stream.
     """
-    buffer = buffer + raw
-    events: list[tuple[str, str]] = []
-    pos = 0
-    while True:
-        sep_n = buffer.find(b"\n\n", pos)
-        sep_r = buffer.find(b"\r\n\r\n", pos)
-        if sep_n >= 0 and (sep_r < 0 or sep_n < sep_r):
-            sep, sep_len = sep_n, 2
-        elif sep_r >= 0:
-            sep, sep_len = sep_r, 4
-        else:
+
+    __slots__ = (
+        "_drop_tail",
+        "_dropping_oversized",
+        "_max_frame_chars",
+        "_oversized_dropped",
+        "_parser",
+    )
+
+    def __init__(self, *, max_frame_chars: int = _SSE_MAX_FRAME_CHARS) -> None:
+        self._max_frame_chars = max_frame_chars
+        self._parser = SSEParser(max_frame_chars=max_frame_chars)
+        self._oversized_dropped = False
+        self._dropping_oversized = False
+        self._drop_tail = b""
+
+    def feed(self, raw: bytes) -> list[tuple[str, str]]:
+        """Feed *raw* bytes and return complete ``(event_type, data)`` pairs."""
+        events: list[tuple[str, str]] = []
+        pending = raw
+        while pending:
+            if self._dropping_oversized:
+                rest = self._consume_oversized(pending)
+                if rest is None:
+                    break
+                self._dropping_oversized = False
+                self._drop_tail = b""
+                pending = rest
+                continue
+            try:
+                messages = self._parser.feed(pending)
+            except SSEFrameTooLarge as exc:
+                events.extend(self._to_events(exc.messages))
+                if not self._oversized_dropped:
+                    self._oversized_dropped = True
+                    logger.warning(
+                        "Messages SSE accounting frame exceeded %d chars without ending; "
+                        "dropping oversized partial frame",
+                        self._max_frame_chars,
+                    )
+                self._drop_tail = self._parser.trailing_eol_bytes
+                self._dropping_oversized = True
+                self._parser = SSEParser(max_frame_chars=self._max_frame_chars)
+                break
+            events.extend(self._to_events(messages))
             break
-        block = buffer[pos:sep].decode("utf-8", errors="replace").strip()
-        pos = sep + sep_len
-        if not block:
-            continue
-        event_type = ""
-        data_lines: list[str] = []
-        # LF, not ``str.splitlines``: that also breaks on U+2028, U+2029 and
-        # U+0085, which JSON carries raw inside strings. A CRLF line keeps its
-        # CR here, and the strip below removes it.
-        for line in block.split("\n"):
-            if line.startswith("event:"):
-                event_type = line[len("event:") :].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[len("data:") :].strip())
-        if data_lines:
-            events.append((event_type, "\n".join(data_lines)))
-    leftover = buffer[pos:]
-    if len(leftover) > _SSE_LEFTOVER_CAP:
-        leftover = b""
-    return events, leftover
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush any unterminated trailing event on a clean end of body."""
+        if self._dropping_oversized:
+            self._dropping_oversized = False
+            self._drop_tail = b""
+            return []
+        if self._parser.has_incomplete_utf8:
+            # The stream ended mid-multibyte UTF-8 sequence, so the trailing
+            # frame on the wire is genuinely truncated and must not be credited
+            # or terminated as a complete event.
+            self._parser.flush()
+            return []
+        return self._to_events(self._parser.flush())
+
+    def _consume_oversized(self, raw: bytes) -> bytes | None:
+        """Discard *raw* until the next SSE blank line; return trailing bytes or None."""
+        combined = self._drop_tail + raw
+        if combined.endswith(b"\r"):
+            held_cr = b"\r"
+            scan = combined[:-1]
+        else:
+            held_cr = b""
+            scan = combined
+        match = _SSE_BLANK_LINE_RE.search(scan)
+        if match is not None:
+            return combined[match.end() :]
+        if scan.endswith(b"\r\n"):
+            self._drop_tail = b"\r\n" + held_cr
+        elif scan.endswith(b"\n"):
+            self._drop_tail = b"\n" + held_cr
+        elif scan.endswith(b"\r"):
+            self._drop_tail = b"\r" + held_cr
+        else:
+            self._drop_tail = held_cr
+        return None
+
+    @staticmethod
+    def _to_events(messages: list[SSEMessage] | tuple[SSEMessage, ...]) -> list[tuple[str, str]]:
+        events: list[tuple[str, str]] = []
+        for message in messages:
+            if not message.data:
+                continue
+            event_type = (message.event or "").strip()
+            data = (
+                "\n".join(line.strip() for line in message.data.split("\n"))
+                if "\n" in message.data
+                else message.data.rstrip()
+            )
+            events.append((event_type, data))
+        return events
 
 
 def _shape_error(body: dict[str, Any]) -> str | None:
@@ -2416,17 +2647,58 @@ _NESTED_TOO_DEEPLY = "Request body is nested too deeply"
 
 
 def _copy_of(body: dict[str, Any]) -> dict[str, Any] | None:
-    """Return a deep copy of *body*, or None when it is nested too deeply to copy.
+    """Return a copy of *body*'s objects and arrays, or None when it is nested too deeply.
 
-    ``copy.deepcopy`` recurses for every level of nesting, and past about 500
-    levels it reaches the interpreter's recursion limit: a client's own
-    nesting raised ``RecursionError``, answered 500, which the 5xx-rate alert
-    counts against the gateway. The caller answers None with a 400.
+    Dispatch may rewrite a body's objects and arrays in place; its text and
+    numbers cannot change, so the copy shares them with *body*, as
+    ``copy.deepcopy`` did, and a body of long text costs it only its
+    containers. Each container is copied in C (``dict``, ``list``) by a walk
+    that keeps its own stacks, as
+    :func:`~serving.batch.admission.nests_too_deeply` does: unlike
+    ``copy.deepcopy``, it does not recurse, call itself for every string and
+    number, or keep a memo of everything it copied. A body nested more than
+    :data:`~serving.batch.admission.MAX_JSON_DEPTH` levels is not copied, as
+    the batch path refuses one at admission, and the caller answers None with
+    a 400.
+
+    The garbage collector is paused while the walk runs. The copy makes no
+    reference cycle, so a collection could free nothing it made, and the
+    collections its containers set off would cost several times the copy: at
+    the value bound, 0.4 s of CPU for a body of lists nested fifty deep
+    instead of 0.15 s, the young collections it leaves for later included.
     """
+    collecting = gc.isenabled()
+    gc.disable()
     try:
-        return copy.deepcopy(body)
-    except RecursionError:
-        return None
+        return _copied_containers(body)
+    finally:
+        if collecting:
+            gc.enable()
+
+
+def _copied_containers(body: dict[str, Any]) -> dict[str, Any] | None:
+    """The walk of :func:`_copy_of`, which pauses the collector for it."""
+    root = dict(body)
+    containers: list[Any] = [root]
+    depths = [1]
+    while containers:
+        container = containers.pop()
+        depth = depths.pop()
+        children = container.items() if isinstance(container, dict) else enumerate(container)
+        for place, child in children:
+            if isinstance(child, dict):
+                child = dict(child)
+            elif isinstance(child, list):
+                child = list(child)
+            else:
+                continue
+            if depth >= MAX_JSON_DEPTH:
+                return None
+            # A value replaced in place: the container keeps its size.
+            container[place] = child
+            containers.append(child)
+            depths.append(depth + 1)
+    return root
 
 
 # --- Protocol execution, shared with the batch worker (issue #1690) ----------
@@ -2674,6 +2946,7 @@ async def _unstarted_stream_release() -> AsyncIterator[list[MessagesStream]]:
 
 @router.post("/v1/messages", response_model=None)
 @router.post("/anthropic/v1/messages", response_model=None)
+@estimated_as("messages")
 async def anthropic_messages(
     request: Request,
     user_ctx: dict = Depends(verify_api_key),
@@ -2692,7 +2965,9 @@ async def anthropic_messages(
     admitted (``serving.experiments.edge``).
     """
     try:
-        body: Any = await request.json()
+        body: Any = await take_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         body = MALFORMED_BODY
     outcome = await execute_messages(
@@ -2995,7 +3270,11 @@ async def execute_messages(
     # Auto selection (and the small-budget reroute above) happen after the
     # concurrency dependency admitted the virtual model. Count the request on
     # the final concrete canonical model for the remainder of its lifetime.
-    ctx.admission.retarget(route_canonical_model_id(_route, canonical))
+    route_model = route_canonical_model_id(_route, canonical)
+    ctx.admission.retarget(route_model)
+    # ``api_logs.served_model_id``. A shadow goes where its experiment sends it,
+    # which only the experiment's runner knows, so its row leaves this unset.
+    served_model_id = route_model if ctx.shadow is None else None
 
     forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
 
@@ -3038,15 +3317,17 @@ async def execute_messages(
             request_id=request_id,
         )
     is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
-    routewise_dispatcher: _RouteWiseMessagesDispatcher | None = None
-    nimbus = (
-        _nimbus_router(services, canonical)
-        if auto_selection is None
+    dispatcher: _RoutedMessagesDispatcher | None = None
+    observation_router: RouteWiseRouter | None = None
+    nimbus = carry.nimbus if carry is not None else None
+    if (
+        nimbus is None
+        and auto_selection is None
         and reroute_info is None
         and constraints.adapter_requirement is None
         and services.dispatch is None
-        else None
-    )
+    ):
+        nimbus = _nimbus_router(services, canonical)
     if nimbus is not None:
         plan_messages, plan_tools = prefill_inputs(body)
         modalities = message_modalities(body)
@@ -3076,6 +3357,12 @@ async def execute_messages(
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
+            if not router_exec.accepts_input_modalities(canonical, modalities):
+                # No enabled route takes the media, as the nimbus router itself
+                # answers it: the request's to change, not a 503 to retry.
+                return _unroutable(
+                    400, unsupported_modality_message(model_id, modalities), "unsupported_modality"
+                )
             return _unroutable(
                 503,
                 f"No provider is currently available for model '{model_id}'",
@@ -3099,8 +3386,8 @@ async def execute_messages(
                 # asked, or none could take it at all.
                 offload_reason = asked.offload
                 _log_offload(canonical, offload_reason, request_id)
-            cloud_rw = nimbus.cloud_routewise_router
-            if isinstance(cloud_rw, RouteWiseRouter) and asked.cloud:
+            cloud_pool = nimbus.cloud_backend
+            if cloud_pool is not None and asked.cloud:
                 cloud_candidates = [
                     entry[0]
                     for entry in _route.adapters
@@ -3116,8 +3403,9 @@ async def execute_messages(
                         return _messages_error(
                             exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                         )
-                    routewise_dispatcher = _RouteWiseMessagesDispatcher(
-                        router=cloud_rw,
+                    observation_router = nimbus.cloud_routewise_router
+                    dispatcher = _RoutedMessagesDispatcher(
+                        router=cloud_pool,
                         canonical=canonical,
                         representative_adapter=chosen,
                         modalities=modalities,
@@ -3149,6 +3437,16 @@ async def execute_messages(
                             f"Model '{model_id}' does not support {unsupported[0]} input",
                             "unsupported_modality",
                         )
+                    if not router_exec.accepts_input_modalities(canonical, modalities):
+                        # Only routes at weight 0 take the media (admin-disabled,
+                        # say): what RouteWise raises for it, answered before
+                        # dispatch. An open circuit on an enabled one stays the
+                        # 503 below, which a client may wait out.
+                        return _unroutable(
+                            400,
+                            unsupported_modality_message(model_id, modalities),
+                            "unsupported_modality",
+                        )
                 eligible_for_rw = [
                     entry[0]
                     for entry in router_exec.eligible_adapters(canonical)
@@ -3167,7 +3465,8 @@ async def execute_messages(
                     return _messages_error(
                         exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                     )
-                routewise_dispatcher = _RouteWiseMessagesDispatcher(
+                observation_router = top_rw
+                dispatcher = _RoutedMessagesDispatcher(
                     router=top_rw,
                     canonical=canonical,
                     representative_adapter=adapter,
@@ -3187,7 +3486,9 @@ async def execute_messages(
         its failure is logged here: the stream may already have answered 200.
         """
         _log_offload(canonical, spill.offload, request_id)
-        handed = _SpillCarry(request_id=request_id, start=start, offload=spill.offload)
+        handed = _SpillCarry(
+            request_id=request_id, start=start, offload=spill.offload, nimbus=nimbus
+        )
         outcome = await execute_messages(
             _copy_of(request_payload_for_log),
             ctx,
@@ -3200,6 +3501,7 @@ async def execute_messages(
                 log_store,
                 request_id=request_id,
                 model_id=canonical,
+                served_model_id=served_model_id,
                 # No upstream was asked for anything.
                 provider="router",
                 usage={"input_tokens": 0, "output_tokens": 0},
@@ -3207,7 +3509,11 @@ async def execute_messages(
                 status_code=outcome.status,
                 pricing={},
                 metadata={
-                    **{key: value for key, value in metadata.items() if key != "endpoint_id"},
+                    **{
+                        key: value
+                        for key, value in metadata.items()
+                        if key not in {"endpoint_id", "nimbus"}
+                    },
                     "offload": spill.offload,
                 },
                 params=params_for_log,
@@ -3236,8 +3542,8 @@ async def execute_messages(
         if services.dispatch is not None
         else router_exec.endpoint_health_registry
     )
-    owns_endpoint_lifecycle = routewise_dispatcher is None
-    dispatch_target: Any = routewise_dispatcher if routewise_dispatcher is not None else adapter
+    owns_endpoint_lifecycle = dispatcher is None
+    dispatch_target: Any = dispatcher if dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
     dispatch_claim: Any = None
     if owns_endpoint_lifecycle:
@@ -3248,6 +3554,26 @@ async def execute_messages(
             refused := _undeclared_mapped_effort(body, adapter)
         ):
             return _messages_error(400, refused.message)
+        # The native passthrough forwards this body and the beta header as sent,
+        # and refuses work it cannot bill (serving.adapters.anthropic). Asked
+        # here too, before the claim, so that a streamed request is answered
+        # with a 400 rather than inside a stream that already said 200.
+        if adapter.native_format == "anthropic" and (
+            unbillable := unbilled_work_refusal(body, forwarded_headers)
+        ):
+            logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            if carry is None:
+                _log_rejection(  # its row is written after the 4xx is sent
+                    ctx,
+                    services,
+                    status_code=400,
+                    error_code="invalid_request",
+                    reason=unbillable,
+                    user=user_ctx,
+                    model_id=model_id,
+                    prompt=body.get("messages") or "",
+                )
+            return _messages_error(400, unbillable)
         dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
         if dispatch_claim is None:
             return _messages_error(
@@ -3257,9 +3583,9 @@ async def execute_messages(
         scoped_eligible = [
             entry[0]
             for entry in router_exec.eligible_adapters(
-                canonical, endpoint_scope=routewise_dispatcher.endpoint_scope
+                canonical, endpoint_scope=dispatcher.endpoint_scope
             )
-            if adapter_supports_modalities(entry[0], routewise_dispatcher.modalities)
+            if adapter_supports_modalities(entry[0], dispatcher.modalities)
         ]
         if scoped_eligible:
             refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
@@ -3300,7 +3626,9 @@ async def execute_messages(
         _apply_reasoning_effort(body, adapter, request_id)
         dropped = _sanitize_for_openai_backend(body)
         if dropped:
-            logger.warning(
+            # DEBUG: the expected translation to an OpenAI-backed model, so a
+            # line for nearly every such request. It still names each field.
+            logger.debug(
                 f"[{request_id}] Dropped Anthropic-only fields for OpenAI backend: {dropped}"
             )
 
@@ -3398,6 +3726,10 @@ async def execute_messages(
         # other rung of its fallback chain is reachable.
         "endpoint_id": dispatch_endpoint_id,
     }
+    if nimbus is not None and not is_synthetic_probe and ctx.shadow is None:
+        # Messages selects the pool itself. A decline re-enters here on the
+        # cloud pass, which writes the single request log for both passes.
+        metadata["nimbus"] = nimbus.decision_metadata(canonical, local=admission_spill is not None)
     if offload_reason is not None:
         metadata["offload"] = offload_reason
     # The session resolved from the client's request, back where the body was
@@ -3428,6 +3760,12 @@ async def execute_messages(
     if body.get("tools"):
         params_for_log["tools"] = request_payload_for_log["tools"]
         params_for_log["tool_count"] = len(body["tools"])
+
+    # The model a routing refusal names: the one the caller asked for, so an
+    # auto request's auto model rather than the model serving it. Named outright
+    # because the stream builds its error events later, where the request scope
+    # that conceals the served model may be gone.
+    asked_model = auto_selection.requested if auto_selection is not None else model_id
 
     is_streaming = bool(body.get("stream"))
     if is_streaming:
@@ -3462,13 +3800,16 @@ async def execute_messages(
             stream_error_operator: str | None = None
             stream_exception: BaseException | None = None
             stream_cancelled = False
+            # Whether the upstream's own output count reached the stream: the
+            # terminal message_delta's usage, which a cut-off stream lacks.
+            usage_reported = False
             # Whether this stream's success has already been reported to the
             # health registry. Recorded once, on the first content delta.
             health_success_recorded = False
             ttft_ms: int | None = None
             ttft_buffer = b""
             response_acc: dict | None = None
-            sse_buffer = b""
+            sse_parser = _MessagesSSEParser()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
                 AnthropicStreamModelRenamer(auto_selection.requested)
@@ -3494,24 +3835,24 @@ async def execute_messages(
                 # upstream, connection included, wherever it was waiting.
                 chunk_queue = StreamQueue()
 
-                def _account_sse(raw: bytes) -> bool:
-                    """Parse ``raw`` into events and apply them to this request's state.
+                def _account_events(events: list[tuple[str, str]]) -> bool:
+                    """Apply parsed SSE ``events`` to this request's state.
 
                     Shared by the per-chunk path and the end-of-body drain so
                     both account an event identically. Does not touch the wire --
                     the caller owns that.
 
-                    Returns whether every event it extracted was well-formed,
-                    which is what tells the drain apart from a truncation: a
-                    complete event that merely lost its delimiter parses, and an
-                    upstream that stopped mid-event does not. A malformed event
-                    is skipped before ``_apply_sse_payload`` and
-                    ``_is_content_delta`` see it, so a truncation accounts
-                    nothing either way; the return exists so the wire and the
-                    accounting cannot disagree about what was delivered.
+                    Returns whether at least one event was extracted and every
+                    event was well-formed JSON, which tells the drain apart from
+                    a truncation: a complete event that merely lost its
+                    delimiter parses, and an upstream that stopped mid-event
+                    does not. A malformed event is skipped before
+                    ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
+                    a truncation accounts nothing either way; the return exists
+                    so the wire and the accounting cannot disagree about what
+                    was delivered.
                     """
-                    nonlocal sse_buffer, response_acc, health_success_recorded
-                    events, sse_buffer = _parse_sse_chunk(sse_buffer, raw)
+                    nonlocal response_acc, health_success_recorded, usage_reported
                     well_formed = bool(events)
                     for event_type, data in events:
                         # Parsed once, here, for all three uses: the
@@ -3520,10 +3861,17 @@ async def execute_messages(
                         # each skipped it on its own before.
                         try:
                             payload = json.loads(data)
-                        except (json.JSONDecodeError, ValueError):
+                        except (json.JSONDecodeError, ValueError, RecursionError):
                             well_formed = False
                             continue
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
+                        if (
+                            event_type == "message_delta"
+                            and isinstance(payload, dict)
+                            and isinstance(payload.get("usage"), dict)
+                            and "output_tokens" in payload["usage"]
+                        ):
+                            usage_reported = True
                         if not health_success_recorded and _is_content_delta(event_type, payload):
                             # Same success signal as
                             # FixedRouter.stream_chat_completion: the first
@@ -3599,12 +3947,12 @@ async def execute_messages(
                         # here on.
                         saw_upstream_frame = True
                         if item is _STREAM_SENTINEL:
-                            # Clean end of body. ``_parse_sse_chunk`` only emits
-                            # an event once it sees the blank line SSE delimits
-                            # events with, so an upstream that closed straight
-                            # after its last event left it in ``sse_buffer``.
-                            # Complete the frame and account it: that event is
-                            # normally message_delta / message_stop, carrying
+                            # Clean end of body. ``_MessagesSSEParser`` only
+                            # emits an event once it sees the blank line SSE
+                            # delimits events with, so an upstream that closed
+                            # straight after its last event left it pending in
+                            # ``sse_parser``. Flush and account it: that event
+                            # is normally message_delta / message_stop, carrying
                             # the output-token total and stop_reason, and when
                             # it holds the only content-bearing delta, dropping
                             # it also costs this endpoint the success credit
@@ -3629,7 +3977,7 @@ async def execute_messages(
                             # blank line, which SSE ignores. A truncated residue
                             # gets neither the credit nor the delimiter, so it
                             # is never dressed up as a complete answer.
-                            if sse_buffer.strip() and _account_sse(b"\n\n"):
+                            if _account_events(sse_parser.flush()):
                                 tail = renamer.feed(b"\n\n") if renamer is not None else b"\n\n"
                                 if tail:
                                     yield tail
@@ -3661,7 +4009,7 @@ async def execute_messages(
                                     ttft_buffer = b""
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
-                        _account_sse(chunk)
+                        _account_events(sse_parser.feed(chunk))
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
                             if not chunk:
@@ -3707,15 +4055,22 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except KeyPoolExhausted as exc:
+                # A route with no key at all is unavailable until it holds one
+                # again, not rate-limited: 503 overloaded_error, as for an open
+                # circuit.
+                no_key = isinstance(exc, KeyPoolEmpty)
                 stream_failed = True
                 stream_exception = exc
-                stream_status_code = 429
-                stream_error_message = scrub_error_for_user(None, request_id, 429)
+                stream_status_code = 503 if no_key else 429
+                stream_error_message = scrub_error_for_user(None, request_id, stream_status_code)
                 stream_error_operator = operator_safe_error(exc)
-                logger.warning(f"[{request_id}] Streaming dispatch failed: key pool exhausted")
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch failed: "
+                    + ("no API key configured" if no_key else "key pool exhausted")
+                )
                 # The registry filters this pre-dispatch refusal out of the
-                # breaker and emits key_pool_exhausted_skip_breaker; nothing was
-                # sent upstream.
+                # breaker and emits key_pool_exhausted_skip_breaker (or
+                # key_pool_empty_skip_breaker); nothing was sent upstream.
                 _record_dispatch_failure(
                     dispatch_endpoint_id,
                     reason="messages_stream_exception",
@@ -3725,7 +4080,7 @@ async def execute_messages(
                 err = {
                     "type": "error",
                     "error": {
-                        "type": "rate_limit_error",
+                        "type": _ERROR_TYPE_BY_STATUS[stream_status_code],
                         "message": stream_error_message,
                     },
                 }
@@ -3755,11 +4110,33 @@ async def execute_messages(
                     },
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+            except UnsupportedInputModalityError as exc:
+                # RouteWise found no enabled route that takes the request's
+                # media. Nothing was sent, so no endpoint is charged with it,
+                # and it is the request's to change: never a retryable 503.
+                stream_failed = True
+                stream_exception = exc
+                stream_status_code = 400
+                stream_error_message = unsupported_modality_refusal(
+                    asked_model, exc.modalities, request_id
+                ).message
+                stream_error_operator = operator_safe_error(exc)
+                logger.warning(
+                    f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
+                )
+                err = {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": stream_error_message,
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (AllCircuitsOpenError, TargetUnavailableError) as exc:
                 stream_failed = True
                 stream_exception = exc
                 stream_status_code = 503
-                stream_error_message = scrub_error_for_user(None, request_id, 503)
+                stream_error_message = no_route_refusal(asked_model, request_id).message
                 stream_error_operator = operator_safe_error(exc)
                 logger.warning(
                     f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
@@ -3831,15 +4208,50 @@ async def execute_messages(
                         router_exec=router_exec,
                         canonical=canonical,
                         request_id=request_id,
-                        routewise_dispatched=routewise_dispatcher is not None,
+                        router_dispatched=dispatcher is not None,
                     )
+                    # A stream cut off before the upstream reported its usage
+                    # bills the counts an adapter read so far, at least the
+                    # output it relayed, or else an estimate, which counts the
+                    # text a processor withheld; after reasoning the stream did
+                    # not show, at least what the upstream can have generated
+                    # (_hidden_reasoning_floor).
+                    output_floor = NO_FLOOR
+                    reported_usage = None
+                    if stream_cancelled and not stream_failed and upstream_dispatch.sent:
+                        reported_usage = upstream_dispatch.reported_usage
+                    if (
+                        stream_cancelled
+                        and upstream_dispatch.sent
+                        and not (stream_failed or usage_reported or reported_usage)
+                    ):
+                        try:
+                            output_floor = _hidden_reasoning_floor(final_acc, upstream_dispatch)
+                        except Exception:
+                            # Billed without the floor rather than not at all.
+                            logger.warning(
+                                f"[{request_id}] hidden-reasoning floor failed, billed without it",
+                                exc_info=True,
+                            )
                     try:
                         if stream_failed or not upstream_dispatch.sent:
                             resolved_usage, usage_estimated = request_usage, False
                         else:
-                            resolved_usage, usage_estimated = _resolve_stream_usage(
-                                request_usage, final_acc, request_payload_for_log
+                            withheld_text = upstream_dispatch.withheld_output
+                            billed_usage, relayed_estimate_billed = _with_reported_usage(
+                                request_usage,
+                                reported_usage,
+                                final_acc,
+                                withheld_text=withheld_text,
                             )
+                            resolved_usage, usage_estimated = _resolve_stream_usage(
+                                billed_usage,
+                                final_acc,
+                                request_payload_for_log,
+                                output_floor=output_floor.tokens,
+                                withheld_text=withheld_text,
+                            )
+                            usage_estimated = usage_estimated or relayed_estimate_billed
                     except Exception:
                         logger.debug(
                             f"[{request_id}] stream usage resolution failed", exc_info=True
@@ -3854,12 +4266,24 @@ async def execute_messages(
                             if usage_estimated
                             else routed_metadata
                         )
+                        if (
+                            usage_estimated
+                            and output_floor.tokens
+                            and resolved_usage.get("output_tokens") == output_floor.tokens
+                        ):
+                            # The floor is what the output was billed at.
+                            log_metadata = {
+                                **log_metadata,
+                                "usage_output_floor": output_floor.tokens,
+                                "usage_output_floor_bound": output_floor.bound,
+                            }
                         if is_empty_completion:
                             log_metadata = {**log_metadata, "empty_completion": True}
                         _schedule_log_store_task(
                             log_store,
                             request_id=request_id,
                             model_id=canonical,
+                            served_model_id=served_model_id,
                             provider=served_provider,
                             usage=resolved_usage,
                             latency_ms=latency_ms,
@@ -3880,17 +4304,22 @@ async def execute_messages(
                             charge=not stream_failed,
                         )
                     if (
-                        routewise_dispatcher is not None
+                        observation_router is not None
                         and not stream_cancelled
                         and not is_synthetic_probe
                         and ctx.shadow is None
                         and not isinstance(
-                            stream_exception, (AllCircuitsOpenError, TargetUnavailableError)
+                            stream_exception,
+                            (
+                                AllCircuitsOpenError,
+                                TargetUnavailableError,
+                                UnsupportedInputModalityError,
+                            ),
                         )
                     ):
                         _record_messages_routewise_observation(
                             completions_logger=completions_logger,
-                            routewise_router=routewise_dispatcher.router,
+                            routewise_router=observation_router,
                             canonical=canonical,
                             routing=routing_info if routing_info is not None else raw_routing,
                             request_id=request_id,
@@ -3954,17 +4383,17 @@ async def execute_messages(
             router_exec=router_exec,
             canonical=canonical,
             request_id=request_id,
-            routewise_dispatched=routewise_dispatcher is not None,
+            router_dispatched=dispatcher is not None,
         )
         if (
             observe
-            and routewise_dispatcher is not None
+            and observation_router is not None
             and not is_synthetic_probe
             and ctx.shadow is None
         ):
             _record_messages_routewise_observation(
                 completions_logger=completions_logger,
-                routewise_router=routewise_dispatcher.router,
+                routewise_router=observation_router,
                 canonical=canonical,
                 routing=err_routing_info if err_routing_info is not None else raw_routing,
                 request_id=request_id,
@@ -3990,6 +4419,7 @@ async def execute_messages(
             completions_logger=completions_logger,
             provider=err_provider,
             pricing=err_pricing,
+            served_model_id=served_model_id,
         )
 
     try:
@@ -4045,8 +4475,16 @@ async def execute_messages(
             upstream_status=exc.status,
         )
     except KeyPoolExhausted as exc:
-        error_message = scrub_error_for_user(None, request_id, 429)
-        logger.warning(f"[{request_id}] Adapter messages() failed: key pool exhausted")
+        # A route with no key at all is unavailable until it holds one again,
+        # not rate-limited: 503, and no Retry-After, since no wait brings a key
+        # back the way the mute window brings back a muted one.
+        no_key = isinstance(exc, KeyPoolEmpty)
+        key_pool_status = 503 if no_key else 429
+        error_message = scrub_error_for_user(None, request_id, key_pool_status)
+        logger.warning(
+            f"[{request_id}] Adapter messages() failed: "
+            + ("no API key configured" if no_key else "key pool exhausted")
+        )
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
@@ -4055,13 +4493,12 @@ async def execute_messages(
         )
         _log_and_observe_ns_failure(
             exc,
-            status_code=429,
+            status_code=key_pool_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
         )
-        return _messages_error(
-            429, error_message, headers={"retry-after": str(int(KeyPool.MUTE_SECONDS))}
-        )
+        retry_after = None if no_key else {"retry-after": str(int(KeyPool.MUTE_SECONDS))}
+        return _messages_error(key_pool_status, error_message, headers=retry_after)
     except UpstreamSaturated as exc:
         saturated_status = 503 if isinstance(exc, EngineDeclined) else 429
         error_message = scrub_error_for_user(None, request_id, saturated_status)
@@ -4079,11 +4516,25 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
         )
         return _messages_error(saturated_status, error_message, headers={"retry-after": "1"})
-    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
-        error_message = scrub_error_for_user(None, request_id, 503)
-        logger.warning(
-            f"[{request_id}] RouteWise messages() unavailable: {operator_safe_error(exc)}"
+    except UnsupportedInputModalityError as exc:
+        # As the stream answers it: nothing was sent, and it is not a 502 or a
+        # failure of any endpoint. A ValueError, so it must come before the
+        # generic handler below.
+        error_message = unsupported_modality_refusal(
+            asked_model, exc.modalities, request_id
+        ).message
+        logger.warning(f"[{request_id}] Routed messages() refused: {operator_safe_error(exc)}")
+        _log_and_observe_ns_failure(
+            exc,
+            status_code=400,
+            error_message=error_message,
+            operator_error=operator_safe_error(exc),
+            observe=False,
         )
+        return _messages_error(400, error_message, error_type="invalid_request_error")
+    except (AllCircuitsOpenError, TargetUnavailableError) as exc:
+        error_message = no_route_refusal(asked_model, request_id).message
+        logger.warning(f"[{request_id}] Routed messages() unavailable: {operator_safe_error(exc)}")
         _log_and_observe_ns_failure(
             exc,
             status_code=503,
@@ -4091,7 +4542,12 @@ async def execute_messages(
             operator_error=operator_safe_error(exc),
             observe=False,
         )
-        return _messages_error(503, error_message, error_type="overloaded_error")
+        return _messages_error(
+            503,
+            error_message,
+            error_type="overloaded_error",
+            headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
+        )
     except TimeoutError as exc:
         error_message = scrub_error_for_user(None, request_id, 504)
         logger.warning(f"[{request_id}] Adapter messages() timed out")
@@ -4143,7 +4599,7 @@ async def execute_messages(
                 router_exec=router_exec,
                 canonical=canonical,
                 request_id=request_id,
-                routewise_dispatched=routewise_dispatcher is not None,
+                router_dispatched=dispatcher is not None,
             )
             _finalize_cancelled_message(
                 sent=dispatch.sent,
@@ -4162,6 +4618,7 @@ async def execute_messages(
                 completions_logger=completions_logger,
                 provider_override=cancel_provider,
                 pricing_override=cancel_pricing,
+                served_model_id=served_model_id,
             )
         raise
 
@@ -4207,13 +4664,14 @@ async def execute_messages(
         router_exec=router_exec,
         canonical=canonical,
         request_id=request_id,
-        routewise_dispatched=routewise_dispatcher is not None,
+        router_dispatched=dispatcher is not None,
     )
     if log_store:
         _schedule_log_store_task(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider,
             usage=usage_for_log,
             latency_ms=latency_ms,
@@ -4229,10 +4687,10 @@ async def execute_messages(
             user_id=user_ctx.get("user_id"),
             completions_logger=completions_logger,
         )
-    if routewise_dispatcher is not None and not is_synthetic_probe and ctx.shadow is None:
+    if observation_router is not None and not is_synthetic_probe and ctx.shadow is None:
         _record_messages_routewise_observation(
             completions_logger=completions_logger,
-            routewise_router=routewise_dispatcher.router,
+            routewise_router=observation_router,
             canonical=canonical,
             routing=routing_info if routing_info is not None else raw_routing,
             request_id=request_id,
@@ -4263,13 +4721,15 @@ async def anthropic_count_tokens(
     which left its context tracking blind). Returns ``{"input_tokens": N}``.
 
     Counting is not billed, so it is bounded instead: the body by the request
-    size limit, the caller by a per-user slot of its own
-    (:func:`enforce_count_tokens_concurrency`), and the work by running the
-    translation and the encode in the tokenizer pool, off the event loop,
+    size limit and its count of JSON values, the caller by a per-user slot of
+    its own (:func:`enforce_count_tokens_concurrency`), and the work by running
+    the translation and the encode in the tokenizer pool, off the event loop,
     tokenizing at most :data:`COUNT_TOKENS_MAX_CHARS` characters.
     """
     try:
-        body = await request.json()
+        body = await decode_json_body(request)
+    except HTTPException:
+        raise
     except Exception:
         return _anthropic_error(400, "Invalid JSON in request body")
     if not isinstance(body, dict):
@@ -4327,7 +4787,8 @@ COUNT_TOKENS_MAX_CHARS = 2_000_000
 def _count_request_tokens(body: dict[str, Any]) -> int:
     """The ``input_tokens`` count_tokens reports for an Anthropic request body.
 
-    The messages as translated for an OpenAI-backed upstream, plus the tool
+    The messages as translated for an OpenAI-backed upstream, with the
+    reasoning that carries earlier turns' thinking (#2137), plus the tool
     schemas, which are billed as input, approximated by their serialized size.
     Runs in the tokenizer pool, on a body no other code is using.
     """
@@ -4335,10 +4796,17 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
 
     oai_messages, oai_params = anthropic_request_to_openai(body)
     tools = oai_params.get("tools")
+    extra_texts = [
+        reasoning
+        for message in oai_messages
+        if isinstance(reasoning := message.get("reasoning_content"), str) and reasoning
+    ]
+    if tools:
+        extra_texts.append(json.dumps(tools))
     return estimate_prompt_tokens_bounded(
         oai_messages,
         max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=(json.dumps(tools),) if tools else (),
+        extra_texts=tuple(extra_texts),
     )
 
 

@@ -1,0 +1,93 @@
+/* Custom styles for HybridInference documentation (Shibuya theme). */
+
+/* Language switcher active state & keyboard/focus accessibility. */
+.nav-languages:focus-within .nav-languages-choices {
+    visibility: visible;
+}
+
+.nav-languages .current {
+    display: block;
+    padding: 0.2rem 0.6rem;
+    font-weight: 600;
+    color: var(--accent-11, var(--sy-c-heading));
+    white-space: nowrap;
+}
+
+.nav-languages button svg,
+.sy-head-socials a svg {
+    display: block;
+}
+
+/* Keep the desktop top navbar within 768px tablet viewports (even with a
+   15px vertical scrollbar) without horizontal overflow. */
+@media (min-width: 768px) and (max-width: 1023px) {
+    .sy-head-inner {
+        padding-left: 0.75rem;
+        padding-right: 0.75rem;
+    }
+
+    .sy-head-brand {
+        font-size: 0.95rem;
+    }
+
+    .sy-head-links {
+        padding: 0 0.35rem;
+    }
+
+    .sy-head-links button,
+    .sy-head-links a {
+        padding: 0.4rem 0.25rem;
+        font-size: 0.8rem;
+    }
+
+    .sy-head-extra .searchbox {
+        width: 6.5rem;
+    }
+}
+
+/* Make sphinx-copybutton visible and clearly outlined during keyboard focus. */
+div.highlight button.copybtn:focus,
+div.highlight button.copybtn:focus-visible {
+    opacity: 1;
+    outline: 2px solid var(--accent-9, var(--sy-c-link));
+    outline-offset: 2px;
+}
+
+/* Keep prose and reference tables wrapped inside the content column instead
+   of forcing horizontal scrollbars on wide desktop screens. */
+.yue .table-wrapper table.docutils {
+    width: 100%;
+    table-layout: auto;
+}
+
+.yue .table-wrapper table.docutils th,
+.yue .table-wrapper table.docutils td {
+    white-space: normal;
+    overflow-wrap: break-word;
+    vertical-align: top;
+}
+
+.yue .table-wrapper table.docutils th code,
+.yue .table-wrapper table.docutils td code {
+    white-space: normal;
+    overflow-wrap: break-word;
+}
+
+/* Keep three-column prose comparisons readable on narrow mobile viewports
+   where Shibuya's .table-wrapper scrolls horizontally. */
+#distribution-customization .table-wrapper table.docutils {
+    min-width: 600px;
+}
+
+#distribution-customization .table-wrapper table.docutils th:first-child,
+#distribution-customization .table-wrapper table.docutils td:first-child {
+    min-width: 140px;
+}
+
+/* Architecture diagrams are authored as light-palette SVGs; give them a crisp
+   light card surface in dark mode so dark labels and strokes stay legible. */
+html.dark .yue img[src$=".svg"] {
+    background-color: #fbfcfe;
+    border-radius: 8px;
+    padding: 8px;
+}

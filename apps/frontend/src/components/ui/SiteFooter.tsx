@@ -137,6 +137,18 @@ export function SiteFooter(): JSX.Element {
     });
   }
 
+  // Distribution links last, so the console's own entries keep their places.
+  for (const link of branding.footerLinks) {
+    entries.push({
+      key: `footer:${link.url}`,
+      node: (
+        <a href={link.url} className="hover:text-crimson" target="_blank" rel="noopener noreferrer">
+          {link.label}
+        </a>
+      ),
+    });
+  }
+
   if (hasBuildInfo()) entries.push({ key: 'build', node: <BuildInfo /> });
 
   return (

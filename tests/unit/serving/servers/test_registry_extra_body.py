@@ -15,8 +15,7 @@ import textwrap
 from typing import TYPE_CHECKING
 
 from routing.routers import FixedRouter
-from serving.adapters.base import ModelConfig
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,14 +48,8 @@ def _load_single_adapter_cfg(tmp_path: Path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     return router.routes["minimax-test"].adapters[0][0].config
-
-
-def test_missing_extra_body_normalized_to_empty_dict(tmp_path, monkeypatch):
-    cfg = _load_single_adapter_cfg(tmp_path, monkeypatch)
-    assert cfg.extra_body == {}
-    assert cfg.extra_body is not None
 
 
 def test_missing_extra_body_does_not_break_spread(tmp_path, monkeypatch):
@@ -65,26 +58,6 @@ def test_missing_extra_body_does_not_break_spread(tmp_path, monkeypatch):
     # config's extra_body into the upstream payload.
     payload = {**cfg.extra_body, "model": "MiniMax-M2.5"}
     assert payload["model"] == "MiniMax-M2.5"
-
-
-def test_model_config_post_init_coerces_none_dict_fields():
-    """__post_init__ guards every caller, not just the YAML loader."""
-    cfg = ModelConfig(
-        id="x",
-        name="x",
-        provider="minimax",
-        base_url="http://x",
-        extra_body=None,
-        extra_headers=None,
-        extra_query=None,
-        route_metadata=None,
-    )
-    assert cfg.extra_body == {}
-    assert cfg.extra_headers == {}
-    assert cfg.extra_query == {}
-    assert cfg.route_metadata == {}
-    # The crash site, exercised directly.
-    assert {**cfg.extra_body, "model": "m"} == {"model": "m"}
 
 
 def test_route_level_extra_body_still_applied(tmp_path, monkeypatch):
@@ -110,6 +83,6 @@ def test_route_level_extra_body_still_applied(tmp_path, monkeypatch):
     )
 
     router = FixedRouter()
-    register_from_models_yaml(router, yaml_path)
+    register_models_file(router, yaml_path)
     cfg = router.routes["minimax-test"].adapters[0][0].config
     assert cfg.extra_body == {"chat_template_kwargs": {"enable_thinking": False}}

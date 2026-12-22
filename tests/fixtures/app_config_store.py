@@ -28,6 +28,7 @@ class FakeAppConfigStore:
     def __init__(self, rows: Iterable[ConfigRow] = (), *, api_keys_exist: bool = False) -> None:
         self.rows: dict[str, ConfigRow] = {row.key: row for row in rows}
         self.api_keys = api_keys_exist
+        self.site_settings: dict[str, str] = {}
         self.writes: list[list[ConfigRow]] = []
         self.deleted: list[str] = []
         self.resets: list[str] = []
@@ -60,6 +61,9 @@ class FakeAppConfigStore:
                 raise
             finally:
                 self.locked_version = None
+
+    async def fetch_setting(self, key: str) -> str | None:
+        return self.site_settings.get(key)
 
     async def current_version(self) -> revisions.SourceVersion:
         return self.version

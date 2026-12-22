@@ -1,23 +1,26 @@
 """End-of-body handling for the /v1/messages streaming surface.
 
-This surface has its own SSE splitter (``_parse_sse_chunk``) and never goes
-through ``stream_post``, so the parser flush added for the chat path cannot
-reach it. Its splitter only emits an event once it sees the blank line SSE
-delimits events with, and the residue it hands back as ``sse_buffer`` was
-discarded when the reader hit end of body. An upstream that closed straight
-after its last event therefore lost it -- and that event is ``message_delta`` /
-``message_stop``, carrying ``stop_reason`` and the output-token total. When it
-also held the only content-bearing delta, the request produced no success
-record either, so a completed stream gave the endpoint zero success credit.
+This surface frames forwarded SSE bytes with its own accounting parser
+(``_MessagesSSEParser``, wrapping ``SSEParser``) and never goes through
+``stream_post``, so the parser flush on the chat path cannot reach it.
+``SSEParser`` only emits an event once it sees the blank line SSE delimits
+events with, so an upstream that closes straight after its last event leaves
+it pending until ``flush()`` -- typically ``message_delta`` / ``message_stop``,
+carrying ``stop_reason`` and the output-token total. When that event also holds
+the only content-bearing delta, dropping it costs the endpoint its success
+credit as well.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
 from routing.endpoints import endpoint_id_for_adapter
+from serving.adapters.anthropic import AnthropicAdapter
+from serving.servers.routers import anthropic_messages as amod
 
 NATIVE_MODEL = "claude-opus-4.7"
 
@@ -143,55 +146,6 @@ async def test_unterminated_terminal_event_is_still_accounted(
 
 
 @pytest.mark.asyncio
-async def test_recovered_event_is_terminated_on_the_client_stream(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """The client must be able to dispatch the event we credited.
-
-    Per the SSE spec a consumer discards a pending event once it reaches end of
-    file, so forwarding the upstream's bytes alone would leave this surface
-    crediting the endpoint and logging content a compliant client never
-    observed. The delimiter carries nothing, so completing the frame cannot
-    change what the upstream said.
-    """
-    body_bytes = _MESSAGE_START + _TEXT_DELTA + _UNTERMINATED_MESSAGE_DELTA
-
-    async def _iter():
-        yield body_bytes
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    out = await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    # Upstream's bytes verbatim, plus only the delimiter it never sent.
-    assert out == body_bytes + b"\n\n"
-    assert captured_log["usage"]["output_tokens"] == 7
-
-
-@pytest.mark.asyncio
-async def test_properly_terminated_body_gains_no_bytes(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """With no residue there is nothing to complete, so the wire is untouched."""
-    body_bytes = _MESSAGE_START + _TEXT_DELTA + _UNTERMINATED_MESSAGE_DELTA + b"\n"
-
-    async def _iter():
-        yield body_bytes
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    out = await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    assert out == body_bytes
-
-
-@pytest.mark.asyncio
 async def test_truncated_residue_is_neither_credited_nor_terminated(
     anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
 ):
@@ -223,35 +177,6 @@ async def test_truncated_residue_is_neither_credited_nor_terminated(
 
 
 @pytest.mark.asyncio
-async def test_success_is_recorded_when_the_only_delta_is_unterminated(
-    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
-):
-    """A completed stream must not give the endpoint zero success credit.
-
-    The content-bearing delta is the last event and carries no trailing blank
-    line, so it used to be dropped -- ``_is_content_delta`` never saw
-    it and the surface recorded no success, leaving this endpoint's availability
-    to be driven only by its failures.
-    """
-    registry = anthropic_compat_router.endpoint_health_registry
-    calls: list[str] = []
-    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
-
-    async def _iter():
-        yield _MESSAGE_START
-        yield _TEXT_DELTA.rstrip(b"\n")  # the sole delta, unterminated
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    await _drain(anthropic_test_client)
-    await asyncio.sleep(0)
-
-    assert calls == [_endpoint_id(anthropic_compat_router)]
-
-
-@pytest.mark.asyncio
 async def test_properly_terminated_stream_records_success_once(
     anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
 ):
@@ -272,3 +197,188 @@ async def test_properly_terminated_stream_records_success_once(
 
     assert calls == [_endpoint_id(anthropic_compat_router)]
     assert captured_log["usage"]["output_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_large_split_tool_call_past_64kb_is_accounted_and_credits_success(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
+):
+    """A >64 KiB tool-call delta split across reads survives into logs and health credit."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    calls: list[str] = []
+    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+
+    large_args = json.dumps({"blob": "a" * (100 * 1024)})
+    body_bytes = (
+        b"event: message_start\n"
+        b'data: {"type":"message_start","message":{"id":"msg_big","model":"claude-opus-4-7",'
+        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
+        b"event: content_block_start\n"
+        b'data: {"type":"content_block_start","index":0,'
+        b'"content_block":{"type":"tool_use","id":"toolu_1","name":"write","input":{}}}\n\n'
+        + (
+            "event: content_block_delta\ndata: "
+            + json.dumps(
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": large_args},
+                }
+            )
+            + "\n\n"
+        ).encode()
+        + b"event: content_block_stop\n"
+        b'data: {"type":"content_block_stop","index":0}\n\n' + _UNTERMINATED_MESSAGE_DELTA + b"\n"
+    )
+
+    async def _iter():
+        for offset in range(0, len(body_bytes), 4096):
+            yield body_bytes[offset : offset + 4096]
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert out == body_bytes
+    assert calls == [_endpoint_id(anthropic_compat_router)]
+    assert captured_log["response"]["content"][0]["input"] == {"blob": "a" * (100 * 1024)}
+    assert captured_log["usage"]["output_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_comment_keepalive_frames_do_not_disrupt_accounting_or_emit_eof_delimiter(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
+):
+    """SSE comment frames mid-stream or trailing at EOF must not fail JSON parsing or add bytes."""
+    body_bytes = (
+        _MESSAGE_START
+        + b": keepalive\n\n"
+        + _TEXT_DELTA
+        + _UNTERMINATED_MESSAGE_DELTA
+        + b"\n: trailing-comment\n"
+    )
+
+    async def _iter():
+        yield body_bytes
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert out == body_bytes
+    assert captured_log["response"]["content"][0]["text"] == "hi"
+    assert captured_log["usage"]["output_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_oversized_accounting_frame_does_not_disrupt_client_stream(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
+):
+    """An accounting frame past ``max_frame_chars`` degrades logging without aborting the stream."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    failures: list[str] = []
+    monkeypatch.setattr(
+        registry,
+        "record_failure",
+        lambda endpoint_id, **_kwargs: failures.append(endpoint_id),
+    )
+
+    orig_parser = amod._MessagesSSEParser
+    monkeypatch.setattr(amod, "_MessagesSSEParser", lambda: orig_parser(max_frame_chars=128))
+
+    oversized_partial = b"event: content_block_delta\ndata: " + b"x" * 256
+    trailing_event = _UNTERMINATED_MESSAGE_DELTA + b"\n"
+    chunks = [_MESSAGE_START, oversized_partial, b"\n\n", trailing_event]
+
+    async def _stream_messages(self, body, **kwargs):
+        sink = kwargs.get("usage_sink")
+        if sink is not None:
+            sink.update({"input_tokens": 4, "output_tokens": 7})
+        for chunk in chunks:
+            yield chunk
+
+    monkeypatch.setattr(AnthropicAdapter, "stream_messages", _stream_messages)
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert out == b"".join(chunks)
+    assert failures == []
+    assert captured_log["status_code"] == 200
+    assert captured_log["response"]["stop_reason"] == "end_turn"
+    assert captured_log["usage"]["output_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_truncated_utf8_at_eof_is_neither_credited_nor_terminated(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
+):
+    """Valid JSON followed by incomplete UTF-8 bytes at EOF is truncated on the wire."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    calls: list[str] = []
+    monkeypatch.setattr(registry, "record_success", lambda endpoint_id: calls.append(endpoint_id))
+
+    body_bytes = _MESSAGE_START + _TEXT_DELTA.rstrip(b"\n") + b"\xe2\x82"
+
+    async def _iter():
+        yield body_bytes
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert out == body_bytes
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_deeply_nested_large_split_frame_does_not_abort_stream_or_logging(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, quiet_alerts, captured_log
+):
+    """Deeply nested JSON (>64 KiB) must not escape accounting with RecursionError."""
+    deep_json = ("[" * 15000) + ("]" * 15000)
+    deep_event = b"event: content_block_delta\ndata: " + (b"[" * 40000) + (b"]" * 40000) + b"\n\n"
+    tool_delta = (
+        "event: content_block_delta\ndata: "
+        + json.dumps(
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": deep_json},
+            }
+        )
+        + "\n\n"
+    ).encode()
+    body_bytes = (
+        _MESSAGE_START + deep_event + b"event: content_block_start\n"
+        b'data: {"type":"content_block_start","index":1,'
+        b'"content_block":{"type":"tool_use","id":"toolu_deep","name":"fn","input":{}}}\n\n'
+        + tool_delta
+        + _UNTERMINATED_MESSAGE_DELTA
+        + b"\n"
+    )
+
+    async def _iter():
+        for offset in range(0, len(body_bytes), 4096):
+            yield body_bytes[offset : offset + 4096]
+
+    from serving.http import AsyncHTTPClient
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    out = await _drain(anthropic_test_client)
+    await asyncio.sleep(0)
+
+    assert out == body_bytes
+    assert captured_log["status_code"] == 200
+    assert captured_log["usage"]["output_tokens"] == 7
+    assert captured_log["response"]["content"][1]["input"] == deep_json

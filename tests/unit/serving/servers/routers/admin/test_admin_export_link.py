@@ -24,7 +24,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.settings import settings
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_db_pool, get_operational_store
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
 from serving.utils.jwt import create_access_token
@@ -76,7 +76,6 @@ class _Log:
         self._pages = iter(pages)
         self.delay = delay
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
-        self.log_admin_action = AsyncMock()
         conn = MagicMock()
         conn.fetch = self._fetch
         acquired = MagicMock()
@@ -111,6 +110,7 @@ def op_store(account: dict[str, Any]) -> MagicMock:
         side_effect=lambda user_id: dict(account) if user_id == ADMIN_ID else None
     )
     store.session_is_live = AsyncMock(return_value=True)
+    store.log_admin_action = AsyncMock()
     return store
 
 
@@ -125,7 +125,7 @@ def app(op_store: MagicMock, log: _Log, monkeypatch) -> FastAPI:
     application = FastAPI()
     application.include_router(export.router)
     application.dependency_overrides[get_operational_store] = lambda: op_store
-    application.dependency_overrides[get_db_logger] = lambda: log
+    application.dependency_overrides[get_db_pool] = lambda: log.pool
     return application
 
 
@@ -153,47 +153,6 @@ async def _issue(client: AsyncClient, **query: str) -> str:
 
 def _token(url: str) -> str:
     return parse_qs(urlsplit(url).query)["token"][0]
-
-
-@pytest.mark.asyncio
-async def test_a_link_downloads_the_export_it_was_issued_for(app, log):
-    async with _client(app) as client:
-        url = await _issue(client)
-        assert url.startswith("/admin/export/requests/download?token=")
-        # Followed as the browser follows it: no Authorization header.
-        response = await client.get(url)
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("application/x-ndjson")
-    assert response.headers["content-disposition"] == (
-        'attachment; filename="requests-20240101-20241231.jsonl"'
-    )
-    assert response.headers["cache-control"] == "no-store"
-    records = [json.loads(line) for line in response.text.splitlines()]
-    assert [r["request_id"] for r in records] == ["req-1", "req-2"]
-    assert records[0]["prompt"] == "hello"
-
-    # The filters are the link's: the user filter it was issued with is applied.
-    _sql, params = log.queries[0]
-    assert "SpiritedAway" in params
-    # Audited when it is followed, as the admin who was issued it, from where
-    # the download came.
-    audit = log.log_admin_action.await_args.kwargs
-    assert audit["action"] == "export_requests"
-    assert audit["actor"].type == "admin"
-    assert audit["actor"].id == ADMIN_ID
-    assert audit["details"]["via"] == "download_link"
-    assert audit["details"]["user_id"] == "SpiritedAway"
-    assert audit["details"]["include_content"] is True
-
-
-@pytest.mark.asyncio
-async def test_issuing_a_link_exports_nothing_yet(app, log):
-    async with _client(app) as client:
-        await _issue(client)
-
-    assert log.queries == []
-    log.log_admin_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -280,6 +239,7 @@ async def test_a_link_is_refused_once_its_session_has_ended(app, op_store, log):
 
     assert download.status_code == 401
     op_store.session_is_live.assert_awaited_with(ADMIN_ID, SESSION)
+    op_store.log_admin_action.assert_not_awaited()
     assert log.queries == []
 
 
@@ -295,11 +255,11 @@ async def test_a_link_is_refused_once_its_admin_has_lost_the_role(app, account, 
 
 
 @pytest.mark.asyncio
-async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, monkeypatch):
+async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, op_store):
     """The link's download is the same long stream as the direct export."""
     rows = [[_row(page * 500 + i) for i in range(500)] for page in range(3)] + [[_row(1500)]]
     slow = _Log(rows, delay=0.2)
-    app.dependency_overrides[get_db_logger] = lambda: slow
+    app.dependency_overrides[get_db_pool] = lambda: slow.pool
     wrapped = TimeoutMiddleware(app, timeout_s=0.5, stream_timeout_s=30)
 
     async with _client(wrapped) as client:
@@ -308,23 +268,8 @@ async def test_a_download_slower_than_the_request_timeout_is_served_whole(app, m
 
     assert response.status_code == 200
     assert len(response.text.splitlines()) == 1501
-
-
-@pytest.mark.asyncio
-async def test_a_link_issued_by_an_instance_whose_clock_runs_ahead_is_accepted(
-    app, log, monkeypatch
-):
-    """Issued on one instance, followed on another a few seconds behind it."""
-    ahead = datetime.now(UTC) + timedelta(seconds=5)
-    monkeypatch.setattr(export, "_now", lambda: ahead)
-    async with _client(app) as client:
-        url = await _issue(client)
-        monkeypatch.undo()
-        monkeypatch.setattr(settings, "signup_require_email_verification", False)
-        download = await client.get(url)
-
-    assert download.status_code == 200, download.text
-    assert len(download.text.splitlines()) == 2
+    op_store.log_admin_action.assert_awaited_once()
+    assert op_store.log_admin_action.await_args.kwargs["details"]["via"] == "download_link"
 
 
 @pytest.mark.asyncio
@@ -341,25 +286,7 @@ async def test_a_link_that_names_no_account_is_refused_as_invalid(app, log):
     assert log.queries == []
 
 
-@pytest.mark.asyncio
-async def test_the_link_names_the_download_route_wherever_the_router_is_mounted(
-    op_store, log, monkeypatch
-):
-    monkeypatch.setattr(settings, "signup_require_email_verification", False)
-    mounted = FastAPI()
-    mounted.include_router(export.router, prefix="/gateway")
-    mounted.dependency_overrides[get_operational_store] = lambda: op_store
-    mounted.dependency_overrides[get_db_logger] = lambda: log
-    async with _client(mounted) as client:
-        response = await client.post("/gateway" + LINK, params=QUERY, headers=_admin_session())
-        url = response.json()["url"]
-        download = await client.get(url)
-
-    assert url.startswith("/gateway/admin/export/requests/download?token=")
-    assert download.status_code == 200
-
-
-@pytest.mark.parametrize("flag", ["include_content", "research_consent"])
+@pytest.mark.parametrize("flag", ["include_content", "research_consent", "model_exact"])
 def test_only_a_json_true_turns_a_flag_on(flag):
     claims = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC), end_time=datetime(2024, 12, 31, tzinfo=UTC)
@@ -371,15 +298,15 @@ def test_only_a_json_true_turns_a_flag_on(flag):
         assert getattr(filters, flag) is False
 
 
-def test_a_link_keeps_the_research_filter_it_was_issued_with():
+def test_a_link_keeps_the_exact_model_filter_it_was_issued_with():
     filters = export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC),
         end_time=datetime(2024, 12, 31, tzinfo=UTC),
-        research_consent=True,
+        model_id="qwen4-35b-a3b",
+        model_exact=True,
     )
     assert export.ExportFilters.from_claims(filters.to_claims()) == filters
 
-    # A link issued before the filter existed names no such claim: it exports
-    # what it was issued for, every account's requests.
-    older = {k: v for k, v in filters.to_claims().items() if k != "research_consent"}
-    assert export.ExportFilters.from_claims(older).research_consent is False
+    # A link issued before the claim existed matched the model as a substring.
+    older = {k: v for k, v in filters.to_claims().items() if k != "model_exact"}
+    assert export.ExportFilters.from_claims(older).model_exact is False

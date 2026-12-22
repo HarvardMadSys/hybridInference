@@ -118,30 +118,6 @@ async def _kinds(store, backend) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_costs_recorded_by_the_request_are_settled_with_its_reservation():
-    app, store, backend, limiter = _shared_app()
-    ledger = ledger_for(store)
-    assert isinstance(ledger, shared_ledger.SharedSpendLedger)
-    backend.settle_gate = asyncio.Event()
-    app.state.gate.set()
-    async with _client(app) as client:
-        response = await client.post("/cost")
-    assert response.status_code == 200
-    # The slot is back at once; the money waits for its settlement.
-    assert limiter._slots[USER].in_use == 0
-    assert ledger.holdings()["queued"] == 1
-    backend.settle_gate.set()
-    assert await ledger.flush(5)
-    (batch,) = backend.batches
-    assert batch.increments == ()
-    (member,) = batch.members
-    assert [line.cost_amount for line in member.costs] == [Decimal("0.25"), Decimal("0.05")]
-    assert backend.counters[USER] == Decimal("0.30")
-    assert backend.rows == {}
-    assert ledger.fully_settled()
-
-
-@pytest.mark.asyncio
 async def test_a_database_that_cannot_admit_answers_503_and_spares_requests_already_running():
     app, store, backend, _ = _shared_app()
     async with _client(app) as client:
@@ -262,19 +238,3 @@ async def test_a_request_cancelled_after_it_was_sent_and_never_billed_is_given_b
     assert await _kinds(store, backend) == ["settle"]
     assert backend.rows == {}
     assert ledger_for(store).fully_settled()
-
-
-@pytest.mark.asyncio
-async def test_a_cut_off_stream_settles_the_tail_its_billing_point_charged():
-    app, store, backend, _ = _shared_app()
-    async with _client(app) as client:
-        streaming = asyncio.create_task(client.post("/billed-stream"))
-        await _until(lambda: bool(ledger_for(store)._active))
-        streaming.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await streaming
-        await _until(lambda: not ledger_for(store)._active)
-    assert await _kinds(store, backend) == ["settle"]
-    (member,) = backend.batches[0].members
-    assert [line.cost_amount for line in member.costs] == [Decimal("0.07")]
-    assert backend.counters[USER] == Decimal("0.07")

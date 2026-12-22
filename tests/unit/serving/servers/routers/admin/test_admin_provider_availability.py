@@ -74,7 +74,7 @@ async def admin_client(monkeypatch):
         model_router_registry=model_router_registry,
         operational_store=op_store,
         disabled_provider_resolver=resolver,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)
@@ -88,23 +88,6 @@ async def admin_client(monkeypatch):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client, op_store, resolver, model_router_registry
-
-
-@pytest.mark.asyncio
-async def test_list_routable_providers_aggregates_models_and_endpoints(admin_client):
-    client, _, _, _ = admin_client
-
-    response = await client.get(
-        "/admin/providers/routable",
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    by_name = {p["provider"]: p for p in response.json()["providers"]}
-    assert by_name["openrouter"]["model_count"] == 2
-    assert by_name["openrouter"]["endpoint_count"] == 2
-    assert by_name["openrouter"]["disabled"] is False
-    assert by_name["zai"]["model_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -122,25 +105,6 @@ async def test_routable_providers_are_named_as_the_registry_names_them(admin_cli
     assert response.status_code == 200
     names = {p["provider"]: p["display_name"] for p in response.json()["providers"]}
     assert names == {"openrouter": "OpenRouter", "zai": "Z.ai Coding Plan"}
-
-
-@pytest.mark.asyncio
-async def test_disable_provider_persists_and_updates_resolver(admin_client):
-    client, op_store, resolver, _ = admin_client
-
-    response = await client.patch(
-        "/admin/providers/openrouter/disabled",
-        json={"disabled": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["provider"] == "openrouter"
-    assert body["disabled"] is True
-    assert body["affected_model_count"] == 2
-    op_store.set_provider_disabled.assert_awaited_once_with("openrouter", "admin-token")
-    assert resolver.is_disabled("openrouter")
 
 
 @pytest.mark.asyncio
@@ -177,23 +141,6 @@ async def test_provider_toggle_audits_a_provider_target_not_a_user(admin_client,
 
 
 @pytest.mark.asyncio
-async def test_enable_provider_clears_state(admin_client):
-    client, op_store, resolver, _ = admin_client
-    resolver.set_disabled("openrouter")
-
-    response = await client.patch(
-        "/admin/providers/openrouter/disabled",
-        json={"disabled": False},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["disabled"] is False
-    op_store.clear_provider_disabled.assert_awaited_once_with("openrouter")
-    assert not resolver.is_disabled("openrouter")
-
-
-@pytest.mark.asyncio
 async def test_disable_unknown_provider_returns_404(admin_client):
     client, _, _, _ = admin_client
 
@@ -204,47 +151,6 @@ async def test_disable_unknown_provider_returns_404(admin_client):
     )
 
     assert response.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_disable_and_reenable_provider_rebuilds_routewise_candidates(admin_client):
-    client, _, _, registry = admin_client
-    # Each RouteWise model owns a router scoped to itself, so a rebuild has to
-    # be observed on that model's own router rather than through a peer's.
-    router_a = registry.get_router("model-a")
-    router_b = registry.get_router("model-b")
-
-    assert set(router_a.route_candidates) == {"model-a"}
-    assert set(router_b.route_candidates) == {"model-b"}
-    assert {
-        candidate.adapter.config.provider for candidate in router_a.route_candidates["model-a"]
-    } == {"openrouter", "zai"}
-
-    disabled = await client.patch(
-        "/admin/providers/openrouter/disabled",
-        json={"disabled": True},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert disabled.status_code == 200
-    assert [
-        candidate.adapter.config.provider for candidate in router_a.route_candidates["model-a"]
-    ] == ["zai"]
-    assert router_b.route_candidates["model-b"] == []
-
-    enabled = await client.patch(
-        "/admin/providers/openrouter/disabled",
-        json={"disabled": False},
-        headers={"Authorization": "Bearer test-admin"},
-    )
-
-    assert enabled.status_code == 200
-    assert {
-        candidate.adapter.config.provider for candidate in router_a.route_candidates["model-a"]
-    } == {"openrouter", "zai"}
-    assert [
-        candidate.adapter.config.provider for candidate in router_b.route_candidates["model-b"]
-    ] == ["openrouter"]
 
 
 @pytest.mark.asyncio

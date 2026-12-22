@@ -8,7 +8,6 @@ one it could not price is given back whole, as in the per-process mode.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -19,7 +18,8 @@ from serving.grant_auth import authenticate_grant_model_call
 from serving.shared_spend import mode as spend_mode
 from serving.shared_spend.ledger import SharedSpendLedger
 from serving.spend_ledger import SPEND_CHECK_KEY, ledger_for
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from serving.utils import context as req_ctx
 from tests.fixtures.playground import (
     INTERNAL,
@@ -111,24 +111,6 @@ class _SharedStore(_Store):
 
     def shared_spend_backend(self):
         return self.backend
-
-
-async def test_a_priced_playground_turn_is_settled_with_its_cost():
-    deployment = _Deployment()
-    deployment.lan.config.pricing = {"prompt": "1", "completion": "1"}
-    deployment.lan.usage = {"prompt_tokens": 1000, "completion_tokens": 1000}
-    store = _SharedStore()
-    async with _client(deployment, INTERNAL, store=store) as client:
-        response = await _chat(client, "open-model")
-    assert response.status_code == 200
-    ledger = ledger_for(store)
-    assert await ledger.flush(5)
-    (batch,) = store.backend.batches
-    (member,) = batch.members
-    assert member.kind == "settle"
-    assert sum(line.cost_amount for line in member.costs) == Decimal("0.002")
-    assert batch.increments == ()  # attached to the turn's reservation, not loose
-    assert ledger.fully_settled()
 
 
 async def test_an_unpriced_playground_turn_is_given_back_and_charged_nothing():

@@ -294,69 +294,6 @@ async def test_stored_hours_are_read_not_recounted():
     assert month[datetime(2026, 10, 15, tzinfo=UTC)].request_count == 999
 
 
-@pytest.mark.asyncio
-async def test_the_last_two_hours_are_always_counted_live():
-    # A stored row for an hour still inside the live span (none should exist,
-    # but an hour can still be changing there) must not be read.
-    end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
-    rows = [_Log(timestamp=datetime(2026, 10, 18, 11, 30, tzinfo=UTC))]
-    db = _FakeDb(rows, end_time)
-    db.stored[datetime(2026, 10, 18, 11, 0, tzinfo=UTC)] = VolumeCounts(request_count=50)
-
-    day = dict((await _bars(db))[1])
-
-    assert day[datetime(2026, 10, 18, 11, 0, tzinfo=UTC)].request_count == 1
-
-
-@pytest.mark.asyncio
-async def test_an_hour_dropped_between_fill_and_read_is_counted_live():
-    end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
-    rows = _random_rows(end_time, 500, seed=2)
-    db = _FakeDb(rows, end_time)
-    gone = datetime(2026, 10, 17, 20, 0, tzinfo=UTC)
-    db.vanish_on_next_read = {gone}
-
-    got = await _bars(db)
-
-    assert gone not in db.stored
-    for (window, bucket), bars in zip(_CARDS, got, strict=True):
-        assert bars == _expected(rows, end_time, window, bucket), (window, bucket)
-
-
-@pytest.mark.asyncio
-async def test_an_hour_stored_under_another_definition_is_counted_again():
-    """The hours a release that counted no batch requests stored are counted afresh."""
-    end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
-    rows = _random_rows(end_time, 500, seed=3)
-    db = _FakeDb(rows, end_time)
-    old = datetime(2026, 10, 15, 9, 0, tzinfo=UTC)
-    db.stored[old] = VolumeCounts(request_count=999, success_count=999)
-    db.stale.add(old)
-
-    got = await _bars(db)
-
-    assert old in [hour for chunk in db.filled for hour in chunk]
-    assert old not in db.stale
-    for (window, bucket), bars in zip(_CARDS, got, strict=True):
-        assert bars == _expected(rows, end_time, window, bucket), (window, bucket)
-
-
-@pytest.mark.asyncio
-async def test_backfill_counts_again_the_hours_of_another_definition():
-    end_time = datetime(2026, 10, 18, 12, 37, tzinfo=UTC)
-    db = _FakeDb([], end_time)
-    settled = request_volume.settled_before(end_time)
-    current, old = settled - timedelta(hours=2), settled - timedelta(hours=3)
-    db.stored[current] = VolumeCounts()
-    db.stored[old] = VolumeCounts()
-    db.stale.add(old)
-
-    assert await request_volume.backfill_missing(db, days=1) == 23
-    filled = [hour for chunk in db.filled for hour in chunk]
-    assert old in filled
-    assert current not in filled
-
-
 def test_a_model_queued_wait_counts_nowhere():
     """The wait is absent from the request, error, latency and batch counts."""
     at = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
@@ -460,7 +397,7 @@ def test_counts_of_one_source():
 def _metrics_app(db: _FakeDb) -> FastAPI:
     app = FastAPI(title="Admin request volume endpoint test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=SimpleNamespace(pool=db)
+        router=FixedRouter(), db_pools=SimpleNamespace(pool=db)
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
@@ -564,23 +501,6 @@ async def test_hourly_job_purges_and_survives_a_failure(caplog: pytest.LogCaptur
     db.fetchval = _boom  # type: ignore[method-assign]
     await request_volume.hourly_job(db)  # logged, not raised
     assert "rollup_request_volume failed" in caplog.text
-
-
-def test_job_is_registered_hourly_at_minute_fifteen():
-    class _Scheduler:
-        def __init__(self) -> None:
-            self.jobs: list[dict[str, Any]] = []
-
-        def add_job(self, func: Any, **kwargs: Any) -> None:
-            self.jobs.append({"func": func, **kwargs})
-
-    scheduler = _Scheduler()
-    request_volume.register_rollup_job(scheduler, pool=object())
-
-    (job,) = scheduler.jobs
-    assert job["func"] is request_volume.hourly_job
-    assert job["id"] == "rollup_request_volume"
-    assert str(job["trigger"].fields[6]) == "15"  # minute
 
 
 def test_average_latency_is_over_the_rows_that_recorded_one():

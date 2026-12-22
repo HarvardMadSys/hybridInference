@@ -32,7 +32,7 @@ interface TierFilterProps {
   value: TierValue | null;
   /** Unfiltered account counts. Absent while the list is still loading. */
   counts?: UserRoleCounts;
-  /** Unfiltered service-account count. Absent while loading or from an older gateway. */
+  /** Unfiltered service-account count. Absent while the list is still loading. */
   serviceAccountCount?: number;
   onChange: (tier: TierValue | null) => void;
 }

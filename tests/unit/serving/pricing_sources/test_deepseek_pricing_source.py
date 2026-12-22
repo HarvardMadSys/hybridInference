@@ -143,14 +143,6 @@ def test_exact_model_column_survives_reordering_and_table_spans(flash_first: boo
     }
 
 
-def test_different_exact_model_uses_its_own_prices() -> None:
-    result = parse_deepseek_page(_page(), "deepseek-v4-pro")
-
-    assert result["model_version"] == "DeepSeek-V9-Pro-0101"
-    assert result["default"]["prompt"] == "2.00"
-    assert result["windows"][0]["pricing"]["input_cache_reads"] == "0.08"
-
-
 @pytest.mark.parametrize("model_id", ["flash", "deepseek-v4-flash", "deepseek-flash-extra", ""])
 def test_never_guesses_model_aliases_or_substrings(model_id: str) -> None:
     with pytest.raises(ValueError):

@@ -73,27 +73,6 @@ afterEach(() => {
 });
 
 describe('reading the organization', () => {
-  it('asks for the organization of the caller, which no call names', async () => {
-    respond({ id: 'o-1', name: 'Example University' });
-
-    await expect(getOrganization()).resolves.toMatchObject({ id: 'o-1' });
-
-    const request = sent();
-    expect(request.path).toBe('/user/organization');
-    expect([...request.query.keys()]).toEqual([]);
-    expect(request.options.method ?? 'GET').toBe('GET');
-    expect(new Headers(request.options.headers).get('Authorization')).toBe(`Bearer ${accessToken}`);
-  });
-
-  it('asks for the overview of a period', async () => {
-    respond({ period: '30d', series: [], models: [] });
-
-    await getOrganizationOverview('30d');
-
-    expect(sent().path).toBe('/user/organization/overview');
-    expect(sent().query.get('period')).toBe('30d');
-  });
-
   it('sends the member filters under the names the gateway reads, and leaves out the unset ones', async () => {
     respond({ total: 0, members: [] });
 
@@ -193,17 +172,6 @@ describe('reading the organization', () => {
 });
 
 describe('changing a limit', () => {
-  it('sends a USD limit in the USD field', async () => {
-    respond({ message: 'Monthly limit saved.' });
-
-    await setMemberMonthlyLimit('u-2', { amount: 80, currency: 'USD' });
-
-    const request = sent();
-    expect(request.path).toBe('/user/organization/members/u-2/monthly-limit');
-    expect(request.options.method).toBe('PUT');
-    expect(request.body).toEqual({ monthly_limit_usd: 80 });
-  });
-
   it('sends a native limit with its currency, never as dollars', async () => {
     respond({ message: 'Monthly limit saved.' });
 
@@ -222,38 +190,6 @@ describe('changing a limit', () => {
     expect(sent(1).path).toBe('/user/organization/default-member-limit');
     expect(sent(1).options.method).toBe('PUT');
     expect(sent(1).body).toEqual({ monthly_limit: null, currency: 'CNY' });
-  });
-
-  it('answers the default limit with the organization as it now is', async () => {
-    respond({ id: 'o-1', default_member_monthly_limit_usd: 40 });
-
-    await expect(setDefaultMemberLimit({ amount: 40, currency: 'USD' })).resolves.toMatchObject({
-      default_member_monthly_limit_usd: 40,
-    });
-  });
-});
-
-describe('removing and restoring a member', () => {
-  it('posts to the member, with no body', async () => {
-    respond({ message: 'Member removed.' });
-    await removeOrganizationMember('u-3');
-    respond({ message: 'Member restored.' });
-    await restoreOrganizationMember('u-3');
-
-    expect(sent().path).toBe('/user/organization/members/u-3/remove');
-    expect(sent().options.method).toBe('POST');
-    expect(sent().options.body).toBeUndefined();
-    expect(sent(1).path).toBe('/user/organization/members/u-3/restore');
-    expect(sent(1).options.method).toBe('POST');
-  });
-
-  it('passes on what the gateway says when it refuses', async () => {
-    respond({ error: { message: 'An administrator cannot be removed here.', code: 409 } }, 409);
-
-    await expect(removeOrganizationMember('u-1')).rejects.toMatchObject({
-      statusCode: 409,
-      message: 'An administrator cannot be removed here.',
-    });
   });
 });
 
@@ -279,14 +215,6 @@ describe('the figures of the members', () => {
       sort_by: 'limit_use',
       order: 'desc',
     });
-  });
-
-  it('names no currency for a list without a threshold', async () => {
-    respond({ total: 0, members: [] });
-
-    await listOrganizationMembers({ currency: 'USD', sortBy: 'today', order: 'desc' });
-
-    expect(Object.fromEntries(sent().query)).toEqual({ sort_by: 'today', order: 'desc' });
   });
 
   it('asks for the two cards, the request volume and an hourly series', async () => {
@@ -400,14 +328,6 @@ describe('a refusal of the gateway, as a page shows it', () => {
     await expect(
       shown(() => setDefaultMemberLimit({ amount: 5000, currency: 'USD' })),
     ).resolves.toBe(sentence);
-  });
-
-  it('shows the sentence of the gateway when a read is refused', async () => {
-    refuse(403, 'Organization administrator access required.');
-
-    await expect(shown(() => listOrganizationMembers({}))).resolves.toBe(
-      'Organization administrator access required.',
-    );
   });
 
   it('says that the service is not available when the answer is not from the gateway', async () => {

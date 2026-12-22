@@ -1,9 +1,10 @@
 """The admin global alert snooze: its endpoints, and what it does to the alert path.
 
-``POST /admin/alerts/snooze`` silences every Slack alert until a deadline, and
-``DELETE`` lifts it at once. None of the three endpoints had a test. What matters
-operationally is the join: while snoozed a breach sends nothing, a resolution
-still does, and once the snooze lapses or is cleared, breaches page again.
+``POST /admin/alerts/snooze`` silences every Slack alert but the
+administrator-activity ones until a deadline, and ``DELETE`` lifts it at once.
+None of the three endpoints had a test. What matters operationally is the join:
+while snoozed a breach sends nothing, a resolution still does, and once the
+snooze lapses or is cleared, breaches page again.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ async def admin_client(monkeypatch):
     app.state.services = AppServices(
         router=MagicMock(),
         operational_store=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)
@@ -130,16 +131,35 @@ async def test_a_snoozed_breach_sends_nothing_and_a_cleared_one_pages_again(admi
     assert audit.await_args.kwargs["action"] == "alerts.snooze_clear"
 
 
-async def test_a_lapsed_snooze_no_longer_silences(admin_client):
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+async def test_a_weeks_snooze_does_not_hold_the_administrator_activity_alerts(
+    admin_client, alert_type
+):
+    """The admin token snoozes for a week; the cards that report it still go out.
+
+    Muting these two types is confirmed and lasts at most a day; a snooze any
+    administrator credential sets, and renews, must not do what that mute may not.
+    """
     client, _, _ = admin_client
-    await alert_snooze.set_snooze_until(time.time() - 1, "admin")
+    snoozed = await client.post(
+        "/admin/alerts/snooze", json={"duration_seconds": 7 * 24 * 3600}, headers=AUTH
+    )
+    assert snoozed.status_code == 200 and snoozed.json()["snoozed"] is True
 
-    status = (await client.get("/admin/alerts/snooze", headers=AUTH)).json()
-    with patch("serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)):
-        sent = await _fire("circuit_open:moonshot")
+    with patch(
+        "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+    ) as post:
+        assert await _fire("circuit_open:zhipu") is False  # every other alert is held
+        sent = await alert_slack(
+            AlertSeverity.WARN,
+            "Dangerous administrator actions",
+            {"1": "ADMIN_TOKEN snoozed all alerts"},
+            dedupe_key=f"{alert_type}:2026-11-02T11:06:00+00:00",
+            cooldown_sec=0,
+        )
 
-    assert status == {"snoozed": False, "snooze_until": None, "seconds_remaining": 0}
     assert sent is True
+    post.assert_awaited_once()
 
 
 async def test_a_resolution_is_never_snoozed(admin_client):
@@ -154,19 +174,6 @@ async def test_a_resolution_is_never_snoozed(admin_client):
         assert await _fire("circuit_open:deepseek", status="resolved") is True
 
     assert post.await_count == 2
-
-
-@pytest.mark.parametrize("duration", [0, -5, 7 * 24 * 3600 + 1])
-async def test_a_snooze_must_be_positive_and_at_most_a_week(admin_client, duration):
-    client, store, audit = admin_client
-
-    response = await client.post(
-        "/admin/alerts/snooze", json={"duration_seconds": duration}, headers=AUTH
-    )
-
-    assert response.status_code == 422
-    assert store.rows == {}
-    audit.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -319,16 +319,24 @@ async def set_member_monthly_limit(
     return OrganizationMessageResponse(message="Monthly limit saved.")
 
 
-async def _member_account(op_store: Any, admin: OrganizationAdmin, user_id: str) -> dict[str, Any]:
+async def _member_account(
+    op_store: Any, admin: OrganizationAdmin, user_id: str, *, refuse_protected: bool = False
+) -> dict[str, Any]:
     """The account row of a member of the organization.
 
+    With *refuse_protected*, not for an administrator
+    (:func:`serving.storage.organizations.is_protected`).
+
     Raises:
-        HTTPException: 404 when the account is not a member of the organization.
+        HTTPException: 404 when the account is not a member of the
+            organization; 409 for an administrator with *refuse_protected*.
     """
     membership = await organizations.membership_of(op_store, user_id)
     account = await op_store.get_user_by_id(user_id) if membership else None
     if not account or membership["organization_id"] != admin.organization_id:
         raise HTTPException(404, _NOT_A_MEMBER)
+    if refuse_protected and org_store.is_protected(membership):
+        raise HTTPException(409, "The models of an administrator are not shown here.")
     return account
 
 
@@ -372,11 +380,16 @@ async def get_member_models(
 ) -> MemberModelsResponse:
     """The models the organization can turn off for a member, and those that are off.
 
+    Not for an administrator, as the change is not. The list is read with the
+    member's own role, and the ``admin`` role's would name models that the
+    organization is otherwise never shown.
+
     Raises:
-        HTTPException: 404 when the account is not a member of the organization.
+        HTTPException: 404 when the account is not a member of the
+            organization; 409 for an administrator.
     """
     return await _member_models(
-        await _member_account(op_store, admin, user_id),
+        await _member_account(op_store, admin, user_id, refuse_protected=True),
         router_exec=router_exec,
         embedding_adapters=embedding_adapters,
         resolver=model_visibility_resolver,

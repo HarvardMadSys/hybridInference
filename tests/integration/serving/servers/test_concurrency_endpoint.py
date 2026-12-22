@@ -86,88 +86,40 @@ async def test_chat_completions_429_when_free_user_at_cap(auth_app, auth_client)
         auth_app.dependency_overrides.pop(get_user_concurrency_limiter, None)
 
 
-# ----------------------------- embeddings ------------------------------
+# -------------- embeddings, legacy completions, /completion --------------
 
 
 @pytest.mark.asyncio
-async def test_embeddings_429_when_free_user_at_cap(auth_app, auth_client):
-    """enforce_user_concurrency is wired into /v1/embeddings."""
-    user = _stub_user("user-emb-1", "free", is_admin=False)
-    limiter = _make_limiter()
-
-    granted, _, _ = await limiter.try_acquire(user["user_id"], "free", False)
-    assert granted
-
-    auth_app.dependency_overrides[verify_api_key] = lambda: user
-    auth_app.dependency_overrides[get_user_concurrency_limiter] = lambda: limiter
-
-    try:
-        resp = await auth_client.post(
-            "/v1/embeddings",
-            json={"model": "stub", "input": "text"},
-            headers={"Authorization": "Bearer hyi-stub"},
-        )
-        assert resp.status_code == 429, f"expected 429, got {resp.status_code}: {resp.text}"
-        body = resp.json()
-        assert body["error"]["code"] == "concurrency_limit_exceeded"
-    finally:
-        auth_app.dependency_overrides.pop(verify_api_key, None)
-        auth_app.dependency_overrides.pop(get_user_concurrency_limiter, None)
-
-
-# ------------------------- legacy /v1/completions ----------------------
-
-
-@pytest.mark.asyncio
-async def test_legacy_completions_429_when_free_user_at_cap(auth_app, auth_client):
-    """enforce_user_concurrency is wired into /v1/completions."""
-    user = _stub_user("user-legacy-1", "free", is_admin=False)
-    limiter = _make_limiter()
-
-    granted, _, _ = await limiter.try_acquire(user["user_id"], "free", False)
-    assert granted
-
-    auth_app.dependency_overrides[verify_api_key] = lambda: user
-    auth_app.dependency_overrides[get_user_concurrency_limiter] = lambda: limiter
-
-    try:
-        resp = await auth_client.post(
-            "/v1/completions",
-            json={"model": "stub", "prompt": "hello"},
-            headers={"Authorization": "Bearer hyi-stub"},
-        )
-        assert resp.status_code == 429, f"expected 429, got {resp.status_code}: {resp.text}"
-        body = resp.json()
-        assert body["error"]["code"] == "concurrency_limit_exceeded"
-    finally:
-        auth_app.dependency_overrides.pop(verify_api_key, None)
-        auth_app.dependency_overrides.pop(get_user_concurrency_limiter, None)
-
-
-# ----------------------- /completion (single alias) --------------------
-
-
-@pytest.mark.asyncio
-async def test_single_completion_429_when_free_user_at_cap(auth_app, auth_client):
-    """enforce_user_concurrency is wired into /completion (Task 6 addition)."""
-    user = _stub_user("user-single-1", "free", is_admin=False)
-    limiter = _make_limiter()
-
-    granted, _, _ = await limiter.try_acquire(user["user_id"], "free", False)
-    assert granted
-
-    auth_app.dependency_overrides[verify_api_key] = lambda: user
-    auth_app.dependency_overrides[get_user_concurrency_limiter] = lambda: limiter
-
-    try:
-        resp = await auth_client.post(
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        pytest.param("/v1/embeddings", {"model": "stub", "input": "text"}, id="embeddings"),
+        pytest.param(
+            "/v1/completions", {"model": "stub", "prompt": "hello"}, id="legacy-completions"
+        ),
+        # The single-completion alias (Task 6 addition).
+        pytest.param(
             "/completion",
-            json={"model": "stub", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"Authorization": "Bearer hyi-stub"},
-        )
+            {"model": "stub", "messages": [{"role": "user", "content": "hi"}]},
+            id="single-completion",
+        ),
+    ],
+)
+async def test_route_answers_429_when_free_user_at_cap(auth_app, auth_client, path, body):
+    """enforce_user_concurrency is wired into each of these routes."""
+    user = _stub_user("user-1", "free", is_admin=False)
+    limiter = _make_limiter()
+
+    granted, _, _ = await limiter.try_acquire(user["user_id"], "free", False)
+    assert granted
+
+    auth_app.dependency_overrides[verify_api_key] = lambda: user
+    auth_app.dependency_overrides[get_user_concurrency_limiter] = lambda: limiter
+
+    try:
+        resp = await auth_client.post(path, json=body, headers={"Authorization": "Bearer hyi-stub"})
         assert resp.status_code == 429, f"expected 429, got {resp.status_code}: {resp.text}"
-        body = resp.json()
-        assert body["error"]["code"] == "concurrency_limit_exceeded"
+        assert resp.json()["error"]["code"] == "concurrency_limit_exceeded"
     finally:
         auth_app.dependency_overrides.pop(verify_api_key, None)
         auth_app.dependency_overrides.pop(get_user_concurrency_limiter, None)

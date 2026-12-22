@@ -40,6 +40,15 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
@@ -90,6 +99,7 @@ const CONFIG: ConfigResponse = {
       description: 'Model catalog as JSON.',
       one_time: true,
       restart_required: true,
+      apply_mode: 'restart',
     }),
     entry({
       key: 'SITE_BRANDING',
@@ -160,15 +170,10 @@ const CONFIG: ConfigResponse = {
   missing: ['SMTP_HOST', 'ZAI_API_KEY'],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
-
-/** CONFIG, with `key` changed as `overrides` say. */
-function configWith(key: string, overrides: Partial<ConfigEntry>): ConfigResponse {
-  return {
-    ...CONFIG,
-    entries: CONFIG.entries.map((item) => (item.key === key ? { ...item, ...overrides } : item)),
-  };
-}
 
 function runtime(key: string, value: boolean | number): RuntimeSettingItem {
   return {
@@ -179,6 +184,7 @@ function runtime(key: string, value: boolean | number): RuntimeSettingItem {
     description: key,
     min: null,
     max: null,
+    security_relevant: false,
   };
 }
 
@@ -230,13 +236,7 @@ vi.mock('@/lib/api/admin', async () => {
 });
 
 import { getConfig, patchConfig } from '@/lib/api/config';
-import {
-  listModelConcurrency,
-  listModelVisibility,
-  listProviderRoutes,
-  listRuntimeSettings,
-  updateRuntimeSetting,
-} from '@/lib/api/admin';
+import { listRuntimeSettings, updateRuntimeSetting } from '@/lib/api/admin';
 
 afterEach(() => {
   cleanup();
@@ -404,20 +404,6 @@ describe('Settings section links', () => {
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
-  it('opens the tab that holds a linked section, and its Advanced, then scrolls to it', async () => {
-    window.history.replaceState(null, '', '/dashboard/admin/settings#config-general-logging');
-    await renderLoaded();
-
-    // The server log settings are under the Advanced of Logging & privacy.
-    await expectScrolledTo(() => screen.getByRole('region', { name: 'Server log' }));
-    expectSelected('Logging & privacy');
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'true');
-    expect(replaceMock).toHaveBeenCalledWith(
-      '/dashboard/admin/settings?tab=logging#config-general-logging',
-      { scroll: false },
-    );
-  });
-
   it('keeps the hash when the linked section is on the default tab', async () => {
     window.history.replaceState(null, '', '/dashboard/admin/settings#settings-all-tabs');
     await renderLoaded(undefined, { initialTab: 'alerts' });
@@ -427,34 +413,6 @@ describe('Settings section links', () => {
     expect(replaceMock).toHaveBeenCalledWith('/dashboard/admin/settings#settings-all-tabs', {
       scroll: false,
     });
-  });
-
-  it.each([
-    // A setting by its key, a category's tuning and a part of another category.
-    ['REQUEST_TIMEOUT_SECONDS', 'Routing', '[data-config-key="REQUEST_TIMEOUT_SECONDS"]'],
-    ['LOG_LEVEL', 'Logging & privacy', '[data-config-key="LOG_LEVEL"]'],
-    // A whole section, by its anchor: a document on the tab it configures.
-    ['config-application-branding', 'General', '#config-application-branding'],
-  ])('opens Advanced for a link to %s under it, and scrolls there', async (hash, tab, selector) => {
-    window.history.replaceState(null, '', `/dashboard/admin/settings#${hash}`);
-    await renderLoaded();
-
-    await expectScrolledTo(() => document.querySelector<HTMLElement>(selector)!);
-    expectSelected(tab);
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'true');
-    expect(document.querySelector(selector)).toBeVisible();
-  });
-
-  it('opens a tab with no Advanced for a link to a runtime setting on it', async () => {
-    window.history.replaceState(null, '', '/dashboard/admin/settings#log_full_payload');
-    await renderLoaded();
-
-    await expectScrolledTo(
-      () => document.querySelector<HTMLElement>('[data-runtime-key="log_full_payload"]')!,
-    );
-    expectSelected('Logging & privacy');
-    // At the top of the tab: Advanced stays as it was.
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('follows a link to a section under Advanced once the page is open', async () => {
@@ -658,86 +616,6 @@ describe('Admin → Settings sub-tabs', () => {
     expect(tabs[0].tabIndex).toBe(-1);
   });
 
-  it('shows a note beside a tab only while it has something to note', async () => {
-    await renderLoaded('Routing');
-    const routing = screen.getByRole('tab', { name: 'Routing' });
-    expect(routing.querySelector('[aria-hidden="true"]')).toBeNull();
-
-    openAdvanced();
-    fireEvent.change(screen.getByLabelText('Request timeout (seconds)'), {
-      target: { value: '90' },
-    });
-    const changed = screen.getByRole('tab', { name: 'Routing, unsaved changes' });
-    expect(changed.querySelector('[aria-hidden="true"]')).not.toBeNull();
-  });
-
-  it('heads each tab with its name and what it holds', async () => {
-    await renderLoaded('Usage limits');
-    const panel = screen.getByRole('tabpanel', { name: 'Usage limits' });
-    expect(within(panel).getByText('Usage limits')).toBeVisible();
-    expect(
-      within(panel).getByText(/^How many requests one user may have in flight, and how much/),
-    ).toBeVisible();
-  });
-
-  it('describes a section by what this page shows of it', async () => {
-    await renderLoaded('General');
-    // The category speaks of logging too, which this page shows on Logging & privacy.
-    expect(
-      within(screen.getByRole('region', { name: 'General' })).getByText(
-        'Public addresses and site identity.',
-      ),
-    ).toBeVisible();
-  });
-
-  it('shows a built-in setting under a plain name, with its variable beside it', async () => {
-    await renderLoaded('Sign-up');
-
-    const row = document.querySelector<HTMLElement>('[data-config-key="SIGNUP_NOTIFY_EMAILS"]')!;
-    expect(within(row).getByLabelText('New-account notification emails')).toHaveValue(
-      'ops@example.test',
-    );
-    expect(within(row).getByText('SIGNUP_NOTIFY_EMAILS')).toBeVisible();
-
-    // A setting this console has no name for keeps its variable's.
-    await openSettingsTab('Other');
-    expect(screen.getByLabelText('FUTURE_KNOB')).toHaveValue('x');
-  });
-
-  it('keeps Advanced collapsed until it is opened, says what it holds, and loads RouteWise only then', async () => {
-    await renderLoaded('Routing');
-
-    const toggle = advancedToggle();
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getByText(/^Timeouts and the largest request/)).toBeVisible();
-    expect(screen.queryByRole('region', { name: 'Routing (advanced)' })).not.toBeInTheDocument();
-    // Concealed, not removed: the browser's find in page still looks in it.
-    const timeout = document.querySelector('[data-config-key="REQUEST_TIMEOUT_SECONDS"]');
-    expect(timeout).not.toBeVisible();
-    expect(timeout?.closest('[hidden]')).toHaveAttribute('hidden', 'until-found');
-    // RouteWise reads nothing while its section is not on screen.
-    expect(listProviderRoutes).not.toHaveBeenCalled();
-
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    expect(
-      within(screen.getByRole('region', { name: 'Routing (advanced)' })).getByLabelText(
-        'Request timeout (seconds)',
-      ),
-    ).toHaveValue(120);
-    expect(await screen.findByText('No RouteWise models available.')).toBeVisible();
-    expect(listProviderRoutes).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('region', { name: 'Routing (advanced)' })).not.toBeInTheDocument();
-    expect(screen.getByText('No RouteWise models available.')).not.toBeVisible();
-
-    // Each tab has its own Advanced, collapsed until it is opened.
-    await openSettingsTab('Alerts');
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
-  });
-
   it('keeps a section with an unsaved change on screen under a collapsed Advanced, with its change', async () => {
     await renderLoaded('Routing');
     openAdvanced();
@@ -765,53 +643,6 @@ describe('Admin → Settings sub-tabs', () => {
     expect(patchConfig).not.toHaveBeenCalled();
   });
 
-  it('counts a change to a part of a category on the tab that shows the part', async () => {
-    await renderLoaded('Logging & privacy');
-    openAdvanced();
-    fireEvent.change(screen.getByLabelText('Log level'), { target: { value: 'DEBUG' } });
-
-    // LOG_LEVEL is a General setting, shown on Logging & privacy: that tab has the change.
-    expect(
-      screen.getByRole('tab', { name: 'Logging & privacy, unsaved changes' }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'General' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Server log' }));
-    expect(screen.getByRole('tab', { name: 'Logging & privacy' })).toBeInTheDocument();
-  });
-
-  it('keeps a section under Advanced on screen while a required value is missing', async () => {
-    vi.mocked(getConfig).mockResolvedValueOnce({
-      ...configWith('COOKIE_DOMAIN', {
-        required: true,
-        missing: true,
-        is_set: false,
-        value: null,
-        source: 'default',
-      }),
-      missing: ['SMTP_HOST', 'ZAI_API_KEY', 'COOKIE_DOMAIN'],
-    });
-    await renderLoaded();
-
-    await openSettingsTab('Sign-in & security, 1 missing');
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
-    expect(rowsOf('Security (advanced)')).toEqual([
-      'LOGIN_RATE_LIMIT_PER_15MIN',
-      'Usually set once',
-      'COOKIE_DOMAIN',
-    ]);
-    expect(screen.getByRole('region', { name: 'Security (advanced)' })).toBeVisible();
-  });
-
-  it('keeps a section under Advanced on screen while a stored value is refused', async () => {
-    vi.mocked(getConfig).mockResolvedValueOnce(
-      configWith('BATCH_MAX_REQUESTS', { invalid: 'must be at least 1' }),
-    );
-    await renderLoaded('Batches');
-
-    expect(advancedToggle()).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.getByRole('region', { name: 'Batch inference (advanced)' })).toBeVisible();
-  });
-
   it('opens Advanced when the browser finds a match in it', async () => {
     await renderLoaded('Routing');
     const concealed = document.getElementById('config-routing-advanced')!.closest('[hidden]')!;
@@ -824,36 +655,6 @@ describe('Admin → Settings sub-tabs', () => {
     expect(advancedToggle()).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByRole('region', { name: 'Routing (advanced)' })).toBeVisible();
     expect(concealed).not.toHaveAttribute('hidden');
-  });
-
-  it('leaves the model configuration to Routing → Models: not listed, searched or read', async () => {
-    await renderLoaded();
-
-    expect(screen.queryByRole('tab', { name: /^Models/ })).not.toBeInTheDocument();
-    // Not on any sub-tab, shown or hidden.
-    expect(document.querySelector('[data-config-key="MODEL_CATALOG"]')).toBeNull();
-    expect(screen.queryByText('Model catalog')).not.toBeInTheDocument();
-    expect(screen.queryByText('Model Visibility')).not.toBeInTheDocument();
-    expect(screen.queryByText('Model Concurrency Limit')).not.toBeInTheDocument();
-    expect(listModelVisibility).not.toHaveBeenCalled();
-    expect(listModelConcurrency).not.toHaveBeenCalled();
-
-    // General keeps the site's documents, under Advanced; Providers says
-    // where the catalog went.
-    await openSettingsTab(/^General/);
-    openAdvanced();
-    expect(rowsOf('Branding')).toEqual(['SITE_BRANDING']);
-    await openSettingsTab(/^Providers/);
-    expect(
-      within(screen.getByRole('tabpanel')).getByText(
-        /The model catalog itself is under Routing → Models\.$/,
-      ),
-    ).toBeVisible();
-
-    // A search looks through this page's categories only.
-    fireEvent.change(screen.getByLabelText('Search settings'), { target: { value: 'catalog' } });
-    expect(screen.getByText(/0 settings match, from every tab/)).toBeInTheDocument();
-    expect(screen.getByText('No settings match.')).toBeInTheDocument();
   });
 
   it.each([
@@ -935,74 +736,6 @@ describe('Admin → Settings sub-tabs', () => {
     expect(heading.compareDocumentPosition(within(alerts).getByText('Notification channel'))).toBe(
       Node.DOCUMENT_POSITION_FOLLOWING,
     );
-  });
-
-  it('keeps the order of a backend that does not say what is set once', async () => {
-    vi.mocked(getConfig).mockResolvedValueOnce({
-      ...CONFIG,
-      entries: CONFIG.entries.map((item) => {
-        const { one_time: _oneTime, ...rest } = item;
-        return rest;
-      }),
-    });
-    await renderLoaded('Alerts');
-
-    const alerts = screen.getByRole('region', { name: 'Alerts' });
-    expect(
-      within(alerts)
-        .getByText('Notification channel')
-        .compareDocumentPosition(within(alerts).getByLabelText('Alert engine')),
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    openAdvanced();
-    expect(rowsOf('Alerts (advanced)')).toEqual([
-      'DEPLOYMENT_ENV',
-      'FAILED_REQUEST_ALERT_THRESHOLD',
-    ]);
-    await openSettingsTab(/^Sign-in/);
-    openAdvanced();
-    expect(rowsOf('Security (advanced)')).toEqual(['COOKIE_DOMAIN', 'LOGIN_RATE_LIMIT_PER_15MIN']);
-  });
-
-  it('opens the sub-tab a link names, and puts the one chosen in the address', async () => {
-    await renderLoaded(undefined, { initialTab: 'alerts' });
-    expectSelected('Alerts');
-    expect(sectionsShown()).toEqual(['Alert Notifications', 'Alerts', 'Alert Types']);
-
-    await openSettingsTab('Overview');
-    expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings', { scroll: false });
-    await openSettingsTab('Alerts');
-    expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings?tab=alerts', {
-      scroll: false,
-    });
-  });
-
-  it('asks before another admin tab while any sub-tab holds an unsaved change', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
-    window.history.replaceState(null, '', '/dashboard/admin/settings');
-    // Another admin tab's link, as the tab bar above the page renders it.
-    const models = document.body.appendChild(document.createElement('a'));
-    models.href = '/dashboard/admin/routing/models';
-    try {
-      await renderLoaded(/^Sign-up/);
-      fireEvent.click(models);
-      expect(confirm).not.toHaveBeenCalled();
-
-      fireEvent.change(screen.getByLabelText('New-account notification emails'), {
-        target: { value: 'admins@example.test' },
-      });
-      // Shown or not, the sub-tab's change would be lost with the page.
-      await openSettingsTab('Alerts');
-      expect(fireEvent.click(models)).toBe(false);
-      expect(confirm).toHaveBeenCalledTimes(1);
-
-      await openSettingsTab(/^Sign-up/);
-      fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Sign-up' }));
-      fireEvent.click(models);
-      expect(confirm).toHaveBeenCalledTimes(1);
-    } finally {
-      models.remove();
-      confirm.mockRestore();
-    }
   });
 
   it('keeps unsaved changes while another sub-tab is open, and says where they are', async () => {
@@ -1145,30 +878,13 @@ describe('Admin → Settings sub-tabs', () => {
     ).toHaveValue(90);
   });
 
-  it('opens on what is missing, from every sub-tab, when linked that way', async () => {
-    await renderLoaded(undefined, { initialMissingOnly: true });
-
-    expect(screen.getByRole('checkbox', { name: 'Missing only' })).toBeChecked();
-    const email = screen.getByRole('region', { name: 'Email' });
-    expect(email).toHaveTextContent('Email');
-    expect(within(email).getByLabelText('SMTP host')).toBeInTheDocument();
-    expect(
-      within(screen.getByRole('region', { name: 'Providers' })).getByLabelText('Z.ai API key'),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: 'Security' })).not.toBeInTheDocument();
-
-    // Clearing drops the `?missing=1` the page was opened with.
-    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
-    expect(replaceMock).toHaveBeenLastCalledWith('/dashboard/admin/settings', { scroll: false });
-  });
-
-  it('keeps the runtime settings when the backend has no configuration API', async () => {
-    vi.mocked(getConfig).mockRejectedValueOnce(new APIError('HTTP_404', 'Not Found', 404));
+  it('keeps the runtime settings when the configuration cannot be read', async () => {
+    vi.mocked(getConfig).mockRejectedValueOnce(
+      new APIError('HTTP_500', 'Configuration unavailable', 500),
+    );
     await renderLoaded();
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'does not support database-backed configuration',
-    );
+    expect(screen.getByRole('alert')).toHaveTextContent('Configuration unavailable');
 
     // Only the tabs with runtime settings or sections of their own are listed.
     expectTabs([

@@ -25,6 +25,9 @@ from serving.config.routing_sync import RoutingSynchronizer
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_definitions, provider_routes
 from serving.servers.routewise_compat import EnvelopeNotCalibratedError
+from serving.storage.base import ProviderDefinitionRow
+from tests.fixtures.application_documents import seed_models
+from tests.fixtures.model_catalog import register_models_file
 
 PROVIDERS = "@providers"
 
@@ -88,12 +91,13 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
         applied={"one": 1, "two": 1},
         version=revisions.SourceVersion("same", 1),
     )
+    mark = dynamic_keys.keyless_registration_mark()
     await sync.refresh()
     assert sync.state == "failed" and sync.applied == {"one": 1, "two": 1}
     assert reporter.set_group.call_args.args[1]["error_keys"] == ["one"]
     reconcile.assert_awaited_once_with(services, "snapshot", "one", "rows")
     # A model that cannot be applied does not hold the credential state back.
-    keys.assert_awaited_once_with("snapshot")
+    keys.assert_awaited_once_with("snapshot", keyless_registered_by=mark)
     providers.assert_not_awaited()
     reconcile.side_effect = None
     await sync.refresh()
@@ -104,6 +108,41 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
     assert reporter.set_group.call_args.args[1]["error_keys"] == []
     await sync.refresh()
     assert reconcile.await_count == 2
+
+
+async def test_credentials_judge_only_keyless_routes_registered_before_the_snapshot(monkeypatch):
+    """A key-less route saved as the snapshot is taken may be of a provider it does not show."""
+    conn = _snapshot_connection({"one": 2})
+    read_version = conn.fetchrow
+    saved_meanwhile = []
+
+    async def first_read(*args):
+        # The Connect GPU server dialog saves a model here as the snapshot is taken.
+        route = SimpleNamespace(_key_pool=None, config=SimpleNamespace(api_key=None))
+        dynamic_keys.register_adapter_for_provider("gpu-box", route, serves_without_key=True)
+        saved_meanwhile.append(dynamic_keys.keyless_registration_mark())
+        return await read_version(*args)
+
+    conn.fetchrow = AsyncMock(side_effect=first_read)
+    pool = SimpleNamespace(acquire=lambda: Context(conn))
+    services = SimpleNamespace(
+        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        model_router_transition_locks={},
+    )
+    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
+    keys, _providers = _stub_steps(monkeypatch, AsyncMock())
+    sync = RoutingSynchronizer(
+        services, pool, applied={"one": 1}, version=revisions.SourceVersion("same", 1)
+    )
+    before = dynamic_keys.keyless_registration_mark()
+
+    try:
+        await sync.refresh()
+    finally:
+        dynamic_keys.reset()
+
+    keys.assert_awaited_once_with("snapshot", keyless_registered_by=before)
+    assert saved_meanwhile == [before + 1]
 
 
 async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore(monkeypatch):
@@ -128,34 +167,12 @@ async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore
     assert [call.args[2] for call in reconcile.await_args_list] == ["one", "removed"]
 
 
-async def test_a_provider_change_rechecks_every_stored_model(monkeypatch):
-    conn = _snapshot_connection({"one": 1, "two": 1, PROVIDERS: 3})
-    services = SimpleNamespace(
-        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
-        model_router_transition_locks={},
-    )
-    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    reconcile = AsyncMock()
-    _keys, providers = _stub_steps(monkeypatch, reconcile)
-    sync = RoutingSynchronizer(
-        services,
-        SimpleNamespace(acquire=lambda: Context(conn)),
-        applied={"one": 1, "two": 1, PROVIDERS: 2},
-        version=revisions.SourceVersion("same", 2),
-    )
-    await sync.refresh()
-    # A re-enabled key can make a route that was left out buildable again.
-    assert [call.args[2] for call in reconcile.await_args_list] == ["one", "two"]
-    providers.assert_awaited_once()
-    assert sync.applied[PROVIDERS] == 3
-
-
 async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     conn = SimpleNamespace(fetchrow=AsyncMock(return_value=None))
     conn.transaction = lambda **kw: Context(conn)
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     sync = RoutingSynchronizer(SimpleNamespace(), SimpleNamespace(acquire=lambda: Context(conn)))
-    await sync.refresh()
+    assert not await sync.refresh(model_id="one")
     assert sync.state == "failed" and sync.version is None
 
 
@@ -176,6 +193,7 @@ class Database:
         self.settings: dict[str, str] = {}
         # key id -> (provider, raw key, status)
         self.keys: dict[str, tuple[str, str, str]] = {}
+        self.definitions: dict[str, ProviderDefinitionRow] = {}
         self.revisions: dict[str, int] = {}
         self.revision = 0
         # Counters committed after a refresh's snapshot was taken.
@@ -272,8 +290,12 @@ class Store:
     async def delete_runtime_model_state(self, *_args, **_kwargs):
         return True
 
-    async def delete_provider_route_config(self, *_args):
-        return True
+    async def delete_provider_route_config(self, model_id, route_id):
+        # The row goes from every process: the trigger moves the model's counter.
+        deleted = self.db.configs.pop((model_id, route_id), None) is not None
+        if deleted:
+            self.db.bump(model_id)
+        return deleted
 
     async def get_provider_key_full(self, key_id):
         self._read()
@@ -299,8 +321,16 @@ class Store:
     async def list_provider_key_min_roles(self, provider, *, exclude_ids=None):
         return {}
 
+    async def list_provider_keys(self, provider):
+        return [
+            key_id for key_id, (owner, _raw, _status) in self.db.keys.items() if owner == provider
+        ]
+
     async def list_provider_definitions(self):
-        return []
+        return list(self.db.definitions.values())
+
+    async def get_provider_definition(self, provider):
+        return self.db.definitions.get(provider)
 
 
 class Connection:
@@ -363,11 +393,19 @@ async def world(monkeypatch):
     for managed in list(services.managed_routers):
         await managed.stop()
     dynamic_keys.reset()
+    for row in provider_registry.list_provider_definitions():
+        provider_registry.unregister_provider_definition(row.provider)
 
 
 async def _restore(world) -> None:
     """Restore the stored state as bootstrap does."""
     services, store = world.services, world.services.operational_store
+    specs = provider_definitions._configured_provider_specs()
+    await provider_registry.apply_provider_definitions_at_boot(
+        store,
+        reserved_providers=provider_definitions._config_managed_provider_names(specs),
+        config_label_providers=provider_definitions.config_route_provider_labels(specs),
+    )
     await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
     await provider_routes.apply_persisted_provider_route_candidates(services, store)
     await provider_routes.apply_persisted_provider_route_configs(services, store)
@@ -563,6 +601,8 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
     assert sync.state == "failed" and sync.failed == {"rt-model"}
 
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
     monkeypatch.setattr(
         provider_routes.socket,
         "getaddrinfo",
@@ -574,6 +614,176 @@ async def test_a_failure_that_can_pass_keeps_the_model_serving_and_is_retried(wo
     assert sync.state == "applied" and sync.failed == set()
     assert _urls(world, "rt-model") == ["http://upstream.example:8001/v1"]
     assert world.registry.get_router("rt-model") is runtime_router
+
+
+async def test_an_override_start_cannot_build_keeps_its_row_and_is_applied_once_it_builds(
+    world, monkeypatch
+):
+    """Even under a ``route-`` id, for which start used to delete the row."""
+    db = world.db
+    route_id = "route-cfg"
+    _adapters(world, "cfg-model")[0].config.route_metadata["route_id"] = route_id
+    db.put_config("cfg-model", route_id, 7002, base_url="http://gpu-box.lab.example:7002/v1")
+    baseline = _adapters(world, "cfg-model")
+
+    def unresolved(*_args, **_kwargs):
+        raise socket.gaierror("temporary failure in name resolution")
+
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", unresolved)
+    sync = await _boot(world)
+
+    # Start and the refresh it runs leave the override out and keep its row:
+    # the route serves its models.yaml target, and the model is retried.
+    assert ("cfg-model", route_id) in db.configs
+    assert _adapters(world, "cfg-model") == baseline
+    assert sync.state == "failed" and sync.failed == {"cfg-model"}
+
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(
+        provider_routes.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == ["http://gpu-box.lab.example:7002/v1"]
+
+
+def _names_do_not_resolve(_host, _port, **_kwargs):
+    raise socket.gaierror("temporary failure in name resolution")
+
+
+def _names_resolve_publicly(_host, port, **_kwargs):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+async def test_what_start_left_out_is_retried_for_models_with_no_revision_counter(
+    world, monkeypatch
+):
+    """Rows saved before the counters existed have none, and nothing moves one."""
+    db = world.db
+    db.put_config(
+        "cfg-model", "cfg-model:local-7001", 7002, base_url="http://gpu-box.example:7002/v1"
+    )
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001, base_url="http://gpu-box.example:8001/v1")
+    db.revisions.clear()
+    baseline = _adapters(world, "cfg-model")
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_do_not_resolve)
+
+    sync = await _boot(world)
+
+    assert _adapters(world, "cfg-model") == baseline
+    assert "rt-model" not in world.router.routes
+    assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
+
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == ["http://gpu-box.example:7002/v1"]
+    assert _urls(world, "rt-model") == ["http://gpu-box.example:8001/v1"]
+
+
+async def test_a_route_whose_host_does_not_resolve_holds_back_only_itself(
+    world, monkeypatch, caplog
+):
+    """It serves what it served; the rest of its model applies, and the model is retried.
+
+    Its failure is logged with a traceback once, then in one line per refresh.
+    """
+    db = world.db
+    route_id = "cfg-model:local-7001"
+    db.put_config("cfg-model", route_id, 7002)
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    sync = await _boot(world)
+    [edit_served] = _adapters(world, "cfg-model")
+    [runtime_served] = _adapters(world, "rt-model")
+
+    # Elsewhere, each model's route moves to a host this process cannot
+    # resolve yet, and each model gets a new route.
+    db.put_config("cfg-model", route_id, 7003, base_url="http://gpu-box.example:7003/v1")
+    db.put_candidate("cfg-model", 7101)
+    db.put_candidate("rt-model", 8001, base_url="http://gpu-box.example:8001/v1")
+    db.put_candidate("rt-model", 8002)
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_do_not_resolve)
+    caplog.set_level("WARNING", logger="serving.config.routing_sync")
+
+    await sync.refresh()
+    await sync.refresh()
+
+    assert _adapters(world, "cfg-model")[0] is edit_served
+    assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1", "http://127.0.0.1:7101/v1"]
+    assert _adapters(world, "rt-model")[0] is runtime_served
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    assert sync.state == "failed" and sync.failed == {"cfg-model", "rt-model"}
+    logged = [
+        (record.getMessage().split(" could")[0], record.exc_info is not None)
+        for record in caplog.records
+        if record.name == "serving.config.routing_sync"
+    ]
+    assert sorted(logged) == [
+        ("Routing configuration for model=cfg-model", True),
+        ("Routing configuration for model=cfg-model still", False),
+        ("Routing configuration for model=rt-model", True),
+        ("Routing configuration for model=rt-model still", False),
+    ]
+
+    # A minute on, the name resolves, and the refresh looks it up again.
+    monkeypatch.setattr(provider_routes, "UNRESOLVED_HOST_RETRY_SEC", 0.0)
+    monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _names_resolve_publicly)
+    await sync.refresh()
+
+    assert sync.state == "applied" and sync.failed == set()
+    assert _urls(world, "cfg-model") == [
+        "http://gpu-box.example:7003/v1",
+        "http://127.0.0.1:7101/v1",
+    ]
+    assert _urls(world, "rt-model") == [
+        "http://gpu-box.example:8001/v1",
+        "http://127.0.0.1:8002/v1",
+    ]
+
+
+async def test_routes_saved_before_private_networks_went_off_survive_edits_made_elsewhere(
+    world, monkeypatch
+):
+    """``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` governs what Admin accepts, not stored routes.
+
+    With the switch off, Admin still takes a runtime route edit that keeps the
+    route's target, such as a new limit or deployment type, and checks nothing
+    against the upstream. Every other process rebuilds the route from its row,
+    and checks every model again when a key is added.
+    """
+    db = world.db
+    db.put_runtime_model("rt-model")
+    db.put_candidate("rt-model", 8001)
+    db.put_candidate("rt-model", 8002, route_type="concurrency", concurrency_limit=4)
+    db.put_candidate("z-model", 8201)
+    db.put_config("cfg-model", "cfg-model:local-7001", 7002)
+    sync = await _boot(world)
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
+
+    db.put_candidate("rt-model", 8002, route_type="concurrency", concurrency_limit=8)
+    db.put_candidate("z-model", 8201, deployment_type="provider_api")
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert _urls(world, "rt-model") == ["http://127.0.0.1:8001/v1", "http://127.0.0.1:8002/v1"]
+    assert provider_routes._concurrency_limit_for_adapter(_adapters(world, "rt-model")[1]) == 8
+    assert _urls(world, "z-model")[-1] == "http://127.0.0.1:8201/v1"
+    assert _adapters(world, "z-model")[-1].config.deployment_type == "provider_api"
+    assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
 
 
 async def test_an_override_change_never_publishes_the_upstream_it_replaced(world):
@@ -623,7 +833,8 @@ async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(
     # installed, which committed after the snapshot was taken.
     db.put_candidate("rt-model", 8001, provider_model_id="upstream/older")
     db.ahead["rt-model"] = db.revision + 1
-    await sync.refresh()
+    assert not await sync.refresh(model_id="rt-model")
+    assert await sync.refresh(model_id="cfg-model")
 
     assert _adapters(world, "rt-model") == serving
     assert sync.state == "applying" and "rt-model" not in sync.failed
@@ -661,3 +872,229 @@ async def test_deletions_and_resets_made_elsewhere_are_applied(world):
     assert world.registry.get_router_name("rw-config") == "fixed"
     assert world.registry.get_router("rw-config") is world.router
     assert not override_router._lifecycle_started
+
+
+# --- Custom providers another process deletes -----------------------------------------
+
+GPU_BOX = "gpu-box"
+
+# The model catalog's providers as bootstrap and the refresh read them; the
+# world fixture replaces this reading with an empty catalog.
+_catalog_provider_specs = provider_definitions._configured_provider_specs
+
+# A model catalog route that draws on gpu-box's key pool. The registry pools a
+# catalog route's keys under the provider its route_metadata.key_provider names;
+# a route only labelled with a provider's name (provider:) pools under its kind.
+_BOX_CATALOG = """
+models:
+  - id: box-model
+    route:
+      - kind: openai_compat
+        base_url: http://127.0.0.1:9001/v1
+        api_key: ${GPU_BOX_CATALOG_KEY}
+        route_metadata:
+          key_provider: gpu-box
+"""
+
+
+def _definition(provider: str = GPU_BOX, *, serves_without_key: bool = False):
+    return ProviderDefinitionRow(
+        provider=provider,
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://127.0.0.1:9001/v1",
+        status="active",
+        created_at=_UPDATED,
+        updated_at=_UPDATED,
+        serves_without_key=serves_without_key,
+    )
+
+
+@pytest.mark.parametrize("keyed", [True, False], ids=["with-key", "without-key"])
+async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refresh(world, keyed):
+    """Another process deletes a custom provider's last route, then the provider.
+
+    This process sees both in one snapshot. The definition is applied first,
+    while the route still holds the provider; once the route has gone, the
+    provider is no longer known either, as after a restart.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=not keyed)
+    if keyed:
+        db.keys["k-gpu"] = (GPU_BOX, "gpu-box-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    assert _urls(world, "gpu-model") == ["http://127.0.0.1:9001/v1"]
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    db.keys.pop("k-gpu", None)
+    db.bump(PROVIDERS)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert "gpu-model" not in world.router.routes
+    # Not known: the Keys tab no longer lists it, and it can be added again
+    # under its name. A built-in provider stays.
+    assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert "chutes" in dynamic_keys.get_known_providers()
+    # Added again on another process, it is loaded here for a route saved to
+    # it before the next refresh, rather than read as a provider of no kind.
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    await provider_routes._load_unsynced_provider(world.services.operational_store, GPU_BOX)
+    assert provider_routes._target_for_provider(GPU_BOX).kind == "openai_compat"
+
+
+async def test_a_provider_a_catalog_route_pools_keys_under_stays_known_without_its_definition(
+    world, monkeypatch, tmp_path, caplog
+):
+    """A catalog route whose ``route_metadata.key_provider`` names a custom provider.
+
+    The registry pools that route's keys under the provider, which keeps the
+    provider known; it does so for a catalog route only when the route's
+    ``route_metadata`` names the provider, not for a route merely labelled
+    with its name. Once another process deletes the provider and its key, the
+    route keeps serving on its own key and the provider stays known, as the
+    catalog registers it after a restart. The deleted key leaves the route.
+    """
+    catalog_file = tmp_path / "models.yaml"
+    catalog_file.write_text(_BOX_CATALOG)
+    monkeypatch.setenv("GPU_BOX_CATALOG_KEY", "gpu-box-catalog-key-1234567890")
+    seed_models(monkeypatch, catalog_file)
+    # A name only a route's route_metadata names is not reserved: gpu-box loads.
+    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", _catalog_provider_specs)
+    register_models_file(world.router, catalog_file)
+    catalog = _adapters(world, "box-model")[0]
+    db = world.db
+    db.definitions[GPU_BOX] = _definition()
+    db.keys["k-gpu"] = (GPU_BOX, "gpu-box-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    sync = await _boot(world)
+    assert provider_registry.get_provider_definition(GPU_BOX) is not None
+    assert _keys(catalog) == ["gpu-box-catalog-key-1234567890", "gpu-box-db-key-1234567890"]
+
+    del db.definitions[GPU_BOX]
+    del db.keys["k-gpu"]
+    db.bump(PROVIDERS)
+    with caplog.at_level("INFO", logger="serving.config.routing_sync"):
+        await sync.refresh()
+
+    assert sync.state == "applied"
+    assert provider_registry.get_provider_definition(GPU_BOX) is None
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+    assert _urls(world, "box-model") == ["http://127.0.0.1:9001/v1"]
+    assert _keys(catalog) == ["gpu-box-catalog-key-1234567890"]
+    assert f"Provider {GPU_BOX} was removed, but a route" in caplog.text
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "added again"])
+async def test_a_provider_a_model_still_uses_is_forgotten_once_that_model_applies(
+    world, monkeypatch, meanwhile
+):
+    """The provider and its model's last route go in one snapshot, but the model cannot apply.
+
+    It still serves the route, so the provider stays known; the refresh that
+    applies the model forgets it, unless it has been added again meanwhile.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    db.bump(PROVIDERS)
+    reconcile = provider_routes.reconcile_model_from_store
+
+    async def unavailable(*_args):
+        raise RuntimeError("router did not stop")
+
+    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", unavailable)
+    await sync.refresh()
+    assert sync.failed == {"gpu-model"}
+    assert _urls(world, "gpu-model") == ["http://127.0.0.1:9001/v1"]
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+
+    if meanwhile == "added again":
+        db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+        db.bump(PROVIDERS)
+    monkeypatch.setattr(provider_routes, "reconcile_model_from_store", reconcile)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert "gpu-model" not in world.router.routes
+    if meanwhile == "added again":
+        assert provider_registry.get_provider_definition(GPU_BOX) is not None
+        assert GPU_BOX in dynamic_keys.get_known_providers()
+    else:
+        assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert sync.undefined_providers == set()
+
+
+async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
+    world, monkeypatch, caplog
+):
+    """Unregistering a removed provider raises: the credentials still apply, then it is retried.
+
+    The credentials go last whatever failed before them, so a key revoked in
+    the same snapshot still leaves every pool. The refresh reports the
+    providers not applied, and the next one unregisters the provider.
+    """
+    db = world.db
+    db.definitions[GPU_BOX] = _definition(serves_without_key=True)
+    db.keys["k1"] = ("chutes", "chutes-db-key-1234567890", "active")
+    db.bump(PROVIDERS)
+    db.put_runtime_model("gpu-model", "fixed")
+    db.put_candidate("gpu-model", 9001, provider=GPU_BOX)
+    sync = await _boot(world)
+    chutes = _adapters(world, "z-model")[0]
+    assert "chutes-db-key-1234567890" in _keys(chutes)
+
+    del db.candidates[("gpu-model", "gpu-model:local-9001")]
+    del db.settings["model_router_strategy:gpu-model"]
+    del db.settings["model_required_role:gpu-model"]
+    db.bump("gpu-model")
+    del db.definitions[GPU_BOX]
+    del db.keys["k1"]
+    db.bump(PROVIDERS)
+    # From the end of the definitions step on, unregistering a provider raises.
+    apply_definitions = provider_registry.apply_provider_definitions_at_boot
+    unregister = dynamic_keys.unregister_known_provider
+
+    def unavailable(_provider):
+        raise RuntimeError("key registry unavailable")
+
+    async def then_unregistering_raises(*args, **kwargs):
+        await apply_definitions(*args, **kwargs)
+        monkeypatch.setattr(dynamic_keys, "unregister_known_provider", unavailable)
+
+    monkeypatch.setattr(
+        provider_registry, "apply_provider_definitions_at_boot", then_unregistering_raises
+    )
+    with caplog.at_level("WARNING", logger="serving.config.routing_sync"):
+        await sync.refresh()
+
+    assert "chutes-db-key-1234567890" not in _keys(chutes)
+    assert "gpu-model" not in world.router.routes
+    assert GPU_BOX in dynamic_keys.get_known_providers()
+    assert sync.state == "failed"
+    assert sync.failed == {PROVIDERS}
+    assert "Removed providers could not be unregistered" in caplog.text
+
+    monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", apply_definitions)
+    monkeypatch.setattr(dynamic_keys, "unregister_known_provider", unregister)
+    await sync.refresh()
+
+    assert sync.state == "applied"
+    assert GPU_BOX not in dynamic_keys.get_known_providers()
+    assert sync.undefined_providers == set()

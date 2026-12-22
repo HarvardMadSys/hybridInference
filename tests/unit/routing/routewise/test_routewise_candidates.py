@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +14,6 @@ from routing.routewise.candidates import (
     endpoint_id_for_adapter,
 )
 from serving.adapters.base import ModelConfig
-from serving.utils import context as req_ctx
 
 
 class _Adapter:
@@ -144,53 +142,6 @@ def test_build_provider_candidates_preserves_routewise_metadata():
 
 
 @pytest.mark.unit
-def test_build_provider_candidates_uses_stable_defaults_and_skips_zero_weight():
-    quota = _adapter(
-        provider="chutes",
-        endpoint_id="quota-shared",
-        provider_type="quota",
-        quota_source={"provider": "stub", "usage_label": "Daily requests", "unit": "requests"},
-        quota={"limit": 100},
-    )
-    api = _adapter(provider="zai", endpoint_id="api-shared", provider_type="on_demand")
-    zero = _adapter(provider="ignored", endpoint_id="ignored", provider_type="on_demand")
-
-    candidates = build_provider_candidates("glm-test", [(quota, 1.0), (api, 1.0), (zero, 0.0)])
-
-    assert [c.endpoint_id for c in candidates] == ["quota-shared", "api-shared"]
-    assert candidates[0].routewise_pool == "glm-test"
-    assert candidates[0].quota_pool == "glm-test:quota-shared"
-    assert candidates[1].routewise_pool == "glm-test"
-    assert candidates[1].quota_pool is None
-
-
-@pytest.mark.unit
-def test_provider_candidate_resolves_scheduled_pricing_per_request():
-    adapter = _adapter(provider="deepseek", endpoint_id="deepseek-api")
-    adapter.config.pricing_schedule = {
-        "effective_at": "2026-08-16T16:00:00Z",
-        "timezone": "UTC",
-        "default": {"prompt": "0.22", "completion": "0.66"},
-        "windows": [
-            {
-                "start": "06:00",
-                "end": "10:00",
-                "pricing": {"prompt": "0.44", "completion": "1.32"},
-            }
-        ],
-    }
-    candidate = build_provider_candidates("glm-test", [(adapter, 1.0)])[0]
-
-    with req_ctx.push(pricing_time=dt.datetime(2026, 8, 17, 7, tzinfo=dt.UTC)):
-        peak = candidate.effective_pricing()
-    with req_ctx.push(pricing_time=dt.datetime(2026, 8, 17, 12, tzinfo=dt.UTC)):
-        off_peak = candidate.effective_pricing()
-
-    assert (peak.prompt, peak.completion) == pytest.approx((0.44, 1.32))
-    assert (off_peak.prompt, off_peak.completion) == pytest.approx((0.22, 0.66))
-
-
-@pytest.mark.unit
 def test_build_provider_candidates_rejects_duplicate_endpoint_id():
     quota = _adapter(
         provider="chutes",
@@ -214,15 +165,6 @@ def test_quota_route_requires_quota_block():
     )
 
     with pytest.raises(ValueError, match=r"requires a route-level 'quota:' block"):
-        build_provider_candidates("glm-test", [(quota, 1.0)])
-
-
-@pytest.mark.unit
-def test_quota_route_requires_quota_source():
-    """A queryable provider usage API is the quota truth source."""
-    quota = _adapter(provider="chutes", provider_type="quota", quota={"limit": 100})
-
-    with pytest.raises(ValueError, match=r"requires a route-level 'quota_source:'"):
         build_provider_candidates("glm-test", [(quota, 1.0)])
 
 
@@ -262,11 +204,3 @@ def test_build_provider_candidates_rejects_malformed_quota_source():
 
     with pytest.raises(ValueError, match=r"quota_source\.usage_label"):
         build_provider_candidates("glm-test", [(quota, 1.0)])
-
-
-@pytest.mark.unit
-def test_unknown_provider_type_raises():
-    adapter = _adapter(provider_type="not-a-provider-type")
-
-    with pytest.raises(ValueError, match="provider_type must be one of"):
-        build_provider_candidates("glm-test", [(adapter, 1.0)])

@@ -36,18 +36,6 @@ def _catalog(middle: dict) -> dict:
     return {"models": [_model("valid-before"), middle, _model("valid-after")]}
 
 
-def test_a_refused_entry_registers_nothing_at_all():
-    router, adapters = FixedRouter(), {}
-    middle = _model("invalid-middle", provider="Not A Slug!")
-
-    with pytest.raises(RegistryConfigError, match="invalid-middle"):
-        register_from_models_document(router, _catalog(middle), adapters)
-
-    assert router.routes == {}
-    assert adapters == {}
-    assert dynamic_keys.get_known_providers() == set()
-
-
 def test_an_adapter_that_will_not_build_registers_nothing_and_names_its_model(monkeypatch):
     build = registry._make_adapter
 
@@ -64,14 +52,3 @@ def test_an_adapter_that_will_not_build_registers_nothing_and_names_its_model(mo
 
     assert router.routes == {}
     assert dynamic_keys.get_known_providers() == set()
-
-
-def test_a_catalog_that_registers_still_registers_every_model():
-    router = FixedRouter()
-
-    count, infos = register_from_models_document(router, _catalog(_model("middle")), {})
-
-    assert count == 3
-    assert set(router.routes) == {info.model_id for info in infos}
-    assert set(router.routes) == {"valid-before", "middle", "valid-after"}
-    assert dynamic_keys.get_known_providers() == {"openai_compat"}

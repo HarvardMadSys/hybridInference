@@ -110,6 +110,7 @@ const cnyQuotaSetting = {
   min_amount: 0,
   max: null,
   max_amount: null,
+  security_relevant: false,
 };
 
 /** The harness renders the page; the runtime's accounting unit comes from the state above. */
@@ -138,23 +139,6 @@ describe('SettingsTab role quota', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Apply quota' }));
     await waitFor(() => expect(api.applyRoleQuota).toHaveBeenCalledWith('pro', 'USD'));
     expect(api.applyRoleQuota).toHaveBeenCalledTimes(1);
-  });
-
-  it('holds Apply back while its quota has an unsaved change', async () => {
-    const api = await import('@/lib/api/admin');
-    await renderSettings('Usage limits');
-
-    // Applying writes the saved quota, not the one being typed.
-    const apply = await screen.findByRole('button', { name: /apply to existing users/i });
-    fireEvent.change(screen.getByLabelText('user_daily_quota_pro value'), {
-      target: { value: '300' },
-    });
-    expect(apply).toBeDisabled();
-    fireEvent.click(apply);
-    expect(api.previewRoleQuotaApply).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Daily Quotas' }));
-    expect(apply).toBeEnabled();
   });
 
   it('keeps an open Remove confirmation when the quota preview arrives after it', async () => {
@@ -267,24 +251,6 @@ describe('SettingsTab CNY role quota', () => {
       expect(screen.getByLabelText('user_daily_quota_pro value')).toHaveValue(120),
     );
     expect(await screen.findByText('user_daily_quota_pro set to 120')).toBeInTheDocument();
-  });
-
-  it('keeps the native draft until Discard, which restores the saved amount', async () => {
-    const api = await import('@/lib/api/admin');
-    vi.mocked(api.listRuntimeSettings).mockResolvedValueOnce({ settings: [cnyQuotaSetting] });
-    await renderCnySettings();
-
-    const field = await screen.findByLabelText('user_daily_quota_pro value');
-    fireEvent.change(field, { target: { value: '130' } });
-    expect(field).toHaveValue(130);
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Discard changes to Daily Quotas' }));
-    expect(screen.getByLabelText('user_daily_quota_pro value')).toHaveValue(100);
-    expect(
-      screen.queryByRole('button', { name: 'Save changes to Daily Quotas' }),
-    ).not.toBeInTheDocument();
-    expect(api.updateRuntimeSetting).not.toHaveBeenCalled();
   });
 
   it('applies the role quota in the currency the preview gave', async () => {

@@ -16,11 +16,13 @@ import {
 } from 'recharts';
 import type { ClientKind, PublicStats } from '@/lib/api/publicStats';
 import { fill } from '@/lib/utils/interpolate';
-import { KIND_COLORS, KIND_ORDER } from './format';
+import { CARD_SURFACE, KIND_COLORS, KIND_ORDER } from './format';
 import { useStatsFormat } from './useStatsFormat';
 
 const AXIS_TICK = { fontSize: 11, fill: '#9ca3af' };
 const GRID = '#f3f4f6';
+// The console's dark border in dark mode; the grid and ticks follow it already.
+const AXIS_LINE = { stroke: 'var(--console-border, #e5e7eb)' };
 const TOOLTIP_STYLE = {
   borderRadius: 8,
   border: '1px solid #e5e7eb',
@@ -52,7 +54,7 @@ export function DailyTokensChart({
             tickFormatter={(v) => f.day(v as string)}
             tick={AXIS_TICK}
             tickLine={false}
-            axisLine={{ stroke: '#e5e7eb' }}
+            axisLine={AXIS_LINE}
             minTickGap={36}
           />
           <YAxis
@@ -104,6 +106,14 @@ interface WeeklySeries {
   values: number[];
 }
 
+/** The two ends a partial week can sit at, each drawn as its own dashed line. */
+const ENDS = ['head', 'tail'] as const;
+
+/**
+ * Lines of weekly counts. A partial first or last week would read as a dip,
+ * so the segment to it is dashed and its marker hollow, as the legend says; the
+ * tooltip names the week partial too.
+ */
 export function WeeklyLinesChart({
   weeks,
   series,
@@ -115,9 +125,17 @@ export function WeeklyLinesChart({
   firstPartial: boolean;
   lastPartial: boolean;
 }): JSX.Element {
+  const n = weeks.length;
+  const partial = (i: number) => (firstPartial && i === 0) || (lastPartial && i === n - 1);
+  // Which weeks each dashed end joins: the partial week and its neighbour.
+  const ends = { head: firstPartial ? [0, 1] : [], tail: lastPartial ? [n - 2, n - 1] : [] };
   const data = weeks.map((week, i) => {
-    const row: Record<string, string | number> = { week };
-    for (const s of series) row[s.key] = s.values[i];
+    const row: Record<string, string | number | null> = { week };
+    for (const s of series) {
+      const value = s.values[i] ?? null;
+      row[s.key] = partial(i) ? null : value;
+      for (const end of ENDS) row[`${s.key}__${end}`] = ends[end].includes(i) ? value : null;
+    }
     return row;
   });
   const f = useStatsFormat();
@@ -132,7 +150,7 @@ export function WeeklyLinesChart({
             tickFormatter={(v) => f.day(v as string)}
             tick={AXIS_TICK}
             tickLine={false}
-            axisLine={{ stroke: '#e5e7eb' }}
+            axisLine={AXIS_LINE}
             minTickGap={28}
           />
           <YAxis
@@ -143,8 +161,13 @@ export function WeeklyLinesChart({
             allowDecimals={false}
             domain={[0, 'auto']}
           />
-          <Tooltip contentStyle={TOOLTIP_STYLE} labelFormatter={(w) => label(w as string)} />
-          {series.map((s) => (
+          <Tooltip
+            contentStyle={TOOLTIP_STYLE}
+            labelFormatter={(w) => label(w as string)}
+            // A series' solid and dashed lines share its name: one row each.
+            payloadUniqBy={(entry) => entry.name}
+          />
+          {series.flatMap((s) => [
             <Line
               key={s.key}
               type="monotone"
@@ -152,10 +175,38 @@ export function WeeklyLinesChart({
               name={s.name}
               stroke={s.color}
               strokeWidth={2}
-              dot={{ r: 3, fill: s.color, strokeWidth: 0 }}
+              dot={{ r: 4, fill: s.color, stroke: CARD_SURFACE, strokeWidth: 2 }}
+              activeDot={{ r: 5, fill: s.color, stroke: CARD_SURFACE, strokeWidth: 2 }}
               isAnimationActive={false}
-            />
-          ))}
+            />,
+            ...ENDS.filter((end) => ends[end].length > 0).map((end) => (
+              <Line
+                key={`${s.key}__${end}`}
+                type="monotone"
+                dataKey={`${s.key}__${end}`}
+                name={s.name}
+                stroke={s.color}
+                strokeWidth={2}
+                strokeDasharray="4 3"
+                // Only the partial week's own marker: its neighbour has the solid one.
+                dot={({ cx, cy, index }) =>
+                  partial(index) && cx != null && cy != null ? (
+                    <circle
+                      key={`${s.key}__${end}-${index}`}
+                      cx={cx}
+                      cy={cy}
+                      r={3.5}
+                      fill={CARD_SURFACE}
+                      stroke={s.color}
+                      strokeWidth={2}
+                    />
+                  ) : null
+                }
+                activeDot={false}
+                isAnimationActive={false}
+              />
+            )),
+          ])}
         </LineChart>
       </ResponsiveContainer>
     </div>
@@ -185,7 +236,7 @@ export function KindShareChart({
             tickFormatter={(v) => f.day(v as string)}
             tick={AXIS_TICK}
             tickLine={false}
-            axisLine={{ stroke: '#e5e7eb' }}
+            axisLine={AXIS_LINE}
             minTickGap={28}
           />
           <YAxis
@@ -210,8 +261,9 @@ export function KindShareChart({
               name={f.kind(kind)}
               stackId="share"
               fill={KIND_COLORS[kind]}
-              stroke="#ffffff"
-              strokeWidth={1}
+              // A 2px gap of the card between segments, in either theme.
+              stroke={CARD_SURFACE}
+              strokeWidth={2}
               maxBarSize={28}
               isAnimationActive={false}
             />

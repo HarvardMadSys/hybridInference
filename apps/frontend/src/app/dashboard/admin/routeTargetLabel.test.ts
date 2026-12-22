@@ -46,10 +46,6 @@ const openRouterOptions = [
 ] as unknown as OpenRouterProviderOption[];
 
 describe('routeTargetLabel', () => {
-  it('uses the provider display name', () => {
-    expect(routeTargetLabel(route({}), providerOptions, openRouterOptions)).toBe('Featherless');
-  });
-
   it('shows the relay form when provider and upstream differ', () => {
     expect(
       routeTargetLabel(

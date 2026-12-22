@@ -1,0 +1,1521 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/architecture.md:1
+msgid "Architecture"
+msgstr "架构"
+
+#: ../developer/architecture.md:3
+msgid ""
+"HybridInference is a FastAPI gateway speaking the OpenAI and OpenRouter "
+"HTTP APIs. Clients name a *model id*; the gateway picks the *endpoint*, a"
+" local inference server (vLLM, SGLang, Ollama or anything OpenAI-"
+"compatible) or a hosted API. That split lets one call be load-balanced, "
+"failed over, priced and logged across machines you own and rent. The "
+"import root is `apps/backend` (set in `pyproject.toml`):"
+msgstr ""
+"HybridInference 是一个 FastAPI 网关，对外提供 OpenAI 和 OpenRouter 的 HTTP "
+"API。客户端指定*模型 id*，由网关选出*端点*：本地推理服务器（vLLM、SGLang、Ollama 或其他任何兼容 OpenAI "
+"的服务）或托管 API。正因为两者分开，同一个调用才能在自有机器和租用机器之间做负载均衡、故障转移、计价和记录日志。导入根目录是 "
+"`apps/backend`（在 `pyproject.toml` 中设置）："
+
+#: ../developer/architecture.md
+msgid "Directory"
+msgstr "目录"
+
+#: ../developer/architecture.md
+msgid "Responsibility"
+msgstr "职责"
+
+#: ../developer/architecture.md
+msgid "`apps/backend/serving/`"
+msgstr "`apps/backend/serving/`"
+
+#: ../developer/architecture.md
+msgid ""
+"HTTP surface, authentication and quota, request schemas, provider "
+"adapters, storage, observability"
+msgstr "HTTP 接口、认证与配额、请求 schema、provider adapter、存储、可观测性"
+
+#: ../developer/architecture.md
+msgid "`apps/backend/routing/`"
+msgstr "`apps/backend/routing/`"
+
+#: ../developer/architecture.md
+msgid "Route table, router strategies, endpoint health, circuit breaker, fallback"
+msgstr "路由表、router 策略、端点健康状态、熔断器、回退"
+
+#: ../developer/architecture.md:15
+msgid "Design principles"
+msgstr "设计原则"
+
+#: ../developer/architecture.md:17
+msgid "**One model id, many endpoints.**"
+msgstr "**一个模型 id，多个端点。**"
+
+#: ../developer/architecture.md:18
+msgid ""
+"**Route around failure instead of retrying into it.** A non-idempotent "
+"generation is never re-sent with the same key; key rotation, fallback and"
+" the circuit breaker cover failures."
+msgstr "**绕开故障，而不是硬着头皮重试**。网关绝不会用同一个 key 重发非幂等的生成请求；故障交给 key 轮换、回退和熔断器处理。"
+
+#: ../developer/architecture.md:21
+msgid ""
+"**A caller learns nothing it isn't entitled to.** Every access failure is"
+" the same `404`, and upstream errors are scrubbed."
+msgstr "**调用方得不到无权知道的信息**。所有访问失败都是同样的 `404`，上游错误会被清理。"
+
+#: ../developer/architecture.md:23
+msgid ""
+"**Configuration belongs to the deployment**, set in Admin and stored in "
+"PostgreSQL ([Configuration](#configuration))."
+msgstr "**配置属于部署**，在 Admin 中设置，存放在 PostgreSQL 中（[配置](#configuration)）。"
+
+#: ../developer/architecture.md:25
+msgid ""
+"**Extension points are declarative.** A provider needs a `kind`, plus an "
+"adapter if its API isn't OpenAI-compatible; a routing strategy is a self-"
+"registering module in `apps/backend/routing/strategies/`. Neither touches"
+" the request handler."
+msgstr ""
+"**扩展点是声明式的**。provider 需要一个 `kind`，如果它的 API 不兼容 OpenAI，还需要一个 adapter；路由策略是"
+" `apps/backend/routing/strategies/` 下一个自行注册的模块。两者都不用改动请求处理代码。"
+
+#: ../developer/architecture.md:30
+msgid "The four layers"
+msgstr "四个层次"
+
+#: ../developer/architecture.md:72
+msgid ""
+"Public traffic reaches the gateway through a proxy, a CDN and the "
+"console's rewrites; see [the public path table](public-path-table.md)."
+msgstr "公网流量经过代理、CDN 和控制台的重写规则到达网关；见[公共路径表](public-path-table.md)。"
+
+#: ../developer/architecture.md:75
+msgid "Request lifecycle"
+msgstr "请求生命周期"
+
+#: ../developer/architecture.md:77
+msgid ""
+"The steps follow a chat completion "
+"(`apps/backend/serving/servers/routers/completions.py`); other inference "
+"surfaces reuse its parts."
+msgstr ""
+"以下步骤跟随一次 chat "
+"completion（`apps/backend/serving/servers/routers/completions.py`）；其他推理接口复用它的各个部分。"
+
+#: ../developer/architecture.md:81
+msgid "1. Middleware"
+msgstr "1\\. 中间件"
+
+#: ../developer/architecture.md:83
+msgid ""
+"`create_app()` in `apps/backend/serving/servers/app.py` registers eleven "
+"middlewares, from the outside in:"
+msgstr "`apps/backend/serving/servers/app.py` 中的 `create_app()` 注册了十一个中间件，从外到内依次是："
+
+#: ../developer/architecture.md
+msgid "#"
+msgstr "#"
+
+#: ../developer/architecture.md
+msgid "Middleware"
+msgstr "中间件"
+
+#: ../developer/architecture.md
+msgid "Does"
+msgstr "作用"
+
+#: ../developer/architecture.md
+msgid "1"
+msgstr "1"
+
+#: ../developer/architecture.md
+msgid "`NoSniffMiddleware`"
+msgstr "`NoSniffMiddleware`"
+
+#: ../developer/architecture.md
+msgid "Sets `X-Content-Type-Options: nosniff`"
+msgstr "设置 `X-Content-Type-Options: nosniff`"
+
+#: ../developer/architecture.md
+msgid "2"
+msgstr "2"
+
+#: ../developer/architecture.md
+msgid "`HandoffMiddleware`"
+msgstr "`HandoffMiddleware`"
+
+#: ../developer/architecture.md
+msgid ""
+"[Release handoff](../operator/deployment.md#handing-traffic-to-a-new-"
+"gateway-process): counts requests; `503` once sealed"
+msgstr ""
+"[发布交接](../operator/deployment.md#handing-traffic-to-a-new-gateway-"
+"process)：统计请求数；封存后返回 `503`"
+
+#: ../developer/architecture.md
+msgid "3"
+msgstr "3"
+
+#: ../developer/architecture.md
+msgid "`RequestIdMiddleware`"
+msgstr "`RequestIdMiddleware`"
+
+#: ../developer/architecture.md
+msgid "Request id on every log line"
+msgstr "每行日志都带上请求 id"
+
+#: ../developer/architecture.md
+msgid "4"
+msgstr "4"
+
+#: ../developer/architecture.md
+msgid "`FallbackErrorMiddleware`"
+msgstr "`FallbackErrorMiddleware`"
+
+#: ../developer/architecture.md
+msgid "Shapes otherwise unhandled errors"
+msgstr "整理其他未处理的错误"
+
+#: ../developer/architecture.md
+msgid "5"
+msgstr "5"
+
+#: ../developer/architecture.md
+msgid "`KubernetesProxyTrustMiddleware`"
+msgstr "`KubernetesProxyTrustMiddleware`"
+
+#: ../developer/architecture.md
+msgid "Discovers trusted proxies via Kubernetes, if configured"
+msgstr "如已配置，通过 Kubernetes 发现受信任的代理"
+
+#: ../developer/architecture.md
+msgid "6"
+msgstr "6"
+
+#: ../developer/architecture.md
+msgid "`RequestLogMiddleware`"
+msgstr "`RequestLogMiddleware`"
+
+#: ../developer/architecture.md
+msgid "One structured log record per request"
+msgstr "每个请求一条结构化日志记录"
+
+#: ../developer/architecture.md
+msgid "7"
+msgstr "7"
+
+#: ../developer/architecture.md
+msgid "`TimeoutMiddleware`"
+msgstr "`TimeoutMiddleware`"
+
+#: ../developer/architecture.md
+msgid ""
+"`REQUEST_TIMEOUT_SECONDS` (default 120); once streaming, "
+"`STREAM_REQUEST_TIMEOUT_SECONDS` (default 3600; `0` or less for none)"
+msgstr ""
+"`REQUEST_TIMEOUT_SECONDS`（默认 120）；开始流式传输后使用 "
+"`STREAM_REQUEST_TIMEOUT_SECONDS`（默认 3600；`0` 或更小表示不设上限）"
+
+#: ../developer/architecture.md
+msgid "8"
+msgstr "8"
+
+#: ../developer/architecture.md
+msgid "`SettingsCORSMiddleware`"
+msgstr "`SettingsCORSMiddleware`"
+
+#: ../developer/architecture.md
+msgid "CORS from `CORS_ALLOWED_ORIGINS`, read per request"
+msgstr "按 `CORS_ALLOWED_ORIGINS` 设置 CORS，每个请求都重新读取"
+
+#: ../developer/architecture.md
+msgid "9"
+msgstr "9"
+
+#: ../developer/architecture.md
+msgid "`TrailingSlashRedirectMiddleware`"
+msgstr "`TrailingSlashRedirectMiddleware`"
+
+#: ../developer/architecture.md
+msgid ""
+"`308` from `/v1/…/` and `/anthropic/…/` to the [path without the slash"
+"](public-path-table.md#the-trailing-slash-interaction)"
+msgstr ""
+"把 `/v1/…/` 和 `/anthropic/…/` 用 `308` 重定向到[去掉斜杠的路径](public-path-table.md"
+"#the-trailing-slash-interaction)"
+
+#: ../developer/architecture.md
+msgid "10"
+msgstr "10"
+
+#: ../developer/architecture.md
+msgid "`RequestBodyLimitMiddleware`"
+msgstr "`RequestBodyLimitMiddleware`"
+
+#: ../developer/architecture.md
+msgid "`413` over the body limit"
+msgstr "超过请求体上限时返回 `413`"
+
+#: ../developer/architecture.md
+msgid "11"
+msgstr "11"
+
+#: ../developer/architecture.md
+msgid "`RequestBodyUnicodeMiddleware`"
+msgstr "`RequestBodyUnicodeMiddleware`"
+
+#: ../developer/architecture.md
+msgid "`400` for a lone surrogate"
+msgstr "遇到孤立代理项时返回 `400`"
+
+#: ../developer/architecture.md:100
+msgid ""
+"The body limit, `REQUEST_MAX_BODY_MB` (default 32 MiB), is checked on "
+"`Content-Length` and as bytes arrive. Batch uploads use "
+"`BATCH_MAX_BODY_MB`; `/v1/rag/` and `/admin/` get 1 MiB; `/auth/`, "
+"`/user/`, `/internal/`, `/v1/identity/`, `/v1/auth/` and "
+"`/v1/batch_webhook` get 256 KiB, because FastAPI decodes a body before "
+"authentication (the few routes that need a large body read it after)."
+msgstr ""
+"请求体上限 `REQUEST_MAX_BODY_MB`（默认 32 MiB）会先按 `Content-Length` "
+"检查，再在字节到达时计数。批量上传使用 `BATCH_MAX_BODY_MB`；`/v1/rag/` 和 `/admin/` 的上限是 1 "
+"MiB；`/auth/`、`/user/`、`/internal/`、`/v1/identity/`、`/v1/auth/` 和 "
+"`/v1/batch_webhook` 的上限是 256 KiB，因为 FastAPI "
+"会在认证之前解码请求体（少数需要大请求体的路由在认证之后才读取）。"
+
+#: ../developer/architecture.md:107
+msgid ""
+"A lone surrogate (U+D800 to U+DFFF without its pair, such as a `\\ud800` "
+"escape) can't be encoded in UTF-8, so the route would fail when it next "
+"stored, hashed or echoed the text; an escaped pair, as JSON writes an "
+"emoji, passes. The `400` has the path's usual error shape, even on routes"
+" that shape their own, and replaces the `422` (`string_unicode`) that "
+"limited fields used to return: a client that acts on `422` should treat "
+"this `400` as a refused body too. Batch routes and the alert-history "
+"ingest check their own bodies."
+msgstr ""
+"孤立代理项（U+D800 到 U+DFFF 之间、缺少配对另一半的码位，例如 `\\ud800` 转义）无法用 UTF-8 "
+"编码，路由下一次存储、哈希或回显这段文本时就会出错；转义写出的完整代理对（JSON 用它来写 emoji）照常通过。这个 `400` "
+"采用该路径通常的错误格式，即使路由自己整理错误格式也是如此，它取代了带限制的字段以前返回的 `422`（`string_unicode`）：遇到 "
+"`422` 会采取措施的客户端，也应把这个 `400` 当作请求体被拒绝。批量路由和告警历史接收端点自行检查请求体。"
+
+#: ../developer/architecture.md:116
+msgid ""
+"Never add a middleware that buffers response bodies: it breaks SSE "
+"streaming."
+msgstr "不要添加会缓冲响应体的中间件：它会破坏 SSE 流式传输。"
+
+#: ../developer/architecture.md:118
+msgid ""
+"`HTTP_IDLE_TIMEOUT_SECONDS` (default 600; `0` turns it off) closes a "
+"connection silent in both directions that long, even mid-headers, which "
+"Uvicorn's keep-alive misses. Keep it above the request and stream "
+"timeouts so a slow prefill still gets a `504`."
+msgstr ""
+"`HTTP_IDLE_TIMEOUT_SECONDS`（默认 600；`0` 表示关闭）会关闭双向都静默了这么久的连接，即使请求头还没发完，这是 "
+"Uvicorn 的 keep-alive 发现不了的。请让它高于请求超时和流超时，这样预填充较慢时仍然会得到 `504`。"
+
+#: ../developer/architecture.md:123
+msgid "2. Authentication and quota"
+msgstr "2\\. 认证与配额"
+
+#: ../developer/architecture.md:125
+msgid ""
+"`verify_api_key` (`apps/backend/serving/servers/auth.py`) runs on every "
+"inference endpoint and identifies the caller, in order, as:"
+msgstr "`verify_api_key`（`apps/backend/serving/servers/auth.py`）在每个推理端点上运行，按以下顺序确定调用方："
+
+#: ../developer/architecture.md:128
+msgid ""
+"an agent grant token, a separate credential valid only on inference paths"
+" (elsewhere `403 insufficient_scope`);"
+msgstr "Agent 授权令牌，一种只在推理路径上有效的独立凭据（其他路径返回 `403 insufficient_scope`）；"
+
+#: ../developer/architecture.md:130
+msgid "an anonymous admin, if `USER_AUTH_ENABLED` is false (it's on by default);"
+msgstr "匿名管理员，如果 `USER_AUTH_ENABLED` 为 false（默认开启）；"
+
+#: ../developer/architecture.md:131
+msgid ""
+"an API key, `hyi-<token>`, sent as `Authorization: Bearer …` or `X-API-"
+"Key` and stored as an HMAC-SHA256 digest keyed by `API_KEY_SECRET`."
+msgstr ""
+"API key，形式为 `hyi-<token>`，通过 `Authorization: Bearer …` 或 `X-API-Key` 发送，以"
+" `API_KEY_SECRET` 为密钥的 HMAC-SHA256 摘要形式存储。"
+
+#: ../developer/architecture.md:134
+msgid ""
+"Read-only endpoints such as `/v1/models` use `optional_verify_api_key` (a"
+" bad or missing key means anonymous). `verify_api_key` also enforces key "
+"budgets and project and account quotas; every refusal is a `429` from "
+"`apps/backend/serving/quota.py`."
+msgstr ""
+"`/v1/models` 等只读端点使用 `optional_verify_api_key`（key "
+"错误或缺失即视为匿名）。`verify_api_key` 还会执行 key 预算以及项目和账户配额；所有拒绝都是来自 "
+"`apps/backend/serving/quota.py` 的 `429`。"
+
+#: ../developer/architecture.md:139
+msgid ""
+"`enforce_user_concurrency` then holds a per-user in-flight slot for the "
+"whole request, reading the body first (concurrency-exempt models use a "
+"separate budget; at most four bodies are read at once per caller). A body"
+" with more JSON values than any request needs gets `413` before decoding "
+"(`body_values_problem` in "
+"`apps/backend/serving/protocols/request_limits.py`). Only what is outside"
+" its strings counts, so a prompt's text costs nothing however much "
+"punctuation it holds, and the refusal gives the count. The body is "
+"decoded once and no raw copy is kept "
+"(`apps/backend/serving/servers/request_body.py`)."
+msgstr ""
+"随后 `enforce_user_concurrency` "
+"在整个请求期间占用一个按用户计算的在途槽位，并先读取请求体（免并发限制的模型使用单独的预算；每个调用方同时最多读取四个请求体）。JSON "
+"值多于任何请求所需的请求体会在解码之前得到 "
+"`413`（`apps/backend/serving/protocols/request_limits.py` 中的 "
+"`body_values_problem`）。只有字符串之外的部分计数，因此提示词的文本无论含有多少标点都不计入，拒绝时会给出计数。请求体只解码一次，不保留原始副本（`apps/backend/serving/servers/request_body.py`）。"
+
+#: ../developer/architecture.md:148
+msgid "What a request keeps while it is served"
+msgstr "请求在处理期间保留什么"
+
+#: ../developer/architecture.md:150
+msgid ""
+"A streaming or slow request can live for minutes, holding part of its "
+"body:"
+msgstr "流式请求或慢请求可能存活好几分钟，并保留请求体的一部分："
+
+#: ../developer/architecture.md:152
+msgid ""
+"Chat routes keep the validated request, unknown keys included, and the "
+"log row built before dispatch (`served_chat_body` in "
+"`apps/backend/serving/storage/bounded_log.py`)."
+msgstr ""
+"聊天路由保留校验后的请求（包括未知的键），以及在分发之前构建好的日志行（`apps/backend/serving/storage/bounded_log.py`"
+" 中的 `served_chat_body`）。"
+
+#: ../developer/architecture.md:155
+msgid ""
+"`/v1/responses` also keeps its echoed instructions, and the conversation "
+"if it stores the turn, as positions in the system message joined from the"
+" instructions and system or developer items (`turn_messages` in "
+"`apps/backend/serving/protocols/responses_translator.py`). It refuses a "
+"`metadata` or `truncation` the Responses API doesn't allow with `400`."
+msgstr ""
+"`/v1/responses` 还保留回显的 instructions，以及在保存本轮对话时的对话内容，它们以位置的形式存在于由 "
+"instructions 和 system 或 developer "
+"条目合并而成的系统消息中（`apps/backend/serving/protocols/responses_translator.py` 中的 "
+"`turn_messages`）。对于 Responses API 不允许的 `metadata` 或 `truncation`，它返回 "
+"`400`。"
+
+#: ../developer/architecture.md:160
+msgid ""
+"`/v1/messages` keeps the body as sent (native routes forward unknown "
+"fields) and a log-row copy of its objects and arrays sharing its text and"
+" numbers. Translated for an OpenAI-style upstream, a multi-block system "
+"prompt or message is joined into a new string, so that text exists twice."
+msgstr ""
+"`/v1/messages` 保留收到的请求体（原生路由会转发未知字段），以及一份日志行用的对象和数组副本，文本和数字与原请求体共用。翻译给 "
+"OpenAI 风格的上游时，多块的系统提示或消息会合并成一个新字符串，于是这些文本存在两份。"
+
+#: ../developer/architecture.md:165
+msgid ""
+"Options a route may drop (`thinking` and `reasoning_effort` go only to "
+"routes that declare them, `tool_choice` only to routes with tools) are "
+"size-bounded, including a Responses request's `reasoning.effort`, "
+"`tool_choice` and `text.format`. Over a bound is `400` "
+"(`apps/backend/serving/protocols/request_limits.py`):"
+msgstr ""
+"路由可能丢弃的选项（`thinking` 和 `reasoning_effort` 只发往声明了它们的路由，`tool_choice` "
+"只发往支持工具的路由）都有大小上限，包括 Responses 请求的 `reasoning.effort`、`tool_choice` 和 "
+"`text.format`。超出上限返回 "
+"`400`（`apps/backend/serving/protocols/request_limits.py`）："
+
+#: ../developer/architecture.md
+msgid "Option"
+msgstr "选项"
+
+#: ../developer/architecture.md
+msgid "Largest size"
+msgstr "最大长度"
+
+#: ../developer/architecture.md
+msgid "`reasoning_effort`"
+msgstr "`reasoning_effort`"
+
+#: ../developer/architecture.md
+msgid "32 characters"
+msgstr "32 个字符"
+
+#: ../developer/architecture.md
+msgid "Each stop sequence"
+msgstr "每个停止序列"
+
+#: ../developer/architecture.md
+msgid "1,024 characters"
+msgstr "1,024 个字符"
+
+#: ../developer/architecture.md
+msgid "`thinking`"
+msgstr "`thinking`"
+
+#: ../developer/architecture.md
+msgid "64 Ki characters of JSON"
+msgstr "按 JSON 计 64 Ki 个字符"
+
+#: ../developer/architecture.md
+msgid "`tool_choice`"
+msgstr "`tool_choice`"
+
+#: ../developer/architecture.md
+msgid "`response_format`"
+msgstr "`response_format`"
+
+#: ../developer/architecture.md
+msgid "1 Mi characters of JSON"
+msgstr "按 JSON 计 1 Mi 个字符"
+
+#: ../developer/architecture.md:179
+msgid "The spend ledger"
+msgstr "消费账本"
+
+#: ../developer/architecture.md:181
+msgid ""
+"The counter tables (`user_daily_cost`, `api_key_daily_cost`) lag, so the "
+"spend ledger (`apps/backend/serving/spend_ledger.py`) also counts in-"
+"flight requests and unwritten costs. Admission reserves each request's "
+"estimated cost until it ends, refusing only when not even "
+"`ESTIMATED_REQUEST_COST_USD` fits and reserving at most "
+"`MAX_RESERVED_REQUEST_COST_USD`. Finished costs reach the counters in "
+"batches, one writer per store, and stay in the ledger until written."
+msgstr ""
+"计数表（`user_daily_cost`、`api_key_daily_cost`）有延迟，所以花费账本（`apps/backend/serving/spend_ledger.py`）还会计入在途请求和尚未写入的费用。准入时为每个请求预留估算费用直到它结束，只有连"
+" `ESTIMATED_REQUEST_COST_USD` 都放不下时才拒绝，且最多预留 "
+"`MAX_RESERVED_REQUEST_COST_USD`。已完成的费用分批写入计数表，每个存储一个写入者，写入之前一直留在账本中。"
+
+#: ../developer/architecture.md:189
+msgid ""
+"The estimate is the prompt plus allowed output at the model's prices. "
+"Allowed output is the limit the API forwards (`max_tokens` for Chat "
+"Completions and Messages, `max_output_tokens` for Responses), else the "
+"model's output limit. Auto models are estimated at the dearest model the "
+"tier may serve the caller, since the tier chooses after admission. Batch "
+"requests are estimated the same way."
+msgstr ""
+"估算的是提示词加上允许的输出，按模型的价格计算。允许的输出是 API 转发的那个上限（Chat Completions 和 Messages 为 "
+"`max_tokens`，Responses 为 `max_output_tokens`），没有时按模型的输出上限计算。auto "
+"模型按其层级可能为调用方服务的最贵模型估算，因为层级要到准入之后才做选择。批量请求的估算方式相同。"
+
+#: ../developer/architecture.md:196
+msgid ""
+"A cost the counters refuse, such as an overflow, is logged as "
+"`cost_counter_write_refused` and alerts an operator to reconcile it. One "
+"request adds at most $1,000; more is capped and logged as "
+"`cost_above_request_ceiling`."
+msgstr ""
+"计数器拒绝的费用（例如会溢出的值）会记为 "
+"`cost_counter_write_refused`，并发出告警，由运维人员核对处理。单个请求最多计入 $1,000；更多的会被截断并记为 "
+"`cost_above_request_ceiling`。"
+
+#: ../developer/architecture.md:200
+msgid ""
+"The ledger is per process, so limits don't span workers; production runs "
+"one. Shared spend mode (off by default) keeps reservations in PostgreSQL;"
+" see [Shared accounting](../operator/accounting.md#shared-accounting)."
+msgstr ""
+"账本按进程独立，所以限额不跨 worker；生产环境只运行一个 worker。共享消费模式（默认关闭）把预留存放在 PostgreSQL "
+"中；见[共享记账](../operator/accounting.md#shared-accounting)。"
+
+#: ../developer/architecture.md:204
+msgid "Billing a stream that is cut off"
+msgstr "被中断的流如何计费"
+
+#: ../developer/architecture.md:206
+msgid ""
+"A stream cut off by the client or a timeout is billed the upstream's "
+"reported usage or an estimate marked `metadata.usage_estimated`. A "
+"request the upstream fails isn't billed."
+msgstr "被客户端或超时中断的流，按上游报告的用量或标记为 `metadata.usage_estimated` 的估算值计费。上游失败的请求不计费。"
+
+#: ../developer/architecture.md:210
+msgid ""
+"A cut-off Gemini stream is billed the last usage its frames reported, "
+"thinking included, and at least an estimate of the relayed output; "
+"without frame usage it's estimated, without its thinking."
+msgstr "被中断的 Gemini 流按其帧最后报告的用量计费（包括思考），且至少按已转发输出的估算值计费；帧中没有用量时使用估算值，不含思考。"
+
+#: ../developer/architecture.md:213
+msgid ""
+"The estimate includes `<think>` blocks the `think_block` processor "
+"withheld from the client, here and for finished streams with no reported "
+"usage. A route uses that processor when its `processor` names it or, by "
+"default, when its upstream model name contains `minimax`."
+msgstr ""
+"估算值包括 `think_block` 处理器没有让客户端看到的 `<think>` 块，这里如此，没有报告用量而完整结束的流也是如此。路由的 "
+"`processor` 指定该处理器时使用它；默认情况下，路由发往上游的模型名包含 `minimax` 时也会使用。"
+
+#: ../developer/architecture.md:218
+msgid "Reasoning the stream doesn't show"
+msgstr "流中看不到的推理"
+
+#: ../developer/architecture.md:220
+msgid ""
+"The estimate misses Anthropic thinking (omitted, summarized or redacted) "
+"and reasoning on an OpenAI-compatible route that has the upstream reason "
+"but streams no reasoning text before its answer; the upstream reports it "
+"only in the final usage. A route has the upstream reason when its "
+"outgoing body, `extra_body` included, has a `reasoning_effort` other than"
+" `none`, a `reasoning` object not turned off by `\"enabled\": false` or "
+"`\"effort\": \"none\"` (`\"exclude\": true` only hides it), or a "
+"`thinking` object whose `type` isn't `disabled`. Any control turning "
+"reasoning on wins; with none, the route's [`hides_reasoning`](../operator"
+"/adding-models.md#route-configuration) decides."
+msgstr ""
+"估算值不包括 Anthropic 的思考（被省略、摘要或编辑掉的），也不包括这样的推理：兼容 OpenAI "
+"的路由让上游推理，但在回答之前不流式发送任何推理文本；上游只在最后的用量中报告它。以下情况视为路由让上游推理：它发出的请求体（包括 "
+"`extra_body`）中有不为 `none` 的 `reasoning_effort`、没有被 `\"enabled\": false` 或 "
+"`\"effort\": \"none\"` 关闭的 `reasoning` 对象（`\"exclude\": true` 只是隐藏它），或者 "
+"`type` 不是 `disabled` 的 `thinking` 对象。任何开启推理的控制都优先；没有任何控制时，由路由的 "
+"[`hides_reasoning`](../operator/adding-models.md#route-configuration) 决定。"
+
+#: ../developer/architecture.md:230
+msgid ""
+"If such a stream is cut off after some output (an answer, a tool call "
+"even if only its name, or a thinking summary) but before the final usage,"
+" it's billed at least a floor: the smaller of the output cap and "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND` times the seconds since the outbound"
+" limiter granted the attempt a slot, rounded up."
+msgstr ""
+"如果这样的流在产生部分输出（回答、一次工具调用——哪怕只有名字——或思考摘要）之后、最后的用量之前被中断，至少按一个下限计费：取输出上限与 "
+"`HIDDEN_REASONING_TOKENS_PER_SECOND` 乘以出站限流器给这次尝试分配槽位以来的秒数（向上取整）中较小的一个。"
+
+#: ../developer/architecture.md:236
+msgid ""
+"The cap is the `max_tokens` the adapter sent (on OpenAI-compatible "
+"routes, the larger of it and `max_completion_tokens`), else the route's "
+"`max_output_length`. The native `/v1/messages` passthrough forwards the "
+"client's `max_tokens` unchanged; other routes clamp it to "
+"`max_output_length`. Chat Completions reads a client's "
+"`max_completion_tokens` as `max_tokens`, the smaller of the two. Client "
+"fields the gateway doesn't forward, such as `max_output_tokens` on Chat "
+"Completions, don't count."
+msgstr ""
+"输出上限是 adapter 发出的 `max_tokens`（在兼容 OpenAI 的路由上，取它与 "
+"`max_completion_tokens` 中较大的一个），否则是路由的 `max_output_length`。原生的 "
+"`/v1/messages` 直通原样转发客户端的 `max_tokens`；其他路由会把它限制在 `max_output_length` "
+"以内。Chat Completions 把客户端的 `max_completion_tokens` 当作 "
+"`max_tokens`，取两者中较小的一个。网关不转发的客户端字段不计在内，例如 Chat Completions 上的 "
+"`max_output_tokens`。"
+
+#: ../developer/architecture.md:244
+msgid ""
+"When the floor beats the estimate, `metadata.usage_output_floor` records "
+"it and `metadata.usage_output_floor_bound` says which bound set it "
+"(`output_cap` or `decode_time`)."
+msgstr ""
+"下限高于估算值时，`metadata.usage_output_floor` "
+"记录下限，`metadata.usage_output_floor_bound` 说明它由哪个边界决定（`output_cap` 或 "
+"`decode_time`）。"
+
+#: ../developer/architecture.md:247
+msgid ""
+"Only the attempt whose answer the client read counts: a fallback starts "
+"afresh, a RouteWise hedged stream is billed for the leg it relayed, and "
+"an attempt with no recorded send time is floored at its cap."
+msgstr "只有客户端读取了其回答的那次尝试才算数：回退会重新开始，RouteWise 对冲的流按它转发的那一路计费，没有记录发送时间的尝试按其输出上限计费。"
+
+#: ../developer/architecture.md:250
+msgid ""
+"The rate is **Fastest hidden reasoning** (**Admin → Settings → Routing**,"
+" **Advanced settings**), one value for every route, applied within about "
+"ten seconds. The default, 2,000 tokens a second, errs high: hosted models"
+" that hide reasoning measure under about 1,000 per stream. Keep it at or "
+"above your fastest such route, or that route is underbilled."
+msgstr ""
+"速率是 **Fastest hidden reasoning**（**Admin → Settings → "
+"Routing**，**Advanced settings**），所有路由共用一个值，约十秒内生效。默认值每秒 2,000 个 token "
+"偏高：隐藏推理的托管模型实测每个流不到约 1,000。请让它不低于你最快的这类路由，否则该路由会少计费。"
+
+#: ../developer/architecture.md:256
+msgid ""
+"The floor is the price of stopping the upstream when the client leaves: "
+"at the default, stopping three seconds in bills at least 6,000 output "
+"tokens, or the cap if less. To stop cheaply, stop early or send a smaller"
+" `max_tokens`."
+msgstr ""
+"这个下限是客户端离开时停止上游的代价：在默认设置下，三秒时停止至少按 6,000 个输出 token "
+"计费，输出上限更少时按输出上限计。要以较低成本停止，请尽早停止，或者发送较小的 `max_tokens`。"
+
+#: ../developer/architecture.md:260
+msgid ""
+"There's no floor if the stream relayed nothing generated, the gateway saw"
+" the reasoning as text, or it can't see reasoning (an OpenAI-compatible "
+"route reasoning with no control in its body and no `hides_reasoning`, or "
+"one streaming a reasoning summary as text). The floor assumes the "
+"upstream counts reasoning within the cap, as Anthropic does; otherwise "
+"reasoning past it goes unbilled. Any thinking block counts as hidden, so "
+"Anthropic-format providers streaming full thinking are floored too."
+msgstr ""
+"以下情况没有下限：流没有转发任何生成内容；网关把推理作为文本看到了；或者网关看不到推理（兼容 OpenAI 的路由在请求体中没有任何控制、也没有 "
+"`hides_reasoning` 就进行推理，或者把推理摘要作为文本流式发送）。下限假定上游把推理计入输出上限，Anthropic "
+"就是如此；否则超出上限的推理不会计费。任何思考块都算作隐藏的，所以流式发送完整思考的 Anthropic 格式 provider "
+"也会受到下限约束。"
+
+#: ../developer/architecture.md:268
+msgid "Streams that run to their end"
+msgstr "完整结束的流"
+
+#: ../developer/architecture.md:270
+msgid ""
+"A finished stream is billed its final usage or, without one, the "
+"adapter's estimate of the visible text. So a route to a provider that "
+"hides reasoning needs `include_usage_in_stream: true`. The `deepseek`, "
+"`zai`, `kimi`, `minimax`, `vllm` and `sglang` kinds ask by default, "
+"OpenRouter always does, generic OpenAI-compatible routes don't. The "
+"catalog refuses a `hides_reasoning` route without stream usage, and so "
+"does Admin's route editor when adding or moving one (it keeps the flag, "
+"not `include_usage_in_stream`)."
+msgstr ""
+"完整结束的流按最后的用量计费；没有时，按 adapter 对可见文本的估算计费。所以，发往隐藏推理的 provider 的路由需要 "
+"`include_usage_in_stream: true`。`deepseek`、`zai`、`kimi`、`minimax`、`vllm` "
+"和 `sglang` 这些 kind 默认会请求用量，OpenRouter 总是请求，通用的兼容 OpenAI "
+"的路由不会。模型目录拒绝没有流式用量的 `hides_reasoning` 路由，Admin "
+"的路由编辑器在添加或移动这样的路由时也会拒绝（它保留这个标志，而不是 `include_usage_in_stream`）。"
+
+#: ../developer/architecture.md:278
+msgid "3. Model gate"
+msgstr "3\\. 模型门禁"
+
+#: ../developer/architecture.md:280
+msgid ""
+"Before any provider call, `model_access_denial` "
+"(`apps/backend/serving/model_access.py`) returns one \"model not found\" "
+"`404` if the model isn't in the route table, is unpublished, needs a role"
+" the caller lacks, was disabled for the user, or is outside the caller's "
+"key, project, user tags or inference grant, so callers can't probe by "
+"comparing `403` and `404`."
+msgstr ""
+"在调用任何 provider 之前，如果模型不在路由表中、未发布、需要调用方没有的角色、已对该用户禁用，或者不在调用方的 "
+"key、项目、用户标签或推理授权范围内，`model_access_denial`（`apps/backend/serving/model_access.py`）都返回同样的“model"
+" not found” `404`，所以调用方无法通过比较 `403` 和 `404` 来探测。"
+
+#: ../developer/architecture.md:286
+msgid "4. Router selection"
+msgstr "4\\. router 选择"
+
+#: ../developer/architecture.md:288
+msgid ""
+"`ModelRouterRegistry` (`apps/backend/routing/model_router_registry.py`) "
+"builds and caches each model's router from `router` (default: "
+"`default_router` in `ROUTING_POLICY`) and `router_params`. The `fixed` "
+"router skips routes with weight `0` (including admin-disabled providers),"
+" routes that can't take the request's media and open circuits, then draws"
+" by weight, avoiding endpoints busy with prefill. A 5-minute per-caller "
+"affinity keeps a conversation on the endpoint holding its prefix cache. "
+"Admins can pin a request with `X-Route-Pin: <provider-or-endpoint-id>`; "
+"pinned requests never fall back. See [How `FixedRouter` picks an "
+"endpoint](../operator/routing.md#how-fixedrouter-picks-an-endpoint)."
+msgstr ""
+"`ModelRouterRegistry`（`apps/backend/routing/model_router_registry.py`）根据 "
+"`router`（默认为 `ROUTING_POLICY` 中的 `default_router`）和 `router_params` "
+"构建并缓存每个模型的 router。`fixed` router 跳过权重为 `0` 的路由（包括被管理员禁用的 "
+"provider）、无法接收请求中媒体的路由和熔断器已打开的路由，然后按权重抽取，并避开正忙于预填充的端点。按调用方维持 5 "
+"分钟的亲和性，让对话留在持有其前缀缓存的端点上。管理员可以用 `X-Route-Pin: <provider-or-endpoint-id>` "
+"固定请求；被固定的请求从不回退。见[`FixedRouter` 如何选择端点](../operator/routing.md#how-"
+"fixedrouter-picks-an-endpoint)。"
+
+#: ../developer/architecture.md:298
+msgid "5. Dispatch, fallback, and the circuit breaker"
+msgstr "5\\. 分发、回退与熔断器"
+
+#: ../developer/architecture.md:300
+msgid ""
+"A thin wrapper around the chosen adapter keeps admin edits from "
+"redirecting a request in flight. Success adds an internal `_routing` "
+"block (provider, base URL, `endpoint_id`). On failure the router tries "
+"the model's other routes in order, recording each in `failed_attempts`; "
+"if all fail, the client gets the *primary* error."
+msgstr ""
+"选中的 adapter 外面有一层薄包装，使管理员的修改不会改变在途请求的去向。成功时会加上一个内部的 `_routing` "
+"块（provider、base URL、`endpoint_id`）。失败时，router 按顺序尝试该模型的其他路由，并把每次失败记入 "
+"`failed_attempts`；全部失败时，客户端收到的是*主*路由的错误。"
+
+#: ../developer/architecture.md:306
+msgid ""
+"Each `endpoint_id` has a circuit breaker "
+"(`apps/backend/routing/endpoint_health.py`). Client errors don't trip it "
+"except 408 and 429 (overload) and 401 and 407 (the gateway's credential "
+"was rejected). Thresholds and the per-caller rule: [Endpoint health and "
+"circuit breaking](../operator/routing.md#endpoint-health-and-circuit-"
+"breaking)."
+msgstr ""
+"每个 `endpoint_id` "
+"都有一个熔断器（`apps/backend/routing/endpoint_health.py`）。客户端错误不会触发它，例外是 408 和 "
+"429（过载）以及 401 和 "
+"407（网关的凭据被拒）。阈值和按调用方区分的规则见[端点健康与熔断](../operator/routing.md#endpoint-"
+"health-and-circuit-breaking)。"
+
+#: ../developer/architecture.md:312
+msgid "6. Logging"
+msgstr "6\\. 日志"
+
+#: ../developer/architecture.md:314
+msgid ""
+"`CompletionsLogger` "
+"(`apps/backend/serving/servers/routers/completions_logging.py`) writes "
+"the `api_logs` row in the background and returns a `RoutingObservation`, "
+"which learning routers use to update their cost model."
+msgstr ""
+"`CompletionsLogger`（`apps/backend/serving/servers/routers/completions_logging.py`）在后台写入"
+" `api_logs` 记录，并返回一个 `RoutingObservation`，会学习的 router 用它更新成本模型。"
+
+#: ../developer/architecture.md:318
+msgid "The routing engine in detail"
+msgstr "路由引擎详解"
+
+#: ../developer/architecture.md:320
+msgid ""
+"Diagrams are in [Router types and execution boundaries](routing-"
+"internals.md#router-types-and-execution-boundaries)."
+msgstr ""
+"示意图见[router 类型与执行边界](routing-internals.md#router-types-and-execution-"
+"boundaries)。"
+
+#: ../developer/architecture.md:323
+msgid "Routers and strategies"
+msgstr "router 与策略"
+
+#: ../developer/architecture.md
+msgid "Module in `apps/backend/routing/strategies/`"
+msgstr "`apps/backend/routing/strategies/` 中的模块"
+
+#: ../developer/architecture.md
+msgid "What it is"
+msgstr "它是什么"
+
+#: ../developer/architecture.md
+msgid "`fixed.py`"
+msgstr "`fixed.py`"
+
+#: ../developer/architecture.md
+msgid ""
+"`fixed`: weighted-random selection with fallback (`FixedRouter` in "
+"`apps/backend/routing/routers.py`)"
+msgstr "`fixed`：带回退的加权随机选择（`apps/backend/routing/routers.py` 中的 `FixedRouter`）"
+
+#: ../developer/architecture.md
+msgid "`routewise.py`"
+msgstr "`routewise.py`"
+
+#: ../developer/architecture.md
+msgid ""
+"`routewise`: a cost-aware router learning from `RoutingObservation` "
+"feedback (`apps/backend/routing/routewise/`)"
+msgstr ""
+"`routewise`：考虑成本、从 `RoutingObservation` 反馈中学习的 "
+"router（`apps/backend/routing/routewise/`）"
+
+#: ../developer/architecture.md
+msgid "`nimbus.py`"
+msgstr "`nimbus.py`"
+
+#: ../developer/architecture.md
+msgid ""
+"`NimbusRouter` checks local admission and routes overflow to the cloud "
+"using Fixed or RouteWise (`apps/backend/routing/nimbus.py`)"
+msgstr ""
+"`NimbusRouter` 检查本地准入结果，再通过 Fixed 或 RouteWise "
+"为需要转云的请求选择云端路由（`apps/backend/routing/nimbus.py`）"
+
+#: ../developer/architecture.md
+msgid "`weight.py`"
+msgstr "`weight.py`"
+
+#: ../developer/architecture.md
+msgid ""
+"Not a per-model router: `FixedRatioStrategy` splits weight between local "
+"and remote endpoint groups for `RoutingManager`"
+msgstr "不是按模型的 router：`FixedRatioStrategy` 为 `RoutingManager` 在本地和远程端点组之间分配权重"
+
+#: ../developer/architecture.md:332
+msgid ""
+"Set a model's `router` to `fixed`, `routewise`, or `nimbus`. The registry"
+" rejects unknown router names. Each strategy's params model sets "
+"`extra=\"forbid\"` to reject unknown keys in `router_params`. See [Adding"
+" a routing strategy](routing-internals.md#adding-a-routing-strategy)."
+msgstr ""
+"模型的 `router` 可设为 `fixed`、`routewise` 或 "
+"`nimbus`。注册表会拒绝未知的路由器名称。各策略的参数模型都设置了 `extra=\"forbid\"`，以拒绝 "
+"`router_params` 中的未知字段。见[添加路由策略](routing-internals.md#adding-a-routing-"
+"strategy)。"
+
+#: ../developer/architecture.md:336
+msgid "Two layers of \"strategy\""
+msgstr "两层「策略」"
+
+#: ../developer/architecture.md:338
+msgid ""
+"One kind rewrites weights for the deployment; the other picks one model's"
+" router."
+msgstr "一种为整个部署改写权重；另一种为单个模型选择 router。"
+
+#: ../developer/architecture.md:356
+msgid ""
+"`RoutingManager` rewrites weights from the policy's local/remote split "
+"once at startup, only when `default_router` is `fixed`. With a database, "
+"selection uses catalog weights plus Admin overrides, so the rewrite has "
+"no effect. See [Routes excluded from selection](../operator/routing.md"
+"#routes-excluded-from-selection)."
+msgstr ""
+"`RoutingManager` 在启动时按路由策略中的本地/远程划分改写一次权重，而且只在 `default_router` 为 `fixed`"
+" 时改写。有数据库时，选择使用模型目录中的权重加上 Admin "
+"的覆盖值，所以这次改写不起作用。见[被排除在选择之外的路由](../operator/routing.md#routes-excluded-"
+"from-selection)。"
+
+#: ../developer/architecture.md:361
+msgid "Execution and composition"
+msgstr "执行与组合"
+
+#: ../developer/architecture.md:363
+msgid ""
+"Every router runs its chosen endpoint through a thin wrapper called a "
+"leaf. `HybridRouter`, an experimental composition, splits a model's "
+"routes into local and cloud pools when `router_params.hybrid_composition:"
+" true`. See [Hybrid composition](routing-internals.md#hybrid-"
+"composition)."
+msgstr ""
+"每个 router 都通过一层称为 leaf 的薄包装调用选中的端点。`HybridRouter` 是一种实验性的组合，在 "
+"`router_params.hybrid_composition: true` 时把模型的路由分成本地池和云端池。见[混合组合"
+"](routing-internals.md#hybrid-composition)。"
+
+#: ../developer/architecture.md:368
+msgid "`provider` versus `endpoint_id`"
+msgstr "`provider` 与 `endpoint_id`"
+
+#: ../developer/architecture.md:370
+msgid ""
+"`provider` is a route label, by default the adapter kind, used by "
+"`api_logs.provider`, per-provider dashboards and the admin disable "
+"switch. A route may override it but not borrow another adapter kind's "
+"label."
+msgstr ""
+"`provider` 是路由标签，默认等于 adapter kind，`api_logs.provider`、按 provider "
+"统计的仪表盘和管理员的禁用开关都使用它。路由可以覆盖它，但不能借用其他 adapter kind 的标签。"
+
+#: ../developer/architecture.md:374
+#, python-brace-format
+msgid ""
+"`endpoint_id`, `{model_id}:{location}`, keys latency profiles, "
+"availability and circuit state. `localhost`, `127.0.0.1`, `0.0.0.0` and "
+"`host.docker.internal` give `local-<port>` (or `local`); other hosts are "
+"named from the kind or hostname, such as `<model>:openrouter-api`. Don't "
+"infer ownership from it: a gateway-owned LAN server gets `<name>-api`, "
+"and an admin-supplied `route_id` is used as written."
+msgstr ""
+"`endpoint_id` 的形式为 "
+"`{model_id}:{location}`，是延迟画像、可用性和熔断状态的键。`localhost`、`127.0.0.1`、`0.0.0.0`"
+" 和 `host.docker.internal` 得到 `local-<port>`（或 `local`）；其他主机按 kind "
+"或主机名命名，例如 `<model>:openrouter-api`。不要据此推断归属：网关自有的局域网服务器得到 "
+"`<name>-api`，管理员提供的 `route_id` 按原样使用。"
+
+#: ../developer/architecture.md:381
+msgid "Adapters"
+msgstr "adapter"
+
+#: ../developer/architecture.md:383
+msgid ""
+"An adapter handles one provider's URL, headers, key or key pool, request "
+"and response translation, usage, and errors. `_make_adapter` in "
+"`apps/backend/serving/servers/registry.py` builds them from the model "
+"registry, trying factories from [backend extensions](backend-"
+"extensions.md) first."
+msgstr ""
+"adapter 负责一个 provider 的 URL、请求头、key 或 key "
+"池、请求和响应转换、用量以及错误。`apps/backend/serving/servers/registry.py` 中的 "
+"`_make_adapter` 根据模型注册表构建 adapter，并先尝试[后端扩展](backend-extensions.md)注册的工厂。"
+
+#: ../developer/architecture.md
+msgid "Module"
+msgstr "模块"
+
+#: ../developer/architecture.md
+msgid "Class"
+msgstr "类"
+
+#: ../developer/architecture.md
+msgid "Covers"
+msgstr "覆盖范围"
+
+#: ../developer/architecture.md
+msgid "`openai_compat.py`"
+msgstr "`openai_compat.py`"
+
+#: ../developer/architecture.md
+msgid "`OpenAICompatAdapter`"
+msgstr "`OpenAICompatAdapter`"
+
+#: ../developer/architecture.md
+msgid ""
+"Every OpenAI-compatible service, including local vLLM, SGLang and Ollama,"
+" which have no adapter of their own"
+msgstr "所有兼容 OpenAI 的服务，包括本地的 vLLM、SGLang 和 Ollama，它们没有专用 adapter"
+
+#: ../developer/architecture.md
+msgid "`openrouter.py`"
+msgstr "`openrouter.py`"
+
+#: ../developer/architecture.md
+msgid "`OpenRouterAdapter`"
+msgstr "`OpenRouterAdapter`"
+
+#: ../developer/architecture.md
+msgid ""
+"OpenRouter; see [OpenRouter routes](../operator/adding-models.md"
+"#openrouter-routes)"
+msgstr ""
+"OpenRouter；见 [OpenRouter 路由](../operator/adding-models.md#openrouter-"
+"routes)"
+
+#: ../developer/architecture.md
+msgid "`anthropic.py`"
+msgstr "`anthropic.py`"
+
+#: ../developer/architecture.md
+msgid "`AnthropicAdapter`"
+msgstr "`AnthropicAdapter`"
+
+#: ../developer/architecture.md
+msgid "The Anthropic Messages API directly"
+msgstr "直连 Anthropic Messages API"
+
+#: ../developer/architecture.md
+msgid "`claude.py`"
+msgstr "`claude.py`"
+
+#: ../developer/architecture.md
+msgid "`ClaudeAdapter`"
+msgstr "`ClaudeAdapter`"
+
+#: ../developer/architecture.md
+msgid "Claude served through Google Vertex"
+msgstr "通过 Google Vertex 提供的 Claude"
+
+#: ../developer/architecture.md
+msgid "`gemini.py`"
+msgstr "`gemini.py`"
+
+#: ../developer/architecture.md
+msgid "`GeminiAdapter`"
+msgstr "`GeminiAdapter`"
+
+#: ../developer/architecture.md
+msgid "The Gemini API"
+msgstr "Gemini API"
+
+#: ../developer/architecture.md:396
+msgid ""
+"An `api_keys:` list gives a route a key pool. On 429, 401, 402, 403, 408,"
+" 425, a 5xx or a timeout the request moves to the next key, muting the "
+"failed key for 20 seconds only when no untried key is left. Errors such "
+"as 400 and 422 aren't rotated. A completion is never re-sent to the same "
+"key, which would bill it twice."
+msgstr ""
+"`api_keys:` 列表让路由拥有一个 key 池。遇到 429、401、402、403、408、425、5xx 或超时时，请求转给下一个 "
+"key；只有在没有未试过的 key 时，失败的 key 才会被静默 20 秒。400、422 这类错误不会轮换。补全请求绝不会重发给同一个 "
+"key，否则会被计费两次。"
+
+#: ../developer/architecture.md:402
+msgid "Streaming timeouts"
+msgstr "流式超时"
+
+#: ../developer/architecture.md:404
+msgid ""
+"These clocks, innermost first, catch an upstream that goes silent with "
+"the socket open before an outer proxy drops every stream on the endpoint:"
+msgstr "以下计时器由内到外排列，在外层代理丢弃该端点上的所有流之前，发现那些连接仍然打开却不再出声的上游："
+
+#: ../developer/architecture.md
+msgid "Setting"
+msgstr "设置项"
+
+#: ../developer/architecture.md
+msgid "Default"
+msgstr "默认值"
+
+#: ../developer/architecture.md
+msgid "`STREAM_IDLE_TIMEOUT_SECONDS`"
+msgstr "`STREAM_IDLE_TIMEOUT_SECONDS`"
+
+#: ../developer/architecture.md
+msgid "180s"
+msgstr "180 秒"
+
+#: ../developer/architecture.md
+msgid "Gap between two data-bearing SSE frames, after the first"
+msgstr "首帧之后，两个带数据 SSE 帧之间的间隔"
+
+#: ../developer/architecture.md
+msgid "`STREAM_MAX_IDLE_S`"
+msgstr "`STREAM_MAX_IDLE_S`"
+
+#: ../developer/architecture.md
+msgid "240s"
+msgstr "240 秒"
+
+#: ../developer/architecture.md
+msgid "Same gap on `/v1/messages`, counted in *forwarded* frames"
+msgstr "`/v1/messages` 上的同一间隔，按*转发出去的*帧计算"
+
+#: ../developer/architecture.md
+msgid "`STREAM_MAX_FIRST_FRAME_IDLE_S`"
+msgstr "`STREAM_MAX_FIRST_FRAME_IDLE_S`"
+
+#: ../developer/architecture.md
+msgid "300s"
+msgstr "300 秒"
+
+#: ../developer/architecture.md
+msgid "First frame on `/v1/messages`; never less than `STREAM_MAX_IDLE_S`"
+msgstr "`/v1/messages` 上的第一帧；不小于 `STREAM_MAX_IDLE_S`"
+
+#: ../developer/architecture.md
+msgid "`STREAM_FIRST_BYTE_TIMEOUT_SECONDS`"
+msgstr "`STREAM_FIRST_BYTE_TIMEOUT_SECONDS`"
+
+#: ../developer/architecture.md
+msgid "unset"
+msgstr "未设置"
+
+#: ../developer/architecture.md
+msgid "Connect to first frame, i.e. prefill"
+msgstr "从建连到首帧，即 prefill 阶段"
+
+#: ../developer/architecture.md
+msgid "`STREAM_REQUEST_TIMEOUT_SECONDS`"
+msgstr "`STREAM_REQUEST_TIMEOUT_SECONDS`"
+
+#: ../developer/architecture.md
+msgid "3600s"
+msgstr "3600 秒"
+
+#: ../developer/architecture.md
+msgid "The whole streaming response"
+msgstr "整个流式响应"
+
+#: ../developer/architecture.md:415
+msgid ""
+"Prefill has its own budget, since a 1M-token prompt can take minutes. `0`"
+" turns off the first-byte or inter-chunk clock. `/v1/messages` is looser "
+"because a buffered XML tool call can hold back a frame for over a minute."
+" An expired inter-chunk budget raises `UpstreamStreamIdleError`, which "
+"counts against the endpoint's circuit rather than ending the stream with "
+"a fake `[DONE]`."
+msgstr ""
+"预填充有自己的预算，因为一个 1M token 的提示词可能要花好几分钟。`0` 关闭首字节或块间计时器。`/v1/messages` "
+"更宽松，因为缓冲中的 XML 工具调用可能让一帧延迟一分钟以上。块间预算耗尽时抛出 "
+"`UpstreamStreamIdleError`，计入该端点的熔断，而不是用一个伪造的 `[DONE]` 结束流。"
+
+#: ../developer/architecture.md:421
+msgid "Configuration"
+msgstr "配置"
+
+#: ../developer/architecture.md:423
+#, python-brace-format
+msgid ""
+"Application documents are validated JSON in `app_config`: "
+"`MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, "
+"`SITE_BRANDING` and `SSO_PROVIDERS`. No YAML is read at runtime, and a "
+"fresh gateway serves no models until configured. Documents reference "
+"secret settings as `${NAME}`. Admin route edits apply across processes "
+"without a restart, with in-flight requests keeping their router and "
+"feedback; catalog, routing-policy and alert-rule changes need a restart. "
+"See [Configuration](../operator/configuration.md) and the "
+"{download}`accepted design <../agents/specs/2026-11-08-database-only-"
+"configuration.md>`."
+msgstr ""
+"应用文档是 `app_config` 中经过校验的 "
+"JSON：`MODEL_CATALOG`、`ROUTING_POLICY`、`ALERT_RULES`、`SITE_CONFIGURATION`、`SITE_BRANDING`"
+" 和 `SSO_PROVIDERS`。运行时不读取任何 YAML，新的网关在配置之前不提供任何模型。文档用 `${NAME}` 引用密钥设置项。在"
+" Admin 中修改路由会在各个进程生效，无需重启，在途请求仍沿用原来的 router "
+"和反馈；修改模型目录、路由策略和告警规则需要重启。见[配置](../operator/configuration.md)和{download}`accepted"
+" design <../agents/specs/2026-11-08-database-only-configuration.md>`。"
+
+#: ../developer/architecture.md:433
+msgid "Storage"
+msgstr "存储"
+
+#: ../developer/architecture.md:435
+msgid ""
+"`apps/backend/serving/storage/base.py` defines `OperationalStore` "
+"(accounts, API keys, roles, quotas, admin-managed providers and routes, "
+"runtime settings) and `LogStore` (the request log), implemented on "
+"Postgres in `postgres_operational.py` and `postgres_log.py`. "
+"`CachedOperationalStore` caches the operational store, which "
+"authentication reads on every request. The schema comes only from "
+"`apps/backend/migrations/`; a deploy applies them before restarting the "
+"backend, which won't start on a database they haven't reached "
+"([Database](../operator/database.md))."
+msgstr ""
+"`apps/backend/serving/storage/base.py` 定义了 `OperationalStore`（账户、API "
+"key、角色、配额、由管理员管理的 provider 和路由、运行时设置）和 `LogStore`（请求日志），由 "
+"`postgres_operational.py` 和 `postgres_log.py` 以 Postgres "
+"实现。认证在每个请求上都读取运行数据存储，所以由 `CachedOperationalStore` 为它加缓存。schema 只来自 "
+"`apps/backend/migrations/`；部署在重启后端之前应用它们，数据库尚未迁移到位时后端不会启动（[数据库](../operator/database.md)）。"
+
+#: ../developer/architecture.md:444
+msgid ""
+"`DatabasePools` in `pools.py` opens and closes both PostgreSQL pools "
+"and checks the erasure fence at startup. Authentication and budget "
+"checks use the request pool. Routes that run SQL directly can use "
+"`get_db_pool` for the general pool. Use `get_log_store` for request "
+"logs."
+msgstr ""
+"`pools.py` 中的 `DatabasePools` 负责创建和关闭两个 PostgreSQL 连接池，并在启动时校验数据擦除围栏。"
+"鉴权和预算检查使用请求专用池。直接执行 SQL 的路由可通过 `get_db_pool` 获取通用池。"
+"读写请求日志请使用 `get_log_store`。"
+
+#: ../developer/architecture.md:449
+msgid ""
+"Useful `api_logs` columns: `request_id`, `model_id`, `provider`, "
+"`served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token "
+"counts, `cost_usd` (billed) and `upstream_cost_usd` (upstream-reported)."
+msgstr ""
+"常用的 `api_logs` "
+"列：`request_id`、`model_id`、`provider`、`served_model_id`、`served_endpoint_id`、`ttft_ms`、`latency_ms`、各项"
+" token 数、`cost_usd`（向调用方收取的费用）和 `upstream_cost_usd`（上游报告的费用）。"
+
+#: ../developer/architecture.md:454
+msgid ""
+"`served_model_id` and `served_endpoint_id` name what answered. "
+"`model_id` is the model the row is billed under, not always the name the"
+" client sent: auto models, the Anthropic names `/v1/messages` resolves "
+"and its small-call reroute replace it. The name sent is "
+"`COALESCE(metadata->'auto'->>'requested', metadata->>'alias_input', "
+"model_id)`."
+msgstr ""
+"`served_model_id` 和 `served_endpoint_id` 记录实际作答的模型和端点。`model_id` "
+"是该行计费所用的模型，不一定是客户端发送的名称：auto 模型、`/v1/messages` 解析的 Anthropic "
+"名称及其小请求改派都会替换它。客户端发送的名称是 "
+"`COALESCE(metadata->'auto'->>'requested', metadata->>'alias_input', "
+"model_id)`。"
+
+#: ../developer/architecture.md:448
+msgid ""
+"With `DB_ENABLED=false` the gateway reads documents from environment "
+"values and routes without request logging or accounts, as in stage 1 of "
+"the [Quickstart](../operator/router-tutorial.md)."
+msgstr ""
+"设置 `DB_ENABLED=false` "
+"时，网关从环境变量读取文档，可以路由请求，但没有请求日志和账户，就像[快速开始](../operator/router-"
+"tutorial.md)的第 1 阶段那样。"
+
+#: ../developer/architecture.md:452
+msgid "Observability"
+msgstr "可观测性"
+
+#: ../developer/architecture.md:454
+msgid "There's no Prometheus exporter. The gateway reports through:"
+msgstr "网关没有 Prometheus exporter，而是通过以下途径报告状态："
+
+#: ../developer/architecture.md:456
+msgid ""
+"Structured logs, one per request "
+"(`apps/backend/serving/utils/logging.py`), with health probes and "
+"OpenInfra's once-a-second reporter snapshots shown only at "
+"`LOG_LEVEL=DEBUG` (a refused snapshot is still logged); and the request "
+"log (`api_logs`), which feeds admin dashboards and usage."
+msgstr ""
+"结构化日志，每个请求一条（`apps/backend/serving/utils/logging.py`），健康探测和 OpenInfra "
+"reporter 每秒上报的快照只在 `LOG_LEVEL=DEBUG` "
+"时显示（被拒绝的快照仍会记录）；以及请求日志（`api_logs`），为管理后台仪表盘和用量统计提供数据。"
+
+#: ../developer/architecture.md:460
+msgid ""
+"`/health` (200, with `status: \"degraded\"` when a store is down; 503 "
+"only when every store is unreachable), `/health/ready` (503 unless "
+"everything is up) and `/health/deep` (adds per-endpoint availability and "
+"circuit state). Anonymous callers see only `status`; the three share one "
+"store probe for two seconds."
+msgstr ""
+"`/health`（返回 200，某个存储不可用时为 `status: \"degraded\"`；只有所有存储都不可达时才返回 "
+"503）、`/health/ready`（除非一切正常，否则返回 503）和 "
+"`/health/deep`（额外给出每个端点的可用性和熔断状态）。匿名调用方只能看到 `status`；三者在两秒内共用同一次存储探测。"
+
+#: ../developer/architecture.md:465
+msgid ""
+"Alerts from `alert_slack()` and `alert_on_transition()` "
+"(`apps/backend/serving/observability/alerts.py`) to one Slack or WeCom "
+"webhook set in **Admin → Settings → Alerts**, with thresholds from "
+"`ALERT_RULES`. Changing the channel needs a restart unless the "
+"`alerts.runtime` [live group](../operator/configuration.md#settings-that-"
+"apply-without-a-restart) is active. The circuit breaker pages on "
+"`circuit_open` and rejected upstream credentials, with a per-endpoint "
+"cooldown. With a database, [alert history](../operator/alert-history.md) "
+"records every decision without changing what is sent "
+"(`ALERT_HISTORY_ENABLED=false` turns it off)."
+msgstr ""
+"`alert_slack()` 和 "
+"`alert_on_transition()`（`apps/backend/serving/observability/alerts.py`）把告警发送到在"
+" **Admin → Settings → Alerts** 中设置的一个 Slack 或企业微信 webhook，阈值来自 "
+"`ALERT_RULES`。除非 `alerts.runtime` [实时组](../operator/configuration.md"
+"#settings-that-apply-without-a-restart)已激活，更换渠道需要重启。熔断器在 `circuit_open` "
+"和上游凭据被拒时发出告警，每个端点有各自的冷却时间。有数据库时，[告警历史](../operator/alert-"
+"history.md)记录每一个决定，但不改变发送的内容（`ALERT_HISTORY_ENABLED=false` 关闭它）。"
+
+#: ../developer/architecture.md:476
+msgid "HTTP surface"
+msgstr "HTTP 接口"
+
+#: ../developer/architecture.md
+msgid "Group"
+msgstr "分组"
+
+#: ../developer/architecture.md
+msgid "Paths"
+msgstr "路径"
+
+#: ../developer/architecture.md
+msgid "Auth"
+msgstr "认证"
+
+#: ../developer/architecture.md
+msgid "OpenAI-compatible inference"
+msgstr "OpenAI 兼容推理"
+
+#: ../developer/architecture.md
+#, python-brace-format
+msgid ""
+"`POST /v1/chat/completions`, `/v1/completions`, `/completion`, "
+"`/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}`"
+msgstr ""
+"`POST /v1/chat/completions`, `/v1/completions`, `/completion`, "
+"`/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}`"
+
+#: ../developer/architecture.md
+msgid "API key"
+msgstr "API key"
+
+#: ../developer/architecture.md
+msgid "Anthropic-compatible inference"
+msgstr "Anthropic 兼容推理"
+
+#: ../developer/architecture.md
+msgid "`POST /v1/messages`, `/anthropic/v1/messages`, `…/count_tokens`"
+msgstr "`POST /v1/messages`, `/anthropic/v1/messages`, `…/count_tokens`"
+
+#: ../developer/architecture.md
+msgid "[Batch inference](../user/batches.md)"
+msgstr "[批量推理](../user/batches.md)"
+
+#: ../developer/architecture.md
+#, python-brace-format
+msgid ""
+"`POST`, `GET /v1/batches`; `GET`, `DELETE /v1/batches/{id}`; `POST "
+"/v1/batches/{id}/cancel`, `/retry-failed`; `GET "
+"/v1/batches/{id}/results`, `/output.jsonl`"
+msgstr ""
+"`POST`, `GET /v1/batches`; `GET`, `DELETE /v1/batches/{id}`; `POST "
+"/v1/batches/{id}/cancel`, `/retry-failed`; `GET "
+"/v1/batches/{id}/results`, `/output.jsonl`"
+
+#: ../developer/architecture.md
+msgid "API key; creating needs `BATCH_MIN_ROLE` (default `internal`)"
+msgstr "API key；创建需要 `BATCH_MIN_ROLE`（默认 `internal`）"
+
+#: ../developer/architecture.md
+msgid "[Batch files](../user/batches.md#batches-from-a-file)"
+msgstr "[批次文件](../user/batches.md#batches-from-a-file)"
+
+#: ../developer/architecture.md
+#, python-brace-format
+msgid ""
+"`POST`, `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`; `GET "
+"/v1/files/{id}/content`"
+msgstr ""
+"`POST`, `GET /v1/files`; `GET`, `DELETE /v1/files/{id}`; `GET "
+"/v1/files/{id}/content`"
+
+#: ../developer/architecture.md
+msgid "API key; uploading needs `BATCH_MIN_ROLE`"
+msgstr "API key；上传需要 `BATCH_MIN_ROLE`"
+
+#: ../developer/architecture.md
+msgid "[Batch webhooks](../user/batches.md#webhooks)"
+msgstr "[批次 webhook](../user/batches.md#webhooks)"
+
+#: ../developer/architecture.md
+msgid "`GET`, `PUT`, `DELETE /v1/batch_webhook`; `GET /v1/batch_webhook/events`"
+msgstr "`GET`, `PUT`, `DELETE /v1/batch_webhook`; `GET /v1/batch_webhook/events`"
+
+#: ../developer/architecture.md
+msgid "API key; changing needs `BATCH_MIN_ROLE`"
+msgstr "API key；修改需要 `BATCH_MIN_ROLE`"
+
+#: ../developer/architecture.md
+msgid "Model catalog"
+msgstr "模型目录"
+
+#: ../developer/architecture.md
+msgid "`GET /v1/models`, `/models`, `/openrouter/models`, `/anthropic/v1/models`"
+msgstr "`GET /v1/models`, `/models`, `/openrouter/models`, `/anthropic/v1/models`"
+
+#: ../developer/architecture.md
+msgid "Optional: a key only widens the list"
+msgstr "可选：key 只会扩大列出的范围"
+
+#: ../developer/architecture.md
+msgid "Balance probes"
+msgstr "余额探测"
+
+#: ../developer/architecture.md
+msgid ""
+"`GET /v1/usage`, `/v1/dashboard/billing/subscription`, "
+"`/v1/dashboard/billing/usage`, `/v1/dashboard/billing/credit_grants`, "
+"`/v1/sub2api/billing`, `/anthropic/user/balance`"
+msgstr ""
+"`GET /v1/usage`, `/v1/dashboard/billing/subscription`, "
+"`/v1/dashboard/billing/usage`, `/v1/dashboard/billing/credit_grants`, "
+"`/v1/sub2api/billing`, `/anthropic/user/balance`"
+
+#: ../developer/architecture.md
+msgid "API key; works with the quota spent"
+msgstr "API key；配额用完时仍会响应"
+
+#: ../developer/architecture.md
+msgid "API key description"
+msgstr "API 密钥说明"
+
+#: ../developer/architecture.md
+msgid "`GET /v1/key`"
+msgstr "`GET /v1/key`"
+
+#: ../developer/architecture.md
+msgid "Health"
+msgstr "健康检查"
+
+#: ../developer/architecture.md
+msgid "`GET /health`, `/health/ready`, `/health/deep`"
+msgstr "`GET /health`, `/health/ready`, `/health/deep`"
+
+#: ../developer/architecture.md
+msgid "None; upstream addresses for admins only"
+msgstr "无；上游地址只对管理员展示"
+
+#: ../developer/architecture.md
+msgid "Public routing disclosure"
+msgstr "公开的路由信息"
+
+#: ../developer/architecture.md
+msgid "`GET /routing`"
+msgstr "`GET /routing`"
+
+#: ../developer/architecture.md
+msgid "Admin"
+msgstr "管理员"
+
+#: ../developer/architecture.md
+msgid "`GET /admin/routing`, `/admin/stats` and the rest of `/admin/*`"
+msgstr "`GET /admin/routing`、`/admin/stats` 以及 `/admin/*` 下的其他路径"
+
+#: ../developer/architecture.md
+msgid "Accounts and console APIs"
+msgstr "账号与控制台 API"
+
+#: ../developer/architecture.md
+msgid "`/auth/*`, `/user/*`, `/site-config`"
+msgstr "`/auth/*`, `/user/*`, `/site-config`"
+
+#: ../developer/architecture.md
+msgid "Mixed"
+msgstr "视路径而定"
+
+#: ../developer/architecture.md:493
+msgid ""
+"`BATCH_ENABLED` off makes every batch, file and webhook route return "
+"`404` and stops queued requests from starting."
+msgstr "关闭 `BATCH_ENABLED` 后，所有批处理、文件和 webhook 路由都返回 `404`，排队中的请求也不会开始。"
+
+#: ../developer/architecture.md:495
+msgid ""
+"`GET /routing` lists published routes' provider labels and weights; base "
+"URLs and probe results need an admin JWT or `ADMIN_TOKEN` as bearer "
+"token. `GET /admin/routing` adds unpublished routes."
+msgstr ""
+"`GET /routing` 列出已发布路由的 provider 标签和权重；base URL 和探测结果需要用管理员的 JWT 或 "
+"`ADMIN_TOKEN` 作为 bearer token。`GET /admin/routing` 还会列出未发布的路由。"
+
+#: ../developer/architecture.md:498
+msgid ""
+"`/v1/models` uses the Anthropic shape for Anthropic-family clients; "
+"`/models` and `/openrouter/models` always use the OpenAI shape."
+msgstr ""
+"`/v1/models` 对 Anthropic 系客户端使用 Anthropic 格式；`/models` 和 "
+"`/openrouter/models` 始终使用 OpenAI 格式。"
+
+#: ../developer/architecture.md:500
+msgid ""
+"The balance probes, for new-api, one-api, sub2api and cc-switch, report "
+"what is left under the tightest of the daily and monthly quotas and the "
+"key and project budgets (`/anthropic/user/balance`: daily quota only). "
+"Remaining is `0` exactly when a request would be refused, still with HTTP"
+" 200."
+msgstr ""
+"余额探测接口服务于 new-api、one-api、sub2api 和 cc-switch，报告每日配额、每月配额以及 key "
+"和项目预算中最紧的那一项还剩多少（`/anthropic/user/balance`：只看每日配额）。剩余额度恰好在请求会被拒绝时为 "
+"`0`，此时仍返回 HTTP 200。"
+
+#: ../developer/architecture.md:504
+msgid ""
+"`GET /v1/key` shows the key's project, models, budgets and "
+"`concurrency.max_in_flight` (`null` when unlimited). A project's keys "
+"share its cap, so a key can get `429` below its own limit."
+msgstr ""
+"`GET /v1/key` 显示 key 的项目、模型、预算和 `concurrency.max_in_flight`（无上限时为 "
+"`null`）。项目内的 key 共享项目的上限，所以某个 key 可能在没达到自己的上限时就收到 `429`。"
+
+#: ../developer/architecture.md:508
+msgid "Deployment shape"
+msgstr "部署形态"
+
+#: ../developer/architecture.md:510
+msgid ""
+"`deploy/docker/` has `Dockerfile.backend`, `Dockerfile.frontend` (the "
+"console) and `docker-compose.yml`; systemd units are in "
+"`deploy/systemd/`."
+msgstr ""
+"`deploy/docker/` 中有 `Dockerfile.backend`、`Dockerfile.frontend`（控制台）和 "
+"`docker-compose.yml`；systemd 单元在 `deploy/systemd/` 中。"
+
+#: ../developer/architecture.md:513
+msgid ""
+"Console and API share one origin: console route handlers forward `/v1`, "
+"`/anthropic`, `/auth`, `/user`, `/admin` and the published `/internal` "
+"paths, and `apps/frontend/next.config.js` rewrites `/health`, `/site-"
+"config`, `/site-updates` and `/public-stats` ([the public path table"
+"](public-path-table.md)). The frontend has its own quality gates, "
+"separate from the Python `make` targets."
+msgstr ""
+"控制台和 API 共用同一个源：控制台的路由处理器转发 `/v1`、`/anthropic`、`/auth`、`/user`、`/admin` "
+"以及公开的 `/internal` 路径，`apps/frontend/next.config.js` 重写 `/health`、`/site-"
+"config`、`/site-updates` 和 `/public-stats`（[公开路径表](public-path-"
+"table.md)）。前端有自己的质量检查，与 Python 的 `make` 目标分开。"

@@ -1,0 +1,130 @@
+# Chinese (Simplified, China) translations for HybridInference.
+# Copyright (C) 2026 ORGANIZATION
+# This file is distributed under the same license as the HybridInference
+# project.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference VERSION\n"
+"Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
+"POT-Creation-Date: 2026-12-12 21:44+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../developer/index.md:1
+msgid "Developer Guide"
+msgstr "开发者指南"
+
+#: ../developer/index.md:3
+msgid ""
+"These pages cover changing HybridInference itself: bugs, provider APIs, "
+"routing strategies, distributions in code. To run a gateway, see the "
+"[Operator Guide](../operator/index.md)."
+msgstr ""
+"这些页面讲的是修改 HybridInference 本身：修 bug、支持新的 provider "
+"API、路由策略，以及用代码定制发行版。要运行网关，请看[运维指南](../operator/index.md)。"
+
+#: ../developer/index.md:7
+msgid ""
+"The backend is Python 3.11–3.13 in `apps/backend/`: `serving/` (HTTP API,"
+" auth, adapters, storage, observability) and `routing/` (route table, "
+"strategies, endpoint health, fallback). The console is Next.js in "
+"`apps/frontend/`. A deployment keeps its identity, branding and model "
+"catalog in its database, and its code and assets in a *distribution "
+"overlay* under `distributions/` ([Distribution customization](../operator"
+"/distribution-customization.md))."
+msgstr ""
+"后端是 `apps/backend/` 中的 Python 3.11–3.13 代码：`serving/`（HTTP "
+"API、鉴权、adapter、存储、可观测性）和 `routing/`（路由表、路由策略、端点健康、回退）。控制台是 "
+"`apps/frontend/` 中的 Next.js 应用。部署把站点信息、品牌和模型目录保存在自己的数据库里，把代码和资源放在 "
+"`distributions/` 下的*发行版 overlay* 中（[发行版定制](../operator/distribution-"
+"customization.md)）。"
+
+#: ../developer/index.md
+msgid "To"
+msgstr "目的"
+
+#: ../developer/index.md
+msgid "Read"
+msgstr "请阅读"
+
+#: ../developer/index.md
+msgid "Follow a request end to end"
+msgstr "从头到尾跟踪一个请求"
+
+#: ../developer/index.md
+msgid "[Architecture](architecture.md)"
+msgstr "[架构](architecture.md)"
+
+#: ../developer/index.md
+msgid "Change routers or add a strategy"
+msgstr "修改 router 或添加路由策略"
+
+#: ../developer/index.md
+msgid "[Routing Internals](routing-internals.md)"
+msgstr "[路由内部实现](routing-internals.md)"
+
+#: ../developer/index.md
+msgid "Support a new provider API"
+msgstr "支持新的 provider API"
+
+#: ../developer/index.md
+msgid "[Writing a Provider Adapter](provider-adapters.md)"
+msgstr "[编写 provider adapter](provider-adapters.md)"
+
+#: ../developer/index.md
+msgid "Add private backend code to a distribution"
+msgstr "为发行版添加私有的后端代码"
+
+#: ../developer/index.md
+msgid "[Backend Extensions](backend-extensions.md)"
+msgstr "[后端扩展](backend-extensions.md)"
+
+#: ../developer/index.md
+msgid "Change a distribution's console"
+msgstr "修改发行版的控制台"
+
+#: ../developer/index.md
+msgid "[Site UI Modules](site-ui-modules.md)"
+msgstr "[站点 UI 模块](site-ui-modules.md)"
+
+#: ../developer/index.md
+msgid "Publish a new path through the console"
+msgstr "通过控制台公开一个新路径"
+
+#: ../developer/index.md
+msgid "[The Public Path Table](public-path-table.md)"
+msgstr "[公开路径表](public-path-table.md)"
+
+#: ../developer/index.md
+msgid "Set up, test and send a patch"
+msgstr "搭建环境、测试并提交补丁"
+
+#: ../developer/index.md
+msgid "[Contributing](contributing.md)"
+msgstr "[参与贡献](contributing.md)"
+
+#: ../developer/index.md
+msgid "Learn how changes are reviewed and merged"
+msgstr "了解改动如何审阅和合并"
+
+#: ../developer/index.md
+msgid "[Development process](development-process.md)"
+msgstr "[开发流程](development-process.md)"
+
+#: ../developer/index.md
+msgid "Translate the docs or console"
+msgstr "翻译文档或控制台"
+
+#: ../developer/index.md
+msgid "[Translating the Docs and the Console](translations.md)"
+msgstr "[翻译文档和控制台](translations.md)"

@@ -12,6 +12,8 @@ import json
 import pytest
 import pytest_asyncio
 
+from ops.admin import show_setup_code
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -38,31 +40,21 @@ async def _wipe(pool) -> None:
 
 @pytest_asyncio.fixture
 async def setup_store():
-    """A PostgresOperationalStore on an empty users table, without a marker.
-
-    The schema is built the way bootstrap builds it, ``DatabaseLogger`` first
-    and the operational store second, so both users DDL copies are exercised.
-    """
-    from serving.storage.database import DatabaseLogger
-
-    db_logger = DatabaseLogger(await postgres.worker_connect_kwargs())
+    """A PostgresOperationalStore on an empty users table, without a marker."""
+    db_pools = DatabasePools(await postgres.worker_connect_kwargs())
     try:
-        # Its pool (up to 10 connections) lets every claim below hold its own.
         with postgres.connecting(postgres.target().describe()):
-            await db_logger.initialize()
-    except BaseException:
-        await db_logger.cleanup()
-        raise
-
-    pool = db_logger.pool
-    store = PostgresOperationalStore(pool)
-    await store.initialize()
-    await _wipe(pool)
-    try:
-        yield store, pool
-    finally:
+            await db_pools.initialize()
+        pool = db_pools.pool
+        store = PostgresOperationalStore(pool)
+        await store.initialize()
         await _wipe(pool)
-        await db_logger.cleanup()
+        try:
+            yield store, pool
+        finally:
+            await _wipe(pool)
+    finally:
+        await db_pools.cleanup()
 
 
 def _claim(store: PostgresOperationalStore, n: int):
@@ -74,7 +66,6 @@ def _claim(store: PostgresOperationalStore, n: int):
         marker_key=_MARKER,
         marker_value=f"2026-10-10T12:00:0{n}+00:00",
         code_key=_CODE,
-        admin_ip="203.0.113.7",
     )
 
 
@@ -186,3 +177,23 @@ async def test_existing_users_record_the_marker_and_drop_the_code(setup_store):
     # Settled: answered without touching the marker again.
     assert await _code(store, "THIRDCODE234") is None
     assert (await store.get_setting(_MARKER))["value"] == "2026-10-10T12:00:00+00:00"
+
+
+async def test_terminal_only_shows_the_current_pending_setup_code(setup_store, monkeypatch, capsys):
+    store, _pool = setup_store
+
+    async def connect(_settings):
+        return await postgres.connect()
+
+    monkeypatch.setattr(show_setup_code, "connect", connect)
+    await show_setup_code.main()
+    assert capsys.readouterr().out == ""
+    assert await store.get_setting(_CODE) is None
+
+    await _code(store, "ABCDEFGHJKLM")
+    await show_setup_code.main()
+    assert capsys.readouterr().out == "Setup code: ABCD-EFGH-JKLM\n"
+
+    assert await _claim(store, 1)
+    await show_setup_code.main()
+    assert capsys.readouterr().out == ""

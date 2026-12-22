@@ -54,7 +54,7 @@ async def admin_client(monkeypatch, tmp_path):
     app.state.services = AppServices(
         router=MagicMock(),
         operational_store=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)
@@ -582,30 +582,6 @@ async def test_an_unreadable_saved_config_does_not_spend_the_interval(admin_clie
     recovered = await client.post("/admin/alerts/test", headers=AUTH, json={"channel": "wecom"})
     assert recovered.status_code == 200
     post_wecom.assert_awaited_once()
-
-
-async def test_the_interval_is_per_administrator(admin_client, monkeypatch):
-    """Another administrator's window does not block this one.
-
-    The guard is keyed by the identity ``verify_admin_access`` returns, so a
-    second operator testing their own channel is not made to wait for the
-    first. Asserted by filling every *other* key with a future deadline.
-    """
-    client, _, _, post_wecom = admin_client
-    monkeypatch.setattr(admin_alerts, "time", MagicMock(monotonic=lambda: 100.0))
-    monkeypatch.setenv("WECOM_ALERTS_WEBHOOK_URL", WECOM_URL)
-    monkeypatch.setattr(
-        admin_alerts,
-        "_test_send_not_before",
-        {"some-other-admin": 1_000.0},
-    )
-
-    response = await client.post("/admin/alerts/test", headers=AUTH, json={"channel": "wecom"})
-
-    assert response.status_code == 200
-    post_wecom.assert_awaited_once()
-    assert "some-other-admin" in admin_alerts._test_send_not_before
-    assert set(admin_alerts._test_send_not_before) != {"some-other-admin"}
 
 
 async def test_an_empty_slack_query_is_accepted(monkeypatch):

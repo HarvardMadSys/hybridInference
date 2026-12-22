@@ -47,6 +47,9 @@ describe('AuthProvider phone login', () => {
       email_verified: false,
       is_admin: false,
       created_at: '2026-10-09',
+      organization: null,
+      sso_only: false,
+      research_consent_required: false,
     });
     vi.mocked(loginPhone).mockResolvedValueOnce({
       access_token: 'access',

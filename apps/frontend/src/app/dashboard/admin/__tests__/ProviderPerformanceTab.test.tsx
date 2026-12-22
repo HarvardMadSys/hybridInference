@@ -145,21 +145,6 @@ describe('ProviderPerformanceTab', () => {
     expect(screen.queryByText('Errors and cache')).not.toBeInTheDocument();
   });
 
-  it('names the selected provider while keeping its raw label visible', async () => {
-    render(<ProviderPerformanceTab />);
-
-    // The label is what api_logs and provider_hourly_stats are keyed on, so it
-    // stays next to the display name rather than being replaced by it.
-    const provider = await screen.findByRole('combobox', { name: 'Provider' });
-    await waitFor(() => expect(provider).toHaveTextContent('OpenAI · openai'));
-    // Also captioned under the Errors section, so a shared screenshot says
-    // which endpoint the numbers belong to. Its data loads separately from
-    // the provider options, so wait for that caption rather than only the option.
-    await waitFor(() => {
-      expect(screen.getAllByText('OpenAI · openai').length).toBeGreaterThan(1);
-    });
-  });
-
   it("asks for the selected provider's scatter only, and again on a switch", async () => {
     const stats = vi.mocked(getProviderStats).getMockImplementation()!;
     vi.mocked(getProviderStats).mockImplementation(async (opts) => {

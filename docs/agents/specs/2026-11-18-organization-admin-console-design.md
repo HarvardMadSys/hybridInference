@@ -11,13 +11,13 @@
   has no password (§4.4); the organization console gained the figures and the two member actions that
   **Admin → Users** has (§6, §7.5, §7.6); the two consoles share components (§13)
 - Based on: `dev` @ `e911f8e5`
-- Related records: [single sign-on](../../developer/sso.md) (SSO connections, identities, linking; its
+- Related records: [single sign-on](../../operator/sso.md) (SSO connections, identities, linking; its
   design record `2026-11-13-enterprise-sso-oidc-design.md` was removed in #1857),
   [projects and API keys](2026-11-01-projects-and-api-keys-design.md) (§18 limits, §19 the organization
   that was removed), audit attribution (`2026-10-25-audit-attribution-design.md`, removed in #1857),
   [versioned schema migrations](2026-11-02-versioned-schema-migrations-design.zh.md),
   [shared spend](../plans/2026-11-14-shared-spend-admission-and-settlement.md),
-  [accounting currency](../../developer/accounting.md), console language switching
+  [accounting currency](../../operator/accounting.md), console language switching
   (`2026-10-17-console-language-switching-design.zh.md`, removed in #1857)
 
 ## 1. Background and goals
@@ -224,7 +224,7 @@ models, projects and API keys.
 The requests do not come from `user_daily_cost`, which counts only the requests that had a cost. They do not
 come from `user_usage_daily`, which holds completed days only.
 
-Money fields follow the [accounting contract](../../developer/accounting.md): the `*_usd` fields, and the
+Money fields follow the [accounting contract](../../operator/accounting.md): the `*_usd` fields, and the
 native amounts with `currency` on a ledger that is not in USD.
 
 ### 6.2 Overview
@@ -747,7 +747,7 @@ Notes:
   `components/ui/consoleWidth.ts`, `lib/i18n/messages/zh-CN.json`; the pages of **Admin → Users**,
   **Admin → Requests** and **Admin → Audit**, which now use the shared components; the personal
   **Settings** page.
-- **Documentation:** a new `docs/developer/organizations.md` for operators (make an organization, attach a
+- **Documentation:** a new `docs/operator/organizations.md` for operators (make an organization, attach a
   connection, give the role, set limits, remove a member), with its Chinese translation and an entry in
   `index.rst`; the two changes of §4.3 and a pointer in `sso.md`; four terms in the glossary; the new
   tables in `database.md`.
@@ -809,9 +809,9 @@ Two pull requests that change no file in common, so both can be open at the same
 2. **Console:** the entry, the area and its five pages, the dialogs, the strings and their translation, and
    their tests. The shared components of §13 are commits of their own, because they change Admin pages.
 
-A later pull request drops the tables of revision `0015` (`organizations`, `org_members`, `projects.org_id`,
-`api_keys.org_id` and the triggers of revision `0018`). It takes two releases: one that stops the writes,
-then the contract revision.
+Two later revisions drop the tables of revision `0015` (`organizations`, `org_members`, `projects.org_id`,
+`api_keys.org_id` and the triggers of revision `0018`): `0030_legacy_orgs_unused` stops the writes, then
+the contract revision `0042_drop_legacy_objects` drops them.
 
 The gateway merges first. Between the two merges, nothing that a user sees changes: no organization exists
 until the platform administrator makes one, and a console from before the second pull request shows no

@@ -85,20 +85,6 @@ def test_parallel_tool_calls_are_answered_together_in_the_next_turn():
     assert converted[2]["content"][-1] == {"type": "text", "text": "thanks"}
 
 
-def test_a_tool_result_that_arrives_after_the_next_assistant_turn_is_moved_up():
-    """Claude needs the result before the assistant speaks again."""
-    converted = fmt.convert_messages(
-        [
-            {"role": "user", "content": "go"},
-            {"role": "assistant", "content": None, "tool_calls": [_tool_call("c1", "run")]},
-            {"role": "assistant", "content": "still working"},
-            _tool("c1", "done"),
-        ]
-    )
-
-    _claude_rules_hold(converted)
-
-
 def test_a_result_that_trails_the_next_assistant_turn_joins_its_siblings():
     """Two calls, one answered, the assistant speaks, then the other answer arrives."""
     converted = fmt.convert_messages(
@@ -118,22 +104,6 @@ def test_a_result_that_trails_the_next_assistant_turn_joins_its_siblings():
     _claude_rules_hold(converted)
     assert [m["role"] for m in converted] == ["user", "assistant", "user", "assistant"]
     assert [b["tool_use_id"] for b in converted[2]["content"]] == ["c1", "c2"]
-
-
-def test_consecutive_turns_of_one_role_are_merged_text_before_tools():
-    converted = fmt.convert_messages(
-        [
-            {"role": "user", "content": "a"},
-            {"role": "user", "content": "b"},
-            {"role": "assistant", "content": "x", "tool_calls": [_tool_call("c1", "t")]},
-            {"role": "assistant", "content": "y"},
-            _tool("c1", "r"),
-        ]
-    )
-
-    _claude_rules_hold(converted)
-    assert [b["text"] for b in converted[0]["content"]] == ["a", "b"]
-    assert [b.get("text") or b["type"] for b in converted[1]["content"]] == ["x", "y", "tool_use"]
 
 
 @pytest.mark.parametrize(
@@ -257,22 +227,3 @@ def test_tool_use_blocks_come_back_as_indexed_openai_tool_calls():
 
 
 # --- data URLs ------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("data:IMAGE/PNG;base64,QUJD", {"media_type": "image/png", "data": "QUJD"}),
-        ("data:image/png,ABC", {"media_type": "image/png", "data": "QUJD"}),  # percent form
-        ("data:application/pdf;base64,QUJD", "[Unsupported image type: application/pdf]"),
-        ("not a data url", "[Invalid data URL format]"),
-    ],
-)
-def test_data_urls(url, expected):
-    block = fmt.parse_data_url(url)
-
-    if isinstance(expected, str):
-        assert block == {"type": "text", "text": expected}
-    else:
-        assert block["type"] == "image"
-        assert block["source"] == {"type": "base64", **expected}

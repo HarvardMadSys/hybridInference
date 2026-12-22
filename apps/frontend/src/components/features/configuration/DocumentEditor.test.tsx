@@ -46,6 +46,14 @@ function documentEntry(overrides: Partial<ConfigEntry> = {}): ConfigEntry {
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'restart',
     ...overrides,
   };
 }
@@ -86,19 +94,6 @@ afterEach(() => {
 });
 
 describe('a JSON document as fields', () => {
-  it('follows a newer saved document while nothing is unsaved here, and edits build on it', () => {
-    // A conflict reload, another key's save, a restore: the page takes the
-    // newer configuration while this document has no draft.
-    const { rerender } = renderDocument();
-    const newer = JSON.parse(CATALOG);
-    newer.models[0].context_length = 8192;
-    rerender(<Harness entry={documentEntry({ value: JSON.stringify(newer) })} />);
-
-    expect(field('models[0].context_length')).toHaveValue('8192');
-    type('models[0].id', 'renamed');
-    expect(draftDocument().models[0]).toMatchObject({ id: 'renamed', context_length: 8192 });
-  });
-
   it('shows one field per value, each a simple string, under the setting', () => {
     renderDocument();
 
@@ -288,21 +283,8 @@ describe('a JSON document as fields', () => {
     expect(draftDocument()).toEqual({ local_deployment: [], release: '2024', name: 'x' });
   });
 
-  it("labels the fields and the JSON view with the setting's name, and points at neither", () => {
-    renderDocument();
-    const label = screen.getByText('ALERT_RULES', { selector: 'label' });
-    expect(label).not.toHaveAttribute('for');
-    expect(screen.getByRole('group', { name: 'ALERT_RULES' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
-    expect(screen.getByRole('textbox', { name: 'ALERT_RULES' })).toHaveAttribute(
-      'aria-labelledby',
-      label.id,
-    );
-  });
-
-  it('is plain text on a backend that does not say it is a document', () => {
-    renderDocument(documentEntry({ document: undefined }));
+  it('is plain text for an entry that is not a document', () => {
+    renderDocument(documentEntry({ document: false }));
 
     expect(screen.getByRole('textbox', { name: 'ALERT_RULES' })).toHaveValue(CATALOG);
     expect(screen.queryByRole('button', { name: 'Fields' })).not.toBeInTheDocument();

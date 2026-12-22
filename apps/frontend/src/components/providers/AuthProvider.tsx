@@ -58,6 +58,12 @@ export interface AuthUser {
    * `userAccountLabel` (`@/lib/utils/userLabel`) rather than this field.
    */
   email: string | null;
+  /**
+   * Whether the owner of `email` proved it, by a link mailed to it. An
+   * account that signed up while the deployment did not require it can sign
+   * in without; what trusts the address (such as ADMIN_EMAILS) waits for it.
+   */
+  email_verified?: boolean;
   login_name?: string | null;
   phone?: string | null;
   phone_verified?: boolean;
@@ -84,9 +90,11 @@ export interface AuthUser {
   /**
    * The deployment asks for research consent and this account has not given
    * it: the console shows the research terms before its pages, Admin
-   * excepted, until it agrees or signs out. Absent from an older gateway.
+   * excepted, until it agrees or signs out.
    */
   research_consent_required?: boolean;
+  /** When the account was created (ISO 8601), as `/user/me` says. */
+  created_at?: string;
 }
 
 export interface AuthState {
@@ -225,6 +233,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user: {
           id: me.id,
           email: me.email ?? null,
+          email_verified: me.email_verified,
           login_name: me.login_name ?? null,
           phone: me.phone,
           phone_verified: me.phone_verified,
@@ -235,9 +244,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           is_admin: me.is_admin,
           locale: me.locale ?? null,
           sso_reauth_provider: me.sso_reauth_provider ?? null,
-          organization: me.organization ?? null,
-          sso_only: me.sso_only ?? false,
-          research_consent_required: me.research_consent_required ?? false,
+          organization: me.organization,
+          sso_only: me.sso_only,
+          research_consent_required: me.research_consent_required,
+          created_at: me.created_at,
         },
       });
       return true;

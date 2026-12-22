@@ -2,7 +2,8 @@
 
 import { ProviderRoutesTab } from './ProviderRoutesTab';
 
-export function RoutingTab() {
+/** `initialModel`: the model Routes opens on (the page's `?model=`). */
+export function RoutingTab({ initialModel }: { initialModel?: string } = {}) {
   return (
     <div className="space-y-5">
       <div>
@@ -12,7 +13,7 @@ export function RoutingTab() {
           parameters are under Settings → Routing → Advanced settings.
         </p>
       </div>
-      <ProviderRoutesTab />
+      <ProviderRoutesTab initialModel={initialModel} />
     </div>
   );
 }

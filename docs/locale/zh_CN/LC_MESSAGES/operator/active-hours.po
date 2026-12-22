@@ -1,0 +1,146 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../operator/active-hours.md:1
+msgid "Active hours"
+msgstr "活跃时段"
+
+#: ../operator/active-hours.md:3
+msgid ""
+"Active hours show when an account sends requests: a weekday-by-hour grid "
+"with active hours, active days and the busiest hour. Users see their own "
+"on the dashboard home; administrators see anyone's in **Admin → Users**."
+msgstr ""
+"活跃时段显示一个账户在什么时候发送请求：按星期和小时统计的网格，以及活跃小时、活跃天数和最繁忙时段。用户在控制台首页看到自己的；管理员在 "
+"**Admin → Users** 中看到任何人的。"
+
+#: ../operator/active-hours.md:5
+msgid "What it counts"
+msgstr "统计什么"
+
+#: ../operator/active-hours.md:7
+msgid ""
+"The dashboard offers the last 7, 30 or 90 days, today included, counted "
+"from local midnight of the first day; the admin endpoint takes `days` "
+"from 1 to 90."
+msgstr "控制台提供最近 7、30 或 90 天（含今天），从第一天的本地零点算起；管理端接口的 `days` 接受 1 到 90。"
+
+#: ../operator/active-hours.md:9
+msgid ""
+"**Active hours**: clock hours with a request (as in [user portraits"
+"](user-portraits.md) and [automatic user tags](user-tags.md)), out of the"
+" hours the window has covered so far."
+msgstr ""
+"**活跃小时**：有请求的整点小时（与[用户画像](user-portraits.md)和[自动用户标签](user-"
+"tags.md)相同），分母是窗口到目前为止经过的小时数。"
+
+#: ../operator/active-hours.md:10
+msgid "**Active days**: dates with a request."
+msgstr "**活跃天数**：有请求的日期。"
+
+#: ../operator/active-hours.md:11
+msgid ""
+"**The grid**: weekdays as rows from Monday, hours as columns; darker "
+"means more requests."
+msgstr "**网格**：每行一个星期几，从星期一开始，每列一个小时；颜色越深，请求越多。"
+
+#: ../operator/active-hours.md:13
+msgid ""
+"Times use the viewer's browser time zone, so administrators see a user's "
+"hours on their own clock. An old name for a zone that some browsers still "
+"report, such as `Asia/Calcutta`, counts as that zone (`Asia/Kolkata`). An "
+"unknown or non-IANA zone falls back to UTC; the page shows the zone used. "
+"The repeated hour at the end of summer time counts once."
+msgstr ""
+"时间按查看者浏览器的时区计算，因此管理员看到的是按自己时钟换算的用户时段。部分浏览器仍会报告时区的旧名称，例如 "
+"`Asia/Calcutta`，按其对应的时区（`Asia/Kolkata`）计算。未知或非 IANA 的时区回退到 "
+"UTC；页面会显示所用的时区。夏令时结束时重复的那个小时只算一次。"
+
+#: ../operator/active-hours.md:15
+msgid "What it reads"
+msgstr "读取什么"
+
+#: ../operator/active-hours.md:17
+msgid ""
+"Only the time of each of the account's `api_logs` rows; no model, key, "
+"prompt or response. A query is cancelled after 5 seconds, leaving the "
+"figures `null`. Results are cached for a minute per account, period and "
+"time zone."
+msgstr ""
+"只读取该账户每条 `api_logs` 行的时间，不读取模型、密钥、提示词或回答。查询超过 5 秒会被取消，数字为 "
+"`null`。结果按账户、统计范围和时区缓存一分钟。"
+
+#: ../operator/active-hours.md:19
+msgid "Endpoints"
+msgstr "接口"
+
+#: ../operator/active-hours.md
+msgid "Endpoint"
+msgstr "接口"
+
+#: ../operator/active-hours.md
+msgid "Who"
+msgstr "调用者"
+
+#: ../operator/active-hours.md
+msgid "Parameters"
+msgstr "参数"
+
+#: ../operator/active-hours.md
+msgid "`GET /user/usage/active-hours`"
+msgstr "`GET /user/usage/active-hours`"
+
+#: ../operator/active-hours.md
+msgid "The signed-in user, for their own account"
+msgstr "已登录的用户，查询自己的账户"
+
+#: ../operator/active-hours.md
+msgid ""
+"`period`: `7d`, `30d` (default) or `90d`; `tz`: an IANA time zone name "
+"such as `Europe/Paris`, UTC by default"
+msgstr "`period`：`7d`、`30d`（默认）或 `90d`；`tz`：IANA 时区名，例如 `Europe/Paris`，默认 UTC"
+
+#: ../operator/active-hours.md
+#, python-brace-format
+msgid "`GET /admin/users/{user_id}/active-hours`"
+msgstr "`GET /admin/users/{user_id}/active-hours`"
+
+#: ../operator/active-hours.md
+msgid "Administrators"
+msgstr "管理员"
+
+#: ../operator/active-hours.md
+msgid "`days`: 1 to 90, 30 by default; `tz`: as above"
+msgstr "`days`：1 到 90，默认 30；`tz`：同上"
+
+#: ../operator/active-hours.md:26
+msgid ""
+"Both return `days`, `timezone`, `start` (local midnight of the first "
+"day), `end`, `window_hours` (clock hours covered), `requests`, "
+"`active_hours`, `active_days` and `cells`: one per weekday (`0` Monday to"
+" `6` Sunday) and hour (`0` to `23`) with requests, giving its `requests` "
+"and `active_hours`."
+msgstr ""
+"两个接口都返回 "
+"`days`、`timezone`、`start`（第一天的本地零点）、`end`、`window_hours`（经过的整点小时数）、`requests`、`active_hours`、`active_days`"
+" 和 `cells`：每个有请求的星期几（`0` 为星期一到 `6` 为星期日）和小时（`0` 到 `23`）一项，给出其 `requests` "
+"和 `active_hours`。"

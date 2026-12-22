@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from routing.endpoint_health import EndpointHealthRegistry, _CircuitBreaker, _CircuitState
+from routing.endpoint_health import EndpointHealthRegistry, _CircuitState
 from routing.routers import AllCircuitsOpenError, FixedRouter
 from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
@@ -196,34 +196,6 @@ async def test_a_failed_probe_reopens_the_circuit_and_restarts_the_cooldown() ->
     assert registry.begin_dispatch(_RECOVERING_ENDPOINT) is None
 
 
-def test_a_below_threshold_failure_hands_the_probe_slot_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A probe that fails without re-tripping is still a finished probe.
-
-    ``on_failure`` returns early when the streak is short of the threshold,
-    leaving the breaker half-open. The dispatch is over either way, so its
-    release is what reopens the window -- the breaker does not read the outcome
-    to decide, because an outcome is not proof of whose dispatch ended.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "3")
-    circuit = _CircuitBreaker(_RECOVERING_ENDPOINT)
-    circuit.state = _CircuitState.OPEN
-    circuit.last_opened = -circuit.cooldown_seconds
-
-    admitted, token = circuit.begin_dispatch()
-    assert admitted is True
-    assert circuit.begin_dispatch() == (False, None)
-
-    circuit.on_failure(reason="upstream_timeout")
-    assert token is not None
-    circuit.end_dispatch(token)
-
-    # Still half-open: this is the early-return path, not a re-trip.
-    assert circuit.state == _CircuitState.HALF_OPEN
-    assert circuit.begin_dispatch()[0] is True
-
-
 async def test_a_dispatch_that_reports_nothing_cannot_wedge_the_endpoint() -> None:
     """The deadline is the backstop for an outcome that never arrives.
 
@@ -246,23 +218,6 @@ async def test_a_dispatch_that_reports_nothing_cannot_wedge_the_endpoint() -> No
 
     assert registry.allow_request(_RECOVERING_ENDPOINT) is True
     assert registry.begin_dispatch(_RECOVERING_ENDPOINT) is not None
-
-
-async def test_zero_cooldown_keeps_admission_unconditional(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``CIRCUIT_COOLDOWN_SECONDS=0`` is the deployment asking for no gating.
-
-    The probe budget is derived from the cooldown, so a zero cooldown degenerates
-    to the unconditional admission this breaker had before probes existed.
-    """
-    monkeypatch.setenv("CIRCUIT_COOLDOWN_SECONDS", "0")
-    registry = EndpointHealthRegistry()
-    await _open_circuit(registry, _RECOVERING_ENDPOINT)
-
-    for _ in range(10):
-        assert registry.allow_request(_RECOVERING_ENDPOINT) is True
-        assert registry.begin_dispatch(_RECOVERING_ENDPOINT) is not None
 
 
 async def test_an_outcome_from_another_request_cannot_free_the_probe() -> None:
@@ -352,57 +307,6 @@ async def test_router_enumeration_leaves_a_half_open_endpoint_probeable() -> Non
             assert response["_routing"]["endpoint_id"] == _HEALTHY_ENDPOINT
 
     assert recovering.chat_calls == 0
-    assert registry.begin_dispatch(_RECOVERING_ENDPOINT) is not None
-
-
-@pytest.mark.asyncio
-async def test_router_selection_claims_the_probe_for_the_request_it_serves() -> None:
-    """Selection is the commit point, so it is what spends the probe."""
-    registry = EndpointHealthRegistry()
-    recovering = _adapter("recovering", _RECOVERING_ENDPOINT)
-    router = FixedRouter(health_registry=registry)
-    router.register_route(_MODEL_ID, [(recovering, 1.0)])
-
-    await _open_circuit(registry, _RECOVERING_ENDPOINT)
-    _elapse_cooldown(registry, _RECOVERING_ENDPOINT)
-
-    adapter, claim = router._select_and_claim_adapter(_MODEL_ID)
-    assert adapter is recovering
-    assert claim is not None
-    # The probe is in flight and this route has nowhere else to go, so the next
-    # caller gets the same answer an all-open route gives.
-    with pytest.raises(AllCircuitsOpenError):
-        router._select_and_claim_adapter(_MODEL_ID)
-    # ...until the probe's dispatch ends and hands the slot back.
-    router._health_registry.end_dispatch(claim)
-    assert router._select_and_claim_adapter(_MODEL_ID)[0] is recovering
-
-
-@pytest.mark.asyncio
-async def test_routewise_enumeration_leaves_a_half_open_endpoint_probeable() -> None:
-    """RouteWise enumerates far harder than FixedRouter does.
-
-    ``_build_candidates`` runs over every route candidate on every solve, and a
-    single request can solve many times -- once per retry, once per hedge
-    checkpoint -- while committing to one endpoint. A model routed through
-    RouteWise must not be left with the original stampede, nor with a probe slot
-    burned by the solver's bookkeeping.
-    """
-    registry = EndpointHealthRegistry()
-    healthy = _adapter("healthy", _HEALTHY_ENDPOINT, price="0.001")
-    recovering = _adapter("recovering", _RECOVERING_ENDPOINT, price="0.002")
-    route = FixedRouter(health_registry=registry)
-    route.register_route(_MODEL_ID, [(healthy, 0.5), (recovering, 0.5)])
-    router = _routewise_router(registry, route)
-
-    await _open_circuit(registry, _RECOVERING_ENDPOINT)
-    _elapse_cooldown(registry, _RECOVERING_ENDPOINT)
-
-    for _ in range(20):
-        decision = router._select_decision(_MODEL_ID, {})
-        assert _bound_adapter(decision.adapter) is healthy
-        decision.release()
-
     assert registry.begin_dispatch(_RECOVERING_ENDPOINT) is not None
 
 

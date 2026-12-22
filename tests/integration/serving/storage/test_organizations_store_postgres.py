@@ -17,7 +17,8 @@ import pytest
 from serving import organizations as organization_rules
 from serving.storage import organizations as orgs, sso as sso_store
 from serving.storage.base import CostIncrement
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 from tests.fixtures import organizations_store as fixtures
 from tests.fixtures.organizations_store import (
     ORG_ADMIN,

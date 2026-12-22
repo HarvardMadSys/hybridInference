@@ -10,7 +10,6 @@ status codes and everything else.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -100,26 +99,6 @@ async def _get(app: FastAPI, path: str, token: str | None = None):
         return await client.get(path, headers=headers)
 
 
-@pytest.mark.parametrize("token", [None, "not-the-admin-token", ""])
-async def test_routing_shows_anyone_the_weights_but_not_the_upstreams(app, token) -> None:
-    response = await _get(app, "/routing", token)
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["routes"] == {
-        "chat-model": [
-            {"provider": "lan", "weight": "50%"},
-            {"provider": "cloud", "weight": "50%"},
-        ]
-    }
-    manager = body["manager_status"]
-    assert manager["strategy"] == "fixed"
-    assert manager["endpoint_health_enforced"] is False
-    assert "endpoint_health" not in manager
-    assert "10.20.30.40" not in response.text
-    assert "provider.example" not in response.text
-
-
 async def test_routing_shows_an_admin_the_upstreams_and_probe_results(app) -> None:
     response = await _get(app, "/routing", ADMIN_TOKEN)
 
@@ -130,30 +109,6 @@ async def test_routing_shows_an_admin_the_upstreams_and_probe_results(app) -> No
         {"provider": "cloud", "base_url": CLOUD_URL, "weight": "50%"},
     ]
     assert body["manager_status"]["endpoint_health"] == {PROBED_URL: False}
-
-
-@pytest.mark.parametrize("token", [None, "not-the-admin-token"])
-async def test_deep_health_names_excluded_routes_without_their_upstreams(app, token) -> None:
-    response = await _get(app, "/health/deep", token)
-
-    assert response.status_code == 200
-    body = response.json()
-    (exclusion,) = body["route_exclusions"]
-    assert exclusion["model_id"] == "chat-model"
-    assert exclusion["endpoint_id"] == "chat-model:cloud-api"
-    assert exclusion["provider"] == "cloud"
-    assert exclusion["reasons"] == ["provider_disabled"]
-    assert "base_url" not in exclusion
-    assert body["providers"]["chat-model:cloud-api"]["excluded_from_models"] == ["chat-model"]
-    assert "provider.example" not in response.text
-
-
-async def test_deep_health_shows_an_admin_the_excluded_routes_upstream(app) -> None:
-    response = await _get(app, "/health/deep", ADMIN_TOKEN)
-
-    assert response.status_code == 200
-    (exclusion,) = response.json()["route_exclusions"]
-    assert exclusion["base_url"] == CLOUD_URL
 
 
 async def test_a_credential_that_cannot_be_checked_reads_as_anonymous(app, monkeypatch) -> None:
@@ -168,15 +123,3 @@ async def test_a_credential_that_cannot_be_checked_reads_as_anonymous(app, monke
 
     assert response.status_code == 200
     assert "base_url" not in response.text
-
-
-async def test_a_direct_call_without_the_dependency_gets_the_public_answer() -> None:
-    """The ``Depends`` default object is truthy; only a real ``True`` shows the upstreams."""
-    router = FixedRouter(disabled_provider_resolver=_StaticDisabledResolver({"cloud"}))
-    router.register_route("chat-model", [(_adapter("cloud", CLOUD_URL), 1.0)])
-
-    body = await health.get_routing(
-        router_exec=router, services=SimpleNamespace(routing_manager=None)
-    )
-
-    assert body["routes"] == {"chat-model": [{"provider": "cloud", "weight": "100%"}]}

@@ -536,7 +536,9 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     connector opens each socket through *socket_factory* and never reuses one
     (``force_close``), and which follows no redirect
     (:class:`UpstreamRedirectRefused`). The shared session and its pool, which
-    serve inference, are untouched.
+    serve inference, are untouched. Each request to the Usage Insights agent
+    bridge runs in one as well (:mod:`serving.admin.usage_insights_engine`), so
+    that none rides a pooled connection.
     """
     session = aiohttp.ClientSession(
         timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
@@ -730,6 +732,7 @@ class AsyncHTTPClient:
         headers: dict[str, str] | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
         mode: str = "sse",
+        single_attempt: bool = False,
     ) -> AsyncIterator[str]:
         """Stream a POST request line-by-line.
 
@@ -755,6 +758,7 @@ class AsyncHTTPClient:
             json: JSON payload.
             headers: Optional headers.
             timeout: Optional timeout override.
+            single_attempt: Disable connection retries for a single-use engine grant.
             mode: Streaming mode - "sse" for Server-Sent Events, "ndjson" for
                   newline-delimited JSON, or "auto" to detect from Content-Type.
 
@@ -775,7 +779,7 @@ class AsyncHTTPClient:
         # pipe. A fresh-connection failure (ClientConnectorError: DNS, refused,
         # TLS) and anything else (mid-stream payload error) propagates so the
         # router can decide what to do.
-        max_attempts = 2
+        max_attempts = 1 if single_attempt else 2
         cm: Any = None
         resp: Any = None
         for attempt in range(max_attempts):

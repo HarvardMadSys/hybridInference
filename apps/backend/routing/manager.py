@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from .config import RoutingConfig, RoutingParameter, load_routing_config
 from .health import HealthMonitor
-from .strategies import FixedRatioStrategy
+from .strategies.weight import FixedRatioStrategy
 
 if TYPE_CHECKING:
     from pathlib import Path

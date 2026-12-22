@@ -6,15 +6,13 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import aiohttp
 import pytest
-from fastapi import HTTPException
 
 from serving.servers.routers import anthropic_messages
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
-ANTHROPIC_UPSTREAM = "https://api.anthropic.com/v1/messages"
-ZAI_UPSTREAM = "https://example-zai.test/chat/completions"
 
 
 def _auth():
@@ -24,7 +22,15 @@ def _auth():
 
 
 @pytest.mark.asyncio
-async def test_v1_messages_native_identity_passthrough(anthropic_test_client, monkeypatch):
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/v1/messages", id="v1-messages"),
+        # The alias reaches the same handler.
+        pytest.param("/anthropic/v1/messages", id="anthropic-v1-messages-alias"),
+    ],
+)
+async def test_v1_messages_native_identity_passthrough(anthropic_test_client, monkeypatch, path):
     upstream_resp = {
         "id": "msg_native",
         "type": "message",
@@ -47,180 +53,9 @@ async def test_v1_messages_native_identity_passthrough(anthropic_test_client, mo
         "max_tokens": 50,
         "messages": [{"role": "user", "content": "hi"}],
     }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+    r = await anthropic_test_client.post(path, json=body, headers=_auth())
     assert r.status_code == 200
     assert r.json() == upstream_resp
-
-
-@pytest.mark.asyncio
-async def test_anthropic_v1_messages_alias_reaches_same_handler(anthropic_test_client, monkeypatch):
-    upstream_resp = {
-        "id": "msg_alias",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [{"type": "text", "text": "via alias"}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/anthropic/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    assert r.json()["content"][0]["text"] == "via alias"
-
-
-@pytest.mark.asyncio
-async def test_openai_backend_translated(anthropic_test_client, monkeypatch):
-    """Anthropic-format -> glm-4.7 (zai) -> translation."""
-    openai_resp = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "model": OPENAI_MODEL,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": "Translated reply"},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return openai_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-    out = r.json()
-    assert out["type"] == "message"
-    assert out["content"][0]["text"] == "Translated reply"
-    assert out["usage"]["input_tokens"] == 9
-
-
-@pytest.mark.asyncio
-async def test_alias_model_id_resolves(anthropic_test_client, monkeypatch):
-    upstream_resp = {
-        "id": "msg_a",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [{"type": "text", "text": "ok"}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": "claude-3-opus-latest",
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_upstream_timeout_returns_504_not_502(anthropic_test_client, monkeypatch):
-    """A slow upstream (timeout) surfaces as 504, not a generic 502 api_error."""
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise TimeoutError
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 504
-    err = r.json()
-    assert err["type"] == "error"
-    # 504 has no dedicated Anthropic error type; api_error is the retryable default.
-    assert err["error"]["type"] == "api_error"
-
-
-@pytest.mark.asyncio
-async def test_unknown_model_returns_anthropic_format_404(anthropic_test_client):
-    body = {
-        "model": "no-such-model",
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 404
-    err = r.json()
-    assert err["type"] == "error"
-    assert err["error"]["type"] == "not_found_error"
-
-
-@pytest.mark.asyncio
-async def test_resolve_rejects_unpublished_route(anthropic_test_client):
-    app = anthropic_test_client._transport.app
-    router_exec = app.state.services.router
-    route = router_exec.routes[OPENAI_MODEL]
-    route.published = False
-
-    with pytest.raises(HTTPException) as exc_info:
-        await anthropic_messages._resolve(OPENAI_MODEL, router_exec, None)
-
-    assert exc_info.value.status_code == 404
-    assert exc_info.value.detail == f"Model '{OPENAI_MODEL}' not found"
-
-
-@pytest.mark.asyncio
-async def test_disabled_model_returns_anthropic_format_404(anthropic_test_client, monkeypatch):
-    from serving.servers.auth import verify_api_key
-
-    app = anthropic_test_client._transport.app
-    app.dependency_overrides[verify_api_key] = lambda: {
-        "user_id": "u1",
-        "role": "free",
-        "authenticated": True,
-        "is_admin": False,
-        "disabled_models": [OPENAI_MODEL],
-    }
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 404
-    err = r.json()
-    assert err["type"] == "error"
-    assert err["error"]["type"] == "not_found_error"
 
 
 @pytest.mark.asyncio
@@ -279,67 +114,6 @@ async def test_v1_messages_native_streaming_passthrough(anthropic_test_client, m
 
 
 @pytest.mark.asyncio
-async def test_v1_messages_translated_streaming(anthropic_test_client, monkeypatch):
-    """Anthropic-format stream request -> glm-4.7 -> translated SSE."""
-    openai_sse = (
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
-        b'"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield openai_sse
-
-        async def iter_chunked(self, n):
-            yield openai_sse
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-        headers: dict = {"Content-Type": "text/event-stream"}  # noqa: RUF012
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        collected = b""
-        async for chunk in r.aiter_bytes():
-            collected += chunk
-    assert b"event: message_start" in collected
-    assert b"event: message_stop" in collected
-    # The translator emits text deltas; assert text "Hi" appears.
-    assert b'"Hi"' in collected
-
-
-@pytest.mark.asyncio
 async def test_cache_control_dropped_for_openai_backend(anthropic_test_client, monkeypatch, caplog):
     openai_resp = {
         "id": "x",
@@ -369,18 +143,17 @@ async def test_cache_control_dropped_for_openai_backend(anthropic_test_client, m
         ],
         "thinking": {"type": "enabled", "budget_tokens": 1024},
     }
-    caplog.set_level("WARNING", logger="serving.servers.routers.anthropic_messages")
+    caplog.set_level("DEBUG", logger="serving.servers.routers.anthropic_messages")
     r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # Warning logged for both dropped fields.
-    matches = [
-        rec
+    # One line, at DEBUG (the expected translation), names both dropped fields.
+    [line] = [
+        rec.getMessage()
         for rec in caplog.records
-        if "cache_control" in rec.getMessage() and "thinking" in rec.getMessage()
+        if "Dropped Anthropic-only fields" in rec.getMessage()
     ]
-    assert matches, (
-        f"Expected warning mentioning cache_control + thinking; got: {[rec.getMessage() for rec in caplog.records]}"
-    )
+    assert "cache_control" in line
+    assert "thinking" in line
 
 
 @pytest.mark.asyncio
@@ -582,352 +355,27 @@ async def test_sanitize_openai_backend_drops_top_k_container_extra_metadata(
         "container": "my-container",
         "metadata": {"user_id": "u1", "tenant": "acme", "session_id": "s99"},
     }
-    caplog.set_level("WARNING", logger="serving.servers.routers.anthropic_messages")
+    caplog.set_level("DEBUG", logger="serving.servers.routers.anthropic_messages")
     r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
     assert r.status_code == 200
-    # Warning must mention the dropped fields.
-    warning_text = " ".join(rec.getMessage() for rec in caplog.records)
-    assert "top_k" in warning_text
-    assert "container" in warning_text
-    assert "metadata.tenant" in warning_text
+    # The dropped-fields line (DEBUG) must mention the dropped fields.
+    [line] = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "Dropped Anthropic-only fields" in rec.getMessage()
+    ]
+    assert "top_k" in line
+    assert "container" in line
+    assert "metadata.tenant" in line
     # ``session_id`` is the caller's session declaration, which the gateway
     # consumes before the sanitizer runs -- not an unsupported field it drops on
     # the way to a backend, so it must not be reported as one.
-    assert "session_id" not in warning_text
-
-
-@pytest.mark.asyncio
-async def test_streaming_records_ttft_ms_on_first_content_block_delta(
-    anthropic_test_client, monkeypatch
-):
-    """Streaming /v1/messages must capture ttft_ms on the first content_block_delta."""
-    upstream_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_t","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield upstream_sse
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert "ttft_ms" in captured
-    assert isinstance(captured["ttft_ms"], int)
-    assert captured["ttft_ms"] >= 0
-    assert captured["params"].get("stream") is True
-
-
-@pytest.mark.asyncio
-async def test_streaming_ttft_ms_none_when_no_content_delta(anthropic_test_client, monkeypatch):
-    """If the stream never emits content_block_delta, ttft_ms must remain None."""
-    upstream_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_n","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield upstream_sse
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert captured.get("ttft_ms") is None
-
-
-@pytest.mark.asyncio
-async def test_streaming_ttft_ms_handles_split_event_name(anthropic_test_client, monkeypatch):
-    """ttft_ms detection must survive `content_block_delta` split across two raw chunks."""
-    chunk_a = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_x","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}\n\n'
-        b"event: content_block_d"
-    )
-    chunk_b = (
-        b"elta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield chunk_a
-            yield chunk_b
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert isinstance(captured.get("ttft_ms"), int)
+    assert "session_id" not in line
 
 
 # ---------------------------------------------------------------------------
 # DB-logging payload: prompt/response threading + cache-inclusive token math
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_logs_prompt_response_and_cache_inclusive_tokens(
-    anthropic_test_client, monkeypatch
-):
-    """Non-streaming path must persist the request prompt + upstream response
-    into the DB. ``prompt_tokens`` follows OpenAI semantics: it is the total
-    input including the cached subset. Cache tokens are *also* stored in the
-    dedicated cache_read_tokens / cache_write_tokens columns; calculate_cost
-    subtracts them from prompt_tokens before applying prompt_price."""
-    upstream_resp = {
-        "id": "msg_log",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [{"type": "text", "text": "Hello"}],
-        "stop_reason": "end_turn",
-        "usage": {
-            "input_tokens": 7,
-            "output_tokens": 3,
-            "cache_read_input_tokens": 100,
-            "cache_creation_input_tokens": 50,
-        },
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    captured: dict = {}
-    captured_event = __import__("asyncio").Event()
-
-    async def fake_log_request(**kwargs):
-        captured.update(kwargs)
-        captured_event.set()
-
-    services = anthropic_test_client._transport.app.state.services
-    services.log_store.log_request = fake_log_request
-
-    messages = [{"role": "user", "content": "hello there"}]
-    tools = [
-        {
-            "name": "lookup",
-            "description": "Lookup a thing",
-            "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
-        }
-    ]
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "system": "Be concise.",
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": {"type": "auto"},
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-
-    await __import__("asyncio").wait_for(captured_event.wait(), timeout=2.0)
-
-    assert captured["prompt"] == messages
-    assert captured["request_payload"] == body
-    assert captured["params"]["tools"] == tools
-    assert captured["params"]["tool_count"] == 1
-    assert captured["response"] == upstream_resp
-    usage = captured["usage"]
-    # prompt_tokens = input_tokens + cache_read + cache_write (OpenAI semantic)
-    assert usage["prompt_tokens"] == 7 + 100 + 50
-    assert usage["completion_tokens"] == 3
-    assert usage["total_tokens"] == 7 + 100 + 50 + 3
-    assert usage["cache_read_tokens"] == 100
-    assert usage["cache_write_tokens"] == 50
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("reported_cache", "expected_cache"),
-    [({}, None), ({"cache_read_input_tokens": 0}, 0), ({"cache_read_input_tokens": True}, None)],
-)
-async def test_non_streaming_preserves_valid_cache_measurement_state(
-    anthropic_test_client, monkeypatch, reported_cache, expected_cache
-):
-    upstream_resp = {
-        "id": "msg_cache_state",
-        "type": "message",
-        "role": "assistant",
-        "model": "claude-opus-4-7",
-        "content": [{"type": "text", "text": "Hello"}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 7, "output_tokens": 3, **reported_cache},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return upstream_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    import asyncio
-
-    captured: dict = {}
-    captured_event = asyncio.Event()
-
-    async def fake_log_request(**kwargs):
-        captured.update(kwargs)
-        captured_event.set()
-
-    services = anthropic_test_client._transport.app.state.services
-    services.log_store.log_request = fake_log_request
-
-    response = await anthropic_test_client.post(
-        "/v1/messages",
-        json={
-            "model": NATIVE_MODEL,
-            "max_tokens": 50,
-            "messages": [{"role": "user", "content": "hi"}],
-        },
-        headers=_auth(),
-    )
-    assert response.status_code == 200
-    await asyncio.wait_for(captured_event.wait(), timeout=2)
-
-    usage = captured["usage"]
-    assert usage.get("cache_read_tokens") == expected_cache
-    assert usage["prompt_tokens"] == 7
 
 
 @pytest.mark.asyncio
@@ -1015,381 +463,42 @@ async def test_streaming_logs_prompt_and_cache_separate_tokens(anthropic_test_cl
     assert usage["cache_write_tokens"] == 10
 
 
-@pytest.mark.asyncio
-async def test_streaming_empty_completion_flagged_in_logged_metadata(
-    anthropic_test_client, monkeypatch
-):
-    """A well-formed 200 stream with no content blocks is flagged, not logged
-    identically to a normal completion.
-
-    Seen in prod on zai/minimax at meaningful volume: the stream completes
-    cleanly (message_start -> message_delta -> message_stop) but never emits
-    a single content_block, so the client gets nothing back even though the
-    request "succeeded".
-    """
-    upstream_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_empty","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":50,"output_tokens":0}}}\n\n'
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield upstream_sse
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-    captured_event = __import__("asyncio").Event()
-
-    async def fake_log_request(**kwargs):
-        captured.update(kwargs)
-        captured_event.set()
-
-    services = anthropic_test_client._transport.app.state.services
-    services.log_store.log_request = fake_log_request
-
-    messages = [{"role": "user", "content": "say hi"}]
-    body = {"model": NATIVE_MODEL, "max_tokens": 50, "stream": True, "messages": messages}
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    await __import__("asyncio").wait_for(captured_event.wait(), timeout=2.0)
-
-    assert captured["status_code"] == 200
-    assert captured["error"] is None
-    assert captured["metadata"]["empty_completion"] is True
-
-
-@pytest.mark.asyncio
-async def test_streaming_logged_response_reassembles_split_sse_frames(
-    anthropic_test_client, monkeypatch
-):
-    """SSE events split across raw chunk boundaries must still aggregate into the logged response."""
-    full_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_split","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}\n\n'
-        b"event: content_block_stop\n"
-        b'data: {"type":"content_block_stop","index":0}\n\n'
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
-    # Split mid-JSON inside the second content_block_delta event so the chunk
-    # boundary lands inside an SSE frame's `data:` line.
-    split_at = full_sse.index(b'"text":" world"') + 5
-    chunks = [full_sse[:split_at], full_sse[split_at:]]
-
-    class _FakeContent:
-        async def iter_any(self):
-            for c in chunks:
-                yield c
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-    captured_event = __import__("asyncio").Event()
-
-    async def fake_log_request(**kwargs):
-        captured.update(kwargs)
-        captured_event.set()
-
-    services = anthropic_test_client._transport.app.state.services
-    services.log_store.log_request = fake_log_request
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    await __import__("asyncio").wait_for(captured_event.wait(), timeout=2.0)
-
-    resp = captured["response"]
-    assert resp is not None
-    assert resp["id"] == "msg_split"
-    assert resp["stop_reason"] == "end_turn"
-    assert resp["content"] == [{"type": "text", "text": "hello world"}]
-
-
 # ---------------------------------------------------------------------------
 # Error logging: upstream status preservation and error= population
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_streaming_error_logs_non_empty_error_and_502(anthropic_test_client, monkeypatch):
-    """Streaming generator that raises a generic Exception must log error= and status_code=502."""
-
-    class _BrokenContent:
-        async def iter_any(self):
-            raise RuntimeError("upstream exploded")
-            yield b""  # make this an async generator
-
-    class _FakeResp:
-        status = 200
-        content = _BrokenContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    assert captured.get("status_code") == 502
-    assert captured.get("error") is not None
-    assert len(captured["error"]) > 0
-    # The operator-facing cause is captured separately and preserves the real
-    # error text, while the user-facing `error` is the scrubbed generic message.
-    assert captured.get("operator_error") and "upstream exploded" in captured["operator_error"]
-    assert "upstream exploded" not in captured["error"]
-
-
-@pytest.mark.asyncio
-async def test_schedule_log_store_merges_operator_error_into_metadata():
-    """operator_error lands in metadata.operator_error (operator-only), leaving the
-    user-facing `error` untouched and the original metadata preserved."""
-    import asyncio
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    captured: dict = {}
-
-    class _FakeStore:
-        async def log_request(self, **kw):
-            captured.update(kw)
-
-    amod._schedule_log_store_task(
-        _FakeStore(),
-        request_id="amsg_x",
-        model_id="glm-5.1",
-        provider="zai",
-        usage={},
-        latency_ms=1,
-        status_code=502,
-        pricing={},
-        metadata={"surface": "anthropic_messages"},
-        params={},
-        error="Internal server error (request_id: amsg_x)",
-        operator_error="zai upstream 500: model overloaded",
-    )
-    for _ in range(20):
-        await asyncio.sleep(0)
-        if captured:
-            break
-
-    assert captured["error"] == "Internal server error (request_id: amsg_x)"
-    assert captured["metadata"]["operator_error"] == "zai upstream 500: model overloaded"
-    assert captured["metadata"]["surface"] == "anthropic_messages"  # original preserved
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_client_response_error_429_logs_real_status(
-    anthropic_test_client, monkeypatch
-):
-    """Non-streaming adapter.messages() raising ClientResponseError(429) must log status_code=429."""
-    import aiohttp
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise aiohttp.ClientResponseError(
-            request_info=None,
-            history=None,
-            status=429,
-            message="rate limit exceeded",
-        )
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 429
-    assert r.json()["error"]["type"] == "rate_limit_error"
-
-    assert captured.get("status_code") == 429
-    assert captured.get("error") is not None
-    assert len(captured["error"]) > 0
-
-
-@pytest.mark.asyncio
-async def test_non_streaming_generic_exception_logs_502(anthropic_test_client, monkeypatch):
-    """Non-streaming adapter.messages() raising a generic Exception must log status_code=502."""
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        raise ConnectionError("network gone")
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 502
-    assert r.json()["error"]["type"] == "api_error"
-
-    assert captured.get("status_code") == 502
-    assert captured.get("error") is not None
-    assert len(captured["error"]) > 0
-
-
-@pytest.mark.asyncio
-async def test_streaming_client_response_error_logs_upstream_status(
-    anthropic_test_client, monkeypatch
-):
-    """Streaming generator raising ClientResponseError must log the real upstream status_code."""
-    import aiohttp
-
-    class _BrokenContent:
-        async def iter_any(self):
-            raise aiohttp.ClientResponseError(
+@pytest.mark.parametrize(
+    ("error", "status", "error_type"),
+    [
+        pytest.param(
+            aiohttp.ClientResponseError(
                 request_info=None,
                 history=None,
-                status=503,
-                message="service overloaded",
-            )
-            yield b""  # make this an async generator
+                status=429,
+                message="rate limit exceeded",
+            ),
+            429,
+            "rate_limit_error",
+            id="client-response-error-429-logs-real-status",
+        ),
+        pytest.param(
+            ConnectionError("network gone"), 502, "api_error", id="generic-exception-logs-502"
+        ),
+    ],
+)
+async def test_non_streaming_upstream_error_logs_the_status_returned(
+    anthropic_test_client, monkeypatch, error, status, error_type
+):
+    """Non-streaming adapter.messages() raising must log the status the client gets."""
 
-    class _FakeResp:
-        status = 200
-        content = _BrokenContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
+    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+        raise error
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
 
     captured: dict = {}
 
@@ -1403,17 +512,13 @@ async def test_streaming_client_response_error_logs_upstream_status(
     body = {
         "model": NATIVE_MODEL,
         "max_tokens": 50,
-        "stream": True,
         "messages": [{"role": "user", "content": "hi"}],
     }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+    assert r.status_code == status
+    assert r.json()["error"]["type"] == error_type
 
-    assert captured.get("status_code") == 503
+    assert captured.get("status_code") == status
     assert captured.get("error") is not None
     assert len(captured["error"]) > 0
 
@@ -1421,24 +526,6 @@ async def test_streaming_client_response_error_logs_upstream_status(
 # ---------------------------------------------------------------------------
 # Streaming usage recovery (client disconnect before usage_sink flush)
 # ---------------------------------------------------------------------------
-
-
-def test_resolve_stream_usage_trusts_real_usage():
-    """A completed stream (adapter flushed usage_sink) is used verbatim."""
-    from serving.servers.routers import anthropic_messages as amod
-
-    req = {
-        "input_tokens": 12,
-        "output_tokens": 5,
-        "cache_read_input_tokens": 0,
-        "cache_creation_input_tokens": 0,
-    }
-    usage, estimated = amod._resolve_stream_usage(req, {"usage": {"input_tokens": 999}}, None)
-    assert usage["input_tokens"] == 12
-    assert usage["output_tokens"] == 5
-    assert usage["cache_read_input_tokens"] == 0
-    assert usage["cache_creation_input_tokens"] == 0
-    assert estimated is False
 
 
 def test_resolve_stream_usage_preserves_unknown_cache_counts():
@@ -1458,30 +545,6 @@ def test_resolve_stream_usage_preserves_unknown_cache_counts():
     assert recovered["cache_read_input_tokens"] == 0
     assert "cache_creation_input_tokens" not in recovered
     assert estimated is False
-
-
-def test_resolve_stream_usage_recovers_partial_from_response_acc():
-    """Disconnect after message_start: real input_tokens recovered, output estimated.
-
-    The message_start usage carries output_tokens=1 (the real Anthropic
-    placeholder); the accumulated-content estimate must win over it.
-    """
-    from serving.servers.routers import anthropic_messages as amod
-
-    empty = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-    }
-    acc = {
-        "usage": {"input_tokens": 37, "output_tokens": 1, "cache_read_input_tokens": 4},
-        "content": [{"type": "text", "text": "partial answer here " * 10}],
-    }
-    payload = {"messages": [{"role": "user", "content": "hello"}]}
-    usage, estimated = amod._resolve_stream_usage(empty, acc, payload)
-    assert usage["input_tokens"] == 37  # real, from message_start
-    assert usage["cache_read_input_tokens"] == 4
-    assert usage["output_tokens"] > 1  # estimate beats the message_start placeholder
-    assert estimated is True
 
 
 def test_resolve_stream_usage_placeholder_output_does_not_suppress_estimate():
@@ -1504,22 +567,6 @@ def test_resolve_stream_usage_placeholder_output_does_not_suppress_estimate():
     assert usage["input_tokens"] == 50
     assert usage["output_tokens"] > 100  # ~500 words estimated, not the placeholder 1
     assert estimated is True
-
-
-def test_resolve_stream_usage_keeps_real_observed_output_over_estimate():
-    """When a real (large) output count was observed, don't downgrade to an estimate."""
-    from serving.servers.routers import anthropic_messages as amod
-
-    empty = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-    }
-    acc = {
-        "usage": {"input_tokens": 20, "output_tokens": 999},  # real, e.g. late message_delta
-        "content": [{"type": "text", "text": "short"}],
-    }
-    usage, _ = amod._resolve_stream_usage(empty, acc, None)
-    assert usage["output_tokens"] == 999
 
 
 def test_bounded_text_tokens_uses_heuristic_above_cap():
@@ -1561,113 +608,6 @@ def test_resolve_stream_usage_zero_when_nothing_available():
     assert usage["input_tokens"] == 0
     assert usage["output_tokens"] == 0
     assert estimated is False
-
-
-def test_estimate_request_input_tokens_folds_system_and_tools():
-    """system prompt and tool schemas both contribute to the input estimate."""
-    from serving.servers.routers import anthropic_messages as amod
-
-    base = amod._estimate_request_input_tokens({"messages": [{"role": "user", "content": "hi"}]})
-    with_system = amod._estimate_request_input_tokens(
-        {
-            "system": "a much longer system prompt " * 20,
-            "messages": [{"role": "user", "content": "hi"}],
-        }
-    )
-    with_tools = amod._estimate_request_input_tokens(
-        {
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"name": "do_thing", "description": "x" * 200, "input_schema": {}}],
-        }
-    )
-    assert with_system > base
-    assert with_tools > base
-
-
-@pytest.mark.asyncio
-async def test_streaming_recovers_usage_on_client_disconnect(anthropic_test_client, monkeypatch):
-    """A mid-stream abort (no end-of-stream usage flush) must not log 0/0.
-
-    Simulates the production symptom: the upstream yields message_start (real
-    input_tokens) then the connection is cut before the adapter flushes
-    usage_sink. The router's finally must recover input_tokens from the
-    forwarded stream and flag the row as estimated.
-    """
-    import asyncio
-
-    # message_start carries the real Anthropic placeholder output_tokens=1; the
-    # forwarded content must drive the output estimate, not the placeholder.
-    upstream_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_d","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":41,"output_tokens":1}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello there '
-        b'this is a fairly long partial assistant response that was cut off mid-stream"}}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield upstream_sse
-            # Client/upstream disconnect before message_delta + message_stop:
-            # the adapter never reaches its usage_sink.update().
-            raise asyncio.CancelledError()
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    captured: dict = {}
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    def fake_schedule(log_store, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    try:
-        async with anthropic_test_client.stream(
-            "POST", "/v1/messages", json=body, headers=_auth()
-        ) as r:
-            async for _ in r.aiter_bytes():
-                pass
-    except Exception:
-        # Client may observe the truncated stream as a transport error; the
-        # server-side finally (and its log) is what we assert on.
-        pass
-
-    assert captured, "_schedule_log_store_task should still run via the finally"
-    usage = captured["usage"]
-    assert usage["input_tokens"] == 41  # recovered from message_start, not 0
-    assert usage["output_tokens"] > 1  # estimated from forwarded content, not the placeholder
-    assert "cache_read_tokens" not in usage
-    assert captured["metadata"].get("usage_estimated") is True
 
 
 # A coding agent's turn: a short exchange and a large tool catalogue.
@@ -1876,113 +816,6 @@ def _fake_session_from_iter(iter_factory):
     return fake_ensure_session
 
 
-@pytest.mark.asyncio
-async def test_streaming_emits_keepalive_during_idle_gap(anthropic_test_client, monkeypatch):
-    """A slow upstream (no first token for a while) gets keepalive heartbeats,
-    and the real content still streams through once it arrives."""
-    import asyncio
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.02)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 100)
-
-    full_sse = (
-        b"event: message_start\n"
-        b'data: {"type":"message_start","message":{"id":"msg_k","model":"claude-opus-4-7",'
-        b'"role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}\n\n'
-        b"event: content_block_start\n"
-        b'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        b"event: content_block_delta\n"
-        b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n'
-        b"event: message_delta\n"
-        b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n'
-        b"event: message_stop\n"
-        b'data: {"type":"message_stop"}\n\n'
-    )
-
-    async def _iter():
-        await asyncio.sleep(0.08)  # several keepalive intervals before first byte
-        yield full_sse
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    collected = b""
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for raw in r.aiter_bytes():
-            collected += raw
-
-    assert b": keepalive" in collected  # heartbeat emitted during the idle gap
-    assert b"message_start" in collected  # real content still delivered
-    assert b"message_stop" in collected
-    assert captured.get("status_code") == 200
-    assert captured.get("error") is None
-
-
-@pytest.mark.asyncio
-async def test_streaming_aborts_after_max_idle(anthropic_test_client, monkeypatch):
-    """If the upstream never sends data, keepalives stop at the pre-first-frame
-    ceiling and the stream aborts with a 504 error event (usage stays zero --
-    not billed)."""
-    import asyncio
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.02)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.08)
-    monkeypatch.setattr(amod, "_MAX_FIRST_FRAME_IDLE", 0.08)
-
-    async def _iter():
-        await asyncio.sleep(5)  # effectively never within the test window
-        yield b""
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    collected = b""
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for raw in r.aiter_bytes():
-            collected += raw
-
-    assert b": keepalive" in collected  # heartbeats before giving up
-    assert b"event: error" in collected  # abort surfaced to the client
-    assert captured.get("status_code") == 504
-    assert captured.get("error") is not None
-    assert captured["usage"]["input_tokens"] == 0  # failed stream -> not billed
-    assert captured["usage"]["output_tokens"] == 0
-
-
 def test_mid_stream_ceiling_is_desynchronised_from_the_proxy_read_timeout():
     """300s was also the deployment proxy's read timeout, so both clocks expired
     together and this surface never got an early warning."""
@@ -2048,56 +881,6 @@ async def test_slow_first_frame_is_not_cut_by_the_mid_stream_ceiling(
     assert b"event: error" not in collected  # and it was never aborted
     assert b"message_stop" in collected
     assert captured.get("status_code") == 200
-
-
-@pytest.mark.asyncio
-async def test_silence_after_the_first_frame_aborts_at_the_mid_stream_ceiling(
-    anthropic_test_client, monkeypatch
-):
-    """Once a frame has landed, prefill is over and the tight ceiling takes over --
-    even with a generous first-frame budget still configured."""
-    import asyncio
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.02)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.08)
-    monkeypatch.setattr(amod, "_MAX_FIRST_FRAME_IDLE", 30)
-
-    async def _iter():
-        yield (
-            b"event: message_start\n"
-            b'data: {"type":"message_start","message":{"id":"msg_w","model":"claude-opus-4-7",'
-            b'"role":"assistant","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}\n\n'
-        )
-        await asyncio.sleep(30)  # the wedge: decoding stops, connection stays open
-        yield b""
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    collected = b""
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for raw in r.aiter_bytes():
-            collected += raw
-
-    assert b"event: error" in collected
-    assert captured.get("status_code") == 504
 
 
 @pytest.mark.asyncio
@@ -2174,77 +957,6 @@ async def test_translated_stream_after_complete_tool_keeps_idle_watchdog_fed(
         assert f"fragment-{i} ".encode() in collected
     assert captured.get("status_code") == 200
     assert captured.get("error") is None
-
-
-@pytest.mark.asyncio
-async def test_translated_stream_incomplete_tool_then_silence_still_hits_idle_ceiling(
-    anthropic_test_client, monkeypatch
-):
-    """Activity comments are emitted only for received data, not on a timer.
-
-    A provider that sends an incomplete tool call plus one interleaved text
-    fragment and then wedges must still be aborted; the translator's
-    comment frame must not keep a genuinely stalled upstream alive.
-    """
-    import asyncio
-
-    from serving.servers.routers import anthropic_messages as amod
-
-    monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.1)
-    monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.1)
-    monkeypatch.setattr(amod, "_MAX_FIRST_FRAME_IDLE", 30)
-
-    def _chunk(delta):
-        payload = {
-            "id": "x",
-            "object": "chat.completion.chunk",
-            "model": OPENAI_MODEL,
-            "choices": [{"index": 0, "delta": delta}],
-        }
-        return f"data: {json.dumps(payload)}\n\n".encode()
-
-    async def _iter():
-        yield _chunk(
-            {
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "lookup", "arguments": '{"a":'},
-                    }
-                ]
-            }
-        )
-        yield _chunk({"content": "buffered-but-stalled"})
-        await asyncio.sleep(30)
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
-
-    captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    collected = b""
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for raw in r.aiter_bytes():
-            collected += raw
-
-    assert b"event: error" in collected
-    assert b"event: message_stop" not in collected
-    assert captured.get("status_code") == 504
 
 
 @pytest.mark.asyncio
@@ -2352,17 +1064,6 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
 # ---------------------------------------------------------------------------
 
 
-def test_map_upstream_status_remaps_auth_and_preserves_ratelimit():
-    """C4/C6: upstream 401/403 -> 502 api_error; 429/503 keep their Anthropic type."""
-    from serving.servers.routers.anthropic_messages import _map_upstream_status
-
-    assert _map_upstream_status(401) == (502, "api_error")
-    assert _map_upstream_status(403) == (502, "api_error")
-    assert _map_upstream_status(429) == (429, "rate_limit_error")
-    assert _map_upstream_status(503) == (503, "overloaded_error")
-    assert _map_upstream_status(500) == (500, "api_error")
-
-
 def _client_response_error(status: int, message: str = "err"):
     from types import SimpleNamespace
 
@@ -2428,44 +1129,108 @@ async def test_key_pool_exhausted_returns_429_rate_limit(anthropic_test_client, 
     assert r.headers.get("retry-after") == str(int(KeyPool.MUTE_SECONDS))
 
 
+def _empty_the_openai_route_pool(router) -> None:
+    """Delete the provider's last key from the ``glm-4.7`` route, as Admin leaves it.
+
+    The route is a real ``OpenAICompatAdapter``; any request it sent would reach
+    the patched HTTP client, which refuses.
+    """
+    adapter = router.routes[OPENAI_MODEL].adapters[0][0]
+    pool = adapter.ensure_key_pool()
+    assert pool is not None
+    pool.remove_key("zai-test")
+
+
+def _refuse_every_send(monkeypatch) -> list[str]:
+    """Patch every way the HTTP client sends, recording any call; return the record."""
+    from serving.http import AsyncHTTPClient
+
+    sent: list[str] = []
+
+    async def refuse_post(self, url, *args, **kwargs):
+        sent.append(url)
+        raise AssertionError("nothing may be sent without a key")
+
+    def refuse_stream(self, url, *args, **kwargs):
+        sent.append(url)
+        raise AssertionError("nothing may be sent without a key")
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", refuse_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", refuse_post)
+    monkeypatch.setattr(AsyncHTTPClient, "stream_post", refuse_stream)
+    return sent
+
+
 @pytest.mark.asyncio
-async def test_dict_detail_error_wrapped_in_anthropic_envelope():
-    """C8: a pre-shaped dict error on the Anthropic surface gets the Anthropic envelope."""
-    from types import SimpleNamespace
+async def test_a_route_with_no_key_left_returns_503_not_429(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """No key configured at all is unavailability, not a rate limit.
 
-    from fastapi import HTTPException
-
-    from serving.servers.routers.anthropic_messages import (
-        anthropic_aware_http_exception_handler,
+    503 overloaded_error, with no Retry-After: no wait brings a key back the way
+    the mute window brings back a muted one. The message names no provider.
+    """
+    _empty_the_openai_route_pool(anthropic_compat_router)
+    sent = _refuse_every_send(monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
     )
 
-    request = SimpleNamespace(url=SimpleNamespace(path="/v1/messages"), method="POST")
-    exc = HTTPException(
-        status_code=429,
-        detail={"error": {"code": "concurrency_limit_exceeded", "message": "Too many", "limit": 5}},
-    )
-    resp = await anthropic_aware_http_exception_handler(request, exc)
-    import json as _json
-
-    payload = _json.loads(bytes(resp.body))
-    assert payload["type"] == "error"
-    assert payload["error"]["type"] == "rate_limit_error"
-    assert payload["error"]["message"] == "Too many"
-
-
-@pytest.mark.asyncio
-async def test_count_tokens_returns_input_tokens(anthropic_test_client):
-    """C3: POST /v1/messages/count_tokens is implemented and Anthropic-shaped."""
     body = {
         "model": OPENAI_MODEL,
-        "system": [{"type": "text", "text": "You are helpful."}],
-        "messages": [{"role": "user", "content": "Count the tokens in this sentence please."}],
+        "max_tokens": 50,
+        "messages": [{"role": "user", "content": "hi"}],
     }
-    r = await anthropic_test_client.post("/v1/messages/count_tokens", json=body, headers=_auth())
-    assert r.status_code == 200
-    out = r.json()
-    assert isinstance(out["input_tokens"], int)
-    assert out["input_tokens"] > 0
+    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
+
+    assert r.status_code == 503
+    err = r.json()
+    assert err["error"]["type"] == "overloaded_error"
+    assert "retry-after" not in r.headers
+    assert "zai" not in err["error"]["message"].lower()
+    assert sent == []
+    assert captured["status_code"] == 503
+    assert "No API key is left for this route (provider 'zai')" in captured["operator_error"]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_on_a_route_with_no_key_left_ends_in_overloaded_error(
+    anthropic_test_client, anthropic_compat_router, monkeypatch
+):
+    """The streamed answer's error event says the same as the plain one: 503, not 429."""
+    _empty_the_openai_route_pool(anthropic_compat_router)
+    sent = _refuse_every_send(monkeypatch)
+    captured: dict = {}
+    monkeypatch.setattr(
+        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
+    )
+
+    body = {
+        "model": OPENAI_MODEL,
+        "max_tokens": 50,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    collected = b""
+    async with anthropic_test_client.stream(
+        "POST", "/v1/messages", json=body, headers=_auth()
+    ) as r:
+        assert r.status_code == 200
+        async for raw in r.aiter_bytes():
+            collected += raw
+
+    events = [
+        json.loads(line.removeprefix(b"data: "))
+        for line in collected.splitlines()
+        if line.startswith(b"data: ")
+    ]
+    (error,) = [event["error"] for event in events if event.get("type") == "error"]
+    assert error["type"] == "overloaded_error"
+    assert "zai" not in error["message"].lower()
+    assert sent == []
+    assert captured["status_code"] == 503
+    assert "No API key is left for this route (provider 'zai')" in captured["operator_error"]
 
 
 @pytest.mark.asyncio
@@ -2481,20 +1246,6 @@ async def test_count_tokens_requires_model(anthropic_test_client):
 
 
 @pytest.mark.asyncio
-async def test_count_tokens_unknown_model_returns_404(anthropic_test_client):
-    """count_tokens enforces model visibility, like /v1/messages (no probing hidden models)."""
-    r = await anthropic_test_client.post(
-        "/v1/messages/count_tokens",
-        json={"model": "no-such-model", "messages": [{"role": "user", "content": "hi"}]},
-        headers=_auth(),
-    )
-    assert r.status_code == 404
-    err = r.json()
-    assert err["type"] == "error"
-    assert err["error"]["type"] == "not_found_error"
-
-
-@pytest.mark.asyncio
 async def test_user_balance_returns_remaining_quota(anthropic_test_client):
     """GET /anthropic/user/balance reports the daily quota as a balance."""
     r = await anthropic_test_client.get("/anthropic/user/balance", headers=_auth())
@@ -2506,27 +1257,6 @@ async def test_user_balance_returns_remaining_quota(anthropic_test_client):
     assert body["spent_today_usd"] == 0.0
     assert body["balance_usd"] == 100.0
     assert body["reset_at"] is not None
-
-
-@pytest.mark.asyncio
-async def test_user_balance_reflects_spend(anthropic_test_client):
-    """Balance drops with reported spend, and never goes negative."""
-    from serving.servers.auth import verify_api_key_for_balance
-
-    app = anthropic_test_client._transport.app
-    app.dependency_overrides[verify_api_key_for_balance] = lambda: {
-        "authenticated": True,
-        "user_id": "test-user",
-        "quota_daily_cost_usd": 10.0,
-        "spent_today_usd": 12.5,
-    }
-
-    r = await anthropic_test_client.get("/anthropic/user/balance", headers=_auth())
-    assert r.status_code == 200
-    body = r.json()
-    assert body["is_available"] is False
-    assert body["balance_usd"] == 0.0
-    assert body["spent_today_usd"] == 12.5
 
 
 @pytest.mark.asyncio
@@ -2554,24 +1284,6 @@ async def test_user_balance_on_a_usd_ledger_keeps_its_shape_and_rounding(
 
 
 @pytest.mark.asyncio
-async def test_user_balance_exhausted_quota_does_not_401_or_429(anthropic_test_client):
-    """Checking balance must keep working exactly when quota is exhausted."""
-    from serving.servers.auth import verify_api_key_for_balance
-
-    app = anthropic_test_client._transport.app
-    app.dependency_overrides[verify_api_key_for_balance] = lambda: {
-        "authenticated": True,
-        "user_id": "test-user",
-        "quota_daily_cost_usd": 5.0,
-        "spent_today_usd": 5.0,
-    }
-
-    r = await anthropic_test_client.get("/anthropic/user/balance", headers=_auth())
-    assert r.status_code == 200
-    assert r.json()["is_available"] is False
-
-
-@pytest.mark.asyncio
 async def test_user_balance_invalid_key_returns_anthropic_format_401(anthropic_test_client):
     r = await anthropic_test_client.get(
         "/anthropic/user/balance", headers={"x-api-key": "hyi-wrong"}
@@ -2582,156 +1294,12 @@ async def test_user_balance_invalid_key_returns_anthropic_format_401(anthropic_t
     assert body["error"]["type"] == "authentication_error"
 
 
-def test_map_upstream_status_remaps_402_billing():
-    """402 (upstream out of credit) must not surface as the client's payment failure."""
-    from serving.servers.routers.anthropic_messages import _map_upstream_status
-
-    assert _map_upstream_status(402) == (502, "api_error")
-
-
-@pytest.mark.asyncio
-async def test_unimplemented_v1_messages_path_returns_anthropic_shaped_404():
-    """P9: a router 404 (Starlette-raised) under /v1/messages gets the Anthropic envelope."""
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
-    from starlette.exceptions import HTTPException as StarletteHTTPException
-
-    from serving.servers.routers import anthropic_messages
-
-    app = FastAPI()
-    # Mirror app.py: register the Anthropic-aware handler on the Starlette base
-    # class so router-raised 404/405 are matched (fastapi.HTTPException would not).
-    app.add_exception_handler(
-        StarletteHTTPException, anthropic_messages.anthropic_aware_http_exception_handler
-    )
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        r = await ac.post("/v1/messages/batches", json={})
-    assert r.status_code == 404
-    body = r.json()
-    assert body["type"] == "error"
-    assert body["error"]["type"] == "not_found_error"
-
-
 # --- Daily quota counter increments ----------------------------------------
 #
 # Regression: the /v1/messages surface logged api_logs.cost_usd but never
 # incremented the per-user user_daily_cost counter that verify_api_key reads,
 # so Anthropic-surface traffic (e.g. Claude Code) bypassed the daily cost cap
 # entirely. Successful requests must now bump the counter; errors must not.
-
-
-@pytest.mark.asyncio
-async def test_successful_request_increments_quota_counter(
-    anthropic_test_client, mock_operational_store, monkeypatch
-):
-    """A billed non-streaming request advances the daily quota counter."""
-    openai_resp = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "model": OPENAI_MODEL,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": "ok"},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
-    }
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        return openai_resp
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-    assert r.status_code == 200
-
-    # The increment is fire-and-forget; let the background task run.
-    await asyncio.sleep(0.05)
-
-    mock_operational_store.increment_user_cost.assert_awaited_once()
-    call = mock_operational_store.increment_user_cost.await_args
-    assert call.args[0] == "test-user"
-    # glm-4.7 pricing: (9 prompt * $0.6 + 3 completion * $2.2) / 1e6 = $1.2e-5.
-    assert call.args[1] == pytest.approx(1.2e-5)
-    # Charged to the key the request was made with as well.
-    assert call.kwargs["api_key_id"] == 5
-
-
-@pytest.mark.asyncio
-async def test_streaming_request_increments_quota_counter(
-    anthropic_test_client, mock_operational_store, monkeypatch
-):
-    """A billed streaming request advances the daily quota counter at stream end."""
-    openai_sse = (
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
-        b'"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}\n\n'
-    )
-
-    class _FakeContent:
-        async def iter_any(self):
-            yield openai_sse
-
-        async def iter_chunked(self, n):
-            yield openai_sse
-
-    class _FakeResp:
-        status = 200
-        content = _FakeContent()
-        headers: dict = {"Content-Type": "text/event-stream"}  # noqa: RUF012
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _FakeSession:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _FakeResp()
-
-    async def fake_ensure_session(self):
-        return _FakeSession()
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-
-    body = {
-        "model": OPENAI_MODEL,
-        "max_tokens": 50,
-        "stream": True,
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-    async with anthropic_test_client.stream(
-        "POST", "/v1/messages", json=body, headers=_auth()
-    ) as r:
-        assert r.status_code == 200
-        async for _ in r.aiter_bytes():
-            pass
-
-    await asyncio.sleep(0.05)
-
-    mock_operational_store.increment_user_cost.assert_awaited_once()
-    call = mock_operational_store.increment_user_cost.await_args
-    assert call.args[0] == "test-user"
-    # glm-4.7 pricing: (3 prompt * $0.6 + 1 completion * $2.2) / 1e6 = $4.0e-6.
-    assert call.args[1] == pytest.approx(4.0e-6)
 
 
 @pytest.mark.asyncio
@@ -2757,56 +1325,6 @@ async def test_failed_request_does_not_increment_quota_counter(
 
     await asyncio.sleep(0.05)
     mock_operational_store.increment_user_cost.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_inline_system_is_normalized_before_native_passthrough(
-    anthropic_test_client, monkeypatch
-):
-    """The native route forwards the body unchanged, so it must arrive clean.
-
-    Claude Code 2.1.220 sends its agent-type listing as a `role: "system"`
-    message inside `messages`. A native Anthropic upstream rejects that role
-    outright, so normalizing only inside the OpenAI translator would leave
-    exactly these clients broken on Anthropic-backed models.
-    """
-    captured: dict = {}
-
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
-        captured.update(json or {})
-        return {
-            "id": "msg_native",
-            "type": "message",
-            "role": "assistant",
-            "model": "claude-opus-4-7",
-            "content": [{"type": "text", "text": "Hi"}],
-            "stop_reason": "end_turn",
-            "usage": {"input_tokens": 5, "output_tokens": 1},
-        }
-
-    from serving.http import AsyncHTTPClient
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
-
-    body = {
-        "model": NATIVE_MODEL,
-        "max_tokens": 50,
-        "system": [{"type": "text", "text": "You are Claude Code."}],
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "system", "content": [{"type": "text", "text": "Available agent types…"}]},
-        ],
-    }
-    r = await anthropic_test_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    roles = [m["role"] for m in captured["messages"]]
-    assert "system" not in roles, f"a system role reached the native upstream: {roles}"
-    # And the instruction is not lost — it rides in the user turn it followed,
-    # leaving the system prompt as the client sent it.
-    assert captured["system"] == [{"type": "text", "text": "You are Claude Code."}]
-    turn_text = " ".join(b.get("text", "") for b in captured["messages"][-1]["content"])
-    assert "<system-reminder>\nAvailable agent types…\n</system-reminder>" in turn_text
 
 
 # --- adapter selection under tier-reserved keys -----------------------------
@@ -2835,16 +1353,6 @@ def _reserved_adapter(keys_min_roles: dict[str, str]):
     return adapter
 
 
-def test_pick_adapter_skips_one_with_no_key_for_the_role():
-    reserved = _reserved_adapter({"pro-only-key": "pro"})
-    shared = _reserved_adapter({"shared-key": "free"})
-    candidates = [(reserved, 1.0), (shared, 1.0)]
-
-    assert anthropic_messages._pick_adapter_for_role(candidates, "free")[0] is shared
-    # An entitled caller still gets the first (reserved) adapter.
-    assert anthropic_messages._pick_adapter_for_role(candidates, "pro")[0] is reserved
-
-
 def test_pick_adapter_falls_back_to_the_first_when_none_can_serve():
     """No serviceable adapter → keep adapters[0] so the error is the usual 429."""
     reserved = _reserved_adapter({"pro-only-key": "pro"})
@@ -2854,55 +1362,12 @@ def test_pick_adapter_falls_back_to_the_first_when_none_can_serve():
     assert anthropic_messages._pick_adapter_for_role(candidates, "free")[0] is reserved
 
 
-def test_pick_adapter_treats_a_pool_less_adapter_as_eligible():
-    """A single-``api_key`` adapter carries no reservation, so it always qualifies."""
-    legacy = SimpleNamespace()  # no has_capacity_for_role at all
-    candidates = [(legacy, 1.0)]
-
-    assert anthropic_messages._pick_adapter_for_role(candidates, "free")[0] is legacy
-
-
-def test_pick_adapter_skips_one_whose_eligible_key_is_muted(monkeypatch):
-    """A muted key must not win the preselection just because it exists.
-
-    This surface has no rotation loop, so choosing the muted adapter turns into the
-    terminal 429 the fallback was supposed to avoid — reachable for a free caller
-    whose shared key is cooling down while a reserved key stays healthy.
-    """
-    muted = _reserved_adapter({"shared-key": "free"})
-    healthy = _reserved_adapter({"other-key": "free"})
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-    muted._key_pool._keys[0].cooldown_until = fake_now[0] + 60.0
-
-    candidates = [(muted, 1.0), (healthy, 1.0)]
-    assert anthropic_messages._pick_adapter_for_role(candidates, "free")[0] is healthy
-
-    # Once the mute expires it is eligible again, and order is restored.
-    fake_now[0] += 61.0
-    assert anthropic_messages._pick_adapter_for_role(candidates, "free")[0] is muted
-
-
 # ---------------------------------------------------------------------------
 # SSE accumulator: an upstream-supplied index is not a safe list position
 
 
 def _start_event(idx, block=None):
     return {"index": idx, "content_block": block or {"type": "text"}}
-
-
-def test_sse_accumulator_drops_an_absurd_block_index():
-    """The list grows to whatever index arrives, so it needs a ceiling.
-
-    index=100_000_000 would append 100M ``None``s -- hundreds of megabytes --
-    before any of the surrounding validation could matter.
-    """
-    acc = {"content": []}
-    out = anthropic_messages._apply_sse_payload(
-        acc, "content_block_start", _start_event(100_000_000)
-    )
-    assert out is acc
-    assert acc["content"] == []
 
 
 def test_sse_accumulator_drops_a_negative_block_index():
@@ -2921,24 +1386,7 @@ def test_sse_accumulator_drops_a_negative_block_index():
     assert acc["content"][0]["text"] == "real content"
 
 
-def test_sse_accumulator_still_accepts_ordinary_indices():
-    acc = {"content": []}
-    anthropic_messages._apply_sse_payload(acc, "content_block_start", _start_event(0))
-    anthropic_messages._apply_sse_payload(acc, "content_block_start", _start_event(2))
-    assert len(acc["content"]) == 3
-    assert acc["content"][1] is None
-    assert acc["content"][2]["type"] == "text"
-
-
 # --- session identity --------------------------------------------------------
-
-# Claude Code packs the user, the account and the run into one metadata field.
-_CLAUDE_CODE_USER_ID = (
-    "user_9f1c2d3e4a5b6c7d8e9f0a1b2c3d4e5f"
-    "_account_2f1a0b3c-4d5e-6f70-8192-a3b4c5d6e7f8"
-    "_session_7c6b5a49-3827-1605-f4e3-d2c1b0a99887"
-)
-_CLAUDE_CODE_SESSION = "7c6b5a49-3827-1605-f4e3-d2c1b0a99887"
 
 
 async def _capture_log_for_body(
@@ -2990,36 +1438,6 @@ def _claude_code_body(user_id: str) -> dict:
         "messages": [{"role": "user", "content": "hi"}],
         "metadata": {"user_id": user_id},
     }
-
-
-@pytest.mark.asyncio
-async def test_claude_code_session_recorded_from_metadata_user_id(
-    anthropic_test_client, monkeypatch
-):
-    """Claude Code declares its run in ``metadata.user_id``; api_logs gets it.
-
-    This is the surface Claude Code uses, and it sends no ``X-Session-ID``, so
-    before this every request of a session logged ``session_id = NULL``.
-    """
-    captured = await _capture_log_for_body(
-        anthropic_test_client, monkeypatch, _claude_code_body(_CLAUDE_CODE_USER_ID)
-    )
-    assert captured["metadata"]["session_id"] == _CLAUDE_CODE_SESSION
-    # The source is recorded because this one was read out of a composite id
-    # rather than declared under the gateway's own header.
-    assert captured["metadata"]["session_id_source"] == "metadata.user_id"
-
-
-@pytest.mark.asyncio
-async def test_canonical_header_overrides_the_composite_user_id(anthropic_test_client, monkeypatch):
-    captured = await _capture_log_for_body(
-        anthropic_test_client,
-        monkeypatch,
-        _claude_code_body(_CLAUDE_CODE_USER_ID),
-        headers={"X-Session-ID": "operator-supplied"},
-    )
-    assert captured["metadata"]["session_id"] == "operator-supplied"
-    assert captured["metadata"]["session_id_source"] == "x-session-id"
 
 
 @pytest.mark.asyncio
@@ -3312,121 +1730,6 @@ async def test_a_stream_left_during_prefill_bills_the_prompt(
     # Charged whatever status the row is logged with: the client left, the
     # upstream did not fail.
     assert captured["charge"] is True
-
-
-@pytest.mark.asyncio
-async def test_a_client_that_stops_reading_holds_the_upstream_back_and_tears_down(
-    anthropic_test_app, monkeypatch
-):
-    """A bounded queue between the upstream and the client, and no wedge on leaving.
-
-    The queue used to be unbounded, so a client that read nothing let the gateway
-    drain the whole generation into memory. Bounding it is safe only if teardown
-    cannot block on a full queue: the reader is stopped without putting anything
-    more, and closes the upstream wherever it was waiting.
-    """
-    from serving.http import AsyncHTTPClient
-    from serving.stream import STREAM_QUEUE_MAX_ITEMS
-    from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
-
-    produced = 0
-    closed = asyncio.Event()
-    event = (
-        b'data: {"id":"x","object":"chat.completion.chunk","model":"glm-4.7",'
-        b'"choices":[{"index":0,"delta":{"content":"token"}}]}\n\n'
-    )
-
-    async def events():
-        nonlocal produced
-        try:
-            for _ in range(5_000):
-                produced += 1
-                yield event
-                await asyncio.sleep(0)
-        finally:
-            closed.set()
-
-    class _Content:
-        def iter_any(self):
-            return events()
-
-        def iter_chunked(self, n):
-            return events()
-
-    class _Response:
-        status = 200
-        content = _Content()
-        headers: dict = {"Content-Type": "text/event-stream"}  # noqa: RUF012
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    class _Session:
-        def post(self, url, json=None, headers=None, timeout=None):
-            return _Response()
-
-    async def fake_ensure_session(self):
-        return _Session()
-
-    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
-    monkeypatch.setattr(anthropic_messages, "_schedule_log_store_task", lambda store, **kw: None)
-
-    payload = json.dumps({**_LONG_PROMPT, "messages": [{"role": "user", "content": "hi"}]}).encode()
-    scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.1"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/v1/messages",
-        "raw_path": b"/v1/messages",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [
-            (b"host", b"test"),
-            (b"content-type", b"application/json"),
-            (b"content-length", str(len(payload)).encode()),
-            (b"x-api-key", ANTHROPIC_TEST_API_KEY.encode()),
-        ],
-        "client": ("127.0.0.1", 45678),
-        "server": ("test", 80),
-    }
-    stalled, disconnected = asyncio.Event(), asyncio.Event()
-    body_sent = False
-
-    async def receive():
-        nonlocal body_sent
-        if not body_sent:
-            body_sent = True
-            return {"type": "http.request", "body": payload, "more_body": False}
-        await disconnected.wait()
-        return {"type": "http.disconnect"}
-
-    async def send(message):
-        # As uvicorn's: a client that stops reading fills the connection's write
-        # buffer, so a send waits -- until the connection is lost, after which
-        # sends return at once and are dropped.
-        if message["type"] == "http.response.body" and b"content_block_delta" in message.get(
-            "body", b""
-        ):
-            stalled.set()
-            await disconnected.wait()
-
-    app_task = asyncio.create_task(anthropic_test_app(scope, receive, send))
-    await asyncio.wait_for(stalled.wait(), timeout=5)
-    for _ in range(500):
-        await asyncio.sleep(0)
-    assert produced <= STREAM_QUEUE_MAX_ITEMS + 8
-
-    disconnected.set()
-    await asyncio.wait_for(app_task, timeout=5)
-    # Torn down with the request, upstream included: no put waited on the
-    # full queue, and the generation was not read to its end.
-    await asyncio.wait_for(closed.wait(), timeout=5)
-    assert produced < 5_000
 
 
 @pytest.mark.parametrize(

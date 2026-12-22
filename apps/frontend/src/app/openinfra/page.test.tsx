@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import type { HistoryGrain } from '@/lib/api/openinfra';
 import type { Catalog } from '@/lib/i18n/translate';
 import zhCN from '@/lib/i18n/messages/zh-CN.json';
 import OpenInfraPage, { generateMetadata } from './page';
+import { savePassword } from './GrainControl';
 import { OpenInfraContent } from './OpenInfraContent';
 import { dashboard, history } from './testFixtures';
 
@@ -423,6 +424,24 @@ describe('OpenInfraPage', () => {
     expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
   });
 
+  // Chrome evicts a page from its back-forward cache when a BroadcastChannel
+  // message reaches it there, and every page that runs the analytics counter
+  // holds this channel open (src/components/analytics/PublicAnalytics.tsx). So
+  // one the tab showed earlier is loaded afresh, not shown again with the
+  // password in the tab. The message carries nothing.
+  it('tells the pages that run the analytics counter when it keeps the password', async () => {
+    const counted = new BroadcastChannel('hybridinference:tab-credentials');
+    onTestFinished(() => counted.close());
+    const heard = new Promise<unknown>((resolve) => {
+      counted.addEventListener('message', (event) => resolve(event.data), { once: true });
+    });
+
+    savePassword('right');
+
+    expect(window.sessionStorage.getItem('openinfra.history_password')).toBe('right');
+    await expect(heard).resolves.toBeNull();
+  });
+
   it('drops a granularity too fine for the range picked', async () => {
     window.history.replaceState(null, '', '/openinfra?grain=5');
     render(<OpenInfraContent />);
@@ -437,36 +456,22 @@ describe('OpenInfraPage', () => {
     expect(within(picker).getByRole('option', { name: '5s' })).toBeDisabled();
   });
 
-  it('offers one-second points to administrators only', async () => {
-    window.history.replaceState(null, '', '/openinfra?grain=1');
+  it('offers only the 20-minute and hourly spacings over more than a day', async () => {
+    window.history.replaceState(null, '', '/openinfra?grain=300');
     render(<OpenInfraContent />);
     await loaded();
-    // Anyone else is not offered them, and an address asking for them draws the range's own.
-    expect(within(screen.getByLabelText('Granularity')).queryByRole('option', { name: '1s' })).toBe(
-      null,
-    );
-    await waitFor(() => expect(window.location.search).toBe(''));
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
-    expect(api.getOpenInfraHistory).not.toHaveBeenCalledWith(2, expect.anything());
-    cleanup();
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2, { grain: 300 });
 
-    window.history.replaceState(null, '', '/openinfra?hours=24');
-    auth.state = { isAuthenticated: true, user: { is_admin: true }, loading: false };
-    render(<OpenInfraContent />);
-    await loaded();
+    // The gateway draws a longer range from its 20-minute and hourly averages alone.
+    fireEvent.click(screen.getByRole('button', { name: '7d' }));
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(168));
+    expect(window.location.search).toBe('?hours=168');
     const picker = screen.getByLabelText('Granularity');
-    // An administrator reads every spacing served, without the password.
-    expect(within(picker).getByRole('option', { name: '1s' })).toBeEnabled();
-    expect(within(picker).getByRole('option', { name: '5s' })).toBeEnabled();
-
-    fireEvent.change(picker, { target: { value: '1' } });
-    await waitFor(() =>
-      expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24, { grain: 1, admin: true }),
-    );
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(window.location.search).toBe('?hours=24&grain=1');
-    expect(picker).toHaveValue('1');
-    expect(screen.getByText(/^Refreshed every 300 seconds/)).toBeInTheDocument();
+    expect(picker).toHaveValue('auto');
+    expect(within(picker).getByRole('option', { name: '1m' })).toBeDisabled();
+    expect(within(picker).getByRole('option', { name: '5m' })).toBeDisabled();
+    expect(within(picker).getByRole('option', { name: '20m' })).toBeEnabled();
+    expect(within(picker).getByRole('option', { name: '1h' })).toBeEnabled();
   });
 
   it('drops one-second points once the session loads as anyone but an administrator', async () => {
@@ -564,25 +569,6 @@ describe('OpenInfraPage', () => {
       'The latest numbers could not be loaded',
     );
     expect(screen.getByRole('heading', { name: 'Served' })).toBeInTheDocument();
-  });
-
-  it('refreshes every 30 seconds', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    render(<OpenInfraContent />);
-    await loaded();
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(1);
-
-    expect(screen.getByText(/^Refreshed every 30 seconds/)).toBeInTheDocument();
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_000);
-    });
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(25_000);
-    });
-    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(2);
-    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(2);
   });
 
   it('refreshes the last 15 minutes every 5 seconds', async () => {
@@ -701,6 +687,67 @@ describe('OpenInfraPage', () => {
   });
 });
 
+// A document that runs the analytics counter reloads when it moves here (see
+// src/components/analytics/PublicAnalytics.tsx), but until the new document
+// arrives it still draws this page, and the counter in it could read what is
+// typed into it or kept for the tab.
+describe('OpenInfraPage, in a document that runs the analytics counter', () => {
+  let Content: typeof OpenInfraContent;
+  let grainControl: typeof import('./GrainControl');
+
+  beforeEach(async () => {
+    // Whether a document is kept signed out is module state: fresh modules are
+    // a fresh document.
+    vi.resetModules();
+    const client = await import('@/lib/api/client');
+    ({ OpenInfraContent: Content } = await import('./OpenInfraContent'));
+    grainControl = await import('./GrainControl');
+    client.keepDocumentSignedOut();
+  });
+
+  it('never asks for the password for a granularity that needs one', async () => {
+    window.history.replaceState(null, '', '/openinfra?hours=24');
+    render(<Content />);
+    await loaded();
+
+    fireEvent.change(screen.getByLabelText('Granularity'), { target: { value: '5' } });
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
+    expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24);
+  });
+
+  it('never sends a password kept for the tab, nor asks for one when refused', async () => {
+    // Kept by a page shown since: this one comes back from the browser's cache.
+    window.sessionStorage.setItem('openinfra.history_password', 'kept');
+    window.history.replaceState(null, '', '/openinfra?hours=24&grain=5');
+    api.getOpenInfraHistory.mockImplementation(async (_hours: number, chosen?: HistoryGrain) =>
+      chosen && !chosen.password ? { status: 'password' } : ok(history()),
+    );
+    render(<Content />);
+    await loaded();
+
+    await waitFor(() => expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(24));
+    expect(api.getOpenInfraHistory).toHaveBeenCalledWith(24, { grain: 5 });
+    for (const [, chosen] of api.getOpenInfraHistory.mock.calls) {
+      expect(chosen?.password).toBeUndefined();
+    }
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('neither reads nor keeps a password for the tab', () => {
+    window.sessionStorage.setItem('openinfra.history_password', 'kept');
+    expect(grainControl.savedPassword()).toBe('');
+
+    window.sessionStorage.clear();
+    grainControl.savePassword('typed');
+    expect(window.sessionStorage.getItem('openinfra.history_password')).toBeNull();
+  });
+});
+
 describe('OpenInfraPage, the request shape', () => {
   const open = () =>
     fireEvent.click(
@@ -721,24 +768,6 @@ describe('OpenInfraPage, the request shape', () => {
     expect(cells.slice(1, 5)).toEqual(['20.4K', '18K', '3.1K', '46K']);
     expect(cells.slice(5, 9)).toEqual(['—', '—', '—', '—']);
     expect(cells.slice(9)).toEqual(['790', '520', '60', '2.1K']);
-  });
-
-  it('says so when the engine shown logged no request in the window', async () => {
-    window.history.replaceState(null, '', '/openinfra#embed-model');
-    render(<OpenInfraContent />);
-    await loaded();
-    open();
-    expect(screen.getByText('No request was logged in this window.')).toBeInTheDocument();
-  });
-
-  it('is left out for a gateway that sends none', async () => {
-    const { request_shape: _shape, ...older } = dashboard();
-    api.getOpenInfraDashboard.mockResolvedValue(ok(older));
-    render(<OpenInfraContent />);
-    await loaded();
-    open();
-    expect(screen.queryByText('Request shape distribution')).not.toBeInTheDocument();
-    expect(screen.getAllByRole('table')).toHaveLength(1);
   });
 });
 

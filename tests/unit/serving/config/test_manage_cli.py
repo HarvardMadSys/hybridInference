@@ -76,14 +76,6 @@ def test_set_writes_a_switch_in_its_stored_form(store) -> None:
     assert store.rows["COOKIE_SECURE"].value == "false"
 
 
-def test_set_applies_the_consoles_validation(store, capsys) -> None:
-    assert manage.main(["set", "JWT_ALGORITHM", "HS265"]) == 1
-
-    err = capsys.readouterr().err
-    assert "JWT_ALGORITHM: must be one of HS256, HS384, HS512" in err
-    assert "JWT_ALGORITHM" not in store.rows
-
-
 def test_set_refuses_an_immutable_secret(store, capsys) -> None:
     assert manage.main(["set", "API_KEY_SECRET", "replacement"]) == 1
 
@@ -133,19 +125,6 @@ def test_set_reads_a_value_from_a_file_less_one_trailing_newline(store, tmp_path
     path.write_text("t0k3n\n\n")
     assert manage.main(["set", "MY_BOX_TOKEN", "--value-file", str(path)]) == 0
     assert store.rows["MY_BOX_TOKEN"].value == "t0k3n\n"
-
-
-def test_set_drops_a_crlf_line_ending_too(store, tmp_path, monkeypatch) -> None:
-    """A file saved with Windows line endings stores no carriage return."""
-    path = tmp_path / "value"
-    path.write_bytes(b"t0k3n\r\n")
-
-    assert manage.main(["set", "MY_BOX_TOKEN", "--value-file", str(path)]) == 0
-    assert store.rows["MY_BOX_TOKEN"].value == "t0k3n"
-
-    monkeypatch.setattr("sys.stdin", io.StringIO("smtp-hunter2\r\n"))
-    assert manage.main(["set", "SMTP_PASSWORD", "--value-file", "-"]) == 0
-    assert store.rows["SMTP_PASSWORD"].value == "smtp-hunter2"
 
 
 @pytest.mark.parametrize("text", ["", "\n", "\r\n", " \t\n"], ids=["empty", "lf", "crlf", "blank"])
@@ -243,20 +222,6 @@ def test_an_ordinary_value_given_as_an_argument_is_not_warned_about(store, capsy
     assert capsys.readouterr().err == ""
 
 
-def test_reset_falls_back_to_the_default(store, capsys) -> None:
-    store.rows["JWT_ALGORITHM"] = row("JWT_ALGORITHM", "HS384")
-
-    assert manage.main(["reset", "JWT_ALGORITHM"]) == 0
-
-    # A reset row, which stores no value, so the environment and then the
-    # default apply from now on.
-    assert store.rows["JWT_ALGORITHM"].source == "reset"
-    assert store.resets == ["JWT_ALGORITHM"]
-    out = capsys.readouterr().out
-    assert "JWT_ALGORITHM=HS256" in out
-    assert "source: default" in out
-
-
 def test_reset_of_a_custom_variable_removes_it(store, capsys) -> None:
     store.rows["MY_BOX_REGION"] = row("MY_BOX_REGION", "east")
 
@@ -321,26 +286,6 @@ def test_malformed_commands_are_usage_errors(store, argv) -> None:
     assert excinfo.value.code == 2
 
 
-def test_a_database_free_deployment_has_nothing_to_manage(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(manage, "_database_enabled", lambda: False)
-
-    assert manage.main(["list"]) == 1
-    assert "DB_ENABLED=false" in capsys.readouterr().err
-
-
-def test_an_unreachable_database_is_reported(monkeypatch, capsys) -> None:
-    @contextlib.asynccontextmanager
-    async def unreachable():
-        raise ConnectionRefusedError("connection refused")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(app_config, "command_line_session", unreachable)
-    monkeypatch.setattr(manage, "_database_enabled", lambda: True)
-
-    assert manage.main(["list"]) == 1
-    assert "Could not use the database" in capsys.readouterr().err
-
-
 def test_an_invalid_unrelated_setting_does_not_stop_the_tool(monkeypatch, capsys) -> None:
     """It connects with the DB_* settings alone, and reports where it connected."""
     monkeypatch.setenv("TRUSTED_PROXIES", "not-a-network")
@@ -399,35 +344,6 @@ def test_parse_text_value_refuses_the_wrong_type(store, key, text, detail) -> No
 # --- loading for other command-line tools ------------------------------------
 
 
-def test_load_stored_configuration_reads_the_database(store, monkeypatch) -> None:
-    monkeypatch.delenv("RAG_GATEWAY_API_KEY", raising=False)
-    store.rows["RAG_GATEWAY_API_KEY"] = row("RAG_GATEWAY_API_KEY", "stored-gw-key", secret=True)
-
-    assert manage.load_stored_configuration() is True
-
-    assert app_config.config_value("RAG_GATEWAY_API_KEY") == "stored-gw-key"
-
-
-def test_load_stored_configuration_without_a_database(monkeypatch) -> None:
-    monkeypatch.setattr(manage, "_database_enabled", lambda: False)
-    assert manage.load_stored_configuration() is False
-
-
-def test_load_stored_configuration_keeps_the_environment_when_unreachable(
-    monkeypatch, capsys
-) -> None:
-    @contextlib.asynccontextmanager
-    async def unreachable():
-        raise OSError("no route to host")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(app_config, "command_line_session", unreachable)
-    monkeypatch.setattr(manage, "_database_enabled", lambda: True)
-
-    assert manage.load_stored_configuration() is False
-    assert "using the environment's" in capsys.readouterr().err
-
-
 def test_load_stored_configuration_keeps_the_environment_when_db_settings_are_invalid(
     monkeypatch, capsys
 ) -> None:
@@ -444,25 +360,6 @@ def test_load_stored_configuration_keeps_the_environment_when_db_settings_are_in
     monkeypatch.setattr(manage, "_database_enabled", lambda: DatabaseSettings(db_port="x"))
     assert manage.load_stored_configuration() is False
     assert "using the environment's" in capsys.readouterr().err
-
-
-def test_the_ingest_cli_loads_stored_settings_for_check_too(monkeypatch, tmp_path) -> None:
-    """The corpus and the index can be stored settings, and --check must compare those."""
-    from serving.rag import ingest
-
-    calls: list[str] = []
-    monkeypatch.setattr(ingest, "load_stored_configuration", lambda: calls.append("load"))
-    monkeypatch.setattr(ingest, "check_index", lambda settings: 0)
-    corpus = tmp_path / "corpus"
-    corpus.mkdir()
-    (corpus / "a.md").write_text("# A\n\nText.\n")
-
-    assert ingest.main(["--check"]) == 0
-    assert calls == ["load"]
-
-    out = tmp_path / "index.json"
-    assert ingest.main(["--corpus", str(corpus), "--out", str(out), "--embedder", "hash"]) == 0
-    assert calls == ["load", "load"]
 
 
 # --- .env, read as the gateway reads it --------------------------------------

@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 
 import {
@@ -13,18 +14,37 @@ import {
   BUTTON_SECONDARY,
   FIELD_HINT,
   FIELD_INVALID,
-  FIELD_LABEL,
+  GROUP_LABEL,
   FORM_LABEL,
   PANEL,
   PILL,
   ROW_ACTION,
   ROW_ACTION_DANGER,
   TABLE_CELL,
-  TABLE_HEAD_CELL,
+  COLUMN_HEAD_CELL,
   TEXT_FIELD,
 } from '@/components/features/admin/adminStyles';
-import { agoText, clockText, exactText } from '@/components/features/admin/batchHealthText';
+import { useNowSeconds } from '@/components/features/admin/batchHealthContext';
+import { agoText, exactText } from '@/components/features/admin/batchHealthText';
+import { LIVE_TONE_PILL, type LiveTone } from '@/components/features/admin/batchLiveState';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
+import {
+  engineState,
+  gpuLine,
+  machineName,
+  machineOn,
+  machineState,
+  readStatus,
+  routeBatch,
+  shownEngines,
+  type EngineView,
+  type GpuLine,
+  type GpuView,
+  type MachineState,
+  type StatusView,
+  WAITING_HELP,
+} from '@/components/features/admin/labMachineState';
+import { Switch } from '@/components/ui/Switch';
 import {
   deleteLabMachine,
   getLabMachines,
@@ -32,7 +52,6 @@ import {
   setLabMachinesEnabled,
   type LabMachine,
   type LabMachineProxySync,
-  type LabMachineRoute,
   type LabMachines,
   type LabMachinesWriteResult,
 } from '@/lib/api/batches';
@@ -47,7 +66,7 @@ export const MAX_LABEL_LENGTH = 80;
 /** The longest status URL the gateway keeps. */
 export const MAX_STATUS_URL_LENGTH = 512;
 
-const GLOBAL_SWITCH = 'Use lab machines for batch work';
+const GLOBAL_SWITCH = 'Batch work on lab machines';
 
 // ---------------------------------------------------------------------------
 // Checks for what an administrator types; the gateway checks the same again.
@@ -91,278 +110,61 @@ export function checkStatusUrl(raw: string): Checked {
 }
 
 // ---------------------------------------------------------------------------
-// The proxy's status, read field by field: another host sent it, so a field of
-// the wrong type is dropped rather than shown, and nothing else it sent is shown.
+// Parts
 // ---------------------------------------------------------------------------
 
-interface GpuView {
-  index: number;
-  usedMib: number | null;
-  totalMib: number | null;
-  foreign: number | null;
-  held: boolean;
-  cleanSince: number | null;
-}
-
-interface EngineView {
-  model: string;
-  preemptible: boolean;
-  state: string;
-  gpus: number[];
-  inFlight: number | null;
-  lastActivity: number | null;
-  preempted: { reason: string; at: number | null } | null;
-}
-
-interface StatusView {
-  proxy: string | null;
-  preemptibleEnabled: boolean | null;
-  time: number | null;
-  gpus: GpuView[];
-  engines: EngineView[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function numberOf(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function textOf(value: unknown): string | null {
-  return typeof value === 'string' && value !== '' ? value : null;
-}
-
-/** Epoch seconds from ISO 8601 text or epoch seconds; null from anything else. */
-function epochOf(value: unknown): number | null {
-  const seconds = numberOf(value);
-  if (seconds !== null) return seconds;
-  const text = textOf(value);
-  if (text === null) return null;
-  const ms = Date.parse(text);
-  return Number.isNaN(ms) ? null : ms / 1000;
-}
-
-function readGpu(raw: unknown): GpuView[] {
-  if (!isRecord(raw)) return [];
-  const index = numberOf(raw.index);
-  if (index === null) return [];
-  return [
-    {
-      index,
-      usedMib: numberOf(raw.memory_used_mib),
-      totalMib: numberOf(raw.memory_total_mib),
-      foreign: numberOf(raw.foreign_processes),
-      held: raw.held === true,
-      cleanSince: epochOf(raw.clean_since),
-    },
-  ];
-}
-
-function readEngine(raw: unknown): EngineView[] {
-  if (!isRecord(raw)) return [];
-  const model = textOf(raw.model);
-  if (model === null) return [];
-  const preempted = isRecord(raw.preempted)
-    ? { reason: textOf(raw.preempted.reason) ?? 'unknown', at: epochOf(raw.preempted.at) }
-    : null;
-  return [
-    {
-      model,
-      preemptible: raw.preemptible === true,
-      state: textOf(raw.state) ?? 'unknown',
-      gpus: Array.isArray(raw.gpus)
-        ? raw.gpus.filter((gpu): gpu is number => numberOf(gpu) !== null)
-        : [],
-      inFlight: numberOf(raw.in_flight),
-      lastActivity: epochOf(raw.last_activity),
-      preempted,
-    },
-  ];
-}
-
-/** The fields of a proxy status this page shows; null when it is not an object at all. */
-export function readStatus(raw: unknown): StatusView | null {
-  if (!isRecord(raw)) return null;
-  return {
-    proxy: textOf(raw.proxy),
-    preemptibleEnabled:
-      typeof raw.preemptible_enabled === 'boolean' ? raw.preemptible_enabled : null,
-    time: epochOf(raw.time),
-    gpus: Array.isArray(raw.gpus) ? raw.gpus.flatMap(readGpu) : [],
-    engines: Array.isArray(raw.backends) ? raw.backends.flatMap(readEngine) : [],
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Words
-// ---------------------------------------------------------------------------
-
-function count(value: number, one: string, many: string): string {
-  return `${value.toLocaleString('en-US')} ${value === 1 ? one : many}`;
-}
-
-function machineName(machine: LabMachine): string {
-  return machine.label || machine.id;
-}
-
-/** Whether batch work runs on the machine: both switches on, and settings saved for it. */
-function machineOn(machine: LabMachine, globalOn: boolean): boolean {
-  return globalOn && machine.configured && machine.enabled;
-}
-
-const TONE = {
-  on: 'bg-emerald-50 text-emerald-700 ring-emerald-600/20',
-  busy: 'bg-blue-50 text-blue-700 ring-blue-600/20',
-  warn: 'bg-amber-50 text-amber-800 ring-amber-600/20',
-  off: 'bg-gray-100 text-gray-600 ring-gray-500/20',
-} as const;
-
-function Pill({
+function StatePill({
   tone,
   title,
   children,
 }: {
-  tone: keyof typeof TONE;
+  tone: LiveTone;
   title?: string;
   children: string;
 }) {
   return (
-    <span className={`${PILL} ring-1 ring-inset ${TONE[tone]}`} title={title}>
+    <span className={`${PILL} ${LIVE_TONE_PILL[tone]}`} title={title}>
       {children}
     </span>
   );
 }
 
-const UNREAD_SETTINGS = 'the gateway could not read the lab machine settings';
-
-function MachineStatePill({
-  machine,
-  globalOn,
-  ready,
-}: {
-  machine: LabMachine;
-  globalOn: boolean;
-  ready: boolean;
-}) {
-  if (!ready) {
-    return (
-      <Pill
-        tone="warn"
-        title="The gateway could not read the stored settings, so the machine counts as off until it can."
-      >
-        Settings not read
-      </Pill>
-    );
-  }
-  if (!machine.configured) {
-    return (
-      <Pill
-        tone="warn"
-        title="Routes name this machine, but the gateway has no settings for it: it takes no batch work."
-      >
-        Not configured
-      </Pill>
-    );
-  }
-  if (!machine.enabled) return <Pill tone="off">Off</Pill>;
-  if (!globalOn) {
-    return (
-      <Pill tone="warn" title="Its own switch is on, but lab machines are off for batch work.">
-        On, lab machines off
-      </Pill>
-    );
-  }
-  return <Pill tone="on">Taking batch work</Pill>;
-}
-
-/** Why the gateway refuses a route when no switch and no stored choice explains it. */
-const NOT_FIXED_STRATEGY =
-  'its model is not routed with the fixed strategy, the only one under which lab routes take batch work';
-
-/** Whether batch work may use a route, and if not, every reason it may not. */
-function routeBatch(
-  route: LabMachineRoute,
-  machine: LabMachine,
-  globalOn: boolean,
-  ready: boolean,
-): { allowed: boolean; reasons: string[] } {
-  if (route.batch_allowed) return { allowed: true, reasons: [] };
-  const reasons: string[] = [];
-  if (!ready) {
-    // The switches shown are a blank stand-in, so they explain nothing.
-    reasons.push(UNREAD_SETTINGS);
-  } else {
-    if (!globalOn) reasons.push('lab machines are off');
-    if (!machine.configured) reasons.push('the machine is not configured');
-    else if (!machine.enabled) reasons.push('the machine is off');
-  }
-  if (route.batch_choice === false) reasons.push('batch work is stopped on it under Routing');
-  // Everything above allows it, so the gateway refuses it for its model's strategy.
-  if (reasons.length === 0) reasons.push(NOT_FIXED_STRATEGY);
-  return { allowed: false, reasons };
-}
-
-const ENGINE_TONE: Record<string, keyof typeof TONE> = {
-  ready: 'on',
-  starting: 'busy',
-  stopped: 'off',
-};
-
-/** Why the proxy stopped a batch engine, in words; an unknown reason as it came. */
-function preemptReasonText(reason: string): string {
-  const key = reason.toLowerCase();
-  if (key.includes('interactive')) return 'An interactive model needed its GPUs';
-  if (key.includes('foreign')) return 'Another process started on its GPUs';
-  if (key.includes('hold') || key.includes('held')) return 'A lab member held its GPUs';
-  if (key.includes('disabled')) return 'Batch work was switched off';
-  return reason.replace(/_/g, ' ');
-}
-
-function gib(mib: number): string {
-  return (mib / 1024).toFixed(mib >= 10 * 1024 ? 0 : 1);
-}
-
-function memoryText(gpu: GpuView): string {
-  if (gpu.usedMib === null && gpu.totalMib === null) return '—';
-  if (gpu.totalMib === null) return `${gib(gpu.usedMib ?? 0)} GiB used`;
-  return `${gib(gpu.usedMib ?? 0)} / ${gib(gpu.totalMib)} GiB`;
-}
-
-// ---------------------------------------------------------------------------
-// Parts
-// ---------------------------------------------------------------------------
-
-function Switch({
-  checked,
-  label,
-  disabled,
-  onClick,
-}: {
-  checked: boolean;
-  label: string;
-  disabled: boolean;
-  onClick: () => void;
-}) {
+/**
+ * What the machine does now: a pill, one line, and where to look further; under
+ * it, what waits for its models when the headline does not say it.
+ */
+function MachineHeadline({ id, state }: { id: string; state: MachineState }) {
   return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={onClick}
-      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-gray-400 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-        checked ? 'bg-gray-900' : 'bg-gray-200'
-      }`}
-    >
-      <span
-        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-          checked ? 'translate-x-5' : 'translate-x-0'
-        }`}
-      />
-    </button>
+    <>
+      <div
+        className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1"
+        data-testid={`lab-state-${id}`}
+      >
+        <StatePill tone={state.tone} title={state.help}>
+          {state.label}
+        </StatePill>
+        {state.detail && <span className="text-[12px] text-gray-600">{state.detail}</span>}
+        {state.link && (
+          <Link
+            href={state.link.href}
+            prefetch={false}
+            title={state.help}
+            className="text-[12px] font-medium text-gray-700 underline underline-offset-2 hover:text-gray-900"
+          >
+            {state.link.label} →
+          </Link>
+        )}
+      </div>
+      {state.waiting && (
+        <p
+          className="mt-1 text-[12px] text-gray-600"
+          data-testid={`lab-waiting-${id}`}
+          title={WAITING_HELP}
+        >
+          {state.waiting}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -391,9 +193,9 @@ function RoutesTable({
       <table className="min-w-full divide-y divide-gray-200">
         <thead>
           <tr>
-            <th className={TABLE_HEAD_CELL}>Model</th>
-            <th className={TABLE_HEAD_CELL}>Route</th>
-            <th className={TABLE_HEAD_CELL}>Batch work</th>
+            <th className={COLUMN_HEAD_CELL}>Model</th>
+            <th className={COLUMN_HEAD_CELL}>Route</th>
+            <th className={COLUMN_HEAD_CELL}>Batch work</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
@@ -416,17 +218,18 @@ function RoutesTable({
                   )}
                 </td>
                 <td className={TABLE_CELL}>
-                  {batch.allowed ? (
-                    <Pill tone="on">Allowed</Pill>
-                  ) : (
+                  {batch.state === 'allowed' ? (
+                    <span className={`${PILL} bg-emerald-50 text-emerald-700`}>Allowed</span>
+                  ) : batch.state === 'refused' ? (
                     <>
-                      <Pill tone="off">Not allowed</Pill>
-                      {batch.reasons.length > 0 && (
-                        <span className="mt-0.5 block text-[11px] text-gray-500">
-                          {batch.reasons.join('; ')}
-                        </span>
-                      )}
+                      <StatePill tone="neutral">Not allowed</StatePill>
+                      <span className="mt-0.5 block text-[11px] text-gray-500">
+                        {batch.reasons.join('; ')}
+                      </span>
                     </>
+                  ) : (
+                    // The machine's headline says why it is off; the route adds nothing.
+                    <span className="text-[12px] text-gray-500">Off with the machine</span>
                   )}
                 </td>
               </tr>
@@ -438,257 +241,167 @@ function RoutesTable({
   );
 }
 
-/** A batch count, or a dash when the gateway could not count. */
-function BatchCount({ value }: { value: number | null | undefined }) {
-  if (typeof value !== 'number') {
-    return (
-      <span className="text-gray-400" title="The gateway could not count them.">
-        —
-      </span>
-    );
-  }
-  return <>{value.toLocaleString('en-US')}</>;
-}
-
-function BatchTable({ machine }: { machine: LabMachine }) {
-  if (machine.batch.length === 0) {
-    return <p className="text-[12px] text-gray-500">No batch request is queued or running.</p>;
-  }
-  const models = [...machine.batch].sort((a, b) => a.model_id.localeCompare(b.model_id));
-  const uncounted = models.some(
-    (model) => typeof model.queued !== 'number' || typeof model.running !== 'number',
-  );
-  return (
-    <div className="space-y-1.5">
-      {uncounted && (
-        <p className="text-[12px] text-gray-500">
-          The gateway could not count the batch requests just now.
-        </p>
-      )}
-      <div className={`${PANEL} relative overflow-x-auto`}>
-        <table className="min-w-full divide-y divide-gray-200">
-          <thead>
-            <tr>
-              <th className={TABLE_HEAD_CELL}>Model</th>
-              <th className={`${TABLE_HEAD_CELL} text-right`}>Queued</th>
-              <th className={`${TABLE_HEAD_CELL} text-right`}>Running</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-gray-100">
-            {models.map((model) => (
-              <tr key={model.model_id} data-testid={`lab-batch-${model.model_id}`}>
-                <td className={`${TABLE_CELL} font-mono text-[12px] text-gray-900`}>
-                  {model.model_id}
-                </td>
-                <td className={`${TABLE_CELL} text-right tabular-nums`}>
-                  <BatchCount value={model.queued} />
-                </td>
-                <td className={`${TABLE_CELL} text-right tabular-nums`}>
-                  <BatchCount value={model.running} />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
 function EnginesTable({ engines, now }: { engines: EngineView[]; now: number }) {
-  if (engines.length === 0) {
-    return <p className="text-[12px] text-gray-500">The proxy lists no engine.</p>;
+  const shown = shownEngines(engines);
+  if (shown.length === 0) {
+    return (
+      <p className="text-[12px] text-gray-500">
+        {engines.length
+          ? 'The proxy lists no batch engine, and no interactive one is up.'
+          : 'The proxy lists no engine.'}
+      </p>
+    );
   }
   return (
     <div className={`${PANEL} relative overflow-x-auto`}>
       <table className="min-w-full divide-y divide-gray-200">
         <thead>
           <tr>
-            <th className={TABLE_HEAD_CELL}>Engine</th>
-            <th className={TABLE_HEAD_CELL}>State</th>
-            <th className={TABLE_HEAD_CELL}>GPUs</th>
-            <th className={`${TABLE_HEAD_CELL} text-right`}>In flight</th>
-            <th className={TABLE_HEAD_CELL}>Preempted</th>
+            <th className={COLUMN_HEAD_CELL}>Model</th>
+            <th className={COLUMN_HEAD_CELL}>State</th>
+            <th className={`${COLUMN_HEAD_CELL} text-right`}>In flight</th>
+            <th className={COLUMN_HEAD_CELL}>GPUs</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
-          {engines.map((engine, index) => (
-            <tr key={`${engine.model}\u0000${index}`} data-testid={`lab-engine-${engine.model}`}>
-              <td className={TABLE_CELL}>
-                <span className="font-mono text-[12px] text-gray-900">{engine.model}</span>
-                <span className="block text-[11px] text-gray-500">
-                  {engine.preemptible ? 'Batch, preemptible' : 'Interactive'}
-                </span>
-              </td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>
-                <Pill tone={ENGINE_TONE[engine.state] ?? 'warn'}>{engine.state}</Pill>
-                {engine.lastActivity !== null && (
-                  <span
-                    className="block text-[11px] text-gray-500"
-                    title={exactText(engine.lastActivity)}
-                  >
-                    active {agoText(engine.lastActivity, now)}
-                  </span>
-                )}
-              </td>
-              <td className={`${TABLE_CELL} tabular-nums`}>
-                {engine.gpus.length ? engine.gpus.join(', ') : '—'}
-              </td>
-              <td className={`${TABLE_CELL} text-right tabular-nums`}>
-                {engine.inFlight === null ? '—' : engine.inFlight.toLocaleString('en-US')}
-              </td>
-              <td className={TABLE_CELL}>
-                {engine.preempted ? (
-                  <>
-                    <span className="text-amber-800" title={engine.preempted.reason}>
-                      {preemptReasonText(engine.preempted.reason)}
+          {shown.map((engine, index) => {
+            const state = engineState(engine, now);
+            return (
+              <tr key={`${engine.model}\u0000${index}`} data-testid={`lab-engine-${engine.model}`}>
+                <td className={TABLE_CELL}>
+                  <span className="font-mono text-[12px] text-gray-900">{engine.model}</span>
+                  {!engine.preemptible && (
+                    <span
+                      className="block text-[11px] text-gray-500"
+                      title="Another service on the same proxy; it takes GPUs, but never batch work."
+                    >
+                      Interactive
                     </span>
-                    {engine.preempted.at !== null && (
-                      <span
-                        className="block text-[11px] text-gray-500"
-                        title={exactText(engine.preempted.at)}
-                      >
-                        {agoText(engine.preempted.at, now)}
-                      </span>
-                    )}
-                  </>
-                ) : (
-                  <span className="text-gray-400">—</span>
-                )}
-              </td>
-            </tr>
-          ))}
+                  )}
+                </td>
+                <td className={TABLE_CELL}>
+                  <StatePill tone={state.tone} title={state.title}>
+                    {state.label}
+                  </StatePill>
+                  {state.detail && (
+                    <span className="mt-0.5 block text-[11px] text-amber-800">{state.detail}</span>
+                  )}
+                </td>
+                <td className={`${TABLE_CELL} text-right tabular-nums`}>
+                  {engine.inFlight === null ? '—' : engine.inFlight.toLocaleString('en-US')}
+                </td>
+                <td className={`${TABLE_CELL} tabular-nums`}>
+                  {engine.gpus.length ? engine.gpus.join(', ') : '—'}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
   );
 }
 
-function GpusTable({ gpus, now }: { gpus: GpuView[]; now: number }) {
+const MEMORY_BAR: Record<GpuLine['use'], string> = {
+  batch: 'bg-blue-400',
+  interactive: 'bg-gray-400',
+  taken: 'bg-amber-400',
+  free: 'bg-gray-400',
+};
+
+function GpuList({ gpus, engines, now }: { gpus: GpuView[]; engines: EngineView[]; now: number }) {
   if (gpus.length === 0) {
     return <p className="text-[12px] text-gray-500">The proxy reports no GPU.</p>;
   }
   return (
-    <div className={`${PANEL} relative overflow-x-auto`}>
-      <table className="min-w-full divide-y divide-gray-200">
-        <thead>
-          <tr>
-            <th className={TABLE_HEAD_CELL}>GPU</th>
-            <th className={TABLE_HEAD_CELL}>Memory</th>
-            <th className={TABLE_HEAD_CELL}>Other processes</th>
-            <th className={TABLE_HEAD_CELL}>Hold</th>
-            <th className={TABLE_HEAD_CELL}>Clean</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-gray-100">
-          {gpus.map((gpu) => (
-            <tr key={gpu.index} data-testid={`lab-gpu-${gpu.index}`}>
-              <td className={`${TABLE_CELL} tabular-nums`}>{gpu.index}</td>
-              <td className={`${TABLE_CELL} whitespace-nowrap tabular-nums`}>{memoryText(gpu)}</td>
-              <td className={TABLE_CELL}>
-                {gpu.foreign === null ? (
-                  <span className="text-gray-400">—</span>
-                ) : gpu.foreign > 0 ? (
-                  <span className="font-medium text-amber-800">
-                    {count(gpu.foreign, 'process', 'processes')}
+    <ul className={`${PANEL} divide-y divide-gray-100`}>
+      {gpus.map((gpu) => {
+        const line = gpuLine(gpu, engines, now);
+        return (
+          <li
+            key={gpu.index}
+            data-testid={`lab-gpu-${gpu.index}`}
+            className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-[13px]"
+          >
+            <span className="w-12 shrink-0 tabular-nums text-gray-500">GPU {gpu.index}</span>
+            <span className="min-w-0 flex-1 text-gray-800" title={line.title}>
+              {line.text}
+            </span>
+            {line.memory && (
+              <span className="flex items-center gap-2 whitespace-nowrap text-[12px] tabular-nums text-gray-500">
+                {line.share !== null && (
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-1.5 w-16 overflow-hidden rounded-full bg-gray-100"
+                  >
+                    <span
+                      className={`block h-full ${MEMORY_BAR[line.use]}`}
+                      style={{ width: `${Math.round(line.share * 100)}%` }}
+                    />
                   </span>
-                ) : (
-                  'None'
                 )}
-              </td>
-              <td className={TABLE_CELL}>
-                {gpu.held ? (
-                  <Pill tone="warn" title="A lab member's hold file keeps batch engines off it.">
-                    Held
-                  </Pill>
-                ) : (
-                  <span className="text-gray-400">—</span>
-                )}
-              </td>
-              <td className={`${TABLE_CELL} whitespace-nowrap`}>
-                {gpu.cleanSince !== null ? (
-                  <span title={`No other process and no hold since ${exactText(gpu.cleanSince)}`}>
-                    since {agoText(gpu.cleanSince, now)}
-                  </span>
-                ) : (
-                  <span className="text-gray-400">—</span>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+                {line.memory}
+              </span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
+/** The proxy's engines and GPUs; a status problem only where the headline did not say it. */
 function LiveStatus({
   machine,
-  globalOn,
+  status,
+  on,
+  ready,
+  headlineSaysStatus,
   now,
 }: {
   machine: LabMachine;
-  globalOn: boolean;
+  status: StatusView | null;
+  on: boolean;
+  ready: boolean;
+  headlineSaysStatus: boolean;
   now: number;
 }) {
-  if (machine.status_error) {
-    return (
-      <AdminNotice tone="error">
-        Could not read the proxy&apos;s status: {machine.status_error}
-      </AdminNotice>
-    );
-  }
-  if (machine.status === null || machine.status === undefined) {
-    return (
-      <p className="text-[12px] text-gray-500">
-        {machine.status_url
-          ? 'The proxy sent no status.'
-          : 'No status URL: set one to see the proxy’s engines and GPUs here.'}
-      </p>
-    );
-  }
-  const status = readStatus(machine.status);
   if (!status) {
-    return (
-      <AdminNotice tone="error">
-        The proxy answered with a status this page cannot read.
-      </AdminNotice>
-    );
+    if (headlineSaysStatus) return null;
+    if (machine.status_error) {
+      return (
+        <p className="text-[12px] text-amber-800">
+          Could not read its proxy&apos;s status: {machine.status_error}
+        </p>
+      );
+    }
+    if (machine.status !== null && machine.status !== undefined) {
+      return (
+        <p className="text-[12px] text-amber-800">
+          Its proxy answered with a status this page cannot read.
+        </p>
+      );
+    }
+    // No status URL, or none sent: the Status URL line already shows which.
+    return null;
   }
-  const on = machineOn(machine, globalOn);
-  const mismatch = status.preemptibleEnabled !== null && status.preemptibleEnabled !== on;
   return (
     <div className="space-y-3">
-      <p className="text-[12px] text-gray-500">
-        {status.proxy ? (
-          <>
-            Proxy <span className="font-mono text-gray-700">{status.proxy}</span>
-          </>
-        ) : (
-          'The proxy'
-        )}
-        {status.time !== null && (
-          <span title={exactText(status.time)}>, as of {clockText(status.time)}</span>
-        )}
-        {status.preemptibleEnabled !== null &&
-          (status.preemptibleEnabled
-            ? '. It starts batch engines.'
-            : '. It refuses to start batch engines.')}
-      </p>
-      {mismatch && (
+      {ready && !on && status.preemptibleEnabled === true && (
         <AdminNotice tone="warning" role="status">
-          {on
-            ? 'The proxy refuses batch engines although batch work is on for this machine here, so the batch requests sent to it go back to the queue. Switching the machine off and on again tells the proxy again.'
-            : 'The proxy still accepts batch engines although batch work is off for this machine here. The gateway sends it no batch requests, and an idle batch engine stops after the proxy’s idle timeout.'}
+          Its proxy still accepts batch engines although batch work is off here. The gateway sends
+          it no batch requests, and a batch engine there stops once it is idle.
         </AdminNotice>
       )}
-      <div>
-        <h5 className={`${FIELD_LABEL} mb-1.5`}>Engines</h5>
-        <EnginesTable engines={status.engines} now={now} />
-      </div>
-      <div>
-        <h5 className={`${FIELD_LABEL} mb-1.5`}>GPUs</h5>
-        <GpusTable gpus={status.gpus} now={now} />
+      <div className="grid gap-4 xl:grid-cols-2">
+        <div>
+          <h4 className={`${GROUP_LABEL} mb-1.5`}>Engines</h4>
+          <EnginesTable engines={status.engines} now={now} />
+        </div>
+        <div>
+          <h4 className={`${GROUP_LABEL} mb-1.5`}>GPUs</h4>
+          <GpuList gpus={status.gpus} engines={status.engines} now={now} />
+        </div>
       </div>
     </div>
   );
@@ -767,11 +480,12 @@ function MachineEditor({
           className={`${TEXT_FIELD} font-mono ${urlCheck.ok ? '' : FIELD_INVALID}`}
         />
         {urlCheck.ok ? (
-          <p className={FIELD_HINT}>
-            The machine proxy&apos;s <code>/admin/status</code>, as the gateway reaches it. The
-            gateway reads it with its local key, and tells <code>/admin/preemptible</code> on the
-            same address when batch work on the machine starts or stops. Empty: no live status, and
-            the proxy is not told.
+          <p
+            className={FIELD_HINT}
+            title="The gateway reads it with its local key, and tells /admin/preemptible at the same address when batch work on the machine starts or stops."
+          >
+            The proxy&apos;s <code>/admin/status</code> as the gateway reaches it; empty for no live
+            status.
           </p>
         ) : (
           <p className="mt-1 text-[11px] text-red-600" role="alert">
@@ -780,7 +494,7 @@ function MachineEditor({
         )}
       </div>
       {!machine.configured && !blocked && (
-        <p className="text-[12px] text-gray-600">The machine stays off until you switch it on.</p>
+        <p className="text-[12px] text-gray-600">It stays off until you switch it on.</p>
       )}
       {blocked && (
         <p className="text-[12px] text-amber-800" role="status">
@@ -799,7 +513,7 @@ function MachineEditor({
           disabled={busy || blocked || !valid}
           aria-busy={busy || undefined}
         >
-          {machine.configured ? 'Save' : 'Configure'}
+          Save
         </button>
       </div>
     </form>
@@ -817,7 +531,7 @@ function MachinePanel({
   onEdit,
   onCancelEdit,
   onSave,
-  onRemove,
+  onForget,
 }: {
   machine: LabMachine;
   globalOn: boolean;
@@ -830,13 +544,16 @@ function MachinePanel({
   onEdit: () => void;
   onCancelEdit: () => void;
   onSave: (label: string | null, statusUrl: string | null) => Promise<string | null>;
-  onRemove: () => void;
+  onForget: () => void;
 }) {
   const headingId = `${useId()}-machine`;
   const switchedOn = machine.configured && machine.enabled;
   // Before the settings are read, every machine arrives blank, and a write
   // built from that would replace what is stored.
   const locked = busy || !ready;
+  const state = machineState(machine, globalOn, ready, now);
+  const status =
+    machine.status !== null && machine.status !== undefined ? readStatus(machine.status) : null;
   return (
     <section
       aria-labelledby={headingId}
@@ -852,26 +569,22 @@ function MachinePanel({
             {machine.label && (
               <span className="font-mono text-[12px] text-gray-500">{machine.id}</span>
             )}
-            <MachineStatePill machine={machine} globalOn={globalOn} ready={ready} />
           </div>
-          {ready && !machine.configured && (
-            <p className="mt-1 max-w-3xl text-[12px] text-gray-500">
-              Routes name this machine, but the gateway has no settings for it, so it takes no batch
-              work. Configure it to give it a label and a status URL.
-            </p>
-          )}
-          {machine.configured && !editing && (
-            <p className="mt-1 break-all text-[12px] text-gray-500">
-              Status URL:{' '}
-              {machine.status_url ? (
-                <span className="font-mono text-gray-700">{machine.status_url}</span>
-              ) : (
-                'none'
-              )}
-            </p>
-          )}
+          <MachineHeadline id={machine.id} state={state} />
+          {machine.configured &&
+            !editing &&
+            (machine.status_url ? (
+              <p
+                className="mt-1 break-all font-mono text-[11px] text-gray-500"
+                title="Status URL: its proxy's /admin/status as the gateway reaches it"
+              >
+                {machine.status_url}
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-gray-500">No status URL</p>
+            ))}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           {!editing && (
             <button type="button" className={ROW_ACTION} disabled={locked} onClick={onEdit}>
               {machine.configured ? 'Edit' : 'Configure'}
@@ -882,16 +595,28 @@ function MachinePanel({
               type="button"
               className={ROW_ACTION_DANGER}
               disabled={locked}
-              onClick={onRemove}
+              onClick={onForget}
             >
-              Remove
+              Forget settings
             </button>
           )}
+          {/* The switch is the permission; with every lab machine off it is kept
+              but does nothing until they are on again. */}
+          <span
+            className={`ml-1 text-[12px] ${ready && !globalOn ? 'text-gray-400' : 'text-gray-600'}`}
+            title={
+              ready && !globalOn
+                ? 'Off for all machines: this switch applies once batch work on lab machines is on.'
+                : undefined
+            }
+          >
+            {ready && !globalOn ? 'Batch work (overridden)' : 'Batch work'}
+          </span>
           <Switch
             checked={switchedOn}
-            label={`Batch work on ${machine.id}`}
+            aria-label={`Batch work on ${machine.id}`}
             disabled={locked}
-            onClick={onToggle}
+            onCheckedChange={onToggle}
           />
         </div>
       </div>
@@ -906,17 +631,17 @@ function MachinePanel({
         />
       )}
 
+      <LiveStatus
+        machine={machine}
+        status={status}
+        on={machineOn(machine, globalOn)}
+        ready={ready}
+        headlineSaysStatus={state.kind === 'no_status'}
+        now={now}
+      />
       <div>
-        <h4 className={`${FIELD_LABEL} mb-1.5`}>Routes</h4>
+        <h4 className={`${GROUP_LABEL} mb-1.5`}>Routes</h4>
         <RoutesTable machine={machine} globalOn={globalOn} ready={ready} />
-      </div>
-      <div>
-        <h4 className={`${FIELD_LABEL} mb-1.5`}>Batch requests for these models, on any route</h4>
-        <BatchTable machine={machine} />
-      </div>
-      <div>
-        <h4 className={`${FIELD_LABEL} mb-1.5`}>Live status</h4>
-        <LiveStatus machine={machine} globalOn={globalOn} now={now} />
       </div>
     </section>
   );
@@ -941,9 +666,8 @@ function SyncFailures({
         ))}
       </ul>
       <p>
-        The gateway&apos;s routing already follows the switch. A proxy that missed a stop keeps its
-        batch engines until its idle timeout stops them; one that missed a start keeps refusing
-        them, and batch requests sent to it go back to the queue.
+        Routing already follows the switch. A proxy that missed a stop keeps its batch engines until
+        they are idle; one that missed a start keeps refusing them.
       </p>
     </AdminNotice>
   );
@@ -952,9 +676,9 @@ function SyncFailures({
 /**
  * Admin → Batches → Lab machines: lab GPUs that serve batch requests only and
  * give their GPUs back on demand. A global switch and one per machine decide
- * whether they run batch work; each machine shows its routes, the batch
- * requests of its models and its proxy's live engines and GPUs. Reads the
- * machines again every 15 seconds while the page is shown.
+ * whether they may take batch work; each machine's headline says what it does
+ * now and what waits for its models, then its engines, GPUs and routes. Reads
+ * the machines again every 15 seconds while the page is shown.
  */
 export function LabMachinesTab() {
   const writes = useConfirmAction();
@@ -964,7 +688,8 @@ export function LabMachinesTab() {
   const [writeError, setWriteError] = useState<string | null>(null);
   const [syncFailures, setSyncFailures] = useState<LabMachineProxySync[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now() / 1000);
+  const [refreshedAt, setRefreshedAt] = useState<number | null>(null);
+  const now = useNowSeconds();
   const generation = useRef(0);
 
   const load = useCallback(async () => {
@@ -975,13 +700,11 @@ export function LabMachinesTab() {
       if (mine !== generation.current) return;
       setData(next);
       setError(null);
+      setRefreshedAt(Date.now() / 1000);
     } catch (err) {
       if (mine === generation.current) setError(getErrorMessage(err));
     } finally {
-      if (mine === generation.current) {
-        setLoading(false);
-        setNow(Date.now() / 1000);
-      }
+      if (mine === generation.current) setLoading(false);
     }
   }, []);
 
@@ -1069,8 +792,8 @@ export function LabMachinesTab() {
           </p>
           {!machine.status_url && (
             <p>
-              It has no status URL, so its proxy is not told: a batch engine there stops after the
-              proxy&apos;s idle timeout.
+              It has no status URL, so its proxy is not told: a batch engine there stops once it is
+              idle.
             </p>
           )}
         </>
@@ -1108,11 +831,11 @@ export function LabMachinesTab() {
     return failure;
   };
 
-  const removeMachine = (machine: LabMachine) => {
+  const forgetMachine = (machine: LabMachine) => {
     if (!data?.ready) return;
     setWriteError(null);
     writes.request({
-      title: `Remove the settings of ${machineName(machine)}?`,
+      title: `Forget the settings of ${machineName(machine)}?`,
       body: (
         <>
           <p>
@@ -1120,14 +843,11 @@ export function LabMachinesTab() {
             <span className="font-mono">{machine.id}</span> and turns it off: if it runs batch work,
             that stops as when it is switched off.
           </p>
-          <p>
-            Routes that name it stay; while any does, it shows here as not configured until it is
-            configured again.
-          </p>
+          <p>The machine stays listed here, as not configured, while any route names it.</p>
         </>
       ),
-      confirmLabel: 'Remove',
-      busyLabel: 'Removing…',
+      confirmLabel: 'Forget settings',
+      busyLabel: 'Forgetting…',
       tone: 'danger',
       run: async () => {
         await afterWrite(await deleteLabMachine(machine.id));
@@ -1138,9 +858,9 @@ export function LabMachinesTab() {
 
   const refresh = (
     <div className="flex items-center gap-2">
-      {data && (
-        <span className="text-[11px] text-gray-500" title={exactText(now)}>
-          As of {clockText(now)}
+      {refreshedAt !== null && (
+        <span className="text-[11px] text-gray-500" title={exactText(refreshedAt)}>
+          Updated {agoText(refreshedAt, now)}
         </span>
       )}
       <button
@@ -1157,10 +877,9 @@ export function LabMachinesTab() {
 
   const description = (
     <>
-      Lab GPUs that serve batch requests only. A batch engine there gives its GPUs back at once to
-      interactive models on the same proxy and to lab members&apos; own jobs, and the batch requests
-      it was running go back to the queue without counting as failures. Interactive requests never
-      use a lab route. Refreshes every 15 seconds.
+      Lab GPUs that serve batch requests only. A batch engine there gives its GPUs back at once when
+      a lab member or an interactive model needs them, and its requests go back to the queue without
+      counting as failures.
     </>
   );
 
@@ -1189,8 +908,7 @@ export function LabMachinesTab() {
         {!data.ready && (
           <AdminNotice tone="warning" role="status">
             The gateway could not read the lab machine settings, so every lab machine counts as off
-            until it can. The switches and settings below are not the stored ones, so changes wait
-            until it can read them; this page checks again every 15 seconds.
+            and changes wait until it can. The switches below are not the stored ones.
           </AdminNotice>
         )}
         {writeError && (
@@ -1202,20 +920,25 @@ export function LabMachinesTab() {
           <SyncFailures failures={syncFailures} onDismiss={() => setSyncFailures([])} />
         )}
 
-        <div className={`${PANEL} flex items-start justify-between gap-4 p-4`}>
+        <div className={`${PANEL} flex items-center justify-between gap-4 p-4`}>
           <div className="min-w-0">
-            <p className="text-[13px] font-medium text-gray-900">{GLOBAL_SWITCH}</p>
+            <p className="text-[13px] font-medium text-gray-900">
+              {GLOBAL_SWITCH}:{' '}
+              <span className={data.enabled ? 'text-emerald-700' : 'text-gray-600'}>
+                {data.enabled ? 'On' : 'Off'}
+              </span>
+            </p>
             <p className="mt-0.5 text-[12px] text-gray-500">
               {data.enabled
-                ? 'On: each machine switched on below takes batch work.'
-                : 'Off: no lab machine takes batch work, whatever its own switch.'}
+                ? 'Each machine switched on below may take batch work.'
+                : 'No lab machine takes batch work, whatever its own switch.'}
             </p>
           </div>
           <Switch
             checked={data.enabled}
-            label={GLOBAL_SWITCH}
+            aria-label={GLOBAL_SWITCH}
             disabled={writes.busy || !data.ready}
-            onClick={toggleGlobal}
+            onCheckedChange={toggleGlobal}
           />
         </div>
 
@@ -1239,7 +962,7 @@ export function LabMachinesTab() {
               onEdit={() => setEditing(machine.id)}
               onCancelEdit={() => setEditing(null)}
               onSave={(label, statusUrl) => saveSettings(machine, label, statusUrl)}
-              onRemove={() => removeMachine(machine)}
+              onForget={() => forgetMachine(machine)}
             />
           ))
         )}

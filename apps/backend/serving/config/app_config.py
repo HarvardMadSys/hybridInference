@@ -173,6 +173,8 @@ class _State:
     discovered: dict[str, DiscoveredReference] = field(default_factory=dict)
     #: Stored values that could not be applied, with the reason.
     invalid: dict[str, str] = field(default_factory=dict)
+    #: Safe diagnostics from constructing routers against the boot catalog.
+    router_failures: dict[str, str] = field(default_factory=dict)
     #: Environment values that break a rule with a stored value, with the rule.
     #: The stored value wins, so their default applies instead.
     environment_aside: dict[str, str] = field(default_factory=dict)
@@ -307,6 +309,70 @@ def _document_entry(key: str) -> ConfigEntry | None:
         return None
     entry = _STATE.entries.get(key) or registry.static_entry(key)
     return entry if entry is not None and entry.validator is not None else None
+
+
+def _inline_cookies(key: str, raw: str | None) -> tuple[str, ...]:
+    """Where the document *raw*, set as *key*, holds a cookie inline; empty for any other value.
+
+    A document saved before cookies counted as credentials. It stays in force
+    (its validator lets the cookie through), but no write stores one
+    (:func:`_cookie_problem`), and the Settings tab, backups and the audit log
+    never show it.
+    """
+    from serving.config.documents import inline_cookies
+
+    return inline_cookies(key, raw)
+
+
+def _cookie_problem(key: str, raw: str | None) -> str | None:
+    """Why a write cannot store *raw* as *key*: a document holding a cookie inline."""
+    from serving.config.documents import inline_cookie_problem
+
+    return inline_cookie_problem(key, raw)
+
+
+def _catalog_default_router(rows: Mapping[str, ConfigRow]) -> str:
+    """Mirror bootstrap using the proposed settings, including pending restarts."""
+    from routing.config import routing_config_from_data
+    from serving.config.documents import parse
+
+    raw = _resolve(rows, "ROUTING_POLICY", _document_entry("ROUTING_POLICY"))
+    try:
+        name = routing_config_from_data(parse(raw or "")).default_router
+    except ValueError:
+        # An invalid policy has its own diagnostic and falls back at boot.
+        name = "fixed"
+    flag = registry.static_entry("ENABLE_ROUTEWISE")
+    if name == "fixed" and flag and _typed(flag, _resolve(rows, flag.key, flag)) is True:
+        return "routewise"
+    return name
+
+
+def _catalog_entry_problem(
+    key: str, raw: str | None, rows: Mapping[str, ConfigRow] | None = None
+) -> str | None:
+    """Why a write cannot store *raw* as *key*: invalid model entries in ``MODEL_CATALOG``.
+
+    An already-stored catalog with an invalid entry stays in force so its valid
+    models keep serving and Admin still shows the full catalog for repair, while
+    reporting the invalid entry and refusing any write that leaves one behind.
+    """
+    from serving.config.documents import catalog_entry_problem
+
+    if key != "MODEL_CATALOG" or not raw:
+        return None
+    default = _catalog_default_router(rows) if rows is not None else None
+    return catalog_entry_problem(key, raw, default_router=default)
+
+
+def record_router_failure(model_id: str, *, nimbus: bool) -> None:
+    """Keep boot-only problems visible without exposing expanded values or exceptions."""
+    reason = (
+        "Nimbus could not initialize. Check the admission and cloud routes after key resolution"
+        if nimbus
+        else "Router initialization failed. Check router parameters and backend logs"
+    )
+    _STATE.router_failures[model_id] = f"{reason} (model {model_id!r})"
 
 
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
@@ -473,7 +539,17 @@ def _validator_problem(exc: BaseException) -> str:
     return reason
 
 
-def _environ_value(key: str, entry: ConfigEntry | None) -> str | None:
+def _folded_environ() -> dict[str, str]:
+    """Snapshot case-folded environment variables once for bulk reads; first match wins."""
+    folded: dict[str, str] = {}
+    for name, candidate in os.environ.items():
+        folded.setdefault(name.lower(), candidate)
+    return folded
+
+
+def _environ_value(
+    key: str, entry: ConfigEntry | None, *, folded_env: Mapping[str, str] | None = None
+) -> str | None:
     """Return *key*'s environment value as the code that reads it would find it.
 
     ``Settings`` matches variable names case-insensitively, so a lower-case
@@ -485,18 +561,26 @@ def _environ_value(key: str, entry: ConfigEntry | None) -> str | None:
     if value is not None or entry is None or entry.field is None:
         return value
     folded = key.lower()
+    if folded_env is not None:
+        return folded_env.get(folded)
     for name, candidate in os.environ.items():
         if name.lower() == folded:
             return candidate
     return None
 
 
-def _resolve(rows: Mapping[str, ConfigRow], key: str, entry: ConfigEntry | None) -> str | None:
+def _resolve(
+    rows: Mapping[str, ConfigRow],
+    key: str,
+    entry: ConfigEntry | None,
+    *,
+    folded_env: Mapping[str, str] | None = None,
+) -> str | None:
     """Resolve *key* against *rows*, then the environment, then the default."""
     row = rows.get(key)
     if row is not None:
         return row.value
-    value = _environ_value(key, entry)
+    value = _environ_value(key, entry, folded_env=folded_env)
     if value is not None:
         return value
     return entry.default if entry is not None else None
@@ -513,7 +597,16 @@ def _refusal(key: str, entry: ConfigEntry | None) -> str | None:
     return problem
 
 
-def _in_force_raw(key: str, entry: ConfigEntry | None) -> tuple[str | None, str]:
+_UNSET = object()
+
+
+def _in_force_raw(
+    key: str,
+    entry: ConfigEntry | None,
+    *,
+    refusal: object = _UNSET,
+    folded_env: Mapping[str, str] | None = None,
+) -> tuple[str | None, str]:
     """Return the value configured for *key* and its source: database, environment or default.
 
     A stored row that cannot apply is passed over, and so is an environment
@@ -521,9 +614,10 @@ def _in_force_raw(key: str, entry: ConfigEntry | None) -> tuple[str | None, str]
     its own is reported as it is: the gateway does not start on it.)
     """
     row = _STATE.rows.get(key)
-    if row is not None and _refusal(key, entry) is None:
+    row_refusal = _refusal(key, entry) if refusal is _UNSET else refusal
+    if row is not None and row_refusal is None:
         return row.value, "database"
-    value = _environ_value(key, entry)
+    value = _environ_value(key, entry, folded_env=folded_env)
     if (
         value is not None
         and key not in _STATE.environment_aside
@@ -556,6 +650,11 @@ def configured_value(key: str, default: str | None = None) -> str | None:
     if entry is not None and _value_problem(entry, value):
         return default
     return value if value is not None else default
+
+
+async def transaction_document(transaction: AppConfigStore, key: str) -> str:
+    """Resolve a document inside a write transaction, including an environment seed."""
+    return _resolve(await transaction.fetch_all(), key, _document_entry(key)) or ""
 
 
 def _configured(key: str) -> str:
@@ -982,7 +1081,9 @@ def _group_managed(key: str) -> bool:
     return group is not None and group.owns(_STATE.contracts)
 
 
-def _restart_pending(key: str, entry: ConfigEntry) -> bool:
+def _restart_pending(
+    key: str, entry: ConfigEntry, *, folded_env: Mapping[str, str] | None = None
+) -> bool:
     if _group_managed(key):
         # Applied live; the group's own status says whether it has.
         return False
@@ -993,9 +1094,11 @@ def _restart_pending(key: str, entry: ConfigEntry) -> bool:
         booted = published if published is not None else entry.default
         booted_set = published is not None
     else:
-        booted = _resolve(_STATE.boot_rows, key, entry)
-        booted_set = key in _STATE.boot_rows or _environ_value(key, entry) is not None
-    current = _resolve(_STATE.rows, key, entry)
+        booted = _resolve(_STATE.boot_rows, key, entry, folded_env=folded_env)
+        booted_set = (
+            key in _STATE.boot_rows or _environ_value(key, entry, folded_env=folded_env) is not None
+        )
+    current = _resolve(_STATE.rows, key, entry, folded_env=folded_env)
     if _comparable(entry, booted) != _comparable(entry, current):
         return True
     if registry.managed_group(key) is None:
@@ -1003,26 +1106,32 @@ def _restart_pending(key: str, entry: ConfigEntry) -> bool:
     # A group's key serves its caller's default while unset (config_value), so
     # setting it to the registered default, or resetting it, changes what a
     # restart serves even though the typed value is the same.
-    current_set = key in _STATE.rows or _environ_value(key, entry) is not None
+    current_set = (
+        key in _STATE.rows or _environ_value(key, entry, folded_env=folded_env) is not None
+    )
     return booted_set != current_set
 
 
-def _compute_health() -> ConfigHealth:
+def _compute_health(*, folded_env: Mapping[str, str] | None = None) -> ConfigHealth:
+    folded = _folded_environ() if folded_env is None else folded_env
     context = _requirement_context()
     missing: list[str] = []
     pending: list[str] = []
     for key, entry in _STATE.entries.items():
-        if entry.is_required(context) and not _configured(key).strip():
+        if (
+            entry.is_required(context)
+            and not (_in_force_raw(key, entry, folded_env=folded)[0] or "").strip()
+        ):
             missing.append(key)
-        if entry.restart_required and _restart_pending(key, entry):
+        if entry.restart_required and _restart_pending(key, entry, folded_env=folded):
             pending.append(key)
     return ConfigHealth(missing=tuple(missing), pending_restart=tuple(pending))
 
 
-def refresh_health() -> ConfigHealth:
+def refresh_health(*, folded_env: Mapping[str, str] | None = None) -> ConfigHealth:
     """Recompute :func:`get_config_health`, e.g. after a runtime setting changed."""
     try:
-        _STATE.health = _compute_health()
+        _STATE.health = _compute_health(folded_env=folded_env)
     except Exception:
         logger.warning("Configuration health check failed", exc_info=True)
     return _STATE.health
@@ -1189,6 +1298,7 @@ def _apply(
     state.generation += 1
     if boot:
         state.boot_rows = dict(rows)
+        state.router_failures.clear()
     state.rows = rows
     state.discovered = _discover(rows)
     state.resets = dict(resets or {})
@@ -1216,6 +1326,24 @@ def _apply(
         logger.exception("Applying stored settings failed; keeping the previous values")
     for key, problem in refused.items():
         logger.warning("Ignoring stored %s: %s", key, problem)
+    for key, row in rows.items():
+        cookies = () if key in refused else _inline_cookies(key, row.value)
+        if cookies:
+            logger.warning(
+                "Stored %s holds a cookie inline at %s: it is served, but kept off the Settings "
+                "tab, backups and the audit log, and no save stores it again. Move each cookie "
+                "to a secret setting and write ${NAME} in its place.",
+                key,
+                ", ".join(cookies),
+            )
+        entry_problem = None if key in refused else _catalog_entry_problem(key, row.value, rows)
+        if entry_problem is not None:
+            logger.warning(
+                "Stored %s has invalid model entries (%s): valid models remain in force, and "
+                "invalid entries are skipped until corrected in Admin.",
+                key,
+                entry_problem,
+            )
     logging_utils.setup_logging()
     _notify()
     refresh_health()
@@ -1332,6 +1460,26 @@ async def _import_environment(
             problem = _value_problem(entry, value)
             if problem is not None:
                 logger.warning("Not importing invalid %s from the environment: %s", key, problem)
+                continue
+            # Nor one that holds a cookie inline or an invalid catalog entry,
+            # which still applies its valid models from the environment.
+            problem = _cookie_problem(key, value)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. It applies from the environment "
+                    "until the cookie moves to a secret setting.",
+                    key,
+                    problem,
+                )
+                continue
+            problem = _catalog_entry_problem(key, value, rows)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. Valid models still apply from "
+                    "the environment until the catalog is corrected.",
+                    key,
+                    problem,
+                )
                 continue
         rule = in_force.overridden.get(key)
         if rule is not None:
@@ -1817,7 +1965,9 @@ def _stored_form(entry: ConfigEntry, value: Any) -> str:
         raw = value
     else:
         raise ConfigUpdateError(400, f"{key}: must be a string.")
-    problem = _value_problem(entry, raw)
+    problem = (
+        _value_problem(entry, raw) or _cookie_problem(key, raw) or _catalog_entry_problem(key, raw)
+    )
     if problem:
         raise ConfigUpdateError(400, f"{key}: {problem}.")
     return raw
@@ -1891,6 +2041,17 @@ def _damage(
                     "variable first"
                 )
             return _Damage(key, (problem,))
+    # Only the complete proposed snapshot can decide which strategy owns
+    # inherited router_params. This covers saves, resets and backup restores.
+    if {"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"}.intersection(written):
+        catalog = _document_entry("MODEL_CATALOG")
+        raw = _resolve(after, "MODEL_CATALOG", catalog)
+        problem = _catalog_entry_problem("MODEL_CATALOG", raw, after)
+        if problem and (
+            "MODEL_CATALOG" in written
+            or problem != _catalog_entry_problem("MODEL_CATALOG", raw, rows)
+        ):
+            return _Damage("MODEL_CATALOG", (problem,))
     if not any(
         (entry := registry.static_entry(key)) is not None and entry.field is not None
         for key in written
@@ -2009,6 +2170,25 @@ async def _transact(
     raise AssertionError("unreachable")
 
 
+async def _validate_managed_targets(
+    transaction: AppConfigStore,
+    target: Mapping[str, ConfigRow],
+    changed: Iterable[str],
+    updated_by: str,
+) -> None:
+    # A catalog destination may be a whole-value ${SETTING} reference. Check
+    # the proposed snapshot even when only the referenced URL has changed.
+    raw = _resolve(target, "MODEL_CATALOG", _document_entry("MODEL_CATALOG")) or ""
+    if not any(key == "MODEL_CATALOG" or "${" + key + "}" in raw for key in changed):
+        return
+    from serving.config.nimbus_catalog import validate_catalog_write
+
+    try:
+        await validate_catalog_write(transaction, raw, updated_by=updated_by, target=target)
+    except ValueError as exc:
+        raise ConfigUpdateError(422, str(exc)) from exc
+
+
 async def update(
     values: Mapping[str, Any],
     new_secrets: Mapping[str, bool] | None = None,
@@ -2104,10 +2284,12 @@ async def update(
                 )
             flagged.append(key)
             changes.append(ConfigChange(key, True, marked_secret=True, flag_only=True))
-        damage = _damage(rows, {**rows, **{row.key: row for row in pending}}, list(values))
+        target = {**rows, **{row.key: row for row in pending}}
+        damage = _damage(rows, target, list(values))
         if damage is not None:
             raise ConfigUpdateError(400, damage.saving())
         if pending:
+            await _validate_managed_targets(transaction, target, values, updated_by)
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
@@ -2179,6 +2361,7 @@ async def delete(
             if damage is not None:
                 raise ConfigUpdateError(409, damage.resetting())
             new_raw = _resolve(remaining, key, entry)
+            await _validate_managed_targets(transaction, remaining, [key], updated_by)
             # As for update: neither a secret row's value nor a document its
             # validator refuses (the stored one, or the environment's that the
             # reset puts back) reaches the audit log.
@@ -2208,30 +2391,45 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     (:func:`~serving.config.app_config_registry.is_offered`), except one that
     needs the administrator: missing, refused, or waiting for a restart.
     """
-    from serving.config.documents import KEY_KINDS
+    from serving.config.documents import KEY_KINDS, withhold_inline_cookies
 
     state = _STATE
-    health = refresh_health()
+    folded_env = _folded_environ()
+    health = refresh_health(folded_env=folded_env)
     context = _requirement_context()
     missing = set(health.missing)
     pending = set(health.pending_restart)
     entries: list[dict[str, Any]] = []
     for key, entry in state.entries.items():
-        invalid = _refusal(key, entry)
+        row = state.rows.get(key)
+        refusal = _refusal(key, entry)
+        raw, source = _in_force_raw(key, entry, refusal=refusal, folded_env=folded_env)
+        invalid = refusal or (
+            _catalog_entry_problem(key, raw, state.rows) if source != "default" else None
+        )
+        if (
+            key == "MODEL_CATALOG"
+            and source != "default"
+            and state.router_failures
+            and not pending.intersection({"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"})
+        ):
+            failures = [
+                message
+                for model_id, message in state.router_failures.items()
+                if f"model {model_id!r}" not in (invalid or "")
+            ]
+            invalid = "; ".join(filter(None, [invalid, *failures[:_REASONS_SHOWN]]))
         if offered_only and not (
             registry.is_offered(entry) or invalid or key in missing or key in pending
         ):
             continue
-        row = state.rows.get(key)
         # A reset row stores no value but still records who reset the setting
         # and when; the console offers "Mark as secret" on it by that stamp.
         stamped = row if row is not None else state.resets.get(key)
-        environ_value = _environ_value(key, entry)
-        # What is in force: a refused row reports the environment or default
-        # that applies in its place, and an environment value a stored value
-        # wins over reports its default.
-        raw, source = _in_force_raw(key, entry)
+        environ_value = _environ_value(key, entry, folded_env=folded_env)
         secret = entry.secret or (row is not None and row.secret)
+        # A cookie a document holds inline is a credential the page never gets.
+        shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
         entries.append(
             {
                 "key": key,
@@ -2242,7 +2440,7 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
                 "required": entry.is_required(context),
                 "missing": key in missing,
                 "is_set": bool(raw and raw.strip()),
-                "value": None if secret else _typed(entry, raw),
+                "value": None if secret else _typed(entry, shown),
                 "default": None if secret else _typed(entry, entry.default),
                 "source": source,
                 "restart_required": entry.restart_required,
@@ -2306,17 +2504,18 @@ def entry(key: str) -> ConfigEntry | None:
 #: Categories every setting of which is security-relevant (:func:`security_relevant`).
 #: The two that hold the application documents are among them: the model catalog
 #: and the routing policy say where requests go, the single sign-on providers who
-#: may sign in.
+#: may sign in. So is sign-up: who hears about new accounts, and the per-address
+#: limits and captcha that hold back mass registration.
 SECURITY_CATEGORIES: frozenset[str] = frozenset(
-    {"security", "network", "phone", "privacy", "models", "application"}
+    {"security", "network", "phone", "privacy", "models", "application", "signup"}
 )
 
-#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes,
-#: who hears about new accounts and where users are told to write, the identity
-#: issuer's keys and redirects, which applications may be handed an API key on
-#: a user's account and which models are reserved for them, private batch
-#: webhook targets and who may submit batches, request content storage, whether
-#: alerts are sent at all, and the request body limit.
+#: Security-relevant settings outside :data:`SECURITY_CATEGORIES`: where mail goes
+#: and where users are told to write, the identity issuer's keys and redirects,
+#: which applications may be handed an API key on a user's account and which
+#: models are reserved for them, private batch webhook targets and who may
+#: submit batches, request content storage, whether alerts are sent at all, and
+#: the request body limit.
 SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "EMAIL_PROVIDER",
@@ -2325,7 +2524,6 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
         "SMTP_USER",
         "CLOUDFLARE_ACCOUNT_ID",
         "SMTP_FROM_EMAIL",
-        "SIGNUP_NOTIFY_EMAILS",
         "SITE_SUPPORT_EMAIL",
         "IDENTITY_ISSUER",
         "IDENTITY_ALLOWED_REDIRECTS",
@@ -2348,10 +2546,11 @@ SECURITY_SETTING_KEYS: frozenset[str] = frozenset(
 def security_relevant(key: str) -> bool:
     """Whether changing *key* needs the signed-in administrator's confirmation and password.
 
-    What signs and encrypts, who administers and who may sign in, which networks
-    are trusted, where the gateway sends requests, credentials, mail and users,
-    what it stores and whether it reports trouble: every secret, every setting
-    of :data:`SECURITY_CATEGORIES`, every variable a configuration file
+    What signs and encrypts, who administers and who may sign in, how fast
+    accounts may be registered, which networks are trusted, where the gateway
+    sends requests, credentials, mail and users, what it stores and whether it
+    reports trouble: every secret, every setting of
+    :data:`SECURITY_CATEGORIES`, every variable a configuration file
     references or an administrator adds, every ``*_URL`` setting and the keys in
     :data:`SECURITY_SETTING_KEYS`. A name with no entry is a variable a change
     would add, which a configuration file reads. A configuration restore lists
@@ -2396,8 +2595,16 @@ def _is_secret_row(key: str, row: ConfigRow, entries: Mapping[str, ConfigEntry])
 
 
 def _invalid_document(entry: ConfigEntry, raw: str | None) -> bool:
-    """Whether *raw* is a document its validator refuses, which may carry a credential inline."""
-    return entry.validator is not None and _value_problem(entry, raw) is not None
+    """Whether *raw* is a document no write would store, which may carry a credential inline.
+
+    One its validator refuses, one that holds a cookie inline
+    (:func:`_inline_cookies`), or a catalog with an invalid model entry.
+    """
+    return entry.validator is not None and (
+        _value_problem(entry, raw) is not None
+        or bool(_inline_cookies(entry.key, raw))
+        or _catalog_entry_problem(entry.key, raw) is not None
+    )
 
 
 async def export_rows(*, include_secret_values: bool = False) -> list[dict[str, Any]]:
@@ -2499,6 +2706,8 @@ def _plan_restore(
             leave the configuration in force worse; 403 for an
             environment-only name.
     """
+    from serving.config.documents import KEY_KINDS
+
     preserved_immutable: set[str] = set()
     not_restored: set[str] = set()
     seen_keys: set[str] = set()
@@ -2536,6 +2745,14 @@ def _plan_restore(
                 not_restored.add(key)
             continue
         raw = "" if raw_val is None else str(raw_val)
+        if key in KEY_KINDS:
+            # A backup marks a document secret only to withhold a credential
+            # it held inline (_is_secret_row): no document is a secret setting.
+            # The value restored here holds none, or the check below refuses
+            # it, and a row's flag is one-way: carried over, the mark would keep
+            # the document off the Settings tab and every later ordinary backup
+            # for good. A row already marked here stays marked.
+            secret_flag = False
         prior_secret = (key in current_rows and current_rows[key].secret) or (
             key in current_resets and current_resets[key].secret
         )
@@ -2568,7 +2785,11 @@ def _plan_restore(
             parsed = parse_text_value(key, raw)
             raw = _stored_form(entry, parsed)
         else:
-            problem = _value_problem(entry, raw)
+            problem = (
+                _value_problem(entry, raw)
+                or _cookie_problem(key, raw)
+                or _catalog_entry_problem(key, raw)
+            )
             if problem:
                 raise ConfigUpdateError(400, f"{key}: {problem}.")
 
@@ -2752,8 +2973,7 @@ async def restore_rows(
             await check_plan(transaction, plan.summary)
         for key in sorted(plan.to_delete):
             await transaction.delete(key)
-        # A row the restore keeps is not rewritten: rewriting the catalog would
-        # replace the previous release's copy of it (0014's mirror) as well.
+        # A row the restore keeps is not rewritten.
         written = [row for key, row in plan.target_rows.items() if key not in plan.untouched]
         if written:
             await transaction.write(written)

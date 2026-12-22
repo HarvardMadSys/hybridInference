@@ -8,6 +8,14 @@
  * can be logged or leaked. Server-only: the name comes from the runtime
  * environment, which the browser bundle never sees.
  *
+ * The gateway names the cookie after `REFRESH_TOKEN_COOKIE_NAME` with the
+ * strongest prefix its own cookie settings allow (serving/auth/cookies.py):
+ * `__Host-refresh_token` behind HTTPS without `COOKIE_DOMAIN`,
+ * `__Secure-refresh_token` with it, `refresh_token` over plain http. The
+ * console cannot see those settings, so it treats every spelling as the
+ * session cookie, and the name a browser may still hold from an earlier
+ * release too.
+ *
  * The other direction matters as much. pgAdmin and the agent web app are served
  * on this origin, so a cookie either one sets is a cookie of this origin: one
  * named like the console's replaces it (a session swapped for someone else's,
@@ -16,36 +24,87 @@
  */
 import { LOCALE_COOKIE } from '@/lib/i18n/choice';
 
-/** Session cookies issued by FastAPI: the default name and the deployment's. */
-export function consoleSessionCookieNames(): Set<string> {
-  return new Set(['refresh_token', process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token']);
+/** The deployment's session cookie name (`REFRESH_TOKEN_COOKIE_NAME`). */
+function configuredSessionName(): string {
+  return process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token';
 }
 
-/** Return a Cookie header without the console session, or null if nothing remains. */
+/** Cookie name prefixes, which browsers match without regard to case. */
+const NAME_PREFIXES = ['__Host-', '__Secure-'];
+
+/** `name` without its `__Host-` or `__Secure-` prefix. */
+function unprefixed(name: string): string {
+  const prefix = NAME_PREFIXES.find((p) => name.toLowerCase().startsWith(p.toLowerCase()));
+  return prefix ? name.slice(prefix.length) : name;
+}
+
+/** The stems the gateway's cookie names are built on: the default's and the deployment's. */
+function cookieStems(): Set<string> {
+  return new Set(['refresh_token', unprefixed(configuredSessionName())]);
+}
+
+/**
+ * Session cookies issued by FastAPI: each stem with each prefix the gateway
+ * may give it, or none, and the configured name as written.
+ */
+export function consoleSessionCookieNames(): Set<string> {
+  const names = new Set([configuredSessionName()]);
+  for (const stem of cookieStems()) {
+    for (const prefix of ['', ...NAME_PREFIXES]) names.add(`${prefix}${stem}`);
+  }
+  return names;
+}
+
+/**
+ * The gateway's other cookies on this origin, each named after the session
+ * cookie without its prefix (serving/auth/cookies.py): the device cookie
+ * (serving/utils/device_cookie.py) and single sign-on's flow and link cookies
+ * (serving/servers/routers/sso_routes.py). Those take `__Host-` or `__Secure-`
+ * as the deployment's cookie settings allow, which the console cannot see, so
+ * every spelling is listed.
+ */
+function gatewayCookieNames(): string[] {
+  const names: string[] = [];
+  for (const stem of cookieStems()) {
+    names.push(`${stem}_device`);
+    for (const prefix of ['', ...NAME_PREFIXES]) {
+      for (const purpose of ['login', 'reauth', 'link']) {
+        names.push(`${prefix}${stem}_sso_flow_${purpose}`);
+      }
+      names.push(`${prefix}${stem}_sso_link`);
+    }
+  }
+  return names;
+}
+
+/**
+ * Return a Cookie header without the console session and the gateway's other
+ * cookies, or null if nothing remains. Single sign-on's are kept on `/` where
+ * the deployment allows `__Host-`, so they reach the proxied apps as well.
+ */
 export function withoutConsoleSession(cookie: string | null): string | null {
   if (!cookie) return null;
-  const consoleSessions = consoleSessionCookieNames();
+  const gatewayCookies = new Set([...consoleSessionCookieNames(), ...gatewayCookieNames()]);
   const kept = cookie
     .split(';')
     .map((part) => part.trim())
     .filter((part) => {
       const separator = part.indexOf('=');
       const name = (separator === -1 ? part : part.slice(0, separator)).trim();
-      return part.length > 0 && !consoleSessions.has(name);
+      return part.length > 0 && !gatewayCookies.has(name);
     });
   return kept.length > 0 ? kept.join('; ') : null;
 }
 
 /**
  * Every cookie the console and its gateway set on this origin, lower-cased:
- * the session (both names, as above), the device cookie the gateway names after
- * it (serving/utils/device_cookie.py), and the reader's language.
+ * the session (every spelling, as above), the gateway's other cookies, and the
+ * reader's language.
  */
 function consoleOwnedCookieNames(): Set<string> {
-  const session = process.env.REFRESH_TOKEN_COOKIE_NAME || 'refresh_token';
   return new Set(
-    ['refresh_token', session, 'refresh_token_device', `${session}_device`, LOCALE_COOKIE].map(
-      (name) => name.toLowerCase(),
+    [...consoleSessionCookieNames(), ...gatewayCookieNames(), LOCALE_COOKIE].map((name) =>
+      name.toLowerCase(),
     ),
   );
 }

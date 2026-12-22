@@ -1,11 +1,12 @@
-"""A stored catalog serves all of its models or none, and never stops startup.
+"""A stored catalog isolates invalid model entries at startup and never stops boot.
 
 Startup reads the catalog from the database, where Admin keeps it, and Admin
 runs in the same process: a catalog every worker refused to start on would
-lock the administrator out with the gateway. One that cannot be registered
-serves nothing instead, and says why, naming the model. Never a part of it:
-registration that stopped at a bad entry served the models before it without
-their RouteWise settings and dropped the models after it.
+lock the administrator out with the gateway. A catalog whose top-level JSON or
+credential rules fail serves nothing; individual invalid model entries are
+logged and skipped so every remaining valid model (before and after the bad
+entry, with its per-model router configuration intact) keeps serving while an
+administrator repairs or removes the broken entry.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import logging
 import pytest
 
 from routing.routers import FixedRouter
-from serving.servers import bootstrap
+from serving.servers import bootstrap, model_availability
 
 
 def _model(model_id: str, **route_fields) -> dict:
@@ -47,7 +48,7 @@ def _errors(caplog) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
 
 
-# --- startup never stops on a stored catalog, and never serves part of one -----
+# --- startup never stops on a stored catalog, and isolates bad model entries ---
 
 
 @pytest.mark.parametrize(
@@ -57,18 +58,48 @@ def _errors(caplog) -> list[str]:
         _model("invalid-middle", include_usage_in_stream="false"),
         _model("invalid-middle", embeddings_path="/v1/../embeddings"),
         {**_model("invalid-middle"), "router": "skylark"},
+        _model("invalid-middle", kind="sglang", deployment_type="self_hosted", admission="nimbus"),
     ],
-    ids=["provider label", "capability flag", "embeddings path", "router"],
+    ids=[
+        "provider label",
+        "capability flag",
+        "embeddings path",
+        "router",
+        "nimbus without lease socket",
+    ],
 )
-async def test_startup_serves_none_of_a_catalog_with_a_refused_entry(monkeypatch, caplog, middle):
-    _serve(monkeypatch, _catalog(middle))
+async def test_startup_skips_a_refused_entry_and_serves_valid_models_around_it(
+    monkeypatch, caplog, middle
+):
+    model_availability.reset()
+    before = {
+        **_model("valid-before"),
+        "router": "routewise",
+        "router_params": {"latency_slo_sec": 2.5},
+    }
+    after = _model("valid-after")
+    _serve(monkeypatch, {"models": [before, {**middle, "aliases": ["bad-alias"]}, after]})
     router = FixedRouter()
 
     embedding, infos = await bootstrap._init_router_and_models(router)
 
-    # Every model served has its registration info -- here, none of them.
-    assert (embedding, infos, router.routes) == ({}, [], {})
+    assert embedding == {}
+    assert set(router.routes) == {"valid-before", "valid-after"}
+    assert [(info.model_id, info.router, info.router_params) for info in infos] == [
+        ("valid-before", "routewise", {"latency_slo_sec": 2.5}),
+        ("valid-after", "fixed", None),
+    ]
     assert any("invalid-middle" in message for message in _errors(caplog))
+    assert "unavailable because this deployment's configuration is incomplete" in (
+        model_availability.model_not_found_detail("invalid-middle", user_ctx={"role": "admin"})
+    )
+    assert "unavailable because this deployment's configuration is incomplete" in (
+        model_availability.model_not_found_detail("bad-alias", user_ctx={"role": "admin"})
+    )
+    assert (
+        model_availability.model_not_found_detail("invalid-middle", user_ctx={"role": "free"})
+        == "Model 'invalid-middle' not found"
+    )
 
 
 async def test_startup_survives_a_catalog_that_is_not_json(monkeypatch, caplog):
@@ -95,20 +126,18 @@ async def test_startup_does_not_serve_an_inline_credential_admin_refuses(monkeyp
     assert secret not in caplog.text
 
 
-async def test_a_skipped_model_keeps_the_others_and_their_routewise_settings(monkeypatch):
-    monkeypatch.delenv("UNSET_BACKSTOP_KEY", raising=False)
-    routewise = {**_model("routewise-before"), "router": "routewise"}
-    skipped = _model("skipped-middle", api_key="${UNSET_BACKSTOP_KEY}")
-    _serve(monkeypatch, {"models": [routewise, skipped, _model("valid-after")]})
+async def test_startup_keeps_serving_a_catalog_that_holds_a_cookie_inline(monkeypatch, caplog):
+    """Stored before cookies counted as credentials: Admin no longer saves one, startup serves it."""
+    cookie = "sid=inline-session-0099"
+    _serve(monkeypatch, {"models": [_model("served")], "session_cookies": {"chat": cookie}})
     router = FixedRouter()
 
     _embedding, infos = await bootstrap._init_router_and_models(router)
 
-    assert set(router.routes) == {"routewise-before", "valid-after"}
-    assert {info.model_id: info.router for info in infos} == {
-        "routewise-before": "routewise",
-        "valid-after": "fixed",
-    }
+    assert set(router.routes) == {"served"}
+    assert [info.model_id for info in infos] == ["served"]
+    assert _errors(caplog) == []
+    assert cookie not in caplog.text
 
 
 # --- a route a cleared key setting leaves with no key is not served ------------
@@ -161,10 +190,6 @@ async def test_startup_serves_a_cleared_route_only_when_boot_gives_it_a_key(
     assert ("glm-cleared" in router.routes) is served
 
 
-async def test_shared_db_key_providers_without_a_database_is_empty():
-    assert await bootstrap._shared_db_key_providers(None) == frozenset()
-
-
 async def test_shared_db_key_providers_is_unknown_when_the_read_fails(monkeypatch, caplog):
     async def fail(store):
         raise RuntimeError("database unavailable")
@@ -173,3 +198,25 @@ async def test_shared_db_key_providers_is_unknown_when_the_read_fails(monkeypatc
 
     assert await bootstrap._shared_db_key_providers(object()) is None
     assert "database unavailable" in caplog.text
+
+
+async def test_router_registry_unregister_model_cleans_up_canonical_and_aliases():
+    from routing.model_router_registry import ModelRouterRegistry
+
+    router = FixedRouter()
+    reg = ModelRouterRegistry(
+        models_config={
+            "bad": {"router_params": {"local_fraction": 2}},
+            "bad-alias": {"router_params": {"local_fraction": 2}},
+            "good": {},
+        },
+        default_router_name="fixed",
+        alias_to_model={"bad-alias": "bad"},
+        shared_fixed_router=router,
+    )
+    with pytest.raises(ValueError):
+        reg.get_router("bad")
+    reg.unregister_model("bad")
+    assert not reg.has_model("bad")
+    assert not reg.has_model("bad-alias")
+    assert reg.get_router("good") is router

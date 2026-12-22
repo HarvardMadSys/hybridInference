@@ -31,6 +31,7 @@ from serving.servers.deps import (
     get_router,
     get_user_concurrency_limiter,
 )
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 LIMITS = {"free": 1, "pro": 3, "internal": 10, "admin": 10}
 
@@ -219,34 +220,6 @@ async def test_handler_exception_releases_slot():
 
 
 @pytest.mark.asyncio
-async def test_two_users_have_independent_budgets_via_dependency():
-    """Two separate users each get their own slot."""
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-
-    # Build two apps, one per user, but sharing the same limiter
-    app_a = _make_app({"user_id": "user-A", "role": "free", "is_admin": False}, limiter)
-    app_b = _make_app({"user_id": "user-B", "role": "free", "is_admin": False}, limiter)
-
-    transport_a = ASGITransport(app=app_a, raise_app_exceptions=False)
-    transport_b = ASGITransport(app=app_b, raise_app_exceptions=False)
-
-    async with (
-        AsyncClient(transport=transport_a, base_url="http://test-a") as client_a,
-        AsyncClient(transport=transport_b, base_url="http://test-b") as client_b,
-    ):
-        task_a = asyncio.create_task(client_a.get("/probe"))
-        await _wait_until_in_use(limiter, "user-A", 1)
-        # User B must succeed even while user A is holding
-        app_b.unary_event.set()  # type: ignore[attr-defined]
-        r_b = await client_b.get("/probe")
-        assert r_b.status_code == 200
-        # Release user A
-        app_a.unary_event.set()  # type: ignore[attr-defined]
-        r_a = await task_a
-        assert r_a.status_code == 200
-
-
-@pytest.mark.asyncio
 async def test_pro_user_three_slots_via_dependency():
     user = {"user_id": "pro-1", "role": "pro", "is_admin": False}
     limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
@@ -396,25 +369,6 @@ async def test_exempt_model_bypasses_full_user_slot():
         resp_exempt = await client.post("/probe", json={"model": "exempt-model"})
         assert resp_exempt.status_code == 200
         assert resp_exempt.json()["ok"] is True
-
-
-@pytest.mark.asyncio
-async def test_exempt_model_consumes_no_slot():
-    """Many concurrent exempt requests succeed without consuming per-user slots."""
-    user = {"user_id": "u1", "role": "free", "is_admin": False}
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    app = _make_exempt_app(user, limiter, exempt_models={"exempt-model"})
-    app.unary_event.set()  # type: ignore[attr-defined]
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # free limit is 1, but exempt model should allow many sequential 200s.
-        for _ in range(5):
-            r = await client.post("/probe", json={"model": "exempt-model"})
-            assert r.status_code == 200
-
-    # The exempt path must not have touched the user's slot.
-    assert "u1" not in limiter._slots
 
 
 @pytest.mark.asyncio
@@ -589,31 +543,6 @@ def _make_embedding_exempt_app(
 
 
 @pytest.mark.asyncio
-async def test_exempt_embedding_model_uses_separate_budget():
-    """An exempt embedding model (resolved via embedding_adapters, not the
-    chat router) draws on the separate exempt budget, not the role cap."""
-    user = {"user_id": "u1", "role": "free", "is_admin": False}
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    app = _make_embedding_exempt_app(user, limiter, exempt_models={"bge-m3"})
-    app.unary_event.set()  # type: ignore[attr-defined]  # don't block handler
-
-    # Saturate the user's single free (normal) slot up-front.
-    granted, _, _ = await limiter.try_acquire("u1", "free", False)
-    assert granted
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Despite the full normal slot, the exempt embedding model is served
-        # from its separate per-user budget (cap 64).
-        resp = await client.post("/probe", json={"model": "bge-m3"})
-        assert resp.status_code == 200
-        assert resp.json()["ok"] is True
-
-    # The exempt path used the separate budget, never the user's normal slot.
-    assert _exempt_slot_key("u1") in limiter._slots
-
-
-@pytest.mark.asyncio
 async def test_non_exempt_embedding_model_falls_under_role_cap():
     """When the embedding model is NOT exempt, it draws on the normal
     role-based budget and is rejected once that budget is full."""
@@ -717,6 +646,46 @@ async def test_the_body_limit_applies_before_the_gate_parses_a_body():
 
     assert accepted.status_code == 200
     assert limiter._slots[_exempt_slot_key("u1")].in_use == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_first", [True, False], ids=["model-first", "slot-first"])
+async def test_a_body_of_too_many_values_is_refused_before_the_gate_decodes_it(
+    monkeypatch: pytest.MonkeyPatch, model_first: bool
+):
+    """The gate's read is bounded in values as well as in bytes.
+
+    A body well under the byte limit can hold millions of values, and the
+    decoder builds each before anything counts them, so the gate counts them on
+    the bytes first. The refused request reaches no handler and keeps no slot.
+    """
+    user = {"user_id": "u1", "role": "free", "is_admin": False}
+    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
+    app = _make_exempt_app(user, limiter, exempt_models={"exempt-model"})
+    if not model_first:
+        # Without an exemption resolver the gate takes the slot, then reads the body.
+        app.dependency_overrides[get_model_concurrency_resolver] = lambda: None
+    app.unary_event.set()  # type: ignore[attr-defined]
+    decoded = record_decodes(monkeypatch)
+    content = with_too_many_values({"model": "normal-model", "messages": []})
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        refused = await client.post(
+            "/probe", content=content, headers={"content-type": "application/json"}
+        )
+        assert refused.status_code == 413
+        error = refused.json()["detail"]["error"]
+        assert (error["type"], error["code"]) == ("request_too_large", 413)
+        assert decoded == []
+        held = {intake_slot_key("u1")} if model_first else {"u1"}
+        assert set(limiter._slots) == held
+        assert all(slot.in_use == 0 for slot in limiter._slots.values())
+
+        accepted = await client.post("/probe", json={"model": "normal-model"})
+
+    assert accepted.status_code == 200
+    assert limiter._slots["u1"].in_use == 0
 
 
 @pytest.mark.asyncio

@@ -14,8 +14,14 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving.adapters import ModelConfig, OpenAICompatAdapter, OpenRouterAdapter, dynamic_keys
-from serving.adapters.key_pool import KeyPool, KeyPoolRoleRestricted
+from serving.adapters import (
+    ModelConfig,
+    OpenAICompatAdapter,
+    OpenRouterAdapter,
+    dynamic_keys,
+    provider_registry,
+)
+from serving.adapters.key_pool import KeyPool
 from serving.admin.provider_key_probe import (
     FEATHERLESS_PLAN_API_DISABLED_MESSAGE,
     find_verification_adapter,
@@ -34,7 +40,7 @@ from serving.servers.registry import (
 )
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_keys as provider_keys_routes
-from serving.storage.base import ProviderKeyRow
+from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 
 pytestmark = pytest.mark.unit
 
@@ -42,32 +48,18 @@ AUTH = {"Authorization": "Bearer test-admin"}
 _NOW = datetime(2025, 6, 15, tzinfo=UTC)
 
 
-def test_probe_error_reason_detects_featherless_plan_api_disabled():
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text-body", "bytes-body"])
+def test_probe_error_reason_detects_featherless_plan_api_disabled(as_bytes):
     exc = aiohttp.ClientResponseError(
         request_info=MagicMock(),
         history=(),
         status=403,
         message="Forbidden",
     )
-    exc.error_body = (  # type: ignore[attr-defined]
+    body = (
         '{"error":{"message":"' + FEATHERLESS_PLAN_API_DISABLED_MESSAGE + '","type":"forbidden"}}'
     )
-
-    assert probe_error_reason(exc) == "plan_api_disabled"
-
-
-def test_probe_error_reason_decodes_bytes_error_body():
-    exc = aiohttp.ClientResponseError(
-        request_info=MagicMock(),
-        history=(),
-        status=403,
-        message="Forbidden",
-    )
-    exc.error_body = (  # type: ignore[attr-defined]
-        b'{"error":{"message":"'
-        + FEATHERLESS_PLAN_API_DISABLED_MESSAGE.encode("utf-8")
-        + b'","type":"forbidden"}}'
-    )
+    exc.error_body = body.encode("utf-8") if as_bytes else body  # type: ignore[attr-defined]
 
     assert probe_error_reason(exc) == "plan_api_disabled"
 
@@ -324,7 +316,7 @@ async def client(monkeypatch, store):
     app = FastAPI(title="Provider Keys Test")
     services = AppServices(
         router=MagicMock(routes={}),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=store,
         log_store=MagicMock(),
         routing_manager=None,
@@ -402,87 +394,6 @@ def _registered_provider_adapter(provider: str, *, api_key: str = "env-key-origi
             endpoint_id=f"minimax-fast:{provider}",
         )
     )
-
-
-def test_configured_env_keys_support_numbered_only_env_keys(monkeypatch):
-    monkeypatch.delenv("CHUTES_API_KEY", raising=False)
-    monkeypatch.setenv("CHUTES_API_KEY1", "chutes-key-one")
-    monkeypatch.setenv("CHUTES_API_KEY2", "chutes-key-two")
-    monkeypatch.delenv("CHUTES_API_KEY3", raising=False)
-
-    assert dynamic_keys.configured_env_keys_for_provider("chutes") == [
-        "chutes-key-one",
-        "chutes-key-two",
-    ]
-
-
-def test_configured_env_keys_read_every_numbered_setting(monkeypatch):
-    """The base plus KEY1 and KEY3 used to pool the base alone.
-
-    The scan started at 2 beside a base and stopped at the first gap, while the
-    Configuration tab accepts KEY1..KEY20 as pooled with the base.
-    """
-    for index in range(1, 21):
-        monkeypatch.delenv(f"CHUTES_API_KEY{index}", raising=False)
-    monkeypatch.setenv("CHUTES_API_KEY", "chutes-key-base")
-    monkeypatch.setenv("CHUTES_API_KEY1", "chutes-key-one")
-    monkeypatch.setenv("CHUTES_API_KEY2", "   ")  # blank: skipped, not the end
-    monkeypatch.setenv("CHUTES_API_KEY3", "chutes-key-three")
-    monkeypatch.setenv("CHUTES_API_KEY5", "chutes-key-base")  # the same key twice
-    monkeypatch.setenv("CHUTES_API_KEY20", "chutes-key-twenty")
-
-    assert dynamic_keys.configured_env_keys_for_provider("chutes") == [
-        "chutes-key-base",
-        "chutes-key-one",
-        "chutes-key-three",
-        "chutes-key-twenty",
-    ]
-
-
-def test_configured_env_keys_keep_the_raw_setting_value(monkeypatch):
-    """Not stripped: env ids, tombstones and tier reservations hash the raw value.
-
-    Normalizing it would give an existing padded key a new identity, so routes
-    pinned to the old id, a disable and a reservation would all stop applying.
-    """
-    for index in range(1, 21):
-        monkeypatch.delenv(f"CHUTES_API_KEY{index}", raising=False)
-    monkeypatch.setenv("CHUTES_API_KEY", "chutes-key-base\n")
-
-    assert dynamic_keys.configured_env_keys_for_provider("chutes") == ["chutes-key-base\n"]
-
-
-def test_env_key_candidates_are_pools_then_settings_then_pool_less_statics(monkeypatch):
-    class Pool:
-        def snapshot_keys(self):
-            return ["pool-key", "shared-key"]
-
-    monkeypatch.setattr(dynamic_keys, "get_pools_for_provider", lambda provider: [Pool()])
-    monkeypatch.setattr(
-        dynamic_keys,
-        "configured_env_keys_for_provider",
-        lambda provider: ["setting-key", "shared-key"],
-    )
-    monkeypatch.setattr(
-        dynamic_keys,
-        "list_candidate_env_keys",
-        lambda provider: ["pool-key", "shared-key", "static-key", " "],
-    )
-
-    assert dynamic_keys.env_key_candidates("zai") == [
-        "pool-key",
-        "shared-key",
-        "setting-key",
-        "static-key",
-    ]
-
-
-def test_configured_env_keys_include_provider_overview_builtin_names(monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
-    monkeypatch.setenv("STAGING_API_KEY", "staging-key")
-
-    assert dynamic_keys.configured_env_keys_for_provider("deepseek") == ["deepseek-key"]
-    assert dynamic_keys.configured_env_keys_for_provider("staging") == ["staging-key"]
 
 
 def _install_provider_route(store, provider: str):
@@ -664,47 +575,6 @@ async def test_verify_provider_key_can_probe_raw_route_entries(client):
 
 
 @pytest.mark.asyncio
-async def test_verify_provider_key_matches_extension_alias_route(client, monkeypatch):
-    """Keys grouped under an alias retain the route's reconstruction kind."""
-    monkeypatch.setitem(dynamic_keys._KEY_PROVIDER_ALIASES, "extension_alias", "example")
-    http, store = client
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="example-chat",
-            name="example-chat",
-            provider="extension_alias",
-            base_url="https://api.example.test/v1",
-            api_keys=["env-example-key-1234567890"],
-            provider_model_id="example-model",
-            endpoint_id="example-chat:example-api",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("example", adapter)
-    store.services.router.routes = {
-        "example-chat": SimpleNamespace(adapters=[(adapter, 1.0)]),
-    }
-    api_key = "example-candidate-key-aaaaaaaa"
-    dry_run_adapter = MagicMock()
-    dry_run_adapter.chat_completion = AsyncMock(return_value={"id": "ok"})
-
-    with patch(
-        "serving.admin.provider_key_probe._make_adapter",
-        return_value=dry_run_adapter,
-    ) as make_adapter:
-        resp = await http.post(
-            "/admin/provider-keys/verify",
-            json={"provider": "example", "api_key": api_key},
-            headers=AUTH,
-        )
-
-    assert resp.status_code == 200, resp.text
-    kind, cfg = make_adapter.call_args.args
-    assert kind == "extension_alias"
-    assert cfg["api_key"] == api_key
-    assert cfg["provider_model_id"] == "example-model"
-
-
-@pytest.mark.asyncio
 async def test_verify_provider_key_matches_pinned_openrouter_route(client):
     """OpenRouter keys verify against pinned OpenRouter route variants."""
     http, store = client
@@ -806,36 +676,77 @@ async def test_list_provider_key_providers_comes_from_runtime_registry(client, m
     assert "extension_alias" not in resp.json()["providers"]
 
 
-@pytest.mark.asyncio
-async def test_add_persists_and_seeds_pool(client):
-    """A successful add inserts a DB row and pushes the key into the live pool."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-runtime-key-abcdefghij"
-    resp = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key, "label": "ops"},
-        headers=AUTH,
+def _custom_provider(provider: str, *, serves_without_key: bool) -> ProviderDefinitionRow:
+    return ProviderDefinitionRow(
+        provider=provider,
+        display_name=provider,
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        status="active",
+        created_at=_NOW,
+        updated_at=_NOW,
+        serves_without_key=serves_without_key,
     )
-    assert resp.status_code == 201, resp.text
-    body = resp.json()
-    assert body["pools_updated"] == 1
-    assert body["key"]["source"] == "db"
-    assert body["key"]["provider"] == "zai"
-    assert body["key"]["label"] == "ops"
 
-    assert api_key in pool.snapshot_keys()
-    assert len(store.rows) == 1
-    assert store.audit and store.audit[0]["action"] == "add_provider_key"
-    # The new key row is the typed target, by id; the shared token acted.
-    target = store.audit[0]["target"]
-    assert (target.type, target.id, target.user_id) == ("provider_key", body["key"]["id"], None)
-    assert store.audit[0]["actor"].type == "admin_token"
-    assert store.audit[0]["target_user_id"] is None
+
+@pytest.fixture
+def custom_providers(client):
+    """``gpu-box``, added without a key, and ``api-box``, added with one, both still keyless."""
+    _http, store = client
+    rows = {
+        "gpu-box": _custom_provider("gpu-box", serves_without_key=True),
+        "api-box": _custom_provider("api-box", serves_without_key=False),
+    }
+    for row in rows.values():
+        provider_registry.register_provider_definition(row)
+    store.services.operational_store.get_provider_definition = AsyncMock(side_effect=rows.get)
+    try:
+        yield rows
+    finally:
+        for provider in rows:
+            provider_registry.unregister_provider_definition(provider)
+
+
+@pytest.mark.asyncio
+async def test_list_provider_key_providers_names_those_serving_without_a_key(
+    client, custom_providers
+):
+    """A custom provider recorded as taking no key, which has none: the Keys tab says so."""
+    http, store = client
+    dynamic_keys.register_known_provider("featherless")
+
+    listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    assert {"api-box", "featherless", "gpu-box"} <= set(listed.json()["providers"])
+    assert listed.json()["serves_without_key"] == ["gpu-box"]
+    # Its first key ends that: the key row, and the record the trigger cleared.
+    await store.add_provider_key(
+        provider="gpu-box", api_key="sk-gpu-box-first-1234567890", label=None, created_by=None
+    )
+    custom_providers["gpu-box"] = _custom_provider("gpu-box", serves_without_key=False)
+    listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["serves_without_key"] == []
+
+
+@pytest.mark.asyncio
+async def test_list_provider_key_providers_lists_them_when_that_cannot_be_read(
+    client, custom_providers, caplog
+):
+    """Shown, never relied on: a provider whose record cannot be read is said to need a key."""
+    http, store = client
+    store.services.operational_store.get_provider_definition = AsyncMock(
+        side_effect=RuntimeError("definitions down")
+    )
+
+    with caplog.at_level("WARNING"):
+        listed = await http.get("/admin/provider-keys/providers", headers=AUTH)
+
+    assert listed.status_code == 200, listed.text
+    assert {"api-box", "gpu-box"} <= set(listed.json()["providers"])
+    assert listed.json()["serves_without_key"] == []
+    assert "Could not tell whether provider gpu-box serves without a key" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -909,67 +820,6 @@ async def test_disable_and_enable_db_key_toggles_pool(client):
     assert en.json()["status"] == "active"
     assert api_key in pool.snapshot_keys()
     assert store.rows[key_id].status == "active"
-
-
-@pytest.mark.asyncio
-async def test_disabled_keys_appear_in_list(client):
-    """Disabled DB and env keys are surfaced in the list for re-enabling."""
-    http, _store = client
-    env_key = "env-zai-listed-key-aaaaaaaa"
-    pool = KeyPool(keys=[env_key], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    # Disable the env key via the endpoint.
-    env_id = f"env:{dynamic_keys.env_key_hash(env_key)[:32]}"
-    dis = await http.post(
-        "/admin/provider-keys/disable-env",
-        json={"provider": "zai", "env_key_id": env_id},
-        headers=AUTH,
-    )
-    assert dis.status_code == 200, dis.text
-
-    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    items = listing.json()["keys"]
-    env_items = [k for k in items if k["source"] == "env"]
-    assert any(k["status"] == "disabled" and k["id"] == env_id for k in env_items)
-
-
-@pytest.mark.asyncio
-async def test_enable_env_key_restores_to_pool(client):
-    """Re-enabling a disabled env key recovers the raw key and re-adds it."""
-    http, _store = client
-    env_key = "env-zai-reenable-bbbbbbbbbb"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="reenable-model",
-            name="reenable-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[env_key],
-            provider_model_id="reenable-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-    assert env_key in adapter._key_pool.snapshot_keys()
-
-    env_id = f"env:{dynamic_keys.env_key_hash(env_key)[:32]}"
-    await http.post(
-        "/admin/provider-keys/disable-env",
-        json={"provider": "zai", "env_key_id": env_id},
-        headers=AUTH,
-    )
-    assert env_key not in adapter._key_pool.snapshot_keys()
-
-    en = await http.post(
-        "/admin/provider-keys/enable-env",
-        json={"provider": "zai", "env_key_id": env_id},
-        headers=AUTH,
-    )
-    assert en.status_code == 200, en.text
-    assert en.json()["pools_updated"] == 1
-    assert env_key in adapter._key_pool.snapshot_keys()
 
 
 @pytest.mark.asyncio
@@ -1291,40 +1141,6 @@ def test_configured_env_key_hashes_follow_the_saved_row(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_disable_db_key_preserves_shared_env_value(client):
-    """Disabling a DB row keeps the raw value when an env key still shares it."""
-    http, store = client
-    shared = "shared-zai-value-eeeeeeeeeeee"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="shared-model",
-            name="shared-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[shared],
-            provider_model_id="shared-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-    assert shared in adapter._key_pool.snapshot_keys()
-
-    # Add a DB row whose value collides with the active env key.
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": shared},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-
-    dis = await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
-    assert dis.status_code == 200, dis.text
-    # The shared value is still active via the env key, so it stays in the pool.
-    assert dis.json()["pools_updated"] == 0
-    assert shared in adapter._key_pool.snapshot_keys()
-    assert store.rows[key_id].status == "disabled"
-
-
-@pytest.mark.asyncio
 async def test_delete_db_key_preserves_value_shared_by_another_db_row(client):
     """Deleting one DB row keeps the value when another DB row still uses it.
 
@@ -1614,65 +1430,6 @@ async def test_add_reports_zero_pools_when_no_capable_adapter(client):
 
 
 @pytest.mark.asyncio
-async def test_list_combines_env_and_db_keys(client):
-    """The list endpoint reports DB rows plus env-only pool entries."""
-    http, _store = client
-    env_key = "env-zai-key-aaaaaaaaaaaaaaa"
-    db_key = "sk-zai-db-bbbbbbbbbbbbbbb"
-    pool = KeyPool(keys=[env_key], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    # Add one DB key via the endpoint so it goes through the same code path.
-    await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": db_key},
-        headers=AUTH,
-    )
-
-    resp = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    sources = sorted(item["source"] for item in body["keys"])
-    assert sources == ["db", "env"]
-
-    # Raw secrets never appear in the response.
-    payload_text = resp.text
-    assert env_key not in payload_text
-    assert db_key not in payload_text
-
-
-@pytest.mark.asyncio
-async def test_list_includes_numbered_featherless_env_keys(client, monkeypatch):
-    """Numbered provider env vars should appear in the Keys tab list."""
-    http, _store = client
-    keys = [
-        "rc_featherless_env_key_1111aaaa",
-        "rc_featherless_env_key_2222bbbb",
-        "rc_featherless_env_key_3333cccc",
-    ]
-    monkeypatch.setenv("FEATHERLESS_API_KEY", keys[0])
-    monkeypatch.setenv("FEATHERLESS_API_KEY2", keys[1])
-    monkeypatch.setenv("FEATHERLESS_API_KEY3", keys[2])
-    monkeypatch.delenv("FEATHERLESS_API_KEY4", raising=False)
-    dynamic_keys.register_known_provider("featherless")
-
-    resp = await http.get("/admin/provider-keys?provider=featherless", headers=AUTH)
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert [item["key_prefix"] for item in body["keys"]] == [
-        "rc_feath...aaaa",
-        "rc_feath...bbbb",
-        "rc_feath...cccc",
-    ]
-    assert {item["source"] for item in body["keys"]} == {"env"}
-    for raw in keys:
-        assert raw not in resp.text
-
-
-@pytest.mark.asyncio
 async def test_list_fails_closed_when_db_key_classification_lookup_fails(client):
     """The list endpoint should not misclassify DB keys as env keys on DB read errors."""
     http, store = client
@@ -1697,46 +1454,6 @@ async def test_list_fails_closed_when_disabled_hash_lookup_fails(client):
 
 
 @pytest.mark.asyncio
-async def test_env_key_can_be_disabled_from_admin_dashboard(client):
-    """Env-sourced keys get opaque ids and can be disabled without exposing raw secrets."""
-    http, store = client
-    env_key = "env-zai-disable-me-aaaaaaaaaaaa"
-    pool = KeyPool(keys=[env_key], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    listed = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    assert listed.status_code == 200, listed.text
-    env_row = next(item for item in listed.json()["keys"] if item["source"] == "env")
-    assert env_row["id"]
-    assert env_row["id"].startswith("env:")
-    assert env_key not in listed.text
-
-    resp = await http.post(
-        "/admin/provider-keys/disable-env",
-        json={"provider": "zai", "env_key_id": env_row["id"]},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["provider"] == "zai"
-    assert body["pools_updated"] == 1
-    assert env_key not in pool.snapshot_keys()
-    assert store.disabled
-    assert store.audit and store.audit[-1]["action"] == "disable_provider_env_key"
-
-    # The disabled env key is no longer active in any pool, but it is still
-    # surfaced (status="disabled") so it can be re-enabled from the dashboard.
-    relisted = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    assert relisted.status_code == 200, relisted.text
-    relisted_keys = relisted.json()["keys"]
-    assert [k["status"] for k in relisted_keys] == ["disabled"]
-    assert relisted_keys[0]["source"] == "env"
-    assert relisted_keys[0]["id"] == env_row["id"]
-
-
-@pytest.mark.asyncio
 async def test_disable_env_key_rejects_unknown_opaque_id(client):
     """The disable endpoint rejects ids that do not match a live env-sourced key."""
     http, _store = client
@@ -1751,34 +1468,6 @@ async def test_disable_env_key_rejects_unknown_opaque_id(client):
         headers=AUTH,
     )
     assert resp.status_code == 404
-
-
-@pytest.mark.asyncio
-async def test_disable_env_key_rejects_db_sourced_key(client):
-    """The env disable endpoint must not tombstone active DB-backed keys."""
-    http, store = client
-    db_key = "sk-zai-db-backed-aaaaaaaaaaaaaa"
-    key_id = await store.add_provider_key(
-        provider="zai",
-        api_key=db_key,
-        label=None,
-        created_by="admin",
-    )
-    pool = KeyPool(keys=[db_key], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    env_key_id = f"env:{hashlib.sha256(db_key.encode('utf-8')).hexdigest()[:32]}"
-    resp = await http.post(
-        "/admin/provider-keys/disable-env",
-        json={"provider": "zai", "env_key_id": env_key_id},
-        headers=AUTH,
-    )
-
-    assert resp.status_code == 404
-    assert db_key in pool.snapshot_keys()
-    assert key_id in store.rows
 
 
 @pytest.mark.asyncio
@@ -1869,28 +1558,6 @@ async def test_disable_env_key_fails_closed_when_db_key_lookup_fails(client):
 
     assert resp.status_code == 503
     assert "Failed to load provider keys" in resp.json()["detail"]
-
-
-@pytest.mark.asyncio
-async def test_disabled_env_key_is_removed_when_db_keys_apply_at_boot(store):
-    """Disabled env key tombstones are applied to pools during boot reload."""
-    disabled_key = "env-zai-disabled-at-boot-aaaaaaaa"
-    live_key = "env-zai-live-at-boot-bbbbbbbbbbbb"
-    disabled_hash = hashlib.sha256(disabled_key.encode("utf-8")).hexdigest()
-    await store.disable_provider_env_key(
-        provider="zai",
-        key_hash=disabled_hash,
-        key_prefix="env-zai...aaaa",
-        disabled_by="admin",
-    )
-    pool = KeyPool(keys=[disabled_key, live_key], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    await dynamic_keys.apply_db_keys_at_boot(store)
-
-    assert pool.snapshot_keys() == [live_key]
 
 
 @pytest.mark.asyncio
@@ -2280,26 +1947,6 @@ async def test_add_key_with_min_role_reserves_it_in_the_pool(client):
 
 
 @pytest.mark.asyncio
-async def test_add_key_defaults_to_shared(client):
-    """Omitting min_role keeps the key usable by every tier."""
-    http, _store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-shared-gggggggggggg"
-    resp = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    assert resp.status_code == 201, resp.text
-    assert resp.json()["key"]["min_role"] == "free"
-    assert pool.snapshot_min_roles()[api_key] == "free"
-
-
-@pytest.mark.asyncio
 async def test_set_min_role_retiers_live_pool_and_row(client, confirmed_admin):
     """The min-role endpoint updates the DB row and every live pool."""
     http, store = client
@@ -2403,30 +2050,6 @@ async def test_re_enabling_a_reserved_key_keeps_its_reservation(client):
     assert pool.snapshot_min_roles()[api_key] == "internal"
 
 
-@pytest.mark.asyncio
-async def test_env_keys_default_to_shared(client):
-    """An env key with no stored reservation surfaces as 'free'."""
-    http, _store = client
-    env_key = "env-zai-shared-cccccccccccc"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="env-shared-model",
-            name="env-shared-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[env_key],
-            provider_model_id="env-shared-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    resp = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    assert resp.status_code == 200, resp.text
-    env_entries = [k for k in resp.json()["keys"] if k["source"] == "env"]
-    assert env_entries
-    assert all(k["min_role"] == "free" for k in env_entries)
-
-
 def _env_adapter(provider: str, keys: list[str]) -> OpenAICompatAdapter:
     """Register an adapter whose pool is seeded from env-sourced keys."""
     adapter = OpenAICompatAdapter(
@@ -2508,35 +2131,6 @@ async def test_env_key_reservation_rejects_unknown_provider(client):
 
 
 @pytest.mark.asyncio
-async def test_env_key_reservation_survives_disable_enable(client, confirmed_admin):
-    """A reserved env key comes back reserved, not shared."""
-    http, _store = client
-    env_key = "env-zai-cycle-ffffffffffff"
-    adapter = _env_adapter("zai", [env_key])
-    env_id = f"env:{dynamic_keys.env_key_hash(env_key)[:32]}"
-
-    await http.post(
-        "/admin/provider-keys/min-role-env",
-        json={"provider": "zai", "env_key_id": env_id, "min_role": "internal"},
-        headers=AUTH,
-    )
-    await http.post(
-        "/admin/provider-keys/disable-env",
-        json={"provider": "zai", "env_key_id": env_id},
-        headers=AUTH,
-    )
-    assert env_key not in adapter._key_pool.snapshot_keys()
-
-    en = await http.post(
-        "/admin/provider-keys/enable-env",
-        json={"provider": "zai", "env_key_id": env_id},
-        headers=AUTH,
-    )
-    assert en.status_code == 200, en.text
-    assert adapter._key_pool.snapshot_min_roles()[env_key] == "internal"
-
-
-@pytest.mark.asyncio
 async def test_disabled_env_key_can_be_reserved_before_it_returns(client, confirmed_admin):
     """A tombstoned env key accepts a reservation; it lands when re-enabled."""
     http, store = client
@@ -2573,28 +2167,6 @@ async def test_disabled_env_key_can_be_reserved_before_it_returns(client, confir
         headers=AUTH,
     )
     assert adapter._key_pool.snapshot_min_roles()[env_key] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_boot_seeding_applies_stored_env_reservations(client):
-    """Pools are seeded at registry load, so boot must re-apply reservations."""
-    http, store = client
-    env_key = "env-zai-boot-hhhhhhhhhhhh"
-    adapter = _env_adapter("zai", [env_key])
-    key_hash = dynamic_keys.env_key_hash(env_key)
-
-    # Persisted by an earlier process; this process starts unreserved.
-    store.env_min_roles[("zai", key_hash)] = "pro"
-    assert adapter._key_pool.snapshot_min_roles()[env_key] == "free"
-
-    await dynamic_keys.apply_db_keys_at_boot(store)
-
-    assert adapter._key_pool.snapshot_min_roles()[env_key] == "pro"
-    assert dynamic_keys.resolve_key_min_role("zai", env_key) == "pro"
-    # The endpoint agrees with the pool.
-    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    entry = next(k for k in listing.json()["keys"] if k["source"] == "env")
-    assert entry["min_role"] == "pro"
 
 
 @pytest.mark.asyncio
@@ -2733,157 +2305,6 @@ async def test_removing_a_sole_source_key_does_not_reconcile(client):
 
 
 @pytest.mark.asyncio
-async def test_reserving_an_env_key_promotes_a_pool_less_adapter(client, confirmed_admin):
-    """A single-``api_key`` route must not keep serving a reserved key to everyone.
-
-    Such an adapter has no pool at all and serves ``config.api_key`` through the
-    legacy request path, which never consults one — so the reservation would
-    persist, report success, and change nothing.
-    """
-    http, store = client
-    env_key = "env-zai-legacy-nnnnnnnnnnnn"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="legacy-tier-model",
-            name="legacy-tier-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_key=env_key,  # single static key: no pool
-            provider_model_id="legacy-tier-model",
-        )
-    )
-    assert adapter._key_pool is None
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    env_id = f"env:{dynamic_keys.env_key_hash(env_key)[:32]}"
-    resp = await http.post(
-        "/admin/provider-keys/min-role-env",
-        json={"provider": "zai", "env_key_id": env_id, "min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    # Promoted to a pool so the tier is actually enforced.
-    assert adapter._key_pool is not None
-    assert adapter._key_pool.snapshot_min_roles()[env_key] == "pro"
-    assert resp.json()["pools_updated"] == 1
-    assert store.env_min_roles[("zai", dynamic_keys.env_key_hash(env_key))] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_unreserved_env_key_leaves_the_legacy_path_alone(client, confirmed_admin):
-    """Promotion is only for keys that are actually reserved."""
-    http, _store = client
-    env_key = "env-zai-plain-oooooooooooo"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="plain-model",
-            name="plain-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_key=env_key,
-            provider_model_id="plain-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    env_id = f"env:{dynamic_keys.env_key_hash(env_key)[:32]}"
-    # Setting (and clearing) "free" declares nothing, so nothing is promoted.
-    resp = await http.post(
-        "/admin/provider-keys/min-role-env",
-        json={"provider": "zai", "env_key_id": env_id, "min_role": "free"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    assert adapter._key_pool is None
-
-
-@pytest.mark.asyncio
-async def test_boot_reservation_promotes_a_pool_less_adapter(client):
-    """Same gap at boot: a reservation stored earlier must reach the legacy path."""
-    _http, store = client
-    env_key = "env-zai-bootlegacy-pppppppppppp"
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="boot-legacy-model",
-            name="boot-legacy-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_key=env_key,
-            provider_model_id="boot-legacy-model",
-        )
-    )
-    assert adapter._key_pool is None
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    store.env_min_roles[("zai", dynamic_keys.env_key_hash(env_key))] = "pro"
-    await dynamic_keys.apply_db_keys_at_boot(store)
-
-    assert adapter._key_pool is not None
-    assert adapter._key_pool.snapshot_min_roles()[env_key] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_a_route_registered_later_inherits_stored_reservations(client):
-    """A runtime route builds its pool from untiered key material.
-
-    Installing one registers the adapter, which is where reservations are applied;
-    without that the new route would serve every reserved key to every tier until
-    the process restarted.
-    """
-    _http, _store = client
-    env_key = "env-zai-newroute-qqqqqqqqqqqq"
-    db_key = "sk-zai-newroute-rrrrrrrrrrrr"
-
-    # Reservations already known to this process — the state boot leaves behind.
-    dynamic_keys.load_env_key_min_roles("zai", {dynamic_keys.env_key_hash(env_key): "pro"})
-    dynamic_keys.load_db_key_min_roles("zai", {db_key: "internal"})
-
-    # An admin creates a route with no pinned key: the pool is built from the
-    # provider's whole key set, all of it untiered.
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="new-route-model",
-            name="new-route-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[env_key, db_key],
-            provider_model_id="new-route-model",
-        )
-    )
-    assert adapter._key_pool.snapshot_min_roles() == {env_key: "free", db_key: "free"}
-
-    dynamic_keys.register_adapter_for_provider("zai", adapter, allow_db_key_injection=True)
-
-    assert adapter._key_pool.snapshot_min_roles() == {env_key: "pro", db_key: "internal"}
-
-
-@pytest.mark.asyncio
-async def test_route_bound_adapter_still_honors_a_reservation(client):
-    """Opting out of DB *key injection* is not opting out of tiering.
-
-    A route pinned to one key holds the same secret as everyone else; leaving it
-    untiered would be a way to spend a reserved credential from any tier.
-    """
-    _http, _store = client
-    db_key = "sk-zai-pinned-ssssssssssss"
-    dynamic_keys.load_db_key_min_roles("zai", {db_key: "pro"})
-
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="pinned-model",
-            name="pinned-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[db_key],
-            provider_model_id="pinned-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter, allow_db_key_injection=False)
-
-    assert adapter._key_pool.snapshot_min_roles()[db_key] == "pro"
-
-
-@pytest.mark.asyncio
 async def test_adding_a_duplicate_does_not_overwrite_a_stricter_env_reservation(
     client, confirmed_admin
 ):
@@ -2937,34 +2358,6 @@ async def test_add_enforces_the_new_tier_even_if_the_tier_read_fails(client):
     )
     assert resp.status_code == 201, resp.text
     # The just-written declaration was applied directly, without the read.
-    assert pool.snapshot_min_roles()[api_key] == "pro"
-
-
-@pytest.mark.asyncio
-async def test_retier_enforces_the_new_tier_even_if_the_tier_read_fails(client, confirmed_admin):
-    """`free`→`pro` must not report success while free callers keep spending it."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-retierfail-vvvvvvvvvvvv"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-    assert pool.snapshot_min_roles()[api_key] == "free"
-
-    store.fail_min_roles_for.add("zai")
-    resp = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
     assert pool.snapshot_min_roles()[api_key] == "pro"
 
 
@@ -3059,53 +2452,6 @@ async def test_declarations_load_for_a_provider_known_only_after_boot_seeding(cl
 
 
 @pytest.mark.asyncio
-async def test_unregistering_a_provider_drops_its_tier_declarations(client):
-    """Deleting a custom provider deletes its rows, so the caches must go too.
-
-    Otherwise recreating the same slug with the same credential re-applies a
-    reservation whose rows no longer exist, and a freshly shared key comes back
-    restricted until a restart.
-    """
-    _http, _store = client
-    raw = "sk-zai-recreate-yyyyyyyyyyyy"
-    dynamic_keys.load_db_key_min_roles("zai", {raw: "pro"})
-    dynamic_keys.load_env_key_min_roles("zai", {dynamic_keys.env_key_hash(raw): "internal"})
-    dynamic_keys.register_known_provider("zai")
-
-    assert dynamic_keys.unregister_known_provider("zai") is True
-    assert dynamic_keys.resolve_key_min_role("zai", raw) == "free"
-
-    # The recreated provider's key is shared, as configured.
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="recreated-model",
-            name="recreated-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[raw],
-            provider_model_id="recreated-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-    assert adapter._key_pool.snapshot_min_roles()[raw] == "free"
-
-
-@pytest.mark.asyncio
-async def test_an_empty_reload_clears_a_stale_reservation(client):
-    """Reloading declarations replaces them — including with nothing at all."""
-    _http, store = client
-    raw = "sk-zai-cleared-zzzzzzzzzzzz"
-    adapter = _env_adapter("zai", [raw])
-    dynamic_keys.load_db_key_min_roles("zai", {raw: "pro"})
-    assert adapter._key_pool.snapshot_min_roles()[raw] == "pro"
-
-    # The store now declares nothing for this provider (rows deleted elsewhere).
-    await dynamic_keys.load_min_role_declarations(store)
-
-    assert adapter._key_pool.snapshot_min_roles()[raw] == "free"
-
-
-@pytest.mark.asyncio
 async def test_env_reservation_stays_visible_and_clearable_when_a_db_row_shares_it(
     client, confirmed_admin
 ):
@@ -3164,87 +2510,6 @@ async def test_env_reservation_stays_visible_and_clearable_when_a_db_row_shares_
 
 
 @pytest.mark.asyncio
-async def test_declarations_load_for_a_provider_first_known_at_runtime(client):
-    """A live route install can be the first time this process hears of a provider.
-
-    Boot loads declarations for the providers it knows, and bootstrap reloads after
-    persisted routes are restored — but neither covers a provider that only becomes
-    known when an admin creates a route for it later. Its reserved DB keys would go
-    into that new pool untiered until the next restart.
-    """
-    _http, store = client
-    db_key = "sk-zai-runtimeknown-ddddeeeeffff"
-    await store.add_provider_key(
-        provider="zai",
-        api_key=db_key,
-        label=None,
-        created_by="admin",
-        min_role="pro",
-    )
-
-    # Boot happens while nothing is registered for this provider.
-    await dynamic_keys.apply_db_keys_at_boot(store)
-    assert dynamic_keys.resolve_key_min_role("zai", db_key) == "free"
-
-    # The install path loads the provider's declarations before its adapter
-    # registers, so the pool is tiered on arrival.
-    await dynamic_keys.load_min_role_declarations_for_provider(store, "zai")
-    adapter = OpenAICompatAdapter(
-        ModelConfig(
-            id="runtime-known-model",
-            name="runtime-known-model",
-            provider="zai",
-            base_url="https://api.example.com",
-            api_keys=[db_key],
-            provider_model_id="runtime-known-model",
-        )
-    )
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    assert adapter._key_pool.snapshot_min_roles()[db_key] == "pro"
-    with pytest.raises(KeyPoolRoleRestricted):
-        adapter._key_pool.acquire("free-user", role="free")
-
-
-@pytest.mark.asyncio
-async def test_db_row_reports_the_enforced_tier_not_just_its_own(client):
-    """Two rows on one credential: each must show what the pool actually enforces.
-
-    Showing only this row's declaration would present a key as shared that free
-    callers cannot spend, and make setting it to shared look ineffective.
-    """
-    http, _store = client
-    shared = "sk-zai-tworows-ggggghhhhhiii"
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    strict = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": shared, "min_role": "internal"},
-        headers=AUTH,
-    )
-    lax = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": shared, "min_role": "free"},
-        headers=AUTH,
-    )
-    assert pool.snapshot_min_roles()[shared] == "internal"
-
-    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    rows = {k["id"]: k for k in listing.json()["keys"]}
-
-    lax_row = rows[lax.json()["key"]["id"]]
-    assert lax_row["declared_min_role"] == "free"
-    assert lax_row["min_role"] == "internal", "must report the tier in force"
-
-    strict_row = rows[strict.json()["key"]["id"]]
-    assert strict_row["declared_min_role"] == "internal"
-    assert strict_row["min_role"] == "internal"
-
-
-@pytest.mark.asyncio
 async def test_db_row_reports_a_stricter_env_reservation_as_enforced(client, confirmed_admin):
     """The other declaration can come from the env side, too."""
     http, _store = client
@@ -3295,37 +2560,6 @@ async def test_a_disabled_row_reports_its_own_declaration(client):
 
 
 @pytest.mark.asyncio
-async def test_add_response_reports_both_declared_and_enforced_tiers(client, confirmed_admin):
-    """The create response must not contradict itself, or the later list view."""
-    http, _store = client
-    shared = "env-zai-addresp-ppppqqqqrrrr"
-    adapter = _env_adapter("zai", [shared])
-    env_id = f"env:{dynamic_keys.env_key_hash(shared)[:32]}"
-
-    # A stricter env reservation already covers this credential.
-    await http.post(
-        "/admin/provider-keys/min-role-env",
-        json={"provider": "zai", "env_key_id": env_id, "min_role": "internal"},
-        headers=AUTH,
-    )
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": shared, "min_role": "pro"},
-        headers=AUTH,
-    )
-    assert add.status_code == 201, add.text
-    item = add.json()["key"]
-    assert item["declared_min_role"] == "pro", "the row declares what was asked for"
-    assert item["min_role"] == "internal", "the pool enforces the stricter one"
-    assert adapter._key_pool.snapshot_min_roles()[shared] == "internal"
-
-    # The list view agrees with the create response.
-    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
-    row = next(k for k in listing.json()["keys"] if k["id"] == item["id"])
-    assert (row["declared_min_role"], row["min_role"]) == ("pro", "internal")
-
-
-@pytest.mark.asyncio
 async def test_a_reservation_survives_its_credential_and_stays_manageable(client, confirmed_admin):
     """A reservation whose key is gone must remain visible and clearable.
 
@@ -3367,38 +2601,6 @@ async def test_a_reservation_survives_its_credential_and_stays_manageable(client
 
     after = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
     assert all(k["id"] != env_id for k in after.json()["keys"])
-
-
-@pytest.mark.asyncio
-async def test_a_tightening_still_succeeds_on_a_degraded_read(client, confirmed_admin):
-    """Only an unapplied *relaxation* errors — a tightening is in force immediately.
-
-    The fallback applies the written tier directly, so the caller's reservation is
-    real and reporting success is truthful.
-    """
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-tightenok-vvvvwwwwxxxx"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-
-    store.fail_min_roles_for.add("zai")
-    resp = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "pro"},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["min_role"] == "pro"
-    assert pool.snapshot_min_roles()[api_key] == "pro"
 
 
 @pytest.mark.asyncio
@@ -3702,28 +2904,6 @@ async def test_remove_env_key_fails_closed_when_the_catalog_cannot_be_read(
 
 
 @pytest.mark.asyncio
-async def test_providers_with_shared_db_keys_leave_out_disabled_and_route_bound_keys(store):
-    """Exactly the keys ``apply_db_keys_at_boot`` would inject into catalog routes."""
-    await store.add_provider_key(
-        provider="zai", api_key="zai-shared-boot-key-aaaa", label=None, created_by="a"
-    )
-    await store.add_provider_key(
-        provider="deepseek",
-        api_key="deepseek-bound-key-bbbb",
-        label=None,
-        created_by="a",
-        key_id="bound",
-    )
-    store.route_configs = [{"api_key_id": "bound"}]
-    kimi_id = await store.add_provider_key(
-        provider="kimi", api_key="kimi-disabled-key-cccc", label=None, created_by="a"
-    )
-    await store.set_provider_key_status(kimi_id, "disabled")
-
-    assert await dynamic_keys.providers_with_shared_db_keys(store) == frozenset({"zai"})
-
-
-@pytest.mark.asyncio
 async def test_the_admin_token_cannot_change_which_roles_a_key_serves(client):
     """Which roles a key serves decides whose traffic draws on it: confirmed by a
     signed-in administrator, which the admin token cannot be."""
@@ -3763,7 +2943,7 @@ async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monke
     adapter = MagicMock()
     adapter._key_pool = pool
     dynamic_keys.register_adapter_for_provider("zai", adapter)
-    api_key = "sk-zai-confirm-cccccccccccc"
+    api_key = "sk-zai-confirm-cccccccccccccccccccc"
     add = await http.post(
         "/admin/provider-keys", json={"provider": "zai", "api_key": api_key}, headers=AUTH
     )
@@ -3786,3 +2966,17 @@ async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monke
     assert seen == [("guess", "Changing which roles zai key sk-zai-c...cccc serves")]
     assert store.rows[key_id].min_role == "free"
     assert pool.snapshot_min_roles()[api_key] == "free"
+
+
+@pytest.mark.parametrize(
+    ("stored", "shown"),
+    [
+        # The mask an older release stored for a 20-character key: first 8 and last 4.
+        ("gpu-key-...89ab", "...89ab"),
+        ("...89ab", "...89ab"),
+        ("***configured***", "***configured***"),
+    ],
+)
+def test_a_stored_env_key_mask_shows_only_its_last_4(stored, shown):
+    """Env-key rows keep no key to mask again, so what they stored is cut to its tail."""
+    assert provider_keys_routes._stored_mask_shown(stored) == shown

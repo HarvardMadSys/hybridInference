@@ -145,7 +145,7 @@ class _Gateway:
 
     def __init__(
         self,
-        mock_db_logger,
+        mock_db_pools,
         mock_log_store,
         *,
         user: dict[str, Any] = USER,
@@ -186,7 +186,7 @@ class _Gateway:
         self.app = FastAPI()
         self.app.state.services = AppServices(
             router=self.router,
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             log_store=mock_log_store,
             model_visibility_resolver=self.visibility,
             auto_mode=AutoMode(parse_auto_config(AUTO_SECTION)),

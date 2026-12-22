@@ -1,0 +1,984 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:48+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../operator/organizations.md:1
+msgid "Organizations"
+msgstr "机构"
+
+#: ../operator/organizations.md:3
+msgid ""
+"An organization lets the administrators of a university or company that "
+"signs in through [single sign-on](sso.md) manage their own members. What "
+"those administrators see is on [Managing Your "
+"Organization](../user/organizations.md)."
+msgstr "机构让通过[单点登录](sso.md)登录的大学或公司的管理员管理自己的成员。这些管理员能看到什么，写在[管理你的机构](../user/organizations.md)中。"
+
+#: ../operator/organizations.md:7
+msgid "What an organization is"
+msgstr "机构是什么"
+
+#: ../operator/organizations.md:9
+msgid ""
+"An organization owns one or more SSO connections (entries of "
+"`SSO_PROVIDERS`) and the accounts of its members. An account becomes a "
+"**member** once its email is in a connection's `domains` and it has that "
+"connection's organization account linked. That happens at its first sign-"
+"in through the connection, when its owner links the organization account "
+"under **Settings → Single sign-on**, or when you attach the connection. "
+"**Organization administrators** are members you promote. They see "
+"members' usage and manage them but get no access to **Admin**, and the "
+"`admin` role gives no organization role."
+msgstr ""
+"一个机构拥有一个或多个 SSO 连接（`SSO_PROVIDERS` 中的条目），以及它的成员的账号。账号的邮箱在某个连接的 `domains` "
+"之内、并关联了这个连接的机构账号后，就成为**成员**。这发生在它第一次通过该连接登录时、账号主人在 **Settings → Single "
+"sign-on** 下关联机构账号时，或者你挂接该连接时。**机构管理员**是你提升的成员。他们能查看成员的用量并管理成员，但不能进入 "
+"**Admin**，而 `admin` 角色在机构里也没有任何角色。"
+
+#: ../operator/organizations.md:18
+msgid ""
+"An account, and an SSO connection, belongs to one organization at most; "
+"someone who also wants a personal account registers again with another "
+"email. Membership lasts until the account is permanently deleted or you "
+"delete the organization, even if you detach the connection or the email "
+"changes."
+msgstr ""
+"一个账号最多属于一个机构，一个 SSO "
+"连接也是；还想要个人账号的人，用另一个邮箱再注册一次。成员身份一直持续到账号被永久删除或你删除机构，即使你摘除了连接或邮箱发生了变化也一样。"
+
+#: ../operator/organizations.md:23
+msgid "How a member signs in"
+msgstr "成员怎样登录"
+
+#: ../operator/organizations.md:25
+msgid ""
+"Members sign in only through single sign-on, and only through their own "
+"organization's connections, so the organization's identity provider "
+"controls who gets in. When an account joins, the gateway deletes its "
+"password and reset links. If it joined because you attached a connection,"
+" its sessions also end, so nobody the provider has disabled stays signed "
+"in; an account that joins by signing in or linking keeps its session. A "
+"connection from another organization won't sign a member in, even one "
+"linked before they joined (the sign-in page gets "
+"`sso_error=organization_connection`). API keys aren't sign-ins: they work"
+" until the member is removed or the key is revoked."
+msgstr ""
+"成员只能通过单点登录、而且只能通过自己机构的连接登录，所以由机构的身份提供方控制谁能进入。账号加入时，网关会删除它的密码和重置链接。如果它是因为你挂接了连接而加入的，它的会话也会结束，这样身份提供方已停用的人不会仍处于登录状态；在登录或关联时加入的账号则保留这次会话。来自其他机构的连接不能让成员登录，即使是成员加入之前就关联的（登录页会收到"
+" `sso_error=organization_connection`）。API key 不是登录：它们一直有效，直到成员被移除或 key "
+"被作废。"
+
+#: ../operator/organizations.md:35
+msgid ""
+"The console warns password users before they link an organization "
+"account, and after a failed password sign-in with any address in the "
+"organization's domain. A member who asks for a reset link gets an "
+"explanation instead."
+msgstr "控制台会在密码用户关联机构账号之前，以及用机构域名下的任何地址密码登录失败之后，向他们发出提示。成员申请重置链接时，收到的是一封说明，而不是链接。"
+
+#: ../operator/organizations.md:39
+msgid ""
+"None of this can be undone: detaching the connection leaves members "
+"without a password. Check a connection's `domains` before you attach it, "
+"and attach every connection that serves the organization's domains. If "
+"you detach the last one, members can't sign in to the console until you "
+"attach another, though their API keys keep working."
+msgstr ""
+"这些都不能撤销：摘除连接后，成员仍然没有密码。挂接连接之前请核对它的 "
+"`domains`，并挂接为机构域名服务的每一个连接。如果你摘除了最后一个连接，成员在你挂接另一个之前都无法登录控制台，不过他们的 API key"
+" 照常可用。"
+
+#: ../operator/organizations.md:45
+msgid "What a member can do with their own account"
+msgstr "成员能对自己的账号做什么"
+
+#: ../operator/organizations.md
+msgid "Action"
+msgstr "操作"
+
+#: ../operator/organizations.md
+msgid "For a member"
+msgstr "对成员"
+
+#: ../operator/organizations.md
+msgid "Sign in with a password, login name or phone code"
+msgstr "用密码、登录名或手机验证码登录"
+
+#: ../operator/organizations.md
+msgid "Refused"
+msgstr "拒绝"
+
+#: ../operator/organizations.md
+msgid ""
+"Single sign-on, or link an organization account (`POST "
+"/auth/sso/identities/link`, including the link that waits)"
+msgstr "单点登录，或关联机构账号（`POST /auth/sso/identities/link`，包括等待中的关联）"
+
+#: ../operator/organizations.md
+msgid "Only through its organization's connections"
+msgstr "只能通过它所在机构的连接"
+
+#: ../operator/organizations.md
+msgid "Disconnect an organization account"
+msgstr "断开机构账号"
+
+#: ../operator/organizations.md
+msgid ""
+"Refused for its organization's (409, `error.type` "
+"`organization_identity`). Others can go unless it's the last way in "
+"(`last_sign_in_method`)"
+msgstr ""
+"它所在机构的那个会被拒绝（409，`error.type` 为 "
+"`organization_identity`）。其他的可以断开，除非是最后一种登录方式（`last_sign_in_method`）"
+
+#: ../operator/organizations.md
+msgid ""
+"Set, change or reset a password, in **Settings**, by reset link or with "
+"`python -m serving.auth.reset_password`"
+msgstr ""
+"设置、修改或重置密码，无论是在 **Settings** 中、用重置链接，还是用 `python -m "
+"serving.auth.reset_password`"
+
+#: ../operator/organizations.md
+msgid ""
+"Change the email (`POST /auth/email/bind`, or confirm a link sent before "
+"joining)"
+msgstr "修改邮箱（`POST /auth/email/bind`，或确认加入之前发出的链接）"
+
+#: ../operator/organizations.md
+msgid "Refused (403): the email keeps the account in the organization's domains"
+msgstr "拒绝（403）：正是这个邮箱让账号留在机构的域名里"
+
+#: ../operator/organizations.md
+msgid "Delete the account (`POST /auth/delete-account`)"
+msgstr "删除账号（`POST /auth/delete-account`）"
+
+#: ../operator/organizations.md
+msgid "Refused (403). An organization administrator removes the member instead"
+msgstr "拒绝（403）。改由机构管理员移除这个成员"
+
+#: ../operator/organizations.md
+msgid "Confirm a sensitive action"
+msgstr "确认敏感操作"
+
+#: ../operator/organizations.md
+msgid ""
+"Only by signing in at its organization's connection, never with a "
+"password or phone code"
+msgstr "只能通过在它所在机构的连接上登录来确认，密码和手机验证码都不行"
+
+#: ../operator/organizations.md
+msgid "Add two-factor authentication"
+msgstr "添加双因素认证"
+
+#: ../operator/organizations.md
+msgid ""
+"Not possible, since it takes a password; the identity provider asks for "
+"its own second factor. An authenticator added before joining stays, and "
+"removing it takes a recent code. No sign-in asks for a code; see "
+"[Requiring two-factor authentication of administrators](deployment.md"
+"#requiring-two-factor-authentication-of-administrators) for where one is "
+"asked"
+msgstr ""
+"无法添加，因为这需要密码；身份提供方会要求它自己的第二因素。加入之前添加的验证器会保留，删除它需要一个最近的验证码。登录时不会要求验证码；验证码在哪些场合需要，见[要求管理员使用双因素认证](deployment.md"
+"#requiring-two-factor-authentication-of-administrators)"
+
+#: ../operator/organizations.md
+msgid "Bind a phone"
+msgstr "绑定手机"
+
+#: ../operator/organizations.md
+msgid "Allowed, but the phone signs nothing in and confirms nothing"
+msgstr "允许，但手机号不能用来登录，也不能用来确认"
+
+#: ../operator/organizations.md
+msgid ""
+"Change name and avatar, manage API keys and projects, sign out, switch "
+"accounts"
+msgstr "修改名称和头像、管理 API key 和项目、退出登录、切换账号"
+
+#: ../operator/organizations.md
+msgid "Allowed. The organization sees keys by name and can revoke them"
+msgstr "允许。机构能按名称看到这些 key，并可以作废它们"
+
+#: ../operator/organizations.md:60
+msgid ""
+"Accounts with the `admin` role are exempt from all of this and keep every"
+" way in, so they can sign in when the identity provider is down. An "
+"`ADMIN_EMAILS` address counts only once the account has the role, which "
+"it gets at the next gateway start, sign-in or token refresh while its "
+"role is `free` and its address is verified. With "
+"`ADMIN_TWO_FACTOR_REQUIRED` on, it also needs an authenticator, which a "
+"member can't add without a password. So promote a member with "
+"`ops/admin/create_admin.py` on the host; they can then set a password and"
+" add an authenticator."
+msgstr ""
+"拥有 `admin` 角色的账号不受以上任何限制，并保留所有登录方式，这样在身份提供方不可用时仍能登录。`ADMIN_EMAILS` "
+"中的地址，要等账号拥有这个角色后才算数；角色仍为 `free` 且地址已验证时，账号会在网关下次启动、下次登录或下次刷新令牌时获得这个角色。开启 "
+"`ADMIN_TWO_FACTOR_REQUIRED` 时，它还需要身份验证器，而成员没有密码就无法添加。所以请在主机上用 "
+"`ops/admin/create_admin.py` 提升成员；之后他们就可以设置密码并添加身份验证器。"
+
+#: ../operator/organizations.md:69
+msgid "Set an organization up"
+msgstr "创建并设置一个机构"
+
+#: ../operator/organizations.md:71
+msgid ""
+"Use the **Organizations** tab in Admin, or the Admin API with "
+"`Authorization: Bearer <token>`, where the token is `ADMIN_TOKEN` or a "
+"console session's access token (`access_token` from `POST /auth/login`)."
+msgstr ""
+"使用 Admin 中的 **Organizations** 标签页，或者使用带 `Authorization: Bearer <token>` 的"
+" Admin API，token 为 `ADMIN_TOKEN` 或控制台会话的访问令牌（`POST /auth/login` 返回的 "
+"`access_token`）。"
+
+#: ../operator/organizations.md:75
+msgid ""
+"**Connect the identity provider** as [Single Sign-On](sso.md) describes, "
+"and note its `id` in `SSO_PROVIDERS`."
+msgstr "**接入身份提供方**：按[单点登录](sso.md)所述操作，并记下它在 `SSO_PROVIDERS` 中的 `id`。"
+
+#: ../operator/organizations.md:77
+msgid ""
+"**Create the organization.** In the console, select **New organization** "
+"and give a name, the connection and a monthly limit. With the API:"
+msgstr "**创建机构**。在控制台中选择 **New organization**，填写名称、连接和每月上限。用 API 的话："
+
+#: ../operator/organizations.md:87
+msgid ""
+"The response has the organization's `id` and `members_added`, the number "
+"of accounts that had already signed in through the connection. Omit "
+"`monthly_limit_usd` for no limit."
+msgstr ""
+"响应中有机构的 `id` 和 `members_added`，即此前已经通过这个连接登录过的账号数。不设上限时，省略 "
+"`monthly_limit_usd`。"
+
+#: ../operator/organizations.md:90
+msgid ""
+"**Make the first administrator.** Have the person sign in through the "
+"connection once so they're a member. Then open the organization's "
+"**Settings**, pick them under **Organization administrators** and select "
+"**Add administrator**. With the API, take their user id from **Admin → "
+"Users**:"
+msgstr ""
+"**设立第一位管理员**。让这个人先通过连接登录一次，成为成员。然后打开机构的 **Settings**，在 **Organization "
+"administrators** 下选中他，再选择 **Add administrator**。用 API 的话，从 **Admin → "
+"Users** 取得他的用户 id："
+
+#: ../operator/organizations.md:104
+#, python-brace-format
+msgid ""
+"This asks you to confirm who you are, so use your own session's access "
+"token; `ADMIN_TOKEN` can't grant the role. Send your `password`, or, if "
+"you use an authenticator app, enter a code in that session first and "
+"leave `password` out. `{\"role\": \"member\"}` removes the role without "
+"confirmation."
+msgstr ""
+"这个调用要求你确认身份，所以请用你自己会话的访问令牌；`ADMIN_TOKEN` 不能授予这个角色。发送你的 "
+"`password`；如果你使用身份验证器应用，则先在这个会话中输入一次验证码，并省略 `password`。`{\"role\": "
+"\"member\"}` 收回这个角色，无需确认。"
+
+#: ../operator/organizations.md
+msgid "Other calls"
+msgstr "其他调用"
+
+#: ../operator/organizations.md
+msgid "What they do"
+msgstr "作用"
+
+#: ../operator/organizations.md
+msgid "`GET /admin/organizations`"
+msgstr "`GET /admin/organizations`"
+
+#: ../operator/organizations.md
+msgid ""
+"List organizations with usage; see [See each organization and its usage"
+"](#see-each-organization-and-its-usage)"
+msgstr "列出机构及其用量；见[查看每个机构及其用量](#see-each-organization-and-its-usage)"
+
+#: ../operator/organizations.md
+msgid "`GET /admin/organizations/names`"
+msgstr "`GET /admin/organizations/names`"
+
+#: ../operator/organizations.md
+msgid "Every `id` and `name` in one read, for the **Admin → Users** filter"
+msgstr "一次读取所有的 `id` 和 `name`，供 **Admin → Users** 的筛选器使用"
+
+#: ../operator/organizations.md
+#, python-brace-format
+msgid "`GET /admin/organizations/{id}`, `PATCH /admin/organizations/{id}`"
+msgstr ""
+
+#: ../operator/organizations.md
+msgid "Show one; change `name` or `monthly_limit_usd` (`null` clears the limit)"
+msgstr "查看一个机构；修改 `name` 或 `monthly_limit_usd`（`null` 清除上限）"
+
+#: ../operator/organizations.md
+#, python-brace-format
+msgid "`PUT /admin/organizations/{id}/connections/{provider_id}`"
+msgstr "`PUT /admin/organizations/{id}/connections/{provider_id}`"
+
+#: ../operator/organizations.md
+msgid ""
+"Attach a connection. Every account that matches the member rule, isn't "
+"deleted and has no organization joins, and its sessions end"
+msgstr "挂接一个连接。每个符合成员规则、未被删除且不属于任何机构的账号都会加入，它的会话随之结束"
+
+#: ../operator/organizations.md
+#, python-brace-format
+msgid "`DELETE /admin/organizations/{id}/connections/{provider_id}`"
+msgstr "`DELETE /admin/organizations/{id}/connections/{provider_id}`"
+
+#: ../operator/organizations.md
+msgid "Detach a connection. Members stay; new accounts no longer join"
+msgstr "摘除一个连接。成员保留；新账号不再加入"
+
+#: ../operator/organizations.md
+#, python-brace-format
+msgid ""
+"`POST /admin/organizations/{id}/suspend`, `POST "
+"/admin/organizations/{id}/restore`, `DELETE /admin/organizations/{id}`"
+msgstr ""
+
+#: ../operator/organizations.md
+msgid ""
+"See [Suspend, restore and delete an organization](#suspend-restore-and-"
+"delete-an-organization)"
+msgstr "见[停用、恢复和删除机构](#suspend-restore-and-delete-an-organization)"
+
+#: ../operator/organizations.md:118
+msgid ""
+"Organizations refer to connections by `id`. If you change an entry's `id`"
+" in `SSO_PROVIDERS`, the organization shows that connection as "
+"unavailable; the members stay, and you attach the new `id`."
+msgstr ""
+"机构按 `id` 引用连接。如果你修改了 `SSO_PROVIDERS` 中某个条目的 "
+"`id`，机构会把这个连接显示为不可用；成员保留，你再挂接新的 `id` 即可。"
+
+#: ../operator/organizations.md:122
+msgid "The organization of an account in Admin"
+msgstr "Admin 里账号所属的机构"
+
+#: ../operator/organizations.md:124
+#, python-brace-format
+msgid ""
+"**Admin → Users** has an **Organization** column. `GET /admin/users` and "
+"`GET /admin/users/{user_id}/detail` return `organization`: `null`, or the"
+" organization's id, name and status plus the account's role there. Filter"
+" with `organization_id=<id>` or `organization_id=none`. A member of a "
+"suspended organization keeps an `active` account status; the column shows"
+" \"suspended\" under the organization's name, and the details say the "
+"gateway refuses the account."
+msgstr ""
+"**Admin → Users** 有一个 **Organization** 列。`GET /admin/users` 和 `GET "
+"/admin/users/{user_id}/detail` 返回 `organization`：`null`，或者机构的 "
+"id、名称和状态，以及账号在其中的角色。用 `organization_id=<id>` 或 `organization_id=none` "
+"筛选。被停用机构的成员，其账号状态仍是 `active`；该列会在机构名称下显示“suspended”，账号详情也会说明网关拒绝这个账号。"
+
+#: ../operator/organizations.md:132
+msgid "See each organization and its usage"
+msgstr "查看每个机构及其用量"
+
+#: ../operator/organizations.md:134
+msgid ""
+"The **Organizations** tab lists organizations with a period's usage, with"
+" totals, a tab per status, search by name or domain, and sorting. `GET "
+"/admin/organizations` returns the same list:"
+msgstr ""
+"**Organizations** 标签页列出机构及其在一段时间内的用量，带有汇总、每种状态一个标签、按名称或域名搜索，以及排序。`GET "
+"/admin/organizations` 返回同样的列表："
+
+#: ../operator/organizations.md
+msgid "Parameter"
+msgstr "参数"
+
+#: ../operator/organizations.md
+msgid "Values"
+msgstr "取值"
+
+#: ../operator/organizations.md
+msgid "`period`"
+msgstr "`period`"
+
+#: ../operator/organizations.md
+msgid "`1d`, `7d` or `30d`. Without it, rows have no usage"
+msgstr "`1d`、`7d` 或 `30d`。不给时，各行没有用量"
+
+#: ../operator/organizations.md
+msgid "`status`"
+msgstr "`status`"
+
+#: ../operator/organizations.md
+msgid "`all` (default), `active` or `suspended`"
+msgstr "`all`（默认）、`active` 或 `suspended`"
+
+#: ../operator/organizations.md
+msgid "`search`"
+msgstr "`search`"
+
+#: ../operator/organizations.md
+msgid "Part of a name, or of an email domain of the organization's connections"
+msgstr "名称的一部分，或者机构连接的某个邮箱域名的一部分"
+
+#: ../operator/organizations.md
+msgid "`sort_by`, `order`"
+msgstr "`sort_by`、`order`"
+
+#: ../operator/organizations.md
+msgid ""
+"`name` (default), `members`, `requests`, `spend` or `month_spend`; `asc` "
+"or `desc`. `requests` and `spend` need a `period`"
+msgstr ""
+"`name`（默认）、`members`、`requests`、`spend` 或 `month_spend`；`asc` 或 "
+"`desc`。`requests` 和 `spend` 需要 `period`"
+
+#: ../operator/organizations.md
+msgid "`limit`, `offset`"
+msgstr "`limit`、`offset`"
+
+#: ../operator/organizations.md
+msgid "A page of at most 200. Without `limit`, every organization"
+msgstr "一页最多 200 个。不给 `limit` 时，返回每一个机构"
+
+#: ../operator/organizations.md:151
+#, python-brace-format
+msgid ""
+"Rows have the fields of `GET /admin/organizations/{id}` plus `domains`. "
+"With `period` they also have `requests` and `cost_usd`, covering all the "
+"members' requests in the period including failed and free ones, and "
+"`spend_share`, the share of all organizations' spend (0 to 1). Without "
+"`period` these are `null`, in `totals` too, and the gateway doesn't read "
+"usage at all. `totals` and `status_counts` ignore `status` and `search`; "
+"`total` counts the filtered rows. `available_connections` lists the "
+"`SSO_PROVIDERS` entries no organization owns."
+msgstr ""
+"各行包含 `GET /admin/organizations/{id}` 的字段，另外还有 `domains`。给了 `period` 时，还有 "
+"`requests` 和 `cost_usd`，涵盖成员在这段时间内的全部请求，包括失败的和不计费的；以及 "
+"`spend_share`，即占所有机构花费的比例（0 到 1）。不给 `period` 时，这些字段都是 `null`，`totals` "
+"中也一样，网关也完全不读取用量。`totals` 和 `status_counts` 不受 `status` 和 `search` "
+"影响；`total` 是筛选后的行数。`available_connections` 列出不属于任何机构的 `SSO_PROVIDERS` 条目。"
+
+#: ../operator/organizations.md:159
+msgid ""
+"Usage counts from the day each account joined, including the whole of "
+"that day, so on that day a row can show more requests than the "
+"organization's Overview, which starts at the moment of joining. "
+"`spent_month_usd` is what the limit is checked against."
+msgstr ""
+"用量从每个账号加入的那一天算起，并且整天都计入，所以在那一天，一行显示的请求数可能比机构的 Overview 多，因为 Overview "
+"从加入的那一刻算起。`spent_month_usd` 是网关拿来与上限比较的金额。"
+
+#: ../operator/organizations.md:164
+msgid "The pages of one organization"
+msgstr "单个机构的页面"
+
+#: ../operator/organizations.md:166
+#, python-brace-format
+msgid ""
+"Selecting an organization opens the five pages of the organization "
+"console under `/dashboard/admin/organizations/{id}`. Its **Settings** "
+"page adds what only you can change: status, SSO connections, "
+"administrators and monthly limit. Every route under `/user/organization` "
+"also works for you under `/admin/organizations/{id}`, with the same "
+"parameters and response:"
+msgstr ""
+"选择一个机构，会打开 `/dashboard/admin/organizations/{id}` 下机构控制台的五个页面。它的 "
+"**Settings** 页还有只有你能改的内容：状态、SSO 连接、管理员和每月上限。`/user/organization` "
+"之下的每个路由，你也可以在 `/admin/organizations/{id}` 之下使用，参数和响应都相同："
+
+#: ../operator/organizations.md:172
+msgid ""
+"[What an organization administrator sees](../user/organizations.md#what-"
+"an-organization-administrator-sees)"
+msgstr ""
+"[机构管理员能看到什么](../user/organizations.md#what-an-organization-administrator-"
+"sees)"
+
+#: ../operator/organizations.md:173
+msgid ""
+"[What an organization administrator can change](../user/organizations.md"
+"#what-an-organization-administrator-can-change)"
+msgstr ""
+"[机构管理员能修改什么](../user/organizations.md#what-an-organization-administrator-"
+"can-change)"
+
+#: ../operator/organizations.md:180
+msgid "There you act as the organization, under its rules:"
+msgstr "在那里，你以机构的身份、按机构的规则操作："
+
+#: ../operator/organizations.md:182
+msgid ""
+"A member action can't target an organization administrator or a platform "
+"administrator."
+msgstr "成员操作不能针对机构管理员或平台管理员。"
+
+#: ../operator/organizations.md:184
+#, python-brace-format
+msgid ""
+"The organization's audit log shows \"Platform administrator\" as the "
+"actor. Only your view, at `/admin/organizations/{id}/audit-log`, shows "
+"which one."
+msgstr ""
+"机构的审计日志把操作者显示为“Platform administrator”。只有你在 `/admin/organizations/{id"
+"}/audit-log` 看到的视图会显示是哪一位。"
+
+#: ../operator/organizations.md:186
+msgid ""
+"The organization can restore a member you remove there, and the member is"
+" told a platform administrator removed them. To remove someone for good, "
+"suspend the account in **Admin → Users**; only you can reactivate it, and"
+" reactivating a member the organization removed makes them active for the"
+" organization too. An account can't be suspended twice, so to make a "
+"suspension the organization made your own, write a suspension message for"
+" it in **Admin → Users**. The organization can then no longer restore the"
+" member."
+msgstr ""
+"你在那里移除的成员，机构可以恢复，而成员会被告知是平台管理员移除了他。要彻底移除某人，请在 **Admin → Users** "
+"中停用这个账号；只有你能让它重新可用，而把机构移除的成员恢复为可用，也会让他在机构中恢复为可用。一个账号不能被停用两次，所以要把机构做出的停用变成你的停用，请在"
+" **Admin → Users** 中为它写一条停用说明。之后机构就不能再恢复这个成员。"
+
+#: ../operator/organizations.md:193
+msgid "These routes keep working while the organization is suspended."
+msgstr "机构被停用期间，这些路由仍然可用。"
+
+#: ../operator/organizations.md:195
+msgid "Suspend, restore and delete an organization"
+msgstr "停用、恢复和删除机构"
+
+#: ../operator/organizations.md:197
+msgid "Suspend and restore"
+msgstr "停用和恢复"
+
+#: ../operator/organizations.md:199
+msgid ""
+"Suspending blocks the members and changes nothing else. Use **Suspend "
+"organization** and **Restore organization** on the organization's "
+"**Settings** page (one confirmation each), or:"
+msgstr ""
+"停用会挡住成员，其他什么都不改。在机构的 **Settings** 页使用 **Suspend organization** 和 "
+"**Restore organization**（各需确认一次），或者："
+
+#: ../operator/organizations.md:209
+msgid ""
+"While it's suspended, the gateway refuses every member, organization "
+"administrators included:"
+msgstr "机构被停用期间，网关会拒绝每一个成员（机构管理员也不例外）的以下请求："
+
+#: ../operator/organizations.md:212
+msgid ""
+"every request with an API key, even free ones such as listing models, "
+"uploading a file or fetching a batch result;"
+msgstr "每个带 API key 的请求，即使是列出模型、上传文件或读取批次结果这类不花钱的请求；"
+
+#: ../operator/organizations.md:214
+msgid ""
+"requests services send on their behalf, including the Cloud Agent's model"
+" calls;"
+msgstr "服务代他们发出的请求，包括 Cloud Agent 的模型调用；"
+
+#: ../operator/organizations.md:216
+msgid ""
+"every console page except sign-out, and single sign-on, so a first sign-"
+"in through the organization's connections creates no account;"
+msgstr "除退出登录以外的每个控制台页面，以及单点登录，所以通过机构的连接首次登录不会创建账号；"
+
+#: ../operator/organizations.md:218
+msgid ""
+"[API key authorization](api-key-authorization.md) for their accounts, "
+"which returns `access_denied`."
+msgstr "为他们的账号进行的 [API key 授权](api-key-authorization.md)，会返回 `access_denied`。"
+
+#: ../operator/organizations.md:221
+msgid "API key requests get a 403:"
+msgstr "带 API key 的请求会收到 403："
+
+#: ../operator/organizations.md:233
+msgid ""
+"On `/v1/messages` and under `/anthropic`, the refusal uses Anthropic's "
+"error form (`permission_error`, `Organization suspended`). The console "
+"and sign-in page treat members as suspended accounts. Platform "
+"administrators (accounts with the `admin` role) aren't suspended, so you "
+"can still sign in and restore the organization."
+msgstr ""
+"在 `/v1/messages` 以及 `/anthropic` 之下，拒绝采用 Anthropic "
+"的错误格式（`permission_error`，`Organization "
+"suspended`）。控制台和登录页把成员当作被停用的账号对待。平台管理员（角色为 `admin` "
+"的账号）不会被停用，所以你仍能登录并恢复机构。"
+
+#: ../operator/organizations.md:239
+#, python-brace-format
+msgid ""
+"Accounts, API keys and sessions are untouched, so `POST "
+"/admin/organizations/{id}/restore` brings everything back as it was. "
+"`status` in `GET /admin/organizations/{id}` is `active` or `suspended`."
+msgstr ""
+"账号、API key 和会话都不受影响，所以 `POST /admin/organizations/{id}/restore` "
+"会让一切恢复原样。`GET /admin/organizations/{id}` 中的 `status` 为 `active` 或 "
+"`suspended`。"
+
+#: ../operator/organizations.md:243
+msgid "Requests already running finish."
+msgstr "已在运行的请求会执行完。"
+
+#: ../operator/organizations.md:244
+msgid ""
+"The process that handled your call applies the change from the next "
+"request. Other processes do too for API key requests, but can take 30 "
+"seconds for `GET /v1/models` and 60 seconds for sessions. Restores behave"
+" the same."
+msgstr ""
+"处理你这次调用的进程从下一个请求起生效。其他进程对带 API key 的请求也是如此，但 `GET /v1/models` 可能要 30 "
+"秒，会话可能要 60 秒。恢复也一样。"
+
+#: ../operator/organizations.md:247
+msgid ""
+"Members' batches pause instead of failing, and resume within 5 minutes of"
+" a restore. One whose deadline passes meanwhile expires."
+msgstr "成员的批次会暂停而不是失败，并在恢复后 5 分钟内继续。期间超过截止时间的批次会过期。"
+
+#: ../operator/organizations.md:250
+msgid "Delete"
+msgstr "删除"
+
+#: ../operator/organizations.md:252
+msgid ""
+"Deleting is permanent; suspend instead if you only want to stop an "
+"organization for a while. On its **Settings** page, select **Delete "
+"organization**, type its name and confirm who you are. With the API, "
+"`confirm_name` must match exactly, and you need your own session token "
+"because `ADMIN_TOKEN` can't confirm:"
+msgstr ""
+"删除是永久的；如果只是想让机构停一段时间，请改为停用。在它的 **Settings** 页选择 **Delete "
+"organization**，输入它的名称并确认身份。用 API 的话，`confirm_name` 必须完全一致，并且需要你自己的会话令牌，因为"
+" `ADMIN_TOKEN` 无法确认："
+
+#: ../operator/organizations.md:266
+msgid "A delete:"
+msgstr "删除会："
+
+#: ../operator/organizations.md:268
+msgid ""
+"suspends every active member except platform administrators and accounts "
+"awaiting approval. Their sessions end, their API keys are revoked, and "
+"the suspension message names the organization;"
+msgstr "停用除平台管理员和等待审批的账号之外的每个可用成员账号。他们的会话结束，API key 被作废，停用说明里写着机构的名称；"
+
+#: ../operator/organizations.md:271
+msgid ""
+"removes the organization with its memberships, administrators, limits and"
+" the models it turned off for members. Accounts, usage and audit rows "
+"stay;"
+msgstr "移除机构，连同它的成员关系、管理员、上限以及它为成员关闭的模型。账号、用量和审计记录保留；"
+
+#: ../operator/organizations.md:273
+msgid ""
+"switches its connections' `SSO_PROVIDERS` entries off (`\"enabled\": "
+"false`), because an entry left on with `auto_create` would give every "
+"first-time sign-in a personal account. The console always does this; send"
+" `\"disable_connections\": false` through the API to keep the entries as "
+"they are."
+msgstr ""
+"关闭它的连接在 `SSO_PROVIDERS` 中的条目（`\"enabled\": false`），因为如果保持开启且设置了 "
+"`auto_create`，每次首次登录都会得到一个个人账号。控制台总是这样做；通过 API 发送 "
+"`\"disable_connections\": false` 可以让这些条目保持原样。"
+
+#: ../operator/organizations.md:279
+msgid ""
+"The response gives the number of suspended accounts and the `id` of each "
+"entry switched off. A refusal has a `code`:"
+msgstr "响应中有被停用的账号数，以及每个被关闭条目的 `id`。被拒绝时带有一个 `code`："
+
+#: ../operator/organizations.md
+msgid "Status and code"
+msgstr "状态码和 code"
+
+#: ../operator/organizations.md
+msgid "Why"
+msgstr "原因"
+
+#: ../operator/organizations.md
+msgid "409 `confirm_name_mismatch`"
+msgstr "409 `confirm_name_mismatch`"
+
+#: ../operator/organizations.md
+msgid "`confirm_name` isn't the organization's name"
+msgstr "`confirm_name` 不是这个机构的名称"
+
+#: ../operator/organizations.md
+msgid "409 `settings_invalid`"
+msgstr "409 `settings_invalid`"
+
+#: ../operator/organizations.md
+msgid ""
+"`SSO_PROVIDERS` is invalid, so its entries can't be switched off. Fix it "
+"in **Admin → Settings**, or send `\"disable_connections\": false`"
+msgstr ""
+"`SSO_PROVIDERS` 不合法，所以无法关闭其中的条目。请在 **Admin → Settings** 中修正它，或者发送 "
+"`\"disable_connections\": false`"
+
+#: ../operator/organizations.md
+msgid "409 `last_sign_in`"
+msgstr "409 `last_sign_in`"
+
+#: ../operator/organizations.md
+msgid ""
+"You yourself sign in only through this organization's connections. Set a "
+"password first, or send `\"disable_connections\": false`"
+msgstr "你自己只通过这个机构的连接登录。请先设置密码，或者发送 `\"disable_connections\": false`"
+
+#: ../operator/organizations.md
+msgid "409 `settings_changed`"
+msgstr "409 `settings_changed`"
+
+#: ../operator/organizations.md
+msgid "Settings were saved while the delete ran. Nothing changed; try again"
+msgstr "删除执行期间设置被保存了。什么都没有改变；请重试"
+
+#: ../operator/organizations.md
+msgid "503 `settings_unavailable`"
+msgstr "503 `settings_unavailable`"
+
+#: ../operator/organizations.md
+msgid ""
+"The gateway can't read its settings. Nothing changed; try again once the "
+"database is connected"
+msgstr "网关读不到它的设置。什么都没有改变；等数据库连上后请重试"
+
+#: ../operator/organizations.md
+msgid "`settings_refused`"
+msgstr "`settings_refused`"
+
+#: ../operator/organizations.md
+msgid ""
+"The settings refused the change, with their own status and message. "
+"Nothing changed"
+msgstr "设置拒绝了这次修改，状态码和消息由设置给出。什么都没有改变"
+
+#: ../operator/organizations.md
+msgid "409 `organization_changed`"
+msgstr "409 `organization_changed`"
+
+#: ../operator/organizations.md
+msgid ""
+"The organization was renamed or gained a connection meanwhile. Nothing "
+"was deleted; read it again and retry"
+msgstr "这期间机构改了名称或多了一个连接。什么都没有删除；请重新读取机构后再试"
+
+#: ../operator/organizations.md
+msgid "500 `delete_incomplete`"
+msgstr "500 `delete_incomplete`"
+
+#: ../operator/organizations.md
+msgid ""
+"It failed after it started switching entries off, and the organization "
+"still exists. The message says whether the entries are off or may be. "
+"Check `SSO_PROVIDERS` in **Admin → Settings**, then retry"
+msgstr ""
+"在开始关闭条目之后失败了，机构仍然存在。消息会说明条目是已经关闭还是可能已关闭。请在 **Admin → Settings** 中检查 "
+"`SSO_PROVIDERS`，然后重试"
+
+#: ../operator/organizations.md:293
+msgid ""
+"The entries are switched off first because that can be reversed and a "
+"delete can't. The two steps aren't one transaction: if the delete then "
+"fails, the organization remains but nobody can start a sign-in through "
+"its connections. Retry, or switch the entries back on in **Admin → "
+"Settings**. Other processes pick up the change within 10 seconds, and "
+"until then a first sign-in on one of them can still create a personal "
+"account."
+msgstr ""
+"先关闭条目，因为这可以撤销，而删除不能。这两步不在同一个事务里：如果随后删除失败，机构仍然存在，但没有人能通过它的连接开始登录。请重试，或者在 "
+"**Admin → Settings** 中重新开启这些条目。其他进程会在 10 "
+"秒内应用这次修改，在此之前，这些进程上的首次登录仍可能创建个人账号。"
+
+#: ../operator/organizations.md:300
+msgid ""
+"A switched-off entry locks out everyone who signs in through it, "
+"including accounts in no organization and `admin` accounts. Those who "
+"signed in only through it, and former members you reactivate in **Admin →"
+" Users**, have no password and must set one with **Forgot password**, "
+"which needs outgoing email. Reactivated former members belong to no "
+"organization, and their API keys stay revoked. To reuse a connection, "
+"attach it to an organization before you switch its entry back on; in the "
+"other order, `auto_create` creates personal accounts in between."
+msgstr ""
+"被关闭的条目会挡住每个通过它登录的人，包括不属于任何机构的账号和 `admin` 账号。只通过它登录的人，以及你在 **Admin → "
+"Users** 中重新启用的前成员，都没有密码，必须用 **Forgot password** "
+"设置，这需要部署能够发送邮件。重新启用的前成员不属于任何机构，他们的 API key "
+"仍是作废状态。要重新使用一个连接，请先把它挂接到一个机构，再重新开启它的条目；顺序反过来的话，`auto_create` 会在这期间创建个人账号。"
+
+#: ../operator/organizations.md:309
+msgid "The audit log"
+msgstr "审计日志"
+
+#: ../operator/organizations.md:311
+msgid ""
+"Every action on this page, and every organization administrator action, "
+"writes an audit row tagged with the organization. Read them with `GET "
+"/admin/audit-log?organization_id=<id>`. Organization administrators see "
+"your rows with the actor `platform_administrator` and no account id or "
+"email."
+msgstr ""
+"本页的每个操作以及机构管理员的每个操作，都会写一条标明所属机构的审计记录。用 `GET /admin/audit-"
+"log?organization_id=<id>` 读取。机构管理员看到的你的记录，操作者为 "
+"`platform_administrator`，不带账号 id 和邮箱。"
+
+#: ../operator/organizations.md
+msgid "Written when"
+msgstr "何时写入"
+
+#: ../operator/organizations.md
+msgid "`organization.create`, `organization.update`"
+msgstr "`organization.create`, `organization.update`"
+
+#: ../operator/organizations.md
+msgid "You create or rename the organization"
+msgstr "你创建机构或修改它的名称"
+
+#: ../operator/organizations.md
+msgid "`organization.connection.attach`, `organization.connection.detach`"
+msgstr "`organization.connection.attach`, `organization.connection.detach`"
+
+#: ../operator/organizations.md
+msgid ""
+"You attach or detach a connection. An attach writes one row with the "
+"number of new members"
+msgstr "你挂接或摘除一个连接。挂接会写一条记录，带有新成员的数量"
+
+#: ../operator/organizations.md
+msgid ""
+"`organization.admin.add`, `organization.admin.remove`, "
+"`organization.limit.set`"
+msgstr ""
+
+#: ../operator/organizations.md
+msgid "You grant or remove the administrator role, or change the monthly limit"
+msgstr "你授予或收回管理员角色，或者修改每月上限"
+
+#: ../operator/organizations.md
+msgid "`organization.suspend`, `organization.restore`"
+msgstr "`organization.suspend`、`organization.restore`"
+
+#: ../operator/organizations.md
+msgid "You suspend or restore it. A call that changes nothing writes no row"
+msgstr "你停用或恢复机构。没有改变任何东西的调用不写记录"
+
+#: ../operator/organizations.md
+msgid "`organization.delete`"
+msgstr "`organization.delete`"
+
+#: ../operator/organizations.md
+msgid ""
+"You delete it. The row records the number of members, the accounts "
+"suspended and the SSO connections"
+msgstr "你删除机构。记录中有成员数量、被停用的账号和 SSO 连接"
+
+#: ../operator/organizations.md
+msgid "`organization.member.join`"
+msgstr "`organization.member.join`"
+
+#: ../operator/organizations.md
+msgid "An account joins by signing in or linking"
+msgstr "账号在登录或关联时加入"
+
+#: ../operator/organizations.md
+msgid ""
+"`organization.default_member_limit.set`, `organization.member_limit.set`,"
+" `organization.member.remove`, `organization.member.restore`, "
+"`organization.member_models.set`, `organization.member_key.revoke`"
+msgstr ""
+
+#: ../operator/organizations.md
+msgid ""
+"An organization administrator, or you through [the pages of one "
+"organization](#the-pages-of-one-organization), changes the default or a "
+"member's limit, removes or restores a member, changes the models turned "
+"off for a member, or revokes a member's API key"
+msgstr ""
+"机构管理员，或者你通过[单个机构的页面](#the-pages-of-one-"
+"organization)，修改默认上限或某个成员的上限、移除或恢复成员、修改为成员关闭的模型，或者作废成员的 API key"
+
+#: ../operator/organizations.md:326
+msgid ""
+"A delete that switches `SSO_PROVIDERS` entries off also writes a "
+"`config.update` row with no organization, as a save in **Admin → "
+"Settings** does. After a `delete_incomplete` that row may be missing, but"
+" the setting still shows who changed it last."
+msgstr ""
+"关闭了 `SSO_PROVIDERS` 条目的删除还会写一条不属于任何机构的 `config.update` 记录，和在 **Admin → "
+"Settings** 中保存时一样。返回 `delete_incomplete` 之后，这条记录可能缺失，但设置本身仍记着最后是谁修改了它。"
+
+#: ../operator/organizations.md:331
+msgid "Stop using an organization"
+msgstr "停止使用一个机构"
+
+#: ../operator/organizations.md:333
+msgid ""
+"Remove its administrators' role and clear its limit. Members keep signing"
+" in through single sign-on, and stay members because they have no "
+"password. To stop them too, suspend or delete the organization."
+msgstr "收回其管理员的管理员角色，并清除它的上限。成员照常通过单点登录登录，并且仍是成员，因为他们没有密码。如果还要让成员停下来，就停用或删除这个机构。"
+
+#: ../operator/organizations.md:337
+msgid "Turn organizations off"
+msgstr "关闭机构功能"
+
+#: ../operator/organizations.md:339
+msgid ""
+"Organizations are on by default. To hide them, switch **Organizations** "
+"off under **Admin → Settings → General → Site & features** and select "
+"**Save**. That sets `features.organizations` to `false` in "
+"`SITE_CONFIGURATION`, the [distribution manifest](distribution-"
+"customization.md#the-distribution-manifest):"
+msgstr ""
+"机构功能默认开启。要隐藏它，在 **Admin → Settings → General → Site & features** 中把 "
+"**Organizations** 关闭，然后选择 **Save**。这会在 `SITE_CONFIGURATION`（即[发行版 "
+"manifest](distribution-customization.md#the-distribution-manifest)）中把 "
+"`features.organizations` 设为 `false`："
+
+#: ../operator/organizations.md:352
+msgid ""
+"Admin then loses the **Organizations** tab and the **Organization** "
+"column and filter. No account gets the organization console, `GET "
+"/user/me` returns `organization: null`, and routes under "
+"`/admin/organizations` and `/user/organization` return 404 with "
+"`Organizations are turned off on this deployment.` `GET /site-config` "
+"reports `features.organizations: false`; while organizations are on the "
+"key is absent, so older consoles keep working."
+msgstr ""
+"之后 Admin 中不再有 **Organizations** 标签页，也没有 **Organization** "
+"列和筛选器。不会向任何账号提供机构控制台，`GET /user/me` 返回 `organization: "
+"null`，`/admin/organizations` 和 `/user/organization` 之下的路由返回 404，内容为 "
+"`Organizations are turned off on this deployment.` `GET /site-config` 报告 "
+"`features.organizations: false`；机构功能开启时不带这个键，因此较早的控制台仍能正常工作。"
+
+#: ../operator/organizations.md:360
+msgid ""
+"Admin, and restoring a configuration backup, refuse to turn the feature "
+"off while any organization exists (409, naming it). Turning it off only "
+"hides the management pages and routes, so a leftover organization would "
+"keep its members passwordless, limited or suspended, with no page to "
+"change that. [Delete](#delete) each one first. To turn the feature back "
+"on, switch it on, which removes the key, or set it to `true`. Single "
+"sign-on works the same either way; see [Single Sign-On](sso.md)."
+msgstr ""
+"只要还有机构存在，Admin 和恢复配置备份都会拒绝关闭这项功能（返回 "
+"409，写明是哪个机构）。关闭只会隐藏管理机构的页面和路由，所以留下的机构会让它的成员继续没有密码、继续受上限或停用的约束，却没有页面可以修改。请先[删除](#delete)每个机构。要重新开启，打开开关（这会删掉该键），或者把它设为"
+" `true`。两种情况下单点登录的行为都一样；见[单点登录](sso.md)。"

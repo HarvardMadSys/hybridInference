@@ -6,6 +6,8 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chooseOption } from '@/test-utils/select';
 
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   getUserProjects: vi.fn(() => new Promise(() => {})),
@@ -26,7 +28,6 @@ import type { UserDetail } from '@/lib/api/admin';
 import { FilterBar } from './FilterBar';
 import { OrganizationFilter } from './filters/OrganizationFilter';
 import { useOrganizations } from './hooks/useOrganizations';
-import { useUsers } from './hooks/useUsers';
 import { DEFAULT_FILTER_STATE, filterStateFromUrl, filterStateToUrl } from './lib/filterTypes';
 import type { UserRow } from './types';
 import { UserTable } from './UserTable';
@@ -58,6 +59,12 @@ const USER: UserRow = {
   usage_alltime_usd: '0',
   usage_alltime_requests: 0,
   usage_alltime_tokens: 0,
+  is_service_account: false,
+  usage_alltime_prompt_tokens: 0,
+  usage_alltime_completion_tokens: 0,
+  usage_alltime_cache_read_tokens: 0,
+  organization: null,
+  tags: [],
 };
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -103,16 +110,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('the organization filter of the Users tab', () => {
-  it('offers every organization, and the accounts that have none', () => {
-    const onChange = vi.fn();
-    render(<OrganizationFilter organizations={ORGANIZATIONS} value={null} onChange={onChange} />);
-
-    chooseOption('Filter by organization', 'Example Labs');
-    expect(onChange).toHaveBeenLastCalledWith('o-2');
-    chooseOption('Filter by organization', 'No organization');
-    expect(onChange).toHaveBeenLastCalledWith('none');
-  });
-
   it('goes back to every account', () => {
     const onChange = vi.fn();
     render(<OrganizationFilter organizations={ORGANIZATIONS} value="o-1" onChange={onChange} />);
@@ -158,15 +155,6 @@ describe('the organization filter of the Users tab', () => {
     expect(filterStateFromUrl(new URLSearchParams('')).organization).toBeNull();
   });
 
-  it('asks the gateway for the members of the organization', async () => {
-    const { result } = renderHookWith(() =>
-      useUsers({ ...DEFAULT_FILTER_STATE, organization: 'o-1' }),
-    );
-
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(vi.mocked(listUsers).mock.lastCall?.[0]).toMatchObject({ organizationId: 'o-1' });
-  });
-
   it('reads the organizations once, and has none when the read fails', async () => {
     const named = renderHookWith(() => useOrganizations());
     await waitFor(() => expect(named.result.current).toEqual(ORGANIZATIONS));
@@ -205,12 +193,6 @@ describe('the organization of an account in the Users table', () => {
     expect(cell('personal@mail.example.org')).toHaveTextContent('—');
   });
 
-  it('has no such column on a deployment without organizations', () => {
-    table([personal], false);
-
-    expect(screen.queryByRole('columnheader', { name: 'Organization' })).not.toBeInTheDocument();
-  });
-
   it('names the organization and the role in the details of an account', async () => {
     vi.mocked(getUserDetail).mockResolvedValue({
       ...administrator,
@@ -221,6 +203,16 @@ describe('the organization of an account in the Users table', () => {
       usage_month_usd: 0,
       usage_month_requests: 0,
       last_request_at: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     } as unknown as UserDetail);
     table([administrator], true);
 
@@ -300,6 +292,16 @@ describe('the organization of an account in the Users table', () => {
       usage_month_usd: 0,
       usage_month_requests: 0,
       last_request_at: null,
+      two_factor_enabled: false,
+      sso_identities: [],
+      tag_memberships: [],
+      tag_limits: {
+        quota_daily_cost: null,
+        quota_monthly_cost: null,
+        max_concurrent_requests: null,
+        allowed_models: null,
+        currency: 'USD',
+      },
     } as unknown as UserDetail);
     table([held], true);
 

@@ -1,4 +1,4 @@
-"""Daily per-user rollup behind the admin Users table's all-time columns.
+"""Daily per-user rollup behind the admin Users table's usage columns.
 
 The Users table shows each user's all-time request count, token total, average
 turns, average user turns and ask-question share, and can sort by the first two.
@@ -42,7 +42,9 @@ rolling week, this month and all time) are stored in the same rows,
 :data:`USAGE_METRICS`, under a fingerprint of their own,
 :data:`USAGE_DEFINITION`, kept in the coverage row's ``usage_definition``. The
 dashboard reads a day from the table only when both fingerprints are current
-(:func:`fetch_usage_windows`); the admin reads above need only theirs, so the
+(:func:`fetch_usage_windows`, and :func:`fetch_usage_days` for its activity,
+``/user/usage/activity``, the same sums day by day, so that a span's days add up
+to the windows' totals); the admin reads above need only theirs, so the
 sums could be added without retiring the days already stored for them. A fill
 always writes every column and both fingerprints. The Users table's input,
 output and cache-read token sums, :data:`TOKEN_SUMS`, are three of these, read
@@ -50,6 +52,13 @@ like the dashboard's (:func:`token_sums_sql`) in a statement of their own: its
 request and token totals never depend on the usage fingerprint, and while many
 days wait to be stored again the sums read as not available rather than being
 counted live for a whole page (:func:`fetch_token_sums`).
+
+The Users table's spend today, this month and all time is two more of them,
+``cost_usd`` and ``cost_amount``, read like the dashboard's for many users at
+once (:func:`cost_windows_sql`): beside each listed user, and over every
+filtered user to sort by one of the three. Summed off ``api_logs``, each row
+was read from the table, as ``cost_amount`` is in no index: every row of the
+month for each page, and the whole log for the all-time sort.
 
 Days reach the table through :func:`fill_days`, called by the hourly job and a
 backfill at startup. Every fill, invalidation and purge holds one
@@ -69,14 +78,14 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import UTC, date
+from datetime import UTC, date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     import asyncpg
 
@@ -247,8 +256,30 @@ GROUP BY run
 """
 
 
-def metrics_sql(user_match: str) -> str:
-    """SQL for ``user_id`` and every :data:`METRICS` column, per matching user.
+#: The :data:`METRICS` behind each figure of the Users table: its all-time
+#: request and token totals, its average turns and its ask-question share.
+TOTALS_METRICS: tuple[str, ...] = ("request_count", "total_tokens")
+TURN_METRICS: tuple[str, ...] = ("turns_sum", "turns_count", "user_turns_sum", "user_turns_count")
+ASK_QUESTION_METRICS: tuple[str, ...] = ("early_requests", "early_ask_requests")
+
+
+def _metric_columns(columns: Iterable[str] | None) -> list[str]:
+    """The :data:`METRICS` columns *columns* names, in their order; every one for None."""
+    if columns is None:
+        return list(_COLUMNS)
+    asked = set(columns)
+    unknown = asked - set(_COLUMNS)
+    if unknown or not asked:
+        raise ValueError(f"unknown or no metrics: {sorted(unknown) or 'none'}")
+    return [column for column in _COLUMNS if column in asked]
+
+
+def metrics_sql(user_match: str, columns: Iterable[str] | None = None) -> str:
+    """SQL for ``user_id`` and each of *columns* of :data:`METRICS`, per matching user.
+
+    Every column when *columns* is None. Only those asked for are counted: the
+    ask-question count looks into the tool list of each early request counted
+    live, which no other figure needs.
 
     *user_match* completes ``<column> {user_match}`` for the users wanted, e.g.
     ``"= ANY($1::text[])"`` or ``"IN (SELECT id FROM filtered_users)"``. Users
@@ -257,10 +288,13 @@ def metrics_sql(user_match: str) -> str:
     runs are joined ``LATERAL``, one bounded range scan per run: the planner
     cannot size the gap list (it guessed 500 days where there were none) and,
     joined plainly, answered with a scan of the whole table.
+
+    Raises:
+        ValueError: *columns* is empty or names a column not in :data:`METRICS`.
     """
-    return _summed_sql(
-        user_match, _COLUMNS, _AGGREGATES, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL
-    )
+    wanted = _metric_columns(columns)
+    aggregates = ", ".join(dict(METRICS)[column] for column in wanted)
+    return _summed_sql(user_match, wanted, aggregates, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL)
 
 
 def _summed_sql(
@@ -268,13 +302,16 @@ def _summed_sql(
 ) -> str:
     """All-time sums of *columns* per matching user, as :func:`metrics_sql` describes.
 
-    The stored days are those whose coverage row (alias ``c``) meets *covered*.
-    Counted live with *aggregates*, one expression per column: the days from
-    the settled one on, the rows without a timestamp, and the runs of
-    *gap_runs*, which must be exactly the earlier days *covered* leaves out.
+    The stored days are those whose coverage row (alias ``c``) meets *covered*,
+    summed per user before they meet the other parts: grouped with them, every
+    stored day of every user was sorted, which spilled to disk when the whole
+    list was summed for a sort. Counted live with *aggregates*, one expression
+    per column: the days from the settled one on, the rows without a
+    timestamp, and the runs of *gap_runs*, which must be exactly the earlier
+    days *covered* leaves out.
     """
     columns = list(columns)
-    stored_columns = ", ".join(f"d.{column}" for column in columns)
+    stored_columns = ", ".join(f"SUM(d.{column}) AS {column}" for column in columns)
     summed = ", ".join(f"SUM({column})::bigint AS {column}" for column in columns)
     return f"""
 SELECT user_id, {summed}
@@ -283,6 +320,7 @@ FROM (
     FROM user_usage_daily d
     JOIN user_usage_daily_coverage c ON c.day = d.day AND {covered}
     WHERE d.user_id {user_match} AND d.day < {SETTLED_DAY_SQL}
+    GROUP BY d.user_id
     UNION ALL
     SELECT l.user_id, {aggregates}
     FROM api_logs l
@@ -409,14 +447,21 @@ WHERE NOT EXISTS (
 """
 
 
-async def fetch_metrics(conn: asyncpg.Connection, user_ids: list[str]) -> dict[str, dict[str, int]]:
-    """All-time :data:`METRICS` for each of *user_ids* with any logged row."""
+async def fetch_metrics(
+    conn: asyncpg.Connection, user_ids: list[str], columns: Iterable[str] | None = None
+) -> dict[str, dict[str, int]]:
+    """All-time *columns* of :data:`METRICS` for each of *user_ids* with any logged row.
+
+    Every column when *columns* is None; see :func:`metrics_sql`.
+    """
     if not user_ids:
         return {}
+    wanted = _metric_columns(columns)
+    sql = _METRICS_FOR_IDS_SQL if columns is None else metrics_sql("= ANY($1::text[])", wanted)
     async with conn.transaction():
         await conn.execute(NO_JIT_SQL)
-        rows = await conn.fetch(_METRICS_FOR_IDS_SQL, user_ids)
-    return {row["user_id"]: {column: int(row[column]) for column in _COLUMNS} for row in rows}
+        rows = await conn.fetch(sql, user_ids)
+    return {row["user_id"]: {column: int(row[column]) for column in wanted} for row in rows}
 
 
 def turn_averages(metrics: dict[str, int]) -> dict[str, float | None]:
@@ -604,15 +649,16 @@ WHERE l.user_id = $1
 
 
 def _usage_window(row: Any, window: str) -> dict[str, Any]:
-    """One window's figures, shaped as the dashboard has always read them.
+    """One window's figures, shaped as the dashboard has always read them."""
+    return _usage_figures(lambda column: row[f"{window}__{column}"] if row is not None else None)
+
+
+def _usage_figures(value: Callable[[str], Any]) -> dict[str, Any]:
+    """The dashboard's figures, *value* reading each column (None when there is none).
 
     ``reasoning_tokens`` is the sum over the rows that report one and None when
     none does; ``reasoning_tokens_known_requests`` counts those rows.
     """
-
-    def value(column: str) -> Any:
-        return row[f"{window}__{column}"] if row is not None else None
-
     stats: dict[str, Any] = {"requests": int(value("request_count") or 0)}
     stats["cost_usd"] = float(value("cost_usd") or 0)
     # The native ledger amount, exact; ``cost_usd`` stays its USD equivalent.
@@ -641,6 +687,78 @@ async def fetch_usage_windows(
         await conn.execute(NO_JIT_SQL)
         row = await conn.fetchrow(sql, user_id)
     return {window: _usage_window(row, window) for window in USAGE_WINDOWS if window in asked}
+
+
+# -- the user dashboard's days ------------------------------------------------
+
+# The instant the span's last day ends, the read's upper bound.
+_SPAN_END = _day_start("$3::date + 1")
+
+#: One statement for ``$1``'s figures on each UTC day from ``$2`` to ``$3``
+#: (``date``): ``day`` and the columns :func:`usage_windows_sql` sums, one row
+#: for each day with a logged request. Its parts are a window's, held to the
+#: span, so a day counts the same rows in both:
+#:
+#: - the stored days before the settled one;
+#: - the days from the settled one on (or from ``$2``, when later), counted live;
+#: - earlier days of the span not stored under both fingerprints, counted live
+#:   in runs, one range scan of the user's rows each.
+#:
+#: Nothing outside the span is read. A row with no timestamp is on no day and
+#: is not counted.
+USAGE_DAYS_SQL = f"""
+SELECT p.day, {", ".join(f"SUM(p.{column}) AS {column}" for column in _USAGE_COLUMNS)}
+FROM (
+    SELECT d.day, {", ".join(f"d.{column}" for column in _USAGE_COLUMNS)}
+    FROM user_usage_daily d
+    JOIN user_usage_daily_coverage c ON c.day = d.day AND {_USAGE_COVERED}
+    WHERE d.user_id = $1
+      AND d.day >= $2::date AND d.day <= $3::date AND d.day < {SETTLED_DAY_SQL}
+    UNION ALL
+    SELECT {_ROW_DAY} AS day, {_USAGE_AGGREGATES}
+    FROM api_logs l
+    WHERE l.user_id = $1
+      AND l.timestamp >= {_day_start(f"GREATEST({SETTLED_DAY_SQL}, $2::date)")}
+      AND l.timestamp < {_SPAN_END}
+    GROUP BY 1
+    UNION ALL
+    SELECT counted.*
+    FROM ({_usage_gap_runs_sql("$2::date")}) gap
+    CROSS JOIN LATERAL (
+        SELECT {_ROW_DAY} AS day, {_USAGE_AGGREGATES}
+        FROM api_logs l
+        WHERE l.user_id = $1
+          AND l.timestamp >= {_day_start("gap.first_day")}
+          AND l.timestamp < LEAST({_day_start("gap.end_day")}, {_SPAN_END})
+        GROUP BY 1
+    ) counted
+    WHERE gap.first_day <= $3::date
+) p
+GROUP BY p.day
+"""
+
+
+async def fetch_usage_days(
+    conn: asyncpg.Connection, user_id: str, first_day: date, last_day: date
+) -> list[dict[str, Any]]:
+    """*user_id*'s figures on each UTC day from *first_day* to *last_day*, in order.
+
+    Every day of the span has an entry, a quiet one with zeros: ``day`` and the
+    figures of a window of :func:`fetch_usage_windows`, each equal to what
+    summing the user's ``api_logs`` rows of that day gives. The days come from
+    one snapshot.
+    """
+    async with conn.transaction():
+        await conn.execute(NO_JIT_SQL)
+        rows = await conn.fetch(USAGE_DAYS_SQL, user_id, first_day, last_day)
+    by_day = {row["day"]: row for row in rows}
+    days = (first_day + timedelta(days=n) for n in range((last_day - first_day).days + 1))
+    return [{"day": day, **_day_figures(by_day.get(day))} for day in days]
+
+
+def _day_figures(row: Any) -> dict[str, Any]:
+    """The figures of one day's row of :data:`USAGE_DAYS_SQL`; zeros for no row."""
+    return _usage_figures(lambda column: row[column] if row is not None else None)
 
 
 # -- the admin Users table's totals -------------------------------------------
@@ -696,7 +814,7 @@ async def fetch_totals(
     fingerprint alone as they always were, and each of :data:`TOKEN_SUMS` from
     :func:`fetch_token_sums`, in a statement of its own: a sum can be None.
     """
-    metrics = await fetch_metrics(conn, user_ids)
+    metrics = await fetch_metrics(conn, user_ids, TOTALS_METRICS)
     sums = await fetch_token_sums(conn, user_ids)
     return {
         uid: {
@@ -727,6 +845,134 @@ async def fetch_token_sums(
     return {
         uid: {column: int(rows[uid][column]) if uid in rows else 0 for column in TOKEN_SUMS}
         for uid in user_ids
+    }
+
+
+# -- the admin Users list's spend ---------------------------------------------
+
+#: The spend windows of the admin Users list (``list_users``): today's and this
+#: month's beside every account, and each of the three as a sort. ``today`` and
+#: ``month`` start at 00:00 UTC, when the daily quota resets; ``alltime`` is
+#: every row, those without a timestamp included.
+COST_WINDOWS: tuple[str, ...] = ("today", "month", "alltime")
+
+# The two spend sums :data:`USAGE_METRICS` stores, with the suffix each has in
+# the result: the USD sum and the ledger's native one.
+_COST_COLUMNS = {"cost_usd": "cost", "cost_amount": "cost_amount"}
+_COST_AGGREGATES = ", ".join(
+    f"{dict(USAGE_METRICS)[column]} AS {column}" for column in _COST_COLUMNS
+)
+
+# Which parts (alias p) count towards each window. A part's ``day`` is a UTC
+# day, NULL for the rows without a timestamp.
+_COST_WINDOW_FILTER = {
+    "today": f"p.day >= {_TODAY}",
+    "month": f"p.day >= {_MONTH}",
+    "alltime": "TRUE",
+}
+
+
+def cost_windows_sql(user_match: str, windows: Iterable[str]) -> str:
+    """SQL for ``user_id`` and each window's ``<window>_cost`` and ``<window>_cost_amount``.
+
+    Per matching user, what ``SUM(cost_usd)`` and ``SUM(COALESCE(cost_amount,
+    cost_usd))`` over its ``api_logs`` rows in each of *windows* give, read as
+    :func:`usage_windows_sql` reads one user's: the days stored under both
+    fingerprints, the days from the settled one on counted live, the earlier
+    days not stored counted live in runs and, for ``alltime``, the rows without
+    a timestamp. Without ``alltime`` nothing before the earliest window's first
+    day is read. *user_match* as for :func:`metrics_sql`. A user with no row in
+    any part is absent; a window it has no row in is NULL.
+
+    The list summed the rows themselves before. ``cost_amount`` is in no index,
+    so every row of the month was read from the table, for each page of users:
+    seconds for a page with a busy account. Sorting read every user's month,
+    and sorting by all-time spend the whole log.
+
+    Raises:
+        ValueError: *windows* is empty or names a window not in
+            :data:`COST_WINDOWS`.
+    """
+    asked = set(windows)
+    wanted = [w for w in COST_WINDOWS if w in asked]
+    unknown = asked - set(COST_WINDOWS)
+    if unknown or not wanted:
+        raise ValueError(f"unknown or no cost windows: {sorted(unknown) or 'none'}")
+    if "alltime" in wanted:
+        lower, gap_first = "", _FIRST_LOGGED_DAY
+        live_from = _day_start(SETTLED_DAY_SQL)
+    else:
+        first = _MONTH if "month" in wanted else _TODAY
+        lower, gap_first = f" AND d.day >= {first}", first
+        live_from = _day_start(f"GREATEST({SETTLED_DAY_SQL}, {first})")
+    # The stored days, summed per user on either side of the month's first
+    # day, each sum under the first of its days: no window starts at another
+    # stored day, as today is never stored. Summing the days in the outer
+    # query instead sorted every stored day of every user.
+    stored = ", ".join(f"SUM(d.{column}) AS {column}" for column in _COST_COLUMNS)
+    parts = [
+        f"""
+SELECT d.user_id, MIN(d.day) AS day, {stored}
+FROM user_usage_daily d
+JOIN user_usage_daily_coverage c ON c.day = d.day AND {_USAGE_COVERED}
+WHERE d.user_id {user_match} AND d.day < {SETTLED_DAY_SQL}{lower}
+GROUP BY d.user_id, d.day >= {_MONTH}""",
+        f"""
+SELECT l.user_id, {_ROW_DAY} AS day, {_COST_AGGREGATES}
+FROM api_logs l
+WHERE l.user_id {user_match} AND l.timestamp >= {live_from}
+GROUP BY 1, 2""",
+        f"""
+SELECT counted.*
+FROM ({_usage_gap_runs_sql(gap_first)}) gap
+CROSS JOIN LATERAL (
+    SELECT l.user_id, {_ROW_DAY} AS day, {_COST_AGGREGATES}
+    FROM api_logs l
+    WHERE l.user_id {user_match}
+      AND l.timestamp >= {_day_start("gap.first_day")}
+      AND l.timestamp < {_day_start("gap.end_day")}
+    GROUP BY 1, 2
+) counted""",
+    ]
+    if "alltime" in wanted:
+        parts.append(f"""
+SELECT l.user_id, NULL::date AS day, {_COST_AGGREGATES}
+FROM api_logs l
+WHERE l.user_id {user_match} AND l.timestamp IS NULL
+GROUP BY 1""")
+    selected = ",\n       ".join(
+        f"SUM(p.{column}) FILTER (WHERE {_COST_WINDOW_FILTER[window]}) AS {window}_{suffix}"
+        for window in wanted
+        for column, suffix in _COST_COLUMNS.items()
+    )
+    return (
+        f"SELECT p.user_id,\n       {selected}\n"
+        f"FROM ({' UNION ALL '.join(parts)}\n) p\nGROUP BY p.user_id"
+    )
+
+
+async def fetch_costs(
+    conn: asyncpg.Connection, user_ids: list[str], windows: Iterable[str]
+) -> dict[str, dict[str, Decimal]]:
+    """Each of *user_ids*' spend over each of *windows*, from one snapshot.
+
+    ``<window>_cost`` (USD) and ``<window>_cost_amount`` (the ledger's
+    currency) per window, as :func:`cost_windows_sql` sums them: 0 in a window
+    without a row, and a user without a row in any window is absent.
+    """
+    if not user_ids:
+        return {}
+    sql = cost_windows_sql("= ANY($1::text[])", windows)
+    async with conn.transaction():
+        await conn.execute(NO_JIT_SQL)
+        rows = await conn.fetch(sql, user_ids)
+    return {
+        row["user_id"]: {
+            key: Decimal(0) if value is None else value
+            for key, value in row.items()
+            if key != "user_id"
+        }
+        for row in rows
     }
 
 

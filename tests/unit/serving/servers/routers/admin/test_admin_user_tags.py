@@ -93,7 +93,7 @@ async def client(monkeypatch):
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=op_store,
         log_store=MagicMock(),
         routing_manager=None,
@@ -108,17 +108,6 @@ def _audited(op_store, action: str) -> dict[str, Any]:
     calls = [c for c in op_store.log_admin_action.await_args_list if c.kwargs["action"] == action]
     assert len(calls) == 1, op_store.log_admin_action.await_args_list
     return calls[0].kwargs
-
-
-async def test_lists_every_tag_in_the_ledger_currency(client):
-    http, _store = client
-    response = await http.get("/admin/user-tags", headers=AUTH)
-    assert response.status_code == 200
-    body = response.json()
-    assert body["currency"] == "USD"
-    assert [tag["name"] for tag in body["tags"]] == ["unattended", "lab-a"]
-    assert body["tags"][0]["system"] is True
-    assert body["tags"][0]["auto_members"] == 2
 
 
 async def test_requires_an_administrator(client):

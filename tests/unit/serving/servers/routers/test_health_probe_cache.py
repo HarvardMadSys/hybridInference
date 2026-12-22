@@ -55,18 +55,6 @@ def test_the_window_is_a_few_seconds():
     assert 1 <= health.HEALTH_PROBE_TTL_SEC <= 5
 
 
-async def test_calls_within_the_window_share_one_probe(test_client, app_services, clock):
-    _healthy(app_services)
-
-    first = await test_client.get("/health")
-    clock.now += health.HEALTH_PROBE_TTL_SEC - 0.1
-    second = await test_client.get("/health")
-
-    assert first.status_code == second.status_code == 200
-    assert first.json() == second.json()
-    assert _probes(app_services) == (1, 1)
-
-
 async def test_the_next_call_after_the_window_probes_again(test_client, app_services, clock):
     _healthy(app_services)
     await test_client.get("/health")

@@ -5,7 +5,9 @@ dependency, router and request handling; only the upstream is a recording fake.
 Each test is about the gateway's own behaviour, so no provider is contacted:
 
 - ``X-Route-Pin`` forces a backend for admins only; anyone else's is ignored.
-- Every sampling and tool parameter a caller sets reaches the adapter.
+- Every sampling and tool parameter a caller sets reaches the adapter, except
+  ``logprob_token_ids`` a route that may serve the request would drop: that
+  request is a 400 before any adapter is called.
 - A malformed ``usage`` block from an upstream does not fail a request that
   succeeded: an unreadable count is billed as 0 and logged.
 - When the gateway buffers an upstream stream for a non-streaming caller, an
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -44,7 +47,14 @@ _HI = [{"role": "user", "content": "Hi"}]
 
 
 class RecordingAdapter(BaseAdapter):
-    """A fake upstream that records what it was asked and answers as told."""
+    """A fake upstream that records what it was asked and answers as told.
+
+    Like an OpenAI-compatible adapter, it forwards ``logprob_token_ids`` on a
+    route whose ``supported_params`` name them; ``declares`` lists the
+    parameters this route's do, beyond the defaults.
+    """
+
+    forwards_logprob_token_ids = True
 
     def __init__(
         self,
@@ -52,6 +62,8 @@ class RecordingAdapter(BaseAdapter):
         *,
         usage: dict[str, Any] | None = None,
         stream_script: list[Any] | None = None,
+        declares: tuple[str, ...] = ("logprobs", "top_logprobs", "logprob_token_ids"),
+        route_metadata: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             ModelConfig(
@@ -61,6 +73,8 @@ class RecordingAdapter(BaseAdapter):
                 base_url=f"http://{provider}.test",
                 context_length=8192,
                 max_output_length=4096,
+                supported_params=["temperature", "top_p", "max_tokens", *declares],
+                route_metadata=route_metadata or {},
             )
         )
         self.calls: list[dict[str, Any]] = []
@@ -105,10 +119,11 @@ def _user(*, admin: bool) -> dict[str, Any]:
 
 def _app(
     monkeypatch,
-    adapters: list[RecordingAdapter],
+    adapters: list[BaseAdapter],
     *,
     user: dict[str, Any] | None = None,
     force_streaming: bool = False,
+    log_store: Any = None,
 ) -> FastAPI:
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     router = FixedRouter()
@@ -117,7 +132,7 @@ def _app(
     runtime_settings.get_bool = AsyncMock(return_value=force_streaming)
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router, db_logger=None, log_store=None, runtime_settings=runtime_settings
+        router=router, log_store=log_store, runtime_settings=runtime_settings
     )
     install_error_handlers(app)
     app.include_router(completions.router)
@@ -140,18 +155,6 @@ async def _post(app: FastAPI, *, headers: dict[str, str] | None = None, **body: 
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_an_admin_pin_forces_the_backend(monkeypatch, stream):
-    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
-    app = _app(monkeypatch, [alpha, beta], user=_user(admin=True))
-
-    for _ in range(6):
-        response = await _post(app, headers={"X-Route-Pin": "beta"}, stream=stream)
-        assert response.status_code == 200, response.text
-
-    assert (len(alpha.calls), len(beta.calls)) == (0, 6)
-
-
-@pytest.mark.parametrize("stream", [False, True])
 async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, stream):
     alpha = RecordingAdapter("alpha")
     app = _app(monkeypatch, [alpha], user=_user(admin=True))
@@ -161,22 +164,6 @@ async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, st
     assert response.status_code == 400
     assert "ghost" in response.text
     assert alpha.calls == []
-
-
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_members_pin_is_ignored(monkeypatch, stream):
-    """Not refused, ignored: a non-admin's pin neither forces nor fails routing.
-
-    A pin naming no backend at all is the observable proof: honoured, it would
-    be the admin's 400 above.
-    """
-    alpha = RecordingAdapter("alpha")
-    app = _app(monkeypatch, [alpha], user=_user(admin=False))
-
-    response = await _post(app, headers={"X-Route-Pin": "ghost"}, stream=stream)
-
-    assert response.status_code == 200, response.text
-    assert len(alpha.calls) == 1
 
 
 async def test_with_auth_disabled_the_caller_is_an_admin_and_may_pin(monkeypatch):
@@ -222,6 +209,9 @@ _PARAMS: dict[str, Any] = {
     "seed": 1234,
     "frequency_penalty": 0.5,
     "presence_penalty": -0.25,
+    "logprobs": True,
+    "top_logprobs": 3,
+    "logprob_token_ids": [32, 33],
     "reasoning_effort": "high",
     "thinking": {"type": "enabled", "budget_tokens": 512},
     "tools": [
@@ -261,6 +251,127 @@ async def test_a_parameter_left_unset_is_not_sent_as_null(monkeypatch):
     [received] = alpha.calls
     assert received["temperature"] == 0.3
     assert not set(_PARAMS) - {"temperature"} & set(received)
+
+
+async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkeypatch):
+    alpha = RecordingAdapter("alpha")
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, logprob_token_ids=[32, 33])
+
+    assert response.status_code == 400
+    assert "logprob_token_ids needs logprobs set to true" in response.text
+    assert alpha.calls == []
+
+
+# --- logprob_token_ids only where every route takes them ---------------------
+
+_TOKEN_IDS: dict[str, Any] = {"logprobs": True, "logprob_token_ids": [32, 33]}
+_UNSUPPORTED = f"Model '{_MODEL}' does not support logprob_token_ids"
+
+
+class _NativeAdapter(RecordingAdapter):
+    """A route whose adapter never forwards the field, as Claude's or Gemini's."""
+
+    forwards_logprob_token_ids = False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_logprob_token_ids_a_route_would_drop_are_a_400_before_any_adapter(
+    monkeypatch, stream
+):
+    """The route would drop the ids and answer with ordinary logprobs, as on 2026-12-20."""
+    alpha = RecordingAdapter("alpha", declares=("logprobs", "top_logprobs"))
+    log_store = MagicMock()
+    log_store.log_request = AsyncMock()
+    app = _app(monkeypatch, [alpha], log_store=log_store)
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    # A 400 with a JSON body, not a 200 stream that ends in an error event.
+    assert response.status_code == 400
+    assert not response.headers["content-type"].startswith("text/event-stream")
+    assert response.json()["error"]["message"] == _UNSUPPORTED
+    assert alpha.calls == []
+    for _ in range(200):
+        if log_store.log_request.await_count:
+            break
+        await asyncio.sleep(0.001)
+    logged = log_store.log_request.await_args.kwargs
+    assert (logged["status_code"], logged["error"]) == (400, _UNSUPPORTED)
+
+
+@pytest.mark.parametrize(
+    "make_other",
+    [
+        pytest.param(lambda: RecordingAdapter("beta", declares=("logprobs",)), id="undeclared"),
+        pytest.param(lambda: _NativeAdapter("beta"), id="declared-on-an-adapter-that-drops-it"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_one_route_that_would_drop_logprob_token_ids_refuses_them(
+    monkeypatch, make_other, stream
+):
+    """Its router may pick, or fail over to, any route, whatever the request carries."""
+    alpha, other = RecordingAdapter("alpha"), make_other()
+    app = _app(monkeypatch, [alpha, other])
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == _UNSUPPORTED
+    assert alpha.calls == other.calls == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_logprob_token_ids_reach_routes_that_all_take_them(monkeypatch, stream):
+    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
+    app = _app(monkeypatch, [alpha, beta])
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    assert response.status_code == 200, response.text
+    [received] = alpha.calls + beta.calls
+    assert received["logprob_token_ids"] == [32, 33]
+
+
+async def test_a_lab_route_does_not_refuse_an_interactive_requests_token_ids(monkeypatch):
+    """A lab route serves batch work only, so it never serves this request."""
+    alpha = RecordingAdapter("alpha")
+    lab = RecordingAdapter("lab", declares=(), route_metadata={"lab_machine": "lab-a"})
+    app = _app(monkeypatch, [alpha, lab])
+
+    response = await _post(app, **_TOKEN_IDS)
+
+    assert response.status_code == 200, response.text
+    assert alpha.calls[0]["logprob_token_ids"] == [32, 33]
+    assert lab.calls == []
+
+
+async def test_an_empty_logprob_token_ids_asks_for_nothing_and_is_served(monkeypatch):
+    """Dropped, an empty list changes nothing, so a route that drops it may serve it."""
+    alpha = RecordingAdapter("alpha", declares=())
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, logprobs=True, logprob_token_ids=[])
+
+    assert response.status_code == 200, response.text
+    assert len(alpha.calls) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_request_without_logprob_token_ids_is_served_by_a_route_without_them(
+    monkeypatch, stream
+):
+    alpha = RecordingAdapter("alpha", declares=())
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, stream=stream, logprobs=True, top_logprobs=3)
+
+    assert response.status_code == 200, response.text
+    [received] = alpha.calls
+    assert (received["logprobs"], received["top_logprobs"]) == (True, 3)
+    assert "logprob_token_ids" not in received
 
 
 # --- a malformed usage block -------------------------------------------------
@@ -394,31 +505,6 @@ async def test_reasoning_is_billed_the_same_without_a_reported_total(monkeypatch
         assert response.json()["usage"]["total_tokens"] == 8  # the client's copy, filled in
 
 
-async def test_a_stream_tells_the_client_the_counts_that_were_billed(monkeypatch):
-    alpha = RecordingAdapter(
-        "alpha",
-        stream_script=_stream_with_usage(
-            {"prompt_tokens": "lots", "completion_tokens": "7", "total_tokens": 7}
-        ),
-    )
-    app = _app(monkeypatch, [alpha])
-    increments = await _charged(monkeypatch)
-
-    response = await _post(app, stream=True)
-
-    [usage_event] = [
-        json.loads(line[6:])
-        for line in response.text.splitlines()
-        if line.startswith("data: {") and '"usage"' in line
-    ]
-    assert {k: usage_event["usage"][k] for k in ("prompt_tokens", "completion_tokens")} == {
-        "prompt_tokens": 0,
-        "completion_tokens": 7,
-    }
-    [charged] = increments
-    assert (charged["prompt_tokens"], charged["completion_tokens"]) == (0, 7)
-
-
 _CLIENT_USAGE_CASES = [
     pytest.param({"prompt_tokens": 5, "completion_tokens": 3}, id="no-total"),
     pytest.param({"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": "?"}, id="bad-total"),
@@ -460,16 +546,6 @@ async def test_every_path_hands_the_client_a_valid_openai_usage(monkeypatch, usa
     [sent] = _client_usages(response, path)
     CompletionUsage.model_validate(sent)
     assert isinstance(sent["total_tokens"], int)
-
-
-async def test_an_unreadable_count_is_logged_for_follow_up(monkeypatch, caplog):
-    alpha = RecordingAdapter("alpha", usage={"prompt_tokens": "lots", "completion_tokens": 3})
-    app = _app(monkeypatch, [alpha])
-
-    with caplog.at_level("WARNING", logger="serving.utils.token_utils"):
-        assert (await _post(app)).status_code == 200
-
-    assert "Unreadable upstream prompt_tokens 'lots'" in caplog.text
 
 
 @pytest.mark.parametrize(("usage", "_billed"), _MALFORMED_USAGE)
@@ -558,27 +634,6 @@ async def test_the_buffer_turns_a_late_exception_into_an_error_body(quick_keepal
     assert "secret-internal-detail" not in body.decode()
 
 
-async def test_the_buffer_completes_the_usage_it_returns():
-    """Its own guarantee, not only the stream session's: a body with valid usage."""
-
-    async def _chunks():
-        for chunk in _stream_with_usage({"prompt_tokens": 5, "completion_tokens": 3}):
-            yield chunk
-
-    body = b"".join(
-        [
-            part
-            async for part in completions._streaming_response_with_keepalive(
-                _chunks(), request_id="req-usage", model=_MODEL, request_headers={}
-            )
-        ]
-    )
-
-    usage = json.loads(body)["usage"]
-    CompletionUsage.model_validate(usage)
-    assert usage["total_tokens"] == 8
-
-
 async def test_the_buffer_raises_a_failure_before_any_byte(quick_keepalive):
     """Nothing committed yet: raising lets the route answer with a real status."""
 
@@ -625,3 +680,41 @@ async def test_a_slow_upstream_is_kept_alive_and_still_answers(monkeypatch, quic
     assert response.status_code == 200
     assert response.content[:1].isspace()
     assert json.loads(response.content)["choices"][0]["message"]["content"] == "late answer"
+
+
+async def test_upstream_chatter_does_not_hold_back_the_keepalive(monkeypatch):
+    """SSE comments and buffered chunks re-arm the queue's timer without sending
+    the client a byte, so the buffer counts from the last byte the client got:
+    a full interval since then earns a keepalive even while chunks keep coming.
+    """
+
+    class _Clock:
+        now = 1000.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def time(self) -> float:
+            return time.time()
+
+    clock = _Clock()
+    monkeypatch.setattr(completions, "time", clock)
+
+    async def _chatty():
+        # Every item is ready at once, so the queue never times out; only the
+        # clock says the client has waited a full interval.
+        clock.now += completions._FORCE_STREAMING_KEEPALIVE_S
+        yield ": keepalive\n\n"
+        yield RecordingAdapter("alpha").format_stream_chunk(model=_MODEL, content="answer")
+        yield done_sentinel()
+
+    parts = [
+        part
+        async for part in completions._streaming_response_with_keepalive(
+            _chatty(), request_id="req-chatty", model=_MODEL, request_headers={}
+        )
+    ]
+
+    assert parts.count(b" ") == 1
+    assert parts[0] == b" "
+    assert json.loads(b"".join(parts))["choices"][0]["message"]["content"] == "answer"

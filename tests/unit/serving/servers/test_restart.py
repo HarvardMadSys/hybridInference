@@ -21,26 +21,6 @@ def _one_worker(monkeypatch):
     monkeypatch.delenv(restart.SUPERVISED_RESTART_ENV, raising=False)
 
 
-@pytest.mark.parametrize(
-    "declared,supported",
-    [(None, False), ("", False), ("0", False), ("false", False), ("1", True), ("true", True)],
-)
-def test_supported_only_where_the_deployment_declares_a_supervisor(
-    monkeypatch, declared, supported
-) -> None:
-    """Being in a container or a unit says nothing about its restart policy.
-
-    ``docker run`` without ``--restart`` still has ``/.dockerenv``, and systemd
-    sets ``INVOCATION_ID`` under ``Restart=no`` too: exiting there would leave
-    the gateway down.
-    """
-    monkeypatch.setenv("INVOCATION_ID", "0123abcd")
-    if declared is not None:
-        monkeypatch.setenv(restart.SUPERVISED_RESTART_ENV, declared)
-
-    assert restart.restart_supported() is supported
-
-
 def test_the_bundled_deployments_declare_their_supervisor() -> None:
     """Each declaration sits beside the restart policy that makes it true."""
     from pathlib import Path

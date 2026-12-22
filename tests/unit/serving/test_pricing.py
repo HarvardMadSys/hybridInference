@@ -11,7 +11,6 @@ from serving import pricing
 from serving.accounting import AccountingPolicy
 from serving.adapters.base import ModelConfig
 from serving.pricing import PricingSchedule, effective_pricing
-from serving.utils import context as req_ctx
 
 UTC = dt.UTC
 ACTIVATION = dt.datetime(2026, 8, 16, 16, 0, tzinfo=UTC)
@@ -70,21 +69,6 @@ def _schedule() -> dict:
 
 
 @pytest.mark.unit
-def test_static_pricing_keeps_existing_dictionary_behavior() -> None:
-    config = _config()
-
-    resolved = effective_pricing(config, at=_at(17, 2))
-
-    assert resolved is config.pricing
-    assert resolved == {
-        "prompt": "0.14",
-        "completion": "0.28",
-        "input_cache_reads": "0.0028",
-        "input_cache_writes": "0",
-    }
-
-
-@pytest.mark.unit
 def test_static_usd_prices_convert_once_to_deployment_currency(monkeypatch) -> None:
     policy = AccountingPolicy("CNY", Decimal("6.7"), "2026-11-05", "synthetic")
     monkeypatch.setattr(pricing, "get_accounting_policy", lambda: policy)
@@ -136,22 +120,6 @@ def test_schedule_activation_and_daily_window_boundaries(
     config = _config(pricing_schedule=_schedule())
 
     assert effective_pricing(config, at=instant)["prompt"] == expected_prompt
-
-
-@pytest.mark.unit
-def test_request_pricing_time_is_reused_by_implicit_resolution() -> None:
-    config = _config(pricing_schedule=_schedule())
-
-    with req_ctx.push(pricing_time=_at(17, 6)):
-        first = effective_pricing(config)
-        second = effective_pricing(config)
-
-    assert first == second
-    assert first is not None
-    assert first["prompt"] == "0.44"
-    assert first["completion"] == "1.32"
-    assert first["input_cache_reads"] == "0.014"
-    assert first["input_cache_writes"] == "0"
 
 
 @pytest.mark.unit

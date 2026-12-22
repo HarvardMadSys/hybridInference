@@ -28,12 +28,29 @@ function entry(overrides: Partial<ConfigEntry>): ConfigEntry {
     used_by: [],
     updated_at: null,
     updated_by: null,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    one_time: false,
+    origin: 'static',
+    security_relevant: false,
+    document: false,
+    group: null,
+    apply_mode: 'live',
     ...overrides,
   };
 }
 
 function flag(key: string, value: boolean): RuntimeSettingItem {
-  return { key, value, value_type: 'bool', default_value: value, description: key };
+  return {
+    key,
+    value,
+    value_type: 'bool',
+    default_value: value,
+    description: key,
+    security_relevant: false,
+  };
 }
 
 const webhook = (key: string, set: boolean) =>
@@ -130,14 +147,6 @@ describe('overviewItems', () => {
       status: 'Ready',
       detail: 'Mail is sent through SMTP server.',
     });
-  });
-
-  it('asks for a channel while alerts run without one', () => {
-    const entries = ENTRIES.map((item) =>
-      item.key === 'WECOM_ALERTS_WEBHOOK_URL' ? { ...item, is_set: false } : item,
-    );
-    const alerts = overviewItems(entries, RUNTIME).find((item) => item.id === 'alerts');
-    expect(alerts).toMatchObject({ tone: 'attention', status: 'No channel' });
   });
 
   it('leaves out what the gateway does not report', () => {

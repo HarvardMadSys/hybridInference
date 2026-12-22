@@ -58,7 +58,7 @@ export function ModelReservationSection({
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   const [models, setModels] = useState<AdminModelVisibilityItem[]>([]);
-  const [applications, setApplications] = useState<ReservationApplication[] | null>(null);
+  const [apps, setApps] = useState<ReservationApplication[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Model id → the applications chosen for it; only real changes are kept.
@@ -71,7 +71,7 @@ export function ModelReservationSection({
     try {
       const response = await listModelVisibility();
       setModels(response.models);
-      setApplications(response.applications ?? null);
+      setApps(response.applications);
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
@@ -83,7 +83,7 @@ export function ModelReservationSection({
     void load();
   }, [load]);
 
-  const saved = (model: AdminModelVisibilityItem) => model.reserved_for ?? [];
+  const saved = (model: AdminModelVisibilityItem) => model.reserved_for;
   const chosen = (model: AdminModelVisibilityItem) => drafts[model.model_id] ?? saved(model);
 
   const toggle = (model: AdminModelVisibilityItem, application: string, on: boolean) => {
@@ -162,10 +162,6 @@ export function ModelReservationSection({
     });
   };
 
-  // A backend without reservations answers no applications at all: say nothing.
-  if (!loading && !error && applications === null) return null;
-
-  const apps = applications ?? [];
   const withoutSecret = apps.filter((app) => app.listed && !app.secret_configured);
 
   return (

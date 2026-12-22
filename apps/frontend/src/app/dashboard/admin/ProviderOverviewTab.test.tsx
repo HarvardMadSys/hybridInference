@@ -20,6 +20,37 @@ vi.mock('react-hot-toast', () => ({
   },
 }));
 
+// Connect GPU server has tests of its own. A stand-in lists the providers the
+// registry gives it and reports a server connected, as the dialog does.
+vi.mock('./ConnectGpuServerModal', () => ({
+  ConnectGpuServerModal: ({
+    open,
+    providers,
+    onClose,
+    onConnected,
+  }: {
+    open: boolean;
+    providers: ProviderDefinitionItem[];
+    onClose: () => void;
+    onConnected: () => Promise<void>;
+  }) =>
+    open ? (
+      <div role="dialog" aria-label="Connect GPU server">
+        <ul aria-label="Listed providers">
+          {providers.map((provider) => (
+            <li key={provider.provider}>{provider.provider}</li>
+          ))}
+        </ul>
+        <button type="button" onClick={() => void onConnected()}>
+          Server connected
+        </button>
+        <button type="button" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    ) : null,
+}));
+
 import toast from 'react-hot-toast';
 import {
   createProviderDefinition,
@@ -44,6 +75,20 @@ const ACME: ProviderDefinitionItem = {
   created_at: null,
   updated_at: null,
 };
+
+// A GPU server connected without a key: it serves without one.
+const LAB_GPU: ProviderDefinitionItem = {
+  ...ACME,
+  provider: 'lab_gpu',
+  display_name: 'Lab GPU',
+  default_base_url: 'http://10.0.0.5:8000/v1',
+  keys_count: 0,
+  models_count: 2,
+  serves_without_key: true,
+};
+
+const KEYLESS_TITLE =
+  'Connected without a key: requests go without an Authorization header until a key is added.';
 
 const PROBE_OK = {
   ok: true,
@@ -97,29 +142,7 @@ describe('ProviderOverviewTab', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
-  });
-
-  it('renders the registry table with usage summary and no source labels', async () => {
-    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-
-    expect(await screen.findByText('OpenRouter')).toBeInTheDocument();
-    expect(screen.getByText('Acme')).toBeInTheDocument();
-    expect(screen.getByText('2 providers')).toBeInTheDocument();
-    expect(screen.getByText('3 keys')).toBeInTheDocument();
-    expect(screen.getByText('5 models')).toBeInTheDocument();
-    expect(screen.queryByText('1 custom provider')).not.toBeInTheDocument();
-
-    expect(screen.getByRole('columnheader', { name: 'Endpoint' })).toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Resources' })).toBeInTheDocument();
-    expect(screen.queryByRole('columnheader', { name: 'Source' })).not.toBeInTheDocument();
-    expect(screen.getByRole('columnheader', { name: 'Actions' })).toBeInTheDocument();
-    expect(screen.queryByText('Config')).not.toBeInTheDocument();
-    expect(screen.queryByText('Custom')).not.toBeInTheDocument();
-    // Every provider can be edited, built-in or custom.
-    expect(screen.getByRole('button', { name: 'Edit OpenRouter' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Edit Acme' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete Acme' })).toBeDisabled();
-    expect(screen.getByText('Remove linked model routes before deleting.')).toBeInTheDocument();
+    vi.unstubAllGlobals();
   });
 
   it('opens key management for the selected provider regardless of source', async () => {
@@ -214,12 +237,37 @@ describe('ProviderOverviewTab', () => {
     await waitFor(() => expect(listProviderDefinitions).toHaveBeenCalledTimes(2));
   });
 
-  it('shows no Routing column without the routing table', async () => {
+  it('says No key for a provider connected without one, not that it has none', async () => {
+    vi.mocked(listProviderDefinitions).mockResolvedValue({
+      adapter_kinds: ['openai_compat'],
+      providers: [LAB_GPU, { ...ACME, keys_count: 0 }],
+    });
     render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
 
-    await screen.findByText('OpenRouter');
-    expect(screen.queryByRole('columnheader', { name: 'Routing' })).toBeNull();
-    expect(screen.queryByRole('switch')).toBeNull();
+    const lab = (await screen.findByText('Lab GPU')).closest('tr')!;
+    expect(within(lab).getByText('No key').parentElement).toHaveAttribute('title', KEYLESS_TITLE);
+    expect(within(lab).queryByText('0')).toBeNull();
+    // One that needs a key still counts the keys it lacks.
+    const acme = screen.getByText('Acme').closest('tr')!;
+    expect(within(acme).queryByText('No key')).toBeNull();
+    expect(within(acme).getByText('0')).toBeInTheDocument();
+  });
+
+  it('says No key on the cards of a narrow window too', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: true,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    vi.mocked(listProviderDefinitions).mockResolvedValue({
+      adapter_kinds: ['openai_compat'],
+      providers: [LAB_GPU],
+    });
+    render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+
+    const card = (await screen.findByText('Lab GPU')).closest('li')!;
+    expect(within(card).getByText('No key').parentElement).toHaveAttribute('title', KEYLESS_TITLE);
   });
 
   it('does not open deletion confirmation for a provider with linked models', async () => {
@@ -281,9 +329,19 @@ describe('ProviderOverviewTab', () => {
     fireEvent.change(screen.getByLabelText('Type kimi to confirm'), {
       target: { value: 'kimi' },
     });
+    // Its routes leave the model catalog: the administrator's password confirms it.
+    clickInDialog('Delete provider');
+    expect(await within(confirmDialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to delete this provider.',
+    );
+    expect(deleteProviderDefinition).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('Your password'), {
+      target: { value: 'admin-password' },
+    });
     clickInDialog('Delete provider');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi']]);
+    expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['kimi', 'admin-password']]);
     // The keys below list the registry's providers: they read it again.
     await waitFor(() => expect(onRegistryChange).toHaveBeenCalledTimes(1));
   });
@@ -326,6 +384,8 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('Type acme to confirm'), {
         target: { value: 'acme' },
       });
+      // A custom provider takes nothing from the model catalog: no password.
+      expect(screen.queryByLabelText('Your password')).toBeNull();
       clickInDialog('Delete provider');
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
       expect(vi.mocked(deleteProviderDefinition).mock.calls).toEqual([['acme']]);
@@ -363,7 +423,13 @@ describe('ProviderOverviewTab', () => {
       fireEvent.change(screen.getByLabelText('API key'), { target: { value: SECRET } });
     }
 
-    it('probes directly, then adds the provider on Add provider, with no confirmation', async () => {
+    function confirmWithPassword() {
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+    }
+
+    it('probes directly, then adds the provider on Add provider, confirmed with the password', async () => {
       vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
       vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
       await fillAddForm();
@@ -387,6 +453,14 @@ describe('ProviderOverviewTab', () => {
 
       expect(createProviderDefinition).not.toHaveBeenCalled();
 
+      // Its Base URL receives requests and the key: the administrator's password confirms it.
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Enter your password to add this provider.',
+      );
+      expect(createProviderDefinition).not.toHaveBeenCalled();
+
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
       expect(screen.queryByRole('dialog')).toBeNull();
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
@@ -400,10 +474,70 @@ describe('ProviderOverviewTab', () => {
             api_key: SECRET,
             api_key_label: null,
             probe_model_id: 'm-1',
+            password: 'admin-password',
           },
         ],
       ]);
       expect(toast.success).toHaveBeenCalledWith('Provider added');
+    });
+
+    it('adds a server that takes no key without one', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'new_co' });
+      await fillAddForm();
+      fireEvent.change(screen.getByLabelText('API key'), { target: { value: '  ' } });
+      fireEvent.change(screen.getByLabelText('Key label'), { target: { value: 'Unused' } });
+      expect(screen.getByLabelText('API key')).toHaveAccessibleDescription(
+        'Optional: leave it blank for a server that takes none. A key added later under ' +
+          'Manage keys is used from then on.',
+      );
+      // A label names a key; without one there is nothing to name.
+      expect(screen.getByLabelText('Key label')).toBeDisabled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      expect(probeProviderDefinition).toHaveBeenCalledWith({
+        default_base_url: 'https://api.new.test/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+
+      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
+      expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({
+        api_key: null,
+        api_key_label: null,
+      });
+    });
+
+    it('keeps a slug typed by hand as typed, so its underscores survive', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(createProviderDefinition).mockResolvedValue({ ...ACME, provider: 'lab_gpu-2' });
+      await fillAddForm();
+      const slug = screen.getByLabelText('Slug');
+      // Made from the name, a slug has no separator at either end.
+      expect(slug).toHaveValue('new_co');
+
+      // Typed, each keystroke keeps the separator the next one continues.
+      fireEvent.change(slug, { target: { value: 'Lab_' } });
+      expect(slug).toHaveValue('lab_');
+      fireEvent.change(slug, { target: { value: 'lab_gpu-' } });
+      expect(slug).toHaveValue('lab_gpu-');
+      fireEvent.change(slug, { target: { value: 'lab_gpu-2' } });
+      // The name no longer changes a slug typed by hand.
+      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Lab GPU' } });
+      expect(slug).toHaveValue('lab_gpu-2');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      confirmWithPassword();
+      fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+      await waitFor(() => expect(createProviderDefinition).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(createProviderDefinition).mock.calls[0][0]).toMatchObject({
+        provider: 'lab_gpu-2',
+        display_name: 'Lab GPU',
+      });
     });
 
     it('holds the form while the provider is being added, and adds it once', async () => {
@@ -418,6 +552,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const adding = screen.getByRole('button', { name: 'Adding…' });
@@ -441,6 +576,7 @@ describe('ProviderOverviewTab', () => {
       await fillAddForm();
       fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
       await screen.findByText('Probe successful');
+      confirmWithPassword();
       fireEvent.click(screen.getByRole('button', { name: 'Add' }));
 
       const alert = await screen.findByRole('alert');
@@ -454,6 +590,56 @@ describe('ProviderOverviewTab', () => {
       await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
       expect(createProviderDefinition).toHaveBeenCalledTimes(2);
       expect(toast.success).toHaveBeenCalledWith('Provider added');
+    });
+  });
+
+  describe('connecting a GPU server', () => {
+    /** The providers the open dialog was given, to check a new one against. */
+    function listedInDialog(): string[] {
+      const dialog = screen.getByRole('dialog', { name: 'Connect GPU server' });
+      return within(within(dialog).getByRole('list', { name: 'Listed providers' }))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent ?? '');
+    }
+
+    it('gives the dialog the providers the registry lists', async () => {
+      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
+      await screen.findByText('Acme');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Connect GPU server' }));
+      expect(listedInDialog()).toEqual(['openrouter', 'acme']);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('reads the registry again once a server is connected, and routing once, through the page', async () => {
+      const registry = await vi.mocked(listProviderDefinitions)();
+      const reload = vi.fn();
+      // As on the Providers page, where a registry change reads routing again.
+      const onRegistryChange = vi.fn(reload);
+      render(
+        <ProviderOverviewTab
+          onManageKeys={vi.fn()}
+          onRegistryChange={onRegistryChange}
+          routing={{ providers: [], busy: false, onToggle: vi.fn(), reload }}
+        />,
+      );
+      await screen.findByText('Acme');
+      fireEvent.click(screen.getByRole('button', { name: 'Connect GPU server' }));
+
+      vi.mocked(listProviderDefinitions).mockResolvedValue({
+        ...registry,
+        providers: [...registry.providers, LAB_GPU],
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Server connected' }));
+
+      // The dialog, still open on its results, checks against the new one too.
+      await waitFor(() => expect(listedInDialog()).toEqual(['openrouter', 'acme', 'lab_gpu']));
+      expect(screen.getByText('Lab GPU')).toBeInTheDocument();
+      expect(onRegistryChange).toHaveBeenCalledTimes(1);
+      // Once, by the page: the registry does not read routing a second time itself.
+      expect(reload).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -473,18 +659,6 @@ describe('ProviderOverviewTab', () => {
     function save() {
       fireEvent.click(screen.getByRole('button', { name: 'Save changes to Acme' }));
     }
-
-    it('shows the saved values read-only until Edit opens the editor', async () => {
-      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-      await screen.findByText('Acme');
-      expect(screen.queryByRole('textbox')).toBeNull();
-
-      fireEvent.click(screen.getByRole('button', { name: 'Edit Acme' }));
-      expect(screen.getByLabelText('Display name')).toHaveValue('Acme');
-      expect(screen.getByLabelText('Base URL')).toHaveValue('https://api.acme.test/v1');
-      expect(screen.getByText('No changes yet')).toBeVisible();
-      expect(screen.getByRole('button', { name: 'Save changes to Acme' })).toBeDisabled();
-    });
 
     it('keeps edits as drafts: Cancel writes nothing, and a value typed back is no change', async () => {
       await openEditor();
@@ -599,7 +773,9 @@ describe('ProviderOverviewTab', () => {
 
       // The key and model only check the new Base URL, and the editor says so.
       expect(
-        screen.getByText('The new Base URL is probed with this key and model; neither is stored.'),
+        screen.getByText(
+          'The new Base URL is probed with this model, and with this key if the server takes one; neither is stored.',
+        ),
       ).toBeInTheDocument();
 
       save();
@@ -637,6 +813,38 @@ describe('ProviderOverviewTab', () => {
       ]);
     });
 
+    it('moves a server that takes no key to a new Base URL without one', async () => {
+      vi.mocked(probeProviderDefinition).mockResolvedValue(PROBE_OK);
+      vi.mocked(updateProviderDefinition).mockResolvedValue({
+        ...ACME,
+        default_base_url: 'http://10.0.0.6:8000/v1',
+      });
+      await openEditor();
+      fireEvent.change(screen.getByLabelText('Base URL'), {
+        target: { value: 'http://10.0.0.6:8000/v1' },
+      });
+      fireEvent.change(screen.getByLabelText('Probe model ID'), { target: { value: 'm-1' } });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Probe' }));
+      await screen.findByText('Probe successful');
+      expect(probeProviderDefinition).toHaveBeenCalledWith({
+        default_base_url: 'http://10.0.0.6:8000/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
+      fireEvent.change(screen.getByLabelText('Your password'), {
+        target: { value: 'admin-password' },
+      });
+      save();
+
+      await waitFor(() => expect(updateProviderDefinition).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(updateProviderDefinition).mock.calls[0][1]).toMatchObject({
+        default_base_url: 'http://10.0.0.6:8000/v1',
+        api_key: null,
+        probe_model_id: 'm-1',
+      });
+    });
+
     it('asks no password for a rename that keeps the Base URL', async () => {
       vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ACME, display_name: 'Acme Corp' });
       await openEditor();
@@ -672,33 +880,6 @@ describe('ProviderOverviewTab', () => {
         providers: [provider],
       });
     }
-
-    it('renames it, leaving the Base URL to its routes', async () => {
-      listing(ZAI);
-      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ZAI, display_name: 'Z.ai' });
-      render(<ProviderOverviewTab onManageKeys={vi.fn()} />);
-      fireEvent.click(await screen.findByRole('button', { name: 'Edit ZAI' }));
-
-      const baseUrl = screen.getByLabelText('Base URL');
-      expect(baseUrl).toHaveValue('https://api.z.ai/api/paas/v4/');
-      expect(baseUrl).toBeDisabled();
-      expect(screen.getByRole('link', { name: 'Routing' })).toHaveAttribute(
-        'href',
-        '/dashboard/admin/routing',
-      );
-      expect(screen.queryByLabelText('API key')).toBeNull();
-      expect(screen.queryByRole('button', { name: 'Probe' })).toBeNull();
-
-      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: ' Z.ai ' } });
-      expect(screen.getByText('1 unsaved change')).toBeVisible();
-      fireEvent.click(screen.getByRole('button', { name: 'Save changes to ZAI' }));
-
-      await waitFor(() => expect(screen.queryByLabelText('Display name')).toBeNull());
-      expect(vi.mocked(updateProviderDefinition).mock.calls).toEqual([
-        ['zai', { display_name: 'Z.ai' }],
-      ]);
-      expect(toast.success).toHaveBeenCalledWith('Provider updated');
-    });
 
     it('renames one whose routes name no Base URL the registry can show', async () => {
       listing({ ...ZAI, default_base_url: '' });

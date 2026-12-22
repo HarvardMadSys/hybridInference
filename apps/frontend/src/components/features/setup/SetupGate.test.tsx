@@ -4,7 +4,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
-import { buildTimeSiteConfig, type RuntimeSiteConfig } from '@/config/site-config';
+import { buildTimeSiteConfig } from '@/config/site-config';
 
 const navigation = vi.hoisted(() => ({ pathname: '/', replace: vi.fn() }));
 
@@ -15,15 +15,10 @@ vi.mock('next/navigation', () => ({
 
 import { SetupGate, isSetupPath } from './SetupGate';
 
-function renderAt(pathname: string, required: boolean | undefined) {
+function renderAt(pathname: string, required: boolean) {
   navigation.pathname = pathname;
-  const config =
-    required === undefined
-      ? // A configuration object from before the key existed.
-        ({ ...buildTimeSiteConfig, setup: undefined } as unknown as RuntimeSiteConfig)
-      : { ...buildTimeSiteConfig, setup: { required } };
   return render(
-    <SiteConfigProvider initialConfig={config}>
+    <SiteConfigProvider initialConfig={{ ...buildTimeSiteConfig, setup: { required } }}>
       <SetupGate>
         <p>PAGE</p>
       </SetupGate>
@@ -48,22 +43,8 @@ describe('SetupGate', () => {
     },
   );
 
-  it.each(['/setup', '/setup/'])('renders %s itself', (pathname) => {
-    renderAt(pathname, true);
-
-    expect(screen.getByText('PAGE')).toBeInTheDocument();
-    expect(navigation.replace).not.toHaveBeenCalled();
-  });
-
   it('stays out of the way once setup is done', () => {
     renderAt('/dashboard', false);
-
-    expect(screen.getByText('PAGE')).toBeInTheDocument();
-    expect(navigation.replace).not.toHaveBeenCalled();
-  });
-
-  it('treats a configuration without the key as set up', () => {
-    renderAt('/dashboard', undefined);
 
     expect(screen.getByText('PAGE')).toBeInTheDocument();
     expect(navigation.replace).not.toHaveBeenCalled();

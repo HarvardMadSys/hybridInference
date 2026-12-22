@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import _uncharged_failure_event, http_status_of
 from routing.endpoints import endpoint_id_for_adapter
+from serving.exceptions import operator_safe_error
 from serving.pricing import effective_pricing
 
 if TYPE_CHECKING:
@@ -25,17 +26,30 @@ def is_uncharged_failure(exc: BaseException | None) -> bool:
     return exc is not None and _uncharged_failure_event(exc) is not None
 
 
+def attempt_error(exc: BaseException) -> str:
+    """Return the text a failed attempt's record keeps of its error.
+
+    The text operators are shown (:func:`serving.exceptions.operator_safe_error`):
+    at most 500 characters, with URLs and secrets removed, or the exception's
+    class name when nothing is left. The request log keeps every attempt's
+    record, and an exception's own text can name the request's URL, query
+    included, or quote a whole upstream body.
+    """
+    return operator_safe_error(exc) or exc.__class__.__name__
+
+
 def failed_attempt(
     adapter: BaseAdapter | None,
     exc: BaseException,
 ) -> dict[str, Any]:
     """Return fallback-attempt telemetry.
 
-    ``status_code`` is present when the failure carried an upstream HTTP status,
-    so whoever reads the attempt later -- a learning router's feedback, the
-    request log -- can tell a refused request from an endpoint fault.
-    ``uncharged`` is present, and True, for a failure no endpoint is charged
-    with (``is_uncharged_failure``), so the same readers can leave it out.
+    ``error`` is :func:`attempt_error`'s text. ``status_code`` is present when
+    the failure carried an upstream HTTP status, so whoever reads the attempt
+    later -- a learning router's feedback, the request log -- can tell a
+    refused request from an endpoint fault. ``uncharged`` is present, and True,
+    for a failure no endpoint is charged with (``is_uncharged_failure``), so the
+    same readers can leave it out.
     """
     if adapter is None:
         provider = "unknown-backup"
@@ -47,7 +61,7 @@ def failed_attempt(
         "provider": provider,
         "endpoint_id": endpoint_id,
         "error_type": exc.__class__.__name__,
-        "error": str(exc),
+        "error": attempt_error(exc),
     }
     status = http_status_of(exc)
     if status is not None:

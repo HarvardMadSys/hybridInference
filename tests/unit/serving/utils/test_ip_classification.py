@@ -105,3 +105,34 @@ def test_a_public_address_is_public(address):
 )
 def test_a_private_loopback_or_embedded_private_address_is_not_public(address):
     assert not is_public_unicast(address)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "fec0::1",
+        "fec0::10.0.0.5",  # the same block, its last 32 bits written as IPv4
+        "fec0::1%eth0",
+        "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",  # the block's last address
+        ipaddress.IPv6Address("fed0::5"),
+        "100:0:0:1::1",  # the dummy prefix
+        "3fff::1",  # documentation
+        "5f00::1",  # SRv6 segment ids
+    ],
+)
+def test_a_site_local_or_special_purpose_ipv6_address_is_not_public(address):
+    """``is_global`` counts these as global; the guards built on this must not."""
+    assert not is_public_unicast(address)
+
+
+def test_a_bracketed_spelling_is_not_an_address_and_so_not_public():
+    assert not is_public_unicast("[fec0::1]")
+
+
+def test_every_range_the_client_address_resolver_refuses_is_not_public():
+    """The resolver keeps an explicit snapshot; no destination in it is public either."""
+    from serving.utils.request_ip import _NON_ROUTABLE_NETWORKS
+
+    for network in _NON_ROUTABLE_NETWORKS:
+        for address in (network.network_address + 1, network.broadcast_address - 1):
+            assert not is_public_unicast(address), (network, address)

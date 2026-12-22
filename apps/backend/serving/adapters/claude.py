@@ -27,8 +27,9 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.stream import done_sentinel, make_final_usage_chunk
+from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils.logging import get_logger
+from serving.utils.tokens import dispatched_output_cap
 
 from .base import BaseAdapter
 from .claude_format import (
@@ -44,9 +45,14 @@ from .claude_format import (
     parse_response_content,
     parse_usage,
 )
-from .dispatch_watch import report_first_token
-from .openai_compat import _key_pool_provider_label, completion_timeout_s
-from .upstream_limiter import UpstreamSlot, acquire_upstream_slot, outcome_status, upstream_slot
+from .dispatch_watch import report_first_token, report_hidden_reasoning
+from .openai_compat import completion_timeout_s
+from .upstream_limiter import (
+    UpstreamSlot,
+    acquire_single_key_slot,
+    outcome_status,
+    single_key_upstream_slot,
+)
 
 logger = get_logger(__name__)
 
@@ -58,30 +64,12 @@ class ClaudeAdapter(BaseAdapter):
     ANTHROPIC_VERSION = "vertex-2023-10-16"
 
     async def _acquire_upstream_slot(self) -> UpstreamSlot:
-        """Take an outbound concurrency slot for this endpoint's provider account.
-
-        Single-key adapter, so the bucket — keyed on (provider label, key) — is
-        fixed for the route. Raises ``UpstreamSaturated`` when the account's
-        allowance is already full, which the router turns into a fallback to
-        another endpoint. The streaming path holds the slot for the whole body
-        iteration, not just the response open: concurrency means generations in
-        flight.
-        """
-        return await acquire_upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        """Take an outbound concurrency slot for this single-key endpoint."""
+        return await acquire_single_key_slot(self.config)
 
     def _upstream_slot(self) -> AbstractAsyncContextManager[UpstreamSlot]:
         """Return an ``async with`` guard around :meth:`_acquire_upstream_slot`."""
-        return upstream_slot(
-            _key_pool_provider_label(self.config),
-            self.config.api_key,
-            base_url=self.config.base_url,
-            deployment_type=self.config.deployment_type,
-        )
+        return single_key_upstream_slot(self.config)
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
@@ -197,6 +185,8 @@ class ClaudeAdapter(BaseAdapter):
         Yields SSE-formatted chunks compatible with OpenAI clients.
         """
         validated_params = self.validate_params(params)
+        # One id for every chunk this stream builds, not a uuid4 per frame.
+        completion_id = new_completion_id()
 
         # Build Claude-specific payload
         # Note: API uses Vertex AI style - model is in URL, not payload
@@ -268,6 +258,10 @@ class ClaudeAdapter(BaseAdapter):
 
         accumulator = ToolCallAccumulator()
         saw_output = False
+        # What thinking this stream leaves out may cost: the max_tokens sent.
+        output_cap = dispatched_output_cap(
+            payload, "max_tokens", route_limit=self.config.max_output_length
+        )
 
         logger.debug(f"Starting stream to: {endpoint}")
         logger.debug(f"Payload summary: {json.dumps(self._summarize_messages(converted_msgs))}")
@@ -366,7 +360,9 @@ class ClaudeAdapter(BaseAdapter):
                         )
                         logger.debug(f"Full text end: ...{full_text[-200:]}")
                         # Don't include role - router layer handles initial role chunk
-                        yield self.format_stream_chunk(full_text, self.config.id)
+                        yield self.format_stream_chunk(
+                            full_text, self.config.id, completion_id=completion_id
+                        )
 
                     # Map stop_reason
                     stop_reason = chunk_data.get("stop_reason", "end_turn")
@@ -385,7 +381,10 @@ class ClaudeAdapter(BaseAdapter):
                         if finish_reason in (None, "", "stop"):
                             finish_reason = "tool_calls"
                         finish_chunk = self.format_stream_chunk(
-                            "", self.config.id, finish_reason=finish_reason
+                            "",
+                            self.config.id,
+                            finish_reason=finish_reason,
+                            completion_id=completion_id,
                         )
                         logger.debug(f"Yielding finish_reason={finish_reason}")
                         yield finish_chunk
@@ -445,6 +444,8 @@ class ClaudeAdapter(BaseAdapter):
                 # Normal streaming events — delegate to shared handler
                 result = handle_stream_event(chunk_data, accumulator)
 
+                if result.hidden_reasoning:
+                    report_hidden_reasoning(output_cap)
                 if result.input_tokens:
                     input_tokens = result.input_tokens
                 if result.output_tokens:
@@ -458,7 +459,9 @@ class ClaudeAdapter(BaseAdapter):
 
                 if result.text_delta:
                     total_content += result.text_delta
-                    yield self.format_stream_chunk(result.text_delta, self.config.id)
+                    yield self.format_stream_chunk(
+                        result.text_delta, self.config.id, completion_id=completion_id
+                    )
 
                 if result.finish_reason:
                     finish_reason = result.finish_reason

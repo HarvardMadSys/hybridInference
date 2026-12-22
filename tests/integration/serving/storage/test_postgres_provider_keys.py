@@ -7,6 +7,8 @@ admin routes are tested with the store mocked, so this is where their SQL runs.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 import pytest_asyncio
 
@@ -33,6 +35,7 @@ async def postgres_op_store():
             await conn.execute(
                 "DELETE FROM disabled_provider_env_keys WHERE provider LIKE 'itest-%'"
             )
+            await conn.execute("DELETE FROM provider_definitions WHERE provider LIKE 'itest-%'")
 
     await _wipe()
     try:
@@ -72,6 +75,24 @@ async def test_provider_keys_round_trip(postgres_op_store: PostgresOperationalSt
     assert await postgres_op_store.list_provider_keys("zai") == []
     assert await postgres_op_store.list_provider_keys_full("zai") == []
     assert await postgres_op_store.delete_provider_key(key_id) is False
+
+
+async def test_a_row_stored_under_an_older_mask_is_listed_under_the_current_one(
+    postgres_op_store: PostgresOperationalStore,
+):
+    """A 20-character key saved when 16 or more showed 12 characters shows its last 4 now."""
+    raw_key = "gpu-key-0123456789ab"
+    key_id = await postgres_op_store.add_provider_key(
+        provider="zai", api_key=raw_key, label=None, created_by=None
+    )
+    async with postgres_op_store._pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE provider_api_keys SET key_prefix = $1 WHERE id = $2", "gpu-key-...89ab", key_id
+        )
+
+    (row,) = await postgres_op_store.list_provider_keys("zai")
+
+    assert row.key_prefix == "...89ab"
 
 
 async def _add(store: PostgresOperationalStore, api_key: str, **kwargs) -> str:
@@ -254,3 +275,144 @@ async def test_a_removed_env_key_stays_excluded_until_a_plain_disable(
     assert await store.list_removed_provider_env_key_hashes("itest-p") == set()
     assert await store.list_disabled_provider_env_key_hashes("itest-p") == {"h-removed"}
     assert await store.list_disabled_provider_env_keys("itest-p") == [("h-removed", "sk-rem2")]
+
+
+# --- a custom provider created without a key ------------------------------------------
+
+GPU_BOX = "itest-gpu-box"
+
+
+async def _define(store: PostgresOperationalStore, serves_without_key: bool | None):
+    return await store.upsert_provider_definition(
+        provider=GPU_BOX,
+        display_name="GPU box",
+        adapter_kind="openai_compat",
+        default_base_url="http://10.20.30.40:8000/v1",
+        created_by=None,
+        serves_without_key=serves_without_key,
+    )
+
+
+async def _marked(store: PostgresOperationalStore) -> bool:
+    row = await store.get_provider_definition(GPU_BOX)
+    assert row is not None
+    [listed] = [d for d in await store.list_provider_definitions() if d.provider == GPU_BOX]
+    assert listed.serves_without_key is row.serves_without_key
+    return row.serves_without_key
+
+
+async def test_a_provider_created_without_a_key_is_marked_until_it_is_given_one(
+    postgres_op_store: PostgresOperationalStore,
+):
+    created = await _define(postgres_op_store, True)
+    assert created.serves_without_key is True
+    assert await _marked(postgres_op_store) is True
+
+    key_id = await postgres_op_store.add_provider_key(
+        provider=GPU_BOX, api_key="sk-gpu-box-later-1234567890", label="later", created_by=None
+    )
+
+    assert await _marked(postgres_op_store) is False
+    # Its key gone, it still needs one.
+    assert await postgres_op_store.delete_provider_key(key_id)
+    assert await _marked(postgres_op_store) is False
+
+
+@pytest.mark.parametrize(
+    ("first", "then", "marked"),
+    [
+        (None, None, False),  # a definition says nothing: it needs a key
+        (True, None, True),  # an edit that says nothing keeps the mark
+        (True, False, False),
+        (False, True, True),  # a restore marks one that has no key row
+    ],
+)
+async def test_the_mark_is_set_cleared_or_kept_as_the_write_says(
+    postgres_op_store: PostgresOperationalStore, first, then, marked
+):
+    await _define(postgres_op_store, first)
+    updated = await _define(postgres_op_store, then)
+
+    assert updated.serves_without_key is marked
+    assert await _marked(postgres_op_store) is marked
+
+
+@pytest.mark.parametrize("status", ["active", "disabled"])
+async def test_a_provider_with_a_key_row_is_never_marked(
+    postgres_op_store: PostgresOperationalStore, status
+):
+    """Judged in the statement that writes the mark, disabled rows included."""
+    key_id = await postgres_op_store.add_provider_key(
+        provider=GPU_BOX, api_key="sk-gpu-box-orphan-1234567890", label="old", created_by=None
+    )
+    assert await postgres_op_store.set_provider_key_status(key_id, status)
+
+    created = await _define(postgres_op_store, True)
+
+    assert created.serves_without_key is False
+    assert (await _define(postgres_op_store, True)).serves_without_key is False
+
+
+async def test_a_key_written_inside_a_restore_clears_the_mark_with_it(
+    postgres_op_store: PostgresOperationalStore,
+):
+    """On one connection, in its transaction: rolled back, the provider stays as it was."""
+    await _define(postgres_op_store, True)
+
+    async with postgres_op_store._pool.acquire() as conn:
+        transaction = conn.transaction()
+        await transaction.start()
+        bound = postgres_op_store.on_connection(conn)
+        await bound.add_provider_key(
+            provider=GPU_BOX, api_key="sk-gpu-box-restored-1234567890", label="r", created_by=None
+        )
+        assert (await bound.get_provider_definition(GPU_BOX)).serves_without_key is False
+        await transaction.rollback()
+
+    assert await _marked(postgres_op_store) is True
+    assert await postgres_op_store.list_provider_keys(GPU_BOX) == []
+
+
+@pytest.mark.parametrize("marked_before", [False, True])
+async def test_a_key_added_while_a_restore_marks_the_provider_clears_the_mark(
+    postgres_op_store: PostgresOperationalStore, marked_before
+):
+    """Two connections: the key insert waits for the restore, then clears the mark after it.
+
+    A configuration restore marks the provider in its transaction once it has
+    found no key row, and it cannot see a key another connection has inserted
+    but not committed. The ``provider_key_added`` trigger takes the row's lock
+    whatever its mark, so the insert waits for the restore to commit and then
+    clears the mark. Matching only a row already marked, the trigger passed the
+    row it saw unmarked; the insert still waited (both bump the routing
+    version), but both committed and left a marked provider beside a key row.
+    """
+    await _define(postgres_op_store, marked_before)
+
+    async with postgres_op_store._pool.acquire() as conn:
+        restore = conn.transaction()
+        await restore.start()
+        bound = postgres_op_store.on_connection(conn)
+        try:
+            # Restore step 2, then step 3b: the backup marks the provider.
+            await _define(bound, False)
+            assert (await _define(bound, True)).serves_without_key is True
+            # Another administrator adds a key on another connection meanwhile.
+            added = asyncio.create_task(
+                postgres_op_store.add_provider_key(
+                    provider=GPU_BOX,
+                    api_key="sk-gpu-box-concurrent-1234567890",
+                    label="concurrent",
+                    created_by=None,
+                )
+            )
+            done, _pending = await asyncio.wait({added}, timeout=1)
+            assert not done, "the key insert finished before the restore committed"
+        except BaseException:
+            await restore.rollback()
+            raise
+        await restore.commit()
+
+    key_id = await asyncio.wait_for(added, timeout=10)
+    assert await _marked(postgres_op_store) is False
+    assert [row.id for row in await postgres_op_store.list_provider_keys(GPU_BOX)] == [key_id]

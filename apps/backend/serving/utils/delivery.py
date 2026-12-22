@@ -43,7 +43,8 @@ class EmailMessage:
 #:                  account or a sender the provider refuses. No later message
 #:                  goes out until an administrator changes them.
 #: ``"transport"``  anything else: the provider was unreachable, rate-limiting
-#:                  or failing. It may pass on its own.
+#:                  or failing, or refused a message without saying whose fault
+#:                  it was. It may pass on its own.
 DeliveryFailure = Literal["recipient", "settings", "transport"]
 
 
@@ -72,6 +73,10 @@ class EmailDelivery:
 DELIVERY_EVENT = "outbound_delivery"
 
 _logger = logging.getLogger(__name__)
+# A delivered message is reported at INFO, and it alone resets the alert's count
+# and closes it, so LOG_LEVEL=WARNING must not filter it out before the alerting
+# handler sees it.
+_logger.setLevel(logging.INFO)
 
 
 def report_delivery(

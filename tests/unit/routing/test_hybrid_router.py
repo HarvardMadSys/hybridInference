@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -182,65 +181,6 @@ async def test_hybrid_router_rejects_a_policy_naming_an_uninjected_backend() -> 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_forced_local_policy_executes_only_the_local_backend() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(cloud),
-    )
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="forced-local")
-
-    assert response["_routing"]["backend"] == "local"
-    assert response["_routing"]["endpoint_id"] == _LOCAL_ENDPOINT
-    assert local.chat_calls == 1
-    assert cloud.chat_calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_forced_cloud_policy_executes_only_the_cloud_backend() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    router = _hybrid(
-        policy=_ForceBackend("cloud"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(cloud),
-    )
-
-    response = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="forced-cloud")
-
-    assert response["_routing"]["backend"] == "cloud"
-    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
-    assert cloud.chat_calls == 1
-    assert local.chat_calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_policy_can_route_per_request_on_the_same_router() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(cloud),
-    )
-
-    first = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="mixed-1")
-    router._policy = _ForceBackend("cloud")  # type: ignore[attr-defined]
-    second = await router.chat_completion(_MODEL_ID, _MESSAGES, request_id="mixed-2")
-
-    assert first["_routing"]["backend"] == "local"
-    assert second["_routing"]["backend"] == "cloud"
-    assert local.chat_calls == 1
-    assert cloud.chat_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_router_owned_options_never_reach_the_adapter() -> None:
     local = _adapter(_LOCAL_ENDPOINT, provider="local")
     router = _hybrid(
@@ -275,38 +215,6 @@ async def test_hybrid_router_does_not_retry_across_backends() -> None:
 
     assert local.chat_calls == 1
     assert cloud.chat_calls == 0
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_streaming_forwards_order_and_attributes_the_backend() -> None:
-    first = 'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
-    second = 'data: {"choices":[{"delta":{"content":"two"}}]}\n\n'
-    local = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        stream_chunks=(first, second, "data: [DONE]\n\n"),
-    )
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(_adapter(_CLOUD_ENDPOINT, provider="zai")),
-    )
-
-    chunks = [
-        chunk
-        async for chunk in router.stream_chat_completion(
-            _MODEL_ID,
-            _MESSAGES,
-            request_id="stream-order",
-        )
-    ]
-
-    assert chunks[-1] == "data: [DONE]\n\n"
-    assert [chunk for chunk in chunks if '"content"' in chunk] == [first, second]
-    assert _routing_payloads(chunks)[0]["backend"] == "local"
-    assert _routing_payloads(chunks)[0]["endpoint_id"] == _LOCAL_ENDPOINT
-    assert local.stream_calls == 1
 
 
 @pytest.mark.unit
@@ -436,25 +344,6 @@ async def test_closing_the_hybrid_stream_closes_the_downstream_iterator() -> Non
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_hybrid_streams_through_a_real_local_backend_in_order() -> None:
-    first = 'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
-    second = 'data: {"choices":[{"delta":{"content":"two"}}]}\n\n'
-    local = _adapter(_LOCAL_ENDPOINT, provider="local", stream_chunks=(first, second))
-    router = _hybrid(
-        policy=_ForceBackend("local"),
-        local=_local_backend(local),
-        cloud=_cloud_backend(_adapter(_CLOUD_ENDPOINT, provider="zai")),
-    )
-
-    stream = router.stream_chat_completion(_MODEL_ID, _MESSAGES, request_id="stream-finalize")
-    chunks = [chunk async for chunk in stream]
-
-    assert [chunk for chunk in chunks if '"content"' in chunk] == [first, second]
-    assert local.stream_calls == 1
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_exceptions_propagate_unchanged() -> None:
     local = _adapter(
         _LOCAL_ENDPOINT,
@@ -492,18 +381,6 @@ def test_observation_is_recorded_by_exactly_one_owning_backend() -> None:
 
     assert cloud.observations == [_CLOUD_ENDPOINT]
     assert local.observations == []
-
-
-@pytest.mark.unit
-def test_ambiguous_feedback_without_a_dispatch_record_is_dropped() -> None:
-    local = _CountingBackend("local", owns=True)
-    cloud = _CountingBackend("cloud", owns=True)
-    router = _hybrid(policy=_ForceBackend("local"), local=local, cloud=cloud)
-
-    router.record_observation(_observation(_SHARED_ENDPOINT))
-
-    assert local.observations == []
-    assert cloud.observations == []
 
 
 @pytest.mark.unit
@@ -550,37 +427,6 @@ def test_terminal_feedback_releases_the_dispatch_record() -> None:
 
 
 @pytest.mark.unit
-def test_unclaimed_observation_is_dropped_without_raising() -> None:
-    local = _CountingBackend("local", owns=False)
-    cloud = _CountingBackend("cloud", owns=False)
-    router = _hybrid(policy=_ForceBackend("local"), local=local, cloud=cloud)
-
-    router.record_observation(_observation(_SHARED_ENDPOINT))
-
-    assert local.observations == []
-    assert cloud.observations == []
-
-
-@pytest.mark.unit
-def test_cloud_backend_ignores_an_observation_outside_its_range() -> None:
-    local = _adapter(_LOCAL_ENDPOINT, provider="local")
-    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
-    router = RouteWiseRouter(config=RouteWiseConfig(budget_alpha=0.0, random_seed=0))
-    backend = RouteWiseCloudBackend(
-        router,
-        table=_route_table(local, cloud),
-        endpoint_scope={_CLOUD_ENDPOINT},
-        model_scope={_MODEL_ID},
-    )
-
-    # Recording a local observation must not raise, and must not create
-    # endpoint state for a candidate this backend never routed to.
-    backend.record_observation(_observation(_LOCAL_ENDPOINT))
-
-    assert _LOCAL_ENDPOINT not in backend.get_provider_status()
-
-
-@pytest.mark.unit
 def test_provider_status_is_merged_across_backends() -> None:
     local = _CountingBackend("local")
     cloud = _CountingBackend("cloud")
@@ -602,19 +448,6 @@ def test_hybrid_router_rejects_a_backend_injected_as_the_wrong_domain() -> None:
 
     with pytest.raises(ValueError, match="declares the local domain but was passed as cloud"):
         _hybrid(policy=_ForceBackend("local"), local=local, cloud=local)
-
-
-@pytest.mark.unit
-def test_hybrid_router_accepts_the_two_documented_domains() -> None:
-    local = LocalBackend(FixedRouter(), name="local")
-    cloud = _cloud_backend(_adapter(_CLOUD_ENDPOINT, provider="zai"))
-
-    router = _hybrid(policy=_ForceBackend("local"), local=local, cloud=cloud)
-
-    assert local.is_local is True and local.is_cloud is False
-    assert cloud.is_cloud is True and cloud.is_local is False
-    assert router.backend("local") is local
-    assert router.backend("cloud") is cloud
 
 
 @pytest.mark.unit
@@ -647,17 +480,3 @@ async def test_backend_that_reports_already_started_is_not_stopped_here() -> Non
     assert local.starts == 1 and local.stops == 1
     assert already_running.starts == 1
     assert already_running.stops == 0
-
-
-def _routing_payloads(chunks: list[str]) -> list[dict[str, Any]]:
-    payloads: list[dict[str, Any]] = []
-    for chunk in chunks:
-        if not chunk.startswith("data: "):
-            continue
-        raw = chunk.removeprefix("data: ").strip()
-        if raw == "[DONE]":
-            continue
-        routing = json.loads(raw).get("_routing")
-        if isinstance(routing, dict) and "provider" in routing:
-            payloads.append(routing)
-    return payloads

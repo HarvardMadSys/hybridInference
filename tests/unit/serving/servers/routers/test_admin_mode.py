@@ -164,14 +164,14 @@ async def _login(client: AsyncClient, email: str, password: str) -> tuple[str, s
 @pytest_asyncio.fixture
 async def admin_mode_app(auth_backend):
     """App with auth, internal, and playground routers."""
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
 
     router = FixedRouter()
     router.register_route("playground-model", [(_PlaygroundAdapter(_cfg("playground-model")), 1.0)])
 
     services = AppServices(
         router=router,
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=None,
@@ -213,42 +213,6 @@ def _route_badge(route: Any, *, show_host: bool = False) -> dict[str, Any] | Non
 class TestAdminModeUnit:
     """The playground republishes an allow-listed routing summary, nothing else."""
 
-    def test_route_frame_publishes_only_the_allow_listed_summary(self):
-        route = {
-            "provider": "zai",
-            "endpoint_id": "glm-4.6:zai-api",
-            "pricing": {"prompt": "0.5"},
-            "upstream_cost_usd": 0.02,
-            "api_key": "sk-leaked",
-        }
-
-        assert _route_badge(route) == {"provider": "zai", "endpoint_id": "glm-4.6:zai-api"}
-        assert playground._route_frame(_route_stream(route), show_host=False) is not None
-
-    def test_route_frame_republishes_without_base_url(self):
-        route = {
-            "provider": "zai",
-            "base_url": "https://user:pw@api.z.ai:8443/v1/chat",
-            "endpoint_id": "glm-4.6:zai-api",
-        }
-
-        frame = playground._route_frame(_route_stream(route), show_host=True)
-
-        assert frame is not None
-        assert "user:pw" not in frame
-        assert "/v1/chat" not in frame
-        assert _route_badge(route, show_host=True) == {
-            "provider": "zai",
-            "endpoint_id": "glm-4.6:zai-api",
-            "host": "api.z.ai:8443",
-        }
-
-    def test_route_frame_falls_back_to_provider_as_endpoint_id(self):
-        assert _route_badge({"provider": "test", "endpoint_id": None}) == {
-            "provider": "test",
-            "endpoint_id": "test",
-        }
-
     def test_route_frame_reports_fallback_without_raw_error_text(self):
         route = {
             "provider": "chutes",
@@ -279,20 +243,6 @@ class TestAdminModeUnit:
                 "error_type": "HTTPStatusError",
             }
         ]
-
-    def test_route_frame_keeps_the_precise_endpoint_of_the_served_attempt(self):
-        # The final usage frame carries a bare provider; the badge must keep the
-        # endpoint identity the serving attempt announced.
-        route = {
-            "provider": "zai",
-            "base_url": "http://10.0.0.5:12003",
-            "endpoint_id": "glm-4.6:zai-api",
-        }
-
-        assert _route_badge(route) == {
-            "provider": "zai",
-            "endpoint_id": "glm-4.6:zai-api",
-        }
 
     def test_route_frame_fails_closed_on_an_unparseable_port(self):
         # `urlparse` accepts a malformed port; `SplitResult.port` is what

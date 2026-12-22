@@ -32,6 +32,7 @@ const LABELS: Readonly<Record<string, string>> = {
   SITE_NAME: 'Site name',
   SITE_PUBLIC_BASE_URL: 'Site address in backend content',
   SITE_SUPPORT_EMAIL: 'Support email',
+  SITE_QUOTA_NOTE: 'Quota note',
   SITE_DOCS_URL: 'Documentation address',
   LOG_LEVEL: 'Log level',
   LOG_FORMAT: 'Log format',
@@ -62,7 +63,6 @@ const LABELS: Readonly<Record<string, string>> = {
 
   // --- sign-up ---
   SIGNUP_NOTIFY_EMAILS: 'New-account notification emails',
-  SIGNUP_DEFAULT_DAILY_QUOTA_USD: 'Default daily quota (deprecated)',
   SIGNUP_RATE_LIMIT_PER_HOUR: 'Sign-ups per address (hour)',
   SIGNUP_RATE_LIMIT_PER_DAY: 'Sign-ups per address (day)',
   SIGNUP_REQUIRE_RESOLVED_CLIENT_IP: 'Refuse sign-ups from an unknown address',
@@ -128,6 +128,7 @@ const LABELS: Readonly<Record<string, string>> = {
   REQUEST_TIMEOUT_SECONDS: 'Request timeout (seconds)',
   STREAM_REQUEST_TIMEOUT_SECONDS: 'Longest streaming response (seconds)',
   REQUEST_MAX_BODY_MB: 'Largest request body (MiB)',
+  HIDDEN_REASONING_TOKENS_PER_SECOND: 'Fastest hidden reasoning (tokens per second)',
 
   // --- batch inference ---
   BATCH_ENABLED: 'Batch inference',
@@ -258,10 +259,9 @@ const PROVIDER_SETTING = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*?)_(API_KEY|BASE_URL)$/
  * one known only by its variable's name.
  */
 export function configLabel(
-  entry: Pick<ConfigEntry, 'key' | 'category'> & { origin?: ConfigEntry['origin'] },
+  entry: Pick<ConfigEntry, 'key' | 'category' | 'origin'>,
 ): string | undefined {
-  // An older backend says nothing of an entry's origin: its entries are built in.
-  if (entry.origin !== undefined && entry.origin !== 'static') return undefined;
+  if (entry.origin !== 'static') return undefined;
   // The email card's own names, for a backend whose email is listed as fields.
   if (entry.category === EMAIL_CATEGORY) {
     if (entry.key === EMAIL_PROVIDER_KEY) return 'Delivery service';

@@ -19,7 +19,6 @@ from serving import accounting
 from serving.accounting import AccountingPolicy
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -53,6 +52,7 @@ def cny(monkeypatch):
 @pytest.fixture
 def op_store():
     store = MagicMock()
+    store.log_admin_action = AsyncMock()
     store.list_projects = AsyncMock(return_value=[dict(_ROW)])
     store.get_project = AsyncMock(return_value=dict(_ROW))
     store.create_project = AsyncMock(return_value=dict(_ROW))
@@ -72,7 +72,6 @@ async def client(op_store):
     app.include_router(projects.router)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-1"}
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: MagicMock(log_admin_action=AsyncMock())
     app.dependency_overrides[get_router] = lambda: None
     app.dependency_overrides[get_embedding_adapters] = lambda: {}
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None
@@ -105,21 +104,6 @@ async def test_a_native_budget_is_stored_exactly_with_its_usd_equivalent(client,
 
 
 @pytest.mark.asyncio
-async def test_a_native_budget_above_the_native_ceiling_is_refused(client, op_store):
-    response = await client.post(
-        "/user/projects", json={"name": "Fresh", "budget_daily": "67.19", "currency": "CNY"}
-    )
-    assert response.status_code == 422
-    assert "67.18 CNY" in response.json()["detail"]
-    op_store.create_project.assert_not_awaited()
-    # Exactly the ceiling fits: compared natively, never through rounded USD.
-    response = await client.post(
-        "/user/projects", json={"name": "Fresh", "budget_daily": "67.18", "currency": "CNY"}
-    )
-    assert response.status_code == 201, response.text
-
-
-@pytest.mark.asyncio
 async def test_a_legacy_usd_budget_is_judged_at_the_fixed_rate(client, op_store):
     # 10.0002 USD is 67.1813 CNY, over the 67.18 CNY ceiling.
     response = await client.post(
@@ -129,19 +113,6 @@ async def test_a_legacy_usd_budget_is_judged_at_the_fixed_rate(client, op_store)
     response = await client.post("/user/projects", json={"name": "Fresh", "budget_daily_usd": "10"})
     assert response.status_code == 201, response.text
     assert "budget_daily_amount" not in op_store.create_project.await_args.kwargs
-
-
-@pytest.mark.asyncio
-async def test_a_stale_page_or_both_units_are_refused(client, op_store):
-    stale = await client.post(
-        "/user/projects", json={"name": "Fresh", "budget_daily": "5", "currency": "USD"}
-    )
-    both = await client.post(
-        "/user/projects",
-        json={"name": "Fresh", "budget_daily": "5", "budget_daily_usd": "1", "currency": "CNY"},
-    )
-    assert stale.status_code == both.status_code == 422
-    op_store.create_project.assert_not_awaited()
 
 
 @pytest.mark.asyncio

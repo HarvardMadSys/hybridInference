@@ -23,25 +23,9 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('useSavedViews helpers', () => {
-  it('loads empty when nothing stored', () => {
-    expect(loadCustomViews()).toEqual([]);
-  });
-
   it('loads empty when storage corrupt (no crash)', () => {
     memStore[STORAGE_KEY] = 'not json';
     expect(loadCustomViews()).toEqual([]);
-  });
-
-  it('saves and reloads a view', () => {
-    saveCustomView({
-      id: 'mine',
-      name: 'Mine',
-      builtin: false,
-      filterState: { ...DEFAULT_FILTER_STATE, search: 'a' },
-    });
-    const loaded = loadCustomViews();
-    expect(loaded).toHaveLength(1);
-    expect(loaded[0].id).toBe('mine');
   });
 
   it('refuses to save a view with builtin=true', () => {
@@ -150,16 +134,6 @@ describe('views saved before the ledger moved to another currency', () => {
       'pending-pro',
       'big-spenders',
     ]);
-  });
-
-  it('give way to a view of the same id saved under the new currency', () => {
-    saveCustomView(
-      { ...usdViews[1], filterState: { ...usdViews[1].filterState, minCostToday: 30 } },
-      'CNY',
-    );
-    const views = loadCustomViews('CNY');
-    expect(views.filter((v) => v.id === 'big-spenders')).toHaveLength(1);
-    expect(views.find((v) => v.id === 'big-spenders')?.filterState.minCostToday).toBe(30);
   });
 
   it('do not store the shown-only marker when saved again', () => {

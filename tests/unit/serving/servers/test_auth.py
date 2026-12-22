@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException, Request
+from starlette.datastructures import Headers
 
+from serving.auth import on_behalf
+from serving.rag.config import load_rag_settings
 from serving.servers.auth import (
     decrypt_api_key,
     encrypt_api_key,
@@ -17,6 +22,17 @@ from serving.servers.auth import (
     verify_api_key,
     verify_api_key_for_balance,
 )
+from serving.servers.routers import rag as rag_module
+from serving.utils.synthetic_probe import is_trusted_probe_caller
+from tests.fixtures.on_behalf import (
+    CHAT_PATH,
+    MODEL,
+    assertion_for,
+    forged_assertion,
+    on_behalf_request,
+    with_claims,
+)
+from tests.fixtures.request_bodies import with_too_many_values
 
 
 @pytest.fixture
@@ -259,6 +275,7 @@ async def test_auth_quota_exceeded_returns_429(monkeypatch, mock_request, mock_o
     # and the message says who to ask instead of naming a stranger's inbox.
     assert exc.value.detail["contact_email"] == ""
     assert "operator of this deployment" in exc.value.detail["message"]
+    assert "resets at 00:00 UTC" in exc.value.detail["message"]
 
 
 @pytest.mark.asyncio
@@ -624,7 +641,7 @@ def _service_account_ctx() -> dict:
 
 @pytest.mark.asyncio
 async def test_on_behalf_of_trusted_service_key_attributes_to_target(
-    monkeypatch, mock_request, mock_op_store, mock_ls
+    monkeypatch, mock_op_store, mock_ls
 ):
     """The RAG service key may attribute a request to the real end user."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
@@ -650,7 +667,7 @@ async def test_on_behalf_of_trusted_service_key_attributes_to_target(
     )
 
     result = await verify_api_key(
-        request=mock_request,
+        request=on_behalf_request("end-user-1"),
         authorization=f"Bearer {service_key}",
         x_on_behalf_of="end-user-1",
         op_store=mock_op_store,
@@ -672,7 +689,9 @@ async def test_on_behalf_of_trusted_service_key_attributes_to_target(
     assert result["api_key_id"] is None
 
 
-def _on_behalf_store(mock_op_store, *, quota_rows, spent_today=0.0, spent_month=0.0):
+def _on_behalf_store(
+    mock_op_store, *, quota_rows, spent_today=0.0, spent_month=0.0, account_quota=None
+):
     mock_op_store.get_auth_context_by_key_hash.return_value = _service_account_ctx()
     mock_op_store.get_user_by_id = AsyncMock(
         return_value={
@@ -685,18 +704,26 @@ def _on_behalf_store(mock_op_store, *, quota_rows, spent_today=0.0, spent_month=
         }
     )
     mock_op_store.get_quota_context_for_user = AsyncMock(return_value=quota_rows)
+    # The quota the account records, read when no live key answers for it:
+    # None for an account with no quota recorded and no key rows.
+    mock_op_store.get_account_quota = AsyncMock(return_value=account_quota)
     mock_op_store.get_user_cost_today = AsyncMock(return_value=spent_today)
     mock_op_store.get_user_cost_period = AsyncMock(return_value=spent_month)
     return mock_op_store
 
 
-async def _on_behalf(monkeypatch, mock_request, store, mock_ls) -> dict:
+async def _on_behalf(monkeypatch, store, mock_ls, request=None) -> dict:
+    """The RAG service key's request for ``end-user-1``, as the docs assistant sends it.
+
+    A chat completion with the gateway's own assertion for it, unless *request*
+    (:func:`tests.fixtures.on_behalf.on_behalf_request`) replaces it.
+    """
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     service_key = "hyi-rag-service"
     _hashed_key(monkeypatch, service_key)
     monkeypatch.setenv("RAG_API_KEY", service_key)
     return await verify_api_key(
-        request=mock_request,
+        request=on_behalf_request("end-user-1") if request is None else request,
         authorization=f"Bearer {service_key}",
         x_on_behalf_of="end-user-1",
         op_store=store,
@@ -705,9 +732,7 @@ async def _on_behalf(monkeypatch, mock_request, store, mock_ls) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_stops_at_the_end_users_daily_quota(
-    monkeypatch, mock_request, mock_op_store, mock_ls
-):
+async def test_on_behalf_of_stops_at_the_end_users_daily_quota(monkeypatch, mock_op_store, mock_ls):
     """A request made for a user spends that user's quota, not the $1000 default."""
     store = _on_behalf_store(
         mock_op_store,
@@ -715,7 +740,7 @@ async def test_on_behalf_of_stops_at_the_end_users_daily_quota(
         spent_today=2.0,
     )
     with pytest.raises(HTTPException) as exc:
-        await _on_behalf(monkeypatch, mock_request, store, mock_ls)
+        await _on_behalf(monkeypatch, store, mock_ls)
     assert exc.value.status_code == 429
     store.get_quota_context_for_user.assert_awaited_once_with("end-user-1")
 
@@ -751,7 +776,7 @@ async def test_a_keys_context_carries_its_accounts_research_consent(
 
 @pytest.mark.asyncio
 async def test_a_request_on_behalf_of_an_account_carries_no_research_consent(
-    monkeypatch, mock_request, mock_op_store, mock_ls
+    monkeypatch, mock_op_store, mock_ls
 ):
     """Read as never given: a test limited to consenting accounts copies none of these."""
     store = _on_behalf_store(
@@ -763,7 +788,7 @@ async def test_a_request_on_behalf_of_an_account_carries_no_research_consent(
         return_value={**end_user, "research_consent_at": datetime(2026, 11, 1, tzinfo=UTC)}
     )
 
-    result = await _on_behalf(monkeypatch, mock_request, store, mock_ls)
+    result = await _on_behalf(monkeypatch, store, mock_ls)
 
     assert result["user_id"] == "end-user-1"
     assert result["research_consent_at"] is None
@@ -771,7 +796,7 @@ async def test_a_request_on_behalf_of_an_account_carries_no_research_consent(
 
 @pytest.mark.asyncio
 async def test_on_behalf_of_stops_at_the_end_users_monthly_quota(
-    monkeypatch, mock_request, mock_op_store, mock_ls
+    monkeypatch, mock_op_store, mock_ls
 ):
     store = _on_behalf_store(
         mock_op_store,
@@ -780,38 +805,110 @@ async def test_on_behalf_of_stops_at_the_end_users_monthly_quota(
         spent_month=30.0,
     )
     with pytest.raises(HTTPException) as exc:
-        await _on_behalf(monkeypatch, mock_request, store, mock_ls)
+        await _on_behalf(monkeypatch, store, mock_ls)
     assert exc.value.status_code == 429
     store.get_user_cost_period.assert_awaited_once_with("end-user-1", "month")
 
 
-@pytest.mark.asyncio
-async def test_on_behalf_of_a_keyless_account_gets_its_roles_default_quota(
-    monkeypatch, mock_request, mock_op_store, mock_ls
-):
-    """No key, so no stored quota: the one its first key would get, not $1000."""
+def _role_default(monkeypatch, daily: float) -> list[str]:
+    """Make *daily* every role's default daily quota; return the roles it was asked for."""
     from serving.servers.routers import user_routes
 
     seen: list[str] = []
 
     async def role_default(role, runtime_settings):
         seen.append(role)
-        return 3
+        return daily
 
     monkeypatch.setattr(user_routes, "get_default_daily_quota_for_role", role_default)
-    store = _on_behalf_store(mock_op_store, quota_rows=[], spent_today=1.0)
+    return seen
 
-    result = await _on_behalf(monkeypatch, mock_request, store, mock_ls)
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_an_account_that_never_held_a_key_gets_its_roles_default_quota(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """No key and no recorded quota: the one its first key would get, not $1000."""
+    seen = _role_default(monkeypatch, 3)
+    store = _on_behalf_store(mock_op_store, quota_rows=[], spent_today=1.0, account_quota=None)
+
+    result = await _on_behalf(monkeypatch, store, mock_ls)
 
     assert seen == ["free"]
     assert result["quota_daily_cost_usd"] == 3.0
     assert result["quota_remaining_cost_usd"] == 2.0
+    store.get_account_quota.assert_awaited_once_with("end-user-1")
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_from_untrusted_key_is_ignored(
-    monkeypatch, mock_request, mock_op_store, mock_ls
+@pytest.mark.parametrize(
+    ("spent_today", "spent_month", "window"),
+    [(2.0, 2.0, "day"), (0.5, 6.0, "month")],
+    ids=["daily", "monthly"],
+)
+async def test_on_behalf_of_an_account_whose_keys_are_gone_it_keeps_its_recorded_quota(
+    monkeypatch, mock_op_store, mock_ls, spent_today, spent_month, window
 ):
+    """Revoking every key leaves the quota an administrator set: the one a new key would take.
+
+    Not the role's default ($100 here), with no monthly quota at all.
+    """
+    seen = _role_default(monkeypatch, 100)
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[],
+        spent_today=spent_today,
+        spent_month=spent_month,
+        account_quota={
+            "quota_daily_cost_usd": Decimal("1.0000"),
+            "quota_monthly_cost_usd": Decimal("5.0000"),
+            "quota_daily_cost_amount": Decimal("1.0000"),
+            "quota_monthly_cost_amount": Decimal("5.0000"),
+            "has_key": True,
+        },
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls)
+
+    assert exc.value.status_code == 429
+    assert (exc.value.detail["scope"], exc.value.detail["window"]) == ("account", window)
+    assert exc.value.detail["quota_usd"] == (1.0 if window == "day" else 5.0)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_an_account_whose_keys_carried_no_daily_quota_keeps_their_default(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """Its revoked keys carried no daily quota: the store's $1000, as a key added now would.
+
+    Not its role's default ($100 here), which only an account with no daily
+    quota recorded and no key rows gets: $150 spent today is still within it.
+    """
+    seen = _role_default(monkeypatch, 100)
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[],
+        spent_today=150.0,
+        account_quota={
+            "quota_daily_cost_usd": None,
+            "quota_monthly_cost_usd": None,
+            "quota_daily_cost_amount": None,
+            "quota_monthly_cost_amount": None,
+            "has_key": True,
+        },
+    )
+
+    result = await _on_behalf(monkeypatch, store, mock_ls)
+
+    assert result["quota_daily_cost_usd"] == 1000.0
+    assert result["quota_remaining_cost_usd"] == 850.0
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_from_untrusted_key_is_ignored(monkeypatch, mock_op_store, mock_ls):
     """A normal user key cannot impersonate: the header is ignored, not honored."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     caller_key = "hyi-normal-user"
@@ -830,7 +927,8 @@ async def test_on_behalf_of_from_untrusted_key_is_ignored(
     mock_op_store.get_user_by_id = AsyncMock()
 
     result = await verify_api_key(
-        request=mock_request,
+        # Even with the gateway's own assertion: the key is not the service's.
+        request=on_behalf_request("victim-user"),
         authorization=f"Bearer {caller_key}",
         x_on_behalf_of="victim-user",
         op_store=mock_op_store,
@@ -846,34 +944,38 @@ async def test_on_behalf_of_from_untrusted_key_is_ignored(
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_unknown_target_falls_back_to_caller(
-    monkeypatch, mock_request, mock_op_store, mock_ls
+@pytest.mark.parametrize("target", [None, {"id": "ghost", "role": "free", "status": "suspended"}])
+async def test_on_behalf_of_an_unknown_or_inactive_user_is_refused(
+    monkeypatch, mock_op_store, mock_ls, target
 ):
-    """A trusted caller naming an unknown/inactive user falls back to itself."""
+    """Even with the assistant's assertion, it is served neither as that user nor as itself.
+
+    The service account's own role is not capped: answering as it would give
+    the request more than the user it named could have, had they been active.
+    """
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     service_key = "hyi-rag-service"
     _hashed_key(monkeypatch, service_key)
     monkeypatch.setenv("RAG_API_KEY", service_key)
 
     mock_op_store.get_auth_context_by_key_hash.return_value = _service_account_ctx()
-    mock_op_store.get_user_by_id = AsyncMock(return_value=None)
+    mock_op_store.get_user_by_id = AsyncMock(return_value=target)
 
-    result = await verify_api_key(
-        request=mock_request,
-        authorization=f"Bearer {service_key}",
-        x_on_behalf_of="ghost",
-        op_store=mock_op_store,
-        log_store=mock_ls,
-    )
+    with pytest.raises(HTTPException) as exc:
+        await verify_api_key(
+            request=on_behalf_request("ghost"),
+            authorization=f"Bearer {service_key}",
+            x_on_behalf_of="ghost",
+            op_store=mock_op_store,
+            log_store=mock_ls,
+        )
 
-    assert result["user_id"] == "rag-account"
-    mock_op_store.get_user_cost_today.assert_awaited_once_with("rag-account")
+    assert exc.value.status_code == 403
+    mock_op_store.get_user_cost_today.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_on_behalf_of_ignored_when_rag_key_unset(
-    monkeypatch, mock_request, mock_op_store, mock_ls
-):
+async def test_on_behalf_of_ignored_when_rag_key_unset(monkeypatch, mock_op_store, mock_ls):
     """Impersonation fails closed when no service account is configured."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "1")
     caller_key = "hyi-rag-service"
@@ -884,7 +986,7 @@ async def test_on_behalf_of_ignored_when_rag_key_unset(
     mock_op_store.get_user_by_id = AsyncMock()
 
     result = await verify_api_key(
-        request=mock_request,
+        request=on_behalf_request("end-user-1"),
         authorization=f"Bearer {caller_key}",
         x_on_behalf_of="end-user-1",
         op_store=mock_op_store,
@@ -893,3 +995,241 @@ async def test_on_behalf_of_ignored_when_rag_key_unset(
 
     assert result["user_id"] == "rag-account"
     mock_op_store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target_role", "service_role", "runs_as"),
+    [
+        ("admin", "internal", "internal"),
+        ("admin", "admin", "internal"),
+        ("internal", "free", "free"),
+        ("pro", "internal", "pro"),
+    ],
+)
+async def test_on_behalf_of_never_runs_above_the_service_account_nor_as_admin(
+    monkeypatch, mock_op_store, mock_ls, target_role, service_role, runs_as
+):
+    """The user's role, capped at the service account's own and kept below admin.
+
+    Admin would honour ``X-Route-Pin`` and reach admin-only models, and the
+    probe marker is honoured from internal up: none of it is the docs
+    assistant's to hand out.
+    """
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[{"quota_daily_cost_usd": 100.0, "quota_monthly_cost_usd": None}],
+    )
+    store.get_auth_context_by_key_hash.return_value = {
+        **_service_account_ctx(),
+        "role": service_role,
+    }
+    end_user = await store.get_user_by_id("end-user-1")
+    store.get_user_by_id = AsyncMock(return_value={**end_user, "role": target_role})
+
+    result = await _on_behalf(monkeypatch, store, mock_ls)
+
+    assert result["user_id"] == "end-user-1"
+    assert result["role"] == runs_as
+    assert result["is_admin"] is False
+    # The key that made it rides along, so its probe marker is never honoured.
+    assert result[on_behalf.ON_BEHALF_KEY_ID] == 7
+    assert is_trusted_probe_caller(result) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/v1/messages"),
+        ("POST", "/anthropic/v1/messages"),
+        ("POST", "/v1/messages/count_tokens"),
+        ("POST", "/anthropic/v1/messages/count_tokens"),
+        ("POST", "/v1/responses"),
+        ("GET", "/v1/responses/resp_1"),
+        ("DELETE", "/v1/responses/resp_1"),
+        ("POST", "/v1/completions"),
+        ("POST", "/completion"),
+        ("POST", "/v1/rag/mcp"),
+        ("GET", "/v1/chat/completions"),
+        ("GET", "/v1/embeddings"),
+    ],
+)
+async def test_on_behalf_of_is_refused_on_every_route_the_docs_assistant_does_not_call(
+    monkeypatch, mock_op_store, mock_ls, method, path
+):
+    """400 before the key is even looked up: not served as the user, nor as the key's account."""
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(
+            monkeypatch,
+            store,
+            mock_ls,
+            request=on_behalf_request(method=method, path=path),
+        )
+
+    assert exc.value.status_code == 400
+    assert "X-On-Behalf-Of" in exc.value.detail
+    store.get_auth_context_by_key_hash.assert_not_awaited()
+    store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_is_refused_off_its_routes_whichever_key_sends_it(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """An allowlist, as for the batch routes: any key's header is refused there."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
+    caller_key = "hyi-normal-user"
+    _hashed_key(monkeypatch, caller_key)
+    monkeypatch.setenv("RAG_API_KEY", "hyi-some-other-service")
+
+    with pytest.raises(HTTPException) as exc:
+        await verify_api_key(
+            request=on_behalf_request(path="/v1/messages"),
+            authorization=f"Bearer {caller_key}",
+            x_on_behalf_of="victim-user",
+            op_store=mock_op_store,
+            log_store=mock_ls,
+        )
+
+    assert exc.value.status_code == 400
+    mock_op_store.get_auth_context_by_key_hash.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_service_key_alone_acts_for_nobody(monkeypatch, mock_op_store, mock_ls):
+    """Without the gateway's assertion the request is refused, not served as anyone."""
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+    request = on_behalf_request()
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls, request=request)
+
+    assert exc.value.status_code == 403
+    store.get_user_by_id.assert_not_awaited()
+    request.json.assert_not_awaited()
+
+
+def _expired() -> str:
+    gone = time.time() - on_behalf.ASSERTION_TTL_S - 1
+    return on_behalf.mint_assertion("end-user-1", on_behalf.ROUTES[CHAT_PATH], MODEL, now=gone)
+
+
+def _for_chat() -> str:
+    return assertion_for("end-user-1", path=CHAT_PATH)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("assertion", "request_for", "body_read"),
+    [
+        pytest.param(lambda: forged_assertion("end-user-1"), {}, False, id="forged"),
+        pytest.param(
+            lambda: with_claims(_for_chat(), m="admin-only"),
+            {"model": "admin-only"},
+            False,
+            id="model-changed-under-the-signature",
+        ),
+        pytest.param(_expired, {}, False, id="expired"),
+        pytest.param(lambda: assertion_for("someone-else"), {}, False, id="another-user"),
+        pytest.param(lambda: "not-an-assertion", {}, False, id="malformed"),
+        pytest.param(lambda: "1" * 5000 + ".00", {}, False, id="overlong"),
+        pytest.param(_for_chat, {"path": "/v1/embeddings"}, False, id="another-route"),
+        # The gateway's own assertion, and a body naming another model than it.
+        pytest.param(_for_chat, {"model": "admin-only"}, True, id="another-model"),
+    ],
+)
+async def test_on_behalf_of_holds_only_for_the_user_route_and_model_asserted(
+    monkeypatch, mock_op_store, mock_ls, assertion, request_for, body_read
+):
+    """Refused unless the gateway asserted this call; its body is read only once it did.
+
+    A request whose assertion is not the gateway's own is refused from its
+    headers alone, so holding the key does not buy a body read and decoded
+    outside the intake budget that bounds it before admission.
+    """
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+    _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
+    request = on_behalf_request(assertion=assertion(), **request_for)
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls, request=request)
+
+    assert exc.value.status_code == 403
+    store.get_user_by_id.assert_not_awaited()
+    assert request.json.await_count == (1 if body_read else 0)
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_a_body_that_names_no_model_is_refused(
+    monkeypatch, mock_op_store, mock_ls
+):
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+    _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
+    request = on_behalf_request("end-user-1")
+    request.json = AsyncMock(side_effect=ValueError("not JSON"))
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls, request=request)
+
+    assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_on_behalf_of_a_body_of_too_many_values_is_refused_before_it_is_decoded(
+    monkeypatch, mock_op_store, mock_ls
+):
+    """The check that reads the model counts the body's values first, as every reader does.
+
+    It reads the body before the concurrency gate, which counts only a body
+    it decodes itself: a body this decoded uncounted would never be counted.
+    """
+    store = _on_behalf_store(mock_op_store, quota_rows=[])
+    _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
+    request = on_behalf_request("end-user-1")
+    request.body = AsyncMock(return_value=with_too_many_values({"model": MODEL}))
+
+    with pytest.raises(HTTPException) as exc:
+        await _on_behalf(monkeypatch, store, mock_ls, request=request)
+
+    assert exc.value.status_code == 413
+    assert "too many JSON values" in exc.value.detail["error"]["message"]
+    request.json.assert_not_awaited()
+    store.get_user_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "model"),
+    [("/v1/chat/completions", "docs-chat"), ("/v1/embeddings", "bge-m3")],
+)
+async def test_what_the_docs_assistant_sends_is_taken_for_its_user(
+    monkeypatch, mock_op_store, mock_ls, path, model
+):
+    """The headers rag.py sends for a signed-in user, on either route it calls, are honoured."""
+    store = _on_behalf_store(
+        mock_op_store,
+        quota_rows=[{"quota_daily_cost_usd": 100.0, "quota_monthly_cost_usd": None}],
+    )
+    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
+    _hashed_key(monkeypatch, "hyi-rag-service")
+    monkeypatch.setenv("RAG_API_KEY", "hyi-rag-service")
+    sent = rag_module._auth_headers(
+        load_rag_settings(), "end-user-1", route=on_behalf.ROUTES[path], model=model
+    )
+    request = on_behalf_request(path=path, model=model)
+    request.headers = Headers(sent)
+
+    result = await verify_api_key(
+        request=request,
+        authorization=sent["Authorization"],
+        x_on_behalf_of=sent["X-On-Behalf-Of"],
+        op_store=store,
+        log_store=mock_ls,
+    )
+
+    assert result["user_id"] == "end-user-1"
+    assert result["api_key_id"] is None
+    store.get_user_cost_today.assert_awaited_once_with("end-user-1")

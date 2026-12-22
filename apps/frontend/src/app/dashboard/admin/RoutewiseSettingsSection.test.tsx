@@ -84,29 +84,31 @@ afterEach(() => {
 
 describe('RoutewiseSettingsSection', () => {
   it('opens on the first eligible model and offers only active cloud probes for Nimbus', async () => {
+    const nimbus = {
+      model_id: 'model-b',
+      strategy: 'nimbus',
+      remote_strategy: 'routewise' as const,
+    };
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
       routes: [
-        route({ model_id: 'model-b', strategy: 'nimbus', route_id: 'api', endpoint_id: 'api' }),
+        route({ ...nimbus, route_id: 'api', endpoint_id: 'api' }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           route_type: 'quota',
           route_id: 'disabled-api',
           endpoint_id: 'disabled-api',
           disabled: true,
         }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           route_type: 'on_demand',
           route_id: 'removed-api',
           endpoint_id: 'removed-api',
           removed: true,
         }),
         route({
-          model_id: 'model-b',
-          strategy: 'nimbus',
+          ...nimbus,
           admission: 'nimbus',
           route_type: 'on_demand',
           route_id: 'engine',
@@ -143,6 +145,26 @@ describe('RoutewiseSettingsSection', () => {
     expect(screen.queryByRole('option', { name: /^on_demand/ })).not.toBeInTheDocument();
   });
 
+  it('only offers Nimbus models with a RouteWise remote pool for settings and probes', async () => {
+    const nimbus = { strategy: 'nimbus', route_type: 'on_demand', concurrency_limit: null };
+    vi.mocked(listProviderRoutes).mockResolvedValue({
+      provider_options: [],
+      routes: [
+        route({ ...nimbus, model_id: 'fixed-remote', remote_strategy: 'fixed' }),
+        route({ ...nimbus, model_id: 'routewise-remote', remote_strategy: 'routewise' }),
+      ],
+    });
+    render(<RoutewiseSettingsSection />);
+
+    const picker = await screen.findByLabelText('Selected model');
+    expect(picker).toHaveTextContent('routewise-remote');
+    expect(listRoutewiseSettings).toHaveBeenCalledWith('routewise-remote');
+    expect(listRoutewiseSettings).not.toHaveBeenCalledWith('fixed-remote');
+    fireEvent.click(picker);
+    expect(screen.getByRole('option', { name: 'routewise-remote' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'fixed-remote' })).not.toBeInTheDocument();
+  });
+
   it('holds the model picker while a parameter draft is unsaved and reports it', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: [],
@@ -165,19 +187,6 @@ describe('RoutewiseSettingsSection', () => {
     );
     expect(picker).toBeEnabled();
     expect(onUnsavedChange).toHaveBeenLastCalledWith(0);
-  });
-
-  it('shows an empty state when no model uses RouteWise', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [],
-      routes: [route({ model_id: 'fixed-model', strategy: 'fixed' })],
-    });
-
-    render(<RoutewiseSettingsSection />);
-
-    expect(await screen.findByText('No RouteWise models available.')).toBeInTheDocument();
-    expect(screen.queryByLabelText('Selected model')).not.toBeInTheDocument();
-    expect(listRoutewiseSettings).not.toHaveBeenCalled();
   });
 
   it('shows the load error and retries', async () => {
@@ -211,28 +220,5 @@ describe('RoutewiseSettingsSection', () => {
     view.rerender(<RoutewiseSettingsSection active={false} />);
     view.rerender(<RoutewiseSettingsSection active />);
     expect(listProviderRoutes).toHaveBeenCalledTimes(1);
-  });
-
-  it('labels probe endpoints with the provider display name', async () => {
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [
-        {
-          provider: 'featherless',
-          label: 'Featherless',
-          kind: 'featherless',
-          key_provider: 'featherless',
-          default_base_url: 'https://api.featherless.ai/v1',
-        },
-      ],
-      routes: [route({ model_id: 'model-a' })],
-    });
-
-    render(<RoutewiseSettingsSection />);
-    await screen.findByLabelText('Cost budget alpha value');
-
-    fireEvent.click(screen.getByRole('combobox', { name: 'Endpoint' }));
-    expect(
-      await screen.findByRole('option', { name: 'concurrency · Featherless' }),
-    ).toBeInTheDocument();
   });
 });

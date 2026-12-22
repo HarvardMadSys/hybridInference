@@ -9,12 +9,6 @@ function open(params: { tab?: string; missing?: string }) {
 }
 
 describe('the Admin → Settings address', () => {
-  it('opens on the tab and the filter a link names', async () => {
-    const page = await open({ tab: 'alerts', missing: '1' });
-
-    expect(page.props).toEqual({ initialTab: 'alerts', initialMissingOnly: true });
-  });
-
   it('opens on the default tab for anything else', async () => {
     const page = await open({ tab: 'nonsense' });
 

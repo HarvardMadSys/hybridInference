@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from serving.accounting import get_accounting_policy
 from serving.audit import AuditTarget
+from serving.exceptions import AccountKeysSuspendedError
 from serving.quota import native_limit
 from serving.schemas_auth import (
     ProjectCreateRequest,
@@ -24,7 +25,6 @@ from serving.schemas_auth import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -44,18 +44,19 @@ router = APIRouter(prefix="/user/projects", tags=["User Dashboard"])
 
 _MAX_PROJECTS = 100
 
-#: The unique indexes on an account's active project names, any case.
-#: ``idx_projects_user_name`` is on the owning account. ``idx_projects_org_name``
-#: is on ``projects.org_id``, which only a release from before
-#: ``0030_legacy_orgs_unused`` fills; PostgreSQL names the older index when a
-#: name is refused by both.
-_NAME_INDEXES = ("idx_projects_user_name", "idx_projects_org_name")
+#: Why a project holding a key an administrator suspended is not archived.
+_SUSPENDED_KEY_HELD = (
+    "This project holds an API key an administrator suspended. It can be archived "
+    "once an administrator resumes or revokes the account's keys."
+)
+
+#: The unique index on an account's active project names, any case.
+_NAME_INDEX = "idx_projects_user_name"
 
 
 def _is_duplicate_name(exc: Exception) -> bool:
     """Whether *exc* is a write refused for reusing an active project's name."""
-    text = str(exc)
-    return any(index in text for index in _NAME_INDEXES)
+    return _NAME_INDEX in str(exc)
 
 
 async def project_response(op_store: Any, row: dict[str, Any]) -> ProjectResponse:
@@ -180,7 +181,6 @@ async def create_project(
     router_exec: Any = Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
-    db_logger=Depends(get_db_logger),
 ) -> ProjectResponse:
     """Create a project owned by the caller."""
     if not op_store:
@@ -235,7 +235,7 @@ async def create_project(
             ) from exc
         raise
     await log_admin_action(
-        db_logger,
+        op_store,
         action="create_project",
         details={"actor": "user", "project_id": project_id, "name": name},
         actor=user_audit_actor(request, current_user),
@@ -266,7 +266,6 @@ async def update_project(
     payload: ProjectUpdateRequest,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
     router_exec: Any = Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -326,7 +325,7 @@ async def update_project(
     if not row:
         raise HTTPException(status_code=404, detail="Project not found")
     await log_admin_action(
-        db_logger,
+        op_store,
         action="update_project",
         details={"project_id": project_id, "fields": sorted(changes)},
         actor=user_audit_actor(request, current_user),
@@ -341,9 +340,12 @@ async def archive_project(
     project_id: str,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, Any]:
-    """Archive a project and revoke its keys."""
+    """Archive a project and revoke its keys.
+
+    409 while the project holds a key an administrator suspended: the
+    suspension is the account's, and revoking the key would lift it.
+    """
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
     existing = await op_store.get_project(current_user["user_id"], project_id)
@@ -353,10 +355,12 @@ async def archive_project(
         raise HTTPException(status_code=409, detail="The Default project cannot be archived.")
     try:
         revoked = await op_store.archive_project(current_user["user_id"], project_id)
+    except AccountKeysSuspendedError as exc:
+        raise HTTPException(status_code=409, detail=_SUSPENDED_KEY_HELD) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail="The project cannot be archived.") from exc
     await log_admin_action(
-        db_logger,
+        op_store,
         action="archive_project",
         details={"project_id": project_id, "keys_revoked": revoked},
         actor=user_audit_actor(request, current_user),

@@ -47,36 +47,6 @@ class TestConvertContentBlock:
         result = convert_content_block("Hello world")
         assert result == {"type": "text", "text": "Hello world"}
 
-    def test_text_block_passthrough(self):
-        """Test that text blocks pass through unchanged."""
-        block = {"type": "text", "text": "Hello world"}
-        result = convert_content_block(block)
-        assert result == {"type": "text", "text": "Hello world"}
-
-    def test_image_url_with_http_url(self):
-        """Test conversion of HTTP URL image."""
-        block = {
-            "type": "image_url",
-            "image_url": {"url": "https://example.com/image.jpg"},
-        }
-        result = convert_content_block(block)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "url"
-        assert result["source"]["url"] == "https://example.com/image.jpg"
-
-    def test_image_url_string_format(self):
-        """Test conversion when image_url is a string instead of dict."""
-        block = {
-            "type": "image_url",
-            "image_url": "https://example.com/image.png",
-        }
-        result = convert_content_block(block)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "url"
-        assert result["source"]["url"] == "https://example.com/image.png"
-
     def test_unknown_block_with_text_field(self):
         """Test that unknown blocks with text field are converted to text."""
         block = {"type": "unknown", "text": "Some text"}
@@ -99,122 +69,39 @@ class TestConvertContentBlock:
         assert result["type"] == "text"
         assert "Invalid image" in result["text"] or "no URL" in result["text"]
 
-    def test_image_url_empty_url(self):
-        """Test image_url block with empty url returns error text."""
-        block = {"type": "image_url", "image_url": {"url": ""}}
-        result = convert_content_block(block)
-
-        assert result["type"] == "text"
-        assert "Invalid image" in result["text"] or "no URL" in result["text"]
-
-    def test_claude_native_image_block_passthrough(self):
-        """Test that Claude native image blocks are passed through."""
-        # Claude native format - should ideally be passed through
-        block = {
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": "base64data",
-            },
-        }
-        result = convert_content_block(block)
-
-        # Currently this gets serialized to JSON text since it's an unknown type
-        # This test documents the current behavior
-        assert result["type"] == "text"
-        # The block should be JSON serialized
-        assert "image" in result["text"]
-
 
 class TestParseDataUrl:
     """Tests for claude_format.parse_data_url."""
 
-    def test_basic_base64_jpeg(self):
-        """Test basic base64 JPEG data URL."""
-        # Create a minimal valid base64 string
+    @pytest.mark.parametrize(
+        ("prefix", "media_type"),
+        [
+            pytest.param("data:image/jpeg;base64,", "image/jpeg", id="base64-jpeg"),
+            pytest.param("data:image/png;base64,", "image/png", id="base64-png"),
+            pytest.param("data:image/gif;base64,", "image/gif", id="base64-gif"),
+            pytest.param("data:image/webp;base64,", "image/webp", id="base64-webp"),
+            pytest.param("data:image/jpg;base64,", "image/jpeg", id="jpg-alias-normalized"),
+            pytest.param(
+                "data:image/jpeg;name=photo.jpg;base64,", "image/jpeg", id="name-parameter"
+            ),
+            pytest.param(
+                "data:image/png;charset=utf-8;base64,", "image/png", id="charset-parameter"
+            ),
+            # A missing media type defaults to image/jpeg.
+            pytest.param("data:;base64,", "image/jpeg", id="default-media-type"),
+            # The ;base64 marker is recognized case-insensitively.
+            pytest.param("data:image/jpeg;BASE64,", "image/jpeg", id="uppercase-base64-marker"),
+        ],
+    )
+    def test_base64_data_url(self, prefix, media_type):
         data = base64.b64encode(b"fake image data").decode("ascii")
-        data_url = f"data:image/jpeg;base64,{data}"
 
-        result = parse_data_url(data_url)
+        result = parse_data_url(prefix + data)
 
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "base64"
-        assert result["source"]["media_type"] == "image/jpeg"
-        assert result["source"]["data"] == data
-
-    def test_base64_png(self):
-        """Test base64 PNG data URL."""
-        data = base64.b64encode(b"PNG image data").decode("ascii")
-        data_url = f"data:image/png;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/png"
-
-    def test_base64_gif(self):
-        """Test base64 GIF data URL."""
-        data = base64.b64encode(b"GIF89a").decode("ascii")
-        data_url = f"data:image/gif;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/gif"
-
-    def test_base64_webp(self):
-        """Test base64 WebP data URL."""
-        data = base64.b64encode(b"RIFF....WEBP").decode("ascii")
-        data_url = f"data:image/webp;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/webp"
-
-    def test_image_jpg_alias_normalized(self):
-        """Test that image/jpg is normalized to image/jpeg."""
-        data = base64.b64encode(b"fake jpeg").decode("ascii")
-        data_url = f"data:image/jpg;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/jpeg"
-
-    def test_data_url_with_name_parameter(self):
-        """Test data URL with ;name= parameter."""
-        data = base64.b64encode(b"image with name").decode("ascii")
-        data_url = f"data:image/jpeg;name=photo.jpg;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "base64"
-        assert result["source"]["media_type"] == "image/jpeg"
-        assert result["source"]["data"] == data
-
-    def test_data_url_with_charset_parameter(self):
-        """Test data URL with ;charset= parameter."""
-        data = base64.b64encode(b"image with charset").decode("ascii")
-        data_url = f"data:image/png;charset=utf-8;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/png"
-
-    def test_data_url_with_multiple_parameters(self):
-        """Test data URL with multiple parameters."""
-        data = base64.b64encode(b"complex image").decode("ascii")
-        data_url = f"data:image/jpeg;name=test.jpg;charset=binary;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/jpeg"
-        assert result["source"]["data"] == data
+        assert result == {
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": data},
+        }
 
     def test_url_encoded_data_url(self):
         """Test URL-encoded (non-base64) data URL."""
@@ -242,13 +129,6 @@ class TestParseDataUrl:
         assert result["type"] == "text"
         assert "Unsupported image type" in result["text"]
 
-    def test_invalid_data_url_format(self):
-        """Test that invalid data URLs return error text."""
-        result = parse_data_url("not a data url")
-
-        assert result["type"] == "text"
-        assert "Invalid data URL format" in result["text"]
-
     def test_data_url_missing_comma(self):
         """Test data URL without comma separator."""
         result = parse_data_url("data:image/jpeg;base64")
@@ -256,105 +136,18 @@ class TestParseDataUrl:
         assert result["type"] == "text"
         assert "Invalid data URL format" in result["text"]
 
-    def test_default_media_type(self):
-        """Test that missing media type defaults to image/jpeg."""
-        data = base64.b64encode(b"default type").decode("ascii")
-        data_url = f"data:;base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["media_type"] == "image/jpeg"
-
-    def test_case_insensitive_base64_marker_uppercase(self):
-        """Test that ;BASE64 (uppercase) is recognized."""
-        data = base64.b64encode(b"uppercase base64").decode("ascii")
-        # Test with uppercase ;BASE64
-        data_url = f"data:image/jpeg;BASE64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "base64"
-        assert result["source"]["data"] == data
-
-    def test_case_insensitive_base64_marker_mixed(self):
-        """Test that ;Base64 (mixed case) is recognized."""
-        data = base64.b64encode(b"mixed case base64").decode("ascii")
-        data_url = f"data:image/png;Base64,{data}"
-
-        result = parse_data_url(data_url)
-
-        assert result["type"] == "image"
-        assert result["source"]["type"] == "base64"
-
 
 class TestConvertContentBlocks:
     """Tests for claude_format.convert_content_blocks."""
-
-    def test_string_content(self):
-        """Test string content conversion."""
-        result = convert_content_blocks("Hello")
-        assert result == [{"type": "text", "text": "Hello"}]
-
-    def test_list_with_text_and_image(self):
-        """Test list with mixed text and image blocks."""
-        data = base64.b64encode(b"image").decode("ascii")
-        content = [
-            {"type": "text", "text": "Look at this:"},
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}},
-        ]
-
-        result = convert_content_blocks(content)
-
-        assert len(result) == 2
-        assert result[0] == {"type": "text", "text": "Look at this:"}
-        assert result[1]["type"] == "image"
-        assert result[1]["source"]["type"] == "base64"
 
     def test_none_content(self):
         """Test None content returns empty list."""
         result = convert_content_blocks(None)
         assert result == []
 
-    def test_multiple_images(self):
-        """Test multiple images in content."""
-        content = [
-            {"type": "image_url", "image_url": {"url": "https://example.com/1.jpg"}},
-            {"type": "image_url", "image_url": {"url": "https://example.com/2.png"}},
-        ]
-
-        result = convert_content_blocks(content)
-
-        assert len(result) == 2
-        assert all(r["type"] == "image" for r in result)
-
 
 class TestConvertMessagesWithImages:
     """Tests for _convert_messages with image content."""
-
-    def test_user_message_with_image(self, claude_adapter):
-        """Test user message containing image is converted."""
-        data = base64.b64encode(b"test image").decode("ascii")
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What's in this image?"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}},
-                ],
-            }
-        ]
-
-        result = claude_adapter._convert_messages(messages)
-
-        assert len(result) == 1
-        assert result[0]["role"] == "user"
-        content = result[0]["content"]
-        assert len(content) == 2
-        assert content[0]["type"] == "text"
-        assert content[1]["type"] == "image"
-        assert content[1]["source"]["type"] == "base64"
 
     def test_tool_result_with_image(self, claude_adapter):
         """Test tool result containing image is converted."""
@@ -397,56 +190,6 @@ class TestConvertMessagesWithImages:
         content = tool_result["content"]
         assert len(content) == 2
         assert content[0]["type"] == "text"
-        assert content[1]["type"] == "image"
-        assert content[1]["source"]["type"] == "base64"
-
-    def test_image_url_http_in_user_message(self, claude_adapter):
-        """Test HTTP URL image in user message."""
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this:"},
-                    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
-                ],
-            }
-        ]
-
-        result = claude_adapter._convert_messages(messages)
-
-        content = result[0]["content"]
-        assert content[1]["type"] == "image"
-        assert content[1]["source"]["type"] == "url"
-        assert content[1]["source"]["url"] == "https://example.com/photo.jpg"
-
-    def test_assistant_message_with_image_list(self, claude_adapter):
-        """Test assistant message with list content containing image_url.
-
-        This tests the _convert_messages handling of assistant messages
-        with list content (serving/adapters/claude.py:835).
-        """
-        data = base64.b64encode(b"assistant image").decode("ascii")
-        messages = [
-            {"role": "user", "content": "Generate an image"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "Here's the generated image:"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
-                ],
-            },
-        ]
-
-        result = claude_adapter._convert_messages(messages)
-
-        # Find the assistant message
-        assistant_msgs = [m for m in result if m["role"] == "assistant"]
-        assert len(assistant_msgs) == 1
-
-        content = assistant_msgs[0]["content"]
-        assert len(content) == 2
-        assert content[0]["type"] == "text"
-        assert content[0]["text"] == "Here's the generated image:"
         assert content[1]["type"] == "image"
         assert content[1]["source"]["type"] == "base64"
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import random
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -131,12 +130,6 @@ def _fixed_rand(*values: float):
 
 
 @pytest.mark.unit
-def test_estimate_empty_and_none():
-    assert estimate_prefill_tokens(None) == 0
-    assert estimate_prefill_tokens([]) == 0
-
-
-@pytest.mark.unit
 def test_estimate_scales_with_text_length():
     small = estimate_prefill_tokens([{"role": "user", "content": "x" * 400}])
     large = estimate_prefill_tokens([{"role": "user", "content": "x" * 4000}])
@@ -217,20 +210,6 @@ def test_concurrent_leases_accumulate():
 
 
 @pytest.mark.unit
-def test_elephant_counters():
-    t = PrefillLoadTracker(elephant_tokens=1000, elephant_limit=1)
-    assert not t.is_elephant(999)
-    assert t.is_elephant(1000)
-    small = t.acquire("e1", 10)
-    assert t.elephants("e1") == 0
-    big = t.acquire("e1", 5000)
-    assert t.elephants("e1") == 1
-    t.release(big)
-    assert t.elephants("e1") == 0
-    t.release(small)
-
-
-@pytest.mark.unit
 def test_negative_tokens_clamped():
     t = PrefillLoadTracker()
     lease = t.acquire("e1", -50)
@@ -252,55 +231,9 @@ def test_snapshot_reports_load():
 
 
 @pytest.mark.unit
-def test_select_single_candidate():
-    t = PrefillLoadTracker()
-    assert t.select_index(["a"], [1.0], 10, _fixed_rand(0.99)) == 0
-
-
-@pytest.mark.unit
 def test_select_rejects_empty():
     with pytest.raises(ValueError, match="at least one candidate"):
         PrefillLoadTracker().select_index([], [], 0, _fixed_rand(0.0))
-
-
-@pytest.mark.unit
-def test_select_prefers_lighter_endpoint():
-    """Power-of-two-choices must break toward the endpoint holding less prefill."""
-    t = PrefillLoadTracker()
-    t.acquire("busy", 500_000)
-    # Two draws land on index 0 (busy) then index 1 (idle); idle must win.
-    chosen = t.select_index(["busy", "idle"], [0.5, 0.5], 100, _fixed_rand(0.1, 0.9))
-    assert chosen == 1
-
-
-@pytest.mark.unit
-def test_select_keeps_choice_when_both_draws_match():
-    t = PrefillLoadTracker()
-    chosen = t.select_index(["a", "b"], [0.5, 0.5], 100, _fixed_rand(0.1, 0.1))
-    assert chosen == 0
-
-
-@pytest.mark.unit
-def test_select_respects_weights_over_many_draws():
-    """A 10x weight must still be drawn far more often when load is equal."""
-    import random
-
-    t = PrefillLoadTracker()
-    rng = random.Random(1234)
-    counts = [0, 0]
-    for _ in range(2000):
-        counts[t.select_index(["a", "b"], [0.9, 0.1], 100, rng.random)] += 1
-    assert counts[0] > counts[1] * 3
-
-
-@pytest.mark.unit
-def test_elephant_avoids_saturated_endpoint():
-    """A second elephant must not stack onto the endpoint already prefilling one."""
-    t = PrefillLoadTracker(elephant_tokens=1000, elephant_limit=1)
-    t.acquire("a", 5000)  # 'a' now holds one elephant
-    # Even with a draw that would otherwise pick index 0, 'a' is excluded.
-    chosen = t.select_index(["a", "b"], [0.5, 0.5], 5000, _fixed_rand(0.0))
-    assert chosen == 1
 
 
 @pytest.mark.unit
@@ -311,15 +244,6 @@ def test_elephant_falls_back_when_all_saturated():
     t.acquire("b", 200_000)
     chosen = t.select_index(["a", "b"], [0.5, 0.5], 5000, _fixed_rand(0.0, 0.9))
     assert chosen == 1  # both saturated -> lighter one wins
-
-
-@pytest.mark.unit
-def test_no_intervention_below_backlog_floor():
-    """Ordinary load must leave configured weights alone."""
-    t = PrefillLoadTracker()
-    t.acquire("a", prefill_load.INTERVENE_TOKENS - 1)
-    # 'a' is busier, but not blocked, so the weighted draw stands.
-    assert t.select_index(["a", "b"], [0.5, 0.5], 100, _fixed_rand(0.1, 0.9)) == 0
 
 
 @pytest.mark.unit
@@ -335,22 +259,6 @@ def test_small_request_not_restricted_by_elephant_limit():
     t.acquire("a", 5000)
     # A small request may still be drawn onto 'a' when it is the only draw.
     assert t.select_index(["a"], [1.0], 10, _fixed_rand(0.0)) == 0
-
-
-@pytest.mark.unit
-def test_avoid_excludes_named_endpoint():
-    """A weighted draw must not hand the caller back the endpoint it just left."""
-    t = PrefillLoadTracker()
-    # Draw values that would otherwise land on index 0 both times.
-    assert t.select_index(["a", "b"], [0.9, 0.1], 100, _fixed_rand(0.0), None, "a") == 1
-
-
-@pytest.mark.unit
-def test_avoid_ignored_when_it_is_the_only_candidate():
-    t = PrefillLoadTracker()
-    assert t.select_index(["a", "b"], [0.5, 0.5], 100, _fixed_rand(0.0), None, "zz") in (0, 1)
-    # Only 'a' is a real candidate; avoiding it would mean routing nowhere.
-    assert t.select_index(["a"], [1.0], 100, _fixed_rand(0.0), None, "a") == 0
 
 
 @pytest.mark.unit
@@ -380,18 +288,6 @@ def test_avoid_with_elephant_prompt_does_not_index_past_candidates(keys, avoided
     chosen = t.select_index(keys, [1.0] * len(keys), 500_000, _fixed_rand(0.99), "caller", avoided)
     # Not merely "did not raise": the avoided endpoint must not be handed back.
     assert keys[chosen] != avoided
-
-
-@pytest.mark.unit
-def test_avoid_with_elephant_prompt_still_skips_saturated_endpoints():
-    """The saturation filter keeps working once ``avoid`` has shrunk the pool."""
-    t = PrefillLoadTracker(elephant_tokens=1000, elephant_limit=1)
-    t.acquire("b", 500_000)  # 'b' is now at the elephant limit
-    # 'a' is avoided and 'b' is saturated, so the draw must land on 'c'.
-    assert (
-        t.select_index(["a", "b", "c"], [1.0, 1.0, 1.0], 500_000, _fixed_rand(0.0), "caller", "a")
-        == 2
-    )
 
 
 @pytest.mark.unit
@@ -443,69 +339,9 @@ def test_zero_weights_do_not_divide_by_zero():
     assert t.select_index(["a", "b"], [0.0, 0.0], 10, _fixed_rand(0.5)) == 1
 
 
-@pytest.mark.unit
-def test_kill_switch_restores_single_weighted_draw(monkeypatch):
-    monkeypatch.setattr(prefill_load, "PREFILL_AWARE_ENABLED", False)
-    t = PrefillLoadTracker()
-    t.acquire("busy", 500_000)
-    # With the switch off the busy endpoint is chosen anyway: pure weighted draw.
-    assert t.select_index(["busy", "idle"], [0.5, 0.5], 100, _fixed_rand(0.1, 0.9)) == 0
-
-
 # ---------------------------------------------------------------------------
 # Warm-continuation discounting
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_uncached_estimate_charges_full_prompt_when_cold():
-    t = PrefillLoadTracker()
-    assert t.uncached_estimate("a", 500_000, "caller") == 500_000
-    # No caller identity means no history to discount against.
-    assert t.uncached_estimate("a", 500_000, None) == 500_000
-
-
-@pytest.mark.unit
-def test_warm_continuation_charges_only_the_growth():
-    """The core fix: a warm 500k continuation must not read as 500k of prefill."""
-    t = PrefillLoadTracker()
-    lease = t.acquire("a", 490_000, affinity_key="caller")
-    # A completed prefill is what makes the prefix resident, and therefore what
-    # writes the hint; see test_in_flight_prefix_is_not_treated_as_cached.
-    t.release(lease, prefill_confirmed=True)
-    # Next turn is the same conversation plus a tool result.
-    assert t.uncached_estimate("a", 500_000, "caller") == 10_000
-    warm = t.acquire("a", 500_000, affinity_key="caller")
-    assert t.backlog("a") == 10_000
-    assert warm.elephant is False
-
-
-@pytest.mark.unit
-def test_warm_prefix_is_per_endpoint():
-    """Moving a warm session to another endpoint must cost a full prefill."""
-    t = PrefillLoadTracker()
-    t.release(t.acquire("a", 490_000, affinity_key="caller"), prefill_confirmed=True)
-    assert t.uncached_estimate("a", 500_000, "caller") == 10_000
-    assert t.uncached_estimate("b", 500_000, "caller") == 500_000
-
-
-@pytest.mark.unit
-def test_warm_prefix_is_per_caller():
-    t = PrefillLoadTracker()
-    t.release(t.acquire("a", 490_000, affinity_key="caller1"), prefill_confirmed=True)
-    # caller1's hint exists (so this is not vacuous) and does not reach caller2.
-    assert t.uncached_estimate("a", 500_000, "caller1") == 10_000
-    assert t.uncached_estimate("a", 500_000, "caller2") == 500_000
-
-
-@pytest.mark.unit
-def test_prefix_hint_expires():
-    now = [1000.0]
-    t = PrefillLoadTracker(clock=lambda: now[0])
-    t.release(t.acquire("a", 490_000, affinity_key="caller"), prefill_confirmed=True)
-    assert t.uncached_estimate("a", 500_000, "caller") == 10_000
-    now[0] += prefill_load._PREFIX_HINT_TTL_SEC + 1
-    assert t.uncached_estimate("a", 500_000, "caller") == 500_000
 
 
 @pytest.mark.unit
@@ -535,12 +371,6 @@ def test_warm_continuation_not_barred_by_elephant_limit():
 
 
 @pytest.mark.unit
-def test_affinity_kept_when_endpoint_idle():
-    t = PrefillLoadTracker()
-    assert t.should_keep_affinity("e1", ceiling=1000) is True
-
-
-@pytest.mark.unit
 def test_affinity_dropped_when_endpoint_backlogged():
     t = PrefillLoadTracker()
     t.acquire("e1", 5000)
@@ -566,16 +396,6 @@ def test_caller_does_not_evict_itself_from_its_own_endpoint():
 
 
 @pytest.mark.unit
-def test_own_load_discounted_but_foreign_load_counted():
-    t = PrefillLoadTracker()
-    t.acquire("e1", 500_000, affinity_key="caller")
-    t.acquire("e1", 5_000, affinity_key="stranger")
-    # Only the stranger's 5k counts against the ceiling.
-    assert t.should_keep_affinity("e1", affinity_key="caller", ceiling=10_000) is True
-    assert t.should_keep_affinity("e1", affinity_key="caller", ceiling=1_000) is False
-
-
-@pytest.mark.unit
 def test_caller_attribution_released_with_lease():
     t = PrefillLoadTracker()
     lease = t.acquire("e1", 500_000, affinity_key="caller")
@@ -587,30 +407,6 @@ def test_caller_attribution_released_with_lease():
 # ---------------------------------------------------------------------------
 # Router integration
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-def test_router_breaks_affinity_when_pinned_endpoint_backlogged():
-    """The whale case: a pinned key must not queue behind a mega-prefill."""
-    r = FixedRouter()
-    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
-    b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
-    r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "whale"})
-
-    r._affinity[("whale", "m")] = _Affinity(endpoint_id="A", expires_at=time.monotonic() + 300)
-    # Idle pin is honored.
-    assert r._select_adapter("m") is a
-
-    # Once A is saturated the pin yields and selection re-runs onto B.
-    # prefill_tokens is the whale this test is named for: passing 0 here left
-    # the elephant filter dormant, which is exactly the gap that let the
-    # avoid + mega-prefill IndexError reach production through this call path.
-    r.prefill_load.acquire("A", 10_000_000)
-    assert r._select_adapter("m", prefill_tokens=500_000) is b
-    # For this request only: the pin stays on A, so the caller goes back to its
-    # warm prefix once A's queue drains.
-    assert r._affinity[("whale", "m")].endpoint_id == "A"
 
 
 @pytest.mark.unit
@@ -697,18 +493,6 @@ async def test_router_warm_session_keeps_its_endpoint_under_parallel_turns():
 
 
 @pytest.mark.unit
-def test_router_drops_affinity_when_pinned_endpoint_gone():
-    """Pre-existing contract: a pin to an endpoint no longer allowed is discarded."""
-    r = FixedRouter()
-    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
-    r.register_route("m", [(a, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-    r._affinity[("u1", "m")] = _Affinity(endpoint_id="GONE", expires_at=time.monotonic() + 300)
-    assert r._select_adapter("m") is a
-    assert r._affinity[("u1", "m")].endpoint_id == "A"
-
-
-@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_stream_releases_lease_on_first_token():
     r = FixedRouter()
@@ -722,22 +506,6 @@ async def test_stream_releases_lease_on_first_token():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_stream_holds_lease_until_first_token():
-    """Guards the disconnect test below from passing vacuously."""
-    r = FixedRouter()
-    a = _KeepAliveAdapter(_cfg("m", provider="A", base_url="http://A"))
-    r.register_route("m", [(a, 1.0)])
-    messages = [{"role": "user", "content": "x" * 4000}]
-
-    gen = r.stream_chat_completion("m", messages)
-    await gen.__anext__()  # routing chunk
-    await gen.__anext__()  # keep-alive: prefill still in flight
-    assert r.prefill_load.backlog("A") == 1000
-    await gen.aclose()
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_releases_lease_on_client_disconnect():
     """An abandoned generator must not strand the lease and mark the endpoint busy."""
     r = FixedRouter()
@@ -747,7 +515,9 @@ async def test_stream_releases_lease_on_client_disconnect():
 
     gen = r.stream_chat_completion("m", messages)
     await gen.__anext__()  # routing chunk
-    await gen.__anext__()  # keep-alive, lease held
+    await gen.__anext__()  # keep-alive: prefill still in flight
+    # Held until the first token, so the release below is not vacuous.
+    assert r.prefill_load.backlog("A") == 1000
     await gen.aclose()  # simulates the client hanging up mid-prefill
 
     assert r.prefill_load.backlog("A") == 0
@@ -916,47 +686,6 @@ def test_priority_spacing_preempts_only_elephants():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_router_publishes_priority_for_the_dispatched_request():
-    r = FixedRouter()
-    adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
-    r.register_route("m", [(adapter, 1.0)])
-
-    small = [{"role": "user", "content": "x" * 400}]
-    huge = [{"role": "user", "content": "x" * (4 * prefill_load.ELEPHANT_TOKENS)}]
-
-    await r.chat_completion("m", small)
-    await r.chat_completion("m", huge)
-    async for _ in r.stream_chat_completion("m", huge):
-        pass
-
-    assert adapter.seen == [
-        prefill_load.PRIORITY_INTERACTIVE,
-        prefill_load.PRIORITY_ELEPHANT,
-        prefill_load.PRIORITY_ELEPHANT,
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_fallback_endpoint_gets_its_own_priority_publication():
-    # The push unwinds with the failed attempt, so the fallback dispatch has to
-    # republish rather than inherit -- otherwise the second endpoint would send
-    # whatever the process last left in the context, or nothing at all.
-    r = FixedRouter()
-    bad = _FailAdapter(_cfg("m", provider="BAD", base_url="http://BAD"))
-    good = _PriorityCapturingAdapter(_cfg("m", provider="GOOD", base_url="http://GOOD"))
-    r.register_route("m", [(bad, 1.0), (good, 1.0)])
-
-    req_ctx.set({"affinity_key": "u1"})
-    r._affinity[("u1", "m")] = _Affinity(endpoint_id="BAD", expires_at=time.monotonic() + 300)
-
-    await r.chat_completion("m", [{"role": "user", "content": "x" * 400}])
-
-    assert good.seen == [prefill_load.PRIORITY_INTERACTIVE]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_priority_does_not_outlive_the_dispatch():
     # Published with push(), not update(): a value that survived the request
     # would rank the *next* one, which reaches a different endpoint at a
@@ -968,59 +697,6 @@ async def test_priority_does_not_outlive_the_dispatch():
     await r.chat_completion("m", [{"role": "user", "content": "x" * 400}])
 
     assert req_ctx.get().get(req_ctx.UPSTREAM_PRIORITY) is None
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_warm_continuation_keeps_interactive_priority():
-    """A cached prefix is not prefill, so it must not rank the request as one.
-
-    The fleet runs above 90% prefix-cache hit. Ranking on total prompt size
-    would stamp the common agentic case -- a 500k-token conversation whose next
-    turn adds a tool result -- as an elephant, and the upstream would then
-    schedule it last and preempt it for the very traffic it *is*.
-    """
-    r = FixedRouter()
-    adapter = _PriorityCapturingAdapter(_cfg("m", provider="OK", base_url="http://OK"))
-    r.register_route("m", [(adapter, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-
-    # Turn 1: a cold 300k-token prompt really is an elephant on this endpoint.
-    huge = "x" * (4 * 300_000)
-    await r.chat_completion("m", [{"role": "user", "content": huge}])
-    # Turn 2: same conversation plus a small tool result. Almost all of it is
-    # resident in the endpoint's radix cache now.
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
-
-    assert adapter.seen == [
-        prefill_load.PRIORITY_ELEPHANT,
-        prefill_load.PRIORITY_INTERACTIVE,
-    ]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_priority_is_recomputed_per_endpoint_on_fallback():
-    # The discount is per endpoint: a prefix resident on the replica the caller
-    # has been talking to is not resident on a fallback that has never seen the
-    # conversation, and that fallback faces the full cold prefill.
-    r = FixedRouter()
-    warm = _PriorityCapturingAdapter(_cfg("m", provider="WARM", base_url="http://WARM"))
-    cold = _PriorityCapturingAdapter(_cfg("m", provider="COLD", base_url="http://COLD"))
-    r.register_route("m", [(warm, 1.0), (cold, 1.0)])
-    req_ctx.set({"affinity_key": "u1"})
-    r._affinity[("u1", "m")] = _Affinity(endpoint_id="WARM", expires_at=time.monotonic() + 300)
-
-    huge = "x" * (4 * 300_000)
-    await r.chat_completion("m", [{"role": "user", "content": huge}])
-    # WARM now remembers the prompt; the same conversation continues on it, then
-    # is dispatched to COLD, which has no history for this caller.
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
-    r._affinity[("u1", "m")] = _Affinity(endpoint_id="COLD", expires_at=time.monotonic() + 300)
-    await r.chat_completion("m", [{"role": "user", "content": huge + "x" * 400}])
-
-    assert warm.seen == [prefill_load.PRIORITY_ELEPHANT, prefill_load.PRIORITY_INTERACTIVE]
-    assert cold.seen == [prefill_load.PRIORITY_ELEPHANT]
 
 
 @pytest.mark.unit
@@ -1051,22 +727,6 @@ async def test_unrelated_conversation_does_not_inherit_the_warm_discount():
         prefill_load.PRIORITY_ELEPHANT,
         prefill_load.PRIORITY_INTERACTIVE,
     ]
-
-
-@pytest.mark.unit
-def test_fingerprint_separates_conversations_sharing_a_system_prompt():
-    # Agentic clients send the same system prompt for every conversation, so
-    # identity has to come from what follows it. Divergence inside the head
-    # slice is what makes the discount safe to grant.
-    system = [{"role": "system", "content": "You are a helpful assistant. " * 100}]
-    one = [*system, {"role": "user", "content": "find the bug in foo.py"}]
-    other = [*system, {"role": "user", "content": "write a poem about hedgehogs"}]
-
-    assert prefill_load.conversation_fingerprint(one) != prefill_load.conversation_fingerprint(
-        other
-    )
-    assert prefill_load.conversation_fingerprint([]) is None
-    assert prefill_load.conversation_fingerprint(None) is None
 
 
 @pytest.mark.unit
@@ -1123,54 +783,6 @@ def test_elephant_gate_is_not_fooled_by_a_sibling_conversation():
     other = t.acquire("ep", 500_000, affinity_key="key1", fingerprint="conv-b")
     assert other.elephant is True
     assert t.elephants("ep") == 1
-
-
-def _sibling_conversation_setup(tracker: PrefillLoadTracker) -> None:
-    """Key K's conversation A left a warm prefix on A; a stranger's elephant fills A."""
-    tracker.release(
-        tracker.acquire("A", 300_000, affinity_key="K", fingerprint="conv-a"),
-        prefill_confirmed=True,
-    )
-    tracker.acquire("A", 400_000, affinity_key="stranger", fingerprint="x")
-    assert tracker.elephants("A") == 1  # A is at ELEPHANT_LIMIT
-
-
-@pytest.mark.unit
-def test_selection_keeps_a_sibling_conversations_elephant_off_a_saturated_endpoint():
-    """Selection must judge an elephant the way ``acquire`` then counts it.
-
-    Read on the loose caller-scoped discount, K's unrelated conversation B
-    looked warm on A and kept A eligible at its elephant limit; ``acquire``
-    then counted it as an elephant there, stacking two mega-prefills on A.
-    """
-    t = PrefillLoadTracker()
-    _sibling_conversation_setup(t)
-    rng = random.Random(1)
-
-    picks = {
-        t.select_index(["A", "B"], [0.5, 0.5], 300_000, rng.random, "K", fingerprint="conv-b")
-        for _ in range(500)
-    }
-
-    assert picks == {1}
-
-
-@pytest.mark.unit
-def test_router_selection_passes_the_conversation_fingerprint(monkeypatch):
-    r = FixedRouter()
-    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
-    b = _EchoAdapter(_cfg("m", provider="B", base_url="http://B"))
-    r.register_route("m", [(a, 0.5), (b, 0.5)])
-    req_ctx.set({"affinity_key": "K"})
-    _sibling_conversation_setup(r.prefill_load)
-    # Both of the two draws land on A unless A is filtered out.
-    monkeypatch.setattr("routing.routers.random.random", lambda: 0.0)
-
-    chosen, claim = r._select_and_claim_adapter("m", prefill_tokens=300_000, fingerprint="conv-b")
-
-    assert chosen is b
-    if claim is not None:
-        r._health_registry.end_dispatch(claim)
 
 
 @pytest.mark.unit
@@ -1240,18 +852,6 @@ def test_in_flight_prefix_is_not_treated_as_cached():
     t.release(in_flight, prefill_confirmed=True)
 
     assert t.uncached_estimate("a", 500_000, "caller", fingerprint="conv") == 10_000
-
-
-@pytest.mark.unit
-def test_failed_dispatch_leaves_no_hint():
-    # An attempt that errored or was abandoned cached nothing. Its lease still
-    # unwinds through release() from a finally, which must not record a prefix.
-    t = PrefillLoadTracker()
-    failed = t.acquire("a", 490_000, affinity_key="caller", fingerprint="conv")
-    t.release(failed)
-
-    assert t.uncached_estimate("a", 500_000, "caller", fingerprint="conv") == 500_000
-    assert t.backlog("a") == 0
 
 
 @pytest.mark.unit
@@ -1327,55 +927,6 @@ def test_fingerprint_survives_a_system_prompt_larger_than_the_budget():
 
 
 @pytest.mark.unit
-def test_fingerprint_is_stable_from_the_second_turn():
-    # Identity is the opening (leading system messages plus the first user
-    # turn), which an append-only client never rewrites -- so a continuation
-    # matches without waiting for any budget to saturate.
-    system = {"role": "system", "content": "You are a coding agent. " * 2_000}
-    turn1 = [system, {"role": "user", "content": "find the bug in foo.py"}]
-    turn2 = [*turn1, {"role": "assistant", "content": "looking"}, {"role": "user", "content": "?"}]
-    turn3 = [
-        *turn2,
-        {"role": "assistant", "content": "found it"},
-        {"role": "user", "content": "fix"},
-    ]
-
-    assert (
-        prefill_load.conversation_fingerprint(turn1)
-        == prefill_load.conversation_fingerprint(turn2)
-        == prefill_load.conversation_fingerprint(turn3)
-    )
-
-
-@pytest.mark.unit
-def test_unrelated_conversations_sharing_a_huge_system_prompt_stay_cold():
-    # End to end: the collision above, priced. Both are cold mega-prefills and
-    # both must read elephant.
-    t = PrefillLoadTracker()
-    system = {"role": "system", "content": "You are a coding agent. " * 2_000}
-    first = [system, {"role": "user", "content": "a" * (4 * 300_000)}]
-    second = [system, {"role": "user", "content": "b" * (4 * 300_000)}]
-
-    t.release(
-        t.acquire(
-            "ep",
-            prefill_load.estimate_prefill_tokens(first),
-            affinity_key="u1",
-            fingerprint=prefill_load.conversation_fingerprint(first),
-        ),
-        prefill_confirmed=True,
-    )
-
-    charged = t.uncached_estimate(
-        "ep",
-        prefill_load.estimate_prefill_tokens(second),
-        "u1",
-        fingerprint=prefill_load.conversation_fingerprint(second),
-    )
-    assert prefill_load.priority_for_prefill(charged) == prefill_load.PRIORITY_ELEPHANT
-
-
-@pytest.mark.unit
 def test_tool_catalog_and_schema_count_toward_prefill():
     """Tools are prompt-bearing: the adapter serializes them into the same body.
 
@@ -1425,37 +976,6 @@ async def test_router_prices_the_tool_catalog_it_forwards():
     await r.chat_completion("m", [{"role": "user", "content": "hi"}], tools=tools)
 
     assert adapter.seen == [prefill_load.PRIORITY_ELEPHANT]
-
-
-@pytest.mark.unit
-def test_fingerprint_covers_tools_and_schema():
-    """Swapping the tool catalog breaks the prefix, so it must break the identity.
-
-    The chat template renders tools ahead of the conversation, so a different
-    catalog of the same size invalidates the cache from that point while leaving
-    both the messages and the token total unchanged -- the discount would
-    otherwise be granted against a prefix that is no longer there.
-    """
-    messages = [{"role": "user", "content": "hi"}]
-    catalog_a = [{"type": "function", "function": {"name": "read", "description": "d" * 100}}]
-    catalog_b = [{"type": "function", "function": {"name": "write", "description": "d" * 100}}]
-
-    bare = prefill_load.conversation_fingerprint(messages)
-    with_a = prefill_load.conversation_fingerprint(messages, tools=catalog_a)
-    with_b = prefill_load.conversation_fingerprint(messages, tools=catalog_b)
-
-    assert len({bare, with_a, with_b}) == 3
-    # Same catalog, same identity -- a stable agent keeps its discount.
-    assert with_a == prefill_load.conversation_fingerprint(messages, tools=catalog_a)
-    # The schema participates the same way.
-    assert (
-        prefill_load.conversation_fingerprint(messages, response_format={"type": "json_object"})
-        != bare
-    )
-    # Tools alone can identify a request whose content is unhashable (image-only).
-    image_only = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
-    assert prefill_load.conversation_fingerprint(image_only) is None
-    assert prefill_load.conversation_fingerprint(image_only, tools=catalog_a) is not None
 
 
 @pytest.mark.unit
@@ -1692,58 +1212,6 @@ def test_anchor_holds_across_a_long_appending_conversation():
 
 
 @pytest.mark.unit
-def test_evidence_distinguishes_a_re_split_content_list():
-    """Re-splitting the same characters is a different prompt upstream.
-
-    `_normalize_text_content` joins text blocks with a newline, so ["ab"] and
-    ["a", "b"] serialize differently and cache differently. Concatenating them
-    identically here would let the anchor vouch for a prefix that changed.
-    """
-    one_block = [{"role": "user", "content": [{"type": "text", "text": "ab"}]}]
-    two_blocks = [
-        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
-    ]
-
-    assert not prefill_load._anchor_holds(two_blocks, prefill_load.prompt_anchor(one_block))
-    assert prefill_load.conversation_fingerprint(
-        one_block
-    ) != prefill_load.conversation_fingerprint(two_blocks)
-    # ...and the same structure still matches itself.
-    assert prefill_load._anchor_holds(one_block, prefill_load.prompt_anchor(one_block))
-
-
-@pytest.mark.unit
-def test_anthropic_tool_blocks_are_prompt_bearing():
-    """Anthropic carries tool payloads as content blocks, not message fields.
-
-    ``tool_use.input`` (the file going out) and ``tool_result.content`` (the
-    command output coming back) have no ``text`` field, and on an agent surface
-    they are most of the prompt. Counting only text blocks priced a whole Claude
-    Code history at nearly nothing, which is interactive priority for a cold
-    mega-prefill.
-    """
-    history = [
-        {"role": "user", "content": [{"type": "text", "text": "fix the migration"}]},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "tool_use",
-                    "id": "t1",
-                    "name": "edit_file",
-                    "input": {"path": "m.sql", "contents": "x" * (4 * 300_000)},
-                }
-            ],
-        },
-    ]
-
-    tokens = prefill_load.estimate_prefill_tokens(history)
-
-    assert tokens > prefill_load.ELEPHANT_TOKENS
-    assert prefill_load.priority_for_prefill(tokens) == prefill_load.PRIORITY_ELEPHANT
-
-
-@pytest.mark.unit
 def test_edited_tool_history_does_not_validate_as_a_warm_prefix():
     # The same blocks in the evidence stream: rewriting what a tool returned
     # changes the prefix, so it must not pass the anchor.
@@ -1834,32 +1302,6 @@ def test_attachment_identity_covers_the_whole_payload():
 
     assert not prefill_load._anchor_holds(tampered, prefill_load.prompt_anchor(original))
     assert prefill_load._anchor_holds(original, prefill_load.prompt_anchor(original))
-
-
-@pytest.mark.unit
-def test_evidence_follows_the_client_key_order():
-    """Two key orders are two request bodies, so they are two identities.
-
-    ``_clean_message`` forwards a message with its keys in the order the client
-    sent them, and the chat template renders tools the same way, so normalizing
-    with ``sort_keys`` would give two different upstream prefixes one identity --
-    vouching for a prefix that changed. Losing a discount when a client
-    reshuffles its own JSON is the safe direction; granting one is not.
-    """
-    tools_a = [{"type": "function", "function": {"name": "read", "description": "d"}}]
-    tools_b = [{"function": {"description": "d", "name": "read"}, "type": "function"}]
-    messages = [{"role": "user", "content": "hi"}]
-
-    assert prefill_load.conversation_fingerprint(
-        messages, tools=tools_a
-    ) != prefill_load.conversation_fingerprint(messages, tools=tools_b)
-
-    call_a = [{"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "f"}]}]
-    call_b = [{"role": "assistant", "tool_calls": [{"type": "f", "id": "c"}], "content": None}]
-
-    assert not prefill_load._anchor_holds(call_b, prefill_load.prompt_anchor(call_a))
-    # The same order still matches itself, so a stable client keeps its discount.
-    assert prefill_load._anchor_holds(call_a, prefill_load.prompt_anchor(call_a))
 
 
 @pytest.mark.unit

@@ -22,7 +22,7 @@ from serving.config.settings import has_role
 from serving.model_access import GRANT_ALLOWED_MODELS_KEY
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     from serving.servers.registry import ModelLoadReport
 
@@ -38,6 +38,12 @@ def record_skipped_models(report: ModelLoadReport) -> None:
         names.add(model_id)
         names.update(aliases)
     _UNAVAILABLE = frozenset(names)
+
+
+def record_skipped_model(model_id: str, aliases: Iterable[str] = ()) -> None:
+    """Add one model skipped after initial route registration (e.g. per-model router failure)."""
+    global _UNAVAILABLE
+    _UNAVAILABLE = _UNAVAILABLE | {model_id, *(str(alias) for alias in aliases if alias)}
 
 
 def reset() -> None:

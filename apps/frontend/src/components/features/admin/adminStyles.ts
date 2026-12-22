@@ -44,6 +44,15 @@ export const TABLE_HEAD_CELL =
   'px-4 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-gray-500';
 export const TABLE_CELL = 'px-4 py-2.5 text-[13px] text-gray-700';
 
+/*
+ * Sentence-case headings, for pages that keep capitals to acronyms (the
+ * Batches pages so far): a heading inside an expanded panel, a step below a
+ * section's title; a label over a group of values; a table's column heading.
+ */
+export const PANEL_HEADING = 'text-[13px] font-semibold text-gray-900';
+export const GROUP_LABEL = 'text-[12px] font-medium text-gray-600';
+export const COLUMN_HEAD_CELL = 'px-4 py-2 text-left text-[12px] font-medium text-gray-500';
+
 /** Primary (dark), secondary (outlined), danger and quiet text buttons. */
 export const BUTTON_PRIMARY =
   'inline-flex items-center gap-1.5 rounded-md border border-gray-900 bg-gray-900 px-3 py-1.5 text-[12px] font-semibold text-white transition hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50';

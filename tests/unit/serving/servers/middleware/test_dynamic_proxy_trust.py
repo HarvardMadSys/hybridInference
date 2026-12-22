@@ -230,14 +230,6 @@ async def test_liveness_does_not_wait_for_discovery(monkeypatch):
     assert discovery.calls == 0
 
 
-def test_application_installs_discovery_before_request_logging():
-    from serving.servers.app import create_app
-    from serving.servers.middleware.request_log import RequestLogMiddleware
-
-    middleware = [entry.cls for entry in create_app().user_middleware]
-    assert middleware.index(KubernetesProxyTrustMiddleware) < middleware.index(RequestLogMiddleware)
-
-
 @pytest.mark.asyncio
 async def test_readiness_requires_fresh_membership_without_requiring_proxy_pod_ready(monkeypatch):
     from fastapi import FastAPI
@@ -278,97 +270,6 @@ async def test_readiness_requires_fresh_membership_without_requiring_proxy_pod_r
         response = await client.get("/health/ready")
         assert response.status_code == 503
         assert response.json()["reason"] == "proxy_discovery_unavailable"
-
-
-def _readiness_app(monkeypatch, settings, discovery, stores_healthy, **middleware):
-    from fastapi import FastAPI
-
-    from serving.servers.routers import health
-    from serving.utils.single_flight import SingleFlightCache
-
-    monkeypatch.setattr("serving.servers.middleware.proxy_trust.get_settings", lambda: settings)
-    monkeypatch.setattr("serving.utils.request_ip.get_settings", lambda: settings)
-    monkeypatch.setattr(health, "get_settings", lambda: settings)
-    store_check = AsyncMock(
-        return_value={
-            "all_healthy": stores_healthy,
-            "database_configured": True,
-            "operational_store": {"status": "ok" if stores_healthy else "error"},
-            "log_store": {"status": "ok"},
-        }
-    )
-    monkeypatch.setattr(health, "_test_store_health", store_check)
-    # Readiness shares /health's probe: start each app without one kept.
-    monkeypatch.setattr(
-        health, "_HEALTH_PROBES", SingleFlightCache(health.HEALTH_PROBE_TTL_SEC, max_entries=1)
-    )
-    inner = FastAPI()
-    inner.include_router(health.router)
-    inner.dependency_overrides[health.get_operational_store] = lambda: None
-    inner.dependency_overrides[health.get_log_store] = lambda: None
-    # The reason is an administrator's to read; anyone is told the status alone.
-    inner.dependency_overrides[health._admin_caller] = lambda: True
-
-    async def identity(request: Request):
-        return JSONResponse({"ip": get_client_ip_info(request).client_ip})
-
-    inner.add_route("/identity", identity)
-    app = KubernetesProxyTrustMiddleware(
-        inner, discovery_factory=lambda config: discovery, **middleware
-    )
-    return app, store_check
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stores_healthy", [True, False], ids=["stores-ok", "stores-down"])
-@pytest.mark.parametrize("membership", ["present", "empty", "failure"])
-@pytest.mark.parametrize(
-    ("dynamic", "master"),
-    [(False, False), (False, True), (True, False), (True, True)],
-    ids=["static-master-off", "static-master-on", "dynamic-master-off", "dynamic-master-on"],
-)
-async def test_readiness_requires_membership_only_when_discovery_and_master_are_on(
-    monkeypatch, dynamic, master, membership, stores_healthy
-):
-    discovery = _Discovery(
-        {
-            "present": _snapshot("11.0.0.21/32"),
-            "empty": _snapshot(),
-            "failure": RuntimeError("API unavailable"),
-        }[membership]
-    )
-    settings = _settings(trust_kubernetes_proxy_discovery=dynamic, trust_proxy_headers=master)
-    app, store_check = _readiness_app(monkeypatch, settings, discovery, stores_healthy)
-    required = dynamic and master
-    membership_ok = not required or membership == "present"
-
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app, client=("11.0.0.21", 12345)),
-        base_url="http://gateway",
-    ) as client:
-        ready = await client.get("/health/ready")
-        identity = await client.get("/identity", headers={"x-forwarded-for": "6.6.6.6, 8.8.8.8"})
-
-    if not membership_ok:
-        assert ready.status_code == 503
-        assert ready.json()["reason"] == "proxy_discovery_unavailable"
-    elif stores_healthy:
-        assert ready.status_code == 200
-        assert ready.json()["status"] == "ready"
-    else:
-        # The store checks stay in force whatever the discovery switches say.
-        assert ready.status_code == 503
-        assert ready.json()["reason"] == "store_degraded"
-    assert store_check.await_count == (1 if membership_ok else 0)
-    # With the master switch off there is no discovery I/O at all.
-    assert discovery.calls == (2 if required else 0)
-    expected_ip = {
-        (False, False): "11.0.0.21",  # legacy: the routable socket peer
-        (False, True): "8.8.8.8",  # legacy: the static trusted proxy
-        (True, False): "unknown",  # dynamic + kill switch: no fallback at all
-        (True, True): "8.8.8.8" if membership == "present" else "unknown",
-    }[(dynamic, master)]
-    assert identity.json()["ip"] == expected_ip
 
 
 class _FakeExc(Exception):

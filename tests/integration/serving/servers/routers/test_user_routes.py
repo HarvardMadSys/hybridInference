@@ -3,6 +3,7 @@
 Run with: make test-db
 """
 
+import asyncio
 import json
 
 import pytest
@@ -57,7 +58,7 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_create_api_key_success(
-        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_db_pools
     ):
         """Test creating API key."""
         response = await auth_app_client.post("/user/api-keys", headers=auth_headers)
@@ -69,7 +70,7 @@ class TestAPIKeyManagement:
         assert len(data["api_key"]) > 20
         assert "key_prefix" in data
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             audit_row = await conn.fetchrow(
                 """
                 SELECT action, details, success, actor_type, actor_id,
@@ -158,10 +159,10 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_a_new_key_takes_the_account_quota_not_the_role_default(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Every key spends one account quota, so a custom one is not reset by adding a key."""
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             # As an admin quota edit writes it: the account's record and its keys.
             await conn.execute(
                 "UPDATE api_keys SET quota_daily_cost_usd = 3.5 WHERE key_prefix = $1",
@@ -174,38 +175,12 @@ class TestAPIKeyManagement:
 
         created = (await auth_app_client.post("/user/api-keys", headers=auth_headers)).json()
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             quota = await conn.fetchval(
                 "SELECT quota_daily_cost_usd FROM api_keys WHERE key_prefix = $1",
                 created["key_prefix"],
             )
         assert float(quota) == 3.5
-
-    @pytest.mark.asyncio
-    async def test_get_api_key_info_success(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers
-    ):
-        """Test getting API key info."""
-        response = await auth_app_client.get("/user/api-keys", headers=auth_headers)
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "key_prefix" in data
-        assert "key_masked" in data
-        assert data["key_prefix"] == test_user_with_key["key_prefix"]
-        assert data["api_key"] is None
-        assert "*" in data["key_masked"]  # Should be masked
-        assert "created_at" in data
-        assert "status" in data
-
-    @pytest.mark.asyncio
-    async def test_get_api_key_info_no_key(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test getting API key info when user has no key."""
-        response = await auth_app_client.get("/user/api-keys", headers=auth_headers)
-
-        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_list_api_keys_no_key(
@@ -219,10 +194,10 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_list_api_keys_success(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Test listing active and revoked API key records."""
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 """
                 UPDATE api_keys
@@ -242,7 +217,7 @@ class TestAPIKeyManagement:
         assert len(data["keys"]) == 2
         assert data["keys"][0]["status"] == "active"
         assert data["keys"][1]["status"] == "revoked"
-        assert data["keys"][1]["api_key"] is None
+        assert "api_key" not in data["keys"][1]
         assert "key_masked" in data["keys"][0]
         assert "*" in data["keys"][0]["key_masked"]
 
@@ -264,7 +239,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert created["api_key"] not in response.text
 
@@ -303,7 +278,7 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "revoked"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is True
         assert "*" in keys[0]["key_masked"]
         revealed = await auth_app_client.post(
@@ -339,13 +314,13 @@ class TestAPIKeyManagement:
         keys = response.json()["keys"]
         assert len(keys) == 1
         assert keys[0]["status"] == "active"
-        assert keys[0]["api_key"] is None
+        assert "api_key" not in keys[0]
         assert keys[0]["revealable"] is False
         assert "*" in keys[0]["key_masked"]
 
     @pytest.mark.asyncio
     async def test_delete_api_key_revokes_active_key(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Test deleting an API key revokes the active key."""
         response = await auth_app_client.delete(
@@ -358,12 +333,23 @@ class TestAPIKeyManagement:
         assert data["key_prefix"] == test_user_with_key["key_prefix"]
         assert data["status"] == "revoked"
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             key_row = await conn.fetchrow(
                 "SELECT status FROM api_keys WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
             )
+            audit_count = await conn.fetchval(
+                """
+                SELECT count(*) FROM admin_audit_log
+                WHERE action = 'revoke_key' AND success
+                  AND target_user_id = $1 AND actor_id = target_user_id
+                  AND details->>'key_prefix' = $2
+                """,
+                test_user_with_key["id"],
+                test_user_with_key["key_prefix"],
+            )
         assert key_row["status"] == "revoked"
+        assert audit_count == 1
 
     @pytest.mark.asyncio
     async def test_delete_api_key_invalidates_auth_cache(
@@ -371,7 +357,7 @@ class TestAPIKeyManagement:
     ):
         """Regression: revoking a key via DELETE must clear the auth cache.
 
-        Before the fix, delete_api_key used db_logger.pool directly, bypassing
+        Before the fix, delete_api_key used db_pools.pool directly, bypassing
         CachedOperationalStore. The 30s auth cache entry remained valid after
         revocation, allowing the key to still pass authentication.
         """
@@ -402,7 +388,7 @@ class TestAPIKeyManagement:
         test_user_with_key,
         auth_headers,
         auth_backend,
-        auth_db_logger,
+        auth_db_pools,
     ):
         """Removing a revoked key must not leave it still naming its owner.
 
@@ -416,7 +402,7 @@ class TestAPIKeyManagement:
         operational_store, _, _, _ = auth_backend
         key_hash = hash_api_key(test_user_with_key["api_key"])
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
@@ -436,6 +422,93 @@ class TestAPIKeyManagement:
         assert await operational_store.get_key_owner_for_audit(key_hash) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "expected_status"), [("revoke_key", "revoked"), ("delete_key", None)]
+    )
+    async def test_key_change_is_visible_before_a_failed_audit(
+        self,
+        auth_app_client,
+        test_user_with_key,
+        auth_headers,
+        auth_backend,
+        monkeypatch,
+        action,
+        expected_status,
+    ):
+        """An audit outage cannot leave old entries in any of the three identity caches."""
+        from serving.servers.auth import hash_api_key
+
+        store, _, pools, _ = auth_backend
+        prefix = test_user_with_key["key_prefix"]
+        key_hash = hash_api_key(test_user_with_key["api_key"])
+        if action == "delete_key":
+            await pools.pool.execute(
+                "UPDATE api_keys SET status = 'revoked' WHERE key_hash = $1", key_hash
+            )
+        else:
+            assert await store.get_auth_context_by_key_hash(key_hash) is not None
+            assert await store.get_auth_context_lightweight(key_hash) is not None
+        owner = await store.get_key_owner_for_audit(key_hash)
+        assert owner["key_status"] == ("active" if action == "revoke_key" else "revoked")
+
+        async def fail_audit(**kwargs):
+            # Check inside the audit call so clearing in an outer finally would fail too.
+            assert kwargs["action"] == action
+            assert await store.get_auth_context_by_key_hash(key_hash) is None
+            assert await store.get_auth_context_lightweight(key_hash) is None
+            owner = await store.get_key_owner_for_audit(key_hash)
+            assert (owner["key_status"] if owner else None) == expected_status
+            raise RuntimeError("audit unavailable")
+
+        monkeypatch.setattr(store, "log_admin_action", fail_audit)
+        with pytest.raises(RuntimeError, match="audit unavailable"):
+            await auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+        assert (
+            await pools.pool.fetchval("SELECT status FROM api_keys WHERE key_hash = $1", key_hash)
+            == expected_status
+        )
+
+    @pytest.mark.asyncio
+    async def test_removing_a_revoked_key_waits_for_a_concurrent_quota_cut(
+        self, auth_app_client, test_user_with_key, auth_headers, auth_db_pools
+    ):
+        """A pending monthly cap must protect the last key when the delete reaches it."""
+        from serving.storage.postgres_operational import _lock_account_keys
+
+        pool = auth_db_pools.pool
+        prefix = test_user_with_key["key_prefix"]
+        await pool.execute("UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1", prefix)
+        # Release the transaction's lock before joining the task that needs it.
+        async with (
+            asyncio.timeout(10),
+            asyncio.TaskGroup() as tasks,
+            pool.acquire() as conn,
+            conn.transaction(),
+        ):
+            await _lock_account_keys(conn, test_user_with_key["id"])
+            removal = tasks.create_task(
+                auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+            )
+            # Change the quota only once PostgreSQL sees the delete waiting for this lock.
+            while not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            ):
+                assert not removal.done(), "delete finished without taking the account lock"
+            await conn.execute(
+                "UPDATE api_keys SET quota_monthly_cost_usd = 5 WHERE key_prefix = $1",
+                prefix,
+            )
+
+        assert removal.result().status_code == 409
+        assert (
+            await pool.fetchval(
+                "SELECT quota_monthly_cost_usd FROM api_keys WHERE key_prefix = $1", prefix
+            )
+            == 5
+        )
+
+    @pytest.mark.asyncio
     async def test_delete_api_key_not_found(
         self, auth_app_client: AsyncClient, test_user, auth_headers
     ):
@@ -446,10 +519,10 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_delete_api_key_removes_revoked_key(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Test deleting an already-revoked API key removes it."""
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
@@ -465,7 +538,7 @@ class TestAPIKeyManagement:
         assert data["key_prefix"] == test_user_with_key["key_prefix"]
         assert data["status"] == "deleted"
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             key_row = await conn.fetchrow(
                 "SELECT status FROM api_keys WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
@@ -474,11 +547,11 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_revoking_every_key_does_not_lift_an_admin_cut(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """A key made after every key was revoked keeps the account's cut and monthly cap."""
         prefix = test_user_with_key["key_prefix"]
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             # As an admin quota edit writes it: the account's record and its keys.
             await conn.execute(
                 "UPDATE api_keys SET quota_daily_cost_usd = 2, quota_monthly_cost_usd = 20 "
@@ -495,7 +568,7 @@ class TestAPIKeyManagement:
 
         created = (await auth_app_client.post("/user/api-keys", headers=auth_headers)).json()
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT quota_daily_cost_usd, quota_monthly_cost_usd FROM api_keys "
                 "WHERE key_prefix = $1",
@@ -508,11 +581,11 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_the_revoked_key_holding_a_cut_is_kept_while_no_key_is_live(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Removing it would let the next key start without the cut."""
         prefix = test_user_with_key["key_prefix"]
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked', quota_daily_cost_usd = 2 "
                 "WHERE key_prefix = $1",
@@ -531,12 +604,14 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_regenerate_api_key_success(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Test regenerating API key."""
         old_key_prefix = test_user_with_key["key_prefix"]
 
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+        response = await auth_app_client.post(
+            f"/user/api-keys/{old_key_prefix}/regenerate", headers=auth_headers
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -546,7 +621,7 @@ class TestAPIKeyManagement:
         assert data["api_key"].startswith("hyi-")  # Changed from new_api_key
         assert data["api_key"] != test_user_with_key["api_key"]  # Changed from new_api_key
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             audit_row = await conn.fetchrow(
                 """
                 SELECT action, details, success
@@ -566,15 +641,6 @@ class TestAPIKeyManagement:
         assert details["old_key_prefix"] == old_key_prefix
         assert details["new_key_prefix"] == data["key_prefix"]
         assert data["api_key"] not in json.dumps(details)
-
-    @pytest.mark.asyncio
-    async def test_regenerate_api_key_no_existing_key(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test regenerating API key when user has no key fails."""
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
-
-        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_regenerating_one_key_leaves_the_others_live(
@@ -607,20 +673,23 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_regenerating_a_key_keeps_the_account_quota(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """A custom quota is the account's; rotating a key must not reset it to the role default."""
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET quota_daily_cost_usd = 7.25 WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
             )
 
         rotated = (
-            await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+            await auth_app_client.post(
+                f"/user/api-keys/{test_user_with_key['key_prefix']}/regenerate",
+                headers=auth_headers,
+            )
         ).json()
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             quota = await conn.fetchval(
                 "SELECT quota_daily_cost_usd FROM api_keys WHERE key_prefix = $1",
                 rotated["key_prefix"],
@@ -628,22 +697,10 @@ class TestAPIKeyManagement:
         assert float(quota) == 7.25
 
     @pytest.mark.asyncio
-    async def test_the_unaddressed_regenerate_refuses_to_guess_between_keys(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers
-    ):
-        await auth_app_client.post("/user/api-keys", headers=auth_headers)
-
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
-
-        assert response.status_code == 409
-        listed = (await auth_app_client.get("/user/api-keys/all", headers=auth_headers)).json()
-        assert sum(key["status"] == "active" for key in listed["keys"]) == 2
-
-    @pytest.mark.asyncio
     async def test_regenerating_a_revoked_or_unknown_key_is_not_found(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
@@ -694,9 +751,9 @@ class TestAPIKeyManagement:
 
     @pytest.mark.asyncio
     async def test_rename_of_a_revoked_or_unknown_key_is_not_found(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1",
                 test_user_with_key["key_prefix"],
@@ -716,7 +773,9 @@ class TestAPIKeyManagement:
         operational_store, _, _, _ = auth_backend
 
         # Regenerate
-        response = await auth_app_client.post("/user/api-keys/regenerate", headers=auth_headers)
+        response = await auth_app_client.post(
+            f"/user/api-keys/{test_user_with_key['key_prefix']}/regenerate", headers=auth_headers
+        )
         assert response.status_code == 200
 
         # Verify via store: the user should still have exactly one active key
@@ -825,7 +884,7 @@ class TestRecentRequests:
 
     @pytest.mark.asyncio
     async def test_recent_requests_filters_by_model(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
         """Test model_id filtering supports case-insensitive partial matching."""
         model_a = f"gpt-4o-mini-{test_user_with_key['id']}"
@@ -833,7 +892,7 @@ class TestRecentRequests:
         request_id_a = f"req-recent-{test_user_with_key['id']}-a"
         request_id_b = f"req-recent-{test_user_with_key['id']}-b"
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO api_logs (
@@ -863,12 +922,12 @@ class TestRecentRequests:
 
     @pytest.mark.asyncio
     async def test_recent_requests_surfaces_minimax_cached_tokens(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_logger
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_app_services
     ):
         """Nested MiniMax cache usage must surface as cache_read_tokens in recent requests."""
         request_id = f"req-recent-minimax-cache-{test_user_with_key['id']}"
 
-        await auth_db_logger.log_request(
+        await auth_app_services.log_store.log_request(
             request_id=request_id,
             model_id="minimax-m2.7",
             provider="minimax",
@@ -892,6 +951,145 @@ class TestRecentRequests:
         matching = [request for request in data["requests"] if request["request_id"] == request_id]
         assert len(matching) == 1
         assert matching[0]["cache_read_tokens"] == 80
+
+    @pytest.mark.asyncio
+    async def test_recent_requests_scrub_a_stored_error_whole(
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
+    ):
+        """A user sees all of a stored error scrubbed, and no host in it.
+
+        The host before ``timed out`` ends 2000 characters into the upstream's
+        message, where the scrubber once stopped reading, and was shown.
+        """
+        lead = "Upstream said: the request failed. "
+        host = "Connection to engine-a"
+        message = (
+            lead + " " * (2000 - len(lead) - len(host)) + host + " timed out (connect timeout=10)"
+        )
+
+        shown = await _shown_error(
+            auth_app_client,
+            auth_headers,
+            auth_db_pools,
+            test_user_with_key["id"],
+            error=f"ClientPayloadError: Response payload is not completed | upstream_body={message}",
+            status_code=504,
+        )
+
+        assert shown == lead + "Connection to timed out (connect timeout=10)"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("before", "after", "shown"),
+        [
+            pytest.param(
+                "Connection to engine-a",
+                " timed out (connect timeout=10) and more",
+                "Upstream said: the request",
+                id="a host before timed out",
+            ),
+            pytest.param(
+                "Connect call failed ('gpu-node-7', 8000",
+                ", 0, 0) and more",
+                "Upstream said: the request failed. Connect",
+                id="a socket address",
+            ),
+            pytest.param(
+                "You exceeded your current quo",
+                "ta, please check your plan.",
+                "Upstream said: the request failed. You",
+                id="a quota phrase",
+            ),
+        ],
+    )
+    async def test_recent_requests_show_none_of_what_a_stored_errors_cut_fell_in(
+        self,
+        auth_app_client: AsyncClient,
+        test_user_with_key,
+        auth_headers,
+        auth_db_pools,
+        before,
+        after,
+        shown,
+    ):
+        """A stored error its writer cut loses the words the cut leaves in doubt.
+
+        ``format_exception_for_db`` keeps the start of a long error and marks
+        where it cut it, wherever the length falls. Read as a whole message, the
+        row showed the host before a ``timed out`` the cut dropped, the host of a
+        socket address it left open and the words of a quota phrase it split, all
+        of which the live answer hides. The row now ends four words before the cut.
+        """
+        import aiohttp
+
+        from serving.utils.errors import TRUNCATED_SUFFIX, format_exception_for_db
+
+        stored = "ClientPayloadError: Response payload is not completed | upstream_body="
+        kept = len(format_exception_for_db(ValueError("x" * 8000))) - len(TRUNCATED_SUFFIX)
+        lead = "Upstream said: the request failed. "
+        answer = aiohttp.ClientPayloadError("Response payload is not completed")
+        answer.error_body = (  # type: ignore[attr-defined]
+            lead + " " * (kept - len(stored) - len(lead) - len(before)) + before + after
+        )
+        error = format_exception_for_db(answer)
+        assert error.endswith(before + TRUNCATED_SUFFIX)
+
+        assert (
+            await _shown_error(
+                auth_app_client,
+                auth_headers,
+                auth_db_pools,
+                test_user_with_key["id"],
+                error=error,
+                status_code=502,
+            )
+            == shown
+        )
+
+    @pytest.mark.asyncio
+    async def test_recent_requests_show_a_deeply_nested_error_as_text(
+        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
+    ):
+        """An upstream body nested deeper than the JSON parser goes is read as text.
+
+        The parser raised ``RecursionError`` for it, and the user's whole request
+        log answered 500. A row is read as stored: the gateway keeps at most 4096
+        characters of an error, which nest too deep for the parser on Python
+        3.11, and a row stored before errors were bounded can be longer.
+        """
+        shown = await _shown_error(
+            auth_app_client,
+            auth_headers,
+            auth_db_pools,
+            test_user_with_key["id"],
+            error="ClientPayloadError: Response payload is not completed | upstream_body="
+            + "[" * 20_000,
+            status_code=502,
+        )
+
+        assert shown == "[" * 499 + "…"
+
+
+async def _shown_error(
+    client: AsyncClient, headers, db_pools, user_id: str, *, error: str, status_code: int
+) -> str | None:
+    """Log a failed request of *user_id* with *error*; return what their request log shows."""
+    request_id = f"req-recent-error-{user_id}"
+    async with db_pools.pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, status_code, error) "
+            "VALUES ($1, 'test-model', 'test-provider', $2, $3, $4)",
+            request_id,
+            user_id,
+            status_code,
+            error,
+        )
+
+    response = await client.get("/user/recent-requests", headers=headers)
+
+    assert response.status_code == 200
+    (row,) = [row for row in response.json()["requests"] if row["request_id"] == request_id]
+    return row["error"]
 
 
 class TestUserProfile:
@@ -931,6 +1129,50 @@ class TestUserProfile:
         )
 
         assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "user_name",
+        [
+            "ev\x00il",
+            "ev\nil",
+            "a\r\nb",
+            "x\x1b[31my",
+            "a\x7fb",
+            "a\u2028b",
+            "a\u202eb",
+            "\x01\x02",
+        ],
+        ids=["nul", "lf", "crlf", "esc", "del", "line separator", "rlo", "only controls"],
+    )
+    async def test_update_profile_username_with_a_control_character(
+        self, auth_app_client: AsyncClient, test_user, auth_headers, user_name
+    ):
+        """A name with a control character is refused, and the stored name stays.
+
+        A NUL used to reach PostgreSQL, which cannot store it: a 500.
+        """
+        response = await auth_app_client.patch(
+            "/user/profile", headers=auth_headers, json={"user_name": user_name}
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["body", "user_name"]
+        me = await auth_app_client.get("/user/me", headers=auth_headers)
+        assert me.json()["user_name"] == test_user["user_name"]
+
+    @pytest.mark.asyncio
+    async def test_update_profile_keeps_the_spaces_and_joiners_of_real_names(
+        self, auth_app_client: AsyncClient, test_user, auth_headers
+    ):
+        """Full-width and no-break spaces and the zero-width joiners are not controls."""
+        for name in ("山田\u3000太郎", "Jean\xa0Dupont", "می\u200cخواهم"):  # noqa: RUF001
+            response = await auth_app_client.patch(
+                "/user/profile", headers=auth_headers, json={"user_name": name}
+            )
+
+            assert response.status_code == 200, response.text
+            assert response.json()["user_name"] == name
 
 
 class TestLLMProberLayout:
@@ -1016,6 +1258,34 @@ class TestLLMProberLayout:
         )
 
         assert response.status_code == 413
+        prefs = await operational_store.get_user_preferences(test_user["id"])
+        assert prefs["llm_prober_layout"] == saved
+
+    @pytest.mark.asyncio
+    async def test_a_layout_the_database_cannot_store_is_a_400(
+        self, auth_app_client: AsyncClient, test_user, auth_headers, auth_backend
+    ):
+        """A NUL in a name is a 400 that says why, and the saved layout stays.
+
+        The layout is stored as jsonb, which refuses the escape a NUL becomes
+        there: the request used to fail with a 500.
+        """
+        operational_store, _, _, _ = auth_backend
+        saved = {"direct_models": ["glm-4.7"], "direct_providers": {}, "e2e_models": []}
+        assert (
+            await auth_app_client.put(
+                "/user/preferences/llm-prober-layout", headers=auth_headers, json=saved
+            )
+        ).status_code == 200
+
+        response = await auth_app_client.put(
+            "/user/preferences/llm-prober-layout",
+            headers=auth_headers,
+            json={"direct_models": ["glm\x00-4.7"], "direct_providers": {}, "e2e_models": []},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "cannot be stored" in response.json()["detail"]
         prefs = await operational_store.get_user_preferences(test_user["id"])
         assert prefs["llm_prober_layout"] == saved
 

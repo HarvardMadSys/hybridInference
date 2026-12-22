@@ -122,7 +122,13 @@ const nextConfig = {
   // Content-Security-Policy, per response, from src/middleware.ts.
   //
   // Not under /pgadmin or /agents: those are other applications' pages, which
-  // set their own. pgAdmin, for one, frames its own panels.
+  // set their own. pgAdmin, for one, frames its own panels. On what their route
+  // handlers relay from an app, they always send `nosniff`, send same-origin
+  // framing unless the app sends `DENY`, with a `frame-ancestors` policy to
+  // match, keep the app's service workers under its prefix, and relay no
+  // header that acts on the whole origin: see
+  // src/lib/utils/proxiedAppResponse.ts. Their own fixed-text replies -- a
+  // 404, a 502, a redirect to sign in -- carry none of these.
   async headers() {
     return [
       {

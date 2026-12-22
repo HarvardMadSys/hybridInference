@@ -2,12 +2,12 @@
 
 Status: in progress. Phase 1 is implemented: `openai_chat_serializer`,
 `request_limits`, `responses_translator` and `structured_output` are in
-`serving/protocols/`, with an alias at each old path. Phases 2 to 5 wait for
-the work section 3 names.
+`serving/protocols/`. The aliases it first left at their old paths were removed
+with the repository's other compatibility code. Phases 2 to 5 wait for the work
+section 3 names.
 
 Purpose: put the modules at the top of `apps/backend/serving/` into packages
-that say what they are, without breaking an import path that code outside this
-repository uses and without colliding with work in progress. A phase moves
+that say what they are, without colliding with work in progress. A phase moves
 files and the references to them. Requests, responses, stored data and settings
 do not change; section 4 lists what does.
 
@@ -26,11 +26,11 @@ A move must not collide with:
   is in progress (`servers/handoff.py`, `servers/concurrency.py`, and the spend
   budget as an open gate in its section 4.5). The
   [shared spend plan](2026-11-14-shared-spend-admission-and-settlement.md) is
-  implemented but not activated; its section 7 is open. Of the organizations
+  implemented but not activated; its section 7 is open. The organizations
   records ([admin console](../specs/2026-11-18-organization-admin-console-design.md),
-  [platform administrator](../specs/2026-11-21-platform-organizations-design.md),
-  [the 0015 organizations](../specs/2026-11-28-drop-legacy-organizations-design.md)),
-  release 2 of the last is not merged.
+  [platform administrator](../specs/2026-11-21-platform-organizations-design.md))
+  are not deleted yet; `0042_drop_legacy_objects` dropped the 0015
+  organizations.
 - **Open pull requests** (11 on 2026-11-29). #1733 changes `exceptions.py` and
   `schemas_admin.py`. #1625 adds a module that imports `accounting_api`,
   `exceptions` and `schemas_auth`, and names `serving/auto_mode.py` in a
@@ -64,13 +64,13 @@ Rules for every phase:
 - A module keeps its file name, minus a part the package already says:
   `spend_ledger.py` becomes `spend/ledger.py`, `schemas_admin.py` becomes
   `api_schemas/admin.py`.
-- A new package never takes the name of a module that keeps an old path. The
+- A new package never takes the name of a module at the top of `serving`. The
   import system finds a package directory before a module file of the same
   name, silently (checked on 3.11, 3.12 and 3.13), so `serving/accounting/`
   would hide `serving/accounting.py`. Hence `spend/`, and `api_schemas/` rather
   than `schemas/`.
 - A new package's `__init__.py` holds a docstring only. Without re-exports, a
-  name has one path besides its alias.
+  name has one path.
 - A test moves with the module it tests, to the mirrored directory. A test
   across layers stays (`test_cache_evidence_three_state_e2e.py`).
 - No module is added at the top of `serving`; the guard in section 6 lists the
@@ -85,8 +85,7 @@ caller.
 
 The name is open for review: `routing/protocols.py` holds `typing.Protocol`
 interfaces (`RouterProtocol`). Phase 2 confirms `protocols`, or renames the
-package and points the phase 1 aliases at the new path, before more modules
-join it.
+package, before more modules join it.
 
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
@@ -161,16 +160,15 @@ becomes `models/effort_capabilities.py`.
 | Phase | Moves | Waits for | Also changes |
 |---|---|---|---|
 | 1 | `protocols/`: `openai_chat_serializer`, `request_limits`, `responses_translator`, `structured_output` | Nothing (below) | `ops/ci/pytest-file-durations.json`, and comments that name the old paths |
-| 2 | `protocols/`: `stream`, `schemas`; `auth/`: `setup_state` | Phase 1 in a published release, so a deployment and the overlay's guards have run with an alias | provider-adapters.md, and the zh_CN entry of its `schemas.py` sentence; `serving.setup_state` in three test modules (section 5) |
+| 2 | `protocols/`: `stream`, `schemas`; `auth/`: `setup_state` | Nothing | provider-adapters.md, and the zh_CN entry of its `schemas.py` sentence; `serving.setup_state` in three test modules (section 5) |
 | 3 | `spend/`: all five | The shared spend plan: its section 7 lands, or its owner agrees and the plan's paths change in the same pull request; #1625 merged or closed | architecture.md, accounting.md and their zh_CN catalogs; four `serving.spend_ledger.*` patch targets |
-| 4 | `accounts/`, `api_schemas/` | The organizations work: release 2 (`0032_drop_legacy_orgs`) merged and the three records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
+| 4 | `accounts/`, `api_schemas/` | The organizations work: its two records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
 | 5 | `models/` | AGENTS.md 6.6 changed in the same pull request, once the cloud agent's maintainers confirm nothing there names the paths; #1625 merged or closed | architecture.md and its zh_CN catalog |
 
 Phases 3 to 5 are independent of each other; each starts when its own condition
 holds. A phase is one pull request per target package. It moves the modules and
-their tests with `git mv`, updates every reference in this repository, leaves an
-alias at each old path, adds the old paths to the guard, and updates this
-plan's status.
+their tests with `git mv`, updates every reference in this repository, adds the
+old paths to the guard, and updates this plan's status.
 
 Phase 1 waits for nothing because nothing else holds these four: no record,
 document or open pull request names them, the overlay and the extension API do
@@ -183,64 +181,25 @@ translated sentence.
 
 ## 4. Old import paths
 
-Each old path stays a module whose only work is to make itself the new one:
+A move leaves nothing at an old path, so an import, a string patch target or a
+pickle that names it fails. Phase 1 first left an alias at each old path
+(`sys.modules[__name__] = <new module>`); those were removed with the
+repository's other compatibility code, and later phases leave none. Code
+outside this repository updates its imports when it takes the release that
+moves a module: the overlay's guards, which import its paths against each
+upstream pin, fail before such a release deploys.
 
-```python
-"""Moved to :mod:`serving.protocols.structured_output`; this old path is an alias of it.
-
-See docs/agents/plans/2026-11-29-serving-module-layout.md.
-"""
-
-import sys
-
-from serving.protocols import structured_output
-
-sys.modules[__name__] = structured_output
-```
-
-The import system returns whatever `sys.modules` holds for the name once the
-module has run, and sets it as the parent's attribute, so both paths reach one
-module object. An alias always names the final path: a module that moves again
-updates its earlier aliases instead of chaining them.
-
-Checked on Python 3.11, 3.12 and 3.13, with either path imported first:
-`import serving.old`, `import serving.old as m`, `from serving import old`,
-`importlib.import_module`, private names, `mock.patch("serving.old.X")`,
-`monkeypatch.setattr` with the string or the module, `importlib.reload`,
-`typing.get_type_hints`, and pickles. A pickle records the new path; one that
-names the old path loads in a fresh process.
-
-A star re-export (`from new import *`) fails the patch check: it is a second
-module object, so a patch through the old path changes the copy and not the code
-that runs, and it has no private names. A meta-path finder in
-`serving/__init__.py` would leave no file at the old path, so git would record
-a plain rename. But it adds an import hook to every process, and
-`module_from_spec` overwrites the module's `__spec__` with the old name's
-(checked on 3.11 to 3.13), which the hook would have to restore. A file of a
-few lines is simpler, and it tells a reader of the old path where the code
-went.
-
-What does differ:
+What else changes:
 
 - `__name__`, `__module__` and `inspect.getmodule` give the new path.
-- A type checker or an IDE sees an alias as an empty module: the alias is made
-  at run time. Nothing in this repository or the overlay type-checks; outside
-  code that does should import the new path.
 - Logger names follow `__name__`, so a moved module logs under its new name.
   The alert engine matches one logger by name
   (`serving.servers.middleware.request_log`); the example's full smoke matches
-  the setup message, not its logger. Phase 1 renames one logger, from
+  the setup message, not its logger. Phase 1 renamed one logger, from
   `serving.structured_output` to `serving.protocols.structured_output`.
   Nothing matches the old name, and its records keep their `event` keys.
-- Once the old path is imported, `sys.modules` lists the module under both
-  names. The two loops over `sys.modules` in view
-  (`test_batch_targets_dispatch.py` and the overlay's `cloudflare_email.py`) act
-  once per module object either way.
-- `serving.<old>` is an attribute of the package only after the old path is
-  imported, and `pkgutil.iter_modules` lists the alias.
-- History: `git log --follow` reaches the old history, even with the alias in
-  the same squashed commit, but `git blame` needs `-C`, and `git show -B -M`
-  shows the move as a rename.
+- History: `git log --follow` reaches the old history, but `git blame` needs
+  `-C`, and `git show -B -M` shows the move as a rename.
 
 ## 5. Patch targets and mocks
 
@@ -250,11 +209,10 @@ names in `caplog` and `getLogger`, `sys.modules` keys, and comments.
 
 - A patch where a name is used (`mock.patch("serving.servers.routers.completions.conform_reply")`)
   is not affected by moving the module the name came from.
-- A string target through an old path still reaches the code while the alias
-  exists, because it is the same module. Once the alias is gone, `mock.patch`
-  and `monkeypatch.setattr` fail when they resolve the target: loudly. So does
-  a name a scan derives from a file's path, such as the callers the
-  registration-gate test lists by dotted name.
+- A string target through an old path fails when `mock.patch` or
+  `monkeypatch.setattr` resolves it: loudly. So does a name a scan derives from
+  a file's path, such as the callers the registration-gate test lists by dotted
+  name.
 - Two kinds of old name fail silently instead: a fake put in `sys.modules`
   under an old key is never imported by code that names the new path, and a
   logger name stops matching. The guard therefore searches for the old names as
@@ -267,35 +225,13 @@ one of `structured_output`; their imports move. Later phases have strings:
 as a logger name twice (`test_setup_state.py`), as a caller in the
 registration-gate scan, and in a sample log line of the example's smoke test.
 
-## 6. A removed old path, and when the aliases go
+## 6. The guard
 
 `tests/unit/serving/test_moved_modules.py` holds the table of old and new paths
 and checks that:
 
-- every old path imports, is the new module itself and passes a patch through
-  to it, so deleting an alias while its row is there fails;
-- an alias holds nothing but the alias, so no code grows back at the old path;
-- nothing tracked names an old path, as an import or as text, except the
-  aliases, this plan and the guard, so the aliases serve only code outside the
-  repository;
+- nothing tracked names an old path, as an import or as text, except this plan
+  and the guard;
 - no module is added at the top of `serving`.
 
-Outside the repository, the overlay's guards import its old paths against each
-upstream pin before it deploys.
-
-An alias may go when all three hold, in a pull request marked breaking whose
-release notes name the paths:
-
-1. nothing in this repository names the old path (the guard holds this from
-   its phase on);
-2. the overlay, on its default branch and at its pinned upstream, names none.
-   Today it imports `serving.schemas_admin`, `serving.agent_access` and
-   `serving.extensions` among the top-level modules, none of which phase 1
-   moves;
-3. the alias has been in a published release for 30 days. Releases are date
-   tags with no compatibility promise, several a day, so the window is set
-   here: a deployment's own extensions upgrade on their own schedule.
-
-Removing an alias deletes its file and its row in the guard together, and
-updates this plan's status. When the last alias of the last phase goes, this
-plan is deleted (AGENTS.md section 8).
+When the last phase lands, this plan is deleted (AGENTS.md section 8).

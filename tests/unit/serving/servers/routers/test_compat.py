@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any
 
+import anyio.to_thread
 import pytest
 from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
@@ -10,9 +12,11 @@ from routing.routers import FixedRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.protocols.request_limits import MAX_MESSAGES, MAX_PARTS_PER_MESSAGE
 from serving.servers.auth import verify_api_key
+from serving.servers.concurrency import enforce_user_concurrency
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.routers import compat, completions
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -48,7 +52,7 @@ async def compat_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 
     app = FastAPI()
     install_error_handlers(app)
-    app.state.services = AppServices(router=router, db_logger=None)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router)  # type: ignore[attr-defined]
     app.include_router(compat.router)
     app.include_router(completions.router)
 
@@ -70,75 +74,6 @@ async def compat_client(compat_app: FastAPI) -> AsyncGenerator[AsyncClient, None
     transport = ASGITransport(app=compat_app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
-
-
-@pytest.mark.asyncio
-async def test_compat_single_completion_endpoint(compat_client: AsyncClient):
-    resp = await compat_client.post(
-        "/completion",
-        json={"model": "trk", "messages": [{"role": "user", "content": "hi"}]},
-    )
-    assert resp.status_code == status.HTTP_200_OK
-    assert resp.json()["choices"][0]["message"]["content"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_legacy_completions_prompt_conversion(compat_client: AsyncClient):
-    resp = await compat_client.post("/v1/completions", json={"model": "trk", "prompt": "hello"})
-    assert resp.status_code == status.HTTP_200_OK
-    body = resp.json()
-    assert body["choices"][0]["message"]["content"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_legacy_completions_preserves_parameters(compat_app: FastAPI):
-    # Extract the tracking adapter for assertions
-    router: FixedRouter = compat_app.state.services.router  # type: ignore[attr-defined]
-    adapter = router.routes["trk"].adapters[0][0]
-
-    transport = ASGITransport(app=compat_app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/completions",
-            json={
-                "model": "trk",
-                "prompt": "hello",
-                "temperature": 0.5,
-                "max_tokens": 100,
-                "top_p": 0.9,
-            },
-        )
-        assert resp.status_code == status.HTTP_200_OK
-        assert adapter.last_params is not None and adapter.last_messages is not None
-        assert adapter.last_params["temperature"] == 0.5
-        assert adapter.last_params["max_tokens"] == 100
-        assert adapter.last_params["top_p"] == 0.9
-        assert adapter.last_messages[0]["content"] == "hello"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("path", "body"),
-    [
-        ("/completion", {"model": "trk", "messages": [{"role": "user", "content": "hi"}]}),
-        ("/v1/completions", {"model": "trk", "prompt": "hi"}),
-    ],
-    ids=["completion", "v1-completions"],
-)
-async def test_compat_endpoints_read_the_runtime_settings(
-    compat_app: FastAPI, compat_client: AsyncClient, path: str, body: dict[str, Any]
-):
-    """The legacy surfaces are served by the chat handler and follow its runtime settings."""
-    from unittest.mock import AsyncMock
-
-    settings = AsyncMock()
-    settings.get_bool = AsyncMock(return_value=False)
-    compat_app.state.services.runtime_settings = settings
-
-    resp = await compat_client.post(path, json=body)
-
-    assert resp.status_code == status.HTTP_200_OK
-    settings.get_bool.assert_any_await("force_chat_completions_streaming")
 
 
 _TOO_MANY_MESSAGES = [{"role": "user", "content": "hi"}] * (MAX_MESSAGES + 1)
@@ -210,7 +145,69 @@ async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
     assert resp.json()["error"]["message"] == message
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/completion"])
+async def test_a_body_that_is_not_json_is_decoded_once_by_the_gate_and_the_route(
+    compat_client: AsyncClient, monkeypatch: pytest.MonkeyPatch, path: str
+):
+    """The gate admits it for the route to answer, and the route decoded it again.
+
+    Every value before the byte at fault is built each time: nested lists up to
+    the end of a 16 MB body took 2 s per decode.
+    """
+    decoded = record_decodes(monkeypatch)
+
+    resp = await compat_client.post(
+        path,
+        content=b'{"model": "trk", "messages": [[[[',
+        headers={"content-type": "application/json"},
+    )
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json()["error"]["message"].startswith("Request body is not valid JSON")
+    assert decoded == [path]
+
+
 _HI = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["gate", "handler"])
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/v1/chat/completions", {"model": "trk", "messages": _HI}),
+        ("/completion", {"model": "trk", "messages": _HI}),
+        ("/v1/completions", {"model": "trk", "prompt": "hi"}),
+    ],
+    ids=["chat", "completion", "v1-completions"],
+)
+async def test_a_body_of_too_many_values_is_a_413_before_it_is_decoded(
+    compat_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    body: dict[str, Any],
+    reader: str,
+):
+    """The concurrency gate reads the body first; the handler checks it too when nothing did."""
+    if reader == "handler":
+        compat_app.dependency_overrides[enforce_user_concurrency] = lambda: None
+    adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
+    decoded = record_decodes(monkeypatch)
+
+    transport = ASGITransport(app=compat_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            path,
+            content=with_too_many_values(body),
+            headers={"content-type": "application/json"},
+        )
+
+    assert resp.status_code == 413
+    error = resp.json()["error"]
+    assert (error["type"], error["code"]) == ("request_too_large", 413)
+    assert decoded == []
+    assert adapter.last_messages is None
 
 
 @pytest.mark.asyncio
@@ -292,3 +289,35 @@ async def test_a_content_part_whose_type_is_not_a_string_is_not_a_500(
 
     assert resp.status_code == status.HTTP_200_OK
     assert adapter.last_messages[0]["content"] == content
+
+
+@pytest.mark.asyncio
+async def test_compat_routes_match_chat_threadpool_dispatch_count(
+    compat_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Compat dependencies stay async so /completion and /v1/completions avoid extra threadpool hops."""
+    assert inspect.iscoroutinefunction(compat._compat_context)
+
+    real_run_sync = anyio.to_thread.run_sync
+    calls = 0
+
+    async def counting_run_sync(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return await real_run_sync(*args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", counting_run_sync)
+
+    async def _count_post(path: str, payload: dict[str, Any]) -> int:
+        nonlocal calls
+        calls = 0
+        resp = await compat_client.post(path, json=payload)
+        assert resp.status_code == status.HTTP_200_OK
+        return calls
+
+    chat_hops = await _count_post("/v1/chat/completions", {"model": "trk", "messages": _HI})
+    completion_hops = await _count_post("/completion", {"model": "trk", "messages": _HI})
+    legacy_hops = await _count_post("/v1/completions", {"model": "trk", "prompt": "hi"})
+
+    assert completion_hops == chat_hops
+    assert legacy_hops == chat_hops

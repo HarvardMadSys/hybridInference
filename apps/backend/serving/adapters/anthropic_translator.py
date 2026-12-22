@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.storage.utils import billable_output_tokens
 from serving.utils.token_utils import (
     extract_cache_tokens,
@@ -309,6 +310,7 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
     tool_calls: list[dict[str, Any]] = []
     tool_results: list[dict[str, Any]] = []
     text_only_buffer: list[str] = []
+    reasoning_parts: list[str] = []
 
     for block in content:
         if isinstance(block, str):
@@ -349,7 +351,16 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
         elif btype == "tool_result":
             tool_results.append(_translate_tool_result(block, carry_images=tool_images))
 
-        # Unknown blocks ignored.
+        elif btype == "thinking" and role == "assistant":
+            # An earlier turn's chain of thought, returned by the client. On an
+            # OpenAI-compatible upstream it is the assistant message's
+            # reasoning, as on /v1/chat/completions (#2137); the signature is
+            # Anthropic's alone and goes nowhere.
+            thought = block.get("thinking")
+            if isinstance(thought, str) and thought:
+                reasoning_parts.append(thought)
+
+        # Unknown blocks ignored, redacted_thinking too: it has no text to send.
 
     out: list[dict[str, Any]] = []
 
@@ -361,9 +372,11 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
     # -> tool(...), which strict upstreams reject.
     out.extend(tool_results)
 
-    # Build the primary translated message (text + image parts + tool_calls).
+    # Build the primary translated message (text + image parts + tool_calls +
+    # reasoning). A thinking-only turn (a reply cut off while thinking) is still
+    # an assistant turn, sent with empty content.
     has_image = any(p.get("type") == "image_url" for p in text_parts)
-    if text_parts or tool_calls:
+    if text_parts or tool_calls or reasoning_parts:
         primary: dict[str, Any] = {"role": role}
         if has_image:
             primary["content"] = text_parts
@@ -374,9 +387,11 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
             # only when there were no text blocks at all: an all-empty buffer
             # keeps content="" (a valid message), never None without tool_calls.
             joined = "\n\n".join(t for t in text_only_buffer if t)
-            primary["content"] = joined if text_only_buffer else None
+            primary["content"] = joined if text_only_buffer else (None if tool_calls else "")
         if tool_calls:
             primary["tool_calls"] = tool_calls
+        if reasoning_parts:
+            primary["reasoning_content"] = "\n\n".join(reasoning_parts)
         out.append(primary)
 
     return out
@@ -622,6 +637,18 @@ _FINISH_REASON_MAP = {
 }
 
 
+def _stop_sequence_hit(matched: Any, stop_sequences: Any) -> str | None:
+    """Return ``matched`` when it is one of the caller's own ``stop_sequences``.
+
+    An engine also stops on strings the caller never sent, such as one from the
+    route's ``extra_body``; to the caller that is an ordinary end of turn. So is
+    a hit on an upstream that does not say what it matched.
+    """
+    if isinstance(matched, str) and isinstance(stop_sequences, list) and matched in stop_sequences:
+        return matched
+    return None
+
+
 def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
     """Parse an OpenAI tool_call ``arguments`` field into an Anthropic input dict.
 
@@ -741,8 +768,14 @@ def anthropic_output_tokens(record: dict[str, int | None]) -> int:
     )
 
 
-def openai_response_to_anthropic(resp: dict[str, Any], *, model: str) -> dict[str, Any]:
-    """Translate an OpenAI ChatCompletion response to Anthropic Messages format."""
+def openai_response_to_anthropic(
+    resp: dict[str, Any], *, model: str, stop_sequences: Any = None
+) -> dict[str, Any]:
+    """Translate an OpenAI ChatCompletion response to Anthropic Messages format.
+
+    ``stop_sequences`` is the request's own field, which tells a stop-sequence
+    hit from an ordinary end of turn (see :func:`_stop_sequence_hit`).
+    """
     choice = (resp.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     content_blocks: list[dict[str, Any]] = []
@@ -788,6 +821,11 @@ def openai_response_to_anthropic(resp: dict[str, Any], *, model: str) -> dict[st
     # truncated at max_tokens must stay max_tokens, not look complete.
     if stop_reason == "end_turn" and any(b.get("type") == "tool_use" for b in content_blocks):
         stop_reason = "tool_use"
+    stop_sequence = None
+    if stop_reason == "end_turn":
+        stop_sequence = _stop_sequence_hit(resp.get(MATCHED_STOP_KEY), stop_sequences)
+        if stop_sequence is not None:
+            stop_reason = "stop_sequence"
 
     raw_id = resp.get("id") or ""
     if raw_id.startswith("msg_"):
@@ -820,7 +858,7 @@ def openai_response_to_anthropic(resp: dict[str, Any], *, model: str) -> dict[st
         "model": model,
         "content": content_blocks,
         "stop_reason": stop_reason,
-        "stop_sequence": None,
+        "stop_sequence": stop_sequence,
         "usage": anthropic_usage,
     }
 
@@ -1009,10 +1047,17 @@ class OpenAIToAnthropicStreamTranslator:
     message_start, where a 0 breaks their context/cost accounting. The estimate
     is corrected to the exact value in the terminal message_delta once the
     upstream reports it.
+
+    ``stop_sequences`` is the request's own field, as in
+    :func:`openai_response_to_anthropic`.
     """
 
-    def __init__(self, *, model: str, input_tokens_estimate: int = 0) -> None:
+    def __init__(
+        self, *, model: str, input_tokens_estimate: int = 0, stop_sequences: Any = None
+    ) -> None:
         self.model = model
+        self._stop_sequences = stop_sequences
+        self._matched_stop: Any = None
         self._message_id = f"msg_{uuid.uuid4().hex[:24]}"
         self._started = False
         self._closed = False
@@ -1105,6 +1150,11 @@ class OpenAIToAnthropicStreamTranslator:
         # its final chunk), so message_start carries 0; the client picks up the
         # real input/cache counts from this terminal message_delta.usage.
         stop_reason = _FINISH_REASON_MAP.get(self._finish_reason or "stop", "end_turn")
+        stop_sequence = None
+        if stop_reason == "end_turn":
+            stop_sequence = _stop_sequence_hit(self._matched_stop, self._stop_sequences)
+            if stop_sequence is not None:
+                stop_reason = "stop_sequence"
         delta_usage: dict[str, int] = {
             "input_tokens": self._usage.get("input_tokens", 0),
             "output_tokens": self._usage["output_tokens"],
@@ -1117,7 +1167,7 @@ class OpenAIToAnthropicStreamTranslator:
             "message_delta",
             {
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
                 "usage": delta_usage,
             },
         )
@@ -1196,6 +1246,9 @@ class OpenAIToAnthropicStreamTranslator:
                 self._usage["cache_read_input_tokens"] = cache_read
             if cache_write is not None:
                 self._usage["cache_creation_input_tokens"] = cache_write
+
+        if MATCHED_STOP_KEY in obj:
+            self._matched_stop = obj[MATCHED_STOP_KEY]
 
         choices = obj.get("choices") or []
         if not choices:
@@ -1558,6 +1611,31 @@ class OpenAIToAnthropicStreamTranslator:
 # ---------------------------------------------------------------------------
 
 
+def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int]) -> None:
+    """Fold usage counters from one parsed Anthropic SSE event object into *usage*."""
+    event_type = obj.get("type", "")
+    if event_type == "message_start":
+        msg = obj.get("message")
+        msg_usage = msg.get("usage") if isinstance(msg, dict) else None
+        if not isinstance(msg_usage, dict):
+            return
+        if "input_tokens" in msg_usage:
+            usage["input_tokens"] = int(msg_usage["input_tokens"])
+        if "cache_creation_input_tokens" in msg_usage:
+            usage["cache_creation_input_tokens"] = int(msg_usage["cache_creation_input_tokens"])
+        if "cache_read_input_tokens" in msg_usage:
+            usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
+    elif event_type == "message_delta":
+        delta_usage = obj.get("usage")
+        if not isinstance(delta_usage, dict):
+            return
+        if "output_tokens" in delta_usage:
+            usage["output_tokens"] = int(delta_usage["output_tokens"])
+        for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if k in delta_usage:
+                usage[k] = int(delta_usage[k])
+
+
 def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
     """Best-effort parse of Anthropic SSE frames to extract usage counters.
 
@@ -1580,24 +1658,8 @@ def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
                 obj = json.loads(payload)
             except json.JSONDecodeError:
                 continue
-            event_type = obj.get("type", "")
-            if event_type == "message_start":
-                msg_usage = (obj.get("message") or {}).get("usage") or {}
-                if "input_tokens" in msg_usage:
-                    usage["input_tokens"] = int(msg_usage["input_tokens"])
-                if "cache_creation_input_tokens" in msg_usage:
-                    usage["cache_creation_input_tokens"] = int(
-                        msg_usage["cache_creation_input_tokens"]
-                    )
-                if "cache_read_input_tokens" in msg_usage:
-                    usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
-            elif event_type == "message_delta":
-                delta_usage = obj.get("usage") or {}
-                if "output_tokens" in delta_usage:
-                    usage["output_tokens"] = int(delta_usage["output_tokens"])
-                for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-                    if k in delta_usage:
-                        usage[k] = int(delta_usage[k])
+            if isinstance(obj, dict):
+                extract_anthropic_usage_from_event(obj, usage)
     except Exception:
         # Best-effort: never disturb the streaming pass-through. Failures
         # here only affect DB-logged usage counts.

@@ -20,7 +20,7 @@ skips the next one rather than queueing it.
 ``OPENINFRA_URL`` is any address that reaches the gateway: the public site, or
 the backend's address on a private network. The token is the gateway's
 ``OPENINFRA_INGEST_TOKEN``. Standard library only, so it runs on the system
-Python of a GPU host. See docs/developer/openinfra.md.
+Python of a GPU host. See docs/operator/openinfra.md.
 """
 
 from __future__ import annotations
@@ -1428,6 +1428,40 @@ _loads_refused_until: dict[str, float] = {}
 #: Seconds a refused /v1/loads is left alone, read from /metrics, before it is asked again.
 LOADS_RETRY_S = 300.0
 _no_api_key_noted: set[str] = set()
+#: The variable in ``reporter.env`` holding a Slack incoming-webhook URL. Set, the
+#: reporter posts there when an engine's /v1/loads starts refusing its key and when
+#: it answers again; unset, those changes are only logged.
+ALERT_WEBHOOK_ENV = "OPENINFRA_ALERT_WEBHOOK_URL"
+
+
+def _post_alert(url: str, text: str) -> None:
+    """Post *text* to the Slack webhook *url*; a failure is logged, never raised or echoed."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": text}).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            response.read()
+    except Exception as exc:  # an alert must never stop the reporter
+        # The exception text can carry the URL, which is a secret: name only its type.
+        print(f"alert not delivered: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+
+def _run_in_background(fn: Any) -> None:
+    threading.Thread(target=fn, daemon=True, name="openinfra-alert").start()
+
+
+def alert(text: str) -> None:
+    """Send *text* to the webhook ``OPENINFRA_ALERT_WEBHOOK_URL`` names, off the flush loop."""
+    url = os.environ.get(ALERT_WEBHOOK_ENV, "").strip()
+    if not url:
+        return
+    _run_in_background(lambda: _post_alert(url, text))
+
+
 #: Each repeating failure's last report and the reports held back since.
 _error_log: dict[str, tuple[float, int]] = {}
 #: Seconds between reports of one failure; main() sets it from --log-interval.
@@ -1450,14 +1484,24 @@ def log_error(key: str, message: str) -> None:
     _error_log[key] = (now, 0)
 
 
+def _without_userinfo(url: str) -> str:
+    """*url* without the ``user:password@`` an engine's address may carry."""
+    parsed = urlparse(url)
+    if "@" not in parsed.netloc:
+        return url
+    return parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl()
+
+
 def note_no_sibling_metrics(target: dict[str, Any], url: str, why: str) -> None:
     """Say once per target that its request rate has to come from the logs."""
     key = target.get("id") or target["url"]
     if key in _no_metrics_noted:
         return
     _no_metrics_noted.add(key)
+    shown = target.get("id") or _without_userinfo(target["url"])
     print(
-        f"sglang {key}: no sglang: metrics at {url} ({why}); request rates fall back to "
+        f"sglang {shown}: no sglang: metrics at {_without_userinfo(url)} ({why}); "
+        "request rates fall back to "
         f"engine logs, read every {REQUEST_FLUSH_S:.0f}s -- start sglang with --enable-metrics",
         file=sys.stderr,
         flush=True,
@@ -1481,8 +1525,9 @@ def engine_api_key(target: dict[str, Any]) -> str | None:
     ident = target.get("id") or target["url"]
     if ident not in _no_api_key_noted:
         _no_api_key_noted.add(ident)
+        shown = target.get("id") or _without_userinfo(target["url"])
         print(
-            f"sglang {ident}: api_key_env names {name}, which is not set; "
+            f"sglang {shown}: api_key_env names {name}, which is not set; "
             "/v1/loads is asked without a key",
             file=sys.stderr,
             flush=True,
@@ -1505,6 +1550,10 @@ def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
     if metrics_url is None:
         return fetch(url), None
     ident = target.get("id") or url
+    # How the log and the Slack alert name the engine: never with the
+    # user:password an address may carry.
+    address = _without_userinfo(url)
+    shown = target.get("id") or address
     if time.monotonic() < _loads_refused_until.get(ident, -math.inf):
         return fetch(metrics_url), None
     key = engine_api_key(target)
@@ -1515,17 +1564,29 @@ def fetch_engine(target: dict[str, Any]) -> tuple[str, str | None]:
             raise
         if ident not in _loads_refused_until:
             print(
-                f"sglang {ident}: {url} answered HTTP {exc.code}; read from {metrics_url} "
+                f"sglang {shown}: {address} answered HTTP {exc.code}; read from "
+                f"{_without_userinfo(metrics_url)} "
                 f"instead, asking again every {LOADS_RETRY_S:.0f}s, without waiting tokens, "
                 "running-batch tokens or max running requests -- set api_key_env in the node "
                 "configuration to a variable holding the engine's --api-key",
                 file=sys.stderr,
                 flush=True,
             )
+            alert(
+                f":warning: OpenInfra reporter on {os.uname().nodename}: engine {shown} "
+                f"answered HTTP {exc.code} on /v1/loads, so its waiting and running-batch "
+                "tokens are missing. The engine key in /etc/openinfra/reporter.env "
+                f"({target.get('api_key_env') or 'no api_key_env set'}) is stale or missing; "
+                "it changes when the host reboots or LOCAL_API_KEY rotates."
+            )
         _loads_refused_until[ident] = time.monotonic() + LOADS_RETRY_S
         return fetch(metrics_url), None
     if _loads_refused_until.pop(ident, None) is not None:
-        print(f"sglang {ident}: {url} answers again", file=sys.stderr, flush=True)
+        print(f"sglang {shown}: {address} answers again", file=sys.stderr, flush=True)
+        alert(
+            f":white_check_mark: OpenInfra reporter on {os.uname().nodename}: engine {shown} "
+            "answers /v1/loads again."
+        )
     return body, metrics_url
 
 
@@ -1736,7 +1797,7 @@ def sglang_targets(args: argparse.Namespace) -> list[dict[str, Any]]:
                     "url": url,
                     "id": f"{args.node_id}:{host}:{urlparse(url).port or i}",
                     "name": f"sglang-{i}",
-                    "endpoint": url.rsplit("/", 1)[0],
+                    "endpoint": "",
                 }
             )
         return out
@@ -2474,13 +2535,18 @@ def _fillable(metrics: dict[str, Any], measured: frozenset[str], key: str, *empt
 def engine_identity(
     args: argparse.Namespace, target: dict[str, Any], sid: str, metrics: dict[str, Any]
 ) -> dict[str, Any]:
-    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs."""
+    """The ``server`` part of an engine's body: which engine it is, where, on which GPUs.
+
+    ``endpoint`` is the address the node configuration gives, or ``None``: never
+    the scrape ``url``, an address on the host's own network that the gateway
+    has no reason to keep.
+    """
     gpu_indexes = target.get("gpu_indexes") or []
     return {
         "id": target.get("id") or sid,
         "node_id": args.node_id,
         "name": target.get("name") or target.get("id"),
-        "endpoint": target.get("endpoint") or target.get("url"),
+        "endpoint": target.get("endpoint") or None,
         "model_name": metrics.get("model_name")
         or target.get("model_name")
         or target.get("name")

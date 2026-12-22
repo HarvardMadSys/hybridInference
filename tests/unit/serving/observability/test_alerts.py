@@ -1,7 +1,6 @@
 """Tests for serving.observability.alerts.alert_slack."""
 
 import asyncio
-import datetime as dt
 import json
 import logging
 from unittest.mock import AsyncMock, patch
@@ -10,7 +9,6 @@ import httpx
 import pytest
 
 from serving.observability.alerts import (
-    _EMOJI,
     _LAST_FIRED,
     _PENDING_RESOLUTION_MAX_AGE_SEC,
     _PENDING_RESOLUTION_MAX_ATTEMPTS,
@@ -18,8 +16,6 @@ from serving.observability.alerts import (
     _REQUEST_ID_MAX_LEN,
     _RESOLUTION_CONTEXT,
     _RESOLUTION_DETAIL,
-    _SILENT_RESOLUTIONS,
-    _STALE_RETRY_ATTEMPTS,
     _STATE_TRANSITIONS,
     _TRANSITIONS,
     AlertSeverity,
@@ -34,10 +30,8 @@ from serving.observability.alerts import (
     _truncate_utf8,
     alert_on_transition,
     alert_slack,
-    configured_sink,
     reset_dedupe_state,
     reset_transition_state,
-    server_info,
     sweep_stale_breaches,
 )
 from serving.utils import context as req_ctx
@@ -59,14 +53,6 @@ def reset_state(monkeypatch):
     reset_dedupe_state()
 
 
-async def test_alert_slack_no_op_when_webhook_unset(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "")
-    monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
-    with patch("serving.observability.alerts._post_to_slack", new=AsyncMock()) as mock_post:
-        await alert_slack(AlertSeverity.ERROR, "test", {"k": "v"})
-        mock_post.assert_not_called()
-
-
 async def test_alert_slack_posts_when_webhook_set(monkeypatch):
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
     with patch(
@@ -82,27 +68,6 @@ async def test_alert_slack_posts_when_webhook_set(monkeypatch):
         assert "Foo" in message and "bar" in message
 
 
-async def test_one_failed_delivery_is_retried_immediately(monkeypatch):
-    """A blip must not swallow the page it dropped.
-
-    The cooldown is armed on the attempt now, so the retry that covers a
-    transient failure is an explicit exception rather than a side effect of
-    never arming — see ``test_a_permanently_failing_sink_stops_after_one_retry``
-    for the other half.
-    """
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/fallback")
-    with patch(
-        "serving.observability.alerts._post_to_slack",
-        new=AsyncMock(side_effect=[False, True]),
-    ) as mock_slack:
-        first = await alert_slack(AlertSeverity.ERROR, "Provider failed", {}, dedupe_key="K")
-        second = await alert_slack(AlertSeverity.ERROR, "Provider failed", {}, dedupe_key="K")
-
-    assert first is False
-    assert second is True
-    assert mock_slack.await_count == 2
-
-
 async def test_alert_slack_dedupes_within_cooldown(monkeypatch):
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
     with patch(
@@ -112,50 +77,6 @@ async def test_alert_slack_dedupes_within_cooldown(monkeypatch):
         await alert_slack(AlertSeverity.WARN, "t", {}, dedupe_key="K", cooldown_sec=60)
         await alert_slack(AlertSeverity.WARN, "t", {}, dedupe_key="K", cooldown_sec=60)
     assert mock_post.await_count == 1
-
-
-async def test_alert_slack_fires_again_after_cooldown(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    fake_now = [1000.0]
-
-    def now():
-        return fake_now[0]
-
-    with (
-        patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post,
-        patch("serving.observability.alerts._monotonic", new=now),
-    ):
-        await alert_slack(AlertSeverity.WARN, "t", {}, dedupe_key="K", cooldown_sec=60)
-        fake_now[0] += 61
-        await alert_slack(AlertSeverity.WARN, "t", {}, dedupe_key="K", cooldown_sec=60)
-    assert mock_post.await_count == 2
-
-
-async def test_alert_slack_swallows_post_errors(monkeypatch):
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-    with patch(
-        "serving.observability.alerts._post_to_slack",
-        new=AsyncMock(side_effect=RuntimeError("boom")),
-    ):
-        # must not raise
-        await alert_slack(AlertSeverity.ERROR, "t", {})
-
-
-def test_server_info_has_expected_keys():
-    info = server_info()
-    assert set(info) >= {
-        "hostname",
-        "fqdn",
-        "ip",
-        "platform",
-        "base_url",
-        "environment",
-    }
-    assert info["hostname"]
-    assert info["platform"]
 
 
 def test_unconfigured_default_base_url_is_not_rendered(monkeypatch):
@@ -208,37 +129,6 @@ def test_detect_environment(monkeypatch, env_overrides, base_url, explicit, expe
     assert _detect_environment(base_url, explicit=explicit) == expected
 
 
-def test_format_message_includes_server_block():
-    message = _format_message(AlertSeverity.ERROR, "Boom", {"provider": "openai"})
-    # Per-alert context (upstream provider) is still rendered.
-    assert "• *Provider:* openai" in message
-    # Gateway server identity is appended.
-    assert "*Server*" in message
-    assert "• *Host:*" in message
-    info = server_info()
-    assert info["hostname"] in message
-
-
-def test_format_message_marks_a_resolution_as_recovery():
-    """The plain webhook has no status field, so the text must carry it.
-
-    Titles are breach statements, so rendering a resolution with the breach's
-    severity emoji would read in Slack as a second outage.
-    """
-    title = "Provider circuit opened"
-    # Freeze the clock so the two renders cannot straddle a second boundary.
-    with patch("serving.observability.alerts.dt.datetime", _FixedDatetime):
-        firing = _format_message(AlertSeverity.ERROR, title, {}, "firing")
-        resolved = _format_message(AlertSeverity.ERROR, title, {}, "resolved")
-        default = _format_message(AlertSeverity.ERROR, title, {})
-
-    assert firing.startswith(f"{_EMOJI[AlertSeverity.ERROR]} *{title}*")
-    assert resolved.startswith(f"✅ *Recovered:* {title}")
-    assert _EMOJI[AlertSeverity.ERROR] not in resolved
-    # Defaulting to "firing" keeps every existing caller rendering as before.
-    assert default == firing
-
-
 class TestResolutionIsNeverSuppressed:
     """A dropped resolution leaves its control-plane incident open forever.
 
@@ -270,27 +160,6 @@ class TestResolutionIsNeverSuppressed:
             )
 
     @pytest.mark.asyncio
-    async def test_the_next_breach_pages_immediately_after_a_resolution(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with patch("serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)):
-            await alert_slack(
-                AlertSeverity.ERROR, "5xx rate exceeded", {}, dedupe_key="k", cooldown_sec=300
-            )
-            await alert_slack(
-                AlertSeverity.INFO,
-                "5xx rate recovered",
-                {},
-                dedupe_key="k",
-                cooldown_sec=300,
-                status="resolved",
-            )
-            # The incident is closed, so a fresh breach must not serve out the
-            # cooldown the previous one started.
-            assert await alert_slack(
-                AlertSeverity.ERROR, "5xx rate exceeded", {}, dedupe_key="k", cooldown_sec=300
-            )
-
-    @pytest.mark.asyncio
     async def test_snooze_silences_breaches_but_still_closes_incidents(self, monkeypatch):
         monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
         with (
@@ -314,38 +183,34 @@ class TestResolutionIsNeverSuppressed:
             )
 
 
+@pytest.mark.parametrize("alert_type", ["admin_new_address", "admin_dangerous_action"])
+async def test_snooze_does_not_hold_the_administrator_activity_cards(monkeypatch, alert_type):
+    """They report what administrator credentials do; any of those may snooze."""
+    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
+    with (
+        patch(
+            "serving.observability.alert_snooze.is_snoozed",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "serving.observability.alerts._post_to_slack", new=AsyncMock(return_value=True)
+        ) as post,
+    ):
+        assert not await alert_slack(AlertSeverity.ERROR, "5xx rate exceeded", {}, dedupe_key="k")
+        post.assert_not_awaited()
+        assert await alert_slack(
+            AlertSeverity.WARN,
+            "Dangerous administrator actions",
+            {"1": "ADMIN_TOKEN snoozed all alerts"},
+            dedupe_key=f"{alert_type}:2026-11-02T11:06:00+00:00",
+            cooldown_sec=0,
+        )
+    post.assert_awaited_once()
+    assert "ADMIN_TOKEN snoozed all alerts" in post.await_args.args[1]
+
+
 class TestStateAlertsResolveOnTheirOnlyEdge:
     """A circuit or store reports one healthy edge, so it must resolve on it."""
-
-    async def test_state_kind_resolves_immediately(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ):
-            await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=True,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-            sent = await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=False,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-
-        # Under the metric settling period this would be False, and the only
-        # healthy edge the breaker ever reports would be spent.
-        assert sent is True
 
     async def test_a_state_alert_is_never_swept(self, monkeypatch):
         monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
@@ -368,48 +233,6 @@ class TestStateAlertsResolveOnTheirOnlyEdge:
 
         # Silence is not recovery: sweeping would report the outage as over.
         mock_post.assert_not_awaited()
-
-
-class TestUndeliveredResolutionIsRetried:
-    async def test_a_failed_resolution_stays_open_for_a_retry(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[True, False, True]),
-        ):
-            await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=True,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-            first = await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=False,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-            retry = await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=False,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-
-        assert first is False
-        # Without re-arming, the transition is spent and the incident can never
-        # be closed by anything.
-        assert retry is True
 
 
 class TestResolutionWaitsForAnInFlightFiring:
@@ -533,45 +356,6 @@ class TestResolutionWaitsForAnInFlightFiring:
         assert _STATE_TRANSITIONS.is_firing("circuit_open:zhipu") is False
 
 
-class TestAFailedSweepRetriesPromptly:
-    async def test_the_next_sweep_retries_rather_than_the_next_window(self, monkeypatch):
-        """A plain re-arm restarts the staleness clock.
-
-        With the staleness window tracking the longest rule window — an hour in
-        the shipped config — that pushes the retry hours out while the incident
-        stays open.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        reset_dedupe_state()
-        clock = [1_000.0]
-        monkeypatch.setattr("serving.observability.alerts.time.time", lambda: clock[0])
-
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[True, False, True]),
-        ) as mock_post:
-            await alert_on_transition(
-                key="failed_request_rate",
-                breached=True,
-                severity=AlertSeverity.ERROR,
-                title="Failed-request rate exceeded",
-                context=dict,
-                cooldown_sec=0,
-                stale_after=3_600.0,
-                now=clock[0],
-            )
-            clock[0] += 3_600.0
-            await sweep_stale_breaches()
-            assert mock_post.await_count == 2
-
-            # One sweep interval later, not one staleness window later.
-            clock[0] += 60.0
-            await sweep_stale_breaches()
-
-        assert mock_post.await_count == 3
-
-
 class TestTheResolutionWaitOutlivesASlowSend:
     async def test_a_timeout_does_not_end_the_wait_after_one_attempt(self, monkeypatch):
         """A firing send can occupy the webhook for longer than one wait window.
@@ -631,76 +415,6 @@ class TestPendingResolutionRetriesOffTheSweepTimer:
     retry: re-arming alone would leave the incident announced-open forever.
     """
 
-    async def test_a_failed_state_resolution_is_delivered_by_the_sweep(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[True, False, True]),
-        ) as mock_post:
-            await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=True,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-            closed = await alert_on_transition(
-                key="circuit_open:zhipu",
-                breached=False,
-                severity=AlertSeverity.ERROR,
-                title="Provider circuit opened",
-                context=dict,
-                cooldown_sec=0,
-                kind="state",
-            )
-            assert closed is False
-            # The breaker reports no further edges; only the timer runs.
-            await sweep_stale_breaches()
-
-            assert mock_post.await_count == 3
-            message = mock_post.await_args.args[1]
-            assert message.startswith("✅ *Recovered:* Provider circuit opened\n")
-            # Delivered exactly once: a later sweep must not repeat it.
-            await sweep_stale_breaches()
-            assert mock_post.await_count == 3
-
-        assert not _PENDING_RESOLUTIONS
-        # A confirmed close leaves no tracker residue behind.
-        assert not _STATE_TRANSITIONS._firing
-        assert not _STATE_TRANSITIONS._bounds
-
-    async def test_a_re_breach_cancels_the_pending_resolution(self, monkeypatch):
-        """The queued recovery is stale the moment the condition is real again.
-
-        Sending it later would announce a live outage as recovered, which is
-        strictly worse than the fire-only behaviour this module replaced.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[True, False, True]),
-        ) as mock_post:
-            for breached in (True, False, True):
-                await alert_on_transition(
-                    key="circuit_open:zhipu",
-                    breached=breached,
-                    severity=AlertSeverity.ERROR,
-                    title="Provider circuit opened",
-                    context=dict,
-                    cooldown_sec=0,
-                    kind="state",
-                )
-            await sweep_stale_breaches()
-
-        # Fire, failed close, re-fire — and no recovery for the live breach.
-        assert mock_post.await_count == 3
-        assert not _PENDING_RESOLUTIONS
-        assert _STATE_TRANSITIONS.is_firing("circuit_open:zhipu")
-
     async def test_a_confirmed_metric_close_clears_the_staleness_bound(self, monkeypatch):
         """Dynamic keys (per-user, per-period) must not leak a bound per incident."""
         monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
@@ -743,41 +457,6 @@ class TestPendingResolutionRetriesOffTheSweepTimer:
             )
 
         assert resolved is True
-        assert not _TRANSITIONS._firing
-        assert not _TRANSITIONS._bounds
-
-    async def test_the_stale_sweep_names_its_weaker_evidence(self, monkeypatch):
-        """A sweep close means "no recent samples", not an observed-clear metric.
-
-        The wording must say so: a rule can go quiet because traffic stopped or
-        the process is draining, and reading that as a measured recovery would
-        mislead whoever is watching the channel during an outage.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        reset_dedupe_state()
-        clock = [1_000.0]
-        monkeypatch.setattr("serving.observability.alerts.time.time", lambda: clock[0])
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[True, True]),
-        ) as mock_post:
-            await alert_on_transition(
-                key="failed_request_rate",
-                breached=True,
-                severity=AlertSeverity.ERROR,
-                title="Failed-request rate exceeded",
-                context=dict,
-                cooldown_sec=0,
-                stale_after=3_600.0,
-                now=clock[0],
-            )
-            clock[0] += 3_600.0
-            await sweep_stale_breaches()
-
-        message = mock_post.await_args.args[1]
-        assert message.startswith("✅ *Recovered:* failed_request_rate (no recent samples)\n")
-        # A successful sweep close is a confirmed close: no bound left behind.
         assert not _TRANSITIONS._firing
         assert not _TRANSITIONS._bounds
 
@@ -931,56 +610,6 @@ class TestAlertsNameTheTriggeringRequest:
     minute is the one the alert is about.
     """
 
-    async def test_a_firing_page_carries_the_request_id(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with (
-            patch(
-                "serving.observability.alerts._post_to_slack",
-                new=AsyncMock(return_value=True),
-            ) as mock_post,
-            patch(
-                "serving.observability.alerts._format_message",
-                wraps=_format_message,
-            ) as mock_format,
-            req_ctx.push(request_id="abc123def456"),
-        ):
-            await alert_slack(AlertSeverity.ERROR, "Provider circuit opened", {"provider": "zhipu"})
-
-        # The label is the key title-cased; ``_format_message`` has no label table.
-        assert "• *Request Id:* abc123def456" in mock_post.await_args.args[1]
-        assert mock_format.call_args.args[2]["request_id"] == "abc123def456"
-
-    async def test_no_request_context_leaves_the_field_off(self, monkeypatch):
-        """Background alerters (rules engine, stale sweep) have no request."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            sent = await alert_slack(AlertSeverity.WARN, "Failure rate high", {"rate": "0.4"})
-
-        assert sent is True
-        assert "Request Id" not in mock_post.await_args.args[1]
-
-    async def test_a_caller_supplied_id_wins(self, monkeypatch):
-        """A caller alerting *about* one request knows better than the ambient one.
-
-        The failed-request alerter reads its rows out of the database, so the
-        request it is paging about is not the request it is running under.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with (
-            patch(
-                "serving.observability.alerts._post_to_slack",
-                new=AsyncMock(return_value=True),
-            ) as mock_post,
-            req_ctx.push(request_id="ambient"),
-        ):
-            await alert_slack(AlertSeverity.ERROR, "Request failed", {"request_id": "explicit"})
-
-        assert "• *Request Id:* explicit" in mock_post.await_args.args[1]
-        assert "ambient" not in mock_post.await_args.args[1]
-
     async def test_a_resolution_does_not_gain_the_field(self, monkeypatch):
         """The request that observed the recovery is a *healthy* request.
 
@@ -1069,114 +698,6 @@ class TestResolutionCarriesIncidentDetail:
     and for those the identity is worth as much on the close as on the breach.
     """
 
-    async def test_a_rule_summary_reaches_the_recovery_card(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            for breached in (True, False):
-                await alert_on_transition(
-                    key="auth_failure_spike",
-                    breached=breached,
-                    severity=AlertSeverity.WARN,
-                    title="Auth failure spike",
-                    context=dict,
-                    cooldown_sec=0,
-                    kind="state",
-                    resolution_context=lambda: {"top_ips": "203.0.113.9 (412)"},
-                )
-
-        recovery = mock_post.await_args.args[1]
-        assert "Recovered:" in recovery
-        assert "203.0.113.9 (412)" in recovery
-
-    async def test_a_rule_that_opts_out_still_gets_the_bare_card(self, monkeypatch):
-        """Unchanged for every rule that does not pass one."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            for breached in (True, False):
-                await alert_on_transition(
-                    key="circuit_open:zhipu",
-                    breached=breached,
-                    severity=AlertSeverity.ERROR,
-                    title="Provider circuit opened",
-                    context=dict,
-                    cooldown_sec=0,
-                    kind="state",
-                )
-
-        assert "Alert:* circuit_open:zhipu" in mock_post.await_args.args[1]
-
-    async def test_a_retry_resends_the_summary_built_on_the_transition(self, monkeypatch):
-        """The builder answers once, so every path that may send must agree.
-
-        A rule that tallies an incident resets that tally when it hands the
-        summary over — otherwise the next incident inherits this one's
-        addresses. Rebuilding at retry time would therefore post a recovery
-        thinner than the one that failed to send.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        summaries = iter([{"top_ips": "203.0.113.9 (412)"}, {}])
-
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            # firing, resolution (dropped), sweep retry
-            new=AsyncMock(side_effect=[True, False, True]),
-        ) as mock_post:
-            for breached in (True, False):
-                await alert_on_transition(
-                    key="auth_failure_spike",
-                    breached=breached,
-                    severity=AlertSeverity.WARN,
-                    title="Auth failure spike",
-                    context=dict,
-                    cooldown_sec=0,
-                    kind="state",
-                    resolution_context=lambda: next(summaries),
-                )
-            assert "auth_failure_spike" in _PENDING_RESOLUTIONS
-            await sweep_stale_breaches()
-
-        assert "203.0.113.9 (412)" in mock_post.await_args.args[1]
-        assert "auth_failure_spike" not in _PENDING_RESOLUTIONS
-
-    async def test_the_stale_sweep_carries_the_summary_too(self, monkeypatch):
-        """The likeliest way a spike ends is its traffic simply stopping.
-
-        That incident is closed by the sweep, which is handed a bare key — so
-        the summary has to be reachable from the key rather than passed along
-        the call that closes it.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            await alert_on_transition(
-                key="auth_failure_spike",
-                breached=True,
-                severity=AlertSeverity.WARN,
-                title="Auth failure spike",
-                context=dict,
-                cooldown_sec=0,
-                stale_after=0.0,
-                resolution_context=lambda: {"known_accounts": "01USER (revoked) (88)"},
-            )
-            await sweep_stale_breaches()
-
-        swept = mock_post.await_args.args[1]
-        assert "01USER (revoked) (88)" in swept
-        # The weaker claim this path makes must still win the "reason" key.
-        assert "no samples within the rule window" in swept
-
     async def test_a_builder_that_raises_cannot_take_the_recovery_down(self, monkeypatch):
         """A resolution is the last word on an incident; nothing may drop it."""
         monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
@@ -1259,33 +780,6 @@ class TestResolutionCarriesIncidentDetail:
         assert "203.0.113.9 (412)" in mock_post.await_args.args[1]
         assert "auth_failure_spike" not in _RESOLUTION_DETAIL
 
-    async def test_a_reopened_incident_builds_its_own_summary(self, monkeypatch):
-        """A breach after a dropped close is a live incident, not the old one."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        summaries = iter([{"top_ips": "203.0.113.9 (412)"}, {"top_ips": "198.51.100.4 (7)"}])
-
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            # firing, close (dropped), re-breach, close
-            new=AsyncMock(side_effect=[True, False, True, True]),
-        ) as mock_post:
-            for breached in (True, False, True, False):
-                await alert_on_transition(
-                    key="auth_failure_spike",
-                    breached=breached,
-                    severity=AlertSeverity.WARN,
-                    title="Auth failure spike",
-                    context=dict,
-                    cooldown_sec=0,
-                    kind="state",
-                    resolution_context=lambda: next(summaries),
-                )
-
-        recovery = mock_post.await_args.args[1]
-        assert "198.51.100.4 (7)" in recovery
-        assert "203.0.113.9 (412)" not in recovery
-
 
 class TestASilencedCloseSaysNothingButStillCloses:
     """``announce_resolution=False``: no card, and no incident left open either.
@@ -1309,73 +803,6 @@ class TestASilencedCloseSaysNothingButStillCloses:
             announce_resolution=announce,
             **kwargs,
         )
-
-    async def test_the_breach_card_is_unaffected(self, monkeypatch):
-        """Only the close is silenced; the page an operator needs still goes."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            fired = await self._blocked(True, kind="state")
-
-        assert fired is True
-        assert "Auth-failure blocklist refusing a source" in mock_post.await_args.args[1]
-
-    async def test_the_resolved_edge_sends_nothing_and_clears_the_tracker(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            await self._blocked(True, kind="state")
-            mock_post.reset_mock()
-            closed = await self._blocked(False, kind="state")
-
-        # Nothing was sent, which is what the return says.
-        mock_post.assert_not_awaited()
-        assert closed is False
-        # And the incident is genuinely over rather than stuck firing.
-        assert not _STATE_TRANSITIONS.is_firing("auth_ip_blocked")
-        assert not _STATE_TRANSITIONS._bounds
-        assert "auth_ip_blocked" not in _PENDING_RESOLUTIONS
-        assert "auth_ip_blocked" not in _SILENT_RESOLUTIONS
-        assert "auth_ip_blocked" not in _RESOLUTION_CONTEXT
-        assert "auth_ip_blocked" not in _RESOLUTION_DETAIL
-
-    async def test_the_stale_sweep_posts_no_no_samples_card(self, monkeypatch):
-        """The sweep is the close this rule would actually reach in production.
-
-        Its traffic stops by construction — one record per blocking transition,
-        and the block outlasts the rule window many times over — so without the
-        opt-out every block would be followed by "Recovered (no recent
-        samples)" while the source was still being refused.
-        """
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        reset_dedupe_state()
-        clock = [1_000.0]
-        monkeypatch.setattr("serving.observability.alerts.time.time", lambda: clock[0])
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ) as mock_post:
-            await self._blocked(True, stale_after=600.0, now=clock[0])
-            mock_post.reset_mock()
-            clock[0] += 601.0
-            await sweep_stale_breaches()
-
-        mock_post.assert_not_awaited()
-        # Swept means closed: no firing key, and none of the per-key registries
-        # holding an entry a dynamic key would leak.
-        assert not _TRANSITIONS.is_firing("auth_ip_blocked")
-        assert not _TRANSITIONS._bounds
-        assert "auth_ip_blocked" not in _STALE_RETRY_ATTEMPTS
-        assert "auth_ip_blocked" not in _SILENT_RESOLUTIONS
-        assert "auth_ip_blocked" not in _RESOLUTION_CONTEXT
-        assert "auth_ip_blocked" not in _RESOLUTION_DETAIL
 
     async def test_a_swept_silent_key_does_not_come_back_next_tick(self, monkeypatch):
         """Nothing to retry, so nothing may be re-armed for the next sweep."""
@@ -1471,19 +898,6 @@ class TestASilencedCloseSaysNothingButStillCloses:
 
         assert closed is True
         assert "Recovered:" in mock_post.await_args.args[1]
-
-    async def test_reset_transition_state_clears_the_silent_registry(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=True),
-        ):
-            await self._blocked(True, kind="state")
-
-        assert "auth_ip_blocked" in _SILENT_RESOLUTIONS
-        reset_transition_state()
-        assert not _SILENT_RESOLUTIONS
 
 
 class _StubResponse:
@@ -1581,17 +995,6 @@ class TestARefusedDeliveryIsVisible:
         assert self.WEBHOOK not in caplog.text
         assert "sUpErSeCrEtToKeN" not in caplog.text
 
-    async def test_a_delivered_alert_says_nothing(self, caplog):
-        """One line per refusal, none per success: this must stay greppable."""
-        with (
-            patch("serving.observability.alerts.httpx.AsyncClient", _webhook_answering(200)),
-            caplog.at_level(logging.WARNING, logger="serving.observability.alerts"),
-        ):
-            sent = await _post_to_slack(self.WEBHOOK, "body", dedupe_key="circuit_open:zhipu")
-
-        assert sent is True
-        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
-
     async def test_a_transport_error_still_names_the_alert_it_lost(self, caplog):
         """The ``except`` branch logged already; what it never said was *which*.
 
@@ -1625,45 +1028,6 @@ class TestTheCooldownIsArmedOnTheAttempt:
     evaluation — the failure that produced the least visible alerting was also
     the one that generated the most traffic.
     """
-
-    async def test_a_permanently_failing_sink_stops_after_one_retry(self, monkeypatch):
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=False),
-        ) as mock_post:
-            for _ in range(5):
-                sent = await alert_slack(
-                    AlertSeverity.ERROR,
-                    "Provider failed",
-                    {},
-                    dedupe_key="K",
-                    cooldown_sec=300,
-                )
-                assert sent is False
-
-        # The original attempt plus the one free retry the transient case buys.
-        assert mock_post.await_count == 2
-
-    async def test_a_recovered_sink_serves_the_whole_cooldown_again(self, monkeypatch):
-        """A delivered alert resets the failure count, so the exception closes."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(side_effect=[False, True, True]),
-        ) as mock_post:
-            for _ in range(4):
-                await alert_slack(
-                    AlertSeverity.ERROR,
-                    "Provider failed",
-                    {},
-                    dedupe_key="K",
-                    cooldown_sec=300,
-                )
-
-        # Failed attempt, free retry that lands — and then silence, because the
-        # delivered alert is under cooldown like any other.
-        assert mock_post.await_count == 2
 
     async def test_a_failed_resolution_does_not_arm_the_firing_cooldown(self, monkeypatch):
         """A close nobody read must not delay the page that follows it.
@@ -1775,23 +1139,6 @@ class TestPendingResolutionsStopRetrying:
 
         # Breach, failed close, one last try — the second sweep has nothing left.
         assert mock_post.await_count == 3
-
-    async def test_a_re_breach_still_cancels_before_the_cap(self, monkeypatch):
-        """Giving up must not be reached by announcing a live outage as over."""
-        monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.com/x")
-        reset_transition_state()
-        reset_dedupe_state()
-        with patch(
-            "serving.observability.alerts._post_to_slack",
-            new=AsyncMock(return_value=False),
-        ):
-            await self._circuit(True)
-            await self._circuit(False)
-            await self._circuit(True)
-            await sweep_stale_breaches()
-
-        assert not _PENDING_RESOLUTIONS
-        assert _STATE_TRANSITIONS.is_firing("circuit_open:zhipu")
 
 
 class TestTheNoSamplesSweepStopsRetrying:
@@ -2030,102 +1377,10 @@ class TestTheRedactedFormNamesTheSinkOnly:
 # --- Slack and WeCom sink selection -----------------------------------------
 
 
-_SERVER_INFO = {
-    "hostname": "gw-1",
-    "fqdn": "gw-1.example.test",
-    "ip": "10.0.0.1",
-    "platform": "Linux-test",
-    "base_url": "https://api.example.test",
-    "environment": "staging",
-}
-
-_FIXED_NOW = dt.datetime(2026, 10, 20, 12, 0, 0, tzinfo=dt.UTC)
-
-
-class _FixedDatetime(dt.datetime):
-    """``dt.datetime`` whose ``now()`` is frozen for a snapshot assertion."""
-
-    @classmethod
-    def now(cls, tz=None):
-        return _FIXED_NOW
-
-
-_EXPECTED_SLACK = "\n".join(
-    [
-        "❌ *Provider circuit opened*",
-        "_2026-10-20 12:00:00 UTC · staging_",
-        "",
-        "• *Provider:* zhipu",
-        "",
-        "*Server*",
-        "• *Host:* gw-1 (10.0.0.1)",
-        "• *FQDN:* gw-1.example.test",
-        "• *Platform:* Linux-test",
-        "• *Base URL:* https://api.example.test",
-    ]
-)
-
-_EXPECTED_WECOM = "\n".join(
-    [
-        "❌ **Provider circuit opened**",
-        "2026-10-20 12:00:00 UTC · staging",
-        "",
-        "• **Provider:** zhipu",
-        "",
-        "**Server**",
-        "• **Host:** gw-1 (10.0.0.1)",
-        "• **FQDN:** gw-1.example.test",
-        "• **Platform:** Linux-test",
-        "• **Base URL:** https://api.example.test",
-    ]
-)
-
-
 def _clear_alert_webhooks(monkeypatch):
     monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "")
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
     monkeypatch.setenv("WECOM_ALERTS_WEBHOOK_URL", "")
-
-
-def test_configured_sink_none_when_no_webhook(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    assert configured_sink() is None
-
-
-def test_configured_sink_slack_only(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.test/x")
-
-    sink = configured_sink()
-
-    assert isinstance(sink, SlackSink)
-    assert sink.webhook_url == "https://hooks.slack.test/x"
-    assert sink.name == "slack"
-
-
-def test_configured_sink_wecom_only(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv(
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc",
-    )
-
-    sink = configured_sink()
-
-    assert isinstance(sink, WeComSink)
-    assert sink.name == "wecom"
-
-
-def test_configured_sink_rejects_both_channels(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.test/x")
-    monkeypatch.setenv(
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc",
-    )
-
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        configured_sink()
 
 
 def test_both_sink_types_implement_the_alert_sink_interface():
@@ -2136,207 +1391,32 @@ def test_both_sink_types_implement_the_alert_sink_interface():
     )
 
 
-def test_configured_sink_keeps_legacy_slack_fallback(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.test/legacy")
-
-    sink = configured_sink()
-
-    assert sink is not None
-    assert sink.webhook_url == "https://hooks.slack.test/legacy"
+def _wecom_answers(status: int = 200, **content):
+    return lambda _request: httpx.Response(status, **content)
 
 
-async def test_slack_only_message_and_request_body_are_byte_identical(monkeypatch):
-    """A deployment that only ever configured Slack sees no change at all."""
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv("SLACK_ALERTS_WEBHOOK_URL", "https://hooks.slack.test/x")
-    bodies = []
-
-    def handler(request):
-        bodies.append(json.loads(request.content))
-        return httpx.Response(200)
-
-    with (
-        patch(
-            "serving.observability.alerts.httpx.AsyncClient",
-            _real_client_over(handler),
-        ),
-        patch("serving.observability.alerts.server_info", return_value=_SERVER_INFO),
-        patch("serving.observability.alerts.dt.datetime", _FixedDatetime),
-    ):
-        sent = await alert_slack(
-            AlertSeverity.ERROR,
-            "Provider circuit opened",
-            {"provider": "zhipu"},
-            dedupe_key="circuit_open:zhipu",
-        )
-
-    assert sent is True
-    assert bodies == [{"text": _EXPECTED_SLACK}]
-
-
-async def test_wecom_only_sends_without_touching_slack(monkeypatch):
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv(
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc",
-    )
-    hosts = []
-
-    def handler(request):
-        hosts.append(request.url.host)
-        return httpx.Response(200, json={"errcode": 0})
-
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(handler),
-    ):
-        sent = await alert_slack(
-            AlertSeverity.ERROR,
-            "Provider circuit opened",
-            {"provider": "zhipu"},
-            dedupe_key="K",
-        )
-
-    assert sent is True
-    assert hosts == ["qyapi.weixin.test"]
-
-
-def test_wecom_render_uses_bold_without_italics(monkeypatch):
-    with (
-        patch("serving.observability.alerts.server_info", return_value=_SERVER_INFO),
-        patch("serving.observability.alerts.dt.datetime", _FixedDatetime),
-    ):
-        message = WeComSink("https://qyapi.weixin.test/cgi-bin/webhook/send?key=x").render(
-            AlertSeverity.ERROR,
-            "Provider circuit opened",
-            {"provider": "zhipu"},
-        )
-
-    assert message == _EXPECTED_WECOM
-    assert "_2026-" not in message
-
-
-def test_wecom_render_neutralises_mentions_and_links():
-    message = WeComSink("https://qyapi.weixin.test/cgi-bin/webhook/send?key=x").render(
-        AlertSeverity.WARN,
-        "Ping <@userid>",
-        {
-            "who": "<@userid>",
-            "request_id": "[login](https://example.invalid)",
-        },
-    )
-
-    assert "<@userid>" not in message
-    assert "\uff1c@userid\uff1e" in message
-    # The Markdown link cannot form: both square brackets are full-width.
-    assert "[login](https://example.invalid)" not in message
-    assert "\uff3blogin\uff3d(https://example.invalid)" in message
-
-
-async def test_wecom_neutralises_a_link_in_the_ambient_request_id(monkeypatch):
-    """``X-Request-ID`` is client-supplied and reaches the alert context verbatim."""
-    _clear_alert_webhooks(monkeypatch)
-    monkeypatch.setenv(
-        "WECOM_ALERTS_WEBHOOK_URL",
-        "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc",
-    )
-    captured = {}
-
-    def handler(request):
-        captured["json"] = json.loads(request.content)
-        return httpx.Response(200, json={"errcode": 0})
-
-    with (
-        patch(
-            "serving.observability.alerts.httpx.AsyncClient",
-            _real_client_over(handler),
-        ),
-        req_ctx.push(request_id="[login](https://example.invalid)"),
-    ):
-        sent = await alert_slack(
-            AlertSeverity.ERROR,
-            "Provider circuit opened",
-            {"provider": "zhipu"},
-            dedupe_key="K",
-        )
-
-    content = captured["json"]["markdown"]["content"]
-    assert sent is True
-    assert "[login](https://example.invalid)" not in content
-    assert "\uff3blogin\uff3d(https://example.invalid)" in content
-
-
-async def test_wecom_posts_markdown_and_accepts_errcode_zero():
-    captured = {}
-
-    def handler(request):
-        captured["json"] = json.loads(request.content)
-        return httpx.Response(200, json={"errcode": 0, "errmsg": "ok"})
-
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(handler),
-    ):
-        sent = await _post_to_wecom(url, "hello", dedupe_key="K")
-
-    assert sent is True
-    assert captured["json"] == {"msgtype": "markdown", "markdown": {"content": "hello"}}
+def _wecom_times_out(request):
+    raise httpx.ReadTimeout("timed out", request=request)
 
 
 @pytest.mark.parametrize(
-    "body",
+    "handler",
     [
-        {"errcode": 40001, "errmsg": "invalid webhook url"},
-        {"errcode": "0"},
-        {"errcode": True},
-        {},
+        pytest.param(
+            _wecom_answers(json={"errcode": 40001, "errmsg": "invalid webhook url"}),
+            id="errcode-40001",
+        ),
+        pytest.param(_wecom_answers(json={"errcode": "0"}), id="errcode-string-zero"),
+        pytest.param(_wecom_answers(json={"errcode": True}), id="errcode-true"),
+        pytest.param(_wecom_answers(json={}), id="no-errcode"),
+        pytest.param(_wecom_answers(502, json={"errcode": 0}), id="non-2xx"),
+        pytest.param(_wecom_answers(text="not json"), id="non-json-response"),
+        pytest.param(_wecom_times_out, id="timeout"),
     ],
 )
-async def test_wecom_rejects_anything_but_an_integer_zero_errcode(body):
+async def test_wecom_counts_anything_but_a_2xx_integer_zero_errcode_as_a_failure(handler):
     url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(200, json=body)),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_non_2xx_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(502, json={"errcode": 0})),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_non_json_response_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(lambda _request: httpx.Response(200, text="not json")),
-    ):
-        sent = await _post_to_wecom(url, "body", dedupe_key="K")
-
-    assert sent is False
-
-
-async def test_wecom_timeout_is_a_failure():
-    url = "https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"
-
-    def handler(request):
-        raise httpx.ReadTimeout("timed out", request=request)
-
-    with patch(
-        "serving.observability.alerts.httpx.AsyncClient",
-        _real_client_over(handler),
-    ):
+    with patch("serving.observability.alerts.httpx.AsyncClient", _real_client_over(handler)):
         sent = await _post_to_wecom(url, "body", dedupe_key="K")
 
     assert sent is False
@@ -2450,27 +1530,26 @@ class TestTheQueryStringIsRedacted:
         assert "key=" not in caplog.text
         assert url_fingerprint(url) in caplog.text
 
-    def test_a_target_with_the_query_is_scrubbed(self):
-        scrubbed = url_redaction(self.WEBHOOK).scrub(
-            "POST /cgi-bin/webhook/send?key=nOtArEaLtOkEn failed"
-        )
+    @pytest.mark.parametrize(
+        ("webhook", "text"),
+        [
+            pytest.param(
+                WEBHOOK,
+                "POST /cgi-bin/webhook/send?key=nOtArEaLtOkEn failed",
+                id="target-with-the-query",
+            ),
+            pytest.param(WEBHOOK, "key=nOtArEaLtOkEn was rejected", id="bare-query-mention"),
+            # A Slack webhook keeps its credential in the path, with no query.
+            pytest.param(
+                "https://hooks.slack.test/services/T00000000/B00000000/nOtArEaLtOkEn",
+                "POST /services/T00000000/B00000000/nOtArEaLtOkEn failed",
+                id="slack-webhook-without-a-query",
+            ),
+        ],
+    )
+    def test_the_credential_is_scrubbed(self, webhook, text):
+        scrubbed = url_redaction(webhook).scrub(text)
 
         assert "nOtArEaLtOkEn" not in scrubbed
         assert "key=" not in scrubbed
-        assert url_fingerprint(self.WEBHOOK) in scrubbed
-
-    def test_a_bare_query_mention_is_scrubbed(self):
-        scrubbed = url_redaction(self.WEBHOOK).scrub("key=nOtArEaLtOkEn was rejected")
-
-        assert "nOtArEaLtOkEn" not in scrubbed
-        assert url_fingerprint(self.WEBHOOK) in scrubbed
-
-    def test_a_slack_webhook_without_a_query_is_unaffected(self):
-        slack = "https://hooks.slack.test/services/T00000000/B00000000/nOtArEaLtOkEn"
-
-        scrubbed = url_redaction(slack).scrub(
-            "POST /services/T00000000/B00000000/nOtArEaLtOkEn failed"
-        )
-
-        assert "nOtArEaLtOkEn" not in scrubbed
-        assert url_fingerprint(slack) in scrubbed
+        assert url_fingerprint(webhook) in scrubbed

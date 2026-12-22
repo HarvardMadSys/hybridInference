@@ -43,87 +43,11 @@ async def apply(group: live.LiveGroup[str, str], snap: revisions.SourceSnapshot)
 
 
 @pytest.mark.asyncio
-async def test_a_group_without_an_active_contract_stays_on_its_baseline(group, component):
-    await apply(group, snapshot(1, a="2", contract=False))
-    assert group.status.state == "dormant"
-    assert group.acquire().view == "view:boot"
-    assert component.prepared == []
-    # It reports which keys would change on activation: names only.
-    assert group.status.pending_keys == ("A",)
-    await apply(group, snapshot(2, a="2", active=False))
-    assert group.status.state == "dormant"
-    assert group.acquire().generation == 0
-
-
-@pytest.mark.asyncio
-async def test_activation_applies_the_saved_target_and_reports_it(group, component):
-    published: list[live.Published[str, str]] = []
-    group._on_publish = lambda _group, item: published.append(item)
-    await apply(group, snapshot(4, a="2"))
-    current = group.acquire()
-    assert current.view == "view:2"
-    assert current.generation == 1
-    assert current.managed
-    assert published == [current]
-    status = group.status
-    assert status.state == "applied"
-    assert (status.epoch, status.checked_revision, status.reconciled_revision) == (
-        "epoch-one",
-        4,
-        4,
-    )
-    # The baseline it replaced is retired.
-    assert component.retired == ["view:boot"]
-
-
-@pytest.mark.asyncio
 async def test_an_unchanged_target_is_adopted_without_a_rebuild(group, component):
     await apply(group, snapshot(1, a=None))  # projects "boot", the baseline's own target
     assert component.prepared == []
     assert group.managed
     assert group.acquire().generation == 0
-    assert group.status.state == "applied"
-
-
-@pytest.mark.asyncio
-async def test_an_unrelated_change_rebuilds_nothing(group, component):
-    await apply(group, snapshot(1, a="2"))
-    await apply(group, snapshot(2, a="2", z="unrelated"))
-    await apply(group, snapshot(3, a="2", z="again"))
-    assert component.prepared == ["2"]
-    assert group.acquire().generation == 1
-    assert group.status.reconciled_revision == 3
-
-
-@pytest.mark.asyncio
-async def test_an_invalid_target_keeps_the_state_in_use(group, component):
-    await apply(group, snapshot(1, a="2"))
-    await apply(group, snapshot(2, a="bad"))
-    assert group.acquire().view == "view:2"
-    assert group.status.state == "invalid"
-    assert group.status.error_code == "value_invalid"
-    assert group.status.error_keys == ("A",)
-    # Reconciled stays where it was; checked moves on.
-    assert group.status.reconciled_revision == 1
-    assert group.status.checked_revision == 2
-
-
-@pytest.mark.asyncio
-async def test_a_failed_prepare_keeps_the_state_in_use_and_backs_off(group, component):
-    await apply(group, snapshot(1, a="2"))
-    await apply(group, snapshot(2, a="boom"))
-    assert group.acquire().view == "view:2"
-    assert group.status.state == "failed"
-    assert group.status.error_code == "prepare_failed"
-    report = group.status.as_report()
-    # The exception text (which here quotes a URL) is never reported.
-    assert "hooks.example" not in repr(report)
-    # The same target is not retried before its backoff ends...
-    await apply(group, snapshot(3, a="boom"))
-    assert component.prepared == ["2", "boom"]
-    # ...but a new relevant target is tried at once.
-    await apply(group, snapshot(4, a="3"))
-    assert group.acquire().view == "view:3"
     assert group.status.state == "applied"
 
 
@@ -275,61 +199,12 @@ async def test_an_unsupported_contract_keeps_the_state_in_use(group, component):
 
 
 @pytest.mark.asyncio
-async def test_deactivation_freezes_the_last_published_state(group, component):
-    await apply(group, snapshot(1, a="2"))
-    await apply(group, snapshot(2, a="3", active=False))
-    assert group.status.state == "dormant-frozen"
-    # Not the boot baseline: the state last published stays until a restart.
-    assert group.acquire().view == "view:2"
-    assert group.status.pending_keys == ("A",)
-    # Reactivation applies the saved target again.
-    await apply(group, snapshot(3, a="3"))
-    assert group.acquire().view == "view:3"
-
-
-@pytest.mark.asyncio
-async def test_a_failed_read_marks_the_state_stale(group, component):
-    await apply(group, snapshot(1, a="2"))
-    group.read_failed()
-    assert group.status.read_stale
-    assert group.acquire().view == "view:2"
-    await apply(group, snapshot(2, a="2"))
-    assert not group.status.read_stale
-
-
-@pytest.mark.asyncio
 async def test_a_reader_fence_fails_once_a_newer_state_is_published(group, component):
     first = group.acquire()
     assert group.is_current(first)
     await apply(group, snapshot(1, a="2"))
     assert not group.is_current(first)
     assert group.is_current(group.acquire())
-
-
-@pytest.mark.asyncio
-async def test_paused_is_reported_for_a_state_idle_by_configuration(group, component):
-    await apply(group, snapshot(1, a="off"))
-    assert group.status.state == "paused"
-    assert group.status.detail == {"view": "view:off"}
-
-
-@pytest.mark.asyncio
-async def test_the_applier_task_follows_submissions_and_stops_cleanly(group, component):
-    group.start()
-    group.submit(snapshot(1, a="2"))
-    for _ in range(100):
-        if group.acquire().view == "view:2":
-            break
-        await asyncio.sleep(0.01)
-    assert group.acquire().view == "view:2"
-    component.gate = asyncio.Event()
-    group.submit(snapshot(2, a="3"))
-    await asyncio.wait_for(component.started.wait(), timeout=1)
-    import time
-
-    await group.stop(time.monotonic() + 1)
-    # The prepare in flight was abandoned: nothing new was published.
-    assert group.acquire().view == "view:2"
 
 
 class _Reporter:

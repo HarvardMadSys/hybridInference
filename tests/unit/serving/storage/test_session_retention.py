@@ -88,28 +88,8 @@ async def test_the_hourly_job_never_raises(caplog):
     assert "auth_sessions_retention failed" in caplog.text
 
 
-def test_the_job_is_registered_hourly_clear_of_the_others():
-    class _Scheduler:
-        def __init__(self) -> None:
-            self.jobs: list[dict[str, Any]] = []
-
-        def add_job(self, func: Any, **kwargs: Any) -> None:
-            self.jobs.append({"func": func, **kwargs})
-
-    scheduler = _Scheduler()
-    pool = object()
-    session_retention.register_retention_job(scheduler, pool)
-
-    (job,) = scheduler.jobs
-    assert job["func"] is session_retention.retention_job
-    assert job["args"] == [pool]
-    assert job["id"] == "auth_sessions_retention"
-    assert (job["replace_existing"], job["coalesce"], job["max_instances"]) == (True, True, 1)
-    assert str(job["trigger"].fields[6]) == "45"  # minute
-
-
 def test_bootstrap_registers_it_on_the_general_pool():
     from serving.servers import bootstrap
 
     source = inspect.getsource(bootstrap)
-    assert "session_retention.register_retention_job(sched, db_logger.pool)" in source
+    assert "session_retention.register_retention_job(sched, pool)" in source

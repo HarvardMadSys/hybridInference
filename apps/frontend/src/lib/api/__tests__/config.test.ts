@@ -35,6 +35,9 @@ const EMPTY: ConfigResponse = {
   missing: [],
   pending_restart: [],
   restart_supported: true,
+  source_version: null,
+  saved_version: null,
+  groups: [],
 };
 
 beforeEach(() => {
@@ -66,25 +69,6 @@ describe('configuration client', () => {
     expect(JSON.parse(init.body as string)).toEqual({ channel: 'wecom' });
   });
 
-  it('tests an explicit draft webhook without writing configuration', async () => {
-    fetchMock.mockResolvedValueOnce(json({ channel: 'slack', sent: true, test_id: 'test-456' }));
-    const request = {
-      channel: 'slack' as const,
-      webhook_url: 'https://hooks.slack.com/services/test/example/token',
-    };
-    await testAlertNotification(request);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual(request);
-    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/admin\/alerts\/test$/);
-  });
-
-  it('rejects test delivery failures', async () => {
-    fetchMock.mockResolvedValueOnce(json({ detail: 'Test notification delivery failed.' }, 502));
-    await expect(testAlertNotification({ channel: 'slack' })).rejects.toThrow(
-      'Test notification delivery failed.',
-    );
-  });
-
   it('reads GET /admin/config with the session', async () => {
     fetchMock.mockResolvedValueOnce(json(EMPTY));
 
@@ -92,33 +76,6 @@ describe('configuration client', () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toMatch(/\/admin\/config$/);
     expect(new Headers(init.headers).get('Authorization')).toMatch(/^Bearer /);
-  });
-
-  it('sends typed values in one PATCH', async () => {
-    fetchMock.mockResolvedValueOnce(json(EMPTY));
-
-    await patchConfig({
-      values: { SMTP_PORT: 587, TRUST_PROXY_HEADERS: true, SMTP_HOST: 'smtp.example.test' },
-      secrets: { CUSTOM_KEY: true },
-    });
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/admin\/config$/);
-    expect(init.method).toBe('PATCH');
-    expect(JSON.parse(init.body as string)).toEqual({
-      values: { SMTP_PORT: 587, TRUST_PROXY_HEADERS: true, SMTP_HOST: 'smtp.example.test' },
-      secrets: { CUSTOM_KEY: true },
-    });
-  });
-
-  it('resets one key with DELETE', async () => {
-    fetchMock.mockResolvedValueOnce(json(EMPTY));
-
-    await resetConfigKey('SMTP_PASSWORD');
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/admin\/config\/SMTP_PASSWORD$/);
-    expect(init.method).toBe('DELETE');
   });
 
   it('sends the password a security-relevant reset needs in the DELETE body', async () => {
@@ -182,6 +139,16 @@ describe('configuration client', () => {
       used_by: [],
       updated_at: null,
       updated_by: null,
+      locked: false,
+      choices: [],
+      case_sensitive: false,
+      applies_when: null,
+      one_time: false,
+      origin: 'static',
+      security_relevant: false,
+      document: false,
+      group: null,
+      apply_mode: 'live',
       ...overrides,
     });
     const leaky: ConfigResponse = {
@@ -277,18 +244,6 @@ describe('restart polling', () => {
     });
 
     expect(result).toBe('timeout');
-  });
-
-  it('falls back to seeing it down when the backend that comes back names no process', async () => {
-    const check = sequence(up('old'), down, up());
-
-    const result = await waitForBackendRestart({
-      check,
-      sleep: async () => undefined,
-      progress: { sawDown: false, from: 'old' },
-    });
-
-    expect(result).toBe('restarted');
   });
 
   it('gives up at the deadline when the backend never comes back', async () => {

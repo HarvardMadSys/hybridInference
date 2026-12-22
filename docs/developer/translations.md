@@ -1,24 +1,28 @@
 # Translating the Docs and the Console
 
-This page is for translators, and for anyone whose English edit changes
-translated text. The docs and the console are translated separately: the docs
-through Sphinx's gettext catalogs, the console through a JSON catalog. Both
-show English for anything untranslated, and both follow the
-[terminology tables](#chinese-terminology) at the end.
+The docs use Sphinx gettext catalogs and the console a JSON catalog; both fall
+back to English and share the [terminology tables](#chinese-terminology).
+Update translations in the change that edits their English.
 
 ## Translating the docs
 
-Each translation is attached to one paragraph of English source, not to a whole
-file, so a partly translated page still builds complete.
+Translations attach to paragraphs, so a partly translated page still builds.
+Each page's catalog is `docs/locale/<language>/LC_MESSAGES/<guide>/<page>.po`,
+such as `docs/locale/zh_CN/LC_MESSAGES/operator/routing.po`; the root
+`docs/index.rst` and `docs/glossary.md` use `index.po` and `glossary.po`
+directly under `LC_MESSAGES/`.
 
 ```bash
 make docs-gettext                      # extract one catalog template per page
 make docs-translate DOCS_LANG=zh_CN    # create or update that language's catalogs
-# edit docs/developer/locale/zh_CN/LC_MESSAGES/*.po -- fill in msgstr
+# edit docs/locale/zh_CN/LC_MESSAGES/**/*.po -- fill in msgstr
 make docs-lang DOCS_LANG=zh_CN         # build it and read the result
 ```
 
-A catalog entry pairs the English source with its translation:
+`make docs-translate` runs `make docs-gettext` (templates in `docs/gettext/`)
+and merges into every `DOCS_LANG` catalog (default `zh_CN`), creating new
+pages' catalogs and marking changed entries. `make docs-lang` builds into
+`docs/build/html-<language>/` with warnings as errors.
 
 ```po
 #: ../index.rst:4
@@ -26,29 +30,25 @@ msgid "HybridInference is an open-source LLM inference gateway."
 msgstr "HybridInference 是一个开源的 LLM 推理网关。"
 ```
 
-The English text is the lookup key. After you edit a paragraph, the next
-`make docs-translate` marks its entry `#, fuzzy`, the build stops using it, and
-the page shows the English until someone updates the translation. Translators
-only revisit marked entries. Use catalogs, not parallel `.zh.md` files: those
-drift with no sign that they are out of date.
-
-Commit the `.po` files; `docs/gettext/` is generated and ignored. You do not
-have to translate a whole page or keep a language complete.
+The English is the lookup key: after an edit, `make docs-translate` marks the
+entry `#, fuzzy` and the page shows English until it's retranslated. Don't
+write parallel `.zh.md` files, which go stale silently. Commit the `.po` files;
+`docs/gettext/` is generated and git-ignored. Partial pages and languages are
+fine.
 
 ### Traps in Chinese, Japanese and Korean
 
 Each of these leaves the build green and the page wrong.
 
 **A heading that starts with a number is dropped.** MyST re-parses a translated
-title and reads `1. ` as a list marker. The structure no longer matches the
-source, so Sphinx emits the English heading, with no warning even under `-W`.
-Escape the period:
+title and reads `1. ` as a list marker, so Sphinx shows the English heading,
+with no warning even under `-W`. Escape the period:
 
 ```po
 msgstr "1\. 申请一个节点"
 ```
 
-**In `index.rst`, inline markup that touches a CJK character does not parse.**
+**In `index.rst`, inline markup that touches a CJK character doesn't parse.**
 reStructuredText needs whitespace or certain punctuation before an opening `*`,
 so `请求的*模型 id*` renders literal asterisks. Separate them with an escaped
 space, written `\\ ` in the catalog:
@@ -57,25 +57,23 @@ space, written `\\ ` in the catalog:
 msgstr "客户端请求的\\ *模型 id*\\ ，与真正服务它的\\ *端点*\\ 是解耦的。"
 ```
 
-Markdown pages need no such escaping: CommonMark treats a CJK character as
-neither whitespace nor punctuation, so `**模型 id**` between Chinese characters
-works.
+Markdown needs no such escaping (CommonMark treats CJK characters as neither
+whitespace nor punctuation), so `**模型 id**` between Chinese characters works.
 
 **In Markdown, a closing `**` after a CJK full stop breaks** when a CJK
 character follows it, so `**术语。**后文` leaves literal asterisks. Put the full
 stop outside the bold: `**术语**。后文`.
 
-**A stale `.mo` hides your edits.** Sphinx does not recompile a `.mo` that is
-newer than its `.po`. Before any verification build, run:
+**A stale `.mo` hides your edits.** Sphinx won't recompile a `.mo` newer than
+its `.po`, so before any verification build run:
 
 ```bash
-find docs/developer/locale -name '*.mo' -delete
+find docs/locale -name '*.mo' -delete
 ```
 
-A fifth problem fails loudly: `make docs-translate` can add `python-format` to
-an entry marked `no-python-format`, because a string such as `≥ 5%` looks like
-a format string, and `msgfmt -c` then rejects the pair. Delete the added
-`python-format`.
+One more fails loudly: `make docs-translate` can add `python-format` to a
+`no-python-format` entry (`≥ 5%` looks like a format string), which
+`msgfmt -c` rejects. Delete the added `python-format`.
 
 ### Checking the docs
 
@@ -83,82 +81,70 @@ a format string, and `msgfmt -c` then rejects the pair. Delete the added
 make docs-verify
 ```
 
-The Docs Build CI job runs the same command. It builds every language with
-warnings as errors, extracts fresh catalog templates, checks local links, and
-runs `ops/ci/check_docs_translations.py`. That last step is needed because
-Sphinx falls back to English for any string it cannot translate, so a page that
-has quietly reverted still builds clean. It fails on:
+CI's Docs Build job runs this: every language with warnings as errors, fresh
+templates, local links, and `ops/ci/check_docs_translations.py`, which catches
+pages silently back in English. It fails on:
 
-- **fuzzy** entries, which Sphinx does not apply;
-- **missing catalogs**, for a page added without `make docs-translate`;
-- **stale catalogs**: an English edit whose `msgid` no longer matches any
-  entry. This is the commonest case, and it has no `fuzzy` marker;
-- **block starts**: a translation that begins with `1. `, `- `, `# ` or `> `,
-  which re-parses as a list or a heading and is dropped;
-- **structural divergence**: different counts of `<code>`, `<strong>`, `<em>`
-  and `<a>`, or different inline-code literals and link targets, between a
-  translated page and the English one. This catches the markup traps above.
+- fuzzy entries, which Sphinx doesn't apply;
+- missing catalogs, for a page added without `make docs-translate`;
+- stale catalogs, where edited English matches no `msgid` (most common, and
+  unmarked);
+- block starts: a translation beginning with `1. `, `- `, `# ` or `> `, which
+  re-parses as a list or heading and is dropped;
+- structural divergence from the English in counts of `<code>`, `<strong>`,
+  `<em>`, `<a>`, list items, tables or headings, or in inline-code literals or
+  link targets. Keep each `msgstr`'s code spans, bold and links as in English.
 
 ### How the languages are published
 
-`make docs` builds every language in one `sphinx-build` run. `DOCS_LANGUAGES`
-in `conf.py` lists them (default `en:English,zh_CN:简体中文`). The first is the
-root language, at the top of the output tree, so `/routing.html` keeps its URL
-and the translation is at `/zh_CN/routing.html`. A `build-finished` hook writes
-each other language to `docs/build/html/<code>/`. The list lives in `conf.py`
-because the published site is built by a command in the hosting project's
-settings, where no environment variable can be set.
-
-The sidebar switcher links to the same page in the other languages and is
-hidden when only one language is declared. `DOCS_LANGUAGES="en:English"` builds
-English alone.
+`make docs` builds every language in `DOCS_LANGUAGES` (`docs/conf.py`, default
+`en:English,zh_CN:简体中文`) in one `sphinx-build` run. The first is the root,
+so `/operator/routing.html` keeps its URL and the translation is at
+`/zh_CN/operator/routing.html`; a `build-finished` hook writes the others to
+`docs/build/html/<code>/`. The list lives in `conf.py` because the hosting
+project's build command can't set environment variables.
+`DOCS_LANGUAGES="en:English"` builds English alone, without the sidebar
+switcher.
 
 ## Translating the console
 
-The console can be read in English or Chinese. A signed-in reader chooses
-**Language** from the account menu or under **Account Settings**; the choice is
-kept in the browser and in the account, so it follows them to other browsers.
-A signed-out reader sees the language last chosen in that browser, or the one
-the browser asks for. The **Appearance** setting (**Light**, **Dark** or
-**System**) is saved per browser only.
+The console is in English and Chinese. Signed-in readers pick **Language** in
+the account menu or **Account Settings**, saved in browser and account;
+signed-out readers get the browser's last choice or preference. **Appearance**
+is saved per browser only.
 
 ### Writing a console string
 
-Every string a reader sees goes through `t(slot, English)`:
+Every visible string goes through `t(slot, English)`:
 
 ```tsx
 const t = useT();
 <h2>{t('settings.language.title', 'Language')}</h2>
 ```
 
-- The English at the call site is the source text. Edit it there; there is no
-  English catalog.
-- Name the slot `<area>.<page or component>.<meaning>`, like
-  `auth.login.title` and `chrome.header.dashboard`.
-- Translate whole sentences, and insert values with `fill()` from
-  `@/lib/utils/interpolate`, so another language can reorder them:
+- Edit English at the call site; there's no English catalog.
+- Name slots `<area>.<page or component>.<meaning>`, like `auth.login.title`.
+- Translate whole sentences, inserting values with `fill()` from
+  `@/lib/utils/interpolate` so languages can reorder them:
   `fill(t('chrome.account_menu.switched', 'Switched to {name}'), { name })`.
-- In a server component, get the same function, in the request's language,
-  from `await requestTranslator()` (`@/lib/i18n/request.server`).
+- Server components use `await requestTranslator()`
+  (`@/lib/i18n/request.server`).
 - Format dates and numbers with `useFormatter()` (`@/lib/i18n/useFormatter`),
-  not `toLocaleString()`. Amounts stay in US dollars.
-- Both arguments must be literals (or a `cond ? 'a' : 'b'` of literals), so the
-  catalog check can read them.
+  not `toLocaleString()`; amounts stay in US dollars.
+- Pass literals (or a `cond ? 'a' : 'b'` of literals) for the catalog check.
 
 ### The catalog
 
-`apps/frontend/src/lib/i18n/messages/zh-CN.json` maps each slot to the English
-it translates and the translation:
+`apps/frontend/src/lib/i18n/messages/zh-CN.json` maps each slot to its source
+English and translation:
 
 ```json
 "settings.language.title": { "source": "Language", "text": "语言" }
 ```
 
-An entry is used only while its `source` matches the English the call site
-passes, so a changed sentence shows the new English until it is translated
-again. A slot that passes different English in different places holds a list
-of entries, one per string. Only the active language's catalog is sent to the
-browser.
+An entry applies only while its `source` matches the call site's English. A
+slot used with different English in different places has one entry per string.
+Only the active language's catalog reaches the browser.
 
 ```bash
 cd apps/frontend
@@ -167,33 +153,27 @@ node scripts/i18n/check-catalogs.mjs --todo zh-CN  # what still needs translatin
 node scripts/i18n/check-catalogs.mjs --prune       # drop slots no code uses
 ```
 
-Missing and stale entries fall back to English. The test suite
-(`src/lib/i18n/catalog.test.ts`) fails on a malformed entry, on a translation
-whose `{placeholders}` differ from its source, and on stale or orphaned entries
-in a shipped catalog, so re-translate or prune in the same change that edits
-the English.
-
-The Terms of Service and the research-consent statements at sign-up are
-translated in full and shown in Chinese alone. Because they are binding, an
-edit to their English must come with its translation in the same change.
+`src/lib/i18n/catalog.test.ts` fails on malformed entries, mismatched
+`{placeholders}`, and stale or orphaned entries in a shipped catalog, so
+retranslate or prune in the change that edits the English. The Terms of
+Service and sign-up research-consent statements are fully translated and
+binding, and Chinese readers see only the Chinese, so their English never
+changes without the translation.
 
 ### What stays in English
 
-- Pages only the people running the deployment see: administration
-  (`/dashboard/admin`), first-run setup (`/setup`), and the API Playground,
-  which only internal accounts can open. The admin layout provides an English
-  `LocaleProvider` with no catalog and marks its container `lang="en"`, and
-  admin dates use the `en-US` locale.
-- The last-resort error screens (`global-error` and the boundary around the
-  whole application), which render outside the language provider.
-- Error messages from the gateway, model names, and Markdown written by
-  administrators (broadcasts, site updates).
+- Operator-only pages: administration (`/dashboard/admin`), first-run setup
+  (`/setup`) and the API Playground (internal accounts). The admin layout has
+  an English `LocaleProvider` with no catalog, `lang="en"` and `en-US` dates.
+- Last-resort error screens (`global-error` and the app-wide boundary), which
+  render outside the language provider.
+- Gateway errors, model names and administrator Markdown (broadcasts, site
+  updates).
 
 ## Chinese terminology
 
-Use the same Chinese for an English term everywhere, and define a new term in
-the [Glossary](glossary.md) first. Terms that stay in English are written in
-English in the Chinese text too.
+Use one Chinese rendering per term, defining new terms in the
+[Glossary](../glossary.md) first. Terms the tables keep in English stay in English.
 
 In the docs:
 

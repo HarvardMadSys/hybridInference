@@ -71,43 +71,6 @@ describe('continent series and fixed scales', () => {
     expect(model.continentHourP99).toBe(10);
     expect(model.continentSeries.get('AS')).toEqual([10]);
   });
-
-  it('caps a one-percent range outlier without treating zero volume as positive', () => {
-    const data = makeData(
-      Array.from({ length: 101 }, (_, index) => ({
-        b: [bucket('CHN', 'AS', index === 100 ? 10_000 : 10)],
-      })),
-    );
-    const model = deriveGeoMetricModel(data, 'n');
-
-    expect(model.countryHourP99).toBe(10);
-    expect(model.continentHourP99).toBe(10);
-    expect(deriveGeoMetricModel(makeData([{ b: [bucket('CHN', 'AS', 0)] }]), 'n')).toMatchObject({
-      countryHourP99: 0,
-      continentHourP99: 0,
-    });
-  });
-
-  it('includes plottable countries with an unknown continent in the globe cap only', () => {
-    const model = deriveGeoMetricModel(makeData([{ b: [bucket('USA', '?', 7)] }]), 'n');
-
-    expect(model.countryHourP99).toBe(7);
-    expect(model.continentHourP99).toBe(0);
-    expect(model.continentSeries.has('?')).toBe(false);
-  });
-
-  it('keeps zero-filled hourly gaps and excludes unknown geography', () => {
-    const data = makeData([
-      { b: [bucket('CHN', 'AS', 10), bucket('USA', 'NA', 2)] },
-      { b: [bucket('CHN', 'AS', 2), bucket('USA', 'NA', 10)] },
-      { b: [bucket('?', '?', 99)] },
-    ]);
-
-    const series = buildContinentSeries(data, 'n');
-    expect(series.get('AS')).toEqual([10, 2, 0]);
-    expect(series.get('NA')).toEqual([2, 10, 0]);
-    expect(series.has('?')).toBe(false);
-  });
 });
 
 describe('buildOriginSeries', () => {

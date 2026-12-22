@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime as dt
 import json
 import time
@@ -17,10 +18,13 @@ from serving.analytics.duplicate_accounts import (
 )
 from serving.experiments import isolation
 from serving.storage import (
+    account_rows,
     admin_view_results,
     alert_history_store,
     daily_activity_rollup,
     experiment_store,
+    user_active_hours,
+    user_activity,
     user_usage_rollup,
 )
 from serving.storage.base import LogStore, Row
@@ -35,6 +39,7 @@ from serving.storage.erasure_fence import (
 )
 from serving.storage.payload_dedup import strip_duplicated_payload_keys
 from serving.storage.pools import history_read_connection
+from serving.storage.response_flags import output_metadata
 from serving.storage.utils import (
     agent_name_from_prompt,
     calculate_cost,
@@ -107,9 +112,50 @@ USER_USAGE_CACHE_TTL_SEC = 30.0
 #: Users whose usage is kept at once; the least recently computed goes first.
 USER_USAGE_CACHE_ENTRIES = 4096
 
+#: How long a user's dashboard activity (``get_user_activity``) is answered from
+#: memory. Its figures are by the day, and its breakdown reads up to
+#: ``user_activity.BREAKDOWN_WINDOW`` request rows: a minute bounds what a user
+#: refreshing the dashboard, or a script polling it, costs the database to one
+#: read per period. An answer whose breakdown or previous totals were stopped at
+#: their timeout is kept as well, rather than read again at once.
+USER_ACTIVITY_CACHE_TTL_SEC = 60.0
+
+#: How long a user's active hours (``get_user_active_hours``) are answered from
+#: memory, per user, period and time zone: as long as the activity above.
+USER_ACTIVE_HOURS_CACHE_TTL_SEC = 60.0
+
 #: How long a duplicate-account scan's result is reused for the same window and
 #: bounds: repeated clicks and a second administrator cost one scan, not two.
 DUPLICATE_SCAN_CACHE_TTL_SEC = 30.0
+
+#: How many of an account's newest requests of the last 30 days the admin user
+#: detail names the models of (``models_used``): the user Requests page's
+#: window. No index holds a request's model beside its account, so each request
+#: counted is a row read from the table: the whole 30 days of a busy batch
+#: account, about a million rows, took 7 to 14 seconds, where this many take a
+#: few tens of milliseconds, and a few seconds at most when they are not cached.
+USER_DETAIL_MODELS_WINDOW = 10_000
+
+
+def _user_detail_models_sql() -> str:
+    """``models`` and ``capped``: the account's (``$1``) models, as ``models_used`` names them.
+
+    The models of its newest :data:`USER_DETAIL_MODELS_WINDOW` requests of the
+    last 30 days, and whether it made more than that in them. Both read the
+    account's own rows newest first (:mod:`serving.storage.account_rows`), under
+    its read settings; ``capped`` reads only the index, which holds every column
+    it needs.
+    """
+    newest = (
+        "FROM api_logs WHERE user_id = $1 AND timestamp >= NOW() - INTERVAL '30 days' "
+        f"ORDER BY {account_rows.newest_first()}"
+    )
+    return (
+        "SELECT ARRAY(SELECT DISTINCT model_id FROM "
+        f"(SELECT model_id {newest} LIMIT {USER_DETAIL_MODELS_WINDOW}) AS newest) AS models, "
+        f"EXISTS (SELECT 1 {newest} OFFSET {USER_DETAIL_MODELS_WINDOW}) AS capped"
+    )
+
 
 # What :meth:`PostgresLogStore.log_request` writes to ``api_logs``: the columns,
 # and their values over the statement's parameters, in the same order.
@@ -143,6 +189,40 @@ _LOG_VALUES = """
 """
 
 
+async def _read_account_usage(conn: asyncpg.Connection, user_id: str) -> dict[str, Any]:
+    """*user_id*'s usage as the admin user and key details show it.
+
+    ``today`` and ``month``: the request count, ``cost_usd`` and ``cost_amount``
+    of each, and the rest of the dashboard's figures, through the daily rollup
+    (:func:`user_usage_rollup.fetch_usage_windows`); ``models_used``, sorted,
+    and ``models_used_capped`` (:data:`USER_DETAIL_MODELS_WINDOW`); and
+    ``last_request_at``, the account's newest request's time or None.
+    """
+    windows = await user_usage_rollup.fetch_usage_windows(conn, user_id, ("today", "month"))
+    async with conn.transaction(readonly=True):
+        await conn.execute(account_rows.NEWEST_FIRST_READ_SETTINGS)
+        models = await conn.fetchrow(_user_detail_models_sql(), user_id)
+    last_request_at = await conn.fetchval(
+        "SELECT MAX(timestamp) FROM api_logs WHERE user_id = $1", user_id
+    )
+    return {
+        "today": windows["today"],
+        "month": windows["month"],
+        "models_used": sorted(models["models"]),
+        "models_used_capped": bool(models["capped"]),
+        "last_request_at": last_request_at,
+    }
+
+
+def _window_usage(window: dict[str, Any]) -> dict[str, Any]:
+    """The key detail's figures of a window of :func:`_read_account_usage`."""
+    return {
+        "cost_usd": window["cost_usd"],
+        "cost_amount": window["cost_amount"],
+        "requests": window["requests"],
+    }
+
+
 class PostgresLogStore(LogStore):
     """LogStore backed by an asyncpg connection pool."""
 
@@ -168,6 +248,12 @@ class PostgresLogStore(LogStore):
         self.fence_secret = fence_secret
         self._user_usage: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
             USER_USAGE_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
+        )
+        self._user_activity: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
+            USER_ACTIVITY_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
+        )
+        self._user_active_hours: SingleFlightCache[dict[str, Any]] = SingleFlightCache(
+            USER_ACTIVE_HOURS_CACHE_TTL_SEC, max_entries=USER_USAGE_CACHE_ENTRIES
         )
         # A window's scan, by its ``days``: a report's other bounds only
         # filter it. Few are kept, since each holds the whole scan.
@@ -246,6 +332,7 @@ class PostgresLogStore(LogStore):
         upstream_cost_usd: float | None = None,
         request_payload: dict[str, Any] | None = None,
         served_model_id: str | None = None,
+        unfiltered_response: dict[str, Any] | None = None,
     ) -> None:
         """Insert a single request log row.
 
@@ -256,6 +343,10 @@ class PostgresLogStore(LogStore):
         diverges from the client-requested ``model_id`` (aliasing / rerouting).
         Defaults to ``model_id``. The served endpoint is recovered from the
         routing ``metadata`` and stored alongside it.
+
+        unfiltered_response: the response before reasoning the client asked not
+        to get was removed, when ``response`` is without it. Only its flags are
+        kept (``response_flags``): a reply cut off while reasoning isn't empty.
 
         Nothing is written under an experiment's shadow, which keeps its row
         (:mod:`serving.experiments.isolation`).
@@ -269,6 +360,10 @@ class PostgresLogStore(LogStore):
             store_full_content if store_full_content is not None else self.store_full_prompts
         )
         sanitized_error = strip_null_bytes(error)
+        # The model a client named is its text too, kept even on a request
+        # refused for naming no model the gateway serves.
+        model_id = strip_null_bytes(model_id)
+        served_model_id = strip_null_bytes(served_model_id)
         # Keep only the response identity even when full-content logging is
         # disabled. This joins a native agent message to its measured request;
         # a caller-supplied metadata value must never impersonate that identity.
@@ -356,11 +451,24 @@ class PostgresLogStore(LogStore):
         agent = agent_name_from_prompt(prompt, system=system_field)
         if agent is not None:
             sanitized_metadata = {**(sanitized_metadata or {}), "agent": agent}
+        # What is wrong with a response that came back as a success (a loop, no
+        # output, a missing tool call): derived here, so every surface has it,
+        # and recorded independent of full-content storage. The Anthropic
+        # surface keeps ``tool_choice`` in its body, the others in ``params``.
+        tool_choice = (params or {}).get("tool_choice")
+        if tool_choice is None and isinstance(request_payload, dict):
+            tool_choice = request_payload.get("tool_choice")
+        output_md = output_metadata(
+            response if unfiltered_response is None else unfiltered_response,
+            status_code=status_code,
+            tool_choice=tool_choice,
+        )
+        if output_md:
+            sanitized_metadata = {**(sanitized_metadata or {}), **output_md}
 
-        # Promote the served model/endpoint into queryable columns. served_model
-        # defaults to model_id (already the resolved model on the Anthropic
-        # surface; requested == served on completions); callers pass it
-        # explicitly when the served model diverges. served_endpoint is recovered
+        # Promote the served model/endpoint into queryable columns. The surfaces
+        # pass served_model, the model behind an alias, once a request has a
+        # route; a row without it names model_id. served_endpoint is recovered
         # from the routing metadata using the same fallback chain as the admin
         # routing view (endpoint_id -> routewise primary -> base_url -> provider).
         served_model = served_model_id or model_id
@@ -658,6 +766,48 @@ class PostgresLogStore(LogStore):
         async with history_read_connection(self.pool) as conn:
             return await user_usage_rollup.fetch_usage_windows(conn, user_id, windows)
 
+    async def get_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        """Return the user's days and breakdown for the dashboard (:mod:`.user_activity`).
+
+        The answer is kept for :data:`USER_ACTIVITY_CACHE_TTL_SEC` per user and
+        period, and concurrent calls for the same share one read.
+        """
+        activity = await self._user_activity.get(
+            (user_id, days), lambda: self._read_user_activity(user_id, days)
+        )
+        # Callers get their own copy: the cached one answers the next caller.
+        return copy.deepcopy(activity)
+
+    async def _read_user_activity(self, user_id: str, days: int) -> dict[str, Any]:
+        # A history read, as the usage above.
+        async with history_read_connection(self.pool) as conn:
+            return await user_activity.fetch_activity(conn, user_id, days)
+
+    async def get_user_active_hours(
+        self, user_id: str, days: int, timezone: str = "UTC"
+    ) -> dict[str, Any]:
+        """Return the user's requests by weekday and hour (:mod:`.user_active_hours`).
+
+        The answer is kept for :data:`USER_ACTIVE_HOURS_CACHE_TTL_SEC` per user,
+        period and time zone, and concurrent calls for the same share one read.
+        """
+        # The zone counted in: UTC whatever a non-zone's spelling, and a link as
+        # its zone, so each zone has one cache entry, not one per name.
+        timezone = user_active_hours.resolve_timezone(timezone)
+        hours = await self._user_active_hours.get(
+            (user_id, days, timezone),
+            lambda: self._read_user_active_hours(user_id, days, timezone),
+        )
+        # Callers get their own copy: the cached one answers the next caller.
+        return copy.deepcopy(hours)
+
+    async def _read_user_active_hours(
+        self, user_id: str, days: int, timezone: str
+    ) -> dict[str, Any]:
+        # A history read, as the usage above.
+        async with history_read_connection(self.pool) as conn:
+            return await user_active_hours.fetch_active_hours(conn, user_id, days, timezone)
+
     async def get_batch_usage(
         self,
         user_ids: list[str],
@@ -702,51 +852,29 @@ class PostgresLogStore(LogStore):
     ) -> dict[str, Any]:
         """Return usage detail for admin user-detail view.
 
+        Spend and requests today and this month are read through the daily
+        rollup (:func:`user_usage_rollup.fetch_usage_windows`), as the user's
+        own dashboard reads them: the same figures as summing the account's
+        ``api_logs`` rows, without reading a busy account's month of rows.
+        ``models_used`` names the models of the account's newest
+        :data:`USER_DETAIL_MODELS_WINDOW` requests of the last 30 days, and
+        ``models_used_capped`` says it made more than that in them, older ones
+        unread.
+
         The all-time turn averages (``avg_turns``, ``avg_user_turns``) and
         ``ask_question_fraction`` (measured over just the early-conversation
         requests, see ``user_usage_rollup.ASK_QUESTION_TURN_CAP``) are read
         through the daily rollup in :mod:`serving.storage.user_usage_rollup`.
         They are computed only when ``include_activity_stats`` is set; otherwise
         those keys are ``None`` and the admin UI loads them on demand behind a
-        button. The remaining fields are time-bounded (or an indexed ``MAX``)
+        button. The remaining fields are bounded reads (or an indexed ``MAX``)
         and are always computed.
         """
         avg_turns: float | None = None
         avg_user_turns: float | None = None
         ask_question_fraction: float | None = None
         async with self.pool.acquire() as conn:
-            today = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
-                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-            month = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
-                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-            models_rows = await conn.fetch(
-                """
-                SELECT DISTINCT model_id FROM api_logs
-                WHERE user_id = $1 AND timestamp >= NOW() - INTERVAL '30 days'
-                ORDER BY model_id
-                """,
-                user_id,
-            )
-            last_req = await conn.fetchrow(
-                "SELECT MAX(timestamp) AS ts FROM api_logs WHERE user_id = $1",
-                user_id,
-            )
+            usage = await _read_account_usage(conn, user_id)
             if include_activity_stats:
                 # All-time, read through the daily rollup (see user_usage_rollup).
                 metrics = (await user_usage_rollup.fetch_metrics(conn, [user_id])).get(user_id)
@@ -758,15 +886,17 @@ class PostgresLogStore(LogStore):
                         "ask_question_fraction"
                     ]
 
+        today, month = usage["today"], usage["month"]
         return {
-            "usage_today_usd": float(today["cost"]) if today else 0.0,
-            "usage_today_amount": today.get("cost_amount") if today else 0.0,
-            "usage_today_requests": int(today["reqs"]) if today else 0,
-            "usage_month_usd": float(month["cost"]) if month else 0.0,
-            "usage_month_amount": month.get("cost_amount") if month else 0.0,
-            "usage_month_requests": int(month["reqs"]) if month else 0,
-            "models_used": [r["model_id"] for r in models_rows],
-            "last_request_at": last_req["ts"] if last_req and last_req["ts"] else None,
+            "usage_today_usd": today["cost_usd"],
+            "usage_today_amount": today["cost_amount"],
+            "usage_today_requests": today["requests"],
+            "usage_month_usd": month["cost_usd"],
+            "usage_month_amount": month["cost_amount"],
+            "usage_month_requests": month["requests"],
+            "models_used": usage["models_used"],
+            "models_used_capped": usage["models_used_capped"],
+            "last_request_at": usage["last_request_at"],
             "avg_turns": avg_turns,
             "avg_user_turns": avg_user_turns,
             "ask_question_fraction": ask_question_fraction,
@@ -786,7 +916,9 @@ class PostgresLogStore(LogStore):
         if not user_ids:
             return {}
         async with self.pool.acquire() as conn:
-            metrics = await user_usage_rollup.fetch_metrics(conn, user_ids)
+            metrics = await user_usage_rollup.fetch_metrics(
+                conn, user_ids, user_usage_rollup.TURN_METRICS
+            )
         return {uid: user_usage_rollup.turn_averages(m) for uid, m in metrics.items()}
 
     async def get_bulk_user_ask_question_fractions(
@@ -809,7 +941,9 @@ class PostgresLogStore(LogStore):
         if not user_ids:
             return {}
         async with self.pool.acquire() as conn:
-            metrics = await user_usage_rollup.fetch_metrics(conn, user_ids)
+            metrics = await user_usage_rollup.fetch_metrics(
+                conn, user_ids, user_usage_rollup.ASK_QUESTION_METRICS
+            )
         return {
             uid: user_usage_rollup.ask_question_share(m)
             for uid, m in metrics.items()
@@ -881,54 +1015,20 @@ class PostgresLogStore(LogStore):
             self._duplicate_scan_lock.release()
 
     async def get_key_detail_usage(self, user_id: str) -> dict[str, Any]:
-        """Return usage detail for admin key-detail view."""
-        async with self.pool.acquire() as conn:
-            today = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
-                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-            month = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost,
-                       COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost_amount, COUNT(*) AS reqs
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-            models_rows = await conn.fetch(
-                """
-                SELECT DISTINCT model_id FROM api_logs
-                WHERE user_id = $1 AND timestamp >= NOW() - INTERVAL '30 days'
-                ORDER BY model_id
-                """,
-                user_id,
-            )
-            last_req = await conn.fetchrow(
-                "SELECT MAX(timestamp) AS ts FROM api_logs WHERE user_id = $1",
-                user_id,
-            )
+        """Return usage detail for admin key-detail view.
 
+        The account's usage as the user detail reads it
+        (:meth:`get_user_detail_usage`): today and this month through the daily
+        rollup, and the models of its newest requests of the last 30 days.
+        """
+        async with self.pool.acquire() as conn:
+            usage = await _read_account_usage(conn, user_id)
         return {
-            "today": {
-                "cost_usd": float(today["cost"]) if today else 0.0,
-                "cost_amount": today.get("cost_amount") if today else 0.0,
-                "requests": int(today["reqs"]) if today else 0,
-            },
-            "this_month": {
-                "cost_usd": float(month["cost"]) if month else 0.0,
-                "cost_amount": month.get("cost_amount") if month else 0.0,
-                "requests": int(month["reqs"]) if month else 0,
-            },
-            "models_used": [r["model_id"] for r in models_rows],
-            "last_request_at": last_req["ts"] if last_req and last_req["ts"] else None,
+            "today": _window_usage(usage["today"]),
+            "this_month": _window_usage(usage["month"]),
+            "models_used": usage["models_used"],
+            "models_used_capped": usage["models_used_capped"],
+            "last_request_at": usage["last_request_at"],
         }
 
     # -- analytics -----------------------------------------------------------
@@ -1249,10 +1349,9 @@ class PostgresLogStore(LogStore):
         stored results, computed over every row, are dropped
         (:func:`admin_view_results.clear`).  Experiment results naming the
         account as caller or credential owner are deleted too
-        (:func:`experiment_store.purge_user`).  ``email_broadcast_recipients`` is created
-        by ``DatabaseLogger.initialize`` (``database.py``) — when the
-        broadcast subsystem hasn't been provisioned, that DELETE is skipped
-        via a savepoint and the key is omitted from the result.
+        (:func:`experiment_store.purge_user`).  If the
+        ``email_broadcast_recipients`` table is absent, a savepoint lets the
+        purge skip that DELETE and omit the key from the result.
 
         ``api_logs`` names an account two ways, and a purge that missed either
         would leave the deleted id readable in the admin request view.

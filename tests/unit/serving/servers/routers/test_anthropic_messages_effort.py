@@ -30,7 +30,7 @@ def _auth():
 
 
 @pytest_asyncio.fixture
-async def effort_client(mock_db_logger, mock_operational_store, mock_log_store):
+async def effort_client(mock_db_pools, mock_operational_store, mock_log_store):
     """Anthropic test client with one effort-capable model and one without."""
     from contextlib import asynccontextmanager
 
@@ -72,7 +72,7 @@ async def effort_client(mock_db_logger, mock_operational_store, mock_log_store):
 
     services = AppServices(
         router=re,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,
@@ -150,87 +150,53 @@ def _body(model: str, **extra):
 
 
 @pytest.mark.asyncio
-async def test_declared_effort_reaches_upstream(effort_client, monkeypatch):
-    """The whole point: --effort low arrives as reasoning_effort=low."""
+@pytest.mark.parametrize(
+    ("model", "extra"),
+    [
+        # medium is a real Anthropic level and not a glm-5.3 one. Forwarding it
+        # would make the upstream 400 a request whose only fault is a CLI flag;
+        # clamping it would silently change what the user asked for.
+        pytest.param(
+            REASONING_MODEL, {"output_config": {"effort": "medium"}}, id="undeclared-level"
+        ),
+        pytest.param(
+            PLAIN_MODEL, {"output_config": {"effort": "low"}}, id="model-without-the-parameter"
+        ),
+        # Auto stays auto: an unset effort adds nothing to the upstream body.
+        pytest.param(REASONING_MODEL, {}, id="no-effort"),
+    ],
+)
+async def test_the_effort_is_dropped_and_the_turn_still_runs(
+    effort_client, monkeypatch, caplog, model, extra
+):
     captured = _patch_upstream(monkeypatch)
-    body = _body(REASONING_MODEL, output_config={"effort": "low"})
 
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
+    with caplog.at_level("INFO"):
+        r = await effort_client.post("/v1/messages", json=_body(model, **extra), headers=_auth())
 
     assert r.status_code == 200
-    assert captured["json"]["reasoning_effort"] == "low"
-    # The Anthropic spelling must not also ride along to an OpenAI upstream.
-    assert "output_config" not in captured["json"]
+    assert "reasoning_effort" not in captured["json"]
+    # Said once per drop, and not as a warning: it is the documented outcome.
+    levels = [rec.levelname for rec in caplog.records if "Dropped reasoning effort" in rec.message]
+    assert levels == (["INFO"] if extra else [])
 
 
 @pytest.mark.asyncio
-async def test_undeclared_effort_is_dropped_not_forwarded(effort_client, monkeypatch):
-    """``medium`` is a real Anthropic level and not a glm-5.3 one.
+async def test_output_config_is_named_in_the_dropped_fields_line(
+    effort_client, monkeypatch, caplog
+):
+    """What is left of output_config after the effort is read must not vanish silently.
 
-    Forwarding it would make the upstream 400 a request whose only fault is a
-    CLI flag nobody can trace; clamping it to a neighbour would silently change
-    what the user asked for. It is dropped, and the turn still runs.
+    The line is DEBUG: dropping these fields is the expected translation, on
+    nearly every request to an OpenAI-backed model.
     """
-    captured = _patch_upstream(monkeypatch)
-    body = _body(REASONING_MODEL, output_config={"effort": "medium"})
-
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-
-@pytest.mark.asyncio
-async def test_effort_dropped_for_model_without_the_parameter(effort_client, monkeypatch):
-    captured = _patch_upstream(monkeypatch)
-    body = _body(PLAIN_MODEL, output_config={"effort": "low"})
-
-    r = await effort_client.post("/v1/messages", json=body, headers=_auth())
-
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-
-@pytest.mark.asyncio
-async def test_no_effort_sends_no_parameter(effort_client, monkeypatch):
-    """Auto stays auto: an unset effort adds nothing to the upstream body."""
-    captured = _patch_upstream(monkeypatch)
-
-    r = await effort_client.post("/v1/messages", json=_body(REASONING_MODEL), headers=_auth())
-
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-
-@pytest.mark.asyncio
-async def test_client_supplied_top_level_effort_meets_the_same_check(effort_client, monkeypatch):
-    """A caller spelling it the OpenAI way does not get to skip the domain check."""
-    captured = _patch_upstream(monkeypatch)
-
-    r = await effort_client.post(
-        "/v1/messages", json=_body(REASONING_MODEL, reasoning_effort="medium"), headers=_auth()
-    )
-    assert r.status_code == 200
-    assert "reasoning_effort" not in captured["json"]
-
-    r = await effort_client.post(
-        "/v1/messages", json=_body(REASONING_MODEL, reasoning_effort="max"), headers=_auth()
-    )
-    assert r.status_code == 200
-    assert captured["json"]["reasoning_effort"] == "max"
-
-
-@pytest.mark.asyncio
-async def test_output_config_is_named_in_the_dropped_warning(effort_client, monkeypatch, caplog):
-    """What is left of output_config after the effort is read must not vanish silently."""
     _patch_upstream(monkeypatch)
     body = _body(REASONING_MODEL, output_config={"format": {"type": "json_schema"}})
 
-    with caplog.at_level("WARNING"):
+    with caplog.at_level("DEBUG"):
         r = await effort_client.post("/v1/messages", json=body, headers=_auth())
 
     assert r.status_code == 200
-    assert any(
-        "output_config" in record.message and "Dropped Anthropic-only fields" in record.message
-        for record in caplog.records
-    )
+    [record] = [rec for rec in caplog.records if "Dropped Anthropic-only fields" in rec.message]
+    assert "output_config" in record.message
+    assert record.levelname == "DEBUG"

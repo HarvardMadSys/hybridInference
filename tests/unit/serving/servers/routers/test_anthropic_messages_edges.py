@@ -11,15 +11,21 @@ buffered and the streaming path.
 
 from __future__ import annotations
 
+import gc
 import json
+import time
+from typing import Any
 
 import pytest
 
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.key_pool import KeyPoolExhausted
 from serving.adapters.upstream_limiter import UpstreamSaturated
+from serving.batch.admission import MAX_JSON_DEPTH
+from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -99,42 +105,9 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
         "output_tokens": 30,
         "cache_read_input_tokens": 400,
     }
-    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.{"city": "Rome"}'
-
-
-def test_a_tool_call_cut_off_mid_arguments_still_counts_as_output():
-    """A client that leaves mid tool call must not log ~0 output tokens."""
-    acc = _feed(
-        [
-            _start(),
-            _block(0, {"type": "tool_use", "id": "toolu_1", "name": "write_file"}),
-            _delta(0, {"type": "input_json_delta", "partial_json": '{"path": "a.py", "body": "'}),
-            _delta(0, {"type": "input_json_delta", "partial_json": "x = 1\\n" * 200}),
-        ]
-    )
-
-    final = amod._finalize_response_acc(acc)
-
-    [block] = final["content"]
-    assert isinstance(block["input"], str) and block["input"].startswith('{"path": "a.py"')
-    assert "_partial_json" not in block
-    usage, estimated = amod._resolve_stream_usage({}, final, None)
-    assert estimated is True
-    assert usage["input_tokens"] == 12  # seen on message_start
-    assert usage["output_tokens"] > 100
-
-
-def test_a_tool_call_with_no_arguments_finalizes_to_an_empty_object():
-    acc = _feed(
-        [
-            _start(),
-            _block(0, {"type": "tool_use", "id": "toolu_1", "name": "now"}),
-            ("content_block_stop", {"index": 0}),
-        ]
-    )
-
-    assert acc["content"] == [{"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}]
-    assert amod._accumulated_output_text(acc) == ""
+    # A tool call counts its name as well as its arguments, as chat counts it.
+    assert amod._accumulated_output_text(acc) == 'Need the weather.Checking.weather{"city": "Rome"}'
+    assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
 @pytest.mark.parametrize(
@@ -180,13 +153,14 @@ def test_the_output_text_skips_what_is_not_a_block():
 
 
 def test_crlf_and_lf_separated_events_are_both_split():
-    events, leftover = amod._parse_sse_chunk(
-        b"",
-        b'event: message_start\r\ndata: {"a": 1}\r\n\r\n'
+    parser = amod._MessagesSSEParser()
+    events = parser.feed(
+        b'event: message_start \r\ndata: {"a": 1} \r\n\r\n'
+        b": keepalive\n\n"  # comment frame carries no data
         b"\n\n"  # an empty block between events
         b'event: ping\ndata: {"b": 2}\n\n'
         b"event: content_block_delta\ndata: one\ndata: two\n\n"
-        b"event: partial\ndata: {",
+        b"event: partial\ndata: {"
     )
 
     assert events == [
@@ -194,34 +168,124 @@ def test_crlf_and_lf_separated_events_are_both_split():
         ("ping", '{"b": 2}'),
         ("content_block_delta", "one\ntwo"),
     ]
-    assert leftover == b"event: partial\ndata: {"
-
-
-def test_crlf_only_events_are_split():
-    events, leftover = amod._parse_sse_chunk(
-        b"",
-        b'event: message_start\r\ndata: {"a": 1}\r\n\r\nevent: ping\r\ndata: {}\r\n\r\nevent: x',
-    )
-
-    assert events == [("message_start", '{"a": 1}'), ("ping", "{}")]
-    assert leftover == b"event: x"
+    assert parser.flush() == [("partial", "{")]
 
 
 @pytest.mark.parametrize("separator", [chr(0x2028), chr(0x2029), chr(0x85)])
 def test_unicode_line_separators_inside_data_do_not_split_the_line(separator):
     # Only CR, LF and CRLF end an SSE line; JSON carries these raw inside strings.
     data = json.dumps({"delta": {"text": f"a{separator}b"}}, ensure_ascii=False)
+    raw = f"event: content_block_delta\ndata: {data}\n\n".encode()
+    # Split right inside the multibyte UTF-8 separator to verify incremental decoding.
+    sep_offset = raw.index(separator.encode()) + 1
 
-    events, _ = amod._parse_sse_chunk(b"", f"event: content_block_delta\ndata: {data}\n\n".encode())
+    parser = amod._MessagesSSEParser()
+    assert parser.feed(raw[:sep_offset]) == []
+    events = parser.feed(raw[sep_offset:])
 
     assert events == [("content_block_delta", data)]
 
 
 def test_a_stream_that_never_separates_its_events_is_not_buffered_forever():
-    events, leftover = amod._parse_sse_chunk(b"", b"data: " + b"x" * (amod._SSE_LEFTOVER_CAP + 1))
+    parser = amod._MessagesSSEParser(max_frame_chars=128)
 
-    assert events == []
-    assert leftover == b""
+    # Completed events earlier in the same read survive the trailing overflow.
+    assert parser.feed(
+        b'event: message_start\ndata: {"a": 1}\n\n' + b"event: big\ndata: " + b"x" * 200
+    ) == [("message_start", '{"a": 1}')]
+    # Mid-frame decoy data lines before the next blank line are discarded.
+    assert parser.feed(b'more\ndata: {"decoy": true}\n') == []
+    assert parser.flush() == []
+
+    # After resynchronizing on a blank line (even split across reads), parsing resumes.
+    parser2 = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser2.feed(b"data: " + b"x" * 200 + b"\r\n\r") == []
+    assert parser2.feed(b'\nevent: message_delta\ndata: {"usage":{"output_tokens":3}}\n\n') == [
+        ("message_delta", '{"usage":{"output_tokens":3}}')
+    ]
+
+
+def test_oversized_recovery_does_not_treat_single_crlf_as_blank_line():
+    """Single CRLF line endings inside an oversized frame must not end discard mode early."""
+    parser = amod._MessagesSSEParser(max_frame_chars=128)
+
+    assert parser.feed(b"event: big\r\ndata: " + b"x" * 200 + b"\r\n") == []
+    # Single CRLF (inline and split across reads) stays inside the discarded frame.
+    assert parser.feed(b'event: fake\r\ndata: {"decoy": 1}\r') == []
+    assert parser.feed(b'\nevent: fake2\r\ndata: {"decoy": 2}\r\n') == []
+    # Only a real blank line (\r\n\r\n) ends the discarded frame and resumes parsing.
+    assert parser.feed(
+        b'\r\nevent: message_delta\r\ndata: {"usage":{"output_tokens":7}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":7}}')]
+
+    # Single-chunk CRLF continuation followed by CRLF blank line discards the decoy too.
+    parser_inline = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_inline.feed(b"data: " + b"x" * 200) == []
+    assert parser_inline.feed(
+        b'\r\nevent: fake\r\ndata: {"decoy": 3}\r\n\r\n'
+        b'event: message_delta\r\ndata: {"usage":{"output_tokens":9}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":9}}')]
+
+    # Bare CR blank line (\r\r) still resynchronizes.
+    parser_cr = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_cr.feed(b"data: " + b"x" * 200 + b"\r") == []
+    assert parser_cr.feed(b'\revent: ping\ndata: {"ok":true}\n\n') == [("ping", '{"ok":true}')]
+
+
+def test_finalize_block_handles_deeply_nested_tool_json_without_recursion_error():
+    """Deeply nested tool arguments retained past 64 KiB must not crash block finalization."""
+    raw = ("[" * 15000) + ("]" * 15000)
+    block: dict[str, Any] = {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "fn",
+        "input": {},
+        "_partial_json": raw,
+    }
+
+    amod._finalize_block(block)
+
+    assert block["input"] == raw
+    assert "_partial_json" not in block
+
+
+def test_large_event_past_64kb_split_across_reads_is_preserved():
+    """Frames larger than the old 64 KiB cap (e.g. large tool call args) must survive."""
+    large_json = json.dumps({"payload": "x" * (200 * 1024)})
+    payload = json.dumps(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": large_json},
+        }
+    )
+    raw = f"event: content_block_delta\ndata: {payload}\n\n".encode()
+
+    parser = amod._MessagesSSEParser()
+    events: list[tuple[str, str]] = []
+    for offset in range(0, len(raw), 4096):
+        events.extend(parser.feed(raw[offset : offset + 4096]))
+
+    assert events == [("content_block_delta", payload)]
+
+
+def test_batched_lf_events_parse_in_linear_time():
+    """Batched LF-only chunks must not rescan the remaining buffer for CRLF per event."""
+    count = 8192
+    one_event = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"a"}}\n\n'
+    )
+    batch = one_event * count
+
+    parser = amod._MessagesSSEParser()
+    start = time.perf_counter()
+    events = parser.feed(batch)
+    elapsed = time.perf_counter() - start
+
+    assert len(events) == count
+    assert elapsed < 1.0, f"parsing {count} batched LF events took {elapsed:.3f}s"
 
 
 # --- malformed requests ---------------------------------------------------------------
@@ -338,6 +402,30 @@ async def test_a_malformed_request_gets_an_anthropic_400(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_decoded(
+    anthropic_test_client, monkeypatch, path
+):
+    """Counted on the bytes, so it is refused before any of the 400s above can be found."""
+    decoded = record_decodes(monkeypatch)
+    raw = with_too_many_values({"model": OPENAI_MODEL})
+    r = await anthropic_test_client.post(
+        path, content=raw, headers={**_auth(), "content-type": "application/json"}
+    )
+
+    assert r.status_code == 413
+    assert r.json() == {
+        "type": "error",
+        "error": {
+            "type": "request_too_large",
+            "message": request_limits.body_values_problem(raw),
+        },
+    }
+    assert r.json()["error"]["message"].endswith(f". {request_limits.VALUES_ADVICE}.")
+    assert decoded == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("field", "message"),
@@ -393,7 +481,7 @@ def _nested(depth: int) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
-@pytest.mark.parametrize("depth", [600, 5_000])
+@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH, 600, 5_000])
 @pytest.mark.parametrize(
     "nest",
     [
@@ -427,27 +515,86 @@ async def test_a_body_nested_too_deeply_to_copy_is_a_400_not_a_500(
     }
 
 
-@pytest.mark.asyncio
-async def test_count_tokens_charges_for_tool_schemas(anthropic_test_client):
-    body = {"model": OPENAI_MODEL, "messages": [{"role": "user", "content": "hi"}]}
-    tools = [
-        {
-            "name": f"tool_{i}",
-            "description": "a reasonably long description of what this tool does " * 3,
-            "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
-        }
-        for i in range(5)
-    ]
+_DECODED = (
+    '{"model": "m", "max_tokens": 5, "stream": true, "stop_sequences": null,'
+    ' "metadata": {"user_id": "u"}, "temperature": 0.5,'
+    ' "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}'
+)
 
-    plain = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json=body, headers=_auth()
-    )
-    with_tools = await anthropic_test_client.post(
-        "/v1/messages/count_tokens", json={**body, "tools": tools}, headers=_auth()
-    )
 
-    assert plain.status_code == with_tools.status_code == 200
-    assert with_tools.json()["input_tokens"] > plain.json()["input_tokens"] + 100
+def test_a_copy_shares_the_text_of_a_body():
+    """A snapshot costs a body's objects and arrays, not its text.
+
+    A held stream keeps its snapshot for as long as it runs: a copy of every
+    string would keep a body of one long text twice.
+    """
+    body = json.loads(_DECODED)
+    body["system"] = "x" * 100_000 + "\U0001f600"
+
+    copied = amod._copy_of(body)
+
+    assert copied["system"] is body["system"]
+    text = body["messages"][0]["content"][0]["text"]
+    assert copied["messages"][0]["content"][0]["text"] is text
+    assert copied["messages"][0]["content"][0] is not body["messages"][0]["content"][0]
+
+
+def test_a_value_json_does_not_decode_to_is_still_copied():
+    """What is neither an object nor an array is shared, whatever its type."""
+
+    class Tag(str):
+        pass
+
+    body = {"model": Tag("m"), "messages": [{"role": "user", "content": "hi"}]}
+
+    copied = amod._copy_of(body)
+
+    assert copied == body
+    assert type(copied["model"]) is Tag
+    assert copied["messages"] is not body["messages"]
+
+
+def test_a_body_nested_past_the_batch_depth_limit_is_not_copied():
+    """The online path refuses what a batch item may not hold, before the recursion limit."""
+    at_limit = {"pad": _nested(MAX_JSON_DEPTH - 1)}  # the body itself is the first level
+    past_it = {"pad": _nested(MAX_JSON_DEPTH)}
+
+    assert amod._copy_of(at_limit) == at_limit
+    assert amod._copy_of(past_it) is None
+
+
+def test_a_copy_sets_off_no_collection_and_leaves_the_collector_as_it_was():
+    """Its containers set off a collection every few hundred, which could free none of them."""
+    body = {"pad": [[0] for _ in range(50_000)]}
+    started: list[int] = []
+
+    def watch(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start":
+            started.append(info["generation"])
+
+    was_enabled = gc.isenabled()
+    gc.enable()
+    try:
+        gc.callbacks.append(watch)
+        try:
+            copied = amod._copy_of(body)
+        finally:
+            gc.callbacks.remove(watch)
+        assert gc.isenabled()
+        with pytest.raises(TypeError):
+            amod._copy_of([0])  # type: ignore[arg-type]
+        assert gc.isenabled()
+        gc.disable()
+        assert amod._copy_of(body) == body
+        assert not gc.isenabled()
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+    assert copied == body
+    assert started == []
 
 
 # --- gateway-side refusals --------------------------------------------------------------

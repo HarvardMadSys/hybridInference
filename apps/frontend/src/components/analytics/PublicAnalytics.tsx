@@ -8,20 +8,17 @@ import {
   keepDocumentSignedOut,
   reloadDocument,
 } from '@/lib/api/client';
+import { holdCredentialChannel } from '@/lib/auth/tabCredentials';
 
 /**
  * The public pages a visitor may be counted on: ones that hold no credential
  * and carry no token. The sign-in, sign-up and password pages are left out --
  * a form for a password, and a reset or verification token in the URL, which
- * the counter would report -- and so is everything behind a sign-in.
+ * the counter would report -- and so is everything behind a sign-in. So is
+ * /openinfra, which asks for the password to its fine history and keeps it for
+ * the tab: a counted page drops one kept earlier (`keepDocumentSignedOut`).
  */
-const ANALYTICS_PATHS: ReadonlySet<string> = new Set([
-  '/',
-  '/terms',
-  '/stats',
-  '/openinfra',
-  '/team',
-]);
+const ANALYTICS_PATHS: ReadonlySet<string> = new Set(['/', '/terms', '/stats', '/team']);
 
 export function isAnalyticsPath(pathname: string | null): boolean {
   if (!pathname) return false;
@@ -38,14 +35,89 @@ let analyticsDocument: boolean | undefined;
 // Once per document: the counter counts the page view it loads on.
 let counterStarted = false;
 
+/**
+ * What a browser fires at a page it shows in the tab after keeping it hidden:
+ * one it restores from its back-forward cache gets `resume` (Chromium browsers
+ * only), `visibilitychange` and `pageshow`, in this order; one Chrome
+ * prerendered gets `visibilitychange` and then `prerenderingchange` when it is
+ * activated. `pagereveal` follows either, when the page is next rendered.
+ */
+const SHOWN_EVENTS = ['resume', 'visibilitychange', 'pageshow', 'prerenderingchange'] as const;
+
+/**
+ * Keep the token and the history password from the counter's handlers when
+ * the browser shows this document after keeping it hidden, the counter perhaps
+ * in it already:
+ *
+ * - from its back-forward cache. The pages the tab showed meanwhile shared its
+ *   sessionStorage, and one may have signed in or been given the password.
+ * - once Chrome activates it after prerendering it. Until then the page ran
+ *   against a copy of the tab's sessionStorage, which its first render emptied
+ *   of both; just before `prerenderingchange` Chrome puts the tab's own in that
+ *   copy's place, with whatever the tab kept there.
+ *
+ * Both values are dropped again, on each of SHOWN_EVENTS. Waiting for
+ * `pageshow` would be too late: Chrome fires `resume` and `visibilitychange`
+ * first, and a handler the counter added for either would read both. On
+ * activation both arrive after `visibilitychange`, just before
+ * `prerenderingchange`. These listeners are added on window in the capture
+ * phase, before the counter can be added: an event fired at the document
+ * reaches them before any listener on it, and any listener the counter adds on
+ * window comes after them, as does `pagereveal`. They drop both values on every
+ * such event -- a counted document never keeps either itself, so a needless
+ * drop costs nothing.
+ *
+ * Dropping them is not enough. After `pageshow` Chrome delivers the `storage`
+ * events the tab's sessionStorage raised while the page was cached, and each
+ * carries the value a later page wrote, whatever the storage holds by then. A
+ * `storage` event is fired at the window and goes no further, and a capturing
+ * listener there, added before the counter can be, stops every one for
+ * sessionStorage before any listener the counter adds on window, or as
+ * `onstorage`, sees it. A counted document has no use for them. Those for
+ * localStorage, which carry the theme between tabs, pass.
+ *
+ * All of these last as long as the document, as the counter does once added.
+ * They reach listeners on this window and its document only: a same-origin
+ * frame the counter creates gets its own copy of every `storage` event, which
+ * this page cannot stop. A timer or other task the counter scheduled before
+ * the page was cached or activated runs when the browser chooses -- Chrome runs
+ * one set as the page was hidden or frozen only after `resume`,
+ * `visibilitychange` and `pageshow`, but that order is the browser's, not this
+ * page's. So this is a backstop against handlers the counter adds, not against
+ * a counter that tampers with the page, which can undo all of it. By default
+ * Chrome restores no page served `no-store`, as the console's are, and it
+ * evicts a cached page that a BroadcastChannel message reaches: every sign-in
+ * sends one on the accounts channel (src/lib/auth/accountSync.ts), and keeping
+ * the history password one on a channel this document holds open for the
+ * purpose (src/lib/auth/tabCredentials.ts).
+ */
+function keepSignedOutWhenShown(): void {
+  for (const type of SHOWN_EVENTS) {
+    window.addEventListener(type, () => keepDocumentSignedOut(), { capture: true });
+  }
+  const tabStorage = window.sessionStorage;
+  window.addEventListener(
+    'storage',
+    (event) => {
+      if (event.storageArea === tabStorage) event.stopImmediatePropagation();
+    },
+    { capture: true },
+  );
+}
+
 function decideDocument(signedOut: boolean, pathname: string | null): boolean {
   const eligible = signedOut && isAnalyticsPath(pathname);
   if (typeof window === 'undefined') return eligible;
   if (analyticsDocument === undefined) {
     analyticsDocument = eligible;
     // From the first render, which runs before any effect: before
-    // AuthProvider's first look for a session, or anyone else's.
-    if (eligible) keepDocumentSignedOut();
+    // AuthProvider's first look for a session, or anyone else's, and before
+    // the counter can be added.
+    if (eligible) {
+      keepDocumentSignedOut();
+      keepSignedOutWhenShown();
+      holdCredentialChannel();
+    }
   }
   return analyticsDocument;
 }
@@ -101,6 +173,20 @@ function startCounter(project: number, securityKey: string, nonce: string | unde
  * for a visitor with no session (`signedOut`, from the request's cookies), and
  * that document never becomes a signed-in one (`keepDocumentSignedOut`):
  *
+ * - it drops the token and the OpenInfra history password an earlier page in
+ *   the tab may have left in `sessionStorage`. A later page in the tab may
+ *   leave them there again while the browser keeps this document in its
+ *   back-forward cache, and a document Chrome prerendered meets them only once
+ *   it is activated, when the tab's sessionStorage takes the place of its copy.
+ *   So when the browser shows it, the document drops them before any handler
+ *   the counter added on its window or document for `resume`,
+ *   `visibilitychange`, `pageshow` or `prerenderingchange` runs, and keeps from
+ *   the counter's handlers on the window the `storage` events that carry them
+ *   (keepSignedOutWhenShown). That is a backstop against handlers the counter
+ *   adds, not against a counter that tampers with the page. A later page in
+ *   the tab that keeps the password says so on a channel the document holds
+ *   open (holdCredentialChannel), and Chrome then evicts the document from its
+ *   cache rather than show it again;
  * - it mints no token and installs none: a sign-in answered anyway, or a
  *   session signed in from another tab, is taken up by reloading the page;
  * - leaving the public pages -- for the sign-in form, say -- reloads it too,

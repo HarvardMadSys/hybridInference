@@ -544,9 +544,7 @@ export function sharedEndpoint(
 ): { route: ProviderRoute; userModel: string } | null {
   const userModels = new Set(
     visibility
-      .filter(
-        (item) => item.effective_required_role !== 'admin' || (item.reserved_for ?? []).length > 0,
-      )
+      .filter((item) => item.effective_required_role !== 'admin' || item.reserved_for.length > 0)
       .map((item) => item.model_id),
   );
   const userEndpoints = new Map<string, string>();
@@ -684,7 +682,7 @@ export function ExperimentEditor({
     [visibility],
   );
   const reservedFor = useMemo(
-    () => new Map(visibility.map((item) => [item.model_id, item.reserved_for ?? []])),
+    () => new Map(visibility.map((item) => [item.model_id, item.reserved_for])),
     [visibility],
   );
   const targetRoutes = useMemo(

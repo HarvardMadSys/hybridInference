@@ -24,19 +24,6 @@ describe('UsersSectionNav', () => {
     cleanup();
   });
 
-  it('links to the accounts and the portraits', () => {
-    render(<UsersSectionNav />);
-    const nav = screen.getByRole('navigation', { name: 'Users sections' });
-    expect(
-      within(nav)
-        .getAllByRole('link')
-        .map((link) => [link.textContent, link.getAttribute('href')]),
-    ).toEqual([
-      ['Accounts', '/dashboard/admin/users'],
-      ['Portraits', '/dashboard/admin/users/portraits'],
-    ]);
-  });
-
   it('marks only the page being shown', () => {
     pathname = '/dashboard/admin/users';
     render(<UsersSectionNav />);

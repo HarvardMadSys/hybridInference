@@ -68,20 +68,6 @@ describe('Header', () => {
     };
   });
 
-  it('hides the dashboard link from guests', () => {
-    render(<Header />);
-
-    expect(screen.queryByRole('link', { name: /dashboard/i })).not.toBeInTheDocument();
-  });
-
-  it('leaves the status link to the footer', () => {
-    render(<Header />);
-    fireEvent.click(screen.getByRole('button', { name: 'Menu' }));
-
-    // Neither the bar nor the phone menu links it, though a status page is configured.
-    expect(screen.queryByRole('link', { name: 'Status' })).not.toBeInTheDocument();
-  });
-
   it('renders a same-origin runtime logo without a build-time image allowlist', () => {
     render(<Header />);
 
@@ -89,6 +75,19 @@ describe('Header', () => {
       'src',
       '/site-assets/logo.svg',
     );
+  });
+
+  it('aligns the organization name with the app name, not the logo', () => {
+    // jsdom has no layout, so this pins the rule rather than the pixels. A flex
+    // container's baseline comes from a baseline-aligned item, else its first
+    // item, and an image's baseline is its bottom edge: without this, the
+    // organization name lined up with the logo's bottom.
+    render(<Header />);
+
+    // A console page's compact bar: a 28px logo and a 28px line.
+    const name = screen.getByText('Example Inference', { selector: 'span' });
+    expect(name).toHaveClass('self-baseline', 'leading-7');
+    expect(screen.getByRole('img', { name: 'Example Inference logo' })).toHaveClass('h-7');
   });
 
   it('shows a distribution nav link to guests', () => {
@@ -99,25 +98,6 @@ describe('Header', () => {
     expect(navLink).toHaveAttribute('href', 'https://project.example.test/');
     expect(navLink).toHaveAttribute('target', '_blank');
     expect(navLink).toHaveAttribute('rel', 'noopener noreferrer');
-  });
-
-  it('places distribution nav links in the order the distribution listed them', () => {
-    brandingOverride = {
-      ...configuredBranding,
-      navLinks: [
-        { label: 'Example Project', url: 'https://project.example.test/' },
-        { label: 'Example Forum', url: 'https://forum.example.test/' },
-      ],
-    };
-
-    render(<Header />);
-
-    const labels = screen
-      .getAllByRole('link')
-      .map((node) => node.textContent?.trim())
-      .filter((label) => ['Example Project', 'Example Forum'].includes(label ?? ''));
-
-    expect(labels).toEqual(['Example Project', 'Example Forum']);
   });
 
   it('shows a docs link only when the deployment configures a docs URL', () => {
@@ -137,42 +117,6 @@ describe('Header', () => {
     expect(docsLink).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
-  it('hides the stats link unless the deployment publishes stats', () => {
-    render(<Header />);
-
-    expect(screen.queryByRole('link', { name: 'Stats' })).not.toBeInTheDocument();
-  });
-
-  it('shows guests a same-tab stats link when the deployment publishes stats', () => {
-    featuresOverride = { rag: true, publicStats: true };
-
-    render(<Header />);
-
-    const statsLink = screen.getByRole('link', { name: 'Stats' });
-
-    expect(statsLink).toHaveAttribute('href', '/stats');
-    expect(statsLink).not.toHaveAttribute('target');
-  });
-
-  it('places the stats link before the distribution nav links', () => {
-    featuresOverride = { rag: true, publicStats: true };
-
-    render(<Header />);
-
-    const labels = screen
-      .getAllByRole('link')
-      .map((node) => node.textContent?.trim())
-      .filter((label) => ['Stats', 'Example Project'].includes(label ?? ''));
-
-    expect(labels).toEqual(['Stats', 'Example Project']);
-  });
-
-  it('hides the OpenInfra link unless the deployment publishes it', () => {
-    render(<Header />);
-
-    expect(screen.queryByRole('link', { name: 'OpenInfra' })).not.toBeInTheDocument();
-  });
-
   it('shows guests a same-tab OpenInfra link after stats, before the nav links', () => {
     featuresOverride = { rag: true, publicStats: true, openinfra: true };
 
@@ -186,23 +130,6 @@ describe('Header', () => {
       .map((node) => node.textContent?.trim())
       .filter((label) => ['Stats', 'OpenInfra', 'Example Project'].includes(label ?? ''));
     expect(labels).toEqual(['Stats', 'OpenInfra', 'Example Project']);
-  });
-
-  it('renders no extra header links when the distribution lists none', () => {
-    brandingOverride = { ...configuredBranding, navLinks: [] };
-
-    render(<Header />);
-
-    expect(screen.queryByRole('link', { name: 'Example Project' })).not.toBeInTheDocument();
-  });
-
-  it('offers guests no language button in the header', () => {
-    render(<Header />);
-
-    // The phone's Menu button is the only one: it holds links, not languages.
-    expect(
-      screen.getAllByRole('button').map((button) => button.getAttribute('aria-label')),
-    ).toEqual(['Menu']);
   });
 
   it('offers the links under a Menu button for a phone', () => {

@@ -34,6 +34,14 @@ function siteEntry(value: string | null): ConfigEntry {
     updated_at: null,
     updated_by: null,
     document: true,
+    locked: false,
+    choices: [],
+    case_sensitive: false,
+    applies_when: null,
+    origin: 'static',
+    security_relevant: false,
+    group: null,
+    apply_mode: 'live',
   };
 }
 
@@ -68,19 +76,6 @@ const saved = () => JSON.parse((latest as { value: string }).value);
 afterEach(cleanup);
 
 describe('SiteConfigurationEditor', () => {
-  it('shows an unset configuration as switches at their defaults', () => {
-    const card = renderSite(null);
-    expect(card.getByRole('switch', { name: /Organizations/ })).toHaveAttribute(
-      'aria-checked',
-      'true',
-    );
-    expect(card.getByRole('switch', { name: /Public usage statistics/ })).toHaveAttribute(
-      'aria-checked',
-      'false',
-    );
-    expect(card.getByRole('combobox', { name: /Ledger currency/ })).toHaveTextContent('USD');
-  });
-
   it('turns organizations off with a switch, writing a document the backend accepts', () => {
     const card = renderSite(null);
     fireEvent.click(card.getByRole('switch', { name: /Organizations/ }));

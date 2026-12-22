@@ -13,7 +13,13 @@ from serving.config.site_identity import NEUTRAL_DEFAULT, get_site_identity
 from serving.rag.pipeline import system_prompt
 from serving.utils.email import render_broadcast_template, render_markdown_email
 
-_ENV_KEYS = ("SITE_NAME", "SITE_PUBLIC_BASE_URL", "SITE_DOCS_URL", "SITE_SUPPORT_EMAIL")
+_ENV_KEYS = (
+    "SITE_NAME",
+    "SITE_PUBLIC_BASE_URL",
+    "SITE_DOCS_URL",
+    "SITE_SUPPORT_EMAIL",
+    "SITE_QUOTA_NOTE",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -174,6 +180,26 @@ def test_quota_contact_follows_a_configured_identity(monkeypatch):
 
     monkeypatch.setenv("SITE_SUPPORT_EMAIL", "help@acme.example")
     assert _quota_contact() == "help@acme.example"
+
+
+def test_quota_note_is_empty_by_default_and_follows_the_setting(monkeypatch):
+    """Unset, quota help invites an email; set, it says the deployment's note."""
+    from serving.schemas_auth import QuotaInfo
+    from serving.servers.auth import _quota_note
+
+    monkeypatch.setenv("SITE_SUPPORT_EMAIL", "help@acme.example")
+    assert get_site_identity().quota_note == ""
+    unset = QuotaInfo(has_key=True)
+    assert unset.quota_note == ""
+    assert unset.increase_request_message == (
+        "Need more quota? Email help@acme.example and explain your use case."
+    )
+
+    monkeypatch.setenv("SITE_QUOTA_NOTE", "Quotas adjust with load.")
+    assert _quota_note() == "Quotas adjust with load."
+    noted = QuotaInfo(has_key=True)
+    assert noted.quota_note == "Quotas adjust with load."
+    assert noted.increase_request_message == "Quotas adjust with load."
 
 
 def test_usage_insights_targets_the_configured_gateway(monkeypatch):

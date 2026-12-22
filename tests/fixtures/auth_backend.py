@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from serving.servers.deps import AppServices
-from serving.storage.database import DatabaseLogger
+from serving.storage.pools import DatabasePools
 from tests.fixtures import postgres
 from tests.fixtures.auth_helpers import (
     assert_test_db_from_pool,
@@ -54,33 +54,31 @@ def auth_env(monkeypatch):
 async def _init_pg_backend():
     """Initialize PostgreSQL backend for auth tests.
 
-    Returns (db_logger, operational_store, log_store) or raises to skip.
+    Returns (db_pools, operational_store, log_store) or raises to skip.
     """
     from serving.config.settings import get_settings
-    from serving.storage.cache import CachedOperationalStore, InMemoryCache
+    from serving.storage.cache import CachedOperationalStore
+    from serving.storage.cache_backend import InMemoryCache
     from serving.storage.postgres_log import PostgresLogStore
     from serving.storage.postgres_operational import PostgresOperationalStore
 
-    # The entry point brings the database to the full schema first:
-    # DatabaseLogger alone leaves the operational columns (users.signup_reason
-    # and friends) missing on a database nothing else has migrated yet.
-    logger = DatabaseLogger(db_config=await postgres.worker_connect_kwargs())
+    db_pools = DatabasePools(db_config=await postgres.worker_connect_kwargs())
 
     with postgres.connecting(postgres.target().describe()):
-        await logger.initialize()
+        await db_pools.initialize()
 
-    if logger.pool:
-        await assert_test_db_from_pool(logger.pool, context="auth_backend pool")
+    if db_pools.pool:
+        await assert_test_db_from_pool(db_pools.pool, context="auth_backend pool")
 
     settings = get_settings()
-    pg_op = PostgresOperationalStore(logger.pool)
+    pg_op = PostgresOperationalStore(db_pools.pool, request_pool=db_pools.request_pool)
     operational_store = CachedOperationalStore(pg_op, InMemoryCache())
     log_store = PostgresLogStore(
-        logger.pool,
+        db_pools.pool,
         store_full_prompts=settings.db_store_full_content,
     )
 
-    return logger, operational_store, log_store
+    return db_pools, operational_store, log_store
 
 
 # ---------------------------------------------------------------------------
@@ -92,24 +90,24 @@ async def _init_pg_backend():
 async def auth_backend(auth_env):
     """Initialize PostgreSQL storage for auth tests.
 
-    Yields (operational_store, log_store, db_logger_or_none).
+    Yields (operational_store, log_store, db_pools, backend_name).
     """
-    logger, operational_store, log_store = await _init_pg_backend()
+    db_pools, operational_store, log_store = await _init_pg_backend()
     try:
-        yield operational_store, log_store, logger, "postgres"
+        yield operational_store, log_store, db_pools, "postgres"
     finally:
-        await logger.cleanup()
+        await db_pools.cleanup()
 
 
 @pytest_asyncio.fixture
 async def clean_auth_tables(auth_backend):
     """Clean auth-related tables before and after each test."""
-    _operational_store, _log_store, db_logger, _backend = auth_backend
+    _operational_store, _log_store, db_pools, _backend = auth_backend
 
-    await cleanup_auth_tables(db_logger.pool)
+    await cleanup_auth_tables(db_pools.pool)
     yield
 
-    await cleanup_auth_tables(db_logger.pool)
+    await cleanup_auth_tables(db_pools.pool)
 
 
 @pytest_asyncio.fixture
@@ -178,13 +176,13 @@ async def auth_app_services(auth_backend):
     Wires up real store abstractions so that route handlers work
     correctly in integration tests with either backend.
     """
-    operational_store, log_store, db_logger, _ = auth_backend
+    operational_store, log_store, db_pools, _ = auth_backend
 
     mock_router = MagicMock()
 
     services = AppServices(
         router=mock_router,
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=None,
@@ -246,16 +244,8 @@ def mock_email_service(monkeypatch):
         yield mock_send
 
 
-# ---------------------------------------------------------------------------
-# Legacy compatibility — tests that still reference auth_db_logger directly
-# ---------------------------------------------------------------------------
-
-
-@pytest_asyncio.fixture
-async def auth_db_logger(auth_backend):
-    """Provide the DatabaseLogger for tests that need raw PG access.
-
-    This fixture is for tests that still need raw PostgreSQL access.
-    """
-    _, _, db_logger, _ = auth_backend
-    yield db_logger
+@pytest.fixture
+def auth_db_pools(auth_backend):
+    """Return the pool owner shared by the auth stores."""
+    _, _, db_pools, _ = auth_backend
+    return db_pools

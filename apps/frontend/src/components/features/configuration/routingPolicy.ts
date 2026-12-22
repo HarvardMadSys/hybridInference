@@ -25,10 +25,13 @@ import {
   type JsonObject,
   type JsonValue,
 } from './documentFields';
-import { ROUTERS, parseList, parseNumberField, withKey } from './modelCatalog';
+import { parseList, parseNumberField, withKey } from './modelCatalog';
 
 export const DEPLOYMENT_SECTIONS = ['local_deployment', 'remote_deployment'] as const;
 export type DeploymentSection = (typeof DEPLOYMENT_SECTIONS)[number];
+
+/** Routers offered for the deployment-wide `default_router` fallback. */
+export const DEFAULT_ROUTERS = ['fixed', 'routewise'] as const;
 
 /** What the backend uses when the policy leaves a value out. */
 export const POLICY_DEFAULTS = {
@@ -39,16 +42,29 @@ export const POLICY_DEFAULTS = {
 } as const;
 
 /** How each router is named in the console. */
-export const ROUTER_LABELS: Record<string, string> = { fixed: 'Fixed', routewise: 'RouteWise' };
+export const ROUTER_LABELS: Record<string, string> = {
+  fixed: 'Fixed',
+  routewise: 'RouteWise',
+  nimbus: 'Nimbus',
+};
 
 export function routerLabel(name: string): string {
   return ROUTER_LABELS[name] ?? name;
 }
 
-/** The routers to offer: the known ones, and a stored name that is none of them. */
+/** The routers to offer: the known default routers, and a stored name that is none of them. */
 export function routerOptions(current: string): string[] {
-  const known: string[] = [...ROUTERS];
+  const known: string[] = [...DEFAULT_ROUTERS];
   return current && !known.includes(current) ? [...known, current] : known;
+}
+
+/** The gateway's default router from a `ROUTING_POLICY` document, or `'fixed'` when unset. */
+export function defaultRouterOf(text: string): string {
+  const document = parseDocument(text);
+  const router = document?.default_router;
+  return typeof router === 'string' && router.trim()
+    ? router.trim()
+    : POLICY_DEFAULTS.default_router;
 }
 
 export interface DeploymentRow {

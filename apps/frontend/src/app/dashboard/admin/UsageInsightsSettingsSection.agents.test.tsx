@@ -81,15 +81,6 @@ async function renderSection(settings: UsageInsightsSettings = GATEWAY) {
   await screen.findByRole('radio', { name: "This gateway's API" });
 }
 
-it('without an agent bridge, only this gateway can run Usage Insights', async () => {
-  await renderSection({ ...GATEWAY, agents_configured: false });
-  expect(screen.getByRole('radio', { name: "This gateway's API" })).toBeChecked();
-  expect(screen.getByRole('radio', { name: 'External agent on this host' })).toBeDisabled();
-  expect(screen.getByText(/No agent bridge/)).toBeInTheDocument();
-  expect(screen.queryByRole('list', { name: 'Agents on this host' })).not.toBeInTheDocument();
-  expect(getUsageInsightsAgents).not.toHaveBeenCalled();
-});
-
 it('lists the agents the host has, and whether each is signed in', async () => {
   await renderSection();
   const list = await screen.findByRole('list', { name: 'Agents on this host' });

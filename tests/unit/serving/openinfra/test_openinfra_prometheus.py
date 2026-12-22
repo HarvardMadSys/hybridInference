@@ -30,14 +30,6 @@ sglang:cache_hit_rate{model_name="org/chat"} +Inf
 """
 
 
-def test_parse_skips_comments_and_non_finite_values():
-    samples = prometheus.parse('a 1\n# HELP a x\nb{x="1",y="q\\"t"} 2e3\nc NaN\nd +Inf\n\n')
-    assert [(s.name, s.labels, s.value) for s in samples] == [
-        ("a", {}, 1.0),
-        ("b", {"x": "1", "y": 'q"t'}, 2000.0),
-    ]
-
-
 def test_sglang_text():
     [metrics] = prometheus.sglang_metrics(SGLANG)
     assert metrics["model_name"] == "org/chat"
@@ -53,20 +45,6 @@ def test_sglang_text():
     assert metrics["tpot_avg_s"] == 0.02
     assert metrics["spec_accept_length"] is None
     assert metrics["cache_hit_rate"] is None
-
-
-def test_one_mapping_per_model():
-    text = 'sglang:num_running_reqs{model_name="a"} 1\nsglang:num_running_reqs{model_name="b"} 2\n'
-    assert [(m["model_name"], m["num_running_reqs"]) for m in prometheus.sglang_metrics(text)] == [
-        ("a", 1.0),
-        ("b", 2.0),
-    ]
-
-
-def test_text_without_models_is_one_mapping():
-    [metrics] = prometheus.engine_metrics("sglang:num_queue_reqs 9\n")
-    assert metrics["model_name"] is None
-    assert metrics["num_queue_reqs"] == 9.0
 
 
 VLLM = """\

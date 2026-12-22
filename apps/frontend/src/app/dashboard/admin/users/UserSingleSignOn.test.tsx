@@ -65,6 +65,8 @@ function confirmedSso() {
 vi.mock('@/components/providers/TwoFactorProvider', () => ({
   useTwoFactor: () => ({ status: twoFactor.status, isPending: false, refresh: async () => {} }),
 }));
+// Tag editing needs its own client and has its own tests.
+vi.mock('./UserTagsSection', () => ({ UserTagsSection: () => null }));
 vi.mock('@/lib/api/admin', () => ({
   getUserDetail: vi.fn(),
   listModelVisibility: vi.fn(),
@@ -100,6 +102,12 @@ const listed: UserRow = {
   usage_alltime_usd: '0',
   usage_alltime_requests: 0,
   usage_alltime_tokens: 0,
+  is_service_account: false,
+  usage_alltime_prompt_tokens: 0,
+  usage_alltime_completion_tokens: 0,
+  usage_alltime_cache_read_tokens: 0,
+  organization: null,
+  tags: [],
 };
 
 function identity(extra: Partial<UserSsoIdentity> = {}): UserSsoIdentity {
@@ -141,6 +149,17 @@ function detail(overrides: Partial<UserDetail> = {}): UserDetail {
     avg_turns: null,
     avg_user_turns: null,
     ask_question_fraction: null,
+    organization: null,
+    two_factor_enabled: false,
+    sso_identities: [],
+    tag_memberships: [],
+    tag_limits: {
+      quota_daily_cost: null,
+      quota_monthly_cost: null,
+      max_concurrent_requests: null,
+      allowed_models: null,
+      currency: 'USD',
+    },
     ...overrides,
   };
 }
@@ -194,22 +213,15 @@ const block = () => screen.queryByRole('region', { name: 'Single sign-on' });
 beforeEach(() => {
   vi.clearAllMocks();
   twoFactor.status = undefined;
-  vi.mocked(listModelVisibility).mockResolvedValue({ models: [] });
+  vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
   vi.mocked(unlinkUserSsoIdentity).mockResolvedValue({ message: 'Unlinked.' });
 });
 
 afterEach(cleanup);
 
 describe('the single sign-on block of the user detail panel', () => {
-  it('is absent for an account with no identity, and for a gateway that sends none', async () => {
+  it('is absent for an account with no identity', async () => {
     vi.mocked(getUserDetail).mockResolvedValueOnce(detail({ sso_identities: [] }));
-    renderTable();
-    await expand();
-    expect(block()).toBeNull();
-    cleanup();
-
-    // A gateway that predates single sign-on has no such key.
-    vi.mocked(getUserDetail).mockResolvedValueOnce(detail());
     renderTable();
     await expand();
     expect(block()).toBeNull();

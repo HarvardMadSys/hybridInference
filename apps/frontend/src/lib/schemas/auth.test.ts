@@ -7,6 +7,7 @@ import {
   createSignupSchema,
   loginSchema,
   passwordSchema,
+  profileUpdateSchema,
   signupSchema,
 } from './auth';
 
@@ -136,6 +137,59 @@ describe('auth schemas', () => {
     // With an `@`, it is an email address and must be a valid one.
     expect(parse('admin@').error?.issues[0]?.message).toBe('Please enter a valid email address');
     expect(parse('').error?.issues[0]?.message).toBe('Please enter your email or login name');
+  });
+});
+
+describe('nicknames', () => {
+  const CHARACTERS_MESSAGE =
+    'Nickname cannot contain control characters, line breaks or text-direction controls';
+  const signup = (userName: string) =>
+    signupSchema.safeParse({
+      email: 'user@example.org',
+      password: 'SecurePass123',
+      confirmPassword: 'SecurePass123',
+      userName,
+    });
+
+  // The characters the backend refuses (`check_display_name`): checked here
+  // first, so the form says why instead of a bare 422.
+  it.each([
+    ['a line feed', 'Mallory\nUser ID: 01TRUSTED'],
+    ['a carriage return', 'ev\ril'],
+    ['a tab', 'Mallory\tadmin'],
+    ['NUL', 'ev\u0000il'],
+    ['ESC', 'ev\u001b[31mil'],
+    ['DEL', 'ev\u007fil'],
+    ['a C1 control', 'ev\u0085il'],
+    ['a line separator', 'ev\u2028il'],
+    ['a paragraph separator', 'ev\u2029il'],
+    ['a right-to-left override', 'ev\u202eil'],
+    ['a right-to-left isolate', 'ev\u2067il'],
+  ])('refuses one with %s, as the backend does', (_label, userName) => {
+    expect(signup(userName).error?.flatten().fieldErrors.userName).toEqual([CHARACTERS_MESSAGE]);
+    expect(profileUpdateSchema.safeParse({ userName }).error?.issues[0]?.message).toBe(
+      CHARACTERS_MESSAGE,
+    );
+  });
+
+  it.each([
+    ['Latin letters', 'Ada Lovelace'],
+    ['Chinese', '王哲'],
+    ['a full-width space', '山田\u3000太郎'],
+    ['a no-break space', 'Jean\xa0Dupont'],
+    ['a zero-width non-joiner', 'می\u200cخواهم'],
+    ['an emoji sequence with zero-width joiners', 'Ann \u{1f468}\u200d\u{1f469}\u200d\u{1f467}'],
+  ])('keeps a name with %s as written', (_label, userName) => {
+    expect(signup(userName).data?.userName).toBe(userName);
+    expect(profileUpdateSchema.safeParse({ userName }).data?.userName).toBe(userName);
+  });
+
+  it('says why in the reader’s language', () => {
+    const { profileUpdateSchema: zhProfile } = createAuthSchemas(catalogTranslator(zhCN));
+
+    expect(zhProfile.safeParse({ userName: 'ev\til' }).error?.issues[0]?.message).toBe(
+      '昵称不能包含控制字符、换行符或文字方向控制符',
+    );
   });
 });
 

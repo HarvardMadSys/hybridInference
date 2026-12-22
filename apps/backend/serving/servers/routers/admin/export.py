@@ -29,11 +29,13 @@ from serving.servers.deps import (
     get_admin_audit_actor,
     get_admin_session_id,
     get_admin_user_id,
-    get_db_logger,
+    get_db_pool,
     get_operational_store,
 )
 from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
+    require_audited_pool,
+    require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
 )
@@ -44,7 +46,10 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
 
+    import asyncpg
+
     from serving.audit import AuditActor
+    from serving.storage.base import OperationalStore
 
 logger = get_logger(__name__)
 
@@ -159,7 +164,7 @@ class ExportFilters:
     user_id: str | None = None
     session_id: str | None = None
     model_id: str | None = None
-    errors_only: bool = False
+    model_exact: bool = False
     outcome: str | None = None
     request_type: str | None = None
     source: str | None = None
@@ -181,11 +186,11 @@ class ExportFilters:
         values["start_time"] = datetime.fromisoformat(claims["start_time"])
         values["end_time"] = datetime.fromisoformat(claims["end_time"])
         # Only a JSON true is true: a string "false", should a claim ever be
-        # written as one, must not turn content on. A link issued before
-        # research_consent existed has no such claim, and takes every account.
-        values["errors_only"] = values["errors_only"] is True
+        # written as one, must not turn content on.
         values["include_content"] = values["include_content"] is True
         values["research_consent"] = values["research_consent"] is True
+        # A link issued before the claim existed matches the model as a substring.
+        values["model_exact"] = values["model_exact"] is True
         return cls(**values)
 
 
@@ -195,7 +200,7 @@ def export_filters(
     user_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
-    errors_only: bool = False,
+    model_exact: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -211,11 +216,11 @@ def export_filters(
     - user_id: Filter by user ID, name, or email (substring match)
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
     - model_id: Filter by model ID (substring match)
-    - errors_only: If true, only include requests with errors. Equivalent to
-      ``outcome=errors``; kept for existing callers
+    - model_exact: Match ``model_id`` exactly instead, as on
+      ``/admin/recent-requests``
     - outcome: Outcome class to export, as on ``/admin/recent-requests``
       (``"all"``, ``"errors"``, ``"errors_excluding_disconnects"``,
-      ``"client_disconnect"`` or ``"model_queued"``). Wins over ``errors_only``
+      ``"client_disconnect"`` or ``"model_queued"``)
     - request_type: ``"embedding"`` to export only embedding requests,
       ``"chat"`` to exclude them; any other value (or omission) applies no filter
     - source: ``"interactive"``, ``"batch"`` or ``"all"``, as on
@@ -240,7 +245,7 @@ def export_filters(
         user_id=user_id,
         session_id=session_id,
         model_id=model_id,
-        errors_only=errors_only,
+        model_exact=model_exact,
         outcome=outcome,
         request_type=request_type,
         source=source,
@@ -265,7 +270,8 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
     # Filters mirror /admin/recent-requests so the JSONL export matches exactly
     # what the admin sees in the Requests tab (which reuses the same filter
     # values): a substring match across user id/name/email/login name, and a
-    # substring match on model id. The SELECT below already joins users.
+    # substring match on model id, or an exact one under ``model_exact``. The
+    # SELECT below already joins users.
     if filters.user_id:
         params.append(_escape_ilike_substring_term(filters.user_id))
         idx = len(params)
@@ -284,14 +290,17 @@ def _where(filters: ExportFilters) -> tuple[list[str], list[Any]]:
         params.append(filters.session_id)
         where_clauses.append(f"l.session_id = ${len(params)}")
 
-    if filters.model_id:
+    if filters.model_id and filters.model_exact:
+        params.append(filters.model_id)
+        where_clauses.append(f"l.model_id = ${len(params)}")
+    elif filters.model_id:
         params.append(_escape_ilike_substring_term(filters.model_id))
         where_clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
     # Same outcome vocabulary as the list view, so exporting the rows an admin
     # has narrowed to "client disconnects" yields those rows and not the whole
     # error stream. Constant predicate — no bind param to renumber.
-    outcome_sql = resolve_request_outcome_filter(filters.outcome, errors_only=filters.errors_only)
+    outcome_sql = resolve_request_outcome_filter(filters.outcome)
     if outcome_sql:
         where_clauses.append(outcome_sql)
 
@@ -330,7 +339,8 @@ async def _export_response(
     filters: ExportFilters,
     *,
     actor: AuditActor,
-    db_logger: Any,
+    pool: asyncpg.Pool | None,
+    op_store: OperationalStore | None,
     via: str,
 ) -> StreamingResponse:
     """Audit an export and stream its rows as JSONL.
@@ -339,8 +349,7 @@ async def _export_response(
     ``GET /admin/export/requests``, ``"download_link"`` for a link the console
     had issued.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_audited_pool(pool, op_store)
 
     where_clauses, params = _where(filters)
     include_content = filters.include_content
@@ -365,7 +374,7 @@ async def _export_response(
     # download the client drops is cancelled with its generator, and an audit
     # write there would be cancelled with it.
     await log_admin_action(
-        db_logger,
+        op_store,
         action="export_requests",
         actor=actor,
         details={
@@ -378,7 +387,7 @@ async def _export_response(
             # record exactly what was accessed.
             "session_id": filters.session_id,
             "model_id": filters.model_id,
-            "errors_only": filters.errors_only,
+            "model_exact": filters.model_exact,
             "outcome": filters.outcome,
             "request_type": filters.request_type,
             "source": filters.source,
@@ -409,7 +418,7 @@ async def _export_response(
                 local_params.append(cursor_id)
             limit_idx = len(local_params) + 1
             local_where = "WHERE " + " AND ".join(local_clauses)
-            async with db_logger.pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     f"""
                     SELECT
@@ -475,7 +484,8 @@ async def admin_export_requests(
     request: Request,
     filters: ExportFilters = Depends(export_filters),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> StreamingResponse:
     """Stream all request logs matching the given filters as JSONL.
 
@@ -485,7 +495,9 @@ async def admin_export_requests(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    return await _export_response(request, filters, actor=actor, db_logger=db_logger, via="direct")
+    return await _export_response(
+        request, filters, actor=actor, pool=pool, op_store=op_store, via="direct"
+    )
 
 
 @router.post("/export/requests/link")
@@ -493,7 +505,7 @@ async def admin_export_request_link(
     request: Request,
     filters: ExportFilters = Depends(export_filters),
     _actor: AuditActor = Depends(get_admin_audit_actor),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> dict[str, Any]:
     """Issue a short-lived link that downloads this export.
 
@@ -522,8 +534,7 @@ async def admin_export_request_link(
             "A download link is issued to a signed-in admin account. "
             "With ADMIN_TOKEN, request GET /admin/export/requests directly.",
         )
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    require_db_pool(pool)
     try:
         token = mint_export_link(user_id=user_id, session_id=session_id, filters=filters)
     except ValueError as exc:
@@ -542,8 +553,8 @@ async def admin_export_request_link(
 async def admin_export_request_download(
     request: Request,
     token: str,
+    pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> StreamingResponse:
     """Download the export a link from :func:`admin_export_request_link` names.
 
@@ -566,7 +577,8 @@ async def admin_export_request_download(
         request,
         filters,
         actor=get_admin_audit_actor(request),
-        db_logger=db_logger,
+        pool=pool,
+        op_store=op_store,
         via="download_link",
     )
 

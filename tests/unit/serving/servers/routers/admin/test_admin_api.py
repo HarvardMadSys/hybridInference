@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from serving.audit import AuditActor
+from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.utils import password as password_utils
@@ -47,7 +48,7 @@ async def admin_client(monkeypatch, mock_stores):
 
     services = AppServices(
         router=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=op_store,
         log_store=log_store,
         routing_manager=None,
@@ -135,6 +136,40 @@ async def test_create_api_key_conflict(signed_in_admin, monkeypatch):
     log_action.assert_awaited()
     call = log_action.await_args
     assert call.kwargs.get("success") is False
+
+
+@pytest.mark.asyncio
+async def test_no_key_is_minted_while_the_accounts_keys_are_suspended(signed_in_admin):
+    """Suspended keys are not active ones; the store refuses the key under the account lock."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    op_store.create_key.side_effect = AccountKeysSuspendedError()
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysSuspendedError.MESSAGE
+    assert "api_key" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_no_key_is_minted_once_the_accounts_key_expiry_has_passed(signed_in_admin):
+    """A key made since the active-key check carries it; the new key would be expired already."""
+    client, op_store, _log_store, _log_action = signed_in_admin
+    op_store.create_key.side_effect = AccountKeysExpiredError()
+
+    response = await client.post(
+        "/admin/api-keys",
+        headers={"Authorization": "Bearer jwt"},
+        json={"user_id": "alice", "password": ADMIN_PASSWORD},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == AccountKeysExpiredError.MESSAGE
+    assert "api_key" not in response.json()
 
 
 @pytest.mark.asyncio
@@ -249,6 +284,7 @@ async def test_get_api_key_detail_success(admin_client):
         "today": {"cost_usd": 20.0, "requests": 5},
         "this_month": {"cost_usd": 50.0, "requests": 12},
         "models_used": ["model-a"],
+        "models_used_capped": True,
         "last_request_at": created_at,
     }
 
@@ -262,6 +298,7 @@ async def test_get_api_key_detail_success(admin_client):
     assert payload["user_id"] == "alice"
     assert payload["usage"]["today"]["quota_remaining_usd"] == 80.0
     assert payload["usage"]["models_used"] == ["model-a"]
+    assert payload["usage"]["models_used_capped"] is True
     # A USD ledger answers with exactly the fields it always had, nested ones
     # included: no native ``cost`` or ``quota_remaining``, no ``currency``.
     for window in ("today", "this_month"):

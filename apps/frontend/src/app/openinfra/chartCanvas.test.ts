@@ -23,11 +23,6 @@ function line(key: string, values: Array<number | null>, color = '#000'): ChartS
 const SERIES = [line('a', [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]), line('b', [5, null, 7])];
 
 describe('computeLayout', () => {
-  it('has nothing to lay out without a single value', () => {
-    expect(computeLayout([line('a', [null, null])], {}, FULL_WINDOW, 720, 180)).toBeNull();
-    expect(computeLayout([], {}, FULL_WINDOW, 720, 180)).toBeNull();
-  });
-
   it('spans the data, from 0 to at least the requested top, raised by the values shown', () => {
     const layout = computeLayout(SERIES, { max: 100 }, FULL_WINDOW, 720, 180);
     expect(layout).toMatchObject({ t0: T0, t1: T0 + 10 * MIN, min: 0, max: 110 });

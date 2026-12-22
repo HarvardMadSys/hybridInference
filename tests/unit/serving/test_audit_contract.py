@@ -56,10 +56,7 @@ class TestAuditTarget:
 class TestAuditColumns:
     def test_an_actor_supplies_the_source_and_admin_ip_mirrors_it(self):
         columns = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
-            actor=AuditActor.admin("u-admin", "192.0.2.7"),
-            target=AuditTarget.model("glm-4.6"),
+            actor=AuditActor.admin("u-admin", "192.0.2.7"), target=AuditTarget.model("glm-4.6")
         )
         assert (columns.actor_type, columns.actor_id) == ("admin", "u-admin")
         assert columns.source_ip == columns.admin_ip == "192.0.2.7"
@@ -70,41 +67,16 @@ class TestAuditColumns:
         )
 
     def test_an_actor_without_an_address_stores_null_and_the_honest_word(self):
-        columns = audit_columns(
-            admin_ip=None, target_user_id=None, actor=AuditActor.admin_token(None), target=None
-        )
+        columns = audit_columns(actor=AuditActor.admin_token(None), target=None)
         assert columns.source_ip is None
         assert columns.admin_ip == "unknown"
 
     def test_a_user_target_also_fills_target_user_id(self):
-        columns = audit_columns(
-            admin_ip=None,
-            target_user_id=None,
-            actor=AuditActor.anonymous(None),
-            target=AuditTarget.user("u-new"),
-        )
+        columns = audit_columns(actor=AuditActor.anonymous(None), target=AuditTarget.user("u-new"))
         assert columns.target_user_id == "u-new"
 
-    def test_a_legacy_call_is_stored_raw_and_not_retyped(self):
-        """No actor, no source, and a target_user_id that is not assumed a user."""
-        columns = audit_columns(
-            admin_ip="ops@example.test", target_user_id="openrouter", actor=None, target=None
-        )
-        assert columns.admin_ip == "ops@example.test"
-        assert columns.target_user_id == "openrouter"
+    def test_without_an_actor_or_target_nothing_is_recorded_of_either(self):
+        columns = audit_columns(actor=None, target=None)
+        assert columns.admin_ip == "unknown"
         assert columns.actor_type is columns.actor_id is columns.source_ip is None
-        assert columns.target_type is columns.target_id is None
-
-    def test_a_legacy_argument_cannot_contradict_new_attribution(self):
-        actor = AuditActor.admin("u-admin", "192.0.2.7")
-        with pytest.raises(ValueError):
-            audit_columns(
-                admin_ip="ops@example.test", target_user_id=None, actor=actor, target=None
-            )
-        with pytest.raises(ValueError):
-            audit_columns(
-                admin_ip=None,
-                target_user_id="openrouter",
-                actor=actor,
-                target=AuditTarget.provider("openrouter"),
-            )
+        assert columns.target_type is columns.target_id is columns.target_user_id is None

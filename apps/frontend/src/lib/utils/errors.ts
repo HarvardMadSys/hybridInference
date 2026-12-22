@@ -25,6 +25,9 @@ export const ERROR_MESSAGES: Record<string, string> = {
   // Rate limiting
   RATE_LIMIT_EXCEEDED: 'Too many requests. Please try again later',
 
+  // A 409 that gives no reason of its own
+  CONFLICT: 'This conflicts with the current state. Please reload and try again',
+
   // Network errors
   NETWORK_ERROR: 'Network error. Please check your connection',
   TIMEOUT_ERROR: 'Request timeout. Please try again',
@@ -101,7 +104,7 @@ export function refusalCode(error: unknown): string | null {
 /**
  * The gateway's own sentence for a 409, or null. It says which rule refused
  * (a number already bound, the account's only way in), where the console's
- * text for the status, meant for sign-up, reads "already registered".
+ * text for sign-up's conflict reads "already registered".
  */
 export function conflictMessage(error: unknown): string | null {
   return error instanceof APIError && error.statusCode === 409 && error.message

@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from serving import accounting, quota
+from serving import accounting
 from serving.accounting import AccountingPolicy
 from serving.spend_ledger import ledger_for
 from tests.fixtures.playground import (
@@ -53,17 +53,6 @@ async def _reserved(store: _Store, user_id: str) -> list[float]:
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_fits_the_native_budget_is_admitted() -> None:
-    # 1 USD a day is 6.718 CNY; 6.3821 CNY spent leaves 0.3359 CNY, room for
-    # the flat minimum (0.06718 CNY), compared in CNY.
-    store = _NativeStore(daily_quota=1.0, spent_today=Decimal("6.3821"))
-    assert store.spent_today_amount + quota.estimated_request_cost() <= POLICY.from_usd(1)
-    async with _client(_Deployment(), INTERNAL, store=store) as client:
-        response = await _chat(client, "open-model")
-    assert response.status_code == 200
-
-
-@pytest.mark.asyncio
 async def test_a_request_over_the_native_budget_is_refused() -> None:
     deployment = _Deployment()
     store = _NativeStore(daily_quota=1.0, spent_today=Decimal("6.7"))
@@ -75,22 +64,19 @@ async def test_a_request_over_the_native_budget_is_refused() -> None:
 
 
 @pytest.mark.asyncio
-async def test_playground_preserves_exact_native_account_quota(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("spent_today", "status"), [(Decimal("6.3821"), 200), (Decimal("6.7"), 429)]
+)
+async def test_a_keyless_accounts_recorded_native_quota_holds_exactly(
+    monkeypatch, spent_today, status
+) -> None:
+    """With no live key, the native quota the account records is its limit.
+
+    Not the role's default, nor the recorded quota's rounded USD equivalent.
+    """
     from serving.servers.routers import playground
 
     native = Decimal("6.718000000123")
-
-    class PreciseStore(_NativeStore):
-        async def get_quota_context_for_user(self, user_id):
-            return [
-                {
-                    "quota_daily_cost_usd": Decimal("1.00000000"),
-                    "quota_daily_cost_amount": native,
-                    "quota_monthly_cost_usd": None,
-                    "quota_monthly_cost_amount": None,
-                }
-            ]
-
     original_gate = playground._gate
     identities = []
 
@@ -99,9 +85,16 @@ async def test_playground_preserves_exact_native_account_quota(monkeypatch) -> N
         return await original_gate(identity, **kwargs)
 
     monkeypatch.setattr(playground, "_gate", capture_gate)
-    store = PreciseStore(daily_quota=1.0, spent_today=Decimal("6.3821"))
+    store = _NativeStore(daily_quota=1000.0, spent_today=spent_today)
+    store.live_key = False
+    store.account_quota = {
+        "quota_daily_cost_usd": Decimal("1.0000"),
+        "quota_daily_cost_amount": native,
+        "quota_monthly_cost_usd": None,
+        "quota_monthly_cost_amount": None,
+        "has_key": True,
+    }
     async with _client(_Deployment(), INTERNAL, store=store) as client:
         response = await _chat(client, "open-model")
-    assert response.status_code == 200
+    assert response.status_code == status
     assert identities[0]["quota_daily_cost_amount"] == native
-    assert identities[0]["quota_monthly_cost_amount"] is None

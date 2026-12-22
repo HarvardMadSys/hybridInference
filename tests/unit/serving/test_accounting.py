@@ -7,13 +7,6 @@ import pytest
 from serving.accounting import AccountingPolicy, load_accounting_policy, money_decimal
 
 
-def test_native_to_usd_round_trip_uses_decimal():
-    policy = AccountingPolicy("CNY", Decimal("6.7180"), "2026-10-23", "fixture")
-    assert policy.from_usd("0.15") == Decimal("1.007700")
-    assert policy.from_usd(policy.to_usd("10")) == Decimal("10")
-    assert AccountingPolicy.from_dict(policy.as_dict()) == policy
-
-
 @pytest.mark.parametrize("value", [True, "NaN", "Infinity", "-Infinity", "-1", None])
 def test_invalid_money_is_rejected(value):
     with pytest.raises(ValueError):

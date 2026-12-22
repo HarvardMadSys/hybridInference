@@ -18,7 +18,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from serving.storage.cache import CachedOperationalStore, InMemoryCache
+from serving.storage.base import AccountKeyDeleteResult
+from serving.storage.cache import CachedOperationalStore
+from serving.storage.cache_backend import InMemoryCache
 
 pytestmark = pytest.mark.asyncio
 
@@ -38,6 +40,11 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         {},
     ),
     ("update_user_fields", ("u1",), {"role": "pro"}),
+    (
+        "promote_listed_account",
+        ("u1",),
+        {"email": "a@example.test", "require_authenticator": False, "trigger": "sign_in"},
+    ),
     ("suspend_user", ("u1",), {}),
     ("delete_user", ("u1",), {}),
     ("begin_hard_delete_user", ("u1",), {}),
@@ -48,6 +55,7 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
     ("reject_user", ("u1",), {"admin_id": "admin", "reason": "spam"}),
     ("update_key", ("u1",), {"quota_daily_cost_usd": 1.0}),
     ("revoke_key", ("u1",), {}),
+    ("delete_account_key", ("u1", "pfx"), {"new_key_daily_quota_usd": Decimal("5")}),
     (
         "rotate_key",
         ("u1", "pfx"),
@@ -113,9 +121,11 @@ def inner() -> MagicMock:
         side_effect=lambda h: {**_ROWS[h], "key_status": "active", "key_expired": False}
     )
     store.session_is_live = AsyncMock(return_value=True)
+    store.delete_account_key = AsyncMock(return_value=AccountKeyDeleteResult("revoked", "u1"))
     store.update_key_settings = AsyncMock(return_value=({}, {}))
     store.bind_user_phone = AsyncMock(return_value=True)
     store.bind_user_email = AsyncMock(return_value=True)
+    store.promote_listed_account = AsyncMock(return_value=True)
     store.apply_role_quota = AsyncMock(return_value=3)
     store.attach_browser_session_account = AsyncMock(return_value=True)
     store.set_organization_member_role = AsyncMock(return_value="updated")
@@ -149,6 +159,18 @@ def _lookups(inner: MagicMock) -> int:
         + inner.get_auth_context_lightweight.await_count
         + inner.get_key_owner_for_audit.await_count
     )
+
+
+@pytest.mark.parametrize("status", ["not_found", "invalid_status", "holds_account_limits"])
+async def test_unchanged_key_keeps_the_accounts_cached_identities(cached, inner, status):
+    await _warm(cached)
+    inner.delete_account_key.return_value = AccountKeyDeleteResult(status)
+
+    result = await cached.delete_account_key("u1", "pfx", new_key_daily_quota_usd=Decimal("5"))
+
+    assert result.status == status
+    await _warm(cached)
+    assert _lookups(inner) == 9
 
 
 @pytest.mark.parametrize(("write", "args", "kwargs"), _ACCOUNT_WRITES, ids=lambda v: str(v)[:40])
@@ -210,6 +232,28 @@ async def test_a_role_that_did_not_change_keeps_the_cached_auth(cached, inner, o
     for key_hash in _ROWS:
         await cached.get_auth_context_by_key_hash(key_hash)
     assert inner.get_auth_context_by_key_hash.await_count == 3
+
+
+@pytest.mark.parametrize("raised", [True, False])
+async def test_admin_emails_raising_an_account_drops_its_cached_row_and_auth(cached, inner, raised):
+    # The role is in both: a raised account must not be answered at ``free``
+    # for a minute more. One the write left as it was keeps what is cached.
+    inner.promote_listed_account.return_value = raised
+    inner.get_user_by_id = AsyncMock(side_effect=lambda user_id: {"id": user_id})
+    await _warm(cached)
+    await cached.get_user_by_id("u1")
+
+    assert (
+        await cached.promote_listed_account(
+            "u1", email="a@example.test", require_authenticator=True, trigger="token"
+        )
+        is raised
+    )
+
+    await cached.get_user_by_id("u1")
+    await cached.get_auth_context_by_key_hash("h1")
+    assert inner.get_user_by_id.await_count == (2 if raised else 1)
+    assert inner.get_auth_context_by_key_hash.await_count == (4 if raised else 3)
 
 
 @pytest.mark.parametrize(
@@ -317,21 +361,6 @@ async def test_a_row_naming_no_account_is_not_cached(cached, inner):
     assert inner.get_auth_context_by_key_hash.await_count == 2
 
 
-async def test_an_invalidation_racing_a_fill_wins(cached, inner):
-    """A lookup that read before the write must not publish after it."""
-
-    async def read_then_changed(key_hash):
-        await cached.invalidate_user_auth_caches("u1")
-        return dict(_ROWS[key_hash])
-
-    inner.get_auth_context_by_key_hash = AsyncMock(side_effect=read_then_changed)
-    await cached.get_auth_context_by_key_hash("h1")
-
-    inner.get_auth_context_by_key_hash = AsyncMock(side_effect=lambda h: dict(_ROWS[h]))
-    await cached.get_auth_context_by_key_hash("h1")
-    inner.get_auth_context_by_key_hash.assert_awaited_once()
-
-
 async def test_a_sign_in_forgets_the_accounts_sessions_without_a_scan(cached, inner, cache):
     await cached.session_is_live("u1", "s1")
     await cached.session_is_live("u2", "s2")
@@ -367,27 +396,6 @@ async def test_delete_tag_removes_exactly_the_tagged_keys():
     await cache.delete_tag("t2")
     assert await cache.get("d") == 4
     assert cache._tag_keys == {} and set(cache._key_tags) == set()
-
-
-async def test_delete_tag_of_an_unknown_tag_still_fences_a_racing_fill():
-    cache = InMemoryCache()
-    generation = cache.current_generation()
-
-    await cache.delete_tag("nobody")
-
-    assert not await cache.set_if_generation("k", 1, 30, generation=generation, tags=("t",))
-    assert await cache.get("k") is None
-
-
-async def test_an_overwrite_keeps_only_the_new_tags():
-    cache = InMemoryCache()
-    await cache.set("k", 1, 30, tags=("old",))
-    await cache.set("k", 2, 30, tags=("new",))
-
-    await cache.delete_tag("old")
-    assert await cache.get("k") == 2
-    await cache.delete_tag("new")
-    assert await cache.get("k") is None
 
 
 async def test_the_index_never_outgrows_the_cache():

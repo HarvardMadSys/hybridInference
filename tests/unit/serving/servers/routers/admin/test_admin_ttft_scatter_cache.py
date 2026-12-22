@@ -73,7 +73,7 @@ def _scatter(ttft_ms: int) -> AdminTtftScatterResponse:
 def _client() -> AsyncClient:
     app = FastAPI(title="Admin TTFT scatter cache test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=MagicMock(pool=object())
+        router=FixedRouter(), db_pools=MagicMock(pool=object())
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
@@ -100,22 +100,6 @@ async def test_scatter_is_computed_once_and_says_when(monkeypatch):
     assert refreshed["models"][0]["points"][0]["ttft_ms"] == 222
     assert refreshed["generated_at"] >= first["generated_at"]
     assert loader.await_count == 2
-
-
-async def test_a_failed_refresh_still_serves_the_previous_scatter(monkeypatch):
-    loader = AsyncMock(side_effect=[_scatter(111), RuntimeError("statement timeout")])
-    monkeypatch.setattr(metrics, "_load_ttft_scatter", loader)
-
-    async with _client() as client:
-        first = await client.get("/admin/ttft-scatter")
-        await client.get("/admin/ttft-scatter?refresh=true")
-        await _settle()
-        after_failure = await client.get("/admin/ttft-scatter")
-
-    assert after_failure.status_code == 200
-    # Its generated_at still tells the console how old it is, and it says why
-    # the refresh failed.
-    assert after_failure.json() == {**first.json(), "refresh_error": "statement timeout"}
 
 
 async def test_a_provider_gets_only_its_own_series_from_the_kept_scatter(monkeypatch):

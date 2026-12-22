@@ -4,7 +4,9 @@
 discovery document, the provider's keys, a token endpoint and UserInfo. ID
 tokens are signed with a real RSA key, so the client under test verifies real
 signatures. Install it with ``monkeypatch.setattr(oidc, "_transport",
-httpx.MockTransport(provider.handler))``.
+httpx.MockTransport(provider.handler))``, or serve it at an address of a
+``tests.fixtures.stub_network.StubNetwork`` to run the client's real transport
+and address guard.
 """
 
 from __future__ import annotations
@@ -58,10 +60,15 @@ def sign_id_token(claims: dict[str, Any], *, key=PRIMARY_KEY, kid: str | None = 
 
 
 class FakeOidcProvider:
-    """A scriptable identity provider behind ``httpx.MockTransport``."""
+    """A scriptable identity provider behind ``httpx.MockTransport``.
 
-    def __init__(self) -> None:
-        self.issuer = ISSUER
+    Its endpoints are under *issuer*; ``issuer`` is what its discovery document
+    says it is, which a test may change on its own.
+    """
+
+    def __init__(self, issuer: str = ISSUER) -> None:
+        self.base = issuer
+        self.issuer = issuer
         self.keys = {"key-1": PRIMARY_KEY}
         self.requests: list[httpx.Request] = []
         self.discovery_overrides: dict[str, Any] = {}
@@ -74,10 +81,10 @@ class FakeOidcProvider:
     def discovery(self) -> dict[str, Any]:
         document = {
             "issuer": self.issuer,
-            "authorization_endpoint": f"{ISSUER}/authorize",
-            "token_endpoint": f"{ISSUER}/token",
-            "jwks_uri": f"{ISSUER}/keys",
-            "userinfo_endpoint": f"{ISSUER}/userinfo",
+            "authorization_endpoint": f"{self.base}/authorize",
+            "token_endpoint": f"{self.base}/token",
+            "jwks_uri": f"{self.base}/keys",
+            "userinfo_endpoint": f"{self.base}/userinfo",
         }
         return {**document, **self.discovery_overrides}
 

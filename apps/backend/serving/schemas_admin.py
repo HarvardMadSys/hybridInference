@@ -36,7 +36,7 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, normalize_login_name
+from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -138,6 +138,16 @@ class CreateServiceAccountRequest(MoneyInput):  # type: ignore[no-any-unimported
         description="The signed-in administrator's password: creating an account "
         "with a live credential always needs it (403 for the admin token)",
     )
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        """Refuse what no display name may hold (``check_display_name``).
+
+        The route trims the ends, so only the characters between them count.
+        """
+        check_display_name(value.strip())
+        return value
 
     @field_validator("login_name")
     @classmethod
@@ -255,7 +265,17 @@ class APIKeyDetailUsage(MoneyResponse):  # type: ignore[no-any-unimported]
         default_factory=dict,
         description="This month's usage: cost_usd, requests, quota_remaining_usd",
     )
-    models_used: list[str] = Field(default_factory=list, description="List of models accessed")
+    models_used: list[str] = Field(
+        default_factory=list,
+        description="The models of the user's newest requests of the last 30 days",
+    )
+    models_used_capped: bool = Field(
+        False,
+        description=(
+            "The user made more requests in the 30 days than models_used reads: "
+            "it names the models of the newest of them only"
+        ),
+    )
     last_request_at: datetime | None = Field(None, description="Timestamp of last request")
 
 
@@ -660,6 +680,14 @@ class ApproveUserRequest(BaseModel):
     """Request payload for approving a user registration."""
 
     note: str | None = Field(None, max_length=500, description="Optional approval note")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account is approved with "
+        "a role above free (an address in ADMIN_EMAILS is approved as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
+    )
 
 
 class ApproveUserResponse(BaseModel):
@@ -705,10 +733,16 @@ class BatchApprovedUser(BaseModel):
 
 
 class BatchApproveSkippedUser(BaseModel):
-    """One requested account a batch approval left unchanged, and why."""
+    """One requested account a batch approval left unchanged, and why.
+
+    ``needs_confirmation``: approving the account gives it a role above
+    ``free`` (its own, or ``admin`` for an address in ``ADMIN_EMAILS``), which
+    a batch never does; approving it on its own asks the administrator to
+    confirm.
+    """
 
     user_id: str
-    reason: Literal["not_found", "not_pending"]
+    reason: Literal["not_found", "not_pending", "needs_confirmation"]
     status: str | None = Field(
         None, description="The account's status now; null when there is no such account"
     )
@@ -727,6 +761,13 @@ class RejectUserRequest(BaseModel):
 
     reason: str = Field(
         ..., min_length=1, max_length=500, description="Reason for rejection (sent to user)"
+    )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account rejected is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
     )
 
 
@@ -794,7 +835,10 @@ class UserDetailResponse(MoneyResponse):
     usage_today_requests: int = 0
     usage_month_usd: float = 0.0
     usage_month_requests: int = 0
+    # The models of the account's newest requests of the last 30 days, at most
+    # a bounded number of them; ``models_used_capped`` says it made more.
     models_used: list[str] = Field(default_factory=list)
+    models_used_capped: bool = False
     disabled_models: list[str] = Field(default_factory=list)
     last_request_at: datetime | None = None
     max_concurrent_requests: int | None = None
@@ -887,7 +931,10 @@ class UpdateUserRequest(MoneyInput):
     suspension_message: str | None = Field(None, max_length=2000)
     password: str | None = Field(
         None,
-        description="The signed-in administrator's password: needed to raise the role",
+        description="The signed-in administrator's password: needed to raise the role, to "
+        "lower the role of or suspend an administrator, and to reactivate an account with a "
+        "role above free (where it may be sent empty, for a recent authenticator code or a "
+        "fresh single sign-on to confirm)",
     )
 
     quota_daily_cost: Decimal | None = Field(default=None, ge=0, exclude=True)
@@ -958,6 +1005,13 @@ class DeleteUserRequest(BaseModel):
     reason: str = Field(
         ..., min_length=1, max_length=500, description="Reason for deletion (audit trail)"
     )
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account deleted is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
+    )
 
     @field_validator("reason")
     @classmethod
@@ -983,6 +1037,14 @@ class ResumeUserRequest(BaseModel):
     """Request payload for resuming a soft-deleted user."""
 
     reason: str | None = Field(None, max_length=500, description="Optional reason (audit trail)")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account resumed has a "
+        "role above free (an address in ADMIN_EMAILS comes back as an administrator): sent "
+        "empty, a recent authenticator code or a fresh single sign-on confirms instead (403 "
+        "for the admin token)",
+    )
 
 
 class ResumeUserResponse(BaseModel):
@@ -1005,6 +1067,13 @@ class HardDeleteUserRequest(BaseModel):
 
     confirm: bool = Field(..., description="Must be true to proceed")
     reason: str | None = Field(None, max_length=500, description="Optional reason (audit trail)")
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description="The signed-in administrator's password, when the account deleted is an "
+        "administrator: sent empty, a recent authenticator code or a fresh single sign-on "
+        "confirms instead (403 for the admin token)",
+    )
 
 
 class HardDeleteUserResponse(BaseModel):
@@ -2112,7 +2181,10 @@ class SnoozeAlertsRequest(BaseModel):
         ...,
         gt=0,
         le=7 * 24 * 60 * 60,
-        description="How long to suppress alerts, in seconds (max 7 days).",
+        description=(
+            "How long to suppress alerts, in seconds (max 7 days). The administrator-activity "
+            "alerts are not suppressed: only their own mute holds them."
+        ),
     )
 
 
@@ -2271,6 +2343,25 @@ class RoutewiseHedgeSummary(BaseModel):
     backup_won: int
     backup_win_rate: float
     median_hedge_delay_ms: float | None = None
+
+
+class NimbusDecisionBucket(BaseModel):
+    """Successful Nimbus requests by final destination in one time bucket."""
+
+    bucket_start: datetime
+    local: int
+    remote: int
+
+
+class NimbusDecisionsResponse(BaseModel):
+    """Final destinations for one model, with empty time buckets omitted."""
+
+    model_id: str
+    range: Literal["24h", "7d", "30d"]
+    bucket_seconds: int
+    local: int
+    remote: int
+    buckets: list[NimbusDecisionBucket]
 
 
 class RoutewiseDecisionBucketHedge(BaseModel):
@@ -2636,6 +2727,57 @@ class PutLabMachineRequest(BaseModel):
         return validate_lab_machine_status_url(value)
 
 
+class NimbusInstanceSpec(BaseModel):
+    """Launch settings for one managed SGLang admission process."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool = False
+    label: str = ""
+    engine_url: str
+    kv_events_endpoint: str | None = None
+    policy: str = "certified_commit"
+    base_profile_json: str
+    slo_override: dict[str, Any] | None = None
+
+
+class SaveNimbusInstanceRequest(NimbusInstanceSpec):
+    """Update a catalog-bound process without moving its engine."""
+
+    expected_epoch: str
+    expected_revision: StrictInt
+    password: str | None = Field(default=None, exclude=True, repr=False)
+
+
+class NimbusEngineInput(BaseModel):
+    """A local route and, when creating or editing a managed process, its settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    route_id: str | None = None
+    instance_id: str | None = None
+    base_url: str
+    admission_lease_socket: str | None = None
+    provider_model_id: str = Field(min_length=1, max_length=512)
+    api_key_id: str | None = Field(default=None, min_length=1, max_length=128)
+    weight: float = Field(default=1, ge=0, strict=True, allow_inf_nan=False)
+    disabled: StrictBool = False
+    spec: NimbusInstanceSpec | None = None
+
+
+class SaveNimbusModelRequest(BaseModel):
+    """Replace one model's local routes and remote admission settings together."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_epoch: str
+    expected_revision: StrictInt
+    expected_strategy: Literal["fixed", "routewise", "nimbus"]
+    strategy: Literal["fixed", "routewise", "nimbus"]
+    remote_strategy: Literal["fixed", "routewise"]
+    cloud_ttft: dict[str, Any] | None = None
+    cloud_max_input_tokens: StrictInt | None = Field(default=None, ge=1)
+    engines: list[NimbusEngineInput] = Field(max_length=1)
+    password: str | None = Field(default=None, exclude=True, repr=False)
+
+
 class RouteWeightItem(BaseModel):
     """Current route weight state for one model endpoint."""
 
@@ -2669,13 +2811,18 @@ class UpdateRouteWeightRequest(BaseModel):
 
 
 class ProviderRouteApiKeyRef(BaseModel):
-    """Masked API key reference used by provider route overrides."""
+    """Masked API key reference used by provider route overrides.
+
+    ``source`` is ``"none"`` for a route bound to no key whose adapter holds no
+    key at all, such as a route to a custom provider that serves without one:
+    it sends no ``Authorization`` header.
+    """
 
     id: str | None = None
     provider: str
     label: str | None = None
     key_prefix: str | None = None
-    source: Literal["default", "db", "env", "missing"]
+    source: Literal["default", "db", "env", "missing", "none"]
 
 
 class ProviderRouteOption(BaseModel):
@@ -2689,6 +2836,10 @@ class ProviderRouteOption(BaseModel):
     # Route types this deployment allows the target to be added as, in display
     # order; the deployment's PROVIDER_ROUTE_TYPES policy narrows the default.
     route_types: list[str] = Field(default_factory=lambda: list(ROUTE_TYPE_ORDER))
+    # A custom provider recorded as taking no API key, which has none now: a
+    # route to it is saved with no key and sends none. False for every other
+    # target, and for a custom provider once it has a key.
+    serves_without_key: bool = False
 
 
 class OpenRouterProviderOption(BaseModel):
@@ -2752,6 +2903,7 @@ class ProviderRouteItem(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     route_id: str
     route_type: str
     provider: str
@@ -2763,6 +2915,8 @@ class ProviderRouteItem(BaseModel):
     deployment_type: Literal["self_hosted", "provider_api"] = "provider_api"
     self_hosted: bool = False
     admission: Literal["nimbus"] | None = None
+    admission_lease_socket: str | None = None
+    nimbus_instance_id: str | None = None
     api_key_id: str | None = None
     api_key: ProviderRouteApiKeyRef
     provider_model_id: str | None = None
@@ -2802,6 +2956,10 @@ class ProviderRouteItem(BaseModel):
     # The public levels this route delivers, as the model listings read it from
     # the live route: a list (maybe empty), or ``None`` when it is unknown.
     reasoning_efforts_published: list[str] | None = None
+    # The public levels the model listings publish for the whole model now
+    # (``model_effort_domain`` over its live routes): only the levels every
+    # route delivers, or ``None`` when any route's are unknown.
+    model_reasoning_efforts_published: list[str] | None = None
     reasoning_effort_source: Literal["preset", "override", "configured", "unknown"] = "unknown"
     reasoning_effort_preset_label: str | None = None
 
@@ -2812,6 +2970,7 @@ class ListProviderRoutesResponse(BaseModel):
     model_id: str
     strategy: str
     configured_strategy: str | None = None
+    remote_strategy: Literal["fixed", "routewise"] | None = None
     provider_options: list[ProviderRouteOption]
     openrouter_provider_options: list[OpenRouterProviderOption] = Field(default_factory=list)
     routes: list[ProviderRouteItem]
@@ -2933,12 +3092,38 @@ class CreateProviderRouteRequest(MoneyInput):
     )
 
 
+class RemoveProviderRouteRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for deleting a route of a model.
+
+    Deleting a catalog model's last route removes the model from the model
+    catalog, with its overrides, which the signed-in administrator confirms.
+    """
+
+    #: The signed-in administrator's password, confirming that removal; empty
+    #: when an authenticator code or a fresh single sign-on confirms instead.
+    #: Deleting any other route needs none.
+    password: str | None = Field(None, max_length=1024)
+
+
 class CreateProviderRouteModelRequest(CreateProviderRouteRequest):
     """Request payload for creating a runtime model with its first provider route."""
 
     model_id: str = Field(..., min_length=1, max_length=255)
     strategy: Literal["fixed", "routewise"] = "fixed"
     required_role: Literal["free", "pro", "internal", "admin"] = "admin"
+    password: str | None = Field(
+        None,
+        max_length=1024,
+        description=(
+            "The signed-in administrator's confirmation, needed when the model's required_role "
+            "lets accounts other than administrators use it, when "
+            "API_KEY_AUTHORIZATION_RESERVED_MODELS reserves its id for an application, whose "
+            "users reach it whatever its role, or when the route would send the "
+            "provider's stored API keys to a scheme, host and port none of its routes uses: "
+            "their password, or an empty string when the account confirms with an authenticator "
+            "code or a fresh single sign-on instead. Verify ignores it"
+        ),
+    )
     pricing: dict[str, str] = Field(..., min_length=1)
     prices: dict[str, str] | None = Field(default=None, exclude=True)
 
@@ -3236,7 +3421,7 @@ class ExperimentVariantSpec(BaseModel):
     call runs as it did for the user's request. ``prompt`` also adds text to
     the shadow's prompt: ``system`` to its system prompt, ``user`` to its last
     user message, at least one of them; an ``engine`` variant sets neither.
-    Where each API keeps those parts is in ``docs/developer/experiments.md``.
+    Where each API keeps those parts is in ``docs/operator/experiments.md``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -3778,6 +3963,8 @@ __all__ = [
     "ListUsersResponse",
     "ModelOffloadRouteResponse",
     "ModelVisibilityItem",
+    "NimbusDecisionBucket",
+    "NimbusDecisionsResponse",
     "OffloadRouteItem",
     "OpenRouterProviderOption",
     "ProbeProviderDefinitionRequest",
@@ -4131,7 +4318,12 @@ PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120
 
 
 class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
-    """Provider registry row for the admin Providers overview."""
+    """Provider registry row for the admin Providers overview.
+
+    ``serves_without_key`` is true for a custom provider created without a key
+    and never given one since, whose routes are built without a key and send
+    no ``Authorization`` header.
+    """
 
     provider: str
     display_name: str
@@ -4141,6 +4333,7 @@ class ProviderDefinitionItem(BaseModel):  # type: ignore[no-any-unimported]
     status: str = "active"
     keys_count: int = 0
     models_count: int = 0
+    serves_without_key: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -4153,10 +4346,15 @@ class ListProviderDefinitionsResponse(BaseModel):  # type: ignore[no-any-unimpor
 
 
 class ProbeProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for probing a custom OpenAI-compatible provider."""
+    """Request body for probing a custom OpenAI-compatible provider.
+
+    ``api_key`` is optional: a self-hosted engine started without one (vLLM or
+    SGLang without ``--api-key``, Ollama) is probed without an
+    ``Authorization`` header.
+    """
 
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
 
 
@@ -4170,16 +4368,63 @@ class ProbeProviderDefinitionResponse(BaseModel):  # type: ignore[no-any-unimpor
     preview: str | None = None
 
 
+class DiscoverProviderModelsRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Request body for ``POST /admin/provider-definitions/discover``.
+
+    The server's Base URL and the key the administrator typed for it, if it
+    takes one. No stored key is ever sent with it.
+    """
+
+    default_base_url: str = Field(..., min_length=1, max_length=2048)
+    api_key: str | None = Field(None, max_length=4096)
+
+
+class DiscoveredProviderModel(BaseModel):  # type: ignore[no-any-unimported]
+    """One model a server lists at ``GET <Base URL>/models``.
+
+    ``context_length`` is the context window the server reports for it (vLLM
+    and SGLang's ``max_model_len``, llama-server's ``meta.n_ctx``; a LoRA
+    adapter listed without one takes its base model's), or None when it
+    reports none.
+    """
+
+    id: str
+    owned_by: str | None = None
+    context_length: int | None = None
+
+
+class DiscoverProviderModelsResponse(BaseModel):  # type: ignore[no-any-unimported]
+    """The models a server serves, as its model list names them.
+
+    ``base_url`` is the Base URL as the gateway read it (a scheme added when it
+    had none). ``truncated`` says the list held more models than are returned.
+    """
+
+    base_url: str
+    models: list[DiscoveredProviderModel]
+    truncated: bool = False
+
+
 class CreateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
-    """Request body for creating an admin-managed custom provider."""
+    """Request body for creating an admin-managed custom provider.
+
+    Without an ``api_key`` (absent, null or blank) the provider is stored with
+    no key: a server that takes none, whose routes send no ``Authorization``
+    header until a key is added on the Keys tab.
+    """
 
     provider: str = Field(..., min_length=1, max_length=64)
     display_name: str = Field(..., min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH)
     adapter_kind: Literal["openai_compat"] = "openai_compat"
     default_base_url: str = Field(..., min_length=1, max_length=2048)
-    api_key: str = Field(..., min_length=1, max_length=4096)
+    api_key: str | None = Field(None, max_length=4096)
     api_key_label: str | None = Field(None, max_length=255)
     probe_model_id: str = Field(..., min_length=1, max_length=512)
+    #: The signed-in administrator's password, confirming the new provider: its
+    #: Base URL receives the requests routed to it and the key stored for it.
+    #: Empty when an authenticator code or a fresh single sign-on confirms
+    #: instead.
+    password: str | None = Field(None, max_length=1024)
 
 
 class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
@@ -4189,10 +4434,22 @@ class UpdateProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimpor
         None, min_length=1, max_length=PROVIDER_DISPLAY_NAME_MAX_LENGTH
     )
     default_base_url: str | None = Field(None, min_length=1, max_length=2048)
+    #: The key a new Base URL is probed with, and ``probe_model_id`` the model;
+    #: neither is stored. A server that takes no key is probed without one.
     api_key: str | None = Field(None, min_length=1, max_length=4096)
     probe_model_id: str | None = Field(None, min_length=1, max_length=512)
     #: The signed-in administrator's password, confirming a new Base URL; empty
     #: when an authenticator code or a fresh single sign-on confirms instead.
+    password: str | None = Field(None, max_length=1024)
+
+
+class DeleteProviderDefinitionRequest(BaseModel):  # type: ignore[no-any-unimported]
+    """Optional request body for ``DELETE /admin/provider-definitions/{provider}``."""
+
+    #: The signed-in administrator's password, confirming that a built-in
+    #: provider leaves the model catalog; empty when an authenticator code or a
+    #: fresh single sign-on confirms instead. Deleting a custom provider needs
+    #: none.
     password: str | None = Field(None, max_length=1024)
 
 
@@ -4262,6 +4519,9 @@ class ListProviderApiKeyProvidersResponse(BaseModel):  # type: ignore[no-any-uni
     """Response for listing providers that can accept runtime API keys."""
 
     providers: list[str]
+    # Those of ``providers`` that serve without a key now: custom providers
+    # recorded as taking none, which have no key. Adding one ends that for good.
+    serves_without_key: list[str] = Field(default_factory=list)
 
 
 class AddProviderApiKeyRequest(BaseModel):  # type: ignore[no-any-unimported]

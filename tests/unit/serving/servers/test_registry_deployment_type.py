@@ -7,7 +7,8 @@ import yaml
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
-from serving.servers.registry import register_from_models_yaml
+from serving.servers.registry import RegistryConfigError
+from tests.fixtures.model_catalog import register_models_file
 
 
 def _model() -> dict:
@@ -32,7 +33,7 @@ def _load_adapters(tmp_path, model: dict, **kwargs) -> list:
     path = tmp_path / "models.yaml"
     path.write_text(yaml.safe_dump({"models": [model]}))
     router = FixedRouter()
-    register_from_models_yaml(router, path, **kwargs)
+    register_models_file(router, path, **kwargs)
     return [adapter for adapter, _ in router.routes[model["id"]].adapters]
 
 
@@ -60,14 +61,6 @@ def test_deployment_is_route_only_and_keeps_resource_type_and_endpoint_identity(
     assert local_inferred.deployment_type == "self_hosted"
 
 
-def test_localhost_provider_override_loads(tmp_path):
-    model = _model()
-    model["route"][0].update(base_url="http://localhost:8000/v1", deployment_type="provider_api")
-    local_proxy, _ = _load(tmp_path, model)
-    assert local_proxy.deployment_type == "provider_api"
-    assert local_proxy.deployment_type_inferred is False
-
-
 @pytest.mark.asyncio
 async def test_omitted_lan_catalog_route_keeps_remote_media_ssrf_protection(tmp_path):
     model = _model()
@@ -84,35 +77,21 @@ async def test_omitted_lan_catalog_route_keeps_remote_media_ssrf_protection(tmp_
     assert await explicit_adapter._engine_reads_our_network() is False
 
 
-def test_remote_nimbus_route_without_deployment_type_still_fails_nimbus_validation(tmp_path):
-    from routing.nimbus import NimbusRouter, NimbusRoutingError
-    from routing.strategies.nimbus import CloudTtft, NimbusParams
-
-    model = {
-        "id": "nimbus-model",
-        "name": "Nimbus model",
-        "provider": "vllm",
-        "route": [
-            {
-                "kind": "openai_compat",
-                "base_url": "https://engine.example.com/v1",
-                "admission": "nimbus",
-            },
-            {
-                "kind": "openrouter",
-                "base_url": "https://openrouter.ai/api/v1",
-            },
-        ],
+@pytest.mark.parametrize("base_url", ["https://engine.example.com/v1", "http://localhost:8000/v1"])
+def test_nimbus_route_requires_explicit_self_hosted_deployment(tmp_path, base_url):
+    model = _model()
+    model["route"][0] = {
+        "kind": "openai_compat",
+        "base_url": base_url,
+        "admission": "nimbus",
+        "admission_lease_socket": "/run/nimbus/leases.sock",
     }
-    path = tmp_path / "models.yaml"
-    path.write_text(yaml.safe_dump({"models": [model]}))
-    fixed = FixedRouter()
-    register_from_models_yaml(fixed, path)
-    nimbus = NimbusRouter(
-        params=NimbusParams(cloud_ttft=CloudTtft(fixed_ms=100, per_input_token_ms=0.01))
-    )
-    with pytest.raises(NimbusRoutingError, match="set deployment_type: self_hosted"):
-        nimbus.attach_route_table(fixed, model_scope={"nimbus-model"})
+    with pytest.raises(RegistryConfigError, match="self_hosted"):
+        _load(tmp_path, model)
+
+    model["route"][0]["deployment_type"] = "self_hosted"
+    local, _ = _load(tmp_path, model)
+    assert local.deployment_type == "self_hosted"
 
 
 @pytest.mark.parametrize("shorthand", [False, True])

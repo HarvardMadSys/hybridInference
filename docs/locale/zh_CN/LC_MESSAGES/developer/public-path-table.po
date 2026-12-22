@@ -1,0 +1,1008 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version:  HybridInference\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:49+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../developer/public-path-table.md:1
+msgid "The Public Path Table"
+msgstr "公开路径表"
+
+#: ../developer/public-path-table.md:3
+msgid ""
+"Only the Next.js console (`apps/frontend`) needs to face the internet; "
+"the FastAPI gateway (`apps/backend`) sits behind it. `deploy/public-"
+"paths.json`, the public path table, lists every public path that isn't a "
+"console page and what serves it. Read this page before you add a path or "
+"change how the console forwards one."
+msgstr ""
+"只有 Next.js 控制台（`apps/frontend`）需要面向互联网，FastAPI "
+"网关（`apps/backend`）位于它之后。公共路径表 `deploy/public-paths.json` "
+"列出了所有不是控制台页面的公共路径，以及由谁提供它们。添加路径或修改控制台转发某个路径的方式之前，请先读本页。"
+
+#: ../developer/public-path-table.md:19
+msgid ""
+"Exposing the console's port exposes every gateway path in the table, and "
+"publishing a path means changing the manifest and the console, never the "
+"reverse proxy or tunnel. A path the console lacks gets its HTML 404 page,"
+" which an API client reads as \"the gateway is down\"."
+msgstr ""
+"暴露控制台的端口就会暴露表中的每一个网关路径；发布一个路径意味着修改清单和控制台，绝不是修改反向代理或隧道。控制台缺少的路径会得到它的 HTML "
+"404 页面，API 客户端会把它理解为“网关宕机了”。"
+
+#: ../developer/public-path-table.md:24
+msgid ""
+"A deployment's entry (CDN, tunnel or load balancer) may send the "
+"`entry_split` paths, `/v1` and `/anthropic`, straight to the gateway so a"
+" console release or restart doesn't interrupt inference. This repository "
+"ships no entry configuration; see [Splitting inference traffic at the "
+"entry](../operator/deployment.md#splitting-inference-traffic-at-the-"
+"entry) for the conditions. The console forwards those prefixes too, so "
+"removing the entry's rules sends traffic back through it."
+msgstr ""
+"部署的入口（CDN、隧道或负载均衡器）可以把 `entry_split` 路径 `/v1` 和 `/anthropic` "
+"直接发给网关，这样控制台的发布或重启不会中断推理。本仓库不附带任何入口配置；条件见[在入口处分流推理流量](../operator/deployment.md"
+"#splitting-inference-traffic-at-the-"
+"entry)。控制台同样转发这些前缀，所以去掉入口的规则后，流量会重新经过控制台。"
+
+#: ../developer/public-path-table.md:32
+msgid ""
+"A new route under a split prefix needs no entry change. Adding or moving "
+"a split prefix does, and the [probe](../operator/deployment.md#checking-"
+"an-entry-split-with-the-probe) must run again."
+msgstr ""
+"在分流前缀下新增路由不需要修改入口。添加或移动分流前缀则需要，并且必须重新运行[探针](../operator/deployment.md"
+"#checking-an-entry-split-with-the-probe)。"
+
+#: ../developer/public-path-table.md:37
+msgid "The manifest"
+msgstr "清单"
+
+#: ../developer/public-path-table.md:39
+msgid "Each entry of `deploy/public-paths.json` has four fields:"
+msgstr "`deploy/public-paths.json` 的每个条目有四个字段："
+
+#: ../developer/public-path-table.md
+msgid "Field"
+msgstr "字段"
+
+#: ../developer/public-path-table.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../developer/public-path-table.md
+msgid "`path`"
+msgstr "`path`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"The public path. A segment written `:name` stands for any one segment: "
+"`/internal/users/:userId/status`"
+msgstr "公开路径。写作 `:name` 的一段代表任意一段：`/internal/users/:userId/status`"
+
+#: ../developer/public-path-table.md
+msgid "`match`"
+msgstr "`match`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"`prefix`: the path itself or anything below it, so `/v1` covers `/v1` and"
+" `/v1/...` but not `/v10`. `exact`: the path alone. Both are judged after"
+" dot segments are resolved, as the console's `isUnder()` judges them"
+msgstr ""
+"`prefix`：路径本身或它下面的任何路径，因此 `/v1` 覆盖 `/v1` 和 `/v1/...`，但不覆盖 "
+"`/v10`。`exact`：仅路径本身。两者都在解析点号路径段之后判断，与控制台的 `isUnder()` 判断方式相同"
+
+#: ../developer/public-path-table.md
+msgid "`owner`"
+msgstr "`owner`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"What serves it: `gateway`, `console` (a route handler of the console's "
+"own, such as `/healthz` and `/site-assets`), `cloud-agent` or `pgadmin`"
+msgstr ""
+"由谁提供：`gateway`、`console`（控制台自己的 route handler，例如 `/healthz` 和 `/site-"
+"assets`）、`cloud-agent` 或 `pgadmin`"
+
+#: ../developer/public-path-table.md
+msgid "`entry_split`"
+msgstr "`entry_split`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"`true` when a deployment's entry may send the path straight to the "
+"gateway. Only `/v1` and `/anthropic` are"
+msgstr "为 `true` 时，部署的入口可以把该路径直接交给网关。只有 `/v1` 和 `/anthropic` 是"
+
+#: ../developer/public-path-table.md:48
+msgid ""
+"A gateway path missing from the manifest must never be reachable from the"
+" internet: FastAPI's `/docs`, `/redoc` and `/openapi.json`, "
+"`/health/deep`, `/health/ready`, `/health/model-activity`, and every "
+"unlisted `/internal` route. The console forwards none of them, and an "
+"entry that splits off a prefix must keep them out too (rules E1 and E7 in"
+" the deployment guide)."
+msgstr ""
+"清单中没有的网关路径绝不能从互联网访问：FastAPI 的 `/docs`、`/redoc` 和 "
+"`/openapi.json`，`/health/deep`、`/health/ready`、`/health/model-"
+"activity`，以及所有未列出的 `/internal` "
+"路由。控制台不转发其中任何一个，分流出某个前缀的入口也必须把它们挡在外面（部署指南中的规则 E1 和 E7）。"
+
+#: ../developer/public-path-table.md:54
+msgid ""
+"The console's routing can't read the manifest (route handlers are files, "
+"`rewrites()` and `redirects()` compile at build time, the middleware's "
+"`matcher` must be a literal), so tests check each against it:"
+msgstr ""
+"控制台的路由无法读取清单（route handler 是文件，`rewrites()` 和 `redirects()` 在构建时编译，中间件的 "
+"`matcher` 必须是字面量），所以由测试逐一对照清单检查它们："
+
+#: ../developer/public-path-table.md:58
+msgid ""
+"`apps/frontend/next.config.public-paths.test.ts`: each gateway entry has "
+"one route handler or one rewrite, the middleware's `matcher` leaves out "
+"the manifest's first segments, and the trailing-slash rule in "
+"`redirects()` covers the right segments. `/healthz` is the one manifest "
+"path the middleware still sees."
+msgstr ""
+"`apps/frontend/next.config.public-paths.test.ts`：每个网关条目恰有一个 route handler"
+" 或一条 rewrite，中间件的 `matcher` 排除清单中的首段，`redirects()` "
+"中的尾斜杠规则覆盖正确的路径段。`/healthz` 是中间件仍然能看到的唯一清单路径。"
+
+#: ../developer/public-path-table.md:63
+msgid ""
+"`apps/frontend/src/lib/server/gatewayRoutes.test.ts`: the gateway route "
+"files match the manifest."
+msgstr "`apps/frontend/src/lib/server/gatewayRoutes.test.ts`：网关的 route 文件与清单一致。"
+
+#: ../developer/public-path-table.md:65
+msgid ""
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py`: the "
+"gateway's own trailing-slash redirect covers the `entry_split` prefixes."
+msgstr ""
+"`tests/unit/serving/servers/middleware/test_trailing_slash.py`：网关自己的尾斜杠重定向覆盖"
+" `entry_split` 前缀。"
+
+#: ../developer/public-path-table.md:68
+msgid ""
+"The rewrites, redirect rule and matcher work per first segment "
+"(`internal`, not `/internal/verify-admin`); the route files decide which "
+"`/internal` paths are published."
+msgstr ""
+"rewrite、重定向规则和 matcher 都按首段工作（`internal`，而不是 `/internal/verify-"
+"admin`）；发布哪些 `/internal` 路径由 route 文件决定。"
+
+#: ../developer/public-path-table.md:72
+msgid "The path table"
+msgstr "路径表"
+
+#: ../developer/public-path-table.md:74
+msgid "Two manifest paths are the console's own and reach nothing behind it:"
+msgstr "有两个清单路径属于控制台自己，不会到达它后面的任何服务："
+
+#: ../developer/public-path-table.md:76
+msgid ""
+"`/healthz` (`src/app/healthz/route.ts`), the container health check, "
+"returns `200 ok` without asking the gateway. `/health` is the gateway's "
+"check, forwarded."
+msgstr ""
+"`/healthz`（`src/app/healthz/route.ts`）是容器健康检查，不询问网关就返回 `200 ok`。`/health`"
+" 是网关的检查，会被转发。"
+
+#: ../developer/public-path-table.md:79
+msgid ""
+"`/site-assets` (`src/app/site-assets/[[...path]]/route.ts`) serves the "
+"Site UI module's images."
+msgstr ""
+"`/site-assets`（`src/app/site-assets/[[...path]]/route.ts`）提供 Site UI "
+"模块的图片。"
+
+#: ../developer/public-path-table.md:82
+msgid ""
+"Rewrites live in `apps/frontend/next.config.js` and resolve at build "
+"time, into `.next/routes-manifest.json`. Route handlers (each `route.ts`)"
+" read their server-only environment per request, so changing their "
+"targets needs a recreated container, not a new image."
+msgstr ""
+"rewrite 位于 `apps/frontend/next.config.js` 中，在构建时解析，写入 `.next/routes-"
+"manifest.json`。route handler（各个 "
+"`route.ts`）每次请求时读取仅限服务端的环境变量，所以修改它们的目标只需重新创建容器，不需要新镜像。"
+
+#: ../developer/public-path-table.md
+msgid "Variable"
+msgstr "变量"
+
+#: ../developer/public-path-table.md
+msgid "Default"
+msgstr "默认值"
+
+#: ../developer/public-path-table.md
+msgid "Resolution"
+msgstr "解析时机"
+
+#: ../developer/public-path-table.md
+msgid "Points at"
+msgstr "指向"
+
+#: ../developer/public-path-table.md
+msgid "`BACKEND_INTERNAL_URL`"
+msgstr "`BACKEND_INTERNAL_URL`"
+
+#: ../developer/public-path-table.md
+msgid "`http://backend:8080`"
+msgstr "`http://backend:8080`"
+
+#: ../developer/public-path-table.md
+msgid "build time for rewrites and server-side backend calls"
+msgstr "构建时（用于 rewrite 和服务端的后端调用）"
+
+#: ../developer/public-path-table.md
+msgid "the FastAPI gateway"
+msgstr "FastAPI 网关"
+
+#: ../developer/public-path-table.md
+msgid "`AGENT_WEB_INTERNAL_URL`"
+msgstr "`AGENT_WEB_INTERNAL_URL`"
+
+#: ../developer/public-path-table.md
+msgid "*(unset)*"
+msgstr "*（未设置）*"
+
+#: ../developer/public-path-table.md
+msgid "runtime"
+msgstr "运行时"
+
+#: ../developer/public-path-table.md
+msgid "the standalone cloud agent's web app"
+msgstr "独立部署的 cloud agent 网页应用"
+
+#: ../developer/public-path-table.md
+msgid "`AGENT_CONTROL_PLANE_INTERNAL_URL`"
+msgstr "`AGENT_CONTROL_PLANE_INTERNAL_URL`"
+
+#: ../developer/public-path-table.md
+msgid "that agent's control-plane API"
+msgstr "那个 agent 的控制面 API"
+
+#: ../developer/public-path-table.md
+msgid "`PGADMIN_INTERNAL_URL`"
+msgstr "`PGADMIN_INTERNAL_URL`"
+
+#: ../developer/public-path-table.md
+msgid "`http://pgadmin:80`"
+msgstr "`http://pgadmin:80`"
+
+#: ../developer/public-path-table.md
+msgid "pgAdmin"
+msgstr "pgAdmin"
+
+#: ../developer/public-path-table.md:94
+msgid ""
+"`BACKEND_INTERNAL_URL` is fixed when the console image is built. It also "
+"sets the server-only `BUILT_BACKEND_INTERNAL_URL` that the gateway's "
+"route handlers, `/site-config` and pgAdmin's admin check use, so a "
+"runtime override can't send only some backend requests elsewhere. The "
+"published image uses `http://backend:8080`: give the backend that network"
+" name, or rebuild the console."
+msgstr ""
+"`BACKEND_INTERNAL_URL` 在构建控制台镜像时确定。它同时设定仅限服务端的 "
+"`BUILT_BACKEND_INTERNAL_URL`，网关的 route handler、`/site-config` 和 pgAdmin "
+"的管理员检查都使用后者，所以运行时覆盖无法只把部分后端请求发到别处。发布的镜像使用 "
+"`http://backend:8080`：请给后端起这个网络名，或者重新构建控制台。"
+
+#: ../developer/public-path-table.md:101
+msgid "The cloud agent proxy"
+msgstr "cloud agent 代理"
+
+#: ../developer/public-path-table.md:103
+msgid ""
+"`apps/frontend/src/app/agents/[[...path]]/route.ts` reads both agent "
+"targets on every request. `/agents` returns 404 if either is unset, and "
+"502 for an invalid target or an unreachable service."
+msgstr ""
+"`apps/frontend/src/app/agents/[[...path]]/route.ts` 在每次请求时读取两个 agent "
+"目标。任一目标未设置时 `/agents` 返回 404；目标无效或服务不可达时返回 502。"
+
+#: ../developer/public-path-table.md:107
+msgid ""
+"We recommend serving the agent on its own hostname instead: set "
+"`AGENT_PUBLIC_URL` to its public HTTPS URL (without credentials) and "
+"leave both proxy targets unset. Under `/agents` the agent shares the "
+"console's origin, so any script it serves, in a page or a stored file, "
+"can act as the signed-in console user, minting their access tokens and "
+"creating API keys. The proxy's limits don't remove that. The dashboard's "
+"Agents tile (shown only to internal users) links to `AGENT_PUBLIC_URL` "
+"when it's set, otherwise to `/agents` when both proxy targets are set. "
+"The public URL reaches the browser in the site configuration; the private"
+" targets don't."
+msgstr ""
+"我们建议改为在独立主机名上提供 agent：把 `AGENT_PUBLIC_URL` 设为它的公共 HTTPS "
+"URL（不含凭据），并让两个代理目标都保持未设置。在 `/agents` 下，agent "
+"与控制台同源，因此它提供的任何脚本（无论在页面中还是在存储的文件中）都能以已登录的控制台用户身份行事，签发其访问令牌并创建 API "
+"密钥。代理的限制无法消除这一点。仪表板上的 Agents 卡片（只对内部用户显示）在设置了 `AGENT_PUBLIC_URL` "
+"时链接到它，否则在两个代理目标都设置时链接到 `/agents`。公共 URL 会通过站点配置到达浏览器；私有目标不会。"
+
+#: ../developer/public-path-table.md
+msgid "Source"
+msgstr "源路径"
+
+#: ../developer/public-path-table.md
+msgid "Destination"
+msgstr "目标"
+
+#: ../developer/public-path-table.md
+msgid "Note"
+msgstr "说明"
+
+#: ../developer/public-path-table.md
+msgid "`/agents/api/:path*`"
+msgstr "`/agents/api/:path*`"
+
+#: ../developer/public-path-table.md
+#, python-brace-format
+msgid "`${AGENT_CONTROL_PLANE_INTERNAL_URL}/:path*`"
+msgstr "`${AGENT_CONTROL_PLANE_INTERNAL_URL}/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "prefix **stripped**: the control plane serves its routes at its own root"
+msgstr "前缀被**去掉**：控制平面在它自己的根路径上提供路由"
+
+#: ../developer/public-path-table.md
+msgid "`/agents/:path*`"
+msgstr "`/agents/:path*`"
+
+#: ../developer/public-path-table.md
+#, python-brace-format
+msgid "`${AGENT_WEB_INTERNAL_URL}/agents/:path*`"
+msgstr "`${AGENT_WEB_INTERNAL_URL}/agents/:path*`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"prefix **kept**: that app is built with `basePath=/agents` and generates "
+"links carrying it"
+msgstr "前缀被**保留**：该应用以 `basePath=/agents` 构建，生成的链接都带有这个前缀"
+
+#: ../developer/public-path-table.md
+msgid "`/agents`"
+msgstr "`/agents`"
+
+#: ../developer/public-path-table.md
+#, python-brace-format
+msgid "`${AGENT_WEB_INTERNAL_URL}/agents`"
+msgstr "`${AGENT_WEB_INTERNAL_URL}/agents`"
+
+#: ../developer/public-path-table.md
+msgid "bare prefix"
+msgstr "只有前缀本身"
+
+#: ../developer/public-path-table.md:123
+msgid ""
+"`/agents/api/:path*` is matched before `/agents/:path*`. In the other "
+"order, every API call would get the web app's HTML."
+msgstr ""
+"`/agents/api/:path*` 先于 `/agents/:path*` 匹配。如果顺序反过来，每个 API 调用都会得到 web 应用的"
+" HTML。"
+
+#: ../developer/public-path-table.md:125
+msgid ""
+"Request and response bodies stream, SSE included, but WebSocket upgrades "
+"would need an upgrade-aware proxy in front of Next.js."
+msgstr "请求和响应体都是流式的，包括 SSE；但 WebSocket 升级需要在 Next.js 前面放一个支持升级的代理。"
+
+#: ../developer/public-path-table.md:127
+msgid ""
+"Hop-by-hop headers are removed. A redirect naming either internal service"
+" folds back under the public prefix or, outside it, becomes a path on the"
+" console's origin, as for pgAdmin (below). A relative redirect that "
+"leaves the prefix is relayed unchanged."
+msgstr ""
+"逐跳头会被移除。指向任一内部服务的重定向会折回公共前缀之下；不在前缀之下的，则像 "
+"pgAdmin（见下文）那样变成控制台源上的一个路径。离开前缀的相对重定向原样转发。"
+
+#: ../developer/public-path-table.md:131
+msgid ""
+"The agent's cookies pass both ways, but the console's session cookie "
+"never reaches the agent. An agent cookie using one of the console's names"
+" is dropped, and the rest are confined to `/agents` (a `__Host-` cookie "
+"keeps the `Path=/` that browsers require of it)."
+msgstr ""
+"agent 的 cookie 双向传递，但控制台的会话 cookie 绝不会到达 agent。使用控制台 cookie 名称之一的 agent "
+"cookie 会被丢弃，其余的被限制在 `/agents` 下（`__Host-` cookie 保留浏览器对它要求的 `Path=/`）。"
+
+#: ../developer/public-path-table.md:135
+msgid ""
+"Responses get pgAdmin's header guards ([below](#why-pgadmin-is-a-route-"
+"handler-and-not-a-rewrite)), with `Service-Worker-Allowed` never above "
+"`/agents/` (`/agents/api/` for the control plane), so no agent service "
+"worker can claim console pages, even from the bare `/agents`, whose own "
+"directory is `/`."
+msgstr ""
+"响应会经过 pgAdmin 的那些头部防护（[见下文](#why-pgadmin-is-a-route-handler-and-"
+"not-a-rewrite)），并且 `Service-Worker-Allowed` 绝不会高于 `/agents/`（控制平面为 "
+"`/agents/api/`），因此 agent 的任何 service worker 都无法接管控制台页面，即使是从目录为 `/` 的裸 "
+"`/agents` 也不行。"
+
+#: ../developer/public-path-table.md:141
+msgid "Gateway route handlers"
+msgstr "网关的 route handler"
+
+#: ../developer/public-path-table.md:143
+msgid ""
+"Gateway paths that take a request body use route handlers. Next keeps a "
+"copy of every rewritten request body in memory until the request ends, up"
+" to `middlewareClientMaxBodySize`, so a rewrite would cut a large body "
+"short or let any caller pin that much console memory per request. A route"
+" handler streams the body and keeps none of it."
+msgstr ""
+"接收请求体的网关路径使用 route handler。Next 会把每个被 rewrite 的请求体在内存中保留一份副本，直到请求结束，最多 "
+"`middlewareClientMaxBodySize`，所以 rewrite "
+"会截断大的请求体，或者让任何调用方每个请求都占住这么多控制台内存。route handler 以流的方式转发请求体，自己不保留任何部分。"
+
+#: ../developer/public-path-table.md
+msgid "Handler"
+msgstr "Handler"
+
+#: ../developer/public-path-table.md
+msgid "Serves"
+msgstr "提供什么"
+
+#: ../developer/public-path-table.md
+msgid "`/v1/:path*`"
+msgstr "`/v1/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/v1/[[...path]]/route.ts`"
+msgstr "`src/app/v1/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "the OpenAI-compatible API surface"
+msgstr "OpenAI 兼容的 API 接口"
+
+#: ../developer/public-path-table.md
+msgid "`/anthropic/:path*`"
+msgstr "`/anthropic/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/anthropic/[[...path]]/route.ts`"
+msgstr "`src/app/anthropic/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "the Anthropic Messages surface"
+msgstr "Anthropic Messages 接口"
+
+#: ../developer/public-path-table.md
+msgid "`/auth/:path*`"
+msgstr "`/auth/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/auth/[[...path]]/route.ts`"
+msgstr "`src/app/auth/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "authentication routes"
+msgstr "认证路由"
+
+#: ../developer/public-path-table.md
+msgid "`/user/:path*`"
+msgstr "`/user/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/user/[[...path]]/route.ts`"
+msgstr "`src/app/user/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "the user dashboard API, batch input file uploads and downloads included"
+msgstr "用户仪表盘 API，批处理输入文件的上传和下载也在其中"
+
+#: ../developer/public-path-table.md
+msgid "`/admin/:path*`"
+msgstr "`/admin/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/admin/[[...path]]/route.ts`"
+msgstr "`src/app/admin/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "the admin API"
+msgstr "管理员 API"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/playground/:path*`"
+msgstr "`/internal/playground/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/playground/[[...path]]/route.ts`"
+msgstr "`src/app/internal/playground/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "the admin-only model playground the console's dashboard calls"
+msgstr "仅限管理员的模型 playground，由控制台仪表盘调用"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/verify-admin`"
+msgstr "`/internal/verify-admin`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/verify-admin/route.ts`"
+msgstr "`src/app/internal/verify-admin/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "cookie-session admin check (used by the pgAdmin handler)"
+msgstr "通过 cookie 会话校验管理员身份（pgAdmin handler 会调用）"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/model-catalog`"
+msgstr "`/internal/model-catalog`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/model-catalog/route.ts`"
+msgstr "`src/app/internal/model-catalog/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "model catalog read"
+msgstr "读取模型目录"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/users/:userId/status`"
+msgstr "`/internal/users/:userId/status`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/users/[userId]/status/route.ts`"
+msgstr "`src/app/internal/users/[userId]/status/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "single-user status read"
+msgstr "读取单个用户的状态"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/users/:userId/agent-access`"
+msgstr "`/internal/users/:userId/agent-access`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/users/[userId]/agent-access/route.ts`"
+msgstr "`src/app/internal/users/[userId]/agent-access/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"whether one user may use the Cloud Agent, read by the standalone agent "
+"(see [Backend Extensions](backend-extensions.md#cloud-agent-access))"
+msgstr ""
+"某个用户能否使用 Cloud Agent，由独立部署的 agent 读取（见[后端扩展](backend-extensions.md#cloud-"
+"agent-access)）"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/agent-grants`"
+msgstr "`/internal/agent-grants`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/agent-grants/[[...path]]/route.ts`"
+msgstr "`src/app/internal/agent-grants/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid "mint an inference grant (`POST`)"
+msgstr "签发一个推理 grant（`POST`）"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/agent-grants/:path*`"
+msgstr "`/internal/agent-grants/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "renew / usage / revoke for one grant"
+msgstr "单个 grant 的续期 / 用量查询 / 吊销"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/research/:path*`"
+msgstr "`/internal/research/:path*`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/research/[[...path]]/route.ts`"
+msgstr "`src/app/internal/research/[[...path]]/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"the research API the research platform (openEval) calls (research "
+"credential, `404` while none is configured; see [Research "
+"Platform](../operator/research-platform.md))"
+msgstr ""
+"研究平台（openEval）调用的研究 API（使用研究凭据，未配置时返回 `404`；见[研究平台](../operator/research-"
+"platform.md)）"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/alert-history/events`"
+msgstr "`/internal/alert-history/events`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/alert-history/events/route.ts`"
+msgstr "`src/app/internal/alert-history/events/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"alert-history ingestion from external sources (`POST`; scoped writer "
+"token, `404` while off; see [Alert history](../operator/alert-"
+"history.md))"
+msgstr ""
+"接收外部来源的告警历史（`POST`；使用限定范围的写入令牌，关闭时返回 `404`；见[告警历史](../operator/alert-"
+"history.md)）"
+
+#: ../developer/public-path-table.md
+msgid "`/internal/openinfra/ingest`"
+msgstr "`/internal/openinfra/ingest`"
+
+#: ../developer/public-path-table.md
+msgid "`src/app/internal/openinfra/ingest/route.ts`"
+msgstr "`src/app/internal/openinfra/ingest/route.ts`"
+
+#: ../developer/public-path-table.md
+msgid ""
+"OpenInfra snapshots from the reporters on the deployment's GPU servers "
+"(`POST`; ingest token, `404` while none is configured; see "
+"[OpenInfra](../operator/openinfra.md))"
+msgstr ""
+"接收部署中 GPU 服务器上的上报程序发来的 OpenInfra 快照（`POST`；使用接入令牌，未配置时返回 `404`；见 "
+"[OpenInfra](../operator/openinfra.md)）"
+
+#: ../developer/public-path-table.md:167
+msgid ""
+"Each published `/internal` path has its own route file: the prefix also "
+"holds `/internal/verify-admin`, a cookie-session check, and a catch-all "
+"would publish whatever lands under `/internal` next. Only `/internal"
+"/agent-grants` and `/internal/research` are published whole, because "
+"every route on them requires a credential (the dispatch token, the "
+"research platform's credential)."
+msgstr ""
+"每个发布的 `/internal` 路径都有自己的 route 文件：这个前缀下还有基于 cookie 会话的检查 `/internal"
+"/verify-admin`，通配路由会把以后出现在 `/internal` 下的任何东西都发布出去。只有 `/internal/agent-"
+"grants` 和 `/internal/research` 被整体发布，因为它们上面的每个路由都要求凭据（分派令牌、研究平台的凭据）。"
+
+#: ../developer/public-path-table.md:173
+#, python-brace-format
+msgid ""
+"Each handler forwards to `${BACKEND_INTERNAL_URL}` plus the same path if "
+"that path, with dot segments resolved, is still under the handler's "
+"prefix, and returns 404 otherwise. The code is in "
+"`src/lib/server/gatewayProxy.ts`. Compared with a rewrite, the handler:"
+msgstr ""
+"如果某个路径在解析点号段之后仍位于 handler 的前缀之下，handler 就把它转发到 `${BACKEND_INTERNAL_URL}` "
+"加上同一路径，否则返回 404。代码在 `src/lib/server/gatewayProxy.ts`。与 rewrite "
+"相比，handler："
+
+#: ../developer/public-path-table.md:178
+msgid ""
+"ends the caller's response when the gateway drops the connection mid-"
+"response (a crash, restart or deploy), where a rewrite leaves the caller "
+"waiting until something in front of the console gives up."
+msgstr "在网关于响应中途断开连接时（崩溃、重启或部署）结束调用方的响应，而 rewrite 会让调用方一直等待，直到控制台前面的某个组件放弃。"
+
+#: ../developer/public-path-table.md:181
+msgid ""
+"sets no deadline, where a rewrite ends a response after 30 seconds "
+"without data. The gateway limits every request and streams send a "
+"keepalive every 15 seconds; the handler only closes a connection idle in "
+"both directions for an hour."
+msgstr ""
+"不设截止时间，而 rewrite 会在 30 秒没有数据后结束响应。网关对每个请求都有限制，流每 15 秒发送一次 "
+"keepalive；handler 只关闭双向空闲一小时的连接。"
+
+#: ../developer/public-path-table.md:185
+msgid ""
+"returns a JSON 502 for a gateway it can't reach, instead of Next's plain-"
+"text 500."
+msgstr "在连不上网关时返回 JSON 格式的 502，而不是 Next 的纯文本 500。"
+
+#: ../developer/public-path-table.md:188
+msgid ""
+"The gateway receives every request header except hop-by-hop ones, with "
+"`Host` set to the gateway and the caller's host in `X-Forwarded-Host`, "
+"and the handler frames the body. A caller hang-up cancels the gateway "
+"request at once. The caller's own `X-Forwarded-For` arrives unchanged, "
+"with no address added; Next fills in `X-Forwarded-For`, `-Proto` and "
+"`-Port` from the connection only when the caller sent none. Read [Behind "
+"the console](../operator/trusted-proxies-and-client-ips.md#behind-the-"
+"console) before you trust them."
+msgstr ""
+"网关会收到除逐跳头以外的所有请求头，其中 `Host` 设为网关、调用方的主机放在 `X-Forwarded-Host` 中，由 handler "
+"负责请求体的分帧。调用方挂断会立即取消网关请求。调用方自己的 `X-Forwarded-For` "
+"原样到达，不会追加地址；只有调用方没有发送时，Next 才根据连接填入 `X-Forwarded-For`、`-Proto` 和 "
+"`-Port`。信任它们之前，请先读[位于控制台之后](../operator/trusted-proxies-and-client-ips.md"
+"#behind-the-console)。"
+
+#: ../developer/public-path-table.md:197
+msgid "Gateway rewrites (`afterFiles`)"
+msgstr "网关的 rewrite（`afterFiles`）"
+
+#: ../developer/public-path-table.md:199
+#, python-brace-format
+msgid ""
+"These paths only answer `GET`, so there's no body to copy (Next keeps at "
+"most `middlewareClientMaxBodySize`, 16 KiB, of anything a caller sends "
+"anyway). Each destination is `${BACKEND_INTERNAL_URL}` plus the same "
+"path."
+msgstr ""
+"这些路径只响应 `GET`，所以没有需要复制的请求体（无论调用方发送什么，Next 最多也只保留 "
+"`middlewareClientMaxBodySize`，即 16 KiB）。每个目标都是 `${BACKEND_INTERNAL_URL}` "
+"加上同一路径。"
+
+#: ../developer/public-path-table.md
+msgid "`/health`"
+msgstr "`/health`"
+
+#: ../developer/public-path-table.md
+msgid "health check"
+msgstr "健康检查"
+
+#: ../developer/public-path-table.md
+msgid "`/site-updates`"
+msgstr "`/site-updates`"
+
+#: ../developer/public-path-table.md
+msgid "the public site banner"
+msgstr "公开的站点横幅"
+
+#: ../developer/public-path-table.md
+msgid "`/site-config`"
+msgstr "`/site-config`"
+
+#: ../developer/public-path-table.md
+msgid "public deployment identity, consumed by the console's `SiteConfigProvider`"
+msgstr "对外公开的部署身份信息，供控制台的 `SiteConfigProvider` 读取"
+
+#: ../developer/public-path-table.md
+msgid "`/public-stats`"
+msgstr "`/public-stats`"
+
+#: ../developer/public-path-table.md
+msgid "the daily usage snapshot behind the public `/stats` page"
+msgstr "公开的 `/stats` 页面所展示的每日用量快照"
+
+#: ../developer/public-path-table.md
+msgid "`/public-openinfra`"
+msgstr "`/public-openinfra`"
+
+#: ../developer/public-path-table.md
+msgid "the live GPU, host and engine snapshot behind the public `/openinfra` page"
+msgstr "公开的 `/openinfra` 页面所展示的 GPU、主机和引擎实时快照"
+
+#: ../developer/public-path-table.md
+msgid "`/public-openinfra/history`"
+msgstr "`/public-openinfra/history`"
+
+#: ../developer/public-path-table.md
+msgid "that page's charts, for the range it asks for"
+msgstr "该页面图表所需的、按其请求的时间范围给出的数据"
+
+#: ../developer/public-path-table.md
+msgid "`/public-openinfra/requests`"
+msgstr "`/public-openinfra/requests`"
+
+#: ../developer/public-path-table.md
+msgid "every request kept for one engine, for that page's request list"
+msgstr "为一个引擎保留的全部请求，供该页面的请求列表使用"
+
+#: ../developer/public-path-table.md:213
+msgid "Why `/pgadmin` is a route handler and not a rewrite"
+msgstr "为什么 `/pgadmin` 是 route handler 而不是 rewrite"
+
+#: ../developer/public-path-table.md:215
+msgid ""
+"pgAdmin must be reachable by admins only, and a rewrite, a static mapping"
+" applied before any of your code runs, can't authenticate. So `/pgadmin` "
+"is an app route, `apps/frontend/src/app/pgadmin/[[...path]]/route.ts`, "
+"which wins over `afterFiles` rewrites and checks the caller before "
+"proxying. Any authenticated proxy you write as a route handler should do "
+"the same:"
+msgstr ""
+"pgAdmin 必须只有管理员才能访问，而 rewrite 是在你的任何代码运行之前生效的静态映射，无法做身份验证。所以 `/pgadmin` "
+"是一个应用路由 `apps/frontend/src/app/pgadmin/[[...path]]/route.ts`，它优先于 "
+"`afterFiles` rewrite，并在代理之前检查调用方。你以 route handler 形式编写的任何需要身份验证的代理都应如此："
+
+#: ../developer/public-path-table.md:221
+msgid ""
+"Fail closed. `verifyAdmin()` calls `GET /internal/verify-admin` with the "
+"caller's cookie and a 5-second timeout, and admits only an explicit "
+"`200`. The handler is the only guard, because pgAdmin may run without its"
+" own login (`PGADMIN_CONFIG_SERVER_MODE` set to `False`)."
+msgstr ""
+"失败时关闭。`verifyAdmin()` 带着调用方的 cookie 调用 `GET /internal/verify-admin`，超时 5 "
+"秒，只有明确的 `200` 才放行。这个 handler 是唯一的防线，因为 pgAdmin "
+"可能在没有自身登录的情况下运行（`PGADMIN_CONFIG_SERVER_MODE` 设为 `False`）。"
+
+#: ../developer/public-path-table.md:225
+msgid "Strip the console's session cookie before forwarding."
+msgstr "转发前去掉控制台的会话 cookie。"
+
+#: ../developer/public-path-table.md:226
+msgid ""
+"Drop hop-by-hop headers (RFC 9110 §7.6.1), plus `host` and `content-"
+"length`, which `fetch` derives itself. On the way back, drop `content-"
+"encoding` (`fetch` already decompressed the body) and re-split `Set-"
+"Cookie` with `getSetCookie()`, because `Headers.forEach` folds repeated "
+"values together."
+msgstr ""
+"丢弃逐跳头（RFC 9110 §7.6.1），以及由 `fetch` 自行生成的 `host` 和 `content-length`。返回时丢弃 "
+"`content-encoding`（`fetch` 已经解压了响应体），并用 `getSetCookie()` 重新拆分 `Set-"
+"Cookie`，因为 `Headers.forEach` 会把重复的值合并在一起。"
+
+#: ../developer/public-path-table.md:230
+msgid ""
+"Keep the app's cookies to the app. `scopeProxiedSetCookie()` drops a "
+"cookie named like the console's and confines the rest to `/pgadmin`, "
+"without a `Domain`."
+msgstr ""
+"让应用的 cookie 只属于应用。`scopeProxiedSetCookie()` 丢弃与控制台 cookie 同名的 "
+"cookie，其余的限制在 `/pgadmin` 下，且不带 `Domain`。"
+
+#: ../developer/public-path-table.md:233
+msgid ""
+"Guard the app's headers, because what pgAdmin serves runs with the "
+"console session's authority. `guardProxiedAppHeaders()`:"
+msgstr "防护应用的响应头，因为 pgAdmin 提供的内容以控制台会话的权限运行。`guardProxiedAppHeaders()`："
+
+#: ../developer/public-path-table.md:235
+msgid ""
+"always sets `X-Content-Type-Options: nosniff`, since any other value "
+"leaves MIME sniffing on;"
+msgstr "总是设置 `X-Content-Type-Options: nosniff`，因为任何其他值都会让 MIME 嗅探保持开启；"
+
+#: ../developer/public-path-table.md:237
+msgid ""
+"keeps `X-Frame-Options` only when it is `DENY` or `SAMEORIGIN` (pgAdmin's"
+" default), the two values a browser enforces, and otherwise sets "
+"`SAMEORIGIN`;"
+msgstr ""
+"只有当 `X-Frame-Options` 为 `DENY` 或 `SAMEORIGIN`（pgAdmin "
+"的默认值）这两个浏览器会执行的值时才保留它，否则设为 `SAMEORIGIN`；"
+
+#: ../developer/public-path-table.md:240
+msgid ""
+"appends a matching `frame-ancestors` policy after the app's own `Content-"
+"Security-Policy`. Browsers obey it in place of `X-Frame-Options` and "
+"enforce every policy a response sends, so the app's policy can't let "
+"another site frame the response;"
+msgstr ""
+"在应用自己的 `Content-Security-Policy` 之后追加一条相应的 `frame-ancestors` 策略。浏览器会用它代替 "
+"`X-Frame-Options`，并执行响应发送的每一条策略，因此应用的策略无法让其他站点嵌入该响应；"
+
+#: ../developer/public-path-table.md:244
+msgid ""
+"sets `Service-Worker-Allowed` to the requested path's directory, never "
+"above `/pgadmin/`, so a service worker at the bare `/pgadmin` can't claim"
+" `/` and every console page;"
+msgstr ""
+"把 `Service-Worker-Allowed` 设为所请求路径的目录，绝不高于 `/pgadmin/`，这样裸 `/pgadmin` 下的 "
+"service worker 无法接管 `/` 和所有控制台页面；"
+
+#: ../developer/public-path-table.md:247
+msgid ""
+"drops headers that act on the whole origin: `Clear-Site-Data`, `NEL`, "
+"`Report-To`, `Strict-Transport-Security` and `Alt-Svc`."
+msgstr ""
+"丢弃作用于整个源的响应头：`Clear-Site-Data`、`NEL`、`Report-To`、`Strict-Transport-"
+"Security` 和 `Alt-Svc`。"
+
+#: ../developer/public-path-table.md:249
+msgid ""
+"Fold upstream-absolute redirects back to paths. Werkzeug builds them from"
+" the internal container name, which no browser can resolve; "
+"`foldUpstreamRedirect()` matches the hostname and rewrites them. A path "
+"under `/pgadmin` stays as it is. One outside it becomes that path on the "
+"console's origin, leading slashes collapsed to one (resolving dot "
+"segments can leave a `//` path, which a browser reads as another site). A"
+" relative redirect outside `/pgadmin` is relayed unchanged."
+msgstr ""
+"把指向上游的绝对重定向折回为路径。Werkzeug "
+"用内部容器名构建它们，而浏览器无法解析这个名字；`foldUpstreamRedirect()` 按主机名匹配并改写它们。`/pgadmin` "
+"下的路径保持原样。在它之外的路径变成控制台源上的该路径，开头的多个斜杠合并为一个（解析点号段可能留下 `//` "
+"路径，浏览器会把它理解为另一个站点）。`/pgadmin` 之外的相对重定向原样转发。"
+
+#: ../developer/public-path-table.md:256
+msgid ""
+"Redirect with a bare path. Behind a tunnel the app sees its bind address "
+"as `Host`, so an absolute URL would point at `https://0.0.0.0:3001/...`. "
+"The handler writes `Location` itself, because `NextResponse.redirect()` "
+"accepts only absolute URLs."
+msgstr ""
+"用裸路径重定向。在隧道之后，应用把自己的绑定地址当作 `Host`，所以绝对 URL 会指向 "
+"`https://0.0.0.0:3001/...`。handler 自己写 `Location`，因为 "
+"`NextResponse.redirect()` 只接受绝对 URL。"
+
+#: ../developer/public-path-table.md:261
+msgid "The trailing-slash interaction"
+msgstr "尾斜杠重定向的冲突"
+
+#: ../developer/public-path-table.md:263
+msgid ""
+"`next.config.js` sets `skipTrailingSlashRedirect: true`, because proxied "
+"applications own their path semantics. Otherwise Next would strip a "
+"trailing slash, pgAdmin (Flask) or the agent web app might add it back, "
+"and the browser would bounce between them forever. "
+"`apps/frontend/src/middleware.ts` redoes the redirect outside `/pgadmin` "
+"and `/agents`: a 308 to the path without the slash, built from `new "
+"URL(request.url)`, not `nextUrl.clone()`, which remembers the incoming "
+"slash and redirects the request to itself."
+msgstr ""
+"`next.config.js` 设置了 `skipTrailingSlashRedirect: "
+"true`，因为被代理的应用自己决定路径语义。否则 Next 会去掉尾斜杠，pgAdmin（Flask）或 agent web "
+"应用又可能把它加回去，浏览器就会在两者之间无休止地来回跳转。`apps/frontend/src/middleware.ts` 在 "
+"`/pgadmin` 和 `/agents` 之外重新做这个重定向：一个指向不带斜杠路径的 308，用 `new "
+"URL(request.url)` 构建，而不是用 `nextUrl.clone()`，后者会记住传入的斜杠，把请求重定向到它自己。"
+
+#: ../developer/public-path-table.md:271
+msgid ""
+"Gateway paths skip the middleware, which would copy their bodies; "
+"`redirects()` in `next.config.js` gives them the same `308`, as a bare "
+"path. Under the `entry_split` prefixes, which requests may reach without "
+"the console, the gateway sends it itself. Starlette's default is a `307` "
+"with an absolute `Location` built from the `Host` and scheme it saw, "
+"`http` behind a TLS-terminating entry."
+msgstr ""
+"网关路径会跳过中间件，因为中间件会复制它们的请求体；`next.config.js` 中的 `redirects()` 以裸路径的形式给它们同样的"
+" `308`。在请求可能不经过控制台就到达的 `entry_split` 前缀下，由网关自己发送。Starlette 的默认行为是返回 "
+"`307`，其 `Location` 是根据它看到的 `Host` 和协议构建的绝对 URL，在终结 TLS 的入口之后协议为 `http`。"
+
+#: ../developer/public-path-table.md:278
+msgid "Adding a public path"
+msgstr "新增一条公开路径"
+
+#: ../developer/public-path-table.md:280
+msgid ""
+"Add the path to `deploy/public-paths.json`. Mark it `entry_split` only if"
+" deployments that split their entry should send it straight to the "
+"gateway. That makes it a new split prefix, and each of those deployments "
+"reruns the probe."
+msgstr ""
+"把路径加到 `deploy/public-paths.json`。只有当拆分入口的部署应该把它直接发给网关时，才把它标记为 "
+"`entry_split`。那样它就成了新的分流前缀，这些部署都要重新运行探针。"
+
+#: ../developer/public-path-table.md:284
+msgid ""
+"Choose the mechanism. A gateway path that takes a request body needs a "
+"route handler: a `route.ts` exporting `gatewayRoute('<its prefix>')` from"
+" `src/lib/server/gatewayProxy.ts` for every method. A `GET`-only path may"
+" be a static rule in `rewrites()`. Write a dedicated handler when the "
+"target must stay configurable after the build, or the request needs a "
+"check the destination can't make itself."
+msgstr ""
+"选择机制。接收请求体的网关路径需要 route handler：一个为每个方法导出来自 "
+"`src/lib/server/gatewayProxy.ts` 的 `gatewayRoute('<its prefix>')` 的 "
+"`route.ts`。只响应 `GET` 的路径可以是 `rewrites()` "
+"中的一条静态规则。当目标在构建后仍须可配置，或请求需要一项目标自己无法完成的检查时，编写专用的 handler。"
+
+#: ../developer/public-path-table.md:290
+msgid ""
+"Name it specifically: `/prefix/thing` rather than `/prefix/:path*`, "
+"unless every current and future route under that prefix is authorized by "
+"construction."
+msgstr "命名要具体：用 `/prefix/thing` 而不是 `/prefix/:path*`，除非该前缀下现在和将来的每个路由在构造上都已经过授权。"
+
+#: ../developer/public-path-table.md:293
+msgid ""
+"Rebuild the console. After that, recreating the container changes a "
+"runtime handler's target; a static rewrite target needs another image "
+"build."
+msgstr "重新构建控制台。之后，重新创建容器即可改变运行时 handler 的目标；静态 rewrite 的目标则需要再构建一次镜像。"
+
+#: ../developer/public-path-table.md:295
+msgid ""
+"Add the path to the tables above. The tests listed under [The manifest"
+"](#the-manifest) fail until the manifest, the route files, "
+"`next.config.js` and the middleware's `matcher` agree."
+msgstr ""
+"把路径加到上面的表中。在清单、route 文件、`next.config.js` 和中间件的 `matcher` 一致之前，[清单](#the-"
+"manifest)一节中列出的测试都会失败。"

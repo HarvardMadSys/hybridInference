@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ProtectedRoute } from '@/components/features/auth/ProtectedRoute';
 import { Button } from '@/components/ui/Button';
 import { Markdown } from '@/components/ui/Markdown';
-import { streamRagChat, type RagSource } from '@/lib/api/chat';
+import { MAX_TURN_CHARS, streamRagChat, type RagSource } from '@/lib/api/chat';
 import { APIError } from '@/lib/utils/errors';
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
@@ -237,6 +237,8 @@ function ChatView() {
       >
         <textarea
           value={input}
+          // The server refuses a longer question.
+          maxLength={MAX_TURN_CHARS}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {

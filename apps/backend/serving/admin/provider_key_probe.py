@@ -71,7 +71,8 @@ def _upstream_error_message(exc: aiohttp.ClientResponseError) -> str:
     body = body.decode("utf-8", errors="ignore") if isinstance(body, bytes) else str(body)
     try:
         data = json.loads(body)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
+        # RecursionError: nested deeper than the parser goes; no message.
         return ""
     if not isinstance(data, dict):
         return ""

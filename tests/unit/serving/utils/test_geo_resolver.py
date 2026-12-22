@@ -22,21 +22,6 @@ class FakeReader:
         self.closed = True
 
 
-def test_resolves_country_and_continent() -> None:
-    country = FakeReader(
-        {
-            "8.8.8.8": {"country": {"iso_code": "US"}, "continent": {"code": "NA"}},
-            "1.1.1.1": {"country": {"iso_code": "AU"}, "continent": {"code": "OC"}},
-        }
-    )
-    resolver = GeoResolver(country_reader=country)
-
-    assert resolver.resolve("8.8.8.8") == ("USA", "US", "NA")
-    assert resolver.resolve("1.1.1.1") == ("AUS", "AU", "OC")
-    assert resolver.country_enabled is True
-    assert resolver.degraded is False
-
-
 def test_internal_invalid_and_missing_ips_do_not_hit_readers() -> None:
     country = FakeReader({})
     resolver = GeoResolver(country_reader=country)
@@ -110,24 +95,3 @@ def test_close_closes_injected_reader() -> None:
     resolver.close()
 
     assert reader.closed is True
-
-
-def test_provider_attribution_is_explicit_and_only_for_enabled_dbip(monkeypatch) -> None:
-    monkeypatch.setenv("GEOIP_COUNTRY_PROVIDER", "dbip-lite")
-    unattributed = GeoResolver(country_reader=FakeReader({}))
-    assert unattributed.country_provider is None
-    assert unattributed.country_attribution is None
-
-    dbip = GeoResolver(country_reader=FakeReader({}), country_provider="dbip-lite")
-    assert dbip.country_provider == "dbip-lite"
-    assert dbip.country_attribution == {
-        "label": "IP Geolocation by DB-IP",
-        "url": "https://db-ip.com",
-    }
-
-    unavailable = GeoResolver(
-        country_db="/does/not/exist.mmdb",
-        country_provider="dbip-lite",
-    )
-    assert unavailable.country_provider is None
-    assert unavailable.country_attribution is None

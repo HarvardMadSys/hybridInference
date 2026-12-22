@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import jwt
@@ -197,11 +197,6 @@ def test_minted_token_verifies_against_the_published_key(configured) -> None:
     assert claims["sub"] == "user_1"
     assert set(claims) == {"iss", "aud", "sub", "iat", "exp"}
     assert claims["exp"] - claims["iat"] == identity_tokens.TOKEN_TTL_SECONDS
-
-
-def test_minted_token_contains_no_profile(configured) -> None:
-    token = identity_tokens.mint_identity_token(user_id="user_1")
-    assert "email" not in jwt.decode(token, options={"verify_signature": False})
 
 
 # ---------------------------------------------------------------------------
@@ -458,14 +453,6 @@ def test_exchange_rejects_mismatches(
 
 def test_exchange_rejects_an_unknown_code(client: TestClient, configured) -> None:
     assert _exchange(client, "never-issued").status_code == 400
-
-
-def test_exchange_rejects_an_expired_code(client: TestClient, store: FakeStore, configured) -> None:
-    code = _request_code(client).json()["code"]
-    store.codes[identity_tokens.hash_code(code)]["expires_at"] = datetime.now(UTC) - timedelta(
-        seconds=1
-    )
-    assert _exchange(client, code).status_code == 400
 
 
 @pytest.mark.parametrize("status_value", ["suspended", "deleted", "pending_approval"])

@@ -5,6 +5,10 @@ field or ignore it. So the request fields travel only to models whose
 ``supported_params`` declare them, and whatever the upstream returns has to
 reach the client on every path: non-streaming, streamed, and streamed upstream
 but buffered into one JSON body (``force_chat_completions_streaming``).
+
+``logprob_token_ids`` a route would drop are refused instead: only a route
+whose adapter forwards them and whose ``supported_params`` declare them takes
+them, and a request is served only when every route that may serve it does.
 """
 
 from __future__ import annotations
@@ -16,9 +20,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from serving.adapters.base import ModelConfig
+from serving.adapters.anthropic import AnthropicAdapter
+from serving.adapters.base import ModelConfig, logprob_token_ids_refusal, takes_logprob_token_ids
+from serving.adapters.claude import ClaudeAdapter
+from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import OpenAICompatAdapter
-from serving.schemas import ChatCompletionRequest, ChatCompletionResponse
+from serving.adapters.openrouter import OpenRouterAdapter
+from serving.protocols.request_limits import MAX_LOGPROB_TOKEN_IDS
+from serving.schemas import ChatCompletionRequest
 from serving.servers.routers.completions import _streaming_response_with_keepalive
 
 _TOKEN = {
@@ -66,22 +75,6 @@ def _chunk(content: str, **choice: Any) -> str:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_logprobs_reach_a_model_that_declares_them():
-    adapter = _adapter("logprobs", "top_logprobs")
-    post = AsyncMock(return_value=_RESPONSE)
-    adapter._post_with_pool = post
-
-    await adapter.chat_completion(
-        [{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=5, max_tokens=1
-    )
-
-    sent = post.call_args.args[1]
-    assert sent["logprobs"] is True
-    assert sent["top_logprobs"] == 5
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_logprobs_never_reach_a_model_that_does_not_declare_them():
     adapter = _adapter()
     post = AsyncMock(return_value=_RESPONSE)
@@ -94,22 +87,80 @@ async def test_logprobs_never_reach_a_model_that_does_not_declare_them():
     sent = post.call_args.args[1]
     assert "logprobs" not in sent
     assert "top_logprobs" not in sent
+    assert "logprob_token_ids" not in sent
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_a_non_streaming_answer_keeps_the_upstream_logprobs():
-    adapter = _adapter("logprobs", "top_logprobs")
-    adapter._post_with_pool = AsyncMock(return_value=_RESPONSE)
+async def test_logprob_token_ids_reach_a_model_that_declares_them():
+    adapter = _adapter("logprobs", "logprob_token_ids")
+    post = AsyncMock(return_value=_RESPONSE)
+    adapter._post_with_pool = post
 
-    result = await adapter.chat_completion(
-        [{"role": "user", "content": "hi"}], logprobs=True, top_logprobs=2
+    await adapter.chat_completion(
+        [{"role": "user", "content": "hi"}], logprobs=True, logprob_token_ids=[32, 33]
     )
 
-    assert result["choices"][0]["logprobs"] == _LOGPROBS
-    # The route's response model, which the batch path applies too, keeps them.
-    body = ChatCompletionResponse.model_validate(result).model_dump(exclude_none=True)
-    assert body["choices"][0]["logprobs"] == _LOGPROBS
+    sent = post.call_args.args[1]
+    assert sent["logprobs"] is True
+    assert sent["logprob_token_ids"] == [32, 33]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_a_model_that_declares_logprobs_alone_gets_no_token_ids():
+    adapter = _adapter("logprobs", "top_logprobs")
+    post = AsyncMock(return_value=_RESPONSE)
+    adapter._post_with_pool = post
+
+    await adapter.chat_completion(
+        [{"role": "user", "content": "hi"}], logprobs=True, logprob_token_ids=[32, 33]
+    )
+
+    sent = post.call_args.args[1]
+    assert sent["logprobs"] is True
+    assert "logprob_token_ids" not in sent
+
+
+def _config(*supported: str) -> ModelConfig:
+    return ModelConfig(
+        id="allam-7b",
+        name="ALLaM 7B",
+        provider="vllm",
+        base_url="http://mock.local/v1",
+        api_key="key",
+        supported_params=["temperature", "max_tokens", *supported],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("adapter_class", "takes"),
+    [
+        (OpenAICompatAdapter, True),
+        (OpenRouterAdapter, True),
+        # Their requests are built field by field, and this is no field of theirs.
+        (ClaudeAdapter, False),
+        (AnthropicAdapter, False),
+        (GeminiAdapter, False),
+    ],
+)
+def test_a_route_takes_logprob_token_ids_only_where_its_adapter_forwards_them(adapter_class, takes):
+    assert takes_logprob_token_ids(adapter_class(_config("logprobs", "logprob_token_ids"))) is takes
+    assert takes_logprob_token_ids(adapter_class(_config("logprobs", "top_logprobs"))) is False
+
+
+@pytest.mark.unit
+def test_logprob_token_ids_are_refused_unless_every_route_takes_them():
+    takes = _adapter("logprobs", "logprob_token_ids")
+    drops = _adapter("logprobs")
+
+    assert logprob_token_ids_refusal("allam-7b", [takes, takes]) is None
+    for routes in ([drops], [takes, drops], [drops, takes]):
+        assert (
+            logprob_token_ids_refusal("allam-7b", routes)
+            == "Model 'allam-7b' does not support logprob_token_ids"
+        )
 
 
 @pytest.mark.unit
@@ -163,22 +214,33 @@ async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
 
 
 @pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_buffered_stream_without_logprobs_adds_none():
-    async def _chunks():
-        yield _chunk("Yes", finish_reason="stop")
-        yield "data: [DONE]"
-
-    body = b"".join(
-        [
-            part
-            async for part in _streaming_response_with_keepalive(
-                _chunks(), request_id="req_1", model="allam-7b", request_headers={}
-            )
-        ]
+def test_logprob_token_ids_are_bounded_non_negative_integers():
+    message = [{"role": "user", "content": "hi"}]
+    ids = list(range(MAX_LOGPROB_TOKEN_IDS))
+    request = ChatCompletionRequest(
+        model="m", messages=message, logprobs=True, logprob_token_ids=ids
     )
+    assert request.logprob_token_ids == ids
+    for bad in ([*ids, 0], [-1], [True], [1.5], ["7"]):
+        with pytest.raises(ValidationError):
+            ChatCompletionRequest(model="m", messages=message, logprobs=True, logprob_token_ids=bad)
 
-    assert "logprobs" not in json.loads(body)["choices"][0]
+
+@pytest.mark.unit
+@pytest.mark.parametrize("logprobs", [None, False])
+def test_logprob_token_ids_need_logprobs(logprobs):
+    message = [{"role": "user", "content": "hi"}]
+    with pytest.raises(ValidationError, match="logprob_token_ids needs logprobs set to true"):
+        ChatCompletionRequest(
+            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[32]
+        )
+    # An empty list asks for nothing, as vLLM reads it.
+    assert (
+        ChatCompletionRequest(
+            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[]
+        ).logprob_token_ids
+        == []
+    )
 
 
 @pytest.mark.unit

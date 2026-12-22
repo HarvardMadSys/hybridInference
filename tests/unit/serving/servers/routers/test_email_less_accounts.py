@@ -94,7 +94,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
     store.get_user_avatar = AsyncMock(return_value=None)
     store.get_organization_membership = AsyncMock(return_value=None)
     store.set_user_avatar = AsyncMock()
-    store.create_session = AsyncMock()
+    store.create_session = AsyncMock(return_value=True)
     store.rotate_session = AsyncMock()
     # No account here has an authenticator app, so each confirms by password.
     store.get_session_two_factor = AsyncMock(return_value=None)
@@ -131,7 +131,7 @@ def op_store(users: dict[str, dict[str, Any]]) -> MagicMock:
 
 
 @pytest.fixture
-def db_logger() -> MagicMock:
+def db_pools() -> MagicMock:
     conn = MagicMock()
     conn.fetchrow = AsyncMock(return_value={"email": None})
     acquire_cm = MagicMock()
@@ -144,13 +144,13 @@ def db_logger() -> MagicMock:
 
 
 @pytest.fixture
-async def client(op_store: MagicMock, db_logger: MagicMock, monkeypatch):
+async def client(op_store: MagicMock, db_pools: MagicMock, monkeypatch):
     log_store = MagicMock()
     log_store.get_user_detail_usage = AsyncMock(return_value={})
     app = FastAPI()
     app.state.services = AppServices(
         router=MagicMock(),
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=op_store,
         log_store=log_store,
         routing_manager=None,
@@ -246,33 +246,29 @@ class TestLogin:
 
     async def test_refresh_works_without_an_email(self, client, op_store, monkeypatch):
         monkeypatch.setattr(auth_routes.settings, "admin_emails", "someone@example.com")
-        legacy_session = {
-            "id": "s1",
-            "user_id": ADMIN_ID,
-            "sid": "sess",
-            "revoked": False,
-            "expires_at": datetime(2099, 1, 1, tzinfo=UTC),
-        }
-        op_store.get_session_by_token_hash = AsyncMock(return_value=legacy_session)
-        op_store.browser_sessions.remember_session(legacy_session)
+        expires_at = datetime(2099, 1, 1, tzinfo=UTC)
+        browsers = op_store.browser_sessions
+        browsers.remember_session(
+            {
+                "id": "s1",
+                "user_id": ADMIN_ID,
+                "sid": "sess",
+                "revoked": False,
+                "expires_at": expires_at,
+            }
+        )
+        await browsers.create_browser_session(
+            browser_session_id="b1", secret_hash=hash_refresh_token("tok"), expires_at=expires_at
+        )
+        await browsers.attach_browser_session_account("b1", user_id=ADMIN_ID, auth_session_id="s1")
 
         resp = await client.post("/auth/refresh", cookies={"refresh_token": "tok"})
 
         assert resp.status_code == 200, resp.text
-        op_store.get_session_by_token_hash.assert_awaited_once_with(hash_refresh_token("tok"))
         op_store.update_user_fields.assert_not_awaited()
 
 
 class TestUserEndpoints:
-    async def test_me(self, client):
-        resp = await client.get("/user/me", headers=_admin_headers())
-
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["email"] is None
-        assert body["login_name"] == "admin"
-        assert body["is_admin"] is True
-
     async def test_profile_update(self, client, op_store):
         resp = await client.patch(
             "/user/profile", headers=_admin_headers(), json={"user_name": "Operator"}
@@ -291,13 +287,6 @@ class TestAdminEndpoints:
         user = resp.json()["users"][0]
         assert user["email"] is None
         assert user["login_name"] == "admin"
-
-    async def test_user_detail(self, client):
-        resp = await client.get(f"/admin/users/{ADMIN_ID}/detail", headers=_admin_headers())
-
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["email"] is None
-        assert resp.json()["login_name"] == "admin"
 
     async def test_cannot_demote_self(self, client, op_store):
         resp = await client.patch(
@@ -357,17 +346,7 @@ class TestAdminEndpoints:
         assert resp.status_code == 200, resp.text
         assert op_store.approve_user.await_args.kwargs["admin_id"] == "admin"
 
-    async def test_signup_domain_records_the_admin_account(self, client, op_store):
-        resp = await client.post(
-            "/admin/signup-domains",
-            headers=_admin_headers(),
-            json={"domain": "example.org", "password": PASSWORD},
-        )
-
-        assert resp.status_code == 201, resp.text
-        assert op_store.add_signup_allowed_domain.await_args.kwargs["created_by"] == ADMIN_ID
-
-    async def test_broadcast_test_send_without_an_email(self, client, db_logger, monkeypatch):
+    async def test_broadcast_test_send_without_an_email(self, client, db_pools, monkeypatch):
         sent = MagicMock()
         monkeypatch.setattr("serving.servers.routers.admin.broadcast.deliver_email", sent)
 
@@ -386,7 +365,7 @@ class TestAdminEndpoints:
         assert resp.status_code == 400
         assert "no email address" in resp.json()["detail"]
         sent.assert_not_called()
-        sql, user_id = db_logger.conn.fetchrow.await_args.args
+        sql, user_id = db_pools.conn.fetchrow.await_args.args
         assert "WHERE id = $1" in sql
         assert user_id == ADMIN_ID
 

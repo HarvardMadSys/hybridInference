@@ -7,7 +7,7 @@ import { organizationPagesRoot } from '@/lib/api/organizationRoots';
  * colors of a suspended account in Admin → Users: both can be made active
  * again.
  */
-export function organizationStatusTone(status: OrganizationStatus | undefined): StatusTone {
+export function organizationStatusTone(status: OrganizationStatus): StatusTone {
   return status === 'suspended'
     ? {
         label: 'Suspended',

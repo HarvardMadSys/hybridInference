@@ -52,6 +52,9 @@ switching to an older branch, run `make test-db-local-reset`.
 
 - Branch off `dev`, never `main`, and target PRs at `dev`. Never commit to
   `main` or `dev` directly.
+- Every PR gets one or more agent reviews before it merges, and one that
+  changes the architecture also gets another core developer's review. Address each finding; see
+  [development-process.md](docs/developer/development-process.md).
 - Name branches `<user>/<scope>/<feature-name>`, for example
   `jason/claude/add-x`.
 - Always work in a git worktree in `/tmp/claude/worktree/<feature-name>`, never
@@ -61,6 +64,23 @@ switching to an older branch, run `make test-db-local-reset`.
   specific deployment, follow its `distributions/<name>/AGENTS.md`, and never
   write its credentials here. Documentation and skill changes need content and
   link checks, not a deployment.
+
+### Nimbus and RouteWise algorithms
+
+Humans direct Nimbus and RouteWise routing policy. This covers admission,
+offloading, scoring, cost models, hedging, and the estimates and thresholds
+they use, including rules in adapters and configuration defaults.
+
+- **Implementation bug.** If an existing design, contract, or test establishes
+  the expected behavior and the code violates it, agents may restore that
+  behavior. Cite the rule and add a regression test that fails before the fix.
+- **Policy change.** Only introduce or revise a decision rule when a human
+  explicitly requests or approves that specific change. During automated
+  reviews, audits, or cleanup, report the opportunity and suggest an experiment.
+  Before adopting a change, compare the proposed and existing policies on the
+  same workload and document the tradeoffs.
+- **Unclear intent.** If the evidence is missing or conflicting, explain what
+  needs a decision and leave the policy unchanged until a human resolves it.
 
 ## 6. Project-specific knowledge
 
@@ -76,7 +96,7 @@ client → FastAPI gateway (serving/) → routing engine (routing/) → adapter 
 
 [Architecture](docs/developer/architecture.md) explains adapters, `provider`
 versus `endpoint_id`, and the two kinds of strategy.
-[Routing](docs/developer/routing.md#router-types-and-execution-boundaries) explains routers,
+[Routing](docs/developer/routing-internals.md#router-types-and-execution-boundaries) explains routers,
 leaves and pools, and the
 [composable hybrid routing design](docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)
 is their agreed contract, with the opt-in wiring and deferred work. The rules:
@@ -94,9 +114,8 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   and `RouteWiseRouter` are peer implementations that both select across local
   and cloud candidates. `NimbusRouter` ([nimbus.py](apps/backend/routing/nimbus.py))
   sits beside them: an admission process next to the engine takes or declines
-  each request. A model-specific RouteWise router selects the cloud endpoint
-  for chat completions that Nimbus offloads. A future
-  Greedy router belongs there too.
+  each request. The model's remote pool handles offloads. A future Greedy
+  router belongs there too.
   Each owns its routing, retry and feedback flow: do not force one shared
   execution loop on every strategy, and RouteWise needs no separate
   `RouteWisePolicy`.
@@ -128,8 +147,13 @@ is their agreed contract, with the opt-in wiring and deferred work. The rules:
   reservations, re-solving, hedging, learning and lifecycle, with
   `llm_routewise.core` for algorithm primitives. Do not force it through the
   composition router, a Fixed domain split or a cloud-only pool.
-  Nimbus owns a `RouteWiseCloudBackend` and manages its inner router's lifecycle.
-  Admin uses that inner router for cloud settings, resource limits and probes.
+- For `router: nimbus`, omitting `router_params.routewise` or setting it to
+  `null` selects `FixedCloudBackend`. It uses the shared `FixedRouter` to pick
+  among `on_demand` cloud routes by weight and creates no RouteWise instance.
+  An object (including `{}`) selects `RouteWiseCloudBackend`. Nimbus then
+  manages the model's cloud `RouteWiseRouter`, which supports `quota` and
+  `concurrency` routes, hedging, probes and RouteWise settings in Admin.
+  Admission routes always use `on_demand`.
 - Local/cloud ownership is independent of the `provider_type` values
   `on_demand`, `quota` and `concurrency`; an explicitly configured local GPU
   deployment can be a concurrency candidate. Do not recreate capacity pools per
@@ -163,17 +187,17 @@ picking example models or a provider.
 |---|---|
 | Model catalog, optional routing policy, alert rules, site identity and branding, single sign-on providers | `app_config`: `MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`, `SSO_PROVIDERS`, as validated JSON |
 | Provider keys, live routes, weights and model overrides | Admin → Routing and the operational store |
-| Database connection and infrastructure wiring | `.env` and Docker Compose; persistent lifecycle choices in `.ops.env` |
+| Database connection and infrastructure wiring | Docker Compose manages the standalone login in a separate volume. Existing deployments can supply `.env`. Persistent lifecycle choices live in `.ops.env`. |
 
 Documents refer to credentials as `${NAME}`, stored as separate secret
 settings. A setting resolves from its database row, then the environment seed,
 then the registered default. Catalog, routing-policy and alert-rule changes
 need a restart; Admin route edits synchronize across processes, and each
 process reports whether it applied them. Preserve request ownership and
-feedback across those updates. Nothing reads or imports the old YAML files;
-keep the `route_catalog` rows through the rollback window. See
+feedback across those updates. Nothing reads or imports the old YAML files.
+See
 [the accepted design](docs/agents/specs/2026-11-08-database-only-configuration.md)
-and [configuration.md](docs/developer/configuration.md).
+and [configuration.md](docs/operator/configuration.md).
 
 ### 6.4 Tests: markers and tiers
 
@@ -236,7 +260,7 @@ gateway's side of its contracts (backend paths relative to
   with its secret and a random handle per user it gets a key on the account
   that handle is bound to (`application_accounts`), made the first time and
   never matched by email. See
-  [docs/developer/api-key-authorization.md](docs/developer/api-key-authorization.md).
+  [docs/operator/api-key-authorization.md](docs/operator/api-key-authorization.md).
 - Inference grants: `grants.py`, `grant_auth.py`,
   `servers/routers/agent_grants.py` (`/internal/agent-grants*`), the
   `/internal/*` lookups (`servers/routers/internal_lookups.py`,
@@ -245,6 +269,10 @@ gateway's side of its contracts (backend paths relative to
   proxies it to the standalone web app through the server-only runtime
   variables `AGENT_WEB_INTERNAL_URL` and `AGENT_CONTROL_PLANE_INTERNAL_URL`,
   which never enter the browser bundle. Without either, the path is a 404.
+  It also answers 404 for the control plane's Host-only routes
+  (`/agents/api/v1/agent/worker/`, `host/` and `hosts/`, after decoding the
+  path as the control plane does): Cloud Agent servers reach those through
+  their own tunnel, never through the console.
 
 The agent's old tables (`agent_jobs`, `agent_threads` and the rest) may remain
 in existing databases as read-only history; nothing here creates, reads or
@@ -277,7 +305,7 @@ of the contract (backend paths relative to `apps/backend/serving/`):
 
 openEval proposes and administrators start: the research credential never
 starts or widens an experiment. See
-[docs/developer/research-platform.md](docs/developer/research-platform.md) and
+[docs/operator/research-platform.md](docs/operator/research-platform.md) and
 the [design record](docs/agents/specs/2026-12-07-research-platform-contract-design.md).
 
 ## 7. Common tasks
@@ -300,8 +328,8 @@ Every skill follows these rules:
 | Debug a bug or test failure | [.agents/skills/debug/SKILL.md](.agents/skills/debug/SKILL.md) |
 | Address PR review / fix CI | [.agents/skills/check-pr/SKILL.md](.agents/skills/check-pr/SKILL.md) |
 | Follow one PR to readiness | [.agents/skills/babysit-pr/SKILL.md](.agents/skills/babysit-pr/SKILL.md) |
-| Add a new model | [docs/developer/adding-models.md](docs/developer/adding-models.md) |
-| Add a local model (vLLM/SGLang/Ollama) | [docs/developer/add-local-model.md](docs/developer/add-local-model.md) |
+| Add a new model or route | [docs/operator/adding-models.md](docs/operator/adding-models.md), and the items of its [checklist](docs/operator/adding-models.md#checklist-for-a-new-model) that apply, before the model or route serves users |
+| Add a local model (vLLM/SGLang/Ollama) | [docs/operator/add-local-model.md](docs/operator/add-local-model.md), then the same [checklist](docs/operator/adding-models.md#checklist-for-a-new-model) |
 | Run or operate the cloud agent | `docs/developer/operations.md` in [cloud-agent](https://github.com/HarvardMadSys/cloud-agent) |
 
 ## 8. Local subsystem guidance

@@ -11,8 +11,8 @@ moves to it or past it:
   conversion);
 - the compatibility bridges carry exact native quotas on a native ledger and
   behave as they did on a USD one;
-- the offline currency migration raises the compatibility floor, so code that
-  keeps only a USD ledger refuses the converted database, once;
+- code that keeps only a USD ledger refuses a database the offline currency
+  migration converted;
 - a native ledger whose shared rows lack native amounts is refused rather
   than relabelled.
 
@@ -28,7 +28,7 @@ from decimal import Decimal
 import pytest
 
 from migrations.compat import Verdict, code_chain, judge, read_state
-from ops.accounting_currency import LEDGER_REVISION, migrate_currency
+from ops.accounting_currency import migrate_currency
 from serving.accounting import AccountingPolicy, bind_accounting_policy
 from serving.storage.accounting_schema import (
     AMOUNT_COLUMNS,
@@ -40,9 +40,13 @@ from tests.fixtures import migrations as mig, postgres
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 PREVIOUS = "0021_sso_identities"
+REVISION = "0022_ledger_currency"
 #: The last revision before ``0030_legacy_orgs_unused``, the first that raises
 #: the compatibility floor and the one that dropped the bridges.
 BRIDGED = "0029_orgs"
+#: The last revision before ``0042_drop_legacy_objects`` drops the organizations
+#: of ``0015_projects`` and raises the floor past this revision.
+WITH_ORGANIZATIONS = "0041_application_accounts"
 POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-11-05", "synthetic fixed rate")
 VERSION_TABLE = "hybridinference_alembic_version"
 
@@ -151,6 +155,17 @@ def _offline(monkeypatch) -> None:
     monkeypatch.setattr("ops.accounting_currency._require_offline", offline)
 
 
+async def _migrate_as_of(revision: str, conn, monkeypatch) -> dict:
+    """Apply the offline migration as the release whose head is *revision* does.
+
+    The migration runs only at the head of its own chain.
+    """
+    chain = code_chain()
+    with monkeypatch.context() as patch:
+        patch.setattr("migrations.compat.code_chain", lambda: chain[: chain.index(revision) + 1])
+        return await migrate_currency(conn, POLICY, apply=True)
+
+
 async def test_a_usd_database_upgrades_without_changing_an_amount():
     async with database(PREVIOUS) as (name, conn):
         await _seed(conn, shared=True)
@@ -194,18 +209,18 @@ async def test_a_usd_database_upgrades_without_changing_an_amount():
 @pytest.mark.parametrize("ledger", ["USD", "CNY"])
 async def test_running_the_revision_again_on_its_own_objects_converts_nothing(ledger, monkeypatch):
     """The upgrade a distribution takes when its own revisions already built all of this."""
-    async with database("head") as (name, conn):
+    async with database(WITH_ORGANIZATIONS) as (name, conn):
         await _seed(conn)
         if ledger == "CNY":
             _offline(monkeypatch)
-            assert (await migrate_currency(conn, POLICY, apply=True))["applied"]
+            assert (await _migrate_as_of(WITH_ORGANIZATIONS, conn, monkeypatch))["applied"]
         before = await _amounts(conn)
         function = await conn.fetchval(
             "SELECT p.prosrc FROM pg_proc p WHERE p.proname = 'accounting_sync_amounts'"
         )
         for _ in range(2):
             await _rewind(conn)
-            await mig.upgrade(name)
+            await mig.upgrade(name, WITH_ORGANIZATIONS)
             assert await _amounts(conn) == before
         assert await accounting_schema_problems(conn) == []
         assert (
@@ -216,7 +231,7 @@ async def test_running_the_revision_again_on_its_own_objects_converts_nothing(le
         )
         if ledger == "CNY":
             # And the completed policy, applied again, converts nothing either.
-            again = await migrate_currency(conn, POLICY, apply=True)
+            again = await _migrate_as_of(WITH_ORGANIZATIONS, conn, monkeypatch)
             assert again["already_applied"] and not again["applied"]
             assert await _amounts(conn) == before
             assert await conn.fetchval("SELECT count(*) FROM accounting_currency_migrations") == 1
@@ -275,24 +290,18 @@ async def test_the_bridges_behave_as_before_on_a_usd_ledger():
         ) == Decimal("8")
 
 
-async def test_an_applied_migration_shuts_out_code_that_keeps_only_usd(monkeypatch):
+async def test_code_that_keeps_only_usd_refuses_a_converted_database(monkeypatch):
     async with database("head") as (_name, conn):
         await _seed(conn)
         _offline(monkeypatch)
-        result = await migrate_currency(conn, POLICY, apply=True)
-        assert result["compatibility_floor_raised"] is True
+        assert (await migrate_currency(conn, POLICY, apply=True))["applied"]
         state = await read_state(conn)
-        assert state.floor == LEDGER_REVISION
         chain = code_chain()
         assert judge(state, chain) is Verdict.CURRENT
         # Code whose chain ends before the revision meets a database it does
         # not know, whose floor it does not know either: it refuses to start.
-        older = chain[: chain.index(LEDGER_REVISION)]
-        assert judge(state, older) is Verdict.TOO_NEW
-        # Applied again, the completed policy leaves the floor as it was.
-        again = await migrate_currency(conn, POLICY, apply=True)
-        assert again["already_applied"] and "compatibility_floor_raised" not in again
-        assert (await read_state(conn)).floor == LEDGER_REVISION
+        assert chain.index(state.floor) > chain.index(REVISION)
+        assert judge(state, chain[: chain.index(REVISION)]) is Verdict.TOO_NEW
 
 
 async def test_a_native_ledger_with_usd_only_shared_rows_is_refused():

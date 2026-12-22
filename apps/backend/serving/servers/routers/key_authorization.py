@@ -30,13 +30,15 @@ from pydantic import BaseModel, Field
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
     APIKeyLimitReachedError,
     KeyOwnerSuspendedError,
     ProjectNotFoundError,
 )
 from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.routers import user_routes
 from serving.utils.identity_tokens import expires_at, hash_code, new_code, verify_pkce
 from serving.utils.key_authorization import (
@@ -79,7 +81,8 @@ _UNAVAILABLE = "This account may not create API keys."
 _RATE_LIMITED = "Too many failed exchanges from this address. Try again later."
 
 #: A response that carries a code or a key must never be stored on the way.
-_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_NO_STORE = NO_STORE_HEADERS
 
 
 def _error(status_code: int, error_type: str, message: str) -> HTTPException:
@@ -90,15 +93,18 @@ def _error(status_code: int, error_type: str, message: str) -> HTTPException:
     )
 
 
-def _exchange_error(
+def oauth_token_error(
     status_code: int, error: str, description: str, headers: dict[str, str] | None = None
 ) -> HTTPException:
-    """An error in OAuth's token-endpoint shape (RFC 6749 section 5.2), for the exchange."""
+    """An error in OAuth's token-endpoint shape (RFC 6749 section 5.2)."""
     return HTTPException(
         status_code=status_code,
         detail={"error": error, "error_description": description},
-        headers={**_NO_STORE, **(headers or {})},
+        headers={**NO_STORE_HEADERS, **(headers or {})},
     )
+
+
+_exchange_error = oauth_token_error
 
 
 def _key_limit_message() -> str:
@@ -211,10 +217,12 @@ async def create_key_authorization_code(
 
     Raises:
         HTTPException: 400 for an unacceptable request; 403 for an account that
-            must verify its email first (``email_not_verified``) or may not
-            create keys (``account_unavailable``); 404 when this deployment
-            offers no API key authorization; 409 when the account already holds
-            the most active keys it may.
+            must verify its email first (``email_not_verified``), may not
+            create keys (``account_unavailable``), or holds API keys an
+            administrator suspended (``keys_suspended``) or whose expiry has
+            passed (``keys_expired``); 404 when this deployment offers no API
+            key authorization; 409 when the account already holds the most
+            active keys it may.
     """
     if store is None:
         raise _error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
@@ -226,7 +234,13 @@ async def create_key_authorization_code(
     if refusal is not None:
         raise _error(status.HTTP_403_FORBIDDEN, "account_unavailable", _UNAVAILABLE)
     # Refused now, not at the exchange: a code the exchange must refuse would
-    # send the user to the application with nothing it can use.
+    # send the user to the application with nothing it can use. Each under its
+    # own type: the account itself is active, and the consent page says what
+    # holds its keys instead of calling it suspended.
+    if await store.has_suspended_key(current_user["user_id"]):
+        raise _error(status.HTTP_403_FORBIDDEN, "keys_suspended", AccountKeysSuspendedError.MESSAGE)
+    if await store.has_expired_key(current_user["user_id"]):
+        raise _error(status.HTTP_403_FORBIDDEN, "keys_expired", AccountKeysExpiredError.MESSAGE)
     active = await store.count_active_keys(current_user["user_id"])
     if active >= user_routes.MAX_ACTIVE_API_KEYS_PER_ACCOUNT:
         raise _error(status.HTTP_409_CONFLICT, "key_limit_reached", _key_limit_message())
@@ -254,7 +268,6 @@ async def exchange_key_authorization_code(
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Exchange a one-time code and its PKCE verifier for an API key.
 
@@ -273,7 +286,6 @@ async def exchange_key_authorization_code(
         request: The incoming request, for the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
-        db_logger: Audit log writer.
 
     Returns:
         ``key``, the full API key, and ``user_id``, the account it belongs to.
@@ -352,9 +364,10 @@ async def exchange_key_authorization_code(
         # The account's Default project is provisioned on demand, so this is
         # an account that went away mid-exchange.
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
-    except KeyOwnerSuspendedError as exc:
-        # Suspended after the read above: a delete of its organization held
-        # the key lock.
+    except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
+        # Suspended after the read above (a delete of its organization held
+        # the key lock), or an administrator suspended the account's keys
+        # since the approval, or their expiry has passed since then.
         raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
 
     logger.info(
@@ -362,7 +375,7 @@ async def exchange_key_authorization_code(
         extra={"user_id": user["id"], "key_prefix": issued.key_prefix},
     )
     await log_admin_action(
-        db_logger,
+        store,
         action="create_key",
         details={
             "actor": "api_key_authorization",

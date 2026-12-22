@@ -12,6 +12,7 @@ import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoRe
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
+import { relTime } from '@/lib/utils/formatTime';
 import { hasRole } from '@/components/providers/AuthProvider';
 import { Select } from '@/components/ui/Select';
 import {
@@ -32,6 +33,7 @@ import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
 import { UserPortraitsPanel } from './UserPortraitsPanel';
 import { UserUsageInsights } from './UserUsageInsights';
+import { UserActiveHours } from './UserActiveHours';
 import { UserTagsSection } from './UserTagsSection';
 import { TIER_LABELS } from './filters/TierFilter';
 import {
@@ -48,18 +50,7 @@ const ROLE_OPTIONS = (['free', 'pro', 'internal', 'admin'] as const).map((role) 
   label: TIER_LABELS[role],
 }));
 
-export function relTime(s: string | null): string {
-  if (!s) return 'Never';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 30) return `${d}d ago`;
-  return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
+export { relTime };
 
 function shortDate(s: string | null): string {
   if (!s) return '—';
@@ -277,7 +268,8 @@ function AccountSettings({
   // Only the fields the administrator has changed; the others show the saved values.
   const [draft, setDraft] = useState<Partial<AccountDraft>>({});
   const [saveError, setSaveError] = useState<string | null>(null);
-  // A higher role is confirmed with the administrator's password.
+  // A higher role, or a lower one for an administrator, is confirmed with the
+  // administrator's password.
   const password = useRef('');
   // An administrator with an authenticator app confirms with its code instead.
   const withoutPassword = useConfirmsWithoutPassword();
@@ -354,6 +346,43 @@ function AccountSettings({
           if (!given && !withoutPassword)
             throw new Error('Enter your password to raise this role.');
           await spendSso(() => onSave({ ...pendingPatch, ...(given ? { password: given } : {}) }));
+          password.current = '';
+          setDraft({});
+        },
+      });
+      return;
+    }
+    if (
+      pendingPatch.role !== undefined &&
+      pendingPatch.role !== 'admin' &&
+      savedAccount(detail).role === 'admin'
+    ) {
+      // Taking the admin role away decides who administers, as giving it
+      // does: the backend asks the signed-in administrator to confirm, which
+      // the admin token cannot.
+      password.current = '';
+      const account = detail.email || detail.login_name || detail.phone || detail.id;
+      confirmation.request({
+        key: 'account settings',
+        title: `Take the admin role from ${account}?`,
+        confirmLabel: 'Save changes',
+        busyLabel: 'Saving…',
+        tone: 'danger',
+        body: (
+          <div className="space-y-2">
+            <p>
+              The account can no longer change settings or other accounts.
+              {withoutPassword ? null : ' Confirm with your password.'}
+            </p>
+            <ReauthPassword valueRef={password} label="Your password" />
+          </div>
+        ),
+        run: async () => {
+          const given = password.current;
+          if (!given && !withoutPassword)
+            throw new Error('Enter your password to take the admin role away.');
+          // '' says a code or a fresh single sign-on confirms instead of a password.
+          await spendSso(() => onSave({ ...pendingPatch, password: withoutPassword ? '' : given }));
           password.current = '';
           setDraft({});
         },
@@ -628,7 +657,7 @@ function SingleSignOn({
   const password = useRef('');
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
-  const identities = detail.sso_identities ?? [];
+  const identities = detail.sso_identities;
   if (identities.length === 0) return null;
   const account = detail.email || detail.login_name || detail.phone || detail.id;
 
@@ -709,7 +738,9 @@ interface UserDetailPanelProps {
   onUpdate: (patch: UpdateUserData) => Promise<void>;
   /** Unlink one single sign-on identity, then show what is left. Throws on failure. */
   onUnlinkSsoIdentity: (identityId: string, password?: string) => Promise<void>;
-  // Lifecycle actions: Suspend and the deletes ask first; Reactivate and Resume act at once.
+  // Lifecycle actions: Suspend and the deletes ask first; Reactivate and Resume act at
+  // once, but for an account with a role above free, which they ask to confirm (and
+  // when the gateway asks). Every one of them asks an administrator to confirm.
   onSuspend: (user: AdminUser) => void;
   onReactivate: (user: AdminUser) => void;
   onResume: (user: AdminUser) => void;
@@ -1010,12 +1041,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
     ['Last login', relTime(detail.last_login_at)],
     ['API key', detail.has_key ? (detail.key_prefix ? `${detail.key_prefix}…` : 'yes') : 'none'],
     ['Email', detail.email ? (detail.email_verified ? 'verified' : 'unverified') : '—'],
-    // A gateway older than two-factor authentication says nothing about it.
-    ...(detail.two_factor_enabled === undefined
-      ? []
-      : ([['Two-factor', detail.two_factor_enabled ? 'on' : 'off']] satisfies Array<
-          [string, string]
-        >)),
+    ['Two-factor', detail.two_factor_enabled ? 'on' : 'off'],
   ];
 
   return (
@@ -1067,7 +1093,7 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             }
             sub={
               // The account's own quota; its user tags may hold it lower.
-              detail.tag_limits?.quota_daily_cost != null
+              detail.tag_limits.quota_daily_cost != null
                 ? `tags: ≤ ${money.format(Number(detail.tag_limits.quota_daily_cost), {
                     maximumFractionDigits: 2,
                   })}/d`
@@ -1112,7 +1138,19 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
         )}
         {detail.models_used.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-gray-100 px-4 py-2.5">
-            <span className="mr-1 text-[11px] font-medium text-gray-500">Models used</span>
+            <span
+              className="mr-1 text-[11px] font-medium text-gray-500"
+              title={
+                detail.models_used_capped
+                  ? 'Models of the newest requests only: this account made more requests in the last 30 days than the list reads.'
+                  : undefined
+              }
+            >
+              Models used
+              {detail.models_used_capped && (
+                <span className="font-normal text-gray-400"> · latest requests</span>
+              )}
+            </span>
             {detail.models_used.map((m) => (
               <span
                 key={m}
@@ -1137,8 +1175,8 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
             />
           )}
 
-          {/* User tags: a gateway older than the feature reports none. */}
-          {detail.tag_memberships !== undefined && u.status !== 'deleted' && (
+          {/* User tags. */}
+          {u.status !== 'deleted' && (
             <UserTagsSection
               userId={u.id}
               memberships={detail.tag_memberships}
@@ -1326,6 +1364,8 @@ export function UserDetailPanel(props: UserDetailPanelProps) {
           computed state) when the admin switches to a different user. */}
       {/* The account's projects and the keys in each, read-only. */}
       <UserProjects key={`projects-${u.id}`} userId={u.id} />
+      {/* When the account sends requests, by weekday and hour. */}
+      <UserActiveHours key={`active-hours-${u.id}`} userId={u.id} />
       {/* On-demand automation score. */}
       <UserAutomationPanel key={`automation-${u.id}`} userId={u.id} />
       {/* The daily scan's portraits of this account. */}

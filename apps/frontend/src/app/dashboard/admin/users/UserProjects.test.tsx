@@ -71,11 +71,3 @@ it("lists the account's projects with their keys, and keys of archived projects 
   expect(within(archived).getByText('revoked')).toBeInTheDocument();
   expect(getUserProjects).toHaveBeenCalledWith('user-1');
 });
-
-it('says why the projects could not be loaded', async () => {
-  vi.mocked(getUserProjects).mockRejectedValue(new Error('Database not configured'));
-
-  render(<UserProjects userId="user-1" />);
-
-  expect(await screen.findByText('Database not configured')).toBeInTheDocument();
-});

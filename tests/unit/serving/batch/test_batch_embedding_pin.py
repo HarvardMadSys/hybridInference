@@ -17,74 +17,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from routing.routers import FixedRouter
 from serving.batch.dispatch import dispatch_item
 from serving.batch.scheduler import BatchScheduler
-from serving.servers.registry import register_from_models_yaml
 from tests.fixtures.batch_targets import (
     EMBED,
     EMBED_ALIAS,
     _admit_embedding,
     _Embedder,
     _increments,
-    _logged,
     _owner,
     _setup,
 )
-
-_MODELS = """
-models:
-  - id: emb-canon
-    name: Embedding Canon
-    provider: openai_compat
-    model_type: embedding
-    required_role: free
-    aliases: [emb-alias-one, emb-alias-two]
-    route:
-      - kind: openai_compat
-        base_url: https://primary.example/v1
-        api_key: test-only-not-a-key
-        provider_model_id: vendor/embedding-large
-      - kind: openai_compat
-        base_url: https://fallback.example/v1
-        api_key: test-only-not-a-key
-  - id: emb-single
-    name: Embedding Single
-    provider: openai_compat
-    model_type: embedding
-    required_role: free
-    aliases: [emb-single-alias]
-    route:
-      - kind: openai_compat
-        base_url: https://single.example/v1
-        api_key: test-only-not-a-key
-        provider_model_id: vendor/other
-"""
-
-
-def test_every_registered_embedding_adapter_is_reachable_under_its_config_id(tmp_path):
-    path = tmp_path / "models.yaml"
-    path.write_text(_MODELS)
-    router, adapters = FixedRouter(), {}
-
-    register_from_models_yaml(router, path, adapters)
-
-    assert set(adapters) == {
-        "emb-canon",
-        "emb-alias-one",
-        "emb-alias-two",
-        "emb-single",
-        "emb-single-alias",
-    }
-    for name, adapter in adapters.items():
-        pinned = adapter.config.id
-        # What admission stores and the worker pins, for whichever name was used.
-        assert pinned in ("emb-canon", "emb-single"), name
-        assert adapters[pinned] is adapter, name
-        assert pinned in router.embedding_routes, name
-    # The fallback chain is pinned by its primary's id, not the vendor model.
-    assert type(adapters["emb-canon"]).__name__ == "FallbackEmbeddingAdapter"
-    assert adapters["emb-canon"].config.provider_model_id == "vendor/embedding-large"
 
 
 def _pinned(item_body: dict, canonical: str) -> dict:
@@ -102,24 +45,6 @@ async def _run(services, app, body: dict):
         batch_id="batch-pin",
         target="embeddings",
     )
-
-
-async def test_an_item_named_by_alias_is_admitted_pinned_and_run_on_its_model():
-    app, services, _upstream, embedder = _setup()
-    item = {"model": EMBED_ALIAS, "input": "hello"}
-
-    canonical, problem = await _admit_embedding(services, model=EMBED_ALIAS)
-    assert (canonical, problem) == (EMBED, None)
-    body = _pinned(item, canonical)
-    assert body == {"model": EMBED, "input": "hello"}
-    assert item["model"] == EMBED_ALIAS  # the stored request is left as sent
-
-    result = await _run(services, app, body)
-
-    assert result.error is None, result
-    assert result.cost_status == "billed"
-    assert len(embedder.calls) == 1
-    assert (await _logged(services))["model_id"] == EMBED
 
 
 async def test_an_alias_remapped_after_admission_does_not_move_the_item():

@@ -211,6 +211,32 @@ async def test_usage_detail_today_and_month_are_utc(seeded):
     assert detail["alltime"]["requests"] == len(_rows())
 
 
+async def test_the_admin_details_today_and_month_are_utc(seeded):
+    """Admin → Users and the key detail read the dashboard's windows: the same sums."""
+    pool = await _in_zone("Asia/Shanghai")
+    try:
+        user_detail = await _log(pool).get_user_detail_usage(USER)
+        key_detail = await _log(pool).get_key_detail_usage(USER)
+    finally:
+        await pool.close()
+
+    for since, prefix, window in (
+        (_midnight(), "usage_today", "today"),
+        (_month_start(), "usage_month", "this_month"),
+    ):
+        rows = sum(1 for _, at, _ in _rows() if at >= since)
+        assert (user_detail[f"{prefix}_usd"], user_detail[f"{prefix}_requests"]) == (
+            _expected(since),
+            rows,
+        )
+        assert float(user_detail[f"{prefix}_amount"]) == _expected(since)
+        assert (key_detail[window]["cost_usd"], key_detail[window]["requests"]) == (
+            _expected(since),
+            rows,
+        )
+    assert user_detail["models_used"] == key_detail["models_used"] == ["m"]
+
+
 @pytest.mark.parametrize(
     ("filters", "listed"),
     [

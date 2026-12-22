@@ -37,7 +37,7 @@ vi.mock('@/components/providers', () => ({
   }),
 }));
 vi.mock('@/lib/api/auth', () => ({ forgotPassword: vi.fn() }));
-vi.mock('@/lib/api/chat', () => ({ streamRagChat: vi.fn() }));
+vi.mock('@/lib/api/chat', () => ({ MAX_TURN_CHARS: 32_000, streamRagChat: vi.fn() }));
 vi.mock('@/lib/api/identity', () => ({ createAuthorizationCode: vi.fn() }));
 
 const descriptor = { siteUiApi: 1, id: 'stand-in', locale: '' };

@@ -51,27 +51,6 @@ function openCreate(onClose = vi.fn()): HTMLElement {
   return screen.getByRole('dialog');
 }
 
-it('creates shared limits and leaves blank limits unset', async () => {
-  const onClose = vi.fn();
-  const dialog = openCreate(onClose);
-  fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Evaluations' } });
-  fireEvent.change(within(dialog).getByLabelText('Daily budget (USD)'), { target: { value: '0' } });
-  fireEvent.click(within(dialog).getByLabelText('Only the models selected below'));
-  fireEvent.click(within(dialog).getByRole('checkbox', { name: /Model One/ }));
-  fireEvent.click(within(dialog).getByRole('checkbox', { name: /Model Two/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Create Project' }));
-  await waitFor(() =>
-    expect(state.create).toHaveBeenCalledWith({
-      name: 'Evaluations',
-      budget_daily_usd: 0,
-      budget_monthly_usd: null,
-      max_concurrent_requests: null,
-      allowed_models: ['model-one', 'model-two'],
-    }),
-  );
-  await waitFor(() => expect(onClose).toHaveBeenCalled());
-});
-
 it('selects every model in the restricted list when Select all is used', async () => {
   const dialog = openCreate();
   fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Everything' } });

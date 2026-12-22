@@ -9,13 +9,16 @@ measured alike for both arms, and as ``api_logs`` measures them. Each arm's
 latency runs from its own start; the shadow's start is recorded apart, as
 ``started_after_ms``.
 
-The answer is the text the request-log classifier reads
-(``routing.response_text.response_text``: the content, else the reasoning,
-else a marker for a tool call); a Messages row's response, an Anthropic
-message, is read the same way from its blocks, and its finish reason is its
-``stop_reason``. A streamed row's response is the reply its stream assembled,
-so one reader serves both stream modes. The would-be cost is what the price
-the arm ran at charges for its usage, as ``log_request`` computes a row's cost.
+The answer is what the reply said and did (:func:`answer_of`): its content,
+then each tool call it made, on a line of its own as ``[tool_call]
+name(arguments)``; a reply with neither is read by its reasoning. A Messages
+row's response, an Anthropic message, is read the same way from its blocks, in
+their order, and its finish reason is its ``stop_reason``. The request-log
+classifier (``routing.response_text``) reads a tool call as a bare marker,
+which tells work from none; read so here, every two tool calls would be the
+same answer. A streamed row's response is the reply its stream assembled, so
+one reader serves both stream modes. The would-be cost is what the price the
+arm ran at charges for its usage, as ``log_request`` computes a row's cost.
 
 How a shadow ended (:func:`shadow_outcome`) is read from its row and from the
 exception that ended it, if one did (:func:`classify_failure`): the one it
@@ -26,6 +29,7 @@ row, as a stream does. Its own timeout and a cancellation override both.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -35,10 +39,13 @@ from starlette.exceptions import HTTPException
 from routing.endpoint_health import http_status_of
 from routing.engine_wait import EngineWaitExpired
 from routing.nimbus import NimbusRoutingError
-from routing.response_text import response_text
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from serving.accounting import get_accounting_policy
-from serving.adapters.key_pool import KeyPoolExhausted, KeyPoolRoleRestricted
+from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.remote_media import RemoteMediaRefused
 from serving.adapters.upstream_limiter import (
     EngineDeclined,
@@ -110,8 +117,10 @@ def _normalized(usage: Any) -> dict[str, Any] | None:
         return usage
 
 
-#: The marker an answer that is only a tool call is compared by (``response_text``).
+#: What starts the line of each tool call in an answer.
 TOOL_CALL_MARKER = "[tool_call]"
+#: The arguments of a tool call that cannot be written again: nested too deep.
+UNWRITABLE_ARGUMENTS = "…"
 
 
 def _is_anthropic_message(response: Any) -> bool:
@@ -151,15 +160,70 @@ class Answer:
 NO_ANSWER = Answer(text=None, chars=None)
 
 
-def _anthropic_text(message: Mapping[str, Any]) -> str | None:
-    """An Anthropic message's answer, read as :func:`response_text` reads a chat reply.
+def _arguments_text(arguments: Any) -> str:
+    """A tool call's arguments as its answer writes them.
 
-    Its text blocks, else its thinking, else a marker for a tool call.
+    JSON is written again with one spacing, so two calls with the same
+    arguments read alike however the engine spaced them, and a chat reply's
+    JSON string reads as a Messages block's object does. Arguments that are not
+    JSON are kept as sent; a call without any has ``{}``, as the Messages
+    translation gives it.
     """
+    raw = arguments if isinstance(arguments, str) else None
+    if raw is not None:
+        if not raw.strip():
+            return "{}"
+        try:
+            arguments = json.loads(raw)
+        except (ValueError, RecursionError):
+            return raw
+    elif arguments is None:
+        return "{}"
+    try:
+        return json.dumps(arguments, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return raw if raw is not None else UNWRITABLE_ARGUMENTS
+
+
+def _tool_call_line(name: Any, arguments: Any) -> str:
+    """One tool call of an answer: ``[tool_call] name(arguments)``. Its id is left out."""
+    called = name if isinstance(name, str) else ""
+    return f"{TOOL_CALL_MARKER} {called}({_arguments_text(arguments)})"
+
+
+def _chat_answer(response: Mapping[str, Any]) -> str | None:
+    """A chat reply's answer: its content, then each tool call; else its reasoning."""
+    choices = response.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    if not isinstance(message, dict):
+        return None
+    parts: list[str] = []
+    content = message.get("content")
+    if isinstance(content, str) and content:
+        parts.append(content)
+    calls = message.get("tool_calls")
+    for call in calls if isinstance(calls, list) else ():
+        if isinstance(call, dict):
+            function = call.get("function")
+            function = function if isinstance(function, dict) else {}
+            parts.append(_tool_call_line(function.get("name"), function.get("arguments")))
+    if parts:
+        return "\n".join(parts)
+    reasoning = message.get("reasoning_content")
+    return reasoning if isinstance(reasoning, str) and reasoning else None
+
+
+def _blocks_answer(blocks: list[Any]) -> str | None:
+    """An Anthropic message's answer, read from its blocks as a chat reply is read.
+
+    Its text, with each tool call on a line of its own where its block stands;
+    else its thinking.
+    """
+    parts: list[str] = []
     text: list[str] = []
     thinking: list[str] = []
-    tool_call = False
-    for block in message.get("content") or ():
+    for block in blocks:
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
@@ -168,17 +232,30 @@ def _anthropic_text(message: Mapping[str, Any]) -> str | None:
         elif kind == "thinking" and isinstance(block.get("thinking"), str):
             thinking.append(block["thinking"])
         elif kind == "tool_use":
-            tool_call = True
-    for parts in (text, thinking):
-        joined = "".join(parts)
-        if joined:
-            return joined
-    return TOOL_CALL_MARKER if tool_call else None
+            if joined := "".join(text):
+                parts.append(joined)
+            text.clear()
+            parts.append(_tool_call_line(block.get("name"), block.get("input")))
+    if joined := "".join(text):
+        parts.append(joined)
+    if parts:
+        return "\n".join(parts)
+    return "".join(thinking) or None
 
 
 def answer_of(response: Any) -> Answer:
-    """The answer of a logged reply, as :func:`response_text` reads it."""
-    text = _anthropic_text(response) if _is_anthropic_message(response) else response_text(response)
+    """The answer of a logged reply: what it said and each tool call it made.
+
+    A reply whose ``content`` is a list of blocks, and that has no
+    ``choices``, is read as an Anthropic message; any other as a chat reply.
+    """
+    if not isinstance(response, dict):
+        return NO_ANSWER
+    content = response.get("content")
+    if "choices" not in response and isinstance(content, list):
+        text = _blocks_answer(content)
+    else:
+        text = _chat_answer(response)
     return Answer(text=text, chars=None if text is None else len(text))
 
 
@@ -266,9 +343,9 @@ def classify_failure(exc: BaseException) -> Failure:
     that one, which says more about the target. ``no_capacity``: nothing
     reached the target because it had no room, which backs it off.
     ``not_sent``: the gateway would not send this request, for a reason of the
-    request's own (its media, keys reserved above its caller's role, or a
-    prompt with no place for a prompt variant's change), which says nothing
-    about the target. :func:`counts_against_target` has the whole
+    request's own (its media, which a remote fetch refused or no enabled route
+    accepts, keys reserved above its caller's role, or a prompt with no place
+    for a prompt variant's change), which says nothing about the target. :func:`counts_against_target` has the whole
     rule.
     """
     if isinstance(exc, HTTPException):
@@ -289,6 +366,8 @@ def classify_failure(exc: BaseException) -> Failure:
         return Failure(STATUS_TIMEOUT, "timeout")
     if isinstance(exc, RemoteMediaRefused):
         return Failure(STATUS_NOT_SENT, "remote_media_refused", code)
+    if isinstance(exc, UnsupportedInputModalityError):
+        return Failure(STATUS_NOT_SENT, "unsupported_input_modality")
     if isinstance(exc, PromptNotEditable):
         # The copy point declines such a request; a replay that still finds no
         # place for the change sent nothing.
@@ -297,6 +376,10 @@ def classify_failure(exc: BaseException) -> Failure:
         # The pool's keys are reserved above this caller's role, and it serves
         # the roles that own them: no evidence about the target (key_pool.py).
         return Failure(STATUS_NOT_SENT, "key_pool_role_restricted")
+    if isinstance(exc, KeyPoolEmpty):
+        # The target's route has no key left: it refuses every request until it
+        # holds one again, so it is backed off like a target with no room.
+        return Failure(STATUS_NO_CAPACITY, "key_pool_empty")
     if isinstance(exc, KeyPoolExhausted):
         return Failure(STATUS_NO_CAPACITY, "key_pool_exhausted")
     if isinstance(exc, EngineDeclined):

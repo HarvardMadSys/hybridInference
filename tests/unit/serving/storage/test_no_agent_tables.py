@@ -5,9 +5,8 @@ What stays is named in ``RETAINED_TABLES``: ``agent_grants``, because this
 gateway mints and verifies the capability a sandbox calls models with,
 ``identity_auth_codes``, because it issues the codes a detached service
 exchanges for an identity, and the two agent-invitation tables, which revision
-0016 created and a deployed release still reads: the invitations themselves
-are withdrawn and nothing here writes them, and a later contract revision
-removes them. Execution state — jobs, attempts, threads, hosts — stays in the
+0016 created for invitations that were withdrawn and revision 0042 drops.
+Execution state — jobs, attempts, threads, hosts — stays in the
 cloud agent's database.
 
 Checked by reading the DDL rather than by booting against a database, so it
@@ -53,8 +52,8 @@ DEPARTED_TABLES = (
 RETAINED_TABLES = {
     "agent_grants": "this gateway mints and verifies inference grants (C5)",
     "identity_auth_codes": "this gateway issues identity authorization codes (C2)",
-    "agent_invite_tokens": "created by 0016 and unused since invitations were withdrawn",
-    "agent_provisioned_accounts": "created by 0016 and unused since invitations were withdrawn",
+    "agent_invite_tokens": "created by 0016 for the withdrawn invitations, dropped by 0042",
+    "agent_provisioned_accounts": "created by 0016 for the withdrawn invitations, dropped by 0042",
 }
 
 _CREATE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_][A-Za-z0-9_]*)", re.I)

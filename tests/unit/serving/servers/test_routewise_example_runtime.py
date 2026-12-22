@@ -25,7 +25,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.router import RouteWiseRouter
 from serving.admin import provider_quotas
 from serving.schemas_admin import ProviderQuotaResult, ProviderQuotaUsage
-from serving.servers.registry import register_from_models_yaml
+from tests.fixtures.model_catalog import register_models_file
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _EXAMPLE = _REPO_ROOT / "config" / "examples" / "models.routewise.json"
@@ -82,7 +82,7 @@ def _start_example_fixture(response_text: str, delay_ms: float):
 def _rebind_example_to(text: str, ports: list[int]) -> str:
     """Point the shipped example's upstreams at ports this process owns.
 
-    The example hardcodes 18351/18352 because a reader copy-pasting the README
+    The example hardcodes 18351/18352 because a reader copy-pasting ROUTING.md
     needs URLs that already work. A test cannot take those ports: four runner
     services share each CI host and `concurrency:` is keyed on the ref, so two
     unrelated pull requests can be running this file at the same moment.
@@ -104,7 +104,7 @@ def _rebind_example_to(text: str, ports: list[int]) -> str:
 def _start_fixture_cli(
     script: Path, response_text: str, delay_ms: float | None, *, extra_args: tuple[str, ...] = ()
 ):
-    """Launch the fixture the way the README does, and wait for it to answer.
+    """Launch the fixture the way ROUTING.md does, and wait for it to answer.
 
     Port 0 makes the OS choose; the fixture prints the address it bound, which
     is also how a reader would confirm it came up.
@@ -198,7 +198,7 @@ class TestRouteWiseExampleQuotaSourceChain:
         source = QuotaSource.from_raw(route["quota_source"])
         daily_cap = int(route["quota"]["limit"])
         fixed = FixedRouter()
-        register_from_models_yaml(fixed, _example_with_reference_routes_enabled(tmp_path))
+        register_models_file(fixed, _example_with_reference_routes_enabled(tmp_path))
         adapters = fixed.routes["routewise-demo"].adapters
         providers = {a.config.provider for a, _w in adapters}
         assert source.provider in providers, (
@@ -396,7 +396,7 @@ def test_neutral_quota_example_boots_and_routes(mode, tmp_path):
 # Booted in a subprocess so each budget_alpha gets a genuinely fresh process:
 # latency profiles, probe tasks and router state are all process-local, so an
 # in-process second boot would inherit the first one's measurements and prove
-# nothing about the restart the README tells the reader to perform.
+# nothing about the restart ROUTING.md tells the reader to perform.
 _BOOT_AND_ASK = """
 import json, os, sys, time
 from collections import Counter
@@ -530,7 +530,7 @@ def _assert_settled_on(result: dict, expected: str, *, alpha: float) -> None:
 
 @pytest.mark.integration
 class TestRouteWiseExampleProbeLifecycle:
-    """The README's demo, run the way the README tells a reader to run it.
+    """ROUTING.md's demo, run the way ROUTING.md tells a reader to run it.
 
     Not `run_probe_once` and a private selector: the real app boots through its
     own lifespan, the background probe loop it starts is the only thing that
@@ -543,12 +543,24 @@ class TestRouteWiseExampleProbeLifecycle:
         """The behavioural test sets alpha itself, so the default needs its own guard."""
         params = _example_model()["router_params"]
         assert params["budget_alpha"] == 0.0, (
-            "README.md tells the reader the example ships budget_alpha: 0.0 and that "
+            "ROUTING.md tells the reader the example ships budget_alpha: 0.0 and that "
             f"every reply is ROUTED_TO_BUDGET; the example says {params['budget_alpha']}"
         )
         assert params["routewise_probe_enabled"] is True
         assert params["routewise_probe_idle_only"] is False
         assert 0 < float(params["routewise_probe_interval_sec"]) <= 30.0
+
+    def test_routing_guide_runs_this_example(self):
+        """ROUTING.md's commands name this file, these ports and these replies."""
+        guide = (_REPO_ROOT / "ROUTING.md").read_text()
+        for promise in (
+            'MODEL_CATALOG="$(cat config/examples/models.routewise.json)"',
+            "--port 18351 --response-text ROUTED_TO_PREMIUM",
+            "--port 18352 --response-text ROUTED_TO_BUDGET",
+            "`budget_alpha: 0.0`, so every reply is `ROUTED_TO_BUDGET`",
+            '"model": "routewise-demo"',
+        ):
+            assert promise in guide, f"ROUTING.md no longer says {promise!r}"
 
     def test_alpha_zero_serves_budget_and_a_restart_at_one_serves_premium(self, tmp_path):
         with _example_providers(tmp_path) as bound:
@@ -558,7 +570,7 @@ class TestRouteWiseExampleProbeLifecycle:
             )
             _assert_settled_on(cheap, "ROUTED_TO_BUDGET", alpha=0.0)
 
-            # A separate process: the restart the README asks for, with none of
+            # A separate process: the restart ROUTING.md asks for, with none of
             # the first run's measurements carried over.
             fast = _boot_and_ask(
                 _example_with_alpha(bound, tmp_path, 1.0, probe_interval=1.0),
@@ -578,7 +590,7 @@ class TestExampleFixtureLatencyContract:
     """
 
     def test_ttft_delay_actually_delays_the_first_byte(self):
-        """Driven through the CLI the README tells the reader to type.
+        """Driven through the CLI ROUTING.md tells the reader to type.
 
         Setting the handler attribute in-process would leave `--ttft-delay-ms`
         itself — the argparse wiring and the class assignment behind it —

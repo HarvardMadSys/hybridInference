@@ -129,21 +129,6 @@ class AuthIpBlockedConfig(CountRule):
     cooldown_sec: int = 3600
 
 
-class PendingPrefixCacheLeakConfig(BaseModel):
-    """Config for ``PendingPrefixCacheLeakRule``.
-
-    Fires when the number of ``routewise_prefix_cache_entry_evicted`` events
-    seen over ``window_sec`` exceeds ``threshold_count``. Indicates that
-    pending RouteWise prefix-cache state is not being consumed before its
-    lifetime or capacity bound is reached.
-    """
-
-    enabled: bool = True
-    window_sec: int = 600
-    threshold_count: int = 20
-    cooldown_sec: int = 3600
-
-
 class LatencyRule(BaseModel):
     """Sliding-window latency rule with per-key overrides."""
 
@@ -214,7 +199,7 @@ class ClientErrorBurstConfig(BaseModel):
     counts: the symptom is a small absolute number of failures that never moves
     the denominator. ``threshold_count`` is how many are tolerated -- strictly
     more than it in one window is a breach, matching
-    ``PendingPrefixCacheLeakConfig`` and ``AuthFailureSpikeConfig``.
+    ``AuthFailureSpikeConfig``.
 
     **On by default.** Unlike ``auth_failure_spike`` -- anonymous scanner noise
     with nothing to act on -- every event counted here is a request that was
@@ -246,11 +231,13 @@ class KeyPoolExhaustionBurstConfig(BaseModel):
     """Config for ``KeyPoolExhaustionBurstRule``, counted **per endpoint**.
 
     Fires when more than ``threshold_count`` ``key_pool_exhausted_skip_breaker``
-    events arrive for one endpoint within ``window_sec``; each endpoint has its
-    own incident and its own ``cooldown_sec``. With breaker exemption restored, this
-    is the alerting surface for provider-wide key exhaustion: upstream 402/403
-    responses are also breaker-exempt, so neither the original auth failures nor
-    their local exhaustion echo can open the circuit.
+    or ``key_pool_empty_skip_breaker`` events arrive for one endpoint within
+    ``window_sec``; each endpoint has its own incident and its own
+    ``cooldown_sec``. With breaker exemption restored, this is the alerting
+    surface for provider-wide key exhaustion: upstream 402/403 responses are also
+    breaker-exempt, so neither the original auth failures nor their local
+    exhaustion echo can open the circuit. Nor can a route left with no key at
+    all, which refuses every request until it holds one again.
     """
 
     enabled: bool = True
@@ -282,7 +269,9 @@ class StreamFailureRateConfig(BaseModel):
     ``asyncio.CancelledError`` / ``GeneratorExit``, which are ``BaseException``
     subclasses, so they skip the ``except Exception`` handler in
     ``servers/routers/completions_stream.py`` that emits the event and land in
-    the ``_finalize_cancelled`` handler below it instead. Eight of these in ten
+    the ``_finalize_cancelled`` handler below it instead. Nor do requests refused
+    for their own fault (a 400, 413 or 422, such as media no enabled route
+    takes): those are logged as ``stream_refused`` (#2107). Eight of these in ten
     minutes for one model are eight real mid-stream failures a user saw.
 
     **On by default**, for the same reasons as ``ClientErrorBurstConfig``.
@@ -337,9 +326,6 @@ class Rules(BaseModel):
     # On by default, unlike auth_failure_spike above: this fires on the block
     # itself, not on the failures leading to it. See AuthIpBlockedConfig.
     auth_ip_blocked: AuthIpBlockedConfig = Field(default_factory=AuthIpBlockedConfig)
-    prefix_cache_pending_leak: PendingPrefixCacheLeakConfig = Field(
-        default_factory=PendingPrefixCacheLeakConfig
-    )
     tracked_task_failure_rate: TrackedTaskFailureRateConfig = Field(
         default_factory=TrackedTaskFailureRateConfig
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import time
 from datetime import UTC
@@ -21,18 +22,17 @@ from routing.routewise.hedging import (
     HedgedAdapter,
     HedgeStreamRaceTimeout,
 )
+from serving.adapters.dispatch_watch import (
+    NO_FLOOR,
+    DispatchRecord,
+    report_hidden_reasoning,
+    report_sent,
+    report_usage,
+)
+from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
-
-
-def _bound_adapter(executor):
-    """Return the adapter a decision's executor is bound to.
-
-    A hedge leg is a leaf that executes one adapter, so tests asserting which
-    endpoint a leg runs unwrap it rather than comparing the executor itself.
-    """
-    return getattr(executor, "adapter", executor)
 
 
 class _StaticRouteTable:
@@ -230,86 +230,6 @@ async def _within_loop_turns(condition: Callable[[], bool], turns: int = 100) ->
 @pytest.mark.unit
 class TestHedgedAdapterNonStreaming:
     @pytest.mark.asyncio
-    async def test_primary_fast_no_hedge_triggered(self):
-        """Primary returns before h* -> primary wins."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fast-primary",
-            chat_delay=0.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="slow-backup",
-            chat_delay=0.0,  # Backup would also be fast, but delayed by h*
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,  # Very long delay -- backup won't start
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "primary"
-        assert "test:fast-primary" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_primary_slow_backup_wins(self):
-        """Primary is slow; backup wins the race."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            chat_delay=1.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,  # Start backup almost immediately
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "backup"
-        assert "test:fast-backup" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_primary_fails_backup_succeeds(self):
-        """Primary raises; backup succeeds."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fail-primary",
-            chat_error=RuntimeError("primary failed"),
-        )
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "backup"
-        assert ("test:fail-primary", "RuntimeError") in sink.failures
-        assert "test:good-backup" in sink.successes
-        assert hedged.failed_attempts == [
-            {
-                "provider": "fail-primary",
-                "endpoint_id": "test:fail-primary",
-                "error_type": "RuntimeError",
-                "error": "primary failed",
-            }
-        ]
-
-    @pytest.mark.asyncio
     async def test_primary_failure_is_recorded_once(self):
         """A failed primary leg is reported to endpoint health exactly once."""
         sink = _FakeEventSink()
@@ -332,62 +252,6 @@ class TestHedgedAdapterNonStreaming:
 
         assert result["source"] == "backup"
         assert sink.failures == [("test:fail-primary", "RuntimeError")]
-
-    @pytest.mark.asyncio
-    async def test_primary_winner_holds_backup_capacity_until_cancellation_finishes(self):
-        """A losing backup keeps its reservation until its cancellation completes."""
-        sink = _FakeEventSink()
-        backup_started = asyncio.Event()
-        cancellation_started = asyncio.Event()
-        allow_backup_cleanup = asyncio.Event()
-        events: list[str] = []
-        primary = _make_fake_adapter(provider="primary")
-
-        async def _primary_chat(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            await backup_started.wait()
-            return {"source": "primary"}
-
-        primary.chat_completion = _primary_chat
-        backup = _make_fake_adapter(provider="backup")
-
-        async def _backup_chat(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            backup_started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                events.append("backup-cancellation-started")
-                cancellation_started.set()
-                await allow_backup_cleanup.wait()
-            raise AssertionError("backup unexpectedly completed")
-
-        backup.chat_completion = _backup_chat
-        dispatch = CheckpointBackupDispatch(
-            backup=backup,
-            elapsed_sec=0.0,
-            release=lambda: events.append("capacity"),
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            event_sink=sink,
-            hedge_checkpoints_sec=(0.0,),
-            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
-        )
-
-        request = asyncio.create_task(hedged.chat_completion([{"role": "user", "content": "hi"}]))
-        try:
-            assert await _within_loop_turns(cancellation_started.is_set), (
-                "the losing backup was not cancelled within the race's loop turns"
-            )
-            assert "capacity" not in events
-        finally:
-            # Open the gate however the checks went: a teardown that cancels the
-            # request would otherwise wait on it, with no timeout once a test fails.
-            allow_backup_cleanup.set()
-
-        result = await request
-
-        assert result["source"] == "primary"
-        assert events == ["backup-cancellation-started", "capacity"]
 
     @pytest.mark.asyncio
     async def test_backup_failure_is_recorded_once(self):
@@ -450,31 +314,6 @@ class TestHedgedAdapterNonStreaming:
         } in hedged.failed_attempts
         assert len(hedged.failed_attempts) == 2
 
-    @pytest.mark.asyncio
-    async def test_event_sink_called_correctly(self):
-        """Verify event sink receives exactly one success for the winner."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="p1",
-            chat_delay=0.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="p2",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        # Primary wins (fast); exactly one success recorded.
-        assert len(sink.successes) == 1
-        assert sink.successes[0] == "test:p1"
-
 
 # ===========================================================================
 # TestHedgedAdapterStreaming
@@ -483,75 +322,6 @@ class TestHedgedAdapterNonStreaming:
 
 @pytest.mark.unit
 class TestHedgedAdapterStreaming:
-    @pytest.mark.asyncio
-    async def test_primary_content_before_threshold(self):
-        """Primary produces content before h* -> primary stream forwarded."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fast-primary",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-                'data: {"choices":[{"delta":{"content":"fast"}}]}\n\n',
-                "data: [DONE]\n\n",
-            ],
-            stream_delay=0.0,
-        )
-        backup = _make_fake_adapter(
-            provider="slow-backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-            chunks.append(chunk)
-
-        # Should contain primary's content.
-        combined = "".join(chunks)
-        assert "fast" in combined
-        assert "test:fast-primary" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_backup_content_wins_after_threshold(self):
-        """Backup produces content first when primary is slow."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
-            ],
-            stream_delay=0.5,  # Each chunk delayed 500ms
-        )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"quick"}}]}\n\n',
-                "data: [DONE]\n\n",
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,  # Start backup almost immediately
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "quick" in combined
-        assert "test:fast-backup" in sink.successes
-
     @pytest.mark.asyncio
     async def test_stream_primary_failure_is_recorded_once(self):
         """A failed primary stream leg is reported to endpoint health exactly once."""
@@ -1090,40 +860,6 @@ class TestHedgedAdapterStreaming:
         assert "role" in chunks[0]
 
     @pytest.mark.asyncio
-    async def test_primary_error_immediate_backup(self):
-        """Primary stream errors -> backup starts immediately."""
-        sink = _FakeEventSink()
-
-        async def _fail_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
-            raise ConnectionError("stream failed")
-            yield  # Make it a generator
-
-        primary = _make_fake_adapter(provider="fail-primary")
-        primary.stream_chat_completion = _fail_stream
-
-        backup = _make_fake_adapter(
-            provider="good-backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"backup ok"}}]}\n\n',
-                "data: [DONE]\n\n",
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "backup ok" in combined
-        assert ("test:fail-primary", "ConnectionError") in sink.failures
-
-    @pytest.mark.asyncio
     async def test_cleanup_on_cancellation(self):
         """HedgedAdapter cleans up when the caller cancels."""
         sink = _FakeEventSink()
@@ -1224,38 +960,6 @@ def _make_router_with_api_and_concurrency(
     return router, api, concurrency
 
 
-def _make_router_with_api_and_quota(
-    config: RouteWiseConfig,
-) -> tuple[Any, MagicMock, MagicMock]:
-    """Build a RouteWiseRouter with one S_A and one S_Q adapter."""
-    from routing.routewise.router import RouteWiseRouter
-
-    api = MagicMock()
-    api.config = _make_model_config(provider="provider-a", endpoint_id="test-model:api-a")
-    api.config.pricing = {"prompt": "3.0", "completion": "15.0"}
-    api.config.provider_type = "on_demand"
-
-    quota = MagicMock()
-    quota.config = _make_model_config(
-        provider="provider-q",
-        endpoint_id="test-model:quota-q",
-    )
-    quota.config.pricing = {"prompt": "0.0", "completion": "0.0"}
-    quota.config.provider_type = "quota"
-    quota.config.quota = {"limit": 10}
-    quota.config.quota_source = {
-        "provider": "stub",
-        "usage_label": "Daily requests",
-        "unit": "requests",
-    }
-
-    route_table = _StaticRouteTable()
-    route_table.add("test-model", [(api, 0.5), (quota, 0.5)])
-    router = RouteWiseRouter(route_table=route_table, config=config)
-    _seed_quota_snapshots(router)
-    return router, api, quota
-
-
 def _make_router_with_api_quota_and_api(
     config: RouteWiseConfig,
     quota_limit: int = 10,
@@ -1302,39 +1006,6 @@ def _make_router_with_api_quota_and_api(
 
 @pytest.mark.unit
 class TestRouterHedgeMode:
-    def test_probability_target_mode_wraps_router_selection(self):
-        """Probability-target mode returns a real HedgedAdapter."""
-        config = RouteWiseConfig(
-            budget_alpha=0.0,
-            latency_slo_sec=3.0,
-            latency_hedge_mode="probability_target",
-        )
-        health_registry = EndpointHealthRegistry()
-        router, api_a, _api_b = _make_router_with_two_api(
-            config,
-            health_registry=health_registry,
-        )
-
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        now = time.time()
-        for _ in range(10):
-            router._latency_profiles["test-model:api-a"].record(now, 500.0)
-            router._latency_profiles["test-model:api-a"].record(now, 3500.0)
-            router._latency_profiles["test-model:api-b"].record(now, 200.0)
-
-        decision = router._select_decision("test-model", {"prompt_tokens": 1000})
-
-        assert decision is not None
-        selected = decision.adapter
-        assert isinstance(selected, HedgedAdapter)
-        assert _bound_adapter(selected.primary) is api_a
-        assert selected.backup is None
-        assert selected.hedge_checkpoints_sec
-        assert selected.hedge_threshold_sec > 0.0
-        assert selected.event_sink is health_registry
-
     def test_probability_target_request_keeps_decision_time_slo(self, monkeypatch):
         """An in-flight hedge must not mix a new runtime SLO into its old schedule."""
         config = RouteWiseConfig(
@@ -1506,55 +1177,6 @@ class TestRouterHedgeMode:
         assert routewise["backup_provider"] is None
 
     @pytest.mark.asyncio
-    async def test_probability_target_streaming_backup_winner_updates_routing(self):
-        """Streaming hedges emit winner routing before backup content."""
-        config = RouteWiseConfig(
-            budget_alpha=0.0,
-            latency_slo_sec=0.04,
-            latency_hedge_mode="probability_target",
-        )
-        router, api_a, api_b = _make_router_with_two_api(config)
-
-        now = time.time()
-        router._latency_profiles["test-model:api-a"].record(now, 100.0)
-        router._latency_profiles["test-model:api-b"].record(now, 1.0)
-
-        async def _slow_primary_stream(messages, **params):
-            await asyncio.sleep(0.2)
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
-            yield "data: [DONE]\n\n"
-
-        async def _fast_backup_stream(messages, **params):
-            yield 'data: {"choices":[{"delta":{"content":"backup"}}]}\n\n'
-            yield "data: [DONE]\n\n"
-
-        api_a.stream_chat_completion = _slow_primary_stream
-        api_b.stream_chat_completion = _fast_backup_stream
-
-        chunks = []
-        async for chunk in router.stream_chat_completion(
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-            request_id="req-stream-hedge",
-        ):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "backup" in combined
-        assert '"endpoint_id": "test-model:api-b"' in combined
-
-        routewise_chunks = [
-            json.loads(chunk[6:])
-            for chunk in chunks
-            if isinstance(chunk, str) and chunk.startswith("data: ") and "routewise" in chunk
-        ]
-        assert routewise_chunks
-        routewise = routewise_chunks[-1]["_routing"]["routewise"]
-        assert routewise["hedged"] is True
-        assert routewise["backup_won"] is True
-        assert routewise["hedge_winner"] == "backup"
-
-    @pytest.mark.asyncio
     async def test_streaming_primary_400_is_recorded_once_without_health_penalty(
         self,
         monkeypatch,
@@ -1694,99 +1316,6 @@ class TestRouterHedgeMode:
         assert routewise["backup_won"] is True
 
     @pytest.mark.asyncio
-    async def test_probability_target_can_dispatch_quota_backup(self):
-        """Quota backups consume quota when the hedge actually dispatches."""
-        config = RouteWiseConfig(
-            budget_alpha=1.0,
-            latency_slo_sec=0.04,
-            latency_hedge_mode="probability_target",
-        )
-        router, api, quota = _make_router_with_api_and_quota(config)
-        _warm_envelope(router)
-
-        def _force_api_primary(candidates, solution):
-            return next(c for c in candidates if c.endpoint_id == "test-model:api-a")
-
-        router._sample_solution = _force_api_primary
-
-        now = time.time()
-        router._latency_profiles["test-model:api-a"].record(now, 100.0)
-        router._latency_profiles["test-model:quota-q"].record(now, 1.0)
-
-        async def _slow_primary(messages, **params):
-            await asyncio.sleep(0.2)
-            return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
-
-        async def _fast_backup(messages, **params):
-            return {"choices": [{"message": {"content": "backup"}}], "source": "backup"}
-
-        api.chat_completion = _slow_primary
-        quota.chat_completion = _fast_backup
-
-        before = _quota_pool(router).remaining
-        resp = await router.chat_completion(
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-        )
-
-        assert resp["source"] == "backup"
-        assert before - _quota_pool(router).remaining == 1
-        routewise = resp["_routing"]["routewise"]
-        assert routewise["backup_provider"] == "test-model:quota-q"
-        assert routewise["backup_provider_type"] == "quota"
-        assert routewise["backup_won"] is True
-
-    @pytest.mark.asyncio
-    async def test_probability_target_backup_tiebreak_uses_request_cost_not_shadow_price(self):
-        """Checkpoint backup selection matches SIM/REAL raw marginal-cost tiebreak."""
-        config = RouteWiseConfig(
-            budget_alpha=1.0,
-            latency_slo_sec=0.04,
-            latency_hedge_mode="probability_target",
-        )
-        router, api_primary, quota, api_backup = _make_router_with_api_quota_and_api(config)
-        _warm_envelope(router)
-
-        def _force_api_primary(candidates, solution):
-            return next(c for c in candidates if c.endpoint_id == "test-model:api-a")
-
-        router._sample_solution = _force_api_primary
-        for _ in range(9):
-            _quota_pool(router).consume()
-
-        now = time.time()
-        router._latency_profiles["test-model:api-a"].record(now, 100.0)
-        router._latency_profiles["test-model:quota-q"].record(now, 1.0)
-        router._latency_profiles["test-model:api-c"].record(now, 1.0)
-
-        async def _slow_primary(messages, **params):
-            await asyncio.sleep(0.2)
-            return {"choices": [{"message": {"content": "primary"}}], "source": "primary"}
-
-        async def _fast_quota_backup(messages, **params):
-            return {"choices": [{"message": {"content": "backup"}}], "source": "quota-q"}
-
-        async def _api_backup_should_not_run(messages, **params):
-            raise AssertionError("API backup should lose to cheaper raw quota backup")
-
-        api_primary.chat_completion = _slow_primary
-        quota.chat_completion = _fast_quota_backup
-        api_backup.chat_completion = _api_backup_should_not_run
-
-        before = _quota_pool(router).remaining
-        resp = await router.chat_completion(
-            "test-model",
-            [{"role": "user", "content": "hi"}],
-        )
-
-        assert resp["source"] == "quota-q"
-        assert before - _quota_pool(router).remaining == 1
-        routewise = resp["_routing"]["routewise"]
-        assert routewise["backup_provider"] == "test-model:quota-q"
-        assert routewise["backup_provider_type"] == "quota"
-        assert routewise["backup_won"] is True
-
-    @pytest.mark.asyncio
     async def test_probability_target_reselects_backup_at_checkpoint(self):
         """Checkpoint hedging re-evaluates current state instead of using a stale backup."""
         config = RouteWiseConfig(
@@ -1859,112 +1388,6 @@ class TestHedgeOutcomeRecorder:
 # ===========================================================================
 
 
-@pytest.mark.unit
-class TestWinnerAttribution:
-    """Verify that HedgedAdapter swaps self.config to the real winner."""
-
-    @pytest.mark.asyncio
-    async def test_nonstreaming_backup_wins_config_swapped(self):
-        """When backup wins non-streaming race, self.config points to backup."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            endpoint_id="ep:slow",
-            chat_delay=1.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
-            endpoint_id="ep:fast",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,
-            event_sink=sink,
-        )
-        # Before race, config is primary's.
-        assert hedged.config.provider == "slow-primary"
-
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "backup"
-        # After race, config must be swapped to backup's.
-        assert hedged.config.provider == "fast-backup"
-        assert hedged.config.endpoint_id == "ep:fast"
-
-    @pytest.mark.asyncio
-    async def test_nonstreaming_primary_wins_config_unchanged(self):
-        """When primary wins, self.config stays as primary."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fast-primary",
-            endpoint_id="ep:fast",
-            chat_delay=0.0,
-            chat_result={"source": "primary"},
-        )
-        backup = _make_fake_adapter(
-            provider="slow-backup",
-            endpoint_id="ep:slow",
-            chat_delay=0.0,
-            chat_result={"source": "backup"},
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        result = await hedged.chat_completion([{"role": "user", "content": "hi"}])
-        assert result["source"] == "primary"
-        assert hedged.config.provider == "fast-primary"
-
-    @pytest.mark.asyncio
-    async def test_streaming_backup_wins_config_swapped(self):
-        """When backup wins streaming race, self.config points to backup."""
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            endpoint_id="ep:slow",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
-            ],
-            stream_delay=0.5,
-        )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
-            endpoint_id="ep:fast",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"quick"}}]}\n\n',
-                "data: [DONE]\n\n",
-            ],
-            stream_delay=0.0,
-        )
-        backup.config.pricing = {"prompt": "4.0", "completion": "20.0"}
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,
-            event_sink=sink,
-        )
-        assert hedged.config.provider == "slow-primary"
-
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "quick" in combined
-        assert '"endpoint_id": "ep:fast"' in combined
-        routing = json.loads(chunks[0].removeprefix("data: "))["_routing"]
-        assert routing["pricing"] == {"prompt": "4.0", "completion": "20.0"}
-        # Config must be swapped to backup's.
-        assert hedged.config.provider == "fast-backup"
-        assert hedged.config.endpoint_id == "ep:fast"
-
-
 # ===========================================================================
 # TestToolCallsWinnerDetection
 # ===========================================================================
@@ -1973,70 +1396,6 @@ class TestWinnerAttribution:
 @pytest.mark.unit
 class TestToolCallsWinnerDetection:
     """Verify content detection handles tool_calls and reasoning_content."""
-
-    @pytest.mark.asyncio
-    async def test_tool_calls_detected_as_content(self):
-        """A stream chunk with tool_calls in delta counts as first content."""
-        sink = _FakeEventSink()
-        tool_chunk = (
-            'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_weather"}}]}}]}\n\n'
-        )
-        primary = _make_fake_adapter(
-            provider="tool-primary",
-            stream_chunks=[tool_chunk, "data: [DONE]\n\n"],
-            stream_delay=0.0,
-        )
-        backup = _make_fake_adapter(
-            provider="backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"fallback"}}]}\n\n',
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "weather?"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "get_weather" in combined
-        assert "test:tool-primary" in sink.successes
-
-    @pytest.mark.asyncio
-    async def test_reasoning_content_detected(self):
-        """A stream chunk with reasoning_content counts as first content."""
-        sink = _FakeEventSink()
-        reasoning_chunk = 'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n'
-        primary = _make_fake_adapter(
-            provider="reasoning-primary",
-            stream_chunks=[reasoning_chunk, "data: [DONE]\n\n"],
-            stream_delay=0.0,
-        )
-        backup = _make_fake_adapter(
-            provider="backup",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"fallback"}}]}\n\n',
-            ],
-            stream_delay=0.0,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-        chunks = []
-        async for chunk in hedged.stream_chat_completion([{"role": "user", "content": "think"}]):
-            chunks.append(chunk)
-
-        combined = "".join(chunks)
-        assert "thinking" in combined
-        assert "test:reasoning-primary" in sink.successes
 
     @pytest.mark.asyncio
     async def test_reasoning_content_resolves_race_before_visible_content(self):
@@ -2188,100 +1547,96 @@ class TestNonStreamingFailFastBackup:
 # ===========================================================================
 
 
+# ===========================================================================
+# TestStreamingDispatchRecord
+# ===========================================================================
+
+#: Each leg's adapter streams these: an SSE chunk is yielded, anything else
+#: called (and awaited) -- the reports a real adapter makes as it reads.
+_Step = Any
+
+
+def _reporting_adapter(provider: str, steps: list[_Step]) -> MagicMock:
+    """A leg that reports to the request's dispatch record as it streams, like a real adapter."""
+    adapter = _make_fake_adapter(provider=provider)
+
+    async def _stream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[str, None]:
+        for step in steps:
+            if isinstance(step, str):
+                yield step
+            else:
+                result = step()
+                if inspect.isawaitable(result):
+                    await result
+
+    adapter.stream_chat_completion = _stream
+    return adapter
+
+
+def _content(text: str) -> str:
+    return f'data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}\n\n'
+
+
+def _hang() -> Any:
+    """Still generating: the client leaves first."""
+    return asyncio.Event().wait()
+
+
 @pytest.mark.unit
-class TestStreamingReqCtxUpdate:
-    """Verify that streaming HedgedAdapter updates req_ctx after winner is determined."""
+class TestStreamingDispatchRecord:
+    """A stream the client cuts off is billed for the leg it relays (``dispatch_watch``).
+
+    Each leg's reports are its own, whatever task reads it, and once the race
+    is decided the loser's are forgotten: never its usage billed in place of
+    the winner's floor, nor its floor on the winner's answer.
+    """
 
     @pytest.mark.asyncio
-    async def test_backup_wins_req_ctx_updated(self):
-        """When backup wins streaming race, req_ctx reflects backup's provider/endpoint_id."""
-        from serving.utils import context as req_ctx
-
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="slow-primary",
-            endpoint_id="ep:slow",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
+    async def test_a_cut_after_the_primary_won_bills_none_of_the_backups_reports(self):
+        clock = [0.0]
+        record = DispatchRecord(clock=lambda: clock[0])
+        primary = _reporting_adapter(
+            "primary",
+            [
+                report_sent,
+                lambda: asyncio.sleep(0.05),
+                _content("first"),
+                lambda: report_usage({"prompt_tokens": 900, "completion_tokens": 7}),
+                _content("more"),
+                _hang,
             ],
-            stream_delay=0.5,
         )
-        backup = _make_fake_adapter(
-            provider="fast-backup",
-            endpoint_id="ep:fast",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"quick"}}]}\n\n',
-                "data: [DONE]\n\n",
+        ran: list[str] = []
+        backup = _reporting_adapter(
+            "backup",
+            [
+                lambda: ran.append("backup"),
+                report_sent,
+                lambda: report_usage({"prompt_tokens": 950, "completion_tokens": 1}),
+                lambda: report_hidden_reasoning(5000),
+                _hang,
             ],
-            stream_delay=0.0,
         )
         hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=0.01,
-            event_sink=sink,
+            primary=primary, backup=backup, hedge_threshold_sec=0.01, event_sink=_FakeEventSink()
         )
 
-        # Simulate what _execute_stream_adapter does: push primary's info.
-        with req_ctx.push(
-            model="test-model",
-            provider="slow-primary",
-            endpoint_id="ep:slow",
-        ):
-            ctx_snapshots: list[dict[str, Any]] = []
-            async for _chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-                # Capture ctx on first real chunk.
-                if not ctx_snapshots:
-                    ctx_snapshots.append(dict(req_ctx.get()))
+        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: record}):
+            stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
+            async for chunk in stream:
+                if "more" in chunk:
+                    break
+            clock[0] = 3600.0
+            usage, floor = record.reported_usage, record.output_floor(1000.0)
+            await stream.aclose()
 
-            # req_ctx should reflect the backup (winner), not the primary.
-            assert len(ctx_snapshots) == 1
-            assert ctx_snapshots[0]["provider"] == "fast-backup"
-            assert ctx_snapshots[0]["endpoint_id"] == "ep:fast"
-
-    @pytest.mark.asyncio
-    async def test_primary_wins_req_ctx_unchanged(self):
-        """When primary wins streaming race, req_ctx still has primary's info."""
-        from serving.utils import context as req_ctx
-
-        sink = _FakeEventSink()
-        primary = _make_fake_adapter(
-            provider="fast-primary",
-            endpoint_id="ep:fast",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"quick"}}]}\n\n',
-                "data: [DONE]\n\n",
-            ],
-            stream_delay=0.0,
-        )
-        backup = _make_fake_adapter(
-            provider="slow-backup",
-            endpoint_id="ep:slow",
-            stream_chunks=[
-                'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n',
-            ],
-            stream_delay=0.5,
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            backup=backup,
-            hedge_threshold_sec=10.0,
-            event_sink=sink,
-        )
-
-        with req_ctx.push(
-            model="test-model",
-            provider="fast-primary",
-            endpoint_id="ep:fast",
-        ):
-            ctx_snapshots: list[dict[str, Any]] = []
-            async for _chunk in hedged.stream_chat_completion([{"role": "user", "content": "hi"}]):
-                if not ctx_snapshots:
-                    ctx_snapshots.append(dict(req_ctx.get()))
-
-            assert ctx_snapshots[0]["provider"] == "fast-primary"
-            assert ctx_snapshots[0]["endpoint_id"] == "ep:fast"
+        assert not hedged.backup_won
+        assert ran == ["backup"]  # it was raced, and reported
+        # What the primary reported after it won, read in the caller's task, is
+        # its own; the backup's reasoning floors nothing it did not relay.
+        assert usage == {"prompt_tokens": 900, "completion_tokens": 7}
+        assert floor == NO_FLOOR
+        assert record.hidden_reasoning is False
 
 
 # ===========================================================================

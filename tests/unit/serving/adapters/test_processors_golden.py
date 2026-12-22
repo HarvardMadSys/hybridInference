@@ -8,6 +8,7 @@ docs/developer/developer/processor-golden-tests.md.
 from __future__ import annotations
 
 import json
+import random
 from typing import Any
 
 import pytest
@@ -143,39 +144,31 @@ class TestGLMProcessor:
         assert json.loads(tc[0]["function"]["arguments"]) == {"city": "Beijing"}
         assert flushed[0]["choices"][0]["finish_reason"] == "tool_calls"
 
-    def test_g04_tool_call_json_array_arg(self):
-        """G-04: arg_value containing JSON array is parsed via json.loads."""
+    @pytest.mark.parametrize(
+        ("arg_value", "expected"),
+        [
+            pytest.param('["ls", "-la"]', ["ls", "-la"], id="G-04-json-array-arg"),
+            pytest.param('{"key": "val"}', {"key": "val"}, id="G-05-json-object-arg"),
+            pytest.param(
+                "[not valid json", "[not valid json", id="G-17-json-loads-failure-raw-string"
+            ),
+        ],
+    )
+    def test_arg_value_json_decoding(self, arg_value, expected):
+        """G-04 / G-05 / G-17: arg_value is parsed via json.loads, else kept as the raw string."""
         proc = GLMProcessor()
         _emitted, flushed = _feed_stream(
             proc,
             [
                 _make_stream_chunk(
-                    "<tool_call>run_cmd\n<arg_key>cmd</arg_key>"
-                    '<arg_value>["ls", "-la"]</arg_value></tool_call>',
+                    f"<tool_call>func\n<arg_key>arg</arg_key><arg_value>{arg_value}</arg_value></tool_call>",
                     model="glm-4",
                 ),
             ],
         )
         tc = _get_tool_calls(flushed)
         args = json.loads(tc[0]["function"]["arguments"])
-        assert args["cmd"] == ["ls", "-la"]
-
-    def test_g05_tool_call_json_object_arg(self):
-        """G-05: arg_value containing JSON object is parsed via json.loads."""
-        proc = GLMProcessor()
-        _emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "<tool_call>configure\n<arg_key>opts</arg_key>"
-                    '<arg_value>{"key": "val"}</arg_value></tool_call>',
-                    model="glm-4",
-                ),
-            ],
-        )
-        tc = _get_tool_calls(flushed)
-        args = json.loads(tc[0]["function"]["arguments"])
-        assert args["opts"] == {"key": "val"}
+        assert args["arg"] == expected
 
     def test_g06_malformed_xml_fallback(self):
         """G-06: Malformed tool XML (no name after tag) — raw buffer emitted as content fallback."""
@@ -332,23 +325,6 @@ class TestGLMProcessor:
         text = _concat_content(emitted + flushed)
         assert text == "leftover<"
 
-    def test_g17_json_loads_failure_raw_string(self):
-        """G-17: json.loads failure in arg value — value kept as raw string."""
-        proc = GLMProcessor()
-        _emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "<tool_call>func\n<arg_key>data</arg_key>"
-                    "<arg_value>[not valid json</arg_value></tool_call>",
-                    model="glm-4",
-                ),
-            ],
-        )
-        tc = _get_tool_calls(flushed)
-        args = json.loads(tc[0]["function"]["arguments"])
-        assert args["data"] == "[not valid json"
-
 
 # ---------------------------------------------------------------------------
 # QwenCoderProcessor Tests (Q-01 .. Q-22)
@@ -453,14 +429,24 @@ class TestQwenCoderProcessor:
         tc = _get_tool_calls(flushed)
         assert tc[0]["function"]["name"] == "search"
 
-    def test_q07_param_newline_stripping(self):
-        """Q-07: Leading/trailing newlines stripped from parameter values."""
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # Leading and trailing \n stripped, internal preserved.
+            pytest.param("\nline1\nline2\n", "line1\nline2", id="Q-07-param-newline-stripping"),
+            pytest.param('{"key": "val"}', {"key": "val"}, id="Q-08-param-json-object"),
+            pytest.param('["ls", "-la"]', ["ls", "-la"], id="Q-09-param-json-array"),
+            pytest.param("[broken json", "[broken json", id="Q-10-param-json-parse-failure"),
+        ],
+    )
+    def test_parameter_value_decoding(self, value, expected):
+        """Q-07 .. Q-10: values are newline-trimmed, then parsed via json.loads or kept raw."""
         proc = QwenCoderProcessor()
         _emitted, flushed = _feed_stream(
             proc,
             [
                 _make_stream_chunk(
-                    "<tool_call>\n<function=write>\n<parameter=content>\nline1\nline2\n</parameter>\n"
+                    f"<tool_call>\n<function=run>\n<parameter=arg>{value}</parameter>\n"
                     "</function>\n</tool_call>",
                     model="qwen3-coder",
                 ),
@@ -468,59 +454,7 @@ class TestQwenCoderProcessor:
         )
         tc = _get_tool_calls(flushed)
         args = json.loads(tc[0]["function"]["arguments"])
-        # Leading and trailing \n stripped, internal preserved
-        assert args["content"] == "line1\nline2"
-
-    def test_q08_param_json_object(self):
-        """Q-08: Parameter with JSON object value parsed via json.loads."""
-        proc = QwenCoderProcessor()
-        _emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    '<tool_call>\n<function=configure>\n<parameter=opts>{"key": "val"}</parameter>\n'
-                    "</function>\n</tool_call>",
-                    model="qwen3-coder",
-                ),
-            ],
-        )
-        tc = _get_tool_calls(flushed)
-        args = json.loads(tc[0]["function"]["arguments"])
-        assert args["opts"] == {"key": "val"}
-
-    def test_q09_param_json_array(self):
-        """Q-09: Parameter with JSON array value parsed via json.loads."""
-        proc = QwenCoderProcessor()
-        _emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    '<tool_call>\n<function=run>\n<parameter=cmd>["ls", "-la"]</parameter>\n'
-                    "</function>\n</tool_call>",
-                    model="qwen3-coder",
-                ),
-            ],
-        )
-        tc = _get_tool_calls(flushed)
-        args = json.loads(tc[0]["function"]["arguments"])
-        assert args["cmd"] == ["ls", "-la"]
-
-    def test_q10_param_json_parse_failure(self):
-        """Q-10: JSON parse failure — value kept as raw string."""
-        proc = QwenCoderProcessor()
-        _emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "<tool_call>\n<function=run>\n<parameter=data>[broken json</parameter>\n"
-                    "</function>\n</tool_call>",
-                    model="qwen3-coder",
-                ),
-            ],
-        )
-        tc = _get_tool_calls(flushed)
-        args = json.loads(tc[0]["function"]["arguments"])
-        assert args["data"] == "[broken json"
+        assert args["arg"] == expected
 
     def test_q11_nonstream_tool_call_conversion(self):
         """Q-11: Non-streaming — tool call XML converted, pre-text kept as content."""
@@ -561,24 +495,6 @@ class TestQwenCoderProcessor:
         }
         result = proc.process_response(response)
         assert result["choices"][0]["message"]["content"] == ""
-
-    def test_q14_pre_tool_text_emitted(self):
-        """Q-14: Pre-tool text emitted as chunk before entering tool mode."""
-        proc = QwenCoderProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "Let me search.\n<tool_call>\n<function=search>\n"
-                    "<parameter=q>test</parameter>\n</function>\n</tool_call>",
-                    model="qwen3-coder",
-                ),
-            ],
-        )
-        pre_text = _concat_content(emitted)
-        assert "Let me search." in pre_text
-        tc = _get_tool_calls(flushed)
-        assert tc[0]["function"]["name"] == "search"
 
     def test_q15_pre_tool_whitespace_only(self):
         """Q-15: Pre-tool text is whitespace only — no pre-text chunk emitted."""
@@ -728,23 +644,6 @@ class TestThinkBlockProcessor:
         assert "reasoning" not in text
         assert "<think>" not in text
 
-    def test_t04_text_before_and_after_think(self):
-        """T-04: Text before and after think block — pre/post text emitted, think discarded."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "Hello <think>internal reasoning</think> World", model="minimax-m1"
-                ),
-            ],
-        )
-        all_chunks = emitted + flushed
-        text = _concat_content(all_chunks)
-        assert "Hello" in text
-        assert "World" in text
-        assert "internal" not in text
-
     def test_t05_multiple_think_blocks(self):
         """T-05: Multiple think blocks interleaved with text — all blocks stripped."""
         proc = ThinkBlockProcessor()
@@ -847,19 +746,6 @@ class TestThinkBlockProcessor:
         result = proc.process_response(response)
         assert result["choices"][0]["message"]["content"] == ""
 
-    def test_t12_flush_remaining_text_no_think(self):
-        """T-12: Text with partial tag — total output preserves all content after flush."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("leftover<", model="minimax-m1"),
-            ],
-        )
-        text = _concat_content(emitted + flushed)
-        assert "leftover" in text
-        assert "<" in text
-
     def test_t13_flush_empty_buffer(self):
         """T-13: Flush with empty buffer returns []."""
         proc = ThinkBlockProcessor()
@@ -905,40 +791,20 @@ class TestThinkBlockProcessor:
         assert "thought" not in text
 
     @pytest.mark.parametrize(
-        "chunk,expected_len",
+        "delta",
         [
-            (
-                _make_stream_chunk(
-                    content=None,
-                    tool_calls=[{"id": "c1", "function": {"name": "f"}}],
-                    model="mm",
-                ),
-                1,
-            ),
-            ({"choices": [], "model": "mm"}, 1),
+            # Regression: MiniMax sends a final usage chunk with content="" and usage
+            # data. It must pass through so the adapter captures
+            # prompt_tokens_details.cached_tokens and reasoning_tokens.
+            pytest.param({"content": "", "role": "assistant"}, id="empty-content"),
+            pytest.param({}, id="no-content-key"),
         ],
-        ids=["T-08-native-tool-calls", "T-14-no-choices"],
     )
-    def test_think_block_passthrough(self, chunk, expected_len):
-        """ThinkBlockProcessor passthrough guard — native tool_calls or no choices."""
-        proc = ThinkBlockProcessor()
-        result = proc.process_stream_chunk(chunk)
-        assert len(result) == expected_len
-        assert result[0] is chunk
-
-    def test_usage_chunk_with_empty_content_preserved(self):
-        """Regression: MiniMax sends a final usage chunk with content="" and usage data.
-
-        ThinkBlockProcessor must pass it through so the adapter captures
-        prompt_tokens_details.cached_tokens and reasoning_tokens.
-        See: MiniMax streaming sends a 4th chunk with usage + empty delta.
-        """
+    def test_usage_chunk_preserved(self, delta):
         proc = ThinkBlockProcessor()
         chunk = {
             "id": "test",
-            "choices": [
-                {"finish_reason": "stop", "index": 0, "delta": {"content": "", "role": "assistant"}}
-            ],
+            "choices": [{"finish_reason": "stop", "index": 0, "delta": delta}],
             "usage": {
                 "prompt_tokens": 111,
                 "completion_tokens": 47,
@@ -948,20 +814,7 @@ class TestThinkBlockProcessor:
             },
         }
         result = proc.process_stream_chunk(chunk)
-        assert len(result) == 1
-        assert result[0] is chunk
-        assert result[0]["usage"]["prompt_tokens_details"]["cached_tokens"] == 80
-
-    def test_usage_chunk_with_none_content_preserved(self):
-        """Regression: chunk with usage and no content key in delta must be preserved."""
-        proc = ThinkBlockProcessor()
-        chunk = {
-            "id": "test",
-            "choices": [{"finish_reason": "stop", "index": 0, "delta": {}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
-        }
-        result = proc.process_stream_chunk(chunk)
-        assert len(result) == 1
+        assert result == [chunk]
         assert result[0] is chunk
 
     @pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
@@ -1004,6 +857,60 @@ class TestThinkBlockProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == []
 
+    #: Two closed blocks around the answer, and one the stream ends inside.
+    WITHHELD_REPLY = (
+        "<think>Paris in May</think>Sunny. <think>Rain later?</think>Bring a coat.<think>unclosed"
+    )
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_the_text_it_strips_is_withheld_however_the_stream_splits(self, seed: int):
+        """What a block held is handed over as it is dropped, tags and answer excluded.
+
+        The upstream generated it and bills it as output; the adapter counts it
+        (``take_withheld``). Every split: inside a tag, a block or the answer.
+        """
+        rng = random.Random(seed)
+        reply = self.WITHHELD_REPLY
+        cuts = sorted(rng.sample(range(1, len(reply)), rng.randint(1, 12)))
+        pieces = [reply[a:b] for a, b in zip([0, *cuts], [*cuts, len(reply)], strict=True)]
+        proc = ThinkBlockProcessor()
+        relayed: list[dict[str, Any]] = []
+        withheld = ""
+        for piece in pieces:
+            relayed.extend(proc.process_stream_chunk(_make_stream_chunk(piece, model="m")))
+            withheld += proc.take_withheld()
+        relayed.extend(proc.flush())
+        withheld += proc.take_withheld()
+
+        assert _concat_content(relayed) == "Sunny. Bring a coat."
+        assert withheld == "Paris in MayRain later?unclosed"
+
+    def test_withheld_text_is_handed_over_once(self):
+        proc = ThinkBlockProcessor()
+        proc.process_stream_chunk(_make_stream_chunk("<think>a long thought</think>Hi"))
+
+        assert proc.take_withheld() == "a long thought"
+        assert proc.take_withheld() == ""
+
+    def test_a_block_still_open_is_withheld_as_it_arrives(self):
+        """A stream cut off mid-block has already handed over all but the tail a tag may need."""
+        proc = ThinkBlockProcessor()
+        proc.process_stream_chunk(_make_stream_chunk("<think>" + "x" * 100))
+
+        assert proc.take_withheld() == "x" * (100 - len("</think>"))
+
+
+@pytest.mark.parametrize(
+    "processor", [DefaultProcessor, GLMProcessor, QwenCoderProcessor, ReasoningExtractProcessor]
+)
+def test_a_processor_that_relays_what_it_reads_withholds_nothing(processor):
+    """These move or reshape text (tags stripped, reasoning lifted), but relay all of it."""
+    proc = processor()
+    proc.process_stream_chunk(_make_stream_chunk("<think>a thought</think>Hi <mm:think>more"))
+    proc.flush()
+
+    assert proc.take_withheld() == ""
+
 
 # ---------------------------------------------------------------------------
 # DefaultProcessor Tests (D-01 .. D-03)
@@ -1043,17 +950,6 @@ class TestDefaultProcessor:
 
 class TestCloneChunk:
     """Tests for _clone_chunk helper — deep copy of chunk structure."""
-
-    def test_c01_mutation_isolation(self):
-        """C-01: Modifying a cloned chunk must not affect the original."""
-        original = {
-            "id": "test",
-            "choices": [{"index": 0, "delta": {"content": "hello"}}],
-        }
-        cloned = _clone_chunk(original)
-        cloned["choices"][0]["delta"]["content"] = "CHANGED"
-
-        assert original["choices"][0]["delta"]["content"] == "hello"
 
     def test_c02_no_choices_key(self):
         """C-02: Chunk without 'choices' key — only top-level copy, no crash."""
@@ -1189,52 +1085,100 @@ class TestStreamSignalPreservation:
 class TestReasoningExtractProcessor:
     """Tests for ReasoningExtractProcessor — lift <think>/<mm:think> into reasoning."""
 
-    def test_r01_plain_text_no_tags(self):
-        """R-01: No reasoning tags — text streams as content, reasoning stays empty."""
+    @pytest.mark.parametrize(
+        ("texts", "reasoning", "content"),
+        [
+            pytest.param(["Hello world"], "", "Hello world", id="R-01-plain-text-no-tags"),
+            pytest.param(
+                ["<mm:think>reasoning</mm:think>Answer"],
+                "reasoning",
+                "Answer",
+                id="R-02-complete-mm-think-one-chunk",
+            ),
+            # MiniMax-M3 real shape: tags alone, reasoning and answer in separate chunks.
+            pytest.param(
+                ["<mm:think>", "step one ", "step two", "</mm:think>", "Final answer."],
+                "step one step two",
+                "Final answer.",
+                id="R-03-mm-think-streamed-across-chunks",
+            ),
+            # <think> is not a default tag; on an M3 route it streams as content.
+            pytest.param(
+                ["<think>thoughts</think>Reply"],
+                "",
+                "<think>thoughts</think>Reply",
+                id="R-04-think-not-matched-by-default",
+            ),
+            pytest.param(
+                ["pre <mm:think>mid</mm:think> post"],
+                "mid",
+                "pre  post",
+                id="R-05-text-before-and-after",
+            ),
+            # A tag split across chunks is reassembled, with no leak.
+            pytest.param(
+                ["<mm:think>reasoning</mm:", "think>answer"],
+                "reasoning",
+                "answer",
+                id="R-06-split-closing-tag",
+            ),
+            pytest.param(
+                ["<mm:", "think>reasoning</mm:think>done"],
+                "reasoning",
+                "done",
+                id="R-07-split-opening-tag",
+            ),
+            # Reasoning cut off with no closing tag is surfaced as reasoning, not dropped.
+            pytest.param(
+                ["<mm:think>partial thought"],
+                "partial thought",
+                "",
+                id="R-13-truncated-reasoning-flushed-as-reasoning",
+            ),
+            # '<' inside reasoning is preserved, not treated as a tag start.
+            pytest.param(
+                ["<mm:think>if a < b and c<d</mm:think>ok"],
+                "if a < b and c<d",
+                "ok",
+                id="R-15-reasoning-contains-angle-bracket",
+            ),
+            # A held-back partial opening tag that never completes flushes as content.
+            pytest.param(
+                ["plain<mm:"], "", "plain<mm:", id="R-16-flush-partial-open-tag-as-content"
+            ),
+            pytest.param(
+                ["a<mm:think>r1</mm:think>b<mm:think>r2</mm:think>c"],
+                "r1r2",
+                "abc",
+                id="R-20-multiple-blocks",
+            ),
+            # A literal <think> in the answer (post-reasoning) stays content, no cascade.
+            pytest.param(
+                [
+                    "<mm:think>",
+                    "real reasoning",
+                    "</mm:think>",
+                    "Use <think> like this, then more text.",
+                ],
+                "real reasoning",
+                "Use <think> like this, then more text.",
+                id="R-21-literal-think-in-answer-does-not-swallow-content",
+            ),
+            # A partial close tag held at stream end is dropped, not emitted as reasoning.
+            pytest.param(
+                ["<mm:think>reasoning</mm"],
+                "reasoning",
+                "",
+                id="R-23-flush-drops-partial-close-tag",
+            ),
+        ],
+    )
+    def test_stream_splits_reasoning_from_content(self, texts, reasoning, content):
         proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("Hello world", model="minimax-m3")]
-        )
+        emitted, flushed = _feed_stream(proc, [_make_stream_chunk(text) for text in texts])
         chunks = emitted + flushed
-        assert _concat_content(chunks) == "Hello world"
-        assert _concat_reasoning(chunks) == ""
-
-    def test_r02_complete_mm_think_one_chunk(self):
-        """R-02: <mm:think>...</mm:think> in one chunk — inner to reasoning, rest to content."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("<mm:think>reasoning</mm:think>Answer", model="minimax-m3")]
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "reasoning"
-        assert _concat_content(chunks) == "Answer"
-
-    def test_r03_mm_think_streamed_across_chunks(self):
-        """R-03: MiniMax-M3 real shape — tags alone, reasoning and answer in separate chunks."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<mm:think>", model="minimax-m3"),
-                _make_stream_chunk("step one "),
-                _make_stream_chunk("step two"),
-                _make_stream_chunk("</mm:think>"),
-                _make_stream_chunk("Final answer."),
-            ],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "step one step two"
-        assert _concat_content(chunks) == "Final answer."
-
-    def test_r04_think_not_matched_by_default(self):
-        """R-04: <think> is not a default tag; on an M3 route it streams as content."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("<think>thoughts</think>Reply", model="minimax-m3")]
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == ""
-        assert _concat_content(chunks) == "<think>thoughts</think>Reply"
+        assert _concat_reasoning(chunks) == reasoning
+        assert _concat_content(chunks) == content
 
     def test_r04b_configurable_think_pair(self):
         """R-04b: a processor built with a <think> pair extracts <think> reasoning."""
@@ -1245,46 +1189,6 @@ class TestReasoningExtractProcessor:
         chunks = emitted + flushed
         assert _concat_reasoning(chunks) == "thoughts"
         assert _concat_content(chunks) == "Reply"
-
-    def test_r05_text_before_and_after(self):
-        """R-05: content before and after a reasoning block both reach the content channel."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("pre <mm:think>mid</mm:think> post", model="minimax-m3")]
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "mid"
-        assert _concat_content(chunks) == "pre  post"
-
-    def test_r06_split_closing_tag(self):
-        """R-06: A closing tag split across chunks is reassembled, no leak."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<mm:think>reasoning</mm:", model="minimax-m3"),
-                _make_stream_chunk("think>answer"),
-            ],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "reasoning"
-        assert _concat_content(chunks) == "answer"
-        assert "</mm:" not in _concat_reasoning(chunks)
-        assert "</mm:" not in _concat_content(chunks)
-
-    def test_r07_split_opening_tag(self):
-        """R-07: An opening tag split across chunks is reassembled."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<mm:", model="minimax-m3"),
-                _make_stream_chunk("think>reasoning</mm:think>done"),
-            ],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "reasoning"
-        assert _concat_content(chunks) == "done"
 
     def test_r08_native_tool_calls_passthrough(self):
         """R-08: Native tool_calls delta passed through untouched."""
@@ -1343,16 +1247,6 @@ class TestReasoningExtractProcessor:
         assert result[0]["choices"][0]["finish_reason"] == "length"
         assert result[0]["choices"][0]["delta"] == {}
 
-    def test_r13_truncated_reasoning_flushed_as_reasoning(self):
-        """R-13: Reasoning cut off with no closing tag is surfaced as reasoning, not dropped."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("<mm:think>partial thought", model="minimax-m3")]
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "partial thought"
-        assert _concat_content(chunks) == ""
-
     def test_r14_no_choices_passthrough(self):
         """R-14: Chunk with no choices returned unchanged."""
         proc = ReasoningExtractProcessor()
@@ -1361,117 +1255,46 @@ class TestReasoningExtractProcessor:
         assert result == [chunk]
         assert result[0] is chunk
 
-    def test_r15_reasoning_contains_angle_bracket(self):
-        """R-15: '<' inside reasoning is preserved, not treated as a tag start."""
+    @pytest.mark.parametrize(
+        ("message", "expected"),
+        [
+            # Tags lifted out of content into reasoning_content.
+            pytest.param(
+                {"content": "<mm:think>the reasoning</mm:think>The answer."},
+                {"content": "The answer.", "reasoning_content": "the reasoning"},
+                id="R-17-nonstream-extracts-reasoning",
+            ),
+            # Content without tags is left untouched.
+            pytest.param(
+                {"content": "just an answer"},
+                {"content": "just an answer"},
+                id="R-18-nonstream-no-tags-unchanged",
+            ),
+            # An unterminated <mm:think> (truncated) becomes reasoning.
+            pytest.param(
+                {"content": "<mm:think>partial thought with no close"},
+                {"content": "", "reasoning_content": "partial thought with no close"},
+                id="R-18b-nonstream-unterminated-reasoning",
+            ),
+            # Extracted reasoning appends to existing reasoning_content.
+            pytest.param(
+                {"content": "<mm:think>more</mm:think>done", "reasoning_content": "seed "},
+                {"content": "done", "reasoning_content": "seed more"},
+                id="R-19-nonstream-appends-to-existing-reasoning",
+            ),
+            # Unterminated reasoning drops a trailing partial close tag.
+            pytest.param(
+                {"content": "<mm:think>reasoning</mm:thi"},
+                {"content": "", "reasoning_content": "reasoning"},
+                id="R-24-nonstream-drops-partial-close-tag",
+            ),
+        ],
+    )
+    def test_nonstream_lifts_reasoning_out_of_content(self, message, expected):
         proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [_make_stream_chunk("<mm:think>if a < b and c<d</mm:think>ok", model="minimax-m3")],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "if a < b and c<d"
-        assert _concat_content(chunks) == "ok"
-
-    def test_r16_flush_partial_open_tag_as_content(self):
-        """R-16: A held-back partial opening tag that never completes flushes as content."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(proc, [_make_stream_chunk("plain<mm:", model="minimax-m3")])
-        chunks = emitted + flushed
-        assert _concat_content(chunks) == "plain<mm:"
-        assert _concat_reasoning(chunks) == ""
-
-    def test_r17_nonstream_extracts_reasoning(self):
-        """R-17: Non-streaming — tags lifted out of content into reasoning_content."""
-        proc = ReasoningExtractProcessor()
-        response = {
-            "choices": [
-                {
-                    "message": {"content": "<mm:think>the reasoning</mm:think>The answer."},
-                    "finish_reason": "stop",
-                }
-            ],
-        }
+        response = {"choices": [{"message": message, "finish_reason": "stop"}]}
         result = proc.process_response(response)
-        msg = result["choices"][0]["message"]
-        assert msg["content"] == "The answer."
-        assert msg["reasoning_content"] == "the reasoning"
-
-    def test_r18_nonstream_no_tags_unchanged(self):
-        """R-18: Non-streaming — content without tags is left untouched."""
-        proc = ReasoningExtractProcessor()
-        response = {
-            "choices": [{"message": {"content": "just an answer"}, "finish_reason": "stop"}],
-        }
-        result = proc.process_response(response)
-        msg = result["choices"][0]["message"]
-        assert msg["content"] == "just an answer"
-        assert "reasoning_content" not in msg
-
-    def test_r18b_nonstream_unterminated_reasoning(self):
-        """R-18b: Non-streaming — an unterminated <mm:think> (truncated) becomes reasoning."""
-        proc = ReasoningExtractProcessor()
-        response = {
-            "choices": [
-                {
-                    "message": {"content": "<mm:think>partial thought with no close"},
-                    "finish_reason": "length",
-                }
-            ],
-        }
-        result = proc.process_response(response)
-        msg = result["choices"][0]["message"]
-        assert msg["content"] == ""
-        assert msg["reasoning_content"] == "partial thought with no close"
-
-    def test_r19_nonstream_appends_to_existing_reasoning(self):
-        """R-19: Non-streaming — extracted reasoning appends to existing reasoning_content."""
-        proc = ReasoningExtractProcessor()
-        response = {
-            "choices": [
-                {
-                    "message": {
-                        "content": "<mm:think>more</mm:think>done",
-                        "reasoning_content": "seed ",
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
-        }
-        result = proc.process_response(response)
-        msg = result["choices"][0]["message"]
-        assert msg["content"] == "done"
-        assert msg["reasoning_content"] == "seed more"
-
-    def test_r20_multiple_blocks(self):
-        """R-20: Multiple reasoning blocks interleaved with content."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk(
-                    "a<mm:think>r1</mm:think>b<mm:think>r2</mm:think>c", model="minimax-m3"
-                )
-            ],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "r1r2"
-        assert _concat_content(chunks) == "abc"
-
-    def test_r21_literal_think_in_answer_does_not_swallow_content(self):
-        """R-21: a literal <think> in the answer (post-reasoning) stays content, no cascade."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<mm:think>", model="minimax-m3"),
-                _make_stream_chunk("real reasoning"),
-                _make_stream_chunk("</mm:think>"),
-                _make_stream_chunk("Use <think> like this, then more text."),
-            ],
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "real reasoning"
-        assert _concat_content(chunks) == "Use <think> like this, then more text."
+        assert result["choices"][0]["message"] == expected
 
     def test_r22_finish_reason_only_on_trailing_signal_not_splits(self):
         """R-22: finish_reason rides a trailing signal chunk, never a split delta."""
@@ -1494,50 +1317,25 @@ class TestReasoningExtractProcessor:
         assert finishers[0]["choices"][0]["finish_reason"] == "stop"
         assert finishers[0]["choices"][0]["delta"] == {}
 
-    def test_r23_flush_drops_partial_close_tag(self):
-        """R-23: a partial close tag held at stream end is dropped, not emitted as reasoning."""
-        proc = ReasoningExtractProcessor()
-        emitted, flushed = _feed_stream(
-            proc, [_make_stream_chunk("<mm:think>reasoning</mm", model="minimax-m3")]
-        )
-        chunks = emitted + flushed
-        assert _concat_reasoning(chunks) == "reasoning"
-        assert _concat_content(chunks) == ""
-        assert "</mm" not in _concat_reasoning(chunks)
-
-    def test_r24_nonstream_drops_partial_close_tag(self):
-        """R-24: non-streaming unterminated reasoning drops a trailing partial close tag."""
-        proc = ReasoningExtractProcessor()
-        response = {
-            "choices": [
-                {"message": {"content": "<mm:think>reasoning</mm:thi"}, "finish_reason": "length"}
-            ]
-        }
-        result = proc.process_response(response)
-        msg = result["choices"][0]["message"]
-        assert msg["content"] == ""
-        assert msg["reasoning_content"] == "reasoning"
-
 
 class TestPendingTagLen:
     """Tests for the _pending_tag_len partial-tag holdback helper."""
 
-    def test_open_tag_prefix_held(self):
-        """A tail equal to a proper prefix of an opening tag is held back."""
-        assert _pending_tag_len("foo<mm:th", ("<mm:think>", "<think>")) == len("<mm:th")
-
-    def test_lone_bracket_held(self):
-        """A trailing '<' could start any tag, so it is held back."""
-        assert _pending_tag_len("x<", ("<mm:think>", "<think>")) == 1
-
-    def test_non_prefix_not_held(self):
-        """A '<' that is not a tag prefix (e.g. 'a < b') is not held back."""
-        assert _pending_tag_len("a < b", ("<mm:think>", "<think>")) == 0
-
-    def test_complete_tag_not_held(self):
-        """A fully-present tag is matched by str.find, so nothing is held back for it."""
-        assert _pending_tag_len("<think>", ("<think>",)) == 0
-
-    def test_empty_text(self):
-        """Empty text holds back nothing."""
-        assert _pending_tag_len("", ("<think>",)) == 0
+    @pytest.mark.parametrize(
+        ("text", "tags", "held"),
+        [
+            # A tail equal to a proper prefix of an opening tag is held back.
+            pytest.param(
+                "foo<mm:th", ("<mm:think>", "<think>"), len("<mm:th"), id="open-tag-prefix-held"
+            ),
+            # A trailing '<' could start any tag, so it is held back.
+            pytest.param("x<", ("<mm:think>", "<think>"), 1, id="lone-bracket-held"),
+            # A '<' that is not a tag prefix (e.g. 'a < b') is not held back.
+            pytest.param("a < b", ("<mm:think>", "<think>"), 0, id="non-prefix-not-held"),
+            # A fully-present tag is matched by str.find, so nothing is held back for it.
+            pytest.param("<think>", ("<think>",), 0, id="complete-tag-not-held"),
+            pytest.param("", ("<think>",), 0, id="empty-text"),
+        ],
+    )
+    def test_pending_tag_len(self, text, tags, held):
+        assert _pending_tag_len(text, tags) == held

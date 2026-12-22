@@ -98,6 +98,10 @@ _ADVICE_BY_CODE: dict[int, tuple[int, str]] = {
 #: (``email.sending.error.email.recipient_suppressed``), not with the
 #: ``suppressed_recipients`` of an accepted request. The transport works.
 _RECIPIENT_CODES = frozenset({10205})
+#: 10208 (HTTP 403): the plan sends only to verified addresses. One refusal may
+#: concern one address, so it does not count as ``"settings"``; refusals in a row
+#: mean mail is not going out, so it does not count as ``"recipient"`` either.
+_PLAN_RESTRICTED_CODES = frozenset({10208})
 #: Statuses that refuse the gateway itself -- its token, account or
 #: permissions -- so no later message goes out until an administrator acts.
 _SETTINGS_STATUSES = frozenset({401, 403, 404})
@@ -117,6 +121,10 @@ def _refusal_failure(status: int, errors: Any) -> DeliveryFailure:
     )
     if codes & _RECIPIENT_CODES:
         return "recipient"
+    if codes & _PLAN_RESTRICTED_CODES:
+        return "transport"
+    # 10001 and 10202 (HTTP 400, an invalid request or message) stay
+    # "transport": one malformed address can cause them as well as the sender.
     if status in _SETTINGS_STATUSES:
         return "settings"
     return "transport"

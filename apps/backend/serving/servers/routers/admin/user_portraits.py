@@ -34,7 +34,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from serving.admin import user_portrait_summaries as summaries, user_portraits as portraits
-from serving.audit import AuditActor  # noqa: TC001 (FastAPI reads the annotation)
+from serving.audit import AuditActor, AuditTarget
 from serving.schemas_admin import (
     UserLabels,
     UserLabelsResponse,
@@ -51,10 +51,11 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_db_logger,
+    get_db_pool,
     get_operational_store,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import require_audited_pool, require_db_pool
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -76,12 +77,6 @@ _PORTRAIT_COLUMNS = (
     "p.topics, p.labels, p.risk, p.concerns, p.model, p.sampled_requests, p.error, "
     "p.generated_at"
 )
-
-
-def _pool(db_logger):
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-    return db_logger.pool
 
 
 def _portrait(row: Any) -> UserPortrait:
@@ -116,10 +111,10 @@ async def _settings(conn) -> UserPortraitSettings:
 @router.get("/user-portraits/settings", response_model=UserPortraitSettings)
 async def get_user_portrait_settings(
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> UserPortraitSettings:
     """Return the scan's settings and the model it would use."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         return await _settings(conn)
 
 
@@ -128,7 +123,7 @@ async def update_user_portrait_settings(
     payload: UserPortraitSettingsUpdate,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
 ) -> UserPortraitSettings:
     """Change the scan's settings; an omitted field is kept."""
@@ -155,7 +150,7 @@ async def update_user_portrait_settings(
         details=payload.model_dump(exclude_none=True),
         actor=actor,
     )
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         return await _settings(conn)
 
 
@@ -163,10 +158,10 @@ async def update_user_portrait_settings(
 async def list_user_portrait_runs(
     limit: int = Query(30, ge=1, le=120),
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> list[UserPortraitRun]:
     """The most recent days' sweeps, newest first."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         rows = await conn.fetch(
             "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
             "triggered_by, error FROM user_portrait_runs ORDER BY day DESC LIMIT $1",
@@ -179,10 +174,10 @@ async def list_user_portrait_runs(
 async def list_user_portraits(
     day: date | None = Query(None, description="UTC day; defaults to the latest scanned day"),
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> UserPortraitDay:
     """Every portrait of one day: riskiest first, then the biggest spenders."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         if day is None:
             day = await conn.fetchval(
                 "SELECT GREATEST((SELECT max(day) FROM user_portraits), "
@@ -213,10 +208,10 @@ async def list_user_portrait_history(
     user_id: str,
     limit: int = Query(14, ge=1, le=90),
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> list[UserPortrait]:
     """One account's portraits, newest day first."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         rows = await conn.fetch(
             f"SELECT {_PORTRAIT_COLUMNS} FROM user_portraits p "
             "JOIN users u ON u.id = p.user_id WHERE p.user_id = $1 "
@@ -235,10 +230,10 @@ MAX_SUMMARY_DAYS = 1000
 async def list_user_portrait_days(
     user_id: str,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> list[UserPortraitDaySummary]:
     """Every day the account has a portrait, newest first, without the texts."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         rows = await conn.fetch(
             "SELECT day, status, risk, topics, "
             "COALESCE((stats->>'requests')::bigint, 0) AS requests, "
@@ -257,10 +252,10 @@ async def list_user_portrait_days(
 async def get_user_portrait_month(
     user_id: str,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> UserPortraitMonth:
     """The account's past 30 UTC days: its numbers, and its summary if one was written."""
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         view = await summaries.month_view(conn, user_id, datetime.now(UTC).date())
     return UserPortraitMonth.model_validate(view)
 
@@ -270,7 +265,8 @@ async def write_user_portrait_month(
     user_id: str,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> UserPortraitMonth:
     """Write the account's month summary now, from the period's daily portraits.
 
@@ -278,7 +274,7 @@ async def write_user_portrait_month(
     portraits (not the account's requests); its answer replaces the earlier
     summary. A failed call keeps the earlier one.
     """
-    pool = _pool(db_logger)
+    pool = require_audited_pool(pool, op_store)
     today = datetime.now(UTC).date()
     async with pool.acquire() as conn:
         try:
@@ -290,9 +286,9 @@ async def write_user_portrait_month(
 
     # Recorded before the call: the portraits go to the model whatever it answers.
     await log_admin_action(
-        db_logger,
+        op_store,
         action="user_portraits_month_summary",
-        target_user_id=user_id,
+        target=AuditTarget.user(user_id),
         details={
             "period_start": request.period_start.isoformat(),
             "period_end": request.period_end.isoformat(),
@@ -318,13 +314,13 @@ MAX_LABEL_USERS = 200
 async def list_user_labels(
     user_ids: list[str] = Query(..., description="Account ids, at most 200"),
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> UserLabelsResponse:
     """The current labels of each account asked for: those of its latest portrait."""
     ids = list(dict.fromkeys(user_ids))
     if len(ids) > MAX_LABEL_USERS:
         raise HTTPException(400, f"At most {MAX_LABEL_USERS} user_ids per request.")
-    async with _pool(db_logger).acquire() as conn:
+    async with require_db_pool(pool).acquire() as conn:
         rows = await conn.fetch(
             "SELECT DISTINCT ON (user_id) user_id, labels, day FROM user_portraits "
             "WHERE user_id = ANY($1::text[]) AND status = 'ok' "
@@ -355,7 +351,8 @@ async def run_user_portraits(
     payload: UserPortraitRunRequest,
     admin_id: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> UserPortraitRunStarted:
     """Sweep one day now. Runs in the background; poll the day for progress.
 
@@ -363,7 +360,7 @@ async def run_user_portraits(
     that day without a portrait, or whose attempts failed, are portrayed;
     ``force`` writes the portrayed ones again too.
     """
-    pool = _pool(db_logger)
+    pool = require_audited_pool(pool, op_store)
     today = datetime.now(UTC).date()
     day = payload.day or today
     if day > today:
@@ -385,7 +382,7 @@ async def run_user_portraits(
         raise HTTPException(409, f"A sweep of {running.isoformat()} is still running.")
 
     await log_admin_action(
-        db_logger,
+        op_store,
         action="user_portraits_run",
         details={"day": day.isoformat(), "force": payload.force},
         actor=actor,

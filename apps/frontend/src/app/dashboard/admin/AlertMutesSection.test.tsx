@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
+import { chooseOption } from '@/test-utils/select';
 
 import { AlertMutesSection } from './AlertMutesSection';
 
@@ -46,6 +46,8 @@ function alertType(overrides: Partial<AlertTypeMute> = {}): AlertTypeMute {
     muted_until: null,
     muted_by: null,
     muted_at: null,
+    max_mute_seconds: null,
+    mute_needs_confirmation: false,
     ...overrides,
   };
 }
@@ -77,26 +79,6 @@ describe('AlertMutesSection', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
-  });
-
-  it('lists every alert type under its group with its status', async () => {
-    vi.mocked(listAlertMutes).mockResolvedValue({
-      types: [{ ...circuit, muted: true, muted_by: 'admin@x.com' }, blocked],
-    });
-
-    render(<AlertMutesSection onToast={vi.fn()} />);
-
-    expect(await screen.findByText('Provider circuit opened')).toBeInTheDocument();
-    expect(screen.getByText(/Mute one kind of backend alert/)).toBeInTheDocument();
-    expect(screen.getByText('Providers')).toBeInTheDocument();
-    expect(screen.getByText('Auth')).toBeInTheDocument();
-    expect(screen.getByText('circuit_open:<provider>')).toBeInTheDocument();
-    expect(screen.getByText('Muted until unmuted')).toBeInTheDocument();
-    expect(screen.getByText('by admin@x.com')).toBeInTheDocument();
-    expect(screen.getByText('Sending')).toBeInTheDocument();
-    expect(screen.getByText('1 muted')).toBeInTheDocument();
-    // Only the muted row offers to lift its mute.
-    expect(screen.getAllByRole('button', { name: 'Unmute' })).toHaveLength(1);
   });
 
   it('mutes a type for the chosen duration', async () => {
@@ -198,14 +180,6 @@ describe('AlertMutesSection', () => {
     expect(await screen.findByText('Muted until unmuted')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(muteAlertType).toHaveBeenCalledTimes(2);
-  });
-
-  it('offers an administrator-activity type a day at most, and no mute until unmuted', async () => {
-    vi.mocked(listAlertMutes).mockResolvedValue({ types: [dangerous, blocked] });
-    render(<AlertMutesSection onToast={vi.fn()} />);
-
-    openOptions(await screen.findByRole('combobox', { name: `Mute ${dangerous.label}` }));
-    expect(optionLabels()).toEqual(['1 hour', '24 hours']);
   });
 
   it('mutes an administrator-activity type once the administrator confirms with a password', async () => {

@@ -1,0 +1,728 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:40+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../user/claude-code-setup.md:1
+msgid "Claude Code Setup"
+msgstr "Claude Code 接入配置"
+
+#: ../user/claude-code-setup.md:3
+msgid ""
+"Claude Code can run on a HybridInference gateway's models with your "
+"gateway API key. You need the gateway's address and a key; see [Calling "
+"the API](api.md)."
+msgstr ""
+"Claude Code 可以用你的网关 API key 在 HybridInference 网关的模型上运行。你需要网关的地址和一个 "
+"key；见[调用 API](api.md)。"
+
+#: ../user/claude-code-setup.md:7
+msgid "Setup"
+msgstr "配置"
+
+#: ../user/claude-code-setup.md:9
+msgid ""
+"Add this to `~/.claude/settings.json` "
+"(`%USERPROFILE%\\.claude\\settings.json` on Windows):"
+msgstr ""
+"把以下内容加入 `~/.claude/settings.json`（Windows 上是 "
+"`%USERPROFILE%\\.claude\\settings.json`）："
+
+#: ../user/claude-code-setup.md:22
+msgid ""
+"Claude Code then calls `/anthropic/v1/messages` and "
+"`/anthropic/v1/messages/count_tokens` (also served at `/v1/messages`). "
+"`model` is optional and sets the starting model; `/model` changes it."
+msgstr ""
+"之后 Claude Code 会请求 `/anthropic/v1/messages` 和 "
+"`/anthropic/v1/messages/count_tokens`（也可以通过 `/v1/messages` 访问）。`model` "
+"是可选的，决定启动时使用的模型；`/model` 可以切换它。"
+
+#: ../user/claude-code-setup.md:31
+msgid ""
+"`/status` shows the active model and gateway. Tool use, file editing and "
+"search need a model that supports tool calls. The settings affect only "
+"this machine."
+msgstr "`/status` 显示当前模型和网关。工具使用、文件编辑和搜索需要支持工具调用的模型。这些设置只影响本机。"
+
+#: ../user/claude-code-setup.md:35
+msgid ""
+"For the variables and timeouts your Claude Code version supports, see "
+"Anthropic's [LLM gateway](https://code.claude.com/docs/en/llm-gateway-"
+"connect), [model configuration](https://code.claude.com/docs/en/model-"
+"config) and [installation](https://code.claude.com/docs/en/installation) "
+"docs."
+msgstr ""
+"你的 Claude Code 版本支持哪些变量和超时设置，见 Anthropic 的 [LLM "
+"网关](https://code.claude.com/docs/en/llm-gateway-"
+"connect)、[模型配置](https://code.claude.com/docs/en/model-"
+"config)和[安装](https://code.claude.com/docs/en/installation)文档。"
+
+#: ../user/claude-code-setup.md:40
+msgid "Model Families and Aliases"
+msgstr "模型家族与别名"
+
+#: ../user/claude-code-setup.md:42
+msgid "The gateway translates the Anthropic model names it knows before lookup:"
+msgstr "网关在查找之前，会先转换它认识的 Anthropic 模型名："
+
+#: ../user/claude-code-setup.md
+msgid "Claude Code sends"
+msgstr "Claude Code 发送"
+
+#: ../user/claude-code-setup.md
+msgid "The gateway looks up"
+msgstr "网关查找"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"`claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-3-5-sonnet-latest`, "
+"`claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620`"
+msgstr ""
+"`claude-sonnet-4-6`, `claude-sonnet-4-5`, `claude-3-5-sonnet-latest`, "
+"`claude-3-5-sonnet-20241022`, `claude-3-5-sonnet-20240620`"
+
+#: ../user/claude-code-setup.md
+msgid "`claude-sonnet-4.6`"
+msgstr "`claude-sonnet-4.6`"
+
+#: ../user/claude-code-setup.md
+msgid "`claude-opus-4-7`, `claude-3-opus-latest`"
+msgstr "`claude-opus-4-7`, `claude-3-opus-latest`"
+
+#: ../user/claude-code-setup.md
+msgid "`claude-opus-4.7`"
+msgstr "`claude-opus-4.7`"
+
+#: ../user/claude-code-setup.md
+msgid "`claude-opus-4-6`, `claude-3-opus-20240229`"
+msgstr "`claude-opus-4-6`, `claude-3-opus-20240229`"
+
+#: ../user/claude-code-setup.md
+msgid "`claude-opus-4.6`"
+msgstr "`claude-opus-4.6`"
+
+#: ../user/claude-code-setup.md:50
+msgid ""
+"Deployments register the right-hand id, as a model id or alias; "
+"registering `claude-sonnet-4-6` itself gives a 404. Other ids are looked "
+"up as sent, after stripping a long-context marker such as `[1m]`, so "
+"never register the bracketed form. `GET /v1/models` shows which of these "
+"your gateway serves."
+msgstr ""
+"部署要注册的是右列的 id，作为模型 id 或别名；直接注册 `claude-sonnet-4-6` 会得到 404。其他 id 在去掉 "
+"`[1m]` 这类长上下文标记后按原样查找，所以不要注册带方括号的形式。`GET /v1/models` 会列出你的网关提供了其中哪些模型。"
+
+#: ../user/claude-code-setup.md:55
+msgid ""
+"To choose the model behind each family, add these to the same `env` "
+"block. Claude Code resolves them and sends the resulting id. Haiku "
+"handles small background calls, so give it a fast model."
+msgstr ""
+"要为每个模型系列指定实际使用的模型，在同一个 `env` 块中加入以下变量。Claude Code 会自己解析它们，再发送解析后的 "
+"id。Haiku 处理小型后台调用，所以请给它一个快的模型。"
+
+#: ../user/claude-code-setup.md:67
+msgid "What the Gateway Refuses"
+msgstr "网关拒绝的请求"
+
+#: ../user/claude-code-setup.md:69
+msgid ""
+"The gateway bills input, output, cache-read and cache-write tokens at the"
+" model's configured prices. Anthropic's API bills some options beyond or "
+"above those, and the gateway can't charge for them correctly, so it "
+"refuses them."
+msgstr ""
+"网关按模型配置的价格，对输入、输出、缓存读取和缓存写入 token 计费。Anthropic 的 API "
+"对某些选项会在这些之外或以更高价格计费，网关无法正确收费，所以会拒绝它们。"
+
+#: ../user/claude-code-setup.md:73
+msgid ""
+"This applies to routes of kind `anthropic`, which forward Claude Code's "
+"request as sent, body and `anthropic-beta` header included, to Anthropic "
+"or to the Anthropic-compatible API at the route's `base_url`. Whatever "
+"the provider, the gateway rejects these with `400 invalid_request_error` "
+"before sending anything, naming what it refused:"
+msgstr ""
+"这适用于 kind 为 `anthropic` 的路由，它们把 Claude Code 的请求按原样（包括请求体和 `anthropic-"
+"beta` 请求头）转发给 Anthropic，或路由的 `base_url` 所指的 Anthropic 兼容 API。无论 provider "
+"是哪个，网关都会在发送任何内容之前以 `400 invalid_request_error` 拒绝以下内容，并写明被拒绝的是什么："
+
+#: ../user/claude-code-setup.md:79
+msgid ""
+"Anthropic's server tools (web search, web fetch, code execution, MCP "
+"connectors and other tools Anthropic runs and bills per use). Claude "
+"Code's own tools are unaffected."
+msgstr ""
+"Anthropic 的服务端工具（网页搜索、网页抓取、代码执行、MCP 连接器，以及其他由 Anthropic "
+"运行并按次计费的工具）。Claude Code 自己的工具不受影响。"
+
+#: ../user/claude-code-setup.md:82
+msgid ""
+"Fast mode (`/fast`): a `speed` other than `standard`, or a `fast-mode-` "
+"beta."
+msgstr "快速模式（`/fast`）：`speed` 不是 `standard`，或带有 `fast-mode-` beta。"
+
+#: ../user/claude-code-setup.md:84
+msgid ""
+"The 1M-context beta (`context-1m-`), sent for models chosen with the "
+"`[1m]` suffix; drop the suffix. Claude Code 2.1.341 also sends it on auto"
+" mode's classifier requests when `ANTHROPIC_DEFAULT_SONNET_MODEL` is "
+"`claude-sonnet-4.6`; see [Auto Mode](#auto-mode)."
+msgstr ""
+"1M 上下文 beta（`context-1m-`），选择带 `[1m]` 后缀的模型时会发送；请去掉后缀。当 "
+"`ANTHROPIC_DEFAULT_SONNET_MODEL` 为 `claude-sonnet-4.6` 时，Claude Code "
+"2.1.341 在自动模式的分类器请求中也会发送它；见[自动模式](#auto-mode)。"
+
+#: ../user/claude-code-setup.md:88
+msgid ""
+"A one-hour prompt cache: any `cache_control` `ttl` other than `5m`. A "
+"cache marker must be an object of `type` `ephemeral` whose only other "
+"keys are `ttl` and `scope` (set to `global`)."
+msgstr ""
+"一小时的提示词缓存：任何不是 `5m` 的 `cache_control` `ttl`。缓存标记必须是 `type` 为 `ephemeral` "
+"的对象，其他键只能是 `ttl` 和 `scope`（取值为 `global`）。"
+
+#: ../user/claude-code-setup.md:91
+msgid ""
+"Server-side compaction (a `compact_*` context edit, the `compaction` "
+"field or a `compact-` beta) and server-side fallbacks (`fallbacks` or a "
+"`server-side-fallback-` beta), which make extra model calls."
+msgstr ""
+"服务端压缩（`compact_*` 上下文编辑、`compaction` 字段或 `compact-` "
+"beta）和服务端回退（`fallbacks` 或 `server-side-fallback-` beta），它们会额外调用模型。"
+
+#: ../user/claude-code-setup.md:94
+msgid "An `inference_geo` other than `global` (US-only inference)."
+msgstr "不是 `global` 的 `inference_geo`（仅限美国的推理）。"
+
+#: ../user/claude-code-setup.md:95
+msgid "A `service_tier` other than `auto` or `standard_only`."
+msgstr "`service_tier` 不是 `auto` 或 `standard_only`。"
+
+#: ../user/claude-code-setup.md:96
+msgid ""
+"A `safeguards` entry whose `type` isn't `dangerous_tool_use` or that has "
+"keys other than `type` and `classifier_context`. Auto mode's tool-call "
+"review passes; see [Auto Mode](#auto-mode)."
+msgstr ""
+"`safeguards` 中 `type` 不是 `dangerous_tool_use`、或包含 `type` 和 "
+"`classifier_context` 之外的键的条目。自动模式对工具调用的审查可以通过；见[自动模式](#auto-mode)。"
+
+#: ../user/claude-code-setup.md:99
+msgid ""
+"Any top-level field, context edit, tool type or beta the gateway hasn't "
+"reviewed."
+msgstr "网关尚未审核过的任何顶层字段、上下文编辑、工具类型或 beta。"
+
+#: ../user/claude-code-setup.md:101
+msgid ""
+"Requests it can't check: non-array `tools`, a tool or cache marker that "
+"isn't an object, `safeguards` that isn't an array of objects, or "
+"`context_management` and its `edits` in a shape Anthropic's API doesn't "
+"take."
+msgstr ""
+"网关无法检查的请求：`tools` 不是数组，某个工具或缓存标记不是对象，`safeguards` 不是由对象组成的数组，或者 "
+"`context_management` 及其 `edits` 的形式不是 Anthropic API 接受的形式。"
+
+#: ../user/claude-code-setup.md:106
+msgid ""
+"The gateway checks names, not every setting inside a forwarded field: "
+"`thinking` and `output_config` settings pass as sent. It doesn't refuse "
+"long prompts, but a route has one price per token kind, so a model whose "
+"provider charges more for long prompts needs those prices; see [Model "
+"fields](../operator/adding-models.md#model-fields)."
+msgstr ""
+"网关检查的是名称，而不是所转发字段内的每个设置：`thinking` 和 `output_config` "
+"中的设置按原样通过。它不会拒绝长提示词，但路由对每类 token 只有一个价格，所以如果模型的 provider "
+"对长提示词收费更高，就需要配置那些价格；见[模型字段](../operator/adding-models.md#model-fields)。"
+
+#: ../user/claude-code-setup.md:112
+msgid ""
+"A beta passes only as a whole name: a reviewed feature plus its date, or "
+"a later date. Unreviewed features are refused even if their names start "
+"like a reviewed one."
+msgstr "beta 只有作为完整名称才能通过：一个已审核的功能加上它的日期，或更晚的日期。未审核的功能会被拒绝，即使名称开头与已审核的功能相同。"
+
+#: ../user/claude-code-setup.md:116
+msgid "What has been tested"
+msgstr "测试覆盖了什么"
+
+#: ../user/claude-code-setup.md:118
+msgid ""
+"The gateway forwards every request below, recorded from Claude Code and "
+"stored with its command in `tests/fixtures/claude_code_requests/`:"
+msgstr ""
+"网关会转发以下所有请求，它们录制自 Claude Code，连同录制命令保存在 "
+"`tests/fixtures/claude_code_requests/` 中："
+
+#: ../user/claude-code-setup.md
+msgid "Claude Code"
+msgstr "Claude Code"
+
+#: ../user/claude-code-setup.md
+msgid "Run as"
+msgstr "运行方式"
+
+#: ../user/claude-code-setup.md
+msgid "Recorded"
+msgstr "录制内容"
+
+#: ../user/claude-code-setup.md
+msgid "2.1.42"
+msgstr "2.1.42"
+
+#: ../user/claude-code-setup.md
+msgid "`claude -p`"
+msgstr "`claude -p`"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"The `anthropic-beta` header for 12 models, and the request that returns a"
+" tool's result with `claude-opus-4-6`"
+msgstr "12 个模型的 `anthropic-beta` 请求头，以及使用 `claude-opus-4-6` 时返回工具结果的那个请求"
+
+#: ../user/claude-code-setup.md
+msgid "2.1.341"
+msgstr "2.1.341"
+
+#: ../user/claude-code-setup.md
+msgid "`claude -p`, in the default permission mode"
+msgstr "`claude -p`，使用默认权限模式"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"The `anthropic-beta` header for 14 models, and the request that returns a"
+" tool's result with `claude-opus-5-5` and with `claude-opus-4-7`"
+msgstr ""
+"14 个模型的 `anthropic-beta` 请求头，以及分别使用 `claude-opus-5-5` 和 `claude-opus-4-7`"
+" 时返回工具结果的那个请求"
+
+#: ../user/claude-code-setup.md
+msgid "`claude -p --permission-mode auto`"
+msgstr "`claude -p --permission-mode auto`"
+
+#: ../user/claude-code-setup.md
+msgid "The `anthropic-beta` header for 13 models"
+msgstr "13 个模型的 `anthropic-beta` 请求头"
+
+#: ../user/claude-code-setup.md
+msgid "`claude -p --permission-mode auto`, with a tool call"
+msgstr "`claude -p --permission-mode auto`，带一次工具调用"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Every request, with `claude-opus-5-5`, with `claude-opus-4.7` and with "
+"`claude-sonnet-4.6`"
+msgstr "分别使用 `claude-opus-5-5`、`claude-opus-4.7` 和 `claude-sonnet-4.6` 时的每个请求"
+
+#: ../user/claude-code-setup.md
+msgid "`claude`, interactively, in auto mode"
+msgstr "`claude`，交互式运行，处于自动模式"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Every request of two conversations, with `/clear` between them, with "
+"`claude-opus-5-5` and with `claude-opus-4.7`"
+msgstr "分别使用 `claude-opus-5-5` 和 `claude-opus-4.7` 时，两段对话（中间执行了 `/clear`）的每个请求"
+
+#: ../user/claude-code-setup.md:129
+msgid ""
+"They include the current Claude models, the `opus`, `sonnet` and `haiku` "
+"aliases, gateway ids such as `claude-opus-4.7`, betas such as `claude-"
+"code-20250219`, `adaptive-thinking-2026-01-28`, `thinking-token-"
+"count-2026-05-13`, `context-management-2025-06-27`, `effort-2025-11-24`, "
+"`afk-mode-2026-01-31` and `dangerous-tool-use-2026-09-03`, five-minute "
+"cache markers, and context edits that clear only old tool results and "
+"thinking."
+msgstr ""
+"其中包括当前的各 Claude 模型，`opus`、`sonnet` 和 `haiku` 别名，`claude-opus-4.7` 等网关 id"
+"，`claude-code-20250219`、`adaptive-thinking-2026-01-28`、`thinking-token-"
+"count-2026-05-13`、`context-management-2025-06-27`、`effort-2025-11-24"
+"`、`afk-mode-2026-01-31` 和 `dangerous-tool-use-2026-09-03` 等 "
+"beta，五分钟的缓存标记，以及只清除旧工具结果和思考内容的上下文编辑。"
+
+#: ../user/claude-code-setup.md:137
+msgid "When Claude Code sends a new beta"
+msgstr "当 Claude Code 发送新的 beta 时"
+
+#: ../user/claude-code-setup.md:139
+msgid ""
+"A newer Claude Code may send a beta the gateway hasn't reviewed. The "
+"error then starts as Anthropic's does for an unknown beta: ``Unexpected "
+"value(s) `<beta>` for the `anthropic-beta` header``."
+msgstr ""
+"更新版本的 Claude Code 可能会发送网关尚未审核的 beta。此时错误信息的开头与 Anthropic 对未知 beta "
+"的错误相同：``Unexpected value(s) `<beta>` for the `anthropic-beta` header``。"
+
+#: ../user/claude-code-setup.md:143
+msgid ""
+"**Claude Code 2.1.341** retries conversation requests without the beta "
+"and carries on without the feature."
+msgstr "**Claude Code 2.1.341** 会去掉该 beta 重试对话请求，并在没有该功能的情况下继续工作。"
+
+#: ../user/claude-code-setup.md:145
+msgid ""
+"**Its auto mode classifier requests** don't recover. If they also send "
+"the beta (one set in `ANTHROPIC_BETAS`, or one sent on every request), "
+"auto mode can't check actions until it's removed or reviewed. With `-p` "
+"the action doesn't run and Claude Code exits with "
+"`[auto_mode_unchecked]`; in a terminal the action is denied."
+msgstr ""
+"**它的自动模式分类器请求**无法恢复。如果这些请求也发送该 beta（`ANTHROPIC_BETAS` 中设置的，或每个请求都会发送的 "
+"beta），那么在它被移除或审核之前，自动模式都无法检查操作。使用 `-p` 时操作不会执行，Claude Code 以 "
+"`[auto_mode_unchecked]` 退出；在终端中该操作会被拒绝。"
+
+#: ../user/claude-code-setup.md:150
+msgid "**Claude Code 2.1.42** stops with the error."
+msgstr "**Claude Code 2.1.42** 会报错并停止。"
+
+#: ../user/claude-code-setup.md:152
+msgid ""
+"Report a beta Claude Code sends by default to your gateway's operator for"
+" review. If one of your settings turns it on, turn that off."
+msgstr "如果是 Claude Code 默认发送的 beta，请报告给网关的运营方以便审核。如果是你的某项设置开启了它，请关闭该设置。"
+
+#: ../user/claude-code-setup.md:155
+msgid "Auto Mode"
+msgstr "自动模式"
+
+#: ../user/claude-code-setup.md:157
+msgid ""
+"Claude Code 2.1.341 starts `claude` in a terminal in auto mode, its "
+"default permission mode; `claude -p` needs `--permission-mode auto`. Auto"
+" mode checks each action before running it. In other modes, skip this "
+"section."
+msgstr ""
+"在终端中运行 `claude` 时，Claude Code 2.1.341 以自动模式（它的默认权限模式）启动；`claude -p` 需要加上 "
+"`--permission-mode auto`。自动模式会在执行每个操作之前先检查它。使用其他模式时请跳过本节。"
+
+#: ../user/claude-code-setup.md:161
+msgid "How auto mode checks actions"
+msgstr "自动模式如何检查操作"
+
+#: ../user/claude-code-setup.md:163
+msgid ""
+"Claude Code asks Anthropic's API to review actions inside its own "
+"requests, using the `safeguards` field and the `dangerous-tool-"
+"use-2026-09-03` beta. Claude Code's documentation says the review is free"
+" where Anthropic has rolled it out, with verdicts in the response's "
+"`safeguard_results`. On `anthropic` routes the gateway forwards both and "
+"returns the verdicts and tool-use IDs as received. It also forwards the "
+"`afk-mode-2026-01-31` beta that marks auto mode's conversation requests, "
+"since Anthropic charges for neither beta."
+msgstr ""
+"Claude Code 在它自己的请求中，通过 `safeguards` 字段和 `dangerous-tool-use-2026-09-03` "
+"beta，要求 Anthropic 的 API 审查操作。根据 Claude Code 的文档，在 Anthropic "
+"已推出这项审查的地方它是免费的，审查结论在响应的 `safeguard_results` 中。在 `anthropic` "
+"路由上，网关会转发这两者，并按收到的原样返回审查结论和工具调用 ID。它也会转发标记自动模式对话请求的 `afk-mode-2026-01-31`"
+" beta，因为 Anthropic 对这两个 beta 都不收费。"
+
+#: ../user/claude-code-setup.md:171
+msgid "When no verdicts come back"
+msgstr "没有返回审查结论时"
+
+#: ../user/claude-code-setup.md:173
+msgid ""
+"Providers that don't run the review return no verdicts: Anthropic-"
+"compatible APIs that aren't Anthropic's, Anthropic's API for keys the "
+"review hasn't reached, and every non-`anthropic` route, which the gateway"
+" translates to OpenAI's format. Claude Code then does one of two things:"
+msgstr ""
+"不运行这项审查的 provider 不会返回审查结论：并非 Anthropic 自己的 Anthropic 兼容 API、审查尚未覆盖到的 key"
+" 所用的 Anthropic API，以及所有非 `anthropic` 路由（网关会把它们转换为 OpenAI 的格式）。此时 Claude "
+"Code 会按以下两种方式之一处理："
+
+#: ../user/claude-code-setup.md:178
+msgid ""
+"By default it checks each action with its own classifier requests: "
+"ordinary Messages requests that the gateway forwards and bills. Claude "
+"Code shows a notice that they're billed, because the session goes through"
+" a gateway. In a terminal the notice holds the first checked action until"
+" you press Enter, once per run; with `-p` it goes to stderr. Claude Code "
+"stops asking for the review until it exits, even after `/clear`."
+msgstr ""
+"默认情况下，它用自己的分类器请求检查每个操作：这些是普通的 Messages 请求，网关会转发并计费。由于会话经过网关，Claude Code "
+"会显示一条提示，说明这些请求要计费。在终端中，这条提示会让第一个被检查的操作等到你按下 Enter，每次运行一次；使用 `-p` 时它输出到 "
+"stderr。此后直到退出，Claude Code 都不再请求审查，执行 `/clear` 之后也是如此。"
+
+#: ../user/claude-code-setup.md:184
+msgid ""
+"If a variable such as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, "
+"`DISABLE_TELEMETRY`, `DO_NOT_TRACK` or "
+"`CLAUDE_CODE_DISABLE_FEATURE_FLAGS` turns off feature-flag fetching, "
+"there are no classifier requests to fall back on. It keeps asking for the"
+" review, and in a terminal asks you to approve each action with `Auto "
+"mode can't check actions in this session`. With `-p` the action doesn't "
+"run and Claude Code exits with status 1."
+msgstr ""
+"如果 "
+"`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`、`DISABLE_TELEMETRY`、`DO_NOT_TRACK`"
+" 或 `CLAUDE_CODE_DISABLE_FEATURE_FLAGS` 等变量关闭了 feature flag "
+"拉取，就没有分类器请求可以退回使用。它会一直请求审查，在终端中以 `Auto mode can't check actions in this "
+"session` 请你批准每个操作。使用 `-p` 时操作不会执行，Claude Code 以状态码 1 退出。"
+
+#: ../user/claude-code-setup.md:191
+msgid ""
+"To use classifier requests from the start, and to keep auto mode working "
+"without verdicts when feature-flag fetching is off, add one of these to "
+"the `env` block:"
+msgstr "要从一开始就使用分类器请求，并在关闭 feature flag 拉取时让自动模式在没有审查结论的情况下继续工作，请在 `env` 块中加入以下之一："
+
+#: ../user/claude-code-setup.md:195
+msgid "`\"CLAUDE_CODE_AUTO_MODE_SERVER\": \"0\"`."
+msgstr "`\"CLAUDE_CODE_AUTO_MODE_SERVER\": \"0\"`。"
+
+#: ../user/claude-code-setup.md:196
+msgid ""
+"`\"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS\": \"1\"`, which also sends "
+"fewer betas."
+msgstr "`\"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS\": \"1\"`，它还会少发送一些 beta。"
+
+#: ../user/claude-code-setup.md:199
+msgid "Which model the classifier uses"
+msgstr "分类器使用哪个模型"
+
+#: ../user/claude-code-setup.md:201
+msgid ""
+"Classifier requests ask for `claude-sonnet-5`, or for `claude-sonnet-4.6`"
+" in a session on that model; `ANTHROPIC_DEFAULT_SONNET_MODEL` changes "
+"this. The gateway must serve that model to your key. If the first "
+"classifier request fails, Claude Code sends that check and all later ones"
+" to the session's own model. That happens when the gateway doesn't serve "
+"the model (404), or when `ANTHROPIC_DEFAULT_SONNET_MODEL` is `claude-"
+"sonnet-4.6`, whose classifier requests carry the refused 1M-context beta."
+msgstr ""
+"分类器请求的模型是 `claude-sonnet-5`；在使用 `claude-sonnet-4.6` "
+"的会话中则是该模型。`ANTHROPIC_DEFAULT_SONNET_MODEL` 可以改变它。网关必须让你的 key "
+"能使用该模型。如果第一个分类器请求失败，Claude Code 会把这次检查以及之后的所有检查发给会话本身的模型。网关不提供该模型（404）时，或"
+" `ANTHROPIC_DEFAULT_SONNET_MODEL` 为 `claude-sonnet-4.6`（其分类器请求带有被拒绝的 1M "
+"上下文 beta）时，就会这样。"
+
+#: ../user/claude-code-setup.md:209
+msgid ""
+"`CLAUDE_CODE_AUTO_MODE_MODEL` sets the classifier model directly, with no"
+" fallback. If the gateway doesn't serve it to your key, every classifier "
+"request gets a 404, and with `-p` the action doesn't run and Claude Code "
+"exits with status 1."
+msgstr ""
+"`CLAUDE_CODE_AUTO_MODE_MODEL` 直接设置分类器的模型，不会回退。如果网关不让你的 key "
+"使用它，每个分类器请求都会得到 404，使用 `-p` 时操作不会执行，Claude Code 以状态码 1 退出。"
+
+#: ../user/claude-code-setup.md:214
+msgid ""
+"Claude Code's notice says classifier requests end by January 15, 2027. "
+"After that, a session without verdicts asks you to approve each checked "
+"action, or with `-p` doesn't run it. Before then, move to a route whose "
+"provider runs the review, or to another permission mode."
+msgstr ""
+"Claude Code 的提示说明，分类器请求最迟于 2027 年 1 月 15 "
+"日停止。在那之后，收不到审查结论的会话会请你批准每个需要检查的操作，使用 `-p` 时则不执行。在那之前，请改用其 provider "
+"运行这项审查的路由，或改用其他权限模式。"
+
+#: ../user/claude-code-setup.md:219
+msgid ""
+"These cases were recorded with Claude Code 2.1.341 on `claude-opus-5-5` "
+"unless stated; the requests are in "
+"`tests/fixtures/claude_code_requests/sessions/`."
+msgstr ""
+"除非另有说明，这些情况都是用 Claude Code 2.1.341 在 `claude-opus-5-5` 上录制的；请求在 "
+"`tests/fixtures/claude_code_requests/sessions/` 中。"
+
+#: ../user/claude-code-setup.md:223
+msgid "Troubleshooting"
+msgstr "故障排查"
+
+#: ../user/claude-code-setup.md
+msgid "Error"
+msgstr "报错"
+
+#: ../user/claude-code-setup.md
+msgid "Cause"
+msgstr "原因"
+
+#: ../user/claude-code-setup.md
+msgid "Fix"
+msgstr "处理"
+
+#: ../user/claude-code-setup.md
+msgid "`Auto mode can't check actions in this session`"
+msgstr "`Auto mode can't check actions in this session`"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Auto mode got no verdicts for its review of tool calls, and with feature-"
+"flag fetching turned off Claude Code has no classifier requests to fall "
+"back to"
+msgstr "自动模式没有收到工具调用审查的结论，而在关闭了 feature flag 拉取时，Claude Code 没有分类器请求可以退回使用"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Set `CLAUDE_CODE_AUTO_MODE_SERVER` to `0` or "
+"`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` to `1`; see [Auto Mode](#auto-"
+"mode)"
+msgstr ""
+"把 `CLAUDE_CODE_AUTO_MODE_SERVER` 设为 `0`，或把 "
+"`CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` 设为 `1`；见[自动模式](#auto-mode)"
+
+#: ../user/claude-code-setup.md
+msgid "400 ``Unexpected value(s) `...` for the `anthropic-beta` header``"
+msgstr "400 ``Unexpected value(s) `...` for the `anthropic-beta` header``"
+
+#: ../user/claude-code-setup.md
+msgid "Claude Code sent a beta the gateway refuses or has not reviewed"
+msgstr "Claude Code 发送了网关拒绝或尚未审核的 beta"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Claude Code 2.1.341 goes on without it in the conversation's requests. "
+"Otherwise turn off the setting that sends it, or report the beta to your "
+"gateway's operator"
+msgstr "Claude Code 2.1.341 在对话的请求中会在没有它的情况下继续。否则请关闭发送它的设置，或把这个 beta 告知网关的运营方"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"`Auto mode could not check some actions Claude tried` "
+"(`[auto_mode_unchecked]`)"
+msgstr ""
+"`Auto mode could not check some actions Claude "
+"tried`（`[auto_mode_unchecked]`）"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Auto mode's classifier requests were refused, for example over a beta in "
+"`ANTHROPIC_BETAS` the gateway has not reviewed"
+msgstr "自动模式的分类器请求被拒绝，例如因为 `ANTHROPIC_BETAS` 中有网关尚未审核的 beta"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Remove the beta from `ANTHROPIC_BETAS`, or report it to your gateway's "
+"operator; see [What the Gateway Refuses](#what-the-gateway-refuses)"
+msgstr ""
+"从 `ANTHROPIC_BETAS` 中移除该 beta，或把它告知网关的运营方；见[网关拒绝的请求](#what-the-gateway-"
+"refuses)"
+
+#: ../user/claude-code-setup.md
+msgid "400 `... is not available through this gateway`"
+msgstr "400 `... is not available through this gateway`"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"The request asks for work the gateway cannot bill, on a route of kind "
+"`anthropic`"
+msgstr "在 kind 为 `anthropic` 的路由上，请求要求了网关无法计费的工作"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Turn off the option the message names; see [What the Gateway Refuses"
+"](#what-the-gateway-refuses)"
+msgstr "关闭错误信息中写明的选项；见[网关拒绝的请求](#what-the-gateway-refuses)"
+
+#: ../user/claude-code-setup.md
+msgid "400 `` `...` must be an object `` or `` `...` must be an array ``"
+msgstr "400 `` `...` must be an object `` 或 `` `...` must be an array ``"
+
+#: ../user/claude-code-setup.md
+msgid "A part of the request the gateway checks has the wrong JSON type"
+msgstr "请求中网关要检查的某个部分的 JSON 类型不对"
+
+#: ../user/claude-code-setup.md
+msgid "Send it in the shape Anthropic's API takes"
+msgstr "按 Anthropic API 接受的形式发送"
+
+#: ../user/claude-code-setup.md
+msgid "401 Authentication error"
+msgstr "401 认证错误"
+
+#: ../user/claude-code-setup.md
+msgid "Bad API key"
+msgstr "API key 不对"
+
+#: ../user/claude-code-setup.md
+msgid "Check `ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`"
+msgstr "检查 `~/.claude/settings.json` 里的 `ANTHROPIC_AUTH_TOKEN`"
+
+#: ../user/claude-code-setup.md
+msgid "404 Model not found"
+msgstr "404 找不到模型"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"The gateway has no route for the final model ID, or your key's role "
+"cannot see it"
+msgstr "网关没有为最终的模型 ID 配置路由，或者你的 key 所属角色看不到该模型"
+
+#: ../user/claude-code-setup.md
+msgid ""
+"Query `GET /v1/models` (it lists what your key can reach), then update "
+"`model` or the matching `ANTHROPIC_DEFAULT_*_MODEL`"
+msgstr ""
+"查 `GET /v1/models`（它会列出你的 key 能访问的模型），再更新 `model` 或对应的 "
+"`ANTHROPIC_DEFAULT_*_MODEL`"
+
+#: ../user/claude-code-setup.md
+msgid "429 Rate limited"
+msgstr "429 被限流"
+
+#: ../user/claude-code-setup.md
+msgid "Too many requests"
+msgstr "请求过多"
+
+#: ../user/claude-code-setup.md
+msgid "Wait and retry"
+msgstr "等一会儿再重试"
+
+#: ../user/claude-code-setup.md
+msgid "503 No provider available"
+msgstr "503 没有可用的 provider"
+
+#: ../user/claude-code-setup.md
+msgid "The model resolved, but none of its routes can serve right now"
+msgstr "模型已解析，但它的所有路由目前都无法提供服务"
+
+#: ../user/claude-code-setup.md
+msgid "Retry, or choose another model"
+msgstr "重试，或换一个模型"
+
+#: ../user/claude-code-setup.md
+msgid "504/timeout"
+msgstr "504/超时"
+
+#: ../user/claude-code-setup.md
+msgid "A gateway or upstream deadline passed"
+msgstr "网关或上游的请求超过了时限"
+
+#: ../user/claude-code-setup.md
+msgid "Check gateway health before raising timeouts"
+msgstr "先检查网关健康状况，再考虑调大超时"
+
+#: ../user/claude-code-setup.md:238
+msgid "Uninstall"
+msgstr "卸载"
+
+#: ../user/claude-code-setup.md:240
+msgid ""
+"Remove `model`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and any "
+"`ANTHROPIC_DEFAULT_*_MODEL` keys from `~/.claude/settings.json` to go "
+"back to Anthropic."
+msgstr ""
+"要切回 Anthropic，请从 `~/.claude/settings.json` 中删除 "
+"`model`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 以及所有 "
+"`ANTHROPIC_DEFAULT_*_MODEL` 键。"

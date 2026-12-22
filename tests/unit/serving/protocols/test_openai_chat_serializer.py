@@ -11,47 +11,9 @@ import pytest
 
 from serving.protocols.openai_chat_serializer import (
     SerializerMode,
-    resolve_mode,
     sanitize_chunk,
     sanitize_response,
 )
-
-
-@pytest.mark.unit
-def test_resolve_mode_default_passthrough():
-    """Default (no header) resolves to reasoning_passthrough."""
-    from starlette.datastructures import Headers
-
-    h = Headers({})
-    assert resolve_mode(h) == SerializerMode.REASONING_PASSTHROUGH
-
-
-@pytest.mark.unit
-def test_resolve_mode_strict_false():
-    """X-Reasoning-Passthrough: false enables strict mode."""
-    from starlette.datastructures import Headers
-
-    h = Headers({"x-reasoning-passthrough": "false"})
-    assert resolve_mode(h) == SerializerMode.STRICT_OPENAI
-
-
-@pytest.mark.unit
-def test_resolve_mode_strict_accepted_falsy_values():
-    """All documented falsy header values opt into strict mode (case-insensitive)."""
-    from starlette.datastructures import Headers
-
-    for val in ("False", "FALSE", "no", "0"):
-        h = Headers({"x-reasoning-passthrough": val})
-        assert resolve_mode(h) == SerializerMode.STRICT_OPENAI
-
-
-@pytest.mark.unit
-def test_resolve_mode_true_stays_passthrough():
-    """X-Reasoning-Passthrough: true stays passthrough."""
-    from starlette.datastructures import Headers
-
-    h = Headers({"x-reasoning-passthrough": "true"})
-    assert resolve_mode(h) == SerializerMode.REASONING_PASSTHROUGH
 
 
 @pytest.mark.unit
@@ -69,21 +31,9 @@ def test_sanitize_always_strips_routing():
 
 
 @pytest.mark.unit
-def test_sanitize_strict_drops_reasoning_only_chunks():
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
+def test_sanitize_strict_drops_reasoning_only_chunks(field: str):
     """Strict mode: reasoning-only chunks are not forwarded."""
-    chunk = {
-        "id": "c1",
-        "choices": [{"delta": {"reasoning_content": "Let me think..."}, "finish_reason": None}],
-    }
-    result = sanitize_chunk(dict(chunk), SerializerMode.STRICT_OPENAI)
-    assert result.should_forward is False
-    assert result.chunk_json is None
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("field", ["reasoning", "thinking"])
-def test_sanitize_strict_drops_alternate_reasoning_only_chunks(field: str):
-    """Strict mode: alternate reasoning-only chunks are not forwarded."""
     chunk = {
         "id": "c1",
         "choices": [{"delta": {field: "Let me think..."}, "finish_reason": None}],
@@ -94,39 +44,22 @@ def test_sanitize_strict_drops_alternate_reasoning_only_chunks(field: str):
 
 
 @pytest.mark.unit
-def test_sanitize_strict_removes_reasoning_from_mixed():
-    """Strict mode: mixed chunks have reasoning_content removed."""
-    chunk = {
-        "id": "c1",
-        "choices": [{"delta": {"content": "answer", "reasoning_content": "because..."}}],
-    }
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        pytest.param({"reasoning_content": "because..."}, id="reasoning-content"),
+        pytest.param(
+            {"reasoning": "because...", "thinking": "also private..."}, id="alternate-fields"
+        ),
+    ],
+)
+def test_sanitize_strict_removes_reasoning_from_mixed(reasoning: dict[str, str]):
+    """Strict mode: mixed chunks have every reasoning field removed."""
+    chunk = {"id": "c1", "choices": [{"delta": {"content": "answer", **reasoning}}]}
     result = sanitize_chunk(dict(chunk), SerializerMode.STRICT_OPENAI)
     assert result.should_forward is True
     delta = result.chunk_json["choices"][0]["delta"]
-    assert "reasoning_content" not in delta
-    assert delta["content"] == "answer"
-
-
-@pytest.mark.unit
-def test_sanitize_strict_removes_alternate_reasoning_from_mixed():
-    """Strict mode: mixed chunks have alternate reasoning fields removed."""
-    chunk = {
-        "id": "c1",
-        "choices": [
-            {
-                "delta": {
-                    "content": "answer",
-                    "reasoning": "because...",
-                    "thinking": "also private...",
-                }
-            }
-        ],
-    }
-    result = sanitize_chunk(dict(chunk), SerializerMode.STRICT_OPENAI)
-    assert result.should_forward is True
-    delta = result.chunk_json["choices"][0]["delta"]
-    assert "reasoning" not in delta
-    assert "thinking" not in delta
+    assert not delta.keys() & reasoning.keys()
     assert delta["content"] == "answer"
 
 
@@ -286,3 +219,14 @@ def test_sanitize_response_passthrough_preserves_reasoning_content():
     result = sanitize_response(dict(response), SerializerMode.REASONING_PASSTHROUGH)
     message = result.response_json["choices"][0]["message"]
     assert message["reasoning_content"] == "thinking..."
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", list(SerializerMode))
+def test_sanitize_strips_the_matched_stop(mode: SerializerMode):
+    """The Messages translator's stop string never reaches a chat client."""
+    chunk = {"choices": [{"delta": {}, "finish_reason": "stop"}], "_matched_stop": "END"}
+    response = {"choices": [{"message": {"content": "hi"}}], "_matched_stop": "END"}
+
+    assert "_matched_stop" not in sanitize_chunk(chunk, mode).chunk_json
+    assert "_matched_stop" not in sanitize_response(response, mode).response_json

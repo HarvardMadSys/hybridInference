@@ -41,6 +41,16 @@ class BaseProcessor(ABC):
         """Flush any buffered content at the end of the stream."""
         return []
 
+    def take_withheld(self) -> str:
+        """Return the generated text dropped since the last call, and forget it.
+
+        Text the upstream generated and bills as output that this processor
+        removed from the stream instead of passing it on, transformed or not;
+        ``""`` for a processor that drops none. The adapter counts it with the
+        text it relays (``dispatch_watch.report_withheld_output``).
+        """
+        return ""
+
     @abstractmethod
     def process_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Process a non-streaming response."""
@@ -598,12 +608,24 @@ class ThinkBlockProcessor(BaseProcessor):
     they replace, ``<think>[\s\S]*?</think>``, searched the rest of the text
     from every unclosed ``<think>``: a reply of many cost time quadratic in its
     length, about 15 s for 136 KiB.
+
+    The text inside a block is what the model reasoned, billed as output
+    upstream; :meth:`take_withheld` hands it to the adapter as it is dropped,
+    including an unclosed block's that :meth:`flush` discards.
     """
 
     def __init__(self) -> None:
         self.buffer = ""
         self.in_think = False
         self.model_id = "unknown"
+        # Block text dropped since take_withheld last ran.
+        self._withheld: list[str] = []
+
+    def take_withheld(self) -> str:
+        """Return the ``<think>`` block text dropped since the last call, and forget it."""
+        withheld = "".join(self._withheld)
+        self._withheld.clear()
+        return withheld
 
     def process_stream_chunk(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
         """Strip <think> blocks from streaming chunks, pass through tool_calls."""
@@ -649,11 +671,14 @@ class ThinkBlockProcessor(BaseProcessor):
                 end_idx = buffer.find("</think>", pos)
                 if end_idx != -1:
                     # Discard everything up to and including </think>
+                    self._withheld.append(buffer[pos:end_idx])
                     pos = end_idx + 8
                     self.in_think = False
                 else:
                     # Keep tail for partial </think> detection
-                    pos = max(pos, len(buffer) - 8)
+                    kept = max(pos, len(buffer) - 8)
+                    self._withheld.append(buffer[pos:kept])
+                    pos = kept
                     break
             else:
                 start_idx = buffer.find("<think>", pos)
@@ -691,6 +716,8 @@ class ThinkBlockProcessor(BaseProcessor):
     def flush(self) -> list[dict[str, Any]]:
         """Flush remaining buffer, discarding any incomplete think blocks."""
         if not self.buffer or self.in_think:
+            if self.in_think:
+                self._withheld.append(self.buffer)
             self.buffer = ""
             self.in_think = False
             return []

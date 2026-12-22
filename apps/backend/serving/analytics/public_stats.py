@@ -344,9 +344,14 @@ def week_start(day: date) -> date:
 
 
 def weeks_between(start: datetime, end: datetime) -> list[date]:
-    """Return the Monday of every week that overlaps ``[start, end)``."""
+    """Return the Monday of every week that overlaps ``[start, end)``.
+
+    A window that holds no time (``start >= end``) has the week ``start`` is
+    in, so the list is never empty.
+    """
     weeks = []
-    w, last = week_start(start.date()), week_start((end - timedelta(microseconds=1)).date())
+    w = week_start(start.date())
+    last = max(w, week_start((end - timedelta(microseconds=1)).date()))
     while w <= last:
         weeks.append(w)
         w += timedelta(weeks=1)
@@ -435,12 +440,18 @@ def public_model_names(
         # unknown-cost model without an explicit required_role publishes as
         # pro, so the public page's visibility agrees with what the gate
         # enforces.
-        role = overrides.get(model_id) or default_required_role_for_model(model)
+        try:
+            role = overrides.get(model_id) or default_required_role_for_model(model)
+        except Exception:
+            continue
         if model.get("admin_only") or not has_role(PUBLIC_MODEL_ROLE, role):
             continue
         names[model_id] = model_id
-        for alias in model.get("aliases") or []:
-            names.setdefault(str(alias), model_id)
+        raw_aliases = model.get("aliases")
+        if isinstance(raw_aliases, list):
+            for alias in raw_aliases:
+                if isinstance(alias, str) and alias:
+                    names.setdefault(alias, model_id)
 
     if models_config.get("auto") is None:
         return names
@@ -1382,6 +1393,10 @@ async def compute_snapshot(
         if models_config is not None
         else None
     )
+    # In the first hour of a week the window can hold no time: it ends at the
+    # Monday's midnight and starts there when nothing was logged before that
+    # hour or ``lookback_weeks`` is 1, or after it at a request of the hour
+    # under way. It then has the open week, the one the next hour's shows.
     weeks = weeks_between(start, end)
     pruned_before = pruned_before_day(first_log, first_retained)
     week_from, week_until = weeks[0], weeks[-1] + timedelta(weeks=1)

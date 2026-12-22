@@ -19,6 +19,7 @@ sys.path.insert(0, str(project_root))
 
 from datetime import UTC
 
+import asyncpg
 import pytest
 import pytest_asyncio
 from _pytest.fixtures import getfixturemarker
@@ -28,7 +29,7 @@ from httpx import AsyncClient
 from routing.routers import FixedRouter
 from serving.servers.deps import AppServices
 from serving.storage.base import LogStore, OperationalStore
-from serving.storage.database import DatabaseLogger
+from serving.storage.pools import DatabasePools
 from tests.fixtures import postgres
 from tests.fixtures.auth_helpers import (
     assert_test_db_from_pool,
@@ -83,7 +84,6 @@ def auth_test_env():
             "JWT_SECRET_KEY": "test-secret-key-32-chars-long!!",
             "BASE_URL": "http://test",
             "METRICS_ENABLED": "0",
-            "SIGNUP_DEFAULT_DAILY_QUOTA_USD": "10.00",
             "ADMIN_TOKEN": "test-admin-token-of-at-least-32-chars",
             "TURNSTILE_SECRET_KEY": "",
         }
@@ -193,28 +193,12 @@ def mock_router():
 
 
 @pytest.fixture
-def mock_db_logger():
-    """Create a mock database logger."""
-    logger = MagicMock(spec=DatabaseLogger)
-    logger.initialize = AsyncMock()
-    logger.cleanup = AsyncMock()
-    logger.log_request = AsyncMock()
-    logger.get_stats = AsyncMock(return_value=[])
-
-    # Mock the pool and connection context managers
-    mock_pool = MagicMock()
-    mock_conn = MagicMock()
-    mock_acquire = MagicMock()
-
-    # Setup the context manager chain: pool.acquire().__aenter__()
-    mock_acquire.__aenter__ = AsyncMock(return_value=mock_conn)
-    mock_acquire.__aexit__ = AsyncMock(return_value=None)
-    mock_pool.acquire = MagicMock(return_value=mock_acquire)
-
-    # Attach pool to logger
-    logger.pool = mock_pool
-
-    return logger
+def mock_db_pools():
+    """Give the general and request paths separate mock pools."""
+    pools = MagicMock(spec=DatabasePools, pool=MagicMock(), request_pool=MagicMock())
+    for pool in (pools.pool, pools.request_pool):
+        pool.acquire.return_value.__aenter__.return_value = MagicMock(spec=asyncpg.Connection)
+    return pools
 
 
 @pytest.fixture
@@ -276,11 +260,11 @@ def mock_log_store():
 
 
 @pytest_asyncio.fixture
-async def app_services(mock_router, mock_db_logger, mock_operational_store, mock_log_store):
+async def app_services(mock_router, mock_db_pools, mock_operational_store, mock_log_store):
     """Create AppServices instance for testing."""
     services = AppServices(
         router=mock_router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,
@@ -288,10 +272,10 @@ async def app_services(mock_router, mock_db_logger, mock_operational_store, mock
     yield services
 
     # Cleanup
-    if services.db_logger:
+    if services.db_pools:
         with contextlib.suppress(Exception):
             # Suppress teardown errors to avoid masking test results
-            await services.db_logger.cleanup()
+            await services.db_pools.cleanup()
 
 
 @pytest_asyncio.fixture
@@ -372,9 +356,9 @@ async def auth_app(auth_test_env, monkeypatch):
     async with app.router.lifespan_context(app):
         # Layer 2b: post-startup verification against the live connection
         # in case settings/dotenv overrode the env var during bootstrap.
-        db_logger = getattr(getattr(app.state, "services", None), "db_logger", None)
-        if db_logger and getattr(db_logger, "pool", None):
-            await assert_test_db_from_pool(db_logger.pool, context="auth_app fixture")
+        db_pools = getattr(getattr(app.state, "services", None), "db_pools", None)
+        if db_pools and getattr(db_pools, "pool", None):
+            await assert_test_db_from_pool(db_pools.pool, context="auth_app fixture")
         await _complete_first_run_setup(app)
         yield app
 
@@ -569,7 +553,7 @@ async def anthropic_compat_router():
 
 @pytest_asyncio.fixture
 async def anthropic_app_services(
-    anthropic_compat_router, mock_db_logger, mock_operational_store, mock_log_store
+    anthropic_compat_router, mock_db_pools, mock_operational_store, mock_log_store
 ):
     """AppServices instance for anthropic compat router tests."""
     from serving.servers.deps import AppServices
@@ -578,7 +562,7 @@ async def anthropic_app_services(
     completions_logger = CompletionsLogger(log_store=mock_log_store)
     services = AppServices(
         router=anthropic_compat_router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,

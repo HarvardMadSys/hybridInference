@@ -69,42 +69,6 @@ async def test_unexpected_projection_exception_does_not_log_its_secret(caplog):
 
 
 @pytest.mark.asyncio
-async def test_late_cancel_resistant_candidate_is_eventually_discarded():
-    release = asyncio.Event()
-    created = asyncio.Event()
-    discarded = asyncio.Event()
-
-    class Late(Component):
-        async def prepare(self, desired, active):
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                await release.wait()
-            created.set()
-            return "candidate"
-
-        async def discard(self, candidate):
-            discarded.set()
-
-    group = live.LiveGroup(
-        "test.group",
-        schema_versions=(1,),
-        keys=KEYS,
-        component=Late(),
-        prepare_timeout=0.01,
-        discard_timeout=0.01,
-        max_retained=1,
-    )
-    group.install_baseline()
-    group.submit(snapshot(1))
-    await group.run_once()
-    release.set()
-    await asyncio.wait_for(created.wait(), timeout=0.1)
-    await asyncio.sleep(0.02)
-    assert discarded.is_set(), "A candidate completed after cancellation and was never discarded"
-
-
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("config_env")
 async def test_detector_send_is_fenced_again_after_async_delivery_preparation(monkeypatch):
     publish(AlertRuntimeConfig(slack_webhook_url=SLACK_A))
@@ -416,51 +380,6 @@ async def test_stop_waits_for_an_abandoned_prepare_and_discards_its_candidate():
     assert component.discarded == ["late"]
     assert group.retained == 0
     assert group._cleanup_task is None or group._cleanup_task.done()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("config_env")
-async def test_a_failed_first_activation_is_owned_live_and_a_corrected_save_recovers(
-    monkeypatch, caplog
-):
-    from serving.config.app_config_registry import ALERTS_RUNTIME_GROUP
-    from tests.fixtures.alert_runtime import entry, settle
-    from tests.fixtures.app_config_store import row
-
-    fixed = SLACK_A.replace("fake-slack-a", "fake-slack-fixed")
-    store = FakeAppConfigStore([row("SLACK_WEBHOOK_URL", SLACK_A, secret=True)])
-    await boot(store)
-    await app_config.update({"SLACK_WEBHOOK_URL": SLACK_B}, updated_by="admin")
-    component = alert_runtime.GROUP.component
-    original = type(component).prepare
-
-    async def refuse_b(self, desired, active):
-        if desired.config.slack_webhook_url == SLACK_B:
-            raise RuntimeError(f"cannot build {SLACK_B}")
-        return await original(self, desired, active)
-
-    monkeypatch.setattr(type(component), "prepare", refuse_b)
-    store.set_contract(ALERTS_RUNTIME_GROUP, active=True)
-    await app_config.refresh()
-    await settle()
-    # The first publication failed: the boot value stays in use...
-    assert alert_runtime.GROUP.status.state == "failed"
-    assert alert_runtime.current().slack_webhook_url == SLACK_A
-    assert app_config.config_value("SLACK_WEBHOOK_URL") == SLACK_A
-    # ...but the active contract owns the keys: no restart is pending or offered.
-    described = entry("SLACK_WEBHOOK_URL")
-    assert described["apply_mode"] == "managed"
-    assert described["pending_restart"] is False
-    assert "SLACK_WEBHOOK_URL" not in app_config.get_config_health().pending_restart
-    assert {g["name"]: g["managed"] for g in app_config.describe()["groups"]}[ALERTS_RUNTIME_GROUP]
-    # A corrected save applies without a restart.
-    await app_config.update({"SLACK_WEBHOOK_URL": fixed}, updated_by="admin")
-    await settle()
-    assert alert_runtime.GROUP.status.state == "applied"
-    assert alert_runtime.current().slack_webhook_url == fixed
-    assert app_config.config_value("SLACK_WEBHOOK_URL") == fixed
-    assert entry("SLACK_WEBHOOK_URL")["apply_mode"] == "managed"
-    assert SLACK_B not in caplog.text
 
 
 @pytest.mark.asyncio

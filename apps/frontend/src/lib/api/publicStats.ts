@@ -64,6 +64,12 @@ export interface PublicStats {
     weekly: { any: number; min_requests: number }[];
     top: { code: string; alpha2: string | null; share: number }[];
     all: { code: string; alpha2: string | null; continent: string; level: number }[];
+    /**
+     * The first day the counts above cover: the window's first day, or a later
+     * one when the country data does not reach back that far. Absent from
+     * older snapshots.
+     */
+    since?: string;
   };
   languages: {
     total: number;

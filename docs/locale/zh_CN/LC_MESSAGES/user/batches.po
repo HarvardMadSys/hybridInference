@@ -1,0 +1,1693 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, The HybridInference contributors
+# This file is distributed under the same license as the HybridInference
+# package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+#, fuzzy
+msgid ""
+msgstr ""
+"Project-Id-Version: HybridInference \n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-12 21:40+0000\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.18.0\n"
+
+#: ../user/batches.md:1
+msgid "Batch Inference"
+msgstr "批量推理"
+
+#: ../user/batches.md:3
+msgid ""
+"A batch is a set of inference requests you submit in one call and collect"
+" later, for work nobody is waiting on. The gateway runs them in the "
+"background, a few at a time per model, beside its interactive traffic. "
+"Operators: see [Running Batch Inference](../operator/batches.md)."
+msgstr "批次是在一次调用中提交、稍后再收取的一组推理请求，适合没人在等结果的工作。网关在后台运行它们，每个模型同时运行几个，与交互式流量并行。运维人员请参见[运行批量推理](../operator/batches.md)。"
+
+#: ../user/batches.md:5
+msgid "All requests in a batch go to one target:"
+msgstr "一个批次中的所有请求都发往同一个目标："
+
+#: ../user/batches.md
+msgid "Target"
+msgstr "目标"
+
+#: ../user/batches.md
+msgid "`url` / `endpoint`"
+msgstr ""
+
+#: ../user/batches.md
+msgid "Request body"
+msgstr "请求体"
+
+#: ../user/batches.md
+msgid "Chat completions"
+msgstr "Chat Completions"
+
+#: ../user/batches.md
+msgid "`/v1/chat/completions`"
+msgstr ""
+
+#: ../user/batches.md
+msgid "A chat completion request"
+msgstr "一个 Chat Completions 请求"
+
+#: ../user/batches.md
+msgid "Embeddings"
+msgstr "Embeddings"
+
+#: ../user/batches.md
+msgid "`/v1/embeddings`"
+msgstr ""
+
+#: ../user/batches.md
+msgid "An embeddings request"
+msgstr "一个 Embeddings 请求"
+
+#: ../user/batches.md
+msgid "Responses"
+msgstr "Responses"
+
+#: ../user/batches.md
+msgid "`/v1/responses`"
+msgstr ""
+
+#: ../user/batches.md
+msgid "An independent Responses request"
+msgstr "一个独立的 Responses 请求"
+
+#: ../user/batches.md
+msgid "Messages"
+msgstr "Messages"
+
+#: ../user/batches.md
+msgid "`/v1/messages`"
+msgstr ""
+
+#: ../user/batches.md
+msgid ""
+"An Anthropic Messages request; the create call also sends the `anthropic-"
+"version` header"
+msgstr "一个 Anthropic Messages 请求；创建调用还要发送 `anthropic-version` 请求头"
+
+#: ../user/batches.md:14
+msgid "You submit the requests in one of two ways:"
+msgstr "提交请求有两种方式："
+
+#: ../user/batches.md
+msgid "Input method"
+msgstr "输入方式"
+
+#: ../user/batches.md
+msgid "Submit"
+msgstr "提交"
+
+#: ../user/batches.md
+msgid "Results"
+msgstr "结果"
+
+#: ../user/batches.md
+msgid "Direct requests"
+msgstr "直接提交请求"
+
+#: ../user/batches.md
+msgid "`POST /v1/batches` with the requests in a `requests` array"
+msgstr "`POST /v1/batches`，请求放在 `requests` 数组里"
+
+#: ../user/batches.md
+#, python-brace-format
+msgid "Paged from `/v1/batches/{id}/results`, or one JSONL export"
+msgstr "从 `/v1/batches/{id}/results` 分页读取，或一次导出为 JSONL"
+
+#: ../user/batches.md
+msgid "JSONL file"
+msgstr "JSONL 文件"
+
+#: ../user/batches.md
+msgid ""
+"Upload a JSONL file to `/v1/files`, then `POST /v1/batches` with its "
+"`input_file_id`"
+msgstr "先把 JSONL 文件上传到 `/v1/files`，再带上它的 `input_file_id` 调用 `POST /v1/batches`"
+
+#: ../user/batches.md
+msgid "An output file and an error file, downloaded from `/v1/files`"
+msgstr "一个输出文件和一个错误文件，从 `/v1/files` 下载"
+
+#: ../user/batches.md:21
+msgid ""
+"Both produce the same batch object. The shapes follow OpenAI's Batch API,"
+" so the OpenAI SDKs work with the file flow for the chat, embeddings and "
+"Responses targets: set the base URL to `https://your-gateway.example/v1` "
+"and pass your API key ([Calling the API](api.md)). Call the rest over "
+"HTTP. Anthropic's Message Batches API isn't served; see [Moving from "
+"Message Batches](#moving-from-message-batches)."
+msgstr ""
+"两种方式得到的批次对象相同。数据格式遵循 OpenAI 的 Batch API，因此 OpenAI SDK 可以通过文件方式使用 "
+"Chat、Embeddings 和 Responses 目标：把 base URL 设为 `https://your-"
+"gateway.example/v1`，并传入你的 API 密钥（[调用 API](api.md)）。其余操作请通过 HTTP 调用。网关不提供 "
+"Anthropic 的 Message Batches API；参见[从 Message Batches 迁移](#moving-from-"
+"message-batches)。"
+
+#: ../user/batches.md:24
+msgid ""
+"By default only `internal` users and administrators may create batches; "
+"your operator can change that. If batch inference is off or the gateway "
+"has no database, every batch route returns `404`."
+msgstr ""
+"默认只有 `internal` 用户和管理员可以创建批次；运维人员可以修改这一点。如果关闭了批量推理，或网关没有数据库，所有批次路由都返回 "
+"`404`。"
+
+#: ../user/batches.md:27
+msgid "How it works"
+msgstr "工作原理"
+
+#: ../user/batches.md:29
+msgid ""
+"Creating a batch validates and stores its requests but runs nothing. "
+"Direct requests are validated before the create call returns, a file in "
+"the background, and one invalid request rejects the whole batch. The "
+"checks match an interactive request's, and each body or file line may "
+"nest at most 128 levels and hold no more JSON values than an interactive "
+"request body. For more, use an input file, which is read a line at a "
+"time."
+msgstr ""
+"创建批次会校验并保存其中的请求，但不运行任何内容。直接提交的请求在创建调用返回之前校验，文件则在后台校验；只要有一个请求无效，整个批次就会被拒绝。校验内容与交互式请求相同，每个请求体或文件行的嵌套深度最多"
+" 128 层，所含 JSON 值的数量不能超过交互式请求体的上限。超出时请改用输入文件，它按行读取。"
+
+#: ../user/batches.md:31
+msgid ""
+"The worker then starts requests as their models have room, in no "
+"particular order. Each runs like an interactive request, with the same "
+"models, fallback and price, logged under your account and counted toward "
+"your daily cost quota, except that:"
+msgstr ""
+"然后 worker "
+"会在模型有余量时启动这些请求，顺序不定。每个请求的运行方式与交互式请求相同：同样的模型、回退和价格，记在你的账户下，并计入你的每日费用额度。不同之处在于："
+
+#: ../user/batches.md:33
+msgid ""
+"by default it runs only on routes the gateway hosts itself (see [Which "
+"routes batch work may use](../operator/batches.md#which-routes-batch-"
+"work-may-use));"
+msgstr ""
+"默认只在网关自己托管的路由上运行（参见[批量任务可以使用哪些路由](../operator/batches.md#which-routes-"
+"batch-work-may-use)）；"
+
+#: ../user/batches.md:34
+msgid ""
+"it uses batch work's own per-role limit, not your concurrent-request "
+"limit;"
+msgstr "使用批量任务自己的按角色限额，而不是你的并发请求限额；"
+
+#: ../user/batches.md:35
+msgid "a model runs fewer batch requests while it has interactive traffic."
+msgstr "模型上有交互式流量时，它会少运行一些批量请求。"
+
+#: ../user/batches.md:37
+msgid "Each request succeeds or fails on its own:"
+msgstr "每个请求独立地成功或失败："
+
+#: ../user/batches.md:23
+msgid "Outcome"
+msgstr "结果"
+
+#: ../user/batches.md:23
+msgid "What happens"
+msgstr "处理方式"
+
+#: ../user/batches.md:23
+msgid "`408`, `425`, `429` or a `5xx`"
+msgstr "`408`、`425`、`429` 或 `5xx`"
+
+#: ../user/batches.md:23
+msgid ""
+"Retried with exponential backoff and jitter, 5 seconds up to 15 minutes, "
+"while the batch's window is open. A retry that would start after the "
+"window closes fails with the last error"
+msgstr "在批次窗口开放期间以指数退避加随机抖动重试，间隔从 5 秒到最长 15 分钟。如果某次重试会在窗口关闭之后才开始，请求以最后一次的错误失败"
+
+#: ../user/batches.md:23
+msgid "Any other `4xx`"
+msgstr "其他任何 `4xx`"
+
+#: ../user/batches.md:23
+msgid "Fails immediately"
+msgstr "立即失败"
+
+#: ../user/batches.md:23
+msgid "A timeout (`504` or the upstream call's own)"
+msgstr "超时（`504` 或上游调用自身的超时）"
+
+#: ../user/batches.md:23
+msgid ""
+"Fails immediately with `timeout`, since a long or repetitive output with "
+"a large `max_tokens` would time out again. A connection that times out "
+"while opening is retried"
+msgstr "立即以 `timeout` 失败，因为 `max_tokens` 很大时产生的长输出或重复输出重试也会再次超时。建立连接时就超时的请求会被重试"
+
+#: ../user/batches.md:23
+msgid "A provider response that isn't valid JSON and UTF-8"
+msgstr "不是有效 JSON 和 UTF-8 的 provider 响应"
+
+#: ../user/batches.md:23
+msgid ""
+"Fails with `upstream_error` (`502`), not retried. Any known charge stays "
+"recorded"
+msgstr "以 `upstream_error`（`502`）失败，不重试。已知的费用仍会被记录"
+
+#: ../user/batches.md:23
+msgid "`503` `model_queued` from an on-demand model waiting for a GPU"
+msgstr "按需模型在等待 GPU 时返回的 `503` `model_queued`"
+
+#: ../user/batches.md:23
+msgid ""
+"Not a failure and uses no attempt. The request waits for the deployment's"
+" `Retry-After` (two minutes if missing or invalid, at most 168 hours), "
+"the model gets no new batch requests for that long (at most 15 minutes), "
+"and this repeats until the model is up or the window ends"
+msgstr ""
+"不算失败，也不消耗尝试次数。请求会等待部署给出的 `Retry-After`（缺失或无效时为两分钟，最长 168 "
+"小时），在此期间该模型不再接收新的批量请求（最长 15 分钟），如此反复，直到模型就绪或窗口结束"
+
+#: ../user/batches.md:47
+msgid ""
+"If your operator turned the completion window off "
+"(`BATCH_COMPLETION_WINDOW_HOURS=0`), new batches have a `null` "
+"`expires_at` and never expire, and a request is tried at most 2,000 times"
+" (about two weeks at the backoff cap)."
+msgstr ""
+"如果运维人员关闭了完成窗口（`BATCH_COMPLETION_WINDOW_HOURS=0`），新批次的 `expires_at` 为 "
+"`null`，永不过期，每个请求最多尝试 2,000 次（按退避上限约两周）。"
+
+#: ../user/batches.md:49
+msgid ""
+"Before each request the gateway re-checks the API key that created the "
+"batch:"
+msgstr "每个请求运行前，网关都会重新检查创建该批次的 API 密钥："
+
+#: ../user/batches.md:51
+msgid ""
+"A revoked or expired key, or a suspended or deleted account, fails the "
+"batch. Keep the key until the batch finishes."
+msgstr "密钥被吊销或已过期，或账户被停用或删除，批次失败。在批次完成之前请保留该密钥。"
+
+#: ../user/batches.md:52
+msgid ""
+"A spent daily or monthly quota pauses your batches until it is raised or "
+"renews (midnight UTC, or the 1st of the month UTC)."
+msgstr "每日或每月额度用完时，你的批次暂停，直到额度被调高或重置（UTC 午夜，或 UTC 每月 1 日）。"
+
+#: ../user/batches.md:53
+msgid ""
+"A key that has spent its own budget pauses only the batches created with "
+"it."
+msgstr "用完自身预算的密钥只会暂停用它创建的批次。"
+
+#: ../user/batches.md:54
+msgid "A role that no longer allows batches pauses them until it does."
+msgstr "角色不再允许使用批次时，批次暂停，直到再次允许。"
+
+#: ../user/batches.md:56
+msgid ""
+"Paused batches are re-checked within the hour. Running requests count "
+"against your quotas at what they may cost; if only those block the next "
+"request and actual charges leave room, it waits half a minute instead of "
+"pausing."
+msgstr "暂停的批次会在一小时内重新检查。正在运行的请求按其可能产生的费用计入你的额度；如果只是这些请求挡住了下一个请求，而实际扣费还有余量，下一个请求会等待半分钟，而不是暂停。"
+
+#: ../user/batches.md:58
+msgid "Create a batch"
+msgstr "创建批次"
+
+#: ../user/batches.md:23
+msgid "Field"
+msgstr "字段"
+
+#: ../user/batches.md:23
+msgid "Required"
+msgstr "必填"
+
+#: ../user/batches.md:23
+msgid "Meaning"
+msgstr "含义"
+
+#: ../user/batches.md:23
+msgid "`requests`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "yes"
+msgstr "是"
+
+#: ../user/batches.md:23
+msgid "At least one request"
+msgstr "至少一个请求"
+
+#: ../user/batches.md:23
+msgid "`requests[].custom_id`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Your name for the request, 1–512 characters, unique in the batch"
+msgstr "你给请求起的名字，1–512 个字符，在批次内唯一"
+
+#: ../user/batches.md:23
+msgid "`requests[].method`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "no"
+msgstr "否"
+
+#: ../user/batches.md:23
+msgid "`POST`, the default"
+msgstr "`POST`，默认值"
+
+#: ../user/batches.md:23
+msgid "`requests[].url`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The target, the same for every request; default `/v1/chat/completions`"
+msgstr "目标，所有请求相同；默认 `/v1/chat/completions`"
+
+#: ../user/batches.md:23
+msgid "`requests[].body`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The request body for that endpoint. `stream` must not be `true`"
+msgstr "该端点的请求体。`stream` 不能为 `true`"
+
+#: ../user/batches.md:23
+msgid "`metadata`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Up to 16 string pairs; keys up to 64 characters, values up to 512"
+msgstr "最多 16 对字符串；键最长 64 个字符，值最长 512 个字符"
+
+#: ../user/batches.md:98
+msgid ""
+"A batch of direct requests may mix models, but not auto models (`auto`, "
+"`auto-<tier>`). Aliases resolve at creation, so changing an alias later "
+"doesn't move stored requests."
+msgstr ""
+"直接提交的批次可以混用多个模型，但不能用 auto "
+"模型（`auto`、`auto-<tier>`）。别名在创建时解析，所以之后修改别名不会影响已保存的请求。"
+
+#: ../user/batches.md:100
+msgid ""
+"An invalid request rejects the whole batch with the usual error shape, "
+"naming the request. A model you may not use is reported as not found:"
+msgstr "只要有一个请求无效，整个批次就会以常见的错误格式被拒绝，并指明是哪个请求。你无权使用的模型会被报告为不存在："
+
+#: ../user/batches.md:111
+msgid "Otherwise you get the new batch:"
+msgstr "否则返回新建的批次："
+
+#: ../user/batches.md:140
+msgid ""
+"Direct-request batches have `null` file fields, and `usage` totals "
+"finished requests' tokens. The gateway adds `anthropic_version` (Messages"
+" batches), `cost_usd` (billed so far), `cost_unknown_attempts` (see "
+"[Costs](#costs)), `results_expires_at` and `error` (why the whole batch "
+"failed)."
+msgstr ""
+"直接提交批次的文件字段为 `null`，`usage` 汇总已完成请求的 token。网关还会加上 "
+"`anthropic_version`（Messages "
+"批次）、`cost_usd`（目前已计费金额）、`cost_unknown_attempts`（参见[费用](#costs)）、`results_expires_at`"
+" 和 `error`（整个批次失败的原因）。"
+
+#: ../user/batches.md:142
+msgid "Check on a batch"
+msgstr "查看批次"
+
+#: ../user/batches.md:144
+#, python-brace-format
+msgid ""
+"Poll `GET /v1/batches/{id}` until `status` is `completed`, `failed`, "
+"`expired` or `cancelled`:"
+msgstr ""
+"轮询 `GET /v1/batches/{id}`，直到 `status` 变为 `completed`、`failed`、`expired` 或"
+" `cancelled`："
+
+#: ../user/batches.md:23
+msgid "Status"
+msgstr "状态"
+
+#: ../user/batches.md:23
+msgid "`validating`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Stored; nothing has started"
+msgstr "已保存；还没有请求开始运行"
+
+#: ../user/batches.md:23
+msgid "`in_progress`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Running. A batch that fails or expires mid-run stays here until its "
+"running requests finish, so their results are kept"
+msgstr "运行中。中途失败或过期的批次会停在这里，直到正在运行的请求结束，以保留它们的结果"
+
+#: ../user/batches.md:23
+msgid "`finalizing`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "A file batch writing its output files"
+msgstr "文件批次正在写入输出文件"
+
+#: ../user/batches.md:23
+msgid "`completed`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Every request finished, successfully or not; check each result"
+msgstr "所有请求都已结束，无论成功与否；请逐个查看结果"
+
+#: ../user/batches.md:23
+msgid "`failed`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"The creating key or account is no longer valid (`error` is "
+"`owner_unauthorized`) and unstarted requests fail with `batch_failed`, or"
+" a file batch's input was invalid (listed in `errors`) and nothing ran"
+msgstr ""
+"创建批次的密钥或账户已失效（`error` 为 `owner_unauthorized`），尚未开始的请求以 `batch_failed` "
+"失败；或者文件批次的输入无效（列在 `errors` 中），没有运行任何请求"
+
+#: ../user/batches.md:23
+msgid "`expired`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"The window (`created_at` to `expires_at`) closed first. Unstarted "
+"requests are `expired` with `batch_expired`"
+msgstr ""
+"窗口（从 `created_at` 到 `expires_at`）先关闭了。尚未开始的请求为 `expired`，错误为 "
+"`batch_expired`"
+
+#: ../user/batches.md:23
+msgid "`cancelling`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Cancelled; running requests are finishing"
+msgstr "已取消；正在运行的请求正在收尾"
+
+#: ../user/batches.md:23
+msgid "`cancelled`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Cancelled. Unstarted requests never run"
+msgstr "已取消。尚未开始的请求不会再运行"
+
+#: ../user/batches.md:157
+msgid ""
+"`request_counts.completed` counts successes. `request_counts.failed` "
+"counts failures, including requests a failed or expired batch never ran. "
+"Cancelled requests are in neither."
+msgstr ""
+"`request_counts.completed` 统计成功的请求。`request_counts.failed` "
+"统计失败的请求，包括失败或过期的批次从未运行的请求。已取消的请求两者都不计入。"
+
+#: ../user/batches.md:159
+msgid "Read the results"
+msgstr "读取结果"
+
+#: ../user/batches.md:161
+#, python-brace-format
+msgid ""
+"`GET /v1/batches/{id}/results` pages through the requests in submission "
+"order:"
+msgstr "`GET /v1/batches/{id}/results` 按提交顺序分页列出请求："
+
+#: ../user/batches.md:209
+msgid ""
+"`limit` is 1–1000 (default 100), and a page also stops at about 8 MiB. "
+"While `has_more` is `true`, pass `last_id` as `after` for the next page. "
+"Unfinished requests are listed too: `queued` or `running`, with no "
+"`response` but possibly the last `error` of a retry."
+msgstr ""
+"`limit` 为 1–1000（默认 100），每页还会在约 8 MiB 处截止。`has_more` 为 `true` 时，把 "
+"`last_id` 作为 `after` 传入即可获取下一页。未完成的请求也会列出：状态为 `queued` 或 `running`，没有 "
+"`response`，但可能带有重试的最后一次 `error`。"
+
+#: ../user/batches.md:211
+msgid ""
+"A finished request is `completed`, with the endpoint's response in "
+"`response.body`, or `failed`, with an `error` whose `status` is the HTTP "
+"status behind it, if any. A request that never ran is `cancelled`, "
+"`expired` or `failed`. Error codes:"
+msgstr ""
+"已完成的请求要么为 `completed`，端点的响应在 `response.body` 中，要么为 `failed`，带有 `error`，其 "
+"`status` 是错误背后的 HTTP 状态（如果有）。从未运行的请求为 `cancelled`、`expired` 或 "
+"`failed`。错误码如下："
+
+#: ../user/batches.md:23
+msgid "`code`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`invalid_request`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The model rejected the request (`400`, `422`)"
+msgstr "模型拒绝了请求（`400`、`422`）"
+
+#: ../user/batches.md:23
+msgid "`model_not_found`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The model is gone, or you may no longer use it (`404`)"
+msgstr "模型已不存在，或你已无权使用它（`404`）"
+
+#: ../user/batches.md:23
+msgid "`forbidden`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Refused (`403`)"
+msgstr "被拒绝（`403`）"
+
+#: ../user/batches.md:23
+msgid "`rate_limited`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Still rate-limited after every retry (`429`)"
+msgstr "所有重试之后仍被限流（`429`）"
+
+#: ../user/batches.md:23
+msgid "`timeout`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Ran out of time (`504`); not retried"
+msgstr "超时（`504`）；不重试"
+
+#: ../user/batches.md:23
+msgid "`service_unavailable`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "No endpoint could serve it after every retry (`503`)"
+msgstr "所有重试之后仍没有端点能处理它（`503`）"
+
+#: ../user/batches.md:23
+msgid "`model_queued`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The model was still waiting for capacity (`503`) when the window closed"
+msgstr "完成窗口关闭时，模型仍在等待容量（`503`）"
+
+#: ../user/batches.md:23
+msgid "`upstream_error`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Another server error after every retry, such as the provider refusing "
+"this gateway's own key or account (`401`, `402`)"
+msgstr "所有重试之后仍出现的其他服务器错误，例如 provider 拒绝了本网关自己的密钥或账户（`401`、`402`）"
+
+#: ../user/batches.md:23
+msgid "`result_too_large`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"The response exceeded the per-request limit, or the batch reached its "
+"storage limit (remaining requests then fail without running)"
+msgstr "响应超过了单个请求的上限，或批次已达到存储上限（此后剩余的请求不运行，直接失败）"
+
+#: ../user/batches.md:23
+msgid "`batch_failed`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Not run: the batch failed"
+msgstr "未运行：批次失败了"
+
+#: ../user/batches.md:23
+msgid "`batch_expired`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Not run before the window closed"
+msgstr "窗口关闭前未能运行"
+
+#: ../user/batches.md:227
+msgid ""
+"A short Python client that submits a batch, waits and collects every "
+"result:"
+msgstr "一个提交批次、等待并收取全部结果的简短 Python 客户端："
+
+#: ../user/batches.md:272
+msgid "Retry the failed requests"
+msgstr "重试失败的请求"
+
+#: ../user/batches.md:274
+#, python-brace-format
+msgid ""
+"`POST /v1/batches/{id}/retry-failed` copies a finished batch's requests "
+"that failed with `timeout`, `service_unavailable`, `model_queued`, "
+"`upstream_error` or `rate_limited` into a new direct-request batch, with "
+"the same `custom_id`, body and order. Other failures are skipped, "
+"completed requests aren't rerun or billed, and the source batch doesn't "
+"change."
+msgstr ""
+"`POST /v1/batches/{id}/retry-failed` 把已结束批次中以 "
+"`timeout`、`service_unavailable`、`model_queued`、`upstream_error` 或 "
+"`rate_limited` 失败的请求复制到一个新的直接提交批次中，保留相同的 "
+"`custom_id`、请求体和顺序。其他失败会被跳过，已完成的请求不会重新运行或计费，源批次保持不变。"
+
+#: ../user/batches.md:286
+#, python-brace-format
+msgid ""
+"The new batch keeps the source's target, adds `retried_from` to its "
+"`metadata`, returns results only through `/v1/batches/{id}/results`, and "
+"counts toward your limits like any new batch. Only the owner can retry, "
+"with the role needed to create batches. It returns `409` while the source"
+" is unfinished or has nothing to retry, and `404` for an unknown, deleted"
+" or other user's batch. You can retry a source again while its results "
+"exist."
+msgstr ""
+"新批次沿用源批次的目标，在 `metadata` 中加上 `retried_from`，只通过 "
+"`/v1/batches/{id}/results` "
+"返回结果，并像其他新批次一样计入你的限额。只有拥有者可以重试，且需要创建批次所需的角色。源批次尚未结束或没有可重试的请求时返回 "
+"`409`；批次未知、已删除或属于其他用户时返回 `404`。只要源批次的结果还在，就可以再次重试。"
+
+#: ../user/batches.md:288
+msgid "Cancel or delete a batch"
+msgstr "取消或删除批次"
+
+#: ../user/batches.md:290
+#, python-brace-format
+msgid ""
+"`POST /v1/batches/{id}/cancel` cancels unstarted requests. Running ones "
+"finish and keep their results, with the batch `cancelling` until then. "
+"Cancelling a finished batch returns it unchanged."
+msgstr ""
+"`POST /v1/batches/{id}/cancel` 取消尚未开始的请求。正在运行的请求会完成并保留结果，在此之前批次处于 "
+"`cancelling`。取消已结束的批次会原样返回它。"
+
+#: ../user/batches.md:292
+#, python-brace-format
+msgid ""
+"`DELETE /v1/batches/{id}` deletes a batch, its requests and results in "
+"any status, and returns `{\"id\": \"batch_...\", \"object\": "
+"\"batch.deleted\", \"deleted\": true}`. It returns `409` while a request "
+"holds a live upstream lease: cancel, wait for running requests to finish "
+"or their leases to expire, then delete."
+msgstr ""
+"`DELETE /v1/batches/{id}` 可在任何状态下删除批次及其请求和结果，返回 `{\"id\": \"batch_...\", "
+"\"object\": \"batch.deleted\", \"deleted\": true}`。当有请求持有有效的上游租约时返回 "
+"`409`：请先取消，等待正在运行的请求完成或其租约过期，然后再删除。"
+
+#: ../user/batches.md:294
+msgid ""
+"Finished batches are deleted automatically after seven days by default, "
+"so collect results before then."
+msgstr "已结束的批次默认会在七天后被自动删除，请在此之前收取结果。"
+
+#: ../user/batches.md:296
+msgid "List your batches"
+msgstr "列出你的批次"
+
+#: ../user/batches.md:298
+msgid ""
+"`GET /v1/batches` lists your batches newest first. `limit` is 1–100 "
+"(default 20); pass the previous page's `last_id` as `after`. It includes "
+"batches made through the removed `/v1/messages/batches` (ids starting "
+"`msgbatch_`)."
+msgstr ""
+"`GET /v1/batches` 按从新到旧列出你的批次。`limit` 为 1–100（默认 20）；把上一页的 `last_id` 作为 "
+"`after` 传入。列表包括通过已移除的 `/v1/messages/batches` 创建的批次（id 以 `msgbatch_` 开头）。"
+
+#: ../user/batches.md:300
+msgid ""
+"Any of your API keys can read, download, cancel, delete and list your "
+"batches, even after your role or daily quota stops you creating new ones."
+" Another user's batch reads as not found. Administrators may read, cancel"
+" and delete any batch, and each such access through `/v1` is audited "
+"against the owner; see [Other users' batches](../operator/batches.md"
+"#other-users-batches)."
+msgstr ""
+"你的任何 API "
+"密钥都可以读取、下载、取消、删除和列出你的批次，即使你的角色或每日额度已不允许你创建新批次。其他用户的批次会显示为不存在。管理员可以读取、取消和删除任何批次，每次通过"
+" `/v1` 的此类访问都会以拥有者的名义记入审计；参见[其他用户的批次](../operator/batches.md#other-users-"
+"batches)。"
+
+#: ../user/batches.md:302
+msgid "Batches from a file"
+msgstr "来自文件的批次"
+
+#: ../user/batches.md:304
+msgid ""
+"For a large job, upload a JSONL file with one request per line and create"
+" a batch from it:"
+msgstr "任务较大时，上传每行一个请求的 JSONL 文件，然后用它创建批次："
+
+#: ../user/batches.md:316
+#, python-brace-format
+msgid ""
+"Each line is `{\"custom_id\", \"method\": \"POST\", \"url\", \"body\"}`, "
+"with `url` equal to the batch's `endpoint` and the same model on every "
+"line. If any line is invalid, the batch is `failed`, nothing runs, and "
+"`errors` lists the problems by line number. Otherwise it runs, is briefly"
+" `finalizing`, and ends with `output_file_id` (successes) and "
+"`error_file_id` (the rest), either `null` if empty."
+msgstr ""
+"每行是 `{\"custom_id\", \"method\": \"POST\", \"url\", \"body\"}`，其中 `url` "
+"等于批次的 `endpoint`，每行使用同一个模型。只要有一行无效，批次就为 `failed`，不运行任何请求，`errors` "
+"按行号列出问题。否则批次会运行，短暂处于 `finalizing`，最后带有 `output_file_id`（成功的请求）和 "
+"`error_file_id`（其余请求），为空时为 `null`。"
+
+#: ../user/batches.md:318
+#, python-brace-format
+msgid ""
+"Download with `GET /v1/files/{id}/content`. A result file is byte-"
+"identical on every download, with its size and SHA-256 (`ETag`) fixed "
+"when the batch ends. Downloads stream, so they may run as long as "
+"`STREAM_REQUEST_TIMEOUT_SECONDS` allows (an hour by default) instead of "
+"the usual 120 seconds."
+msgstr ""
+"用 `GET /v1/files/{id}/content` 下载。结果文件每次下载的字节都相同，其大小和 "
+"SHA-256（`ETag`）在批次结束时就已确定。下载是流式的，因此可以持续 `STREAM_REQUEST_TIMEOUT_SECONDS` "
+"允许的时长（默认一小时），而不是通常的 120 秒。"
+
+#: ../user/batches.md:320
+#, python-brace-format
+msgid ""
+"`GET /v1/files` lists your files, `GET /v1/files/{id}` returns one, and "
+"`DELETE /v1/files/{id}` deletes one permanently. A deleted output file "
+"isn't regenerated, and deleting an input file doesn't affect batches made"
+" from it."
+msgstr ""
+"`GET /v1/files` 列出你的文件，`GET /v1/files/{id}` 返回单个文件，`DELETE "
+"/v1/files/{id}` 永久删除文件。已删除的输出文件不会重新生成，删除输入文件不影响用它创建的批次。"
+
+#: ../user/batches.md:322
+#, python-brace-format
+msgid ""
+"Downloads built from batch results or stored requests (result files, `GET"
+" /v1/batches/{id}/output.jsonl`, console downloads) share slots:"
+msgstr "根据批次结果或已存储请求生成的下载（结果文件、`GET /v1/batches/{id}/output.jsonl`、控制台的下载）共用名额："
+
+#: ../user/batches.md:324
+msgid ""
+"At most 8 per gateway process and 2 per user; beyond that you get `429` "
+"with `Retry-After`."
+msgstr "每个网关进程最多 8 个，每个用户 2 个；超出时你会收到 `429` 和 `Retry-After`。"
+
+#: ../user/batches.md:325
+msgid ""
+"A download ends if the client reads nothing for 60 seconds, or falls a "
+"minute behind an average of 16 KiB/s. The file arrives truncated, so save"
+" a large file to disk before processing it slowly."
+msgstr ""
+"如果客户端 60 秒内未读取任何数据，或落后于 16 KiB/s "
+"的平均速度一分钟，下载就会终止。客户端得到的是不完整的文件，所以若要缓慢地处理大文件，请先把它保存到磁盘。"
+
+#: ../user/batches.md:326
+msgid "Uploaded input files take no slot."
+msgstr "上传的输入文件不占用名额。"
+
+#: ../user/batches.md:328
+msgid "With the OpenAI Python SDK:"
+msgstr "使用 OpenAI Python SDK："
+
+#: ../user/batches.md:342
+#, python-brace-format
+msgid ""
+"A finished direct-request batch can also be exported in the same line "
+"shape with `GET /v1/batches/{id}/output.jsonl` (`409` until it has "
+"finished)."
+msgstr ""
+"已结束的直接提交批次也可以用 `GET /v1/batches/{id}/output.jsonl` 导出为同样的行格式（批次结束之前返回 "
+"`409`）。"
+
+#: ../user/batches.md:344
+msgid "Messages in a batch"
+msgstr "批次中的 Messages"
+
+#: ../user/batches.md:346
+msgid ""
+"A `/v1/messages` batch contains Anthropic Messages bodies, and its create"
+" call sets their API version in the `anthropic-version` header:"
+msgstr ""
+"`/v1/messages` 批次包含 Anthropic Messages 请求体，其创建调用在 `anthropic-version` "
+"请求头中给出它们的 API 版本："
+
+#: ../user/batches.md:367
+msgid ""
+"From a file, every line has `\"url\": \"/v1/messages\"` and the create "
+"call sends the same header:"
+msgstr "使用文件时，每行都有 `\"url\": \"/v1/messages\"`，创建调用发送同样的请求头："
+
+#: ../user/batches.md:378
+msgid ""
+"The header is required on a Messages batch and rejected on any other. "
+"Known versions are `2023-06-01` and `2026-10-21`; "
+"`BATCH_ANTHROPIC_VERSIONS` sets which ones new batches may use. An "
+"`anthropic_version` field in any body is rejected."
+msgstr ""
+"Messages 批次必须带这个请求头，其他批次带了则会被拒绝。已知版本为 `2023-06-01` 和 "
+"`2026-10-21`；`BATCH_ANTHROPIC_VERSIONS` 决定新批次可以使用哪些版本。任何请求体中的 "
+"`anthropic_version` 字段都会被拒绝。"
+
+#: ../user/batches.md:379
+msgid ""
+"The batch keeps its version (`anthropic_version`) for every request. "
+"`2026-10-21` rejects `temperature`, `top_p`, `top_k`, document blocks in "
+"assistant messages and citations on user text."
+msgstr ""
+"批次为每个请求保留其版本（`anthropic_version`）。`2026-10-21` 会拒绝 "
+"`temperature`、`top_p`、`top_k`、assistant 消息中的文档块以及用户文本上的引用。"
+
+#: ../user/batches.md:380
+msgid ""
+"Reading, listing, cancelling, deleting and downloading need no version "
+"header."
+msgstr "读取、列出、取消、删除和下载都不需要版本请求头。"
+
+#: ../user/batches.md:381
+msgid "`anthropic-beta` and `betas` are rejected."
+msgstr "`anthropic-beta` 和 `betas` 会被拒绝。"
+
+#: ../user/batches.md:382
+msgid ""
+"Anything the gateway can't run exactly as written rejects the whole "
+"batch: server tools, Files API sources, MCP servers, containers, any "
+"`cache_control` other than `ephemeral` with the default five-minute "
+"lifetime (longer caches cost more than the route's cache-write price), a "
+"`service_tier` other than `auto` or `standard_only`, and parameters the "
+"route can't pass on, such as extended thinking, cache control or "
+"structured output on a non-Anthropic backend."
+msgstr ""
+"网关无法完全按原样运行的内容会使整个批次被拒绝：服务端工具、Files API 来源、MCP 服务器、容器、除使用默认五分钟有效期的 "
+"`ephemeral` 之外的任何 `cache_control`（更长的缓存费用高于路由的缓存写入价格）、不是 `auto` 或 "
+"`standard_only` 的 `service_tier`，以及路由无法传递的参数，例如非 Anthropic "
+"后端上的扩展思考、缓存控制或结构化输出。"
+
+#: ../user/batches.md:384
+msgid ""
+"Each request is one turn. The gateway never runs your tools: your program"
+" runs them and sends the result in a new request."
+msgstr "每个请求是一轮对话。网关从不运行你的工具：由你的程序运行它们，并在新的请求中发送结果。"
+
+#: ../user/batches.md:386
+msgid "Moving from Message Batches"
+msgstr "从 Message Batches 迁移"
+
+#: ../user/batches.md:388
+msgid ""
+"The gateway doesn't serve `/v1/messages/batches` or "
+"`/anthropic/v1/messages/batches`. Every operation there returns `410 "
+"Gone` with a pointer here, so the Anthropic SDKs' `messages.batches` "
+"methods fail. Online `/v1/messages` and `/anthropic/v1/messages` are "
+"unaffected. Use `/v1/batches` with the Messages target:"
+msgstr ""
+"网关不提供 `/v1/messages/batches` 和 "
+"`/anthropic/v1/messages/batches`。其下的每个操作都返回 `410 Gone` 并指向本页，因此 Anthropic"
+" SDK 的 `messages.batches` 方法会失败。在线的 `/v1/messages` 和 "
+"`/anthropic/v1/messages` 不受影响。请改用带 Messages 目标的 `/v1/batches`："
+
+#: ../user/batches.md:23
+msgid "Message Batches"
+msgstr "Message Batches"
+
+#: ../user/batches.md:23
+msgid "`/v1/batches`"
+msgstr ""
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid ""
+"`POST /v1/messages/batches`, header `anthropic-version`, body "
+"`{\"requests\": [{\"custom_id\", \"params\"}]}`"
+msgstr ""
+"`POST /v1/messages/batches`，请求头 `anthropic-version`，请求体 `{\"requests\": "
+"[{\"custom_id\", \"params\"}]}`"
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid ""
+"`POST /v1/batches`, header `anthropic-version`, body `{\"requests\": "
+"[{\"custom_id\", \"url\": \"/v1/messages\", \"body\"}]}`"
+msgstr ""
+"`POST /v1/batches`，请求头 `anthropic-version`，请求体 `{\"requests\": "
+"[{\"custom_id\", \"url\": \"/v1/messages\", \"body\"}]}`"
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`GET /v1/messages/batches`, `GET …/{id}`"
+msgstr ""
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`GET /v1/batches`, `GET /v1/batches/{id}`"
+msgstr ""
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`POST …/{id}/cancel`"
+msgstr ""
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`POST /v1/batches/{id}/cancel`"
+msgstr ""
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`DELETE …/{id}`, only once ended"
+msgstr "`DELETE …/{id}`，仅在结束后"
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`DELETE /v1/batches/{id}`, refused only while a request is running"
+msgstr "`DELETE /v1/batches/{id}`，只在有请求运行时被拒绝"
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`GET …/{id}/results` (`{\"custom_id\", \"result\"}` lines)"
+msgstr "`GET …/{id}/results`（`{\"custom_id\", \"result\"}` 行）"
+
+#: ../user/batches.md:23
+#, python-brace-format
+msgid "`GET /v1/batches/{id}/results` (pages) or `/output.jsonl`"
+msgstr "`GET /v1/batches/{id}/results`（分页）或 `/output.jsonl`"
+
+#: ../user/batches.md:23
+msgid "`processing_status` `in_progress` / `canceling` / `ended`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`status` (`completed`, `cancelled`, `expired`, …)"
+msgstr "`status`（`completed`、`cancelled`、`expired`…）"
+
+#: ../user/batches.md:23
+msgid ""
+"`request_counts` `processing` / `succeeded` / `errored` / `canceled` / "
+"`expired`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`request_counts` `total` / `completed` / `failed`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "An invalid request became one `errored` result"
+msgstr "无效的请求成为一条 `errored` 结果"
+
+#: ../user/batches.md:23
+msgid "An invalid request rejects the whole batch"
+msgstr "无效的请求会使整个批次被拒绝"
+
+#: ../user/batches.md:23
+msgid "`custom_id` up to 64 letters, digits, `_`, `-`"
+msgstr "`custom_id` 最多 64 个字母、数字、`_`、`-`"
+
+#: ../user/batches.md:23
+msgid "`custom_id` of 1–512 characters"
+msgstr "`custom_id` 为 1–512 个字符"
+
+#: ../user/batches.md:23
+msgid "Webhook event `message_batch.ended`"
+msgstr "Webhook 事件 `message_batch.ended`"
+
+#: ../user/batches.md:23
+msgid "`batch.completed`, `batch.failed`, `batch.expired` or `batch.cancelled`"
+msgstr "`batch.completed`、`batch.failed`、`batch.expired` 或 `batch.cancelled`"
+
+#: ../user/batches.md:403
+msgid ""
+"Old `msgbatch_` batches still run and are managed through `/v1/batches` "
+"and the console with the common result lines. Their webhook event stays "
+"`message_batch.ended`, and an `Idempotency-Key` used on the old routes "
+"doesn't replay through `/v1/batches`. A program that mixed good and bad "
+"requests must now drop the one the error names and resubmit."
+msgstr ""
+"旧的 `msgbatch_` 批次仍会运行，通过 `/v1/batches` 和控制台管理，使用通用的结果行。它们的 webhook 事件仍为 "
+"`message_batch.ended`，在旧路由上使用过的 `Idempotency-Key` 不会通过 `/v1/batches` "
+"重放。混合提交有效和无效请求的程序，现在需要去掉错误指明的那个请求再重新提交。"
+
+#: ../user/batches.md:405
+msgid "Embeddings and Responses in a batch"
+msgstr "批次中的 embedding 和 Responses"
+
+#: ../user/batches.md:407
+msgid ""
+"Both batch like chat, inline or from a file. A Responses request must "
+"stand alone: `store` absent or `false`, and no `previous_response_id`, "
+"`conversation`, `background` or `stream`. Hosted tools, file inputs and "
+"any field the gateway would drop are rejected. `metadata` follows "
+"`/v1/responses`: at most 16 string pairs, keys up to 64 characters, "
+"values up to 512."
+msgstr ""
+"两者都可以像 Chat 一样以内联或文件方式批量提交。Responses 请求必须是独立的：不传 `store` 或设为 `false`，并且不带"
+" `previous_response_id`、`conversation`、`background` 和 "
+"`stream`。托管工具、文件输入以及网关会丢弃的任何字段都会被拒绝。`metadata` 与 `/v1/responses` 相同：最多 16"
+" 对字符串，键最长 64 个字符，值最长 512 个字符。"
+
+#: ../user/batches.md:409
+msgid "Submitting safely twice"
+msgstr "安全地重复提交"
+
+#: ../user/batches.md:411
+msgid ""
+"A create call can time out after the batch was stored. Send an "
+"`Idempotency-Key` header (the SDKs don't) so you can retry it:"
+msgstr "创建调用可能在批次已保存之后才超时。发送 `Idempotency-Key` 请求头（SDK 不会发送），就可以重试："
+
+#: ../user/batches.md:413
+msgid ""
+"The same key and request (and `anthropic-version`, for Messages) returns "
+"the original batch, even if your quota or role has since changed. A "
+"different request returns `409`."
+msgstr ""
+"同一个键配同一个请求（对 Messages 还需相同的 `anthropic-"
+"version`）会返回原来的批次，即使你的额度或角色此后已经变化。不同的请求返回 `409`。"
+
+#: ../user/batches.md:414
+msgid "A key maps to one batch across both input methods, even when calls race."
+msgstr "一个键在两种输入方式之间只对应一个批次，即使调用同时发生也是如此。"
+
+#: ../user/batches.md:415
+msgid ""
+"Keys last until a day after the batch ends. After the batch is deleted, "
+"the key returns `410` for at least a day."
+msgstr "键会保留到批次结束后一天。批次被删除后，该键至少在一天内返回 `410`。"
+
+#: ../user/batches.md:416
+msgid ""
+"Keys belong to your account, so any of your API keys can replay one, "
+"without changing the key the batch runs under."
+msgstr "键属于你的账户，因此你的任何 API 密钥都可以重放它，而不会改变批次运行时使用的密钥。"
+
+#: ../user/batches.md:418
+msgid "Costs"
+msgstr "费用"
+
+#: ../user/batches.md:420
+msgid ""
+"Each attempt is billed like an interactive request, with no batch charge."
+" `cost_usd` sums attempts with a known cost. If an attempt's result was "
+"lost after sending (a gateway timeout, a worker stopping), the provider "
+"may still have charged it; it counts in `cost_unknown_attempts`, and a "
+"retried request may have run more than once."
+msgstr ""
+"每次尝试都像交互式请求一样计费，没有批次附加费用。`cost_usd` 汇总费用已知的尝试。如果某次尝试的结果在发出后丢失（网关超时、worker"
+" 停止），provider 可能仍已计费；它计入 `cost_unknown_attempts`，重试过的请求也可能运行了不止一次。"
+
+#: ../user/batches.md:422
+msgid "Webhooks"
+msgstr "Webhook"
+
+#: ../user/batches.md:424
+#, python-brace-format
+msgid ""
+"To be notified instead of polling, register one HTTPS endpoint with `PUT "
+"/v1/batch_webhook` (`{\"url\": \"https://…\"}`) or on the console's "
+"**Batches** page. The response shows the signing secret, `whsec_…`, once;"
+" `\"rotate_secret\": true` issues a new one. `GET /v1/batch_webhook` "
+"shows it, `DELETE` removes it, and `GET /v1/batch_webhook/events` lists "
+"recent deliveries."
+msgstr ""
+"如果想接收通知而不是轮询，用 `PUT /v1/batch_webhook`（`{\"url\": \"https://…\"}`）或在控制台的 "
+"**Batches** 页面注册一个 HTTPS 端点。响应只显示一次签名密钥 `whsec_…`；`\"rotate_secret\": "
+"true` 会签发新密钥。`GET /v1/batch_webhook` 显示 webhook，`DELETE` 删除它，`GET "
+"/v1/batch_webhook/events` 列出最近的投递。"
+
+#: ../user/batches.md:426
+msgid ""
+"`PUT` needs the batch-creation role (`BATCH_MIN_ROLE`) and returns `403` "
+"without it. If your role is lowered, you can still read, inspect and "
+"delete the webhook, and it keeps delivering events for existing batches."
+msgstr ""
+"`PUT` 需要创建批次所需的角色（`BATCH_MIN_ROLE`），否则返回 `403`。如果你的角色被调低，你仍可以读取、查看和删除 "
+"webhook，它也会继续为已有批次投递事件。"
+
+#: ../user/batches.md:428
+#, python-brace-format
+msgid ""
+"When a batch ends, the gateway POSTs `batch.completed`, `batch.failed`, "
+"`batch.expired` or `batch.cancelled` (`message_batch.ended` for old "
+"Message Batches batches). The body is `{\"id\", \"object\": \"event\", "
+"\"type\", \"created_at\", \"data\": {\"id\"}}`; fetch results with your "
+"API key."
+msgstr ""
+"批次结束时，网关会 POST `batch.completed`、`batch.failed`、`batch.expired` 或 "
+"`batch.cancelled`（旧 Message Batches 批次为 `message_batch.ended`）。请求体为 "
+"`{\"id\", \"object\": \"event\", \"type\", \"created_at\", \"data\": "
+"{\"id\"}}`；请用你的 API 密钥获取结果。"
+
+#: ../user/batches.md:430
+#, python-brace-format
+msgid ""
+"Deliveries use Standard Webhooks signing. Verify `webhook-signature`: "
+"`v1,` plus a base64 HMAC-SHA256 of `\"{webhook-id}.{webhook-"
+"timestamp}.{body}\"`, keyed with the secret's base64 part."
+msgstr ""
+"投递按 Standard Webhooks 的方式签名。请校验 `webhook-signature`：`v1,` 后跟对 "
+"`\"{webhook-id}.{webhook-timestamp}.{body}\"` 的 base64 HMAC-"
+"SHA256，密钥为签名密钥的 base64 部分。"
+
+#: ../user/batches.md:431
+msgid ""
+"A non-`2xx` answer is retried with backoff, up to eight attempts, so "
+"deduplicate on `webhook-id`."
+msgstr "未得到 `2xx` 应答的投递会以退避方式重试，最多八次，所以请按 `webhook-id` 去重。"
+
+#: ../user/batches.md:432
+msgid ""
+"Events go out one at a time. Three timeouts in a row pause deliveries for"
+" ten minutes, doubling each time up to an hour."
+msgstr "事件逐个投递。连续三次超时会让投递暂停十分钟，之后每次翻倍，最长一小时。"
+
+#: ../user/batches.md:433
+msgid ""
+"The URL must be HTTPS to a public address. Private, loopback, link-local "
+"and cloud-metadata addresses are refused on save, on every redirect and "
+"on every connection."
+msgstr "URL 必须是指向公网地址的 HTTPS。私有地址、回环地址、链路本地地址和云元数据地址在保存时、每次重定向时以及每次连接时都会被拒绝。"
+
+#: ../user/batches.md:435
+msgid "Batches in the console"
+msgstr "控制台中的批次"
+
+#: ../user/batches.md:437
+msgid ""
+"The console's **Batches** page lists your batches with name, target, "
+"model, input method, status, outcomes, tokens and known cost. You can "
+"search, filter, cancel, delete, download results and set up your webhook."
+" Statuses are grouped:"
+msgstr ""
+"控制台的 **Batches** 页面列出你的批次，显示名称、目标、模型、输入方式、状态、结果统计、token "
+"和已知费用。你可以搜索、筛选、取消、删除批次，下载结果，以及设置 webhook。状态分组如下："
+
+#: ../user/batches.md:23
+msgid "Shown as"
+msgstr "显示为"
+
+#: ../user/batches.md:23
+msgid "Statuses"
+msgstr "状态"
+
+#: ../user/batches.md:23
+msgid "**Processing**"
+msgstr "**处理中**"
+
+#: ../user/batches.md:23
+msgid ""
+"`validating`, `in_progress`, `finalizing` or `cancelling`, and paused "
+"batches"
+msgstr "`validating`、`in_progress`、`finalizing` 或 `cancelling`，以及暂停的批次"
+
+#: ../user/batches.md:23
+msgid "**Completed**"
+msgstr "**已完成**"
+
+#: ../user/batches.md:23
+msgid "`completed` with every request succeeded"
+msgstr "`completed`，且所有请求都成功"
+
+#: ../user/batches.md:23
+msgid "**With issues**"
+msgstr "**有异常**"
+
+#: ../user/batches.md:23
+msgid "`failed`, `expired`, or `completed` with any unsuccessful request"
+msgstr "`failed`、`expired`，或 `completed` 但有请求未成功"
+
+#: ../user/batches.md:23
+msgid "**Cancelled**"
+msgstr "**已取消**"
+
+#: ../user/batches.md:446
+msgid ""
+"Results download only after a batch finishes. The page appears when batch"
+" inference is on (`BATCH_ENABLED`) and your role meets `BATCH_MIN_ROLE`, "
+"or when you already have batches or a webhook. Below that role you can "
+"manage existing batches but not create new ones. `GET /user/batch-"
+"capabilities` returns all of this."
+msgstr ""
+"批次结束后才能下载结果。当批量推理已开启（`BATCH_ENABLED`）且你的角色满足 `BATCH_MIN_ROLE`，或你已有批次或 "
+"webhook 时，页面才会出现。角色不够时，你可以管理已有批次，但不能创建新批次。`GET /user/batch-capabilities` "
+"返回以上所有信息。"
+
+#: ../user/batches.md:448
+msgid "Creating a batch in the console"
+msgstr "在控制台创建批次"
+
+#: ../user/batches.md:450
+msgid ""
+"**Create batch** turns a JSONL file into a Chat Completions or Embeddings"
+" batch. Nothing runs until you confirm."
+msgstr ""
+"**Create batch** 把 JSONL 文件变成 Chat Completions 或 Embeddings "
+"批次。在你确认之前不会运行任何内容。"
+
+#: ../user/batches.md:452
+msgid ""
+"**Upload data.** Lines as in [Batches from a file](#batches-from-a-file);"
+" `url` and `method` are optional. The type comes from `url`, or from the "
+"body (`messages` or `input`), and the page asks only if no line says. "
+"Mixed types, a contradictory `url` or another endpoint are errors."
+msgstr ""
+"**Upload data.** 各行格式见[从文件创建批次](#batches-from-a-file)；`url` 和 `method` "
+"可以省略。类型由 `url` 或请求体（`messages` 或 "
+"`input`）决定，只有在没有任何一行能说明时页面才会询问。混合类型、`url` 与请求体矛盾或使用其他端点都是错误。"
+
+#: ../user/batches.md:453
+msgid ""
+"**Configure.** Name the batch and pick one model for every request if the"
+" file names several or one you can't use. For Chat you can also set "
+"`temperature` and `max_tokens`; your `max_tokens` also replaces a "
+"request's `max_completion_tokens`."
+msgstr ""
+"**Configure.** 为批次命名；如果文件包含多个模型或你无权使用的模型，请为所有请求选择同一个模型。对 Chat，你还可以设置 "
+"`temperature` 和 `max_tokens`；你设置的 `max_tokens` 也会替换请求中的 "
+"`max_completion_tokens`。"
+
+#: ../user/batches.md:454
+msgid ""
+"**Check and confirm.** Every line is checked without running or billing "
+"anything. Problems list line, `custom_id` and field, and download as CSV "
+"or JSONL."
+msgstr ""
+"**Check and confirm.** 逐行检查，不运行也不计费。问题会列出行号、`custom_id` 和字段，并可下载为 CSV 或 "
+"JSONL。"
+
+#: ../user/batches.md:456
+msgid ""
+"The console is stricter than `/v1/batches`: a field the gateway wouldn't "
+"forward, such as `max_output_tokens` on a Chat request or `user`, is an "
+"error instead of being dropped, as are a byte-order mark, repeated keys, "
+"`NaN` and `Infinity`. Stored requests name the canonical model and must "
+"fit the upload size limit."
+msgstr ""
+"控制台比 `/v1/batches` 更严格：网关不会转发的字段，例如 Chat 请求中的 `max_output_tokens` 或 "
+"`user`，会被视为错误而不是被丢弃；字节顺序标记、重复的键、`NaN` 和 `Infinity` "
+"也是错误。保存的请求使用规范模型名，并且必须符合上传大小限制。"
+
+#: ../user/batches.md:458
+msgid ""
+"A console batch runs under your active API key. Revoking or regenerating "
+"that key fails its unfinished requests; signing out doesn't. If the key "
+"or resolved model changes between check and submit, check again. "
+"Uploading and checking are free; submitting needs quota. The browser "
+"keeps each submission's `Idempotency-Key` until the outcome is known, so "
+"a reload or second tab finds the batch instead of creating another. If no"
+" response arrived and over a day has passed, the page asks before "
+"resubmitting, since that can create and bill a second batch."
+msgstr ""
+"控制台批次以你当前的 API "
+"密钥运行。吊销或重新生成该密钥会使其未完成的请求失败；退出登录则不会。如果检查和提交之间密钥或解析后的模型发生变化，请重新检查。上传和检查免费；提交需要额度。浏览器会保存每次提交的"
+" `Idempotency-"
+"Key`，直到结果确定，所以刷新页面或打开第二个标签页会找到该批次，而不会再创建一个。如果没有收到响应且已超过一天，页面会在重新提交前询问你，因为这可能创建并计费第二个批次。"
+
+#: ../user/batches.md:460
+msgid ""
+"The page can also copy a console batch, or an API file batch of the Chat "
+"or Embeddings target whose input file is still stored, as a new batch; "
+"list and delete uploaded files (kept for `BATCH_FILE_RETENTION_DAYS`; if "
+"your settings changed the requests, the batch stores its own copy, which "
+"counts toward your storage); and export a finished batch's failed, "
+"expired and cancelled requests as a new input file."
+msgstr ""
+"页面还可以把控制台批次，或输入文件仍在保存中的 Chat 或 Embeddings 目标的 API "
+"文件批次，复制为新批次；列出并删除上传的文件（保留 "
+"`BATCH_FILE_RETENTION_DAYS`；如果你的设置修改了请求，批次会保存自己的副本，计入你的存储）；以及把已结束批次中失败、过期和已取消的请求导出为新的输入文件。"
+
+#: ../user/batches.md:462
+msgid "Limits"
+msgstr "限制"
+
+#: ../user/batches.md:464
+msgid ""
+"Defaults; your operator can change each with the setting shown (see "
+"[Running Batch Inference](../operator/batches.md)). Split a job that's "
+"too large."
+msgstr "下表是默认值；运维人员可以用旁边的设置项修改每一项（参见[运行批量推理](../operator/batches.md)）。任务太大时请拆分。"
+
+#: ../user/batches.md:23
+msgid "Limit"
+msgstr "限制项"
+
+#: ../user/batches.md:23
+msgid "Default"
+msgstr "默认值"
+
+#: ../user/batches.md:23
+msgid "Operator's setting"
+msgstr "运维人员的设置项"
+
+#: ../user/batches.md:23
+msgid "Create request body or uploaded input file"
+msgstr "创建请求体或上传的输入文件"
+
+#: ../user/batches.md:23
+msgid "32 MiB (`413` above)"
+msgstr "32 MiB（超过返回 `413`）"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_BODY_MB`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Requests per batch"
+msgstr "每个批次的请求数"
+
+#: ../user/batches.md:23
+msgid "50,000"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_REQUESTS`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "JSON values in a create request body or input file line"
+msgstr "创建请求体或输入文件每一行中的 JSON 值数量"
+
+#: ../user/batches.md:23
+msgid "1.5 million, counted as below (`413` above, for a body)"
+msgstr "150 万，计数方式见下文（请求体超过时返回 `413`）"
+
+#: ../user/batches.md:23
+msgid "Not configurable"
+msgstr "不可配置"
+
+#: ../user/batches.md:23
+msgid ""
+"Unfinished batches per user (`validating`, `in_progress`, `finalizing`, "
+"`cancelling`)"
+msgstr "每个用户未完成的批次数（`validating`、`in_progress`、`finalizing`、`cancelling`）"
+
+#: ../user/batches.md:23
+msgid "10 (`429` above)"
+msgstr "10（超过返回 `429`）"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_ACTIVE_PER_USER`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Unfinished requests per user, across batches"
+msgstr "每个用户在所有批次中未完成的请求数"
+
+#: ../user/batches.md:23
+msgid "100,000 (`429` above)"
+msgstr "100,000（超过返回 `429`）"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_QUEUED_REQUESTS_PER_USER`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Batches created per user per hour, including finished and cancelled"
+msgstr "每个用户每小时创建的批次数，已结束和已取消的也计入"
+
+#: ../user/batches.md:23
+msgid "60 (`429` above)"
+msgstr "60（超过返回 `429`）"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_CREATES_PER_HOUR`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "One line of an input file"
+msgstr "输入文件的一行"
+
+#: ../user/batches.md:23
+msgid "4 MiB"
+msgstr "4 MiB"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_LINE_KB`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Input files a user may keep"
+msgstr "每个用户可保留的输入文件"
+
+#: ../user/batches.md:23
+msgid "512 MiB"
+msgstr "512 MiB"
+
+#: ../user/batches.md:23
+msgid "`BATCH_FILES_MAX_TOTAL_MB_PER_USER`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Uploads per user per hour, including failed ones (per gateway process)"
+msgstr "每个用户每小时的上传次数，包括失败的上传（各网关进程分别计数）"
+
+#: ../user/batches.md:23
+msgid "60"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`BATCH_FILE_UPLOADS_PER_HOUR`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Days an uploaded input file is kept"
+msgstr "已上传输入文件的保留天数"
+
+#: ../user/batches.md:23
+msgid "30"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`BATCH_FILE_RETENTION_DAYS`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Time to start a batch's requests (`completion_window`)"
+msgstr "启动批次请求的时限（`completion_window`）"
+
+#: ../user/batches.md:23
+msgid "24 hours, 1–168; file batches always 24; `0` means no limit for any batch"
+msgstr "24 小时，可设 1–168；文件批次固定为 24；`0` 表示所有批次都不限时"
+
+#: ../user/batches.md:23
+msgid "`BATCH_COMPLETION_WINDOW_HOURS`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Days a finished batch and its results are kept"
+msgstr "已结束的批次及其结果的保留天数"
+
+#: ../user/batches.md:23
+msgid "7"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "`BATCH_RETENTION_DAYS`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Response one request may store"
+msgstr "单个请求可保存的响应"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_RESULT_KB`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Responses one batch may store (per gateway process; `0` means no limit)"
+msgstr "单个批次可保存的响应量（各网关进程分别计数；`0` 表示不限）"
+
+#: ../user/batches.md:23
+msgid "8 GiB"
+msgstr "8 GiB"
+
+#: ../user/batches.md:23
+msgid "`BATCH_MAX_RESULTS_MB_PER_BATCH`"
+msgstr ""
+
+#: ../user/batches.md:483
+msgid "A batch keeps the window and retention it was created with."
+msgstr "批次保留其创建时的窗口和保留期。"
+
+#: ../user/batches.md:485
+msgid ""
+"JSON values are counted on a body's bytes before it is decoded, as for "
+"any request: each string counts 2, whatever its text, and outside strings"
+" each comma counts 2 and each colon, `[` or `{` 4. A chat request with "
+"one message counts about 100, so a direct batch reaches the limit at "
+"about 15,000 such requests, and the `413` gives the body's count. Send a "
+"larger batch as a file, which is counted a line at a time."
+msgstr ""
+"JSON 值在请求体解码之前按其字节计数，与任何请求相同：每个字符串计 2，无论其中的文本是什么；在字符串之外，每个逗号计 2，每个冒号、`[` "
+"或 `{` 计 4。只含一条消息的聊天请求约计 100，因此直接提交的批次约在 15,000 个这样的请求时达到上限，`413` "
+"会给出请求体的计数。更大的批次请以文件提交，文件按行计数。"
+
+#: ../user/batches.md:485
+msgid "Errors from the create call"
+msgstr "创建调用的错误"
+
+#: ../user/batches.md:23
+msgid "When"
+msgstr "何时出现"
+
+#: ../user/batches.md:23
+msgid "`400`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Invalid JSON or batch; an invalid request, unknown or auto model, or "
+"repeated `custom_id`; too many requests; a missing, unknown or disallowed"
+" `anthropic-version` on a Messages batch, or one on another batch; an "
+"`anthropic_version` field; an `anthropic-beta` header; or an `X-On-"
+"Behalf-Of` header"
+msgstr ""
+"不是有效的 JSON 或批次；某个请求无效、使用了未知模型或 auto 模型，或 `custom_id` 重复；请求过多；Messages "
+"批次缺少 `anthropic-version`、版本未知或不允许，或其他批次带有该请求头；有 `anthropic_version` 字段；带有"
+" `anthropic-beta` 请求头；或带有 `X-On-Behalf-Of` 请求头"
+
+#: ../user/batches.md:23
+msgid "`401`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"The API key is invalid or expired, or the account became unavailable "
+"before the batch was stored"
+msgstr "API 密钥无效或已过期，或在批次保存之前账户变得不可用"
+
+#: ../user/batches.md:23
+msgid "`403`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Your role may not create batches, or the credential is an inference grant"
+" (`insufficient_scope`)"
+msgstr "你的角色不允许创建批次，或所用凭据是推理授权（`insufficient_scope`）"
+
+#: ../user/batches.md:23
+msgid "`404`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "Batch inference isn't available"
+msgstr "批量推理不可用"
+
+#: ../user/batches.md:23
+msgid "`409`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The `Idempotency-Key` was used with a different request"
+msgstr "该 `Idempotency-Key` 已用于另一个不同的请求"
+
+#: ../user/batches.md:23
+msgid "`410`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid "The `Idempotency-Key`'s batch was deleted"
+msgstr "该 `Idempotency-Key` 对应的批次已被删除"
+
+#: ../user/batches.md:23
+msgid "`413`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"The body exceeds the size or JSON-value limit: split it, or use an input "
+"file"
+msgstr "请求体超过大小或 JSON 值数量限制：请拆分，或改用输入文件"
+
+#: ../user/batches.md:23
+msgid "`429`"
+msgstr ""
+
+#: ../user/batches.md:23
+msgid ""
+"Too many unfinished batches or requests, too many batches created this "
+"hour (`Retry-After` says when you can create another), a spent daily or "
+"monthly quota, or a key that has spent its budget"
+msgstr "未完成的批次或请求过多，本小时创建的批次过多（`Retry-After` 说明何时可以再创建），每日或每月额度已用完，或密钥已用完其预算"
+
+#: ../user/batches.md:498
+msgid ""
+"A file batch counts against the unfinished-request limit while its file "
+"is read. If it goes over, it's `failed` with `queued_request_limit` in "
+"`errors`."
+msgstr ""
+"文件批次在读取文件期间计入未完成请求的限额。如果因此超过限额，批次为 `failed`，`errors` 中带有 "
+"`queued_request_limit`。"
+
+#: ../user/batches.md:500
+msgid "Compared with OpenAI's batch API"
+msgstr "与 OpenAI Batch API 的比较"
+
+#: ../user/batches.md:502
+msgid ""
+"No batch discount: the gateway runs each request itself, at the "
+"interactive price."
+msgstr "没有批量折扣：网关自己运行每个请求，按交互式价格计费。"
+
+#: ../user/batches.md:503
+msgid ""
+"Limits are your gateway's (see [Limits](#limits)) and lower than "
+"providers'."
+msgstr "各项限制由你的网关决定（参见[限制](#limits)），低于 provider 自身的限制。"
+
+#: ../user/batches.md:504
+msgid ""
+"A file batch's 24-hour window is when the gateway stops starting "
+"requests, so a batch can end after `expires_at`. With the window turned "
+"off, a file batch still reports `completion_window` `24h`, with a `null` "
+"`expires_at`."
+msgstr ""
+"文件批次的 24 小时窗口是网关停止启动请求的时间，因此批次可能在 `expires_at` 之后才结束。关闭窗口后，文件批次仍报告 "
+"`completion_window` 为 `24h`，`expires_at` 为 `null`。"
+
+#: ../user/batches.md:505
+#, python-brace-format
+msgid ""
+"Direct requests, `GET /v1/batches/{id}/results`, the JSONL export, `POST "
+"/v1/batches/{id}/retry-failed`, `DELETE /v1/batches/{id}`, `Idempotency-"
+"Key`, the Messages target and the cost fields are this gateway's "
+"additions."
+msgstr ""
+"直接提交请求、`GET /v1/batches/{id}/results`、JSONL 导出、`POST /v1/batches/{id"
+"}/retry-failed`、`DELETE /v1/batches/{id}`、`Idempotency-Key`、Messages "
+"目标和费用字段是本网关的扩展。"
+
+#: ../user/batches.md:506
+msgid "Files exist only with `purpose=batch`, for batches."
+msgstr "文件只有 `purpose=batch` 一种，用于批次。"
+
+#: ../user/batches.md:507
+msgid "Messages batches belong to your account; there are no workspaces."
+msgstr "Messages 批次属于你的账户；没有工作区的概念。"

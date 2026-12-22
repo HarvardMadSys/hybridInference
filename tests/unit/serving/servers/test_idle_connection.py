@@ -62,61 +62,6 @@ async def test_uvicorn_closes_a_partial_request(monkeypatch):
         await _stop_server(server, task)
 
 
-@pytest.mark.asyncio
-async def test_uvicorn_keeps_a_connection_that_keeps_writing(monkeypatch):
-    import uvicorn
-
-    monkeypatch.setattr("serving.servers.idle_connection.idle_timeout_seconds", lambda: 0.2)
-    install_idle_connection_timeout()
-
-    async def app(scope, receive, send):
-        await receive()
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"text/event-stream")],
-            }
-        )
-        while True:
-            await send({"type": "http.response.body", "body": b"data: hi\n\n", "more_body": True})
-            await asyncio.sleep(0.05)
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", log_level="error")
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    try:
-        for _ in range(50):
-            if server.started:
-                break
-            await asyncio.sleep(0.02)
-        assert server.started
-        port = server.servers[0].sockets[0].getsockname()[1]
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
-        )
-        await writer.drain()
-        chunks: list[bytes] = []
-        eof = False
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 0.6
-        while loop.time() < deadline:
-            try:
-                chunk = await asyncio.wait_for(reader.read(1024), deadline - loop.time())
-            except TimeoutError:
-                break
-            if chunk == b"":
-                eof = True
-                break
-            chunks.append(chunk)
-        assert b"data: hi" in b"".join(chunks)
-        assert not eof
-        writer.close()
-    finally:
-        await _stop_server(server, task)
-
-
 async def _stop_server(server, task: asyncio.Task[None]) -> None:
     """Ask uvicorn to exit, then cancel it. A handler that ignores disconnect would hang."""
     server.should_exit = True
@@ -144,6 +89,37 @@ def test_invalid_idle_timeout_keeps_the_default_and_non_positive_disables():
     assert parse_idle_timeout_seconds("0") == 0.0
     assert parse_idle_timeout_seconds("-5") == 0.0
     assert parse_idle_timeout_seconds("12.5") == 12.5
+
+
+def test_the_idle_timeout_is_read_once_and_again_after_a_configuration_change(monkeypatch):
+    """Every frame a stream sends asks for the limit; the configuration is read when it changes."""
+    from serving.config import app_config
+    from serving.servers import idle_connection
+    from tests.fixtures.app_config_store import row
+
+    reads: list[str] = []
+    real = app_config.config_value
+
+    def counting(key, default=None):
+        if key == "HTTP_IDLE_TIMEOUT_SECONDS":
+            reads.append(key)
+        return real(key, default)
+
+    monkeypatch.setattr(app_config, "config_value", counting)
+    idle_connection._forget_idle_timeout()
+
+    def store(seconds: str) -> None:
+        app_config._apply(
+            {"HTTP_IDLE_TIMEOUT_SECONDS": row("HTTP_IDLE_TIMEOUT_SECONDS", seconds)}, boot=False
+        )
+
+    store("45")
+    assert [idle_connection.idle_timeout_seconds() for _ in range(3)] == [45.0, 45.0, 45.0]
+    assert len(reads) == 1
+
+    store("0")
+    assert idle_connection.idle_timeout_seconds() == 0.0
+    assert len(reads) == 2
 
 
 @pytest.mark.asyncio
@@ -252,61 +228,28 @@ def draining():
 
 
 @pytest.mark.asyncio
-async def test_while_draining_an_idle_connection_gets_the_keep_alive_limit(monkeypatch, draining):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: False)
-    watch.touch()
-
-    await asyncio.sleep(0.15)
-    assert transport.closed
-
-
-@pytest.mark.asyncio
-async def test_while_draining_a_connection_with_a_request_keeps_the_normal_limit(
-    monkeypatch, draining
+@pytest.mark.parametrize(
+    ("drain_seconds", "idle_limit"),
+    [
+        pytest.param(0.05, 600.0, id="normal-limit-set"),
+        pytest.param(0.02, 0, id="normal-limit-disabled"),
+    ],
+)
+async def test_a_request_begun_after_the_short_limit_was_armed_is_not_cut(
+    monkeypatch, draining, drain_seconds, idle_limit
 ):
     from serving.servers import idle_connection
 
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: True)
-    watch.touch()
-
-    await asyncio.sleep(0.15)
-    assert not transport.closed
-    watch.cancel()
-
-
-@pytest.mark.asyncio
-async def test_a_request_begun_after_the_short_limit_was_armed_is_not_cut(monkeypatch, draining):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
+    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", drain_seconds)
     busy = [False]
     transport = _Transport()
-    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: busy[0])
+    watch = IdleWatch(transport, lambda: idle_limit, lambda: "peer", lambda: busy[0])
     watch.touch()  # idle: the short limit
     busy[0] = True  # headers arrived, a quiet stream follows
 
     await asyncio.sleep(0.15)
     assert not transport.closed
     watch.cancel()
-
-
-@pytest.mark.asyncio
-async def test_draining_applies_even_when_the_idle_timeout_is_disabled(monkeypatch, draining):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.05)
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0, lambda: "peer", lambda: False)
-    watch.touch()
-
-    await asyncio.sleep(0.15)
-    assert transport.closed
 
 
 @pytest.mark.asyncio
@@ -328,43 +271,6 @@ async def test_while_draining_a_request_with_nothing_moving_is_closed_at_the_nor
 
 
 @pytest.mark.asyncio
-async def test_a_request_begun_after_the_short_limit_gets_the_normal_limit_from_its_last_byte(
-    monkeypatch, draining
-):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.03)
-    busy = [False]
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0.15, lambda: "peer", lambda: busy[0])
-    watch.touch()  # idle: the short limit
-    busy[0] = True  # a request began, then nothing moved
-
-    await asyncio.sleep(0.08)
-    assert not transport.closed  # past the short limit, inside the normal one
-    await asyncio.sleep(0.2)
-    assert transport.closed  # the normal limit, from the last byte
-
-
-@pytest.mark.asyncio
-async def test_a_request_begun_after_the_short_limit_keeps_a_disabled_normal_limit(
-    monkeypatch, draining
-):
-    from serving.servers import idle_connection
-
-    monkeypatch.setattr(idle_connection, "DRAIN_IDLE_SECONDS", 0.02)
-    busy = [False]
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0, lambda: "peer", lambda: busy[0])
-    watch.touch()
-    busy[0] = True
-
-    await asyncio.sleep(0.15)
-    assert not transport.closed
-    watch.cancel()
-
-
-@pytest.mark.asyncio
 async def test_while_draining_a_stream_that_keeps_sending_is_never_cut(monkeypatch, draining):
     from serving.servers import idle_connection
 
@@ -379,22 +285,6 @@ async def test_while_draining_a_stream_that_keeps_sending_is_never_cut(monkeypat
         assert not transport.closed
     await asyncio.sleep(0.4)
     assert transport.closed  # and once it stops, the normal limit applies
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("busy", [True, False])
-async def test_without_a_drain_the_normal_limit_applies_whatever_the_connection_carries(busy):
-    from serving.servers import idle_connection
-
-    assert not idle_connection._draining
-    transport = _Transport()
-    watch = IdleWatch(transport, lambda: 0.1, lambda: "peer", lambda: busy)
-    watch.touch()
-
-    await asyncio.sleep(0.05)
-    assert not transport.closed
-    await asyncio.sleep(0.15)
-    assert transport.closed
 
 
 @pytest.mark.asyncio

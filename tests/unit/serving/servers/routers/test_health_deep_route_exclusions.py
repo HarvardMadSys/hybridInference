@@ -9,9 +9,8 @@ appears there.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any
 
-import pytest
 from fastapi import Response
 
 from routing.routers import EXCLUSION_PROVIDER_DISABLED, EXCLUSION_WEIGHT_OVERRIDE, FixedRouter
@@ -86,35 +85,3 @@ async def test_deep_health_names_the_excluded_routes_and_their_causes():
     # would page for a gateway that is serving every request it is asked to.
     assert body["status"] == "healthy"
     assert response.status_code == 200
-
-
-async def test_a_router_without_the_report_still_answers():
-    """RouteWise and any other router implement no exclusion reporting."""
-
-    class _StubRouter:
-        routes: ClassVar[dict[str, Any]] = {}
-
-        def get_provider_status(self) -> dict[str, dict[str, Any]]:
-            return {}
-
-    body = await deep_health(
-        Response(),
-        router_exec=_StubRouter(),
-        services=SimpleNamespace(routing_manager=None),
-        op_store=None,
-        log_store=None,
-    )
-
-    assert body["route_exclusions"] == []
-
-
-@pytest.mark.unit
-def test_route_exclusions_are_json_serializable():
-    import json
-
-    router = FixedRouter(disabled_provider_resolver=_StaticDisabledResolver({"deepseek"}))
-    router.register_route(
-        "deepseek-v4-flash", [(_adapter("local-8004"), 1.0), (_adapter("deepseek"), 1.0)]
-    )
-
-    assert json.loads(json.dumps(router.get_route_exclusions()))

@@ -41,6 +41,7 @@ from serving.batch.admission import (
 )
 from serving.batch.profiles import PROFILES
 from serving.batch.targets import TARGET_URLS, AdmissionContext, ItemRejected, admit_item
+from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     StoredKeyOrganizationSuspended,
     StoredKeyRejected,
@@ -139,6 +140,12 @@ def _too_deep(line_no: int) -> _Invalid:
 
 
 def _parse_line(line_no: int, raw: bytes, endpoint: str) -> dict[str, Any]:
+    counted = counted_values(raw)
+    if counted is not None:
+        # Counted before it is decoded, as a request body is: a line is one.
+        raise _Invalid(
+            "invalid_json_line", f"{too_many_values(f'Line {line_no}', counted)}.", line_no
+        )
     try:
         text = raw.decode("utf-8", errors="strict").rstrip("\r")
     except UnicodeDecodeError:

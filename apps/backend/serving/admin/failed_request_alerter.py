@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 
     import asyncpg
 
-    from serving.config.settings import Settings
     from serving.observability.alert_runtime import AlertRuntimeConfig
 
 logger = get_logger(__name__)
@@ -91,7 +90,9 @@ ALERT_KEY = "failed_request_rate_db"
 # upstream key is in cooldown) no longer counts here. That is deliberate — it was
 # already invisible to the metrics detector for the same reason, and provider
 # exhaustion surfaces through the fivexx_rate rule and the circuit_open state
-# change instead.
+# change instead. A route left with no key at all (``KeyPoolEmpty``) answers 503
+# instead, which counts here: no wait ends it, and with no other route its
+# model fails every caller until an administrator gives the route a key.
 #
 # Client disconnects (status 499, error "Client disconnected before the stream
 # completed") are excluded for the same reason. When a caller drops a streaming
@@ -539,9 +540,7 @@ class FailedRequestAlerter:
             )
 
 
-def register_alerter_job(
-    pool: asyncpg.Pool, settings: Settings | None = None
-) -> FailedRequestAlerter | None:
+def register_alerter_job(pool: asyncpg.Pool) -> FailedRequestAlerter | None:
     """Register the failure-rate alerter on the running APScheduler; return it.
 
     One job, registered whenever the scheduler is running, whatever the
@@ -553,10 +552,10 @@ def register_alerter_job(
     e.g. DB init failed earlier), the function logs a warning, reports the
     detector unavailable and returns ``None``.
 
+    The parameters come from the ``alerts.runtime`` configuration in force.
+
     Args:
         pool: The pool the checks query.
-        settings: Unused; kept for callers of the earlier signature. The
-            parameters come from the ``alerts.runtime`` configuration in force.
     """
     from apscheduler.triggers.interval import IntervalTrigger
 

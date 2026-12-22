@@ -2,11 +2,9 @@
 
 This module hosts ``FixedRatioStrategy`` (used by ``RoutingManager`` to assign
 per-adapter weights from ``ROUTING_POLICY``'s
-``routing_parameter.local_fraction``).  It is
-unrelated to the per-model router strategy registry exposed by the package
-``__init__`` (``register_strategy`` / ``build_router``); we re-export
-``FixedRatioStrategy`` from the package root for backward compatibility with
-``from routing.strategies import FixedRatioStrategy`` callers.
+``routing_parameter.local_fraction``). It is unrelated to the per-model router
+strategy registry of the package ``__init__`` (``register_strategy`` /
+``build_router``).
 """
 
 from __future__ import annotations

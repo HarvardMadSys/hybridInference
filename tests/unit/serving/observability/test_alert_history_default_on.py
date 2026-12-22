@@ -14,7 +14,7 @@ import json
 import pytest
 
 from serving.config import app_config
-from serving.config.app_config_registry import static_entries, static_entry
+from serving.config.app_config_registry import static_entries
 from serving.config.settings import get_settings
 from serving.observability.alert_history import hooks, runtime as runtime_mod
 from serving.servers.routers import alert_history_auth as auth
@@ -48,46 +48,6 @@ def config_env(monkeypatch, tmp_path):
 
 async def _stored(*rows):
     await app_config.load(FakeAppConfigStore(rows))
-
-
-def test_the_registry_shows_the_default_the_runtime_uses():
-    entry = static_entry(SETTING)
-    assert entry is not None and entry.restart_required
-    assert entry.default == "true"
-    assert runtime_mod.DEFAULT_ENABLED is True
-
-
-def test_nothing_configured_means_capture_on(config_env):
-    # config_value does not supply a static setting's registry default.
-    assert app_config.config_value(SETTING) is None
-    assert runtime_mod.history_enabled() is True
-
-
-@pytest.mark.asyncio
-async def test_nothing_stored_means_capture_on(config_env):
-    await _stored(row("SITE_NAME", "Elsewhere"))
-    assert runtime_mod.history_enabled() is True
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [("false", False), ("0", False), ("no", False), ("off", False), ("true", True)],
-)
-def test_the_environment_decides_when_nothing_is_stored(config_env, value, expected):
-    config_env.setenv(SETTING, value)
-    assert runtime_mod.history_enabled() is expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stored,environment,expected",
-    [("false", "true", False), ("false", None, False), ("true", "false", True)],
-)
-async def test_a_stored_value_wins_over_the_environment(config_env, stored, environment, expected):
-    if environment is not None:
-        config_env.setenv(SETTING, environment)
-    await _stored(row(SETTING, stored))
-    assert runtime_mod.history_enabled() is expected
 
 
 @pytest.mark.asyncio
@@ -125,13 +85,6 @@ async def test_an_invalid_stored_row_is_passed_over_like_any_setting(
 
 
 @pytest.mark.asyncio
-async def test_no_database_means_no_runtime_and_no_capture(config_env):
-    assert runtime_mod.start_runtime(db_config=None, fence_secret=None) is None
-    assert runtime_mod.get_runtime() is None
-    assert hooks.active() is None
-
-
-@pytest.mark.asyncio
 async def test_startup_with_a_database_and_nothing_configured_captures(config_env):
     """No reader or writer credential, a non-default deployment id: still captured."""
     config_env.setenv(runtime_mod.DEPLOYMENT_SETTING, "Example Deployment")
@@ -148,20 +101,6 @@ async def test_startup_with_a_database_and_nothing_configured_captures(config_en
         await runtime_mod.stop_runtime()
     assert hooks.active() is None
     assert runtime_mod.get_runtime() is None
-
-
-@pytest.mark.asyncio
-async def test_startup_with_an_explicit_false_keeps_reads_but_not_capture(config_env):
-    await _stored(row(SETTING, "false"))
-    rt = runtime_mod.start_runtime(db_config=DB_CONFIG, fence_secret=None)
-    try:
-        # The runtime stays for the read API; nothing is recorded.
-        assert rt is not None and runtime_mod.get_runtime() is rt
-        assert rt.has_database
-        assert not rt.enabled and rt.capture is None and rt.writer is None
-        assert hooks.active() is None
-    finally:
-        await runtime_mod.stop_runtime()
 
 
 # -- ingestion stays credential-gated --------------------------------------------

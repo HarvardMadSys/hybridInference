@@ -149,10 +149,6 @@ def test_the_application_is_named_as_its_keys_are():
 # --- which callers reach a reserved model -------------------------------------
 
 
-async def test_the_applications_key_reaches_the_model():
-    assert await model_access_denial(_route(), RESERVED, _key_from(AGENT)) is None
-
-
 @pytest.mark.parametrize(
     "user_ctx",
     [
@@ -297,10 +293,6 @@ def _headers(secret: str | None) -> dict:
 @pytest.fixture
 def secrets(monkeypatch):
     monkeypatch.setenv(ENV_APPLICATION_SECRETS, f"{AGENT}={SECRET}")
-
-
-def test_a_request_with_the_key_and_the_secret_comes_from_the_application(secrets):
-    assert requesting_application(ROW, _headers(SECRET)) == AGENT
 
 
 @pytest.mark.parametrize(

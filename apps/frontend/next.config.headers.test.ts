@@ -2,7 +2,8 @@
 //
 // pgAdmin and the agent web app are other applications served under /pgadmin
 // and /agents, with their own scripts, framing and headers; everything else is
-// the console or the gateway behind it.
+// the console or the gateway behind it. Their route handlers fill in what an
+// app leaves out, which their own tests (route.test.ts) hold them to.
 
 import { describe, expect, it } from 'vitest';
 

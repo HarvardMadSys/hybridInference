@@ -41,7 +41,7 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_db_logger,
+    get_db_pool,
     get_log_store,
     get_operational_store,
     verify_admin_access,
@@ -53,11 +53,13 @@ from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
     _round_or_none,
     request_source_is_batch,
+    require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
 )
 from serving.servers.routers.admin._refreshing_cache import RefreshingResult
-from serving.storage import admin_view_results, perf_metrics_index
+from serving.storage import account_rows, admin_view_results, perf_metrics_index
+from serving.storage.pools import DatabaseBusyError
 from serving.storage.utils import coerce_json_object
 from serving.utils.logging import get_logger
 
@@ -302,6 +304,16 @@ _OFFLOAD_SUMMARY_MAX_GROUPS = 100
 # gets this long, side by side with the page; past it, Postgres cancels it and the
 # list goes out with a lower bound and ``has_more`` instead of a total.
 _RECENT_REQUESTS_COUNT_BUDGET_MS = 3000
+# One account's page, read newest first through the account's own rows
+# (``account_id`` with nothing but a time range beside it): it reads at most
+# ``offset + limit + 1`` of them, so this is a backstop. Past it the list answers
+# a 503, as the user Requests page does, rather than holding a pool connection
+# for the general pool's minute.
+_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS = 5000
+_ACCOUNT_PAGE_READ_SETTINGS = (
+    f"SET LOCAL statement_timeout = '{_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS}ms'; "
+    f"{account_rows.NEWEST_FIRST_READ_SETTINGS}"
+)
 # Totals per filter tuple, so paging through one filtered list counts it once.
 # A count that ran past the budget is cached as None: it would again on the next
 # page. Longer-lived than the summaries above because paging is slower than
@@ -367,7 +379,7 @@ def _perf_distribution_from_row(row: Any, prefix: str) -> AdminRequestPerfDistri
 async def admin_get_request_metrics(
     source: str | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestMetricsResponse:
     """Return request count trends for admin dashboard lookback windows.
 
@@ -399,11 +411,10 @@ async def admin_get_request_metrics(
     # Validated (a 422) before any work, as the list validates it.
     resolve_request_source_filter(source)
     source = source or "all"
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     per_window = await request_volume.load_window_buckets(
-        db_logger.pool,
+        pool,
         [
             (window_minutes, bucket_minutes)
             for *_, window_minutes, bucket_minutes in REQUEST_METRIC_WINDOWS
@@ -456,7 +467,7 @@ async def admin_get_request_metrics(
     )
 
 
-async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsResponse:
+async def _load_performance_metrics(pool: asyncpg.Pool) -> AdminPerformanceMetricsResponse:
     """Return prompt/response length and latency distributions per lookback window.
 
     For each window, computes percentiles (p50/p90/p95/p99), mean/min/max, count,
@@ -471,15 +482,12 @@ async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsRespons
 
     Only successful requests (status_code 200-399) are included.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-
     token_edges = list(_TOKEN_HISTOGRAM_EDGES)
     latency_edges = list(_LATENCY_HISTOGRAM_EDGES)
     throughput_edges = list(_THROUGHPUT_HISTOGRAM_EDGES)
 
     windows: list[AdminPerformanceMetricsWindow] = []
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         for key, label, window_minutes, _bucket_minutes in REQUEST_METRIC_WINDOWS:
             # The count and the histogram read one snapshot, and one NOW(): read
             # in two, a row committed between them lands in a bucket but not in
@@ -627,13 +635,13 @@ async def _load_performance_metrics(db_logger) -> AdminPerformanceMetricsRespons
 
 
 async def _get_cached_performance_metrics(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     refresh: bool = False,
 ) -> AdminPerformanceMetricsResponse:
     """Performance metrics from :data:`PERFORMANCE_METRICS`; ``refresh`` starts new ones."""
     served = await PERFORMANCE_METRICS.get(
-        db_logger.pool, lambda: _load_performance_metrics(db_logger), refresh=refresh
+        pool, lambda: _load_performance_metrics(pool), refresh=refresh
     )
     response = served.value or AdminPerformanceMetricsResponse(generated_at=None, windows=[])
     return response.model_copy(
@@ -641,7 +649,7 @@ async def _get_cached_performance_metrics(
     )
 
 
-async def warm_performance_caches(db_logger) -> None:
+async def warm_performance_caches(pool: asyncpg.Pool) -> None:
     """Prepare Routing → Performance's cached views before the first admin asks.
 
     First the admin views' background indexes on api_logs -- the performance
@@ -651,29 +659,27 @@ async def warm_performance_caches(db_logger) -> None:
     starting gateway adds one heavy scan at a time. A failure is logged and
     left to the next start; the views work without the indexes, only slower.
     """
-    pool = db_logger.pool
     try:
         await perf_metrics_index.ensure_index(pool)
     except Exception:
         logger.exception("api_logs background indexes: build failed")
-    await PERFORMANCE_METRICS.warm(pool, lambda: _load_performance_metrics(db_logger))
-    await TTFT_SCATTER.warm(pool, lambda: _load_ttft_scatter(db_logger))
+    await PERFORMANCE_METRICS.warm(pool, lambda: _load_performance_metrics(pool))
+    await TTFT_SCATTER.warm(pool, lambda: _load_ttft_scatter(pool))
 
 
 @router.get("/performance-metrics", response_model=AdminPerformanceMetricsResponse)
 async def admin_get_performance_metrics(
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminPerformanceMetricsResponse:
     """Return performance distributions, at most a few minutes old.
 
     ``generated_at`` says when they were computed; ``refresh`` starts a new
     computation and returns at once, with ``refreshing`` set while it runs.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-    return await _get_cached_performance_metrics(db_logger, refresh=refresh)
+    pool = require_db_pool(pool)
+    return await _get_cached_performance_metrics(pool, refresh=refresh)
 
 
 @router.get("/ttft-scatter", response_model=AdminTtftScatterResponse)
@@ -681,7 +687,7 @@ async def admin_get_ttft_scatter(
     refresh: bool = False,
     provider: str | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminTtftScatterResponse:
     """Return TTFT vs input length scatter data, at most a few minutes old.
 
@@ -693,11 +699,8 @@ async def admin_get_ttft_scatter(
     provider at a time, and every provider's series together run to megabytes;
     the whole scatter is still what is computed and kept.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-    served = await TTFT_SCATTER.get(
-        db_logger.pool, lambda: _load_ttft_scatter(db_logger), refresh=refresh
-    )
+    pool = require_db_pool(pool)
+    served = await TTFT_SCATTER.get(pool, lambda: _load_ttft_scatter(pool), refresh=refresh)
     response = served.value or AdminTtftScatterResponse(generated_at=None, models=[])
     update: dict[str, Any] = {
         "refreshing": served.refreshing,
@@ -708,7 +711,7 @@ async def admin_get_ttft_scatter(
     return response.model_copy(update=update)
 
 
-async def _load_ttft_scatter(db_logger) -> AdminTtftScatterResponse:
+async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
     """Return TTFT vs input length scatter data per (model, provider).
 
     For each (model_id, provider) pair, returns up to the last 1000 successful
@@ -722,7 +725,7 @@ async def _load_ttft_scatter(db_logger) -> AdminTtftScatterResponse:
     true iff `cache_read_tokens > 0`, false iff it is a measured zero, and
     null when the provider did not report cache usage.
     """
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             WITH ranked AS (
@@ -870,10 +873,11 @@ def _build_recent_requests_filters(
     *,
     days: int,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
-    errors_only: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -926,6 +930,14 @@ def _build_recent_requests_filters(
         )
         needs_user_join = True
 
+    if account_id:
+        # Exact, unlike the substring search above: one account's requests, as
+        # Admin → Users lists them for the account it shows. A range of
+        # ``idx_api_logs_user_cost``, where the search can use no index and
+        # reads every account's rows of the lookback until it has a page.
+        params.append(account_id)
+        clauses.append(f"l.user_id = ${len(params)}")
+
     if session_id:
         # Exact match, and on the column rather than ``metadata->>'session_id'``:
         # a session id is an identifier a caller either has or does not, and the
@@ -936,7 +948,12 @@ def _build_recent_requests_filters(
         params.append(session_id)
         clauses.append(f"l.session_id = ${len(params)}")
 
-    if model_id:
+    if model_id and model_exact:
+        # One model's requests and no other's, as a link to them means: a
+        # substring would take in every model whose id contains this one.
+        params.append(model_id)
+        clauses.append(f"l.model_id = ${len(params)}")
+    elif model_id:
         params.append(_escape_ilike_substring_term(model_id))
         clauses.append(f"l.model_id ILIKE '%' || ${len(params)} || '%' ESCAPE '\\'")
 
@@ -945,11 +962,9 @@ def _build_recent_requests_filters(
         params.append(status_code)
 
     # Outcome class: errors, errors excluding client disconnects, or the
-    # disconnects on their own. Supersedes the older ``errors_only`` boolean,
-    # which is still honored (as ``outcome="errors"``) when no outcome is given.
-    # The predicate is constant, so it composes with the LIMIT/OFFSET
-    # placeholders a caller appends after these params.
-    outcome_sql = resolve_request_outcome_filter(outcome, errors_only=errors_only)
+    # disconnects on their own. The predicate is constant, so it composes with
+    # the LIMIT/OFFSET placeholders a caller appends after these params.
+    outcome_sql = resolve_request_outcome_filter(outcome)
     if outcome_sql:
         clauses.append(outcome_sql)
 
@@ -1026,10 +1041,11 @@ async def admin_list_recent_requests(
     offset: int = 0,
     days: int = 7,
     user_id: str | None = None,
+    account_id: str | None = None,
     session_id: str | None = None,
     model_id: str | None = None,
+    model_exact: bool = False,
     status_code: int | None = None,
-    errors_only: bool = False,
     outcome: str | None = None,
     request_type: str | None = None,
     source: str | None = None,
@@ -1038,7 +1054,7 @@ async def admin_list_recent_requests(
     end_time: datetime | None = None,
     refresh: bool = False,
     admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRecentRequestsResponse:
     """List recent API requests across all users.
 
@@ -1052,18 +1068,24 @@ async def admin_list_recent_requests(
     - offset: Pagination offset
     - days: Lookback window in days (default: 7, clamped to [1, 90])
     - user_id: Filter by user ID, name, or email (substring match)
+    - account_id: Filter to one account's requests (exact match on
+      ``api_logs.user_id``): Admin → Users lists an account's requests by it.
+      With nothing but a time range beside it, the page is read newest first,
+      ties broken by cost, through the account's own rows only
+      (:mod:`serving.storage.account_rows`), however the planner estimates it,
+      under a statement timeout past which the list answers a 503
     - session_id: Filter to one session (exact match on ``api_logs.session_id``)
-    - model_id: Filter by model ID
+    - model_id: Filter by model ID (substring match)
+    - model_exact: Match ``model_id`` exactly instead: one model's requests,
+      as the Request log opens them from a model's "See the errors" link
     - status_code: Filter by HTTP status code
-    - errors_only: If true, only show requests with errors. Equivalent to
-      ``outcome=errors``; kept for existing callers and bookmarked URLs
     - outcome: Outcome class to show — ``"all"``, ``"errors"`` (every non-2xx/3xx
       or errored row, client disconnects included), ``"client_disconnect"``
       (status 499 only), ``"errors_excluding_disconnects"`` (real failures,
       with the 499s filtered out) or ``"model_queued"`` (an on-demand model's
       upstream answering that it waits for capacity: a wait, so in neither
-      error class). Wins over ``errors_only``; an unrecognized value is a 422
-      rather than a silently unfiltered page
+      error class). An unrecognized value is a 422 rather than a silently
+      unfiltered page
     - request_type: ``"embedding"`` to show only embedding requests, ``"chat"``
       to exclude them; any other value (or omission) applies no type filter
     - source: ``"interactive"`` for the requests callers made directly,
@@ -1079,8 +1101,7 @@ async def admin_list_recent_requests(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
@@ -1089,10 +1110,11 @@ async def admin_list_recent_requests(
     where_clauses, params, needs_user_join = _build_recent_requests_filters(
         days=days,
         user_id=user_id,
+        account_id=account_id,
         session_id=session_id,
         model_id=model_id,
+        model_exact=model_exact,
         status_code=status_code,
-        errors_only=errors_only,
         outcome=outcome,
         request_type=request_type,
         source=source,
@@ -1101,13 +1123,28 @@ async def admin_list_recent_requests(
         end_time=end_time,
     )
     where_sql = "WHERE " + " AND ".join(where_clauses)
+    # One account's page is read through that account's rows alone, newest
+    # first, when nothing but a time range narrows them: such a page reads at
+    # most ``offset + limit + 1`` of the account's rows. Left to its estimates,
+    # the planner walks the timestamp index across every account's rows of the
+    # lookback for an account with few recent requests, or one its statistics
+    # count as heavy: the panel of such an account took the general pool's
+    # minute and then failed. Any other filter keeps the planner's choice: with
+    # the order forced, a filter few of a busy account's rows match would read
+    # all of its rows of the lookback to find them, and an exact session or
+    # batch has a narrower index of its own.
+    account_range, _, _ = _build_recent_requests_filters(
+        days=days, account_id=account_id, start_time=start_time, end_time=end_time
+    )
+    by_account = bool(account_id) and where_clauses == account_range
+    order_sql = account_rows.newest_first("l") if by_account else "l.timestamp DESC"
 
     # Only join users when a filter needs it — u.user_name/u.email are only
     # referenced by the user predicate, and api_logs is high-volume so the join
     # is worth avoiding otherwise.
     count_join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     count_sql = f"SELECT COUNT(*) as total FROM api_logs l {count_join_sql}{where_sql}"
-    count_key: _RecentRequestsCountKey = (id(db_logger.pool), count_sql, tuple(params))
+    count_key: _RecentRequestsCountKey = (id(pool), count_sql, tuple(params))
     cached = (
         None
         if refresh
@@ -1160,13 +1197,23 @@ async def admin_list_recent_requests(
             FROM api_logs l
             LEFT JOIN users u ON u.id = l.user_id
             {where_sql}
-            ORDER BY l.timestamp DESC
+            ORDER BY {order_sql}
             LIMIT ${limit_idx} OFFSET ${offset_idx}
             """
 
     async def _fetch_page() -> list[Any]:
-        async with db_logger.pool.acquire() as conn:
-            return await conn.fetch(page_sql, *params, limit + 1, offset)
+        async with pool.acquire() as conn:
+            if not by_account:
+                return await conn.fetch(page_sql, *params, limit + 1, offset)
+            try:
+                async with conn.transaction(readonly=True):
+                    await conn.execute(_ACCOUNT_PAGE_READ_SETTINGS)
+                    return await conn.fetch(page_sql, *params, limit + 1, offset)
+            except asyncpg.QueryCanceledError as exc:
+                # Stopped at its statement timeout: the database is too slow just now.
+                raise DatabaseBusyError(
+                    f"an account's recent requests ran past {_ACCOUNT_PAGE_STATEMENT_TIMEOUT_MS} ms"
+                ) from exc
 
     total: int | None
     if cached is not None:
@@ -1176,7 +1223,7 @@ async def admin_list_recent_requests(
         # Side by side, on two connections: the page is never held up by a
         # count beyond the count's own budget.
         rows, total = await asyncio.gather(
-            _fetch_page(), _count_recent_requests(db_logger.pool, count_sql, params)
+            _fetch_page(), _count_recent_requests(pool, count_sql, params)
         )
         _perf_cache_put(_RECENT_REQUESTS_COUNT_CACHE, count_key, (total,))
     has_more = len(rows) > limit
@@ -1244,7 +1291,7 @@ async def admin_list_recent_requests(
 
 
 async def _load_request_perf_breakdown(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1298,7 +1345,7 @@ async def _load_request_perf_breakdown(
     group_limit_idx = len(params) + 1
     params.append(_PERF_BREAKDOWN_MAX_GROUPS + 1)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1396,7 +1443,7 @@ async def _load_request_perf_breakdown(
 
 
 async def _get_cached_request_perf_breakdown(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1410,7 +1457,7 @@ async def _get_cached_request_perf_breakdown(
 ) -> AdminRequestPerfBreakdownResponse:
     """Load the per-route breakdown, reusing a recent result for these filters."""
     key: _PerfBreakdownKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -1434,7 +1481,7 @@ async def _get_cached_request_perf_breakdown(
                 return cached
 
         response = await _load_request_perf_breakdown(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -1463,7 +1510,7 @@ async def admin_recent_requests_performance(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestPerfBreakdownResponse:
     """Return TTFT / decode-throughput percentiles per served (model, endpoint).
 
@@ -1483,17 +1530,16 @@ async def admin_recent_requests_performance(
       ``/recent-requests``
     - refresh: Bypass the short-lived per-filter cache (the panel's Refresh)
 
-    ``errors_only``, ``outcome`` and ``status_code`` are deliberately not
-    accepted — this view is always scoped to successful requests.
+    ``outcome`` and ``status_code`` are deliberately not accepted — this view
+    is always scoped to successful requests.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_breakdown(
-        db_logger,
+        pool,
         days=days,
         hours=hours,
         user_id=user_id,
@@ -1507,7 +1553,7 @@ async def admin_recent_requests_performance(
 
 
 async def _load_request_offloads(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1554,7 +1600,7 @@ async def _load_request_offloads(
     join_sql = "LEFT JOIN users u ON u.id = l.user_id " if needs_user_join else ""
     failed_sql = REQUEST_OUTCOME_FILTERS["errors_excluding_disconnects"]
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1619,7 +1665,7 @@ async def _load_request_offloads(
 
 
 async def _get_cached_request_offloads(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1632,7 +1678,7 @@ async def _get_cached_request_offloads(
 ) -> AdminRequestOffloadsResponse:
     """Load the offload summary, reusing a recent result for these filters."""
     key: _PerfBreakdownKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -1655,7 +1701,7 @@ async def _get_cached_request_offloads(
                 return cached
 
         response = await _load_request_offloads(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -1682,7 +1728,7 @@ async def admin_recent_requests_offloads(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestOffloadsResponse:
     """Count the requests each model sent to its offload route, per offload route.
 
@@ -1699,16 +1745,15 @@ async def admin_recent_requests_offloads(
       ``/recent-requests``
     - refresh: Bypass the short-lived per-filter cache (the tab's Refresh)
 
-    ``errors_only``, ``outcome`` and ``status_code`` are not accepted: every
-    offloaded request is counted, and ``failed_count`` says how many failed.
+    ``outcome`` and ``status_code`` are not accepted: every offloaded request
+    is counted, and ``failed_count`` says how many failed.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     return await _get_cached_request_offloads(
-        db_logger,
+        pool,
         days=max(1, min(days, 90)),
         user_id=user_id,
         session_id=session_id,
@@ -1772,7 +1817,7 @@ def _trend_grid(
 
 
 async def _load_request_perf_trend(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1801,9 +1846,6 @@ async def _load_request_perf_trend(
     against the same grouping keys). The UI passes the route it opened, so a
     quiet route the traffic ranking would have dropped is still available.
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
-
     bucket_minutes = _trend_bucket_minutes(days, hours)
     # One clock for the WHERE bound and the grid, so the grid's first slot is the
     # bucket the window's oldest row floors into.
@@ -1841,7 +1883,7 @@ async def _load_request_perf_trend(
     # the whole picture.
     params.append(_PERF_TREND_MAX_SERIES + 1)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             f"""
             WITH base AS (
@@ -1950,7 +1992,7 @@ async def _load_request_perf_trend(
 
 
 async def _get_cached_request_perf_trend(
-    db_logger,
+    pool: asyncpg.Pool,
     *,
     days: int,
     user_id: str | None,
@@ -1966,7 +2008,7 @@ async def _get_cached_request_perf_trend(
 ) -> AdminRequestPerfTrendResponse:
     """Load the per-route trend, reusing a recent result for these filters."""
     key: _PerfTrendKey = (
-        id(db_logger.pool),
+        id(pool),
         days,
         user_id or None,
         session_id or None,
@@ -1990,7 +2032,7 @@ async def _get_cached_request_perf_trend(
                 return cached
 
         response = await _load_request_perf_trend(
-            db_logger,
+            pool,
             days=days,
             user_id=user_id,
             session_id=session_id,
@@ -2023,7 +2065,7 @@ async def admin_recent_requests_performance_trend(
     batch_id: str | None = None,
     refresh: bool = False,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRequestPerfTrendResponse:
     """Return TTFT / decode-throughput trends per served (model, endpoint).
 
@@ -2047,12 +2089,11 @@ async def admin_recent_requests_performance_trend(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
     days, hours = _clamp_perf_window(days, hours)
     return await _get_cached_request_perf_trend(
-        db_logger,
+        pool,
         days=days,
         hours=hours,
         user_id=user_id,
@@ -2074,7 +2115,7 @@ async def admin_recent_requests_performance_trend(
 async def admin_get_recent_request_content(
     request_id: str,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool: asyncpg.Pool | None = Depends(get_db_pool),
 ) -> AdminRecentRequestContentResponse:
     """Return prompt + response for a single api_logs row.
 
@@ -2084,10 +2125,9 @@ async def admin_get_recent_request_content(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db_logger or not db_logger.pool:
-        raise HTTPException(500, "Database not configured")
+    pool = require_db_pool(pool)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "SELECT prompt, response FROM api_logs WHERE request_id = $1 LIMIT 1",
             request_id,

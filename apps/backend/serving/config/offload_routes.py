@@ -10,6 +10,7 @@ periodically so a change made elsewhere converges.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from threading import RLock
@@ -127,12 +128,9 @@ class OffloadRouteRecord:
 class OffloadRouteResolver:
     """Hold every model's offload policy for synchronous routing reads.
 
-    Local writes and reloads are fenced by one generation counter, as
-    ``RouteWiseSettingsResolver`` does: a reload publishes its result only if no
-    admin write and no newer reload happened while its query was in flight, so a
-    slow read can never resurrect a policy that was just cleared, or replace one
-    that was just set. A fenced reload is simply dropped; the next one picks up
-    whatever it missed.
+    Serialize reloads so a periodic poll cannot invalidate a routing sync
+    still waiting for its rows. Local writes advance the generation so an
+    older read cannot undo a newly set or cleared policy.
     """
 
     def __init__(self, store: Any) -> None:
@@ -140,11 +138,15 @@ class OffloadRouteResolver:
         self._records: dict[str, OffloadRouteRecord] = {}
         self._generation = 0
         self._lock = RLock()
+        self._reload_lock = asyncio.Lock()
 
     async def load_all(self) -> bool:
         """Reload every policy and return whether the published snapshot changed."""
+        async with self._reload_lock:
+            return await self._reload()
+
+    async def _reload(self) -> bool:
         with self._lock:
-            self._generation += 1
             generation = self._generation
 
         rows = await self._store.list_settings()

@@ -23,6 +23,7 @@ import {
   sendTestBroadcastEmail,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { relTime } from '@/lib/utils/formatTime';
 import { userAccountLabel } from '@/lib/utils/userLabel';
 import {
   AdminEmptyState,
@@ -66,19 +67,6 @@ const STATUS_LABELS: Record<string, string> = {
   pending_approval: 'Pending approval',
   rejected: 'Rejected',
 };
-
-function relTime(s: string | null): string {
-  if (!s) return 'Never';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 30) return `${d}d ago`;
-  return new Date(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
 
 /** A recipient preview, with the request it was computed for. */
 type CountedPreview = BroadcastPreviewResponse & { key: string };

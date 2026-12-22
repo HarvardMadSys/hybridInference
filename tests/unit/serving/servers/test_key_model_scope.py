@@ -48,13 +48,13 @@ def _key_ctx(allowed: list[str] | None) -> dict:
     return ctx
 
 
-def _app(router_cls, user_ctx: dict, mock_db_logger) -> FastAPI:
+def _app(router_cls, user_ctx: dict, mock_db_pools) -> FastAPI:
     router_exec = FixedRouter()
     for model in (ALLOWED, OTHER):
         router_exec.register_route(model, [(DummyAdapter(_mk_cfg(model)), 1.0)])
 
     app = FastAPI()
-    app.state.services = AppServices(router=router_exec, db_logger=mock_db_logger)
+    app.state.services = AppServices(router=router_exec, db_pools=mock_db_pools)
     install_error_handlers(app)
     app.dependency_overrides[verify_api_key] = lambda: user_ctx
     app.dependency_overrides[optional_verify_api_key] = lambda: user_ctx
@@ -90,8 +90,8 @@ _SURFACES = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_key_cannot_call_a_model_outside_its_allowlist(module, path, body, mock_db_logger):
-    app = _app(module, _key_ctx([ALLOWED]), mock_db_logger)
+async def test_a_key_cannot_call_a_model_outside_its_allowlist(module, path, body, mock_db_pools):
+    app = _app(module, _key_ctx([ALLOWED]), mock_db_pools)
 
     refused = await _post(app, path, body(OTHER))
     unknown = await _post(app, path, body("no-such-model"))
@@ -105,24 +105,24 @@ async def test_a_key_cannot_call_a_model_outside_its_allowlist(module, path, bod
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_key_can_call_the_models_it_allows(module, path, body, mock_db_logger):
-    app = _app(module, _key_ctx([ALLOWED]), mock_db_logger)
+async def test_a_key_can_call_the_models_it_allows(module, path, body, mock_db_pools):
+    app = _app(module, _key_ctx([ALLOWED]), mock_db_pools)
 
     assert (await _post(app, path, body(ALLOWED))).status_code != status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_key_without_an_allowlist_is_unaffected(module, path, body, mock_db_logger):
-    app = _app(module, _key_ctx(None), mock_db_logger)
+async def test_a_key_without_an_allowlist_is_unaffected(module, path, body, mock_db_pools):
+    app = _app(module, _key_ctx(None), mock_db_pools)
 
     for model in (ALLOWED, OTHER):
         assert (await _post(app, path, body(model))).status_code != status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
-async def test_the_model_listing_shows_only_the_keys_models(mock_db_logger):
-    app = _app(models, _key_ctx([ALLOWED]), mock_db_logger)
+async def test_the_model_listing_shows_only_the_keys_models(mock_db_pools):
+    app = _app(models, _key_ctx([ALLOWED]), mock_db_pools)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         listed = (await client.get("/v1/models")).json()
@@ -171,9 +171,9 @@ def _project_ctx(allowed: list[str] | None) -> dict:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_a_project_cannot_call_a_model_outside_its_allowlist(
-    module, path, body, mock_db_logger
+    module, path, body, mock_db_pools
 ):
-    app = _app(module, _project_ctx([ALLOWED]), mock_db_logger)
+    app = _app(module, _project_ctx([ALLOWED]), mock_db_pools)
 
     refused = await _post(app, path, body(OTHER))
     unknown = await _post(app, path, body("no-such-model"))
@@ -183,8 +183,8 @@ async def test_a_project_cannot_call_a_model_outside_its_allowlist(
 
 
 @pytest.mark.asyncio
-async def test_the_model_listing_shows_only_the_projects_models(mock_db_logger):
-    app = _app(models, _project_ctx([ALLOWED]), mock_db_logger)
+async def test_the_model_listing_shows_only_the_projects_models(mock_db_pools):
+    app = _app(models, _project_ctx([ALLOWED]), mock_db_pools)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         listed = (await client.get("/v1/models")).json()
@@ -215,7 +215,7 @@ def test_absent_or_empty_project_allowlist_means_unrestricted():
 
 
 @pytest.mark.asyncio
-async def test_the_key_description_reports_the_project_and_effective_models(mock_db_logger):
+async def test_the_key_description_reports_the_project_and_effective_models(mock_db_pools):
     ctx = _key_ctx(["canonical-model", "other-model"])
     ctx.update(
         {
@@ -231,7 +231,7 @@ async def test_the_key_description_reports_the_project_and_effective_models(mock
         }
     )
     ctx[PROJECT_ALLOWED_MODELS_KEY] = ["canonical-model"]
-    app = _app(models, ctx, mock_db_logger)
+    app = _app(models, ctx, mock_db_pools)
     from serving.servers.auth import verify_api_key_for_balance
 
     app.dependency_overrides[verify_api_key_for_balance] = lambda: ctx

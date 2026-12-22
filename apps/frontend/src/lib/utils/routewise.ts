@@ -1,10 +1,12 @@
-import type { AdminRecentRequestItem } from '@/lib/api/admin';
+import type { AdminRecentRequestItem, AdminRouteWiseDecision } from '@/lib/api/admin';
 import type { RecentRequestItem } from '@/lib/api/user';
 
 export function formatRouteWiseDecision(
   req: AdminRecentRequestItem | RecentRequestItem,
 ): string | null {
-  const rw = req.routewise;
+  // A user's own row carries only the provider type and `backup_won`; the
+  // other fields read here are an operator's row's.
+  const rw: AdminRouteWiseDecision | null | undefined = req.routewise;
   if (!rw) return null;
 
   const providerType = rw.selected_provider_type ?? 'routewise';
