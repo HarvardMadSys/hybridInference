@@ -395,9 +395,9 @@ def validate(key: str, text: str, *, in_force: bool = False) -> None:
     pairs, _ = _parse_pairs(text)
     if kind not in ("distribution", "branding"):
         _credentials(pairs, in_force=in_force)
-    elif kind == "distribution" and pairs:
-        _credentials(pairs, references=False)
     check(kind, parse(text), in_force=in_force)
+    if kind == "distribution" and pairs:
+        _credentials(pairs, references=False)
 
 
 def check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
