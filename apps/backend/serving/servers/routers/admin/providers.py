@@ -34,7 +34,7 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_db_logger,
+    get_db_pool,
     get_operational_store,
     get_services,
     verify_admin_access,
@@ -253,7 +253,7 @@ async def admin_provider_stats(
     from_: datetime | None = Query(default=None, alias="from"),
     to: datetime | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
     services=Depends(get_services),
 ) -> ProviderStatsResponse:
     """Return hourly performance stats for a provider, optionally filtered by model.
@@ -271,7 +271,7 @@ async def admin_provider_stats(
     rows.
     """
     del request  # accepted to match other admin handlers; pool comes from Depends
-    if not db_logger or not db_logger.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="database unavailable")
 
     now = datetime.now(UTC)
@@ -293,7 +293,7 @@ async def admin_provider_stats(
 
     fetch_all_models = model_id == "__all__"
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         if fetch_all_models:
             rows = await conn.fetch(
                 """
@@ -396,12 +396,12 @@ async def admin_provider_observability(
     from_: datetime | None = Query(default=None, alias="from"),
     to: datetime | None = None,
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
     services=Depends(get_services),
 ) -> ProviderObservabilityResponse:
     """Return provider-scoped error and prompt-cache stats over a bounded window."""
     del request
-    if not db_logger or not db_logger.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="database unavailable")
     if not _is_reportable_performance_provider(provider):
         raise HTTPException(status_code=400, detail="provider must be an upstream provider")
@@ -425,7 +425,7 @@ async def admin_provider_observability(
 
     bucket_minutes = _observability_bucket_minutes(start, end)
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         totals_row = await conn.fetchrow(
             f"""
             SELECT
@@ -609,7 +609,7 @@ async def admin_provider_token_usage(
     request: Request,
     range: Literal["1h", "24h", "7d", "30d"] = "24h",
     _admin_id: str = Depends(verify_admin_access),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
     services=Depends(get_services),
 ) -> ProviderTokenUsageResponse:
     """Per-(provider, model_id) token totals + cost over a fixed window.
@@ -623,7 +623,7 @@ async def admin_provider_token_usage(
     summed in Python from the same rows to avoid a second DB hit.
     """
     del request
-    if not db_logger or not db_logger.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="database unavailable")
 
     delta = _TOKEN_USAGE_RANGES[range]
@@ -637,7 +637,7 @@ async def admin_provider_token_usage(
         end = end - timedelta(hours=1)
     start = end - delta
 
-    async with db_logger.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT

@@ -1,0 +1,6 @@
+{# Shibuya's base.html does not render Sphinx's `metatags` block, which
+   extensions such as sphinx-llm use for `rel="alternate" type="text/markdown"`
+   and `rel="describedby"` discovery links. #}
+{%- if metatags %}
+{{ metatags }}
+{%- endif %}

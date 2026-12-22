@@ -15,9 +15,9 @@ from serving.servers.routers import admin
 
 
 @pytest.mark.asyncio
-async def test_admin_stats_without_db_logger():
+async def test_admin_stats_without_db_pools():
     router = FixedRouter()
-    services = AppServices(router=router, db_logger=None)
+    services = AppServices(router=router)
     app = FastAPI()
     app.state.services = services  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"

@@ -12,6 +12,7 @@ import json
 import pytest
 import pytest_asyncio
 
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -38,31 +39,21 @@ async def _wipe(pool) -> None:
 
 @pytest_asyncio.fixture
 async def setup_store():
-    """A PostgresOperationalStore on an empty users table, without a marker.
-
-    The schema is built the way bootstrap builds it, ``DatabaseLogger`` first
-    and the operational store second, so both users DDL copies are exercised.
-    """
-    from serving.storage.database import DatabaseLogger
-
-    db_logger = DatabaseLogger(await postgres.worker_connect_kwargs())
+    """A PostgresOperationalStore on an empty users table, without a marker."""
+    db_pools = DatabasePools(await postgres.worker_connect_kwargs())
     try:
-        # Its pool (up to 10 connections) lets every claim below hold its own.
         with postgres.connecting(postgres.target().describe()):
-            await db_logger.initialize()
-    except BaseException:
-        await db_logger.cleanup()
-        raise
-
-    pool = db_logger.pool
-    store = PostgresOperationalStore(pool)
-    await store.initialize()
-    await _wipe(pool)
-    try:
-        yield store, pool
-    finally:
+            await db_pools.initialize()
+        pool = db_pools.pool
+        store = PostgresOperationalStore(pool)
+        await store.initialize()
         await _wipe(pool)
-        await db_logger.cleanup()
+        try:
+            yield store, pool
+        finally:
+            await _wipe(pool)
+    finally:
+        await db_pools.cleanup()
 
 
 def _claim(store: PostgresOperationalStore, n: int):

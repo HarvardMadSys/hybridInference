@@ -95,7 +95,7 @@ def _app(monkeypatch, upstream: _Upstream) -> FastAPI:
     runtime_settings.get_bool = AsyncMock(return_value=False)
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router, db_logger=None, log_store=None, runtime_settings=runtime_settings
+        router=router, log_store=None, runtime_settings=runtime_settings
     )
     install_error_handlers(app)
     for routes in (completions.router, compat.router, responses.router):

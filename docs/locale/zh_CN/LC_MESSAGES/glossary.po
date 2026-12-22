@@ -163,11 +163,12 @@ msgstr "router"
 #: ../glossary.md:56
 msgid ""
 "The per-model logic, set with `router`, that picks each request's route. "
-"`fixed` (the default) picks by weight and falls back to the others; "
-"`routewise` trades latency against cost."
+"`fixed` (the default) picks by weight and falls back to other routes. "
+"`routewise` balances latency and cost. `nimbus` checks whether a local "
+"engine can serve the request in time and sends overflow to cloud routes."
 msgstr ""
-"按模型配置、用 `router` 设置的逻辑，为每个请求挑选路由。`fixed`（默认）按权重挑选，失败时回退到其他路由；`routewise` "
-"在延迟和成本之间权衡。"
+"按模型配置的 `router` 决定每个请求走哪条路由。默认的 `fixed` 按权重选择路由，失败时回退到其他路由。`routewise` "
+"在延迟和成本之间权衡。`nimbus` 判断本地引擎能否及时处理请求，将超出本地处理能力的请求转到云端。"
 
 #: ../glossary.md:60
 msgid "Weight"

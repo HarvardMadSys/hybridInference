@@ -46,6 +46,7 @@ from serving.adapters.anthropic import (
     service_tier_refusal,
 )
 from serving.adapters.anthropic_aliases import resolve_anthropic_alias
+from serving.adapters.base import LOGPROB_TOKEN_IDS, logprob_token_ids_refusal
 from serving.adapters.reasoning_effort import declared_public_levels
 from serving.auto_mode import auto_mode_for
 from serving.batch.profiles import AnthropicProfile, profile_violation
@@ -453,6 +454,25 @@ def _lab_routes(ctx: AdmissionContext, canonical: str) -> bool:
     )
 
 
+def _batch_adapters(ctx: AdmissionContext, canonical: str, route: Any) -> list[Any]:
+    """The routes of *canonical* that may serve its batch work.
+
+    Those batch work may use now, or while the model is paused, the lab routes
+    it waits for.
+    """
+    lab_routes = _lab_routes(ctx, canonical)
+    adapters = _route_adapters(route)
+    return [
+        adapter
+        for adapter in adapters
+        if route_batch_allowed(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
+    ] or [
+        adapter
+        for adapter in adapters
+        if route_batch_paused(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
+    ]
+
+
 async def _admit_route_model(
     model: Any,
     ctx: AdmissionContext,
@@ -590,7 +610,13 @@ async def _admit_chat(body: dict[str, Any], ctx: AdmissionContext) -> str:
         ) from None
     if chat.stream:
         raise ItemRejected("invalid_request", "stream must not be true in a batch", param="stream")
-    canonical, _route = await _cached_route_model(chat.model, ctx, TARGET_CHAT)
+    canonical, route = await _cached_route_model(chat.model, ctx, TARGET_CHAT)
+    if chat.logprob_token_ids:
+        # Refused now, as the item would be when it runs (execute_chat), rather
+        # than once its batch has started.
+        refusal = logprob_token_ids_refusal(chat.model, _batch_adapters(ctx, canonical, route))
+        if refusal is not None:
+            raise ItemRejected("invalid_request", refusal, param=LOGPROB_TOKEN_IDS)
     return canonical
 
 
@@ -675,19 +701,7 @@ async def _admit_messages(body: dict[str, Any], ctx: AdmissionContext) -> str:
     canonical, route = await _cached_route_model(
         body["model"], ctx, TARGET_MESSAGES, resolve_anthropic_alias
     )
-    # Only the routes batch work may use can serve it: while the model is
-    # paused, the lab routes it waits for.
-    lab_routes = _lab_routes(ctx, canonical)
-    adapters = _route_adapters(route)
-    allowed = [
-        adapter
-        for adapter in adapters
-        if route_batch_allowed(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
-    ] or [
-        adapter
-        for adapter in adapters
-        if route_batch_paused(ctx.batch_routes, canonical, adapter, lab_routes=lab_routes)
-    ]
+    allowed = _batch_adapters(ctx, canonical, route)
     if not allowed:
         raise ItemRejected(
             BATCH_ROUTE_UNAVAILABLE, batch_route_refusal(body["model"]), status=400, param="model"

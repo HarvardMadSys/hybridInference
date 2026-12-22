@@ -45,7 +45,7 @@ async def client(mock_op_store, monkeypatch):
     app = FastAPI(title="Service Account Test")
     services = AppServices(
         router=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=mock_op_store,
         log_store=MagicMock(),
         routing_manager=None,

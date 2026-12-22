@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.auth.cookies import session_cookie_name
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, setup as setup_routes
 from serving.setup_state import (
@@ -78,7 +78,6 @@ def app(op_store: MagicMock) -> FastAPI:
     app.include_router(setup_routes.router)
     install_exception_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: None
     return app
 
 

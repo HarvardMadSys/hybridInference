@@ -46,7 +46,7 @@ def _app(monkeypatch) -> tuple[FastAPI, MagicMock, AsyncMock]:
     app.state.services = AppServices(
         router=MagicMock(),
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)

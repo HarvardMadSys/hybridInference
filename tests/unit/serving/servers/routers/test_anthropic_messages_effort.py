@@ -30,7 +30,7 @@ def _auth():
 
 
 @pytest_asyncio.fixture
-async def effort_client(mock_db_logger, mock_operational_store, mock_log_store):
+async def effort_client(mock_db_pools, mock_operational_store, mock_log_store):
     """Anthropic test client with one effort-capable model and one without."""
     from contextlib import asynccontextmanager
 
@@ -72,7 +72,7 @@ async def effort_client(mock_db_logger, mock_operational_store, mock_log_store):
 
     services = AppServices(
         router=re,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         routing_manager=None,

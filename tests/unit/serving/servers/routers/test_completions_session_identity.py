@@ -69,7 +69,7 @@ async def _wait_for_log_kwargs(mock_log_store, timeout: float = 2.0) -> dict[str
 
 @pytest.fixture
 def session_app(
-    monkeypatch, mock_db_logger, mock_log_store
+    monkeypatch, mock_db_pools, mock_log_store
 ) -> tuple[FastAPI, ParamCapturingAdapter]:
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     adapter = ParamCapturingAdapter(_cfg())
@@ -79,7 +79,7 @@ def session_app(
     app = FastAPI(title="Session Identity Test App")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
     )
     install_error_handlers(app)

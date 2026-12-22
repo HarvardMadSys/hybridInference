@@ -19,7 +19,6 @@ from serving import accounting
 from serving.accounting import AccountingPolicy
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -53,6 +52,7 @@ def cny(monkeypatch):
 @pytest.fixture
 def op_store():
     store = MagicMock()
+    store.log_admin_action = AsyncMock()
     store.list_projects = AsyncMock(return_value=[dict(_ROW)])
     store.get_project = AsyncMock(return_value=dict(_ROW))
     store.create_project = AsyncMock(return_value=dict(_ROW))
@@ -72,7 +72,6 @@ async def client(op_store):
     app.include_router(projects.router)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": "user-1"}
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: MagicMock(log_admin_action=AsyncMock())
     app.dependency_overrides[get_router] = lambda: None
     app.dependency_overrides[get_embedding_adapters] = lambda: {}
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None

@@ -54,7 +54,7 @@ def _route(model: str, location: str, modalities: list[str]) -> DummyAdapter:
     )
 
 
-def _app(mock_db_logger: Any, mock_log_store: Any, *, buffered: bool) -> FastAPI:
+def _app(mock_db_pools: Any, mock_log_store: Any, *, buffered: bool) -> FastAPI:
     router = FixedRouter()
     router.register_route(
         MUTED,
@@ -82,7 +82,7 @@ def _app(mock_db_logger: Any, mock_log_store: Any, *, buffered: bool) -> FastAPI
     app = FastAPI(title="Routing Refusal Test App")
     app.state.services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         log_store=mock_log_store,
         runtime_settings=runtime_settings,
     )
@@ -117,10 +117,10 @@ _MODES = [
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("stream", "buffered"), _MODES)
 async def test_media_only_a_muted_route_takes_is_a_400_the_client_does_not_retry(
-    monkeypatch, mock_db_logger, mock_log_store, stream: bool, buffered: bool
+    monkeypatch, mock_db_pools, mock_log_store, stream: bool, buffered: bool
 ):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    app = _app(mock_db_logger, mock_log_store, buffered=buffered)
+    app = _app(mock_db_pools, mock_log_store, buffered=buffered)
 
     resp = await _post(app, "/v1/chat/completions", _chat(MUTED, stream=stream))
 
@@ -139,7 +139,7 @@ async def test_media_only_a_muted_route_takes_is_a_400_the_client_does_not_retry
     ("model", "event"), [(MUTED, "stream_refused"), (DARK, "stream_failed")], ids=["400", "503"]
 )
 async def test_only_a_refusal_the_request_earned_is_kept_out_of_the_stream_failures(
-    monkeypatch, caplog, mock_db_logger, mock_log_store, model: str, event: str
+    monkeypatch, caplog, mock_db_pools, mock_log_store, model: str, event: str
 ):
     """The 400 is the client's to fix: no ``stream_failed`` event, no traceback (#2107).
 
@@ -147,7 +147,7 @@ async def test_only_a_refusal_the_request_earned_is_kept_out_of_the_stream_failu
     stream-failure alert is for.
     """
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    app = _app(mock_db_logger, mock_log_store, buffered=False)
+    app = _app(mock_db_pools, mock_log_store, buffered=False)
 
     with caplog.at_level(logging.INFO, logger="serving.servers.routers.completions_stream"):
         await _post(app, "/v1/chat/completions", _chat(model, stream=True))
@@ -163,10 +163,10 @@ async def test_only_a_refusal_the_request_earned_is_kept_out_of_the_stream_failu
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("stream", "buffered"), _MODES)
 async def test_a_media_route_that_cannot_take_it_right_now_is_a_503_that_says_so(
-    monkeypatch, mock_db_logger, mock_log_store, stream: bool, buffered: bool
+    monkeypatch, mock_db_pools, mock_log_store, stream: bool, buffered: bool
 ):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    app = _app(mock_db_logger, mock_log_store, buffered=buffered)
+    app = _app(mock_db_pools, mock_log_store, buffered=buffered)
 
     resp = await _post(app, "/v1/chat/completions", _chat(DARK, stream=stream))
 
@@ -181,10 +181,10 @@ async def test_a_media_route_that_cannot_take_it_right_now_is_a_503_that_says_so
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["plain", "sse"])
 async def test_responses_answers_the_refusal_as_chat_does(
-    monkeypatch, mock_db_logger, mock_log_store, stream: bool
+    monkeypatch, mock_db_pools, mock_log_store, stream: bool
 ):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    app = _app(mock_db_logger, mock_log_store, buffered=False)
+    app = _app(mock_db_pools, mock_log_store, buffered=False)
     image_input = [
         {
             "role": "user",
@@ -210,9 +210,9 @@ async def test_responses_answers_the_refusal_as_chat_does(
 
 
 @pytest.mark.asyncio
-async def test_text_still_goes_to_the_enabled_route(monkeypatch, mock_db_logger, mock_log_store):
+async def test_text_still_goes_to_the_enabled_route(monkeypatch, mock_db_pools, mock_log_store):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    app = _app(mock_db_logger, mock_log_store, buffered=False)
+    app = _app(mock_db_pools, mock_log_store, buffered=False)
 
     resp = await _post(
         app,

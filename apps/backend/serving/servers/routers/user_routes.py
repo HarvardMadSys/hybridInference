@@ -83,7 +83,8 @@ from serving.servers.auth import (
 from serving.servers.concurrency import get_user_concurrency_for_role
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
+    get_db_pool,
+    get_db_pools,
     get_embedding_adapters,
     get_log_store,
     get_model_visibility_resolver,
@@ -465,7 +466,6 @@ async def give_research_consent(
     request: Request,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> ResearchConsentResponse:
     """Record that the signed-in account consents to research use of its requests.
 
@@ -485,7 +485,7 @@ async def give_research_consent(
     if consented_at is None:
         raise UserNotFoundError(current_user["user_id"])
     await log_admin_action(
-        db_logger,
+        op_store,
         action="give_research_consent",
         details={"actor": "user", "research_consent_at": consented_at.isoformat()},
         actor=user_audit_actor(request, current_user),
@@ -716,7 +716,6 @@ async def create_api_key(
     payload: APIKeyCreateRequest | None = None,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> APIKeyResponse:
     """Generate a new API key for the current user.
 
@@ -775,7 +774,7 @@ async def create_api_key(
 
     logger.info(f"API key created for user: {current_user['user_id']}")
     await log_admin_action(
-        db_logger,
+        op_store,
         action="create_key",
         details={
             "actor": "user",
@@ -851,7 +850,6 @@ async def reveal_api_key(
     key_prefix: str,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> APIKeyRevealResponse:
     """Show one of the current user's saved keys in full.
 
@@ -888,7 +886,7 @@ async def reveal_api_key(
         ) from None
 
     await log_admin_action(
-        db_logger,
+        op_store,
         action="reveal_key",
         details={"actor": "user", "key_prefix": key_prefix},
         actor=user_audit_actor(request, current_user),
@@ -986,7 +984,6 @@ async def update_api_key(
     payload: APIKeyUpdateRequest,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
     router_exec=Depends(get_router),
     embedding_adapters: dict[str, Any] = Depends(get_embedding_adapters),
     model_visibility_resolver=Depends(get_model_visibility_resolver),
@@ -1054,7 +1051,7 @@ async def update_api_key(
         if native in old and f"{native}_usd" in changes
     ]
     await log_admin_action(
-        db_logger,
+        op_store,
         # A rename alone keeps the action it has always been audited as.
         action="rename_key" if set(changes) == {"name"} else "update_key_settings",
         details={
@@ -1083,7 +1080,7 @@ async def delete_api_key(
     request: Request,
     key_prefix: str,
     current_user=Depends(get_current_user),
-    db_logger=Depends(get_db_logger),
+    db=Depends(get_db_pools),
     op_store=Depends(get_operational_store),
 ) -> APIKeyDeleteResponse:
     """Revoke an active key or remove a revoked key owned by the current user.
@@ -1092,7 +1089,7 @@ async def delete_api_key(
     the next key -- the account has no unrevoked key -- and that quota is
     tighter than a new key's.
     """
-    if not db_logger or not db_logger.pool:
+    if not db or not db.pool:
         raise HTTPException(status_code=500, detail="Database not available")
 
     existing = None
@@ -1103,7 +1100,7 @@ async def delete_api_key(
     # account it was found under.
     key_owner: str = current_user["user_id"]
 
-    async with db_logger.pool.acquire() as conn:
+    async with db.pool.acquire() as conn:
         revoked = await conn.fetchrow(
             """
             UPDATE api_keys
@@ -1189,7 +1186,7 @@ async def delete_api_key(
 
     if response and audit_action:
         await log_admin_action(
-            db_logger,
+            db,
             action=audit_action,
             details=audit_details,
             actor=user_audit_actor(request, current_user),
@@ -1216,7 +1213,6 @@ async def _rotate_api_key(
     current_user: dict[str, Any],
     old_key_prefix: str,
     op_store: Any,
-    db_logger: Any,
 ) -> APIKeyRegenerateResponse:
     """Give one of the current user's active keys a new secret; the old one stops at once.
 
@@ -1246,7 +1242,7 @@ async def _rotate_api_key(
 
     logger.info(f"API key regenerated for user: {current_user['user_id']}")
     await log_admin_action(
-        db_logger,
+        op_store,
         action="regenerate_key",
         details={
             "actor": "user",
@@ -1271,12 +1267,11 @@ async def regenerate_api_key_by_prefix(
     key_prefix: str,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> APIKeyRegenerateResponse:
     """Replace one of the current user's active API keys with a new one."""
     if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
-    return await _rotate_api_key(request, current_user, key_prefix, op_store, db_logger)
+    return await _rotate_api_key(request, current_user, key_prefix, op_store)
 
 
 @router.get("/usage", response_model=UsageResponse)
@@ -1761,7 +1756,7 @@ async def get_recent_requests(
     model_id: str | None = None,
     key_prefix: str | None = None,
     current_user=Depends(get_current_user),
-    db_logger=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
 ) -> RecentRequestsResponse:
     """Get the current user's recent API requests.
@@ -1783,7 +1778,7 @@ async def get_recent_requests(
 
     from serving.storage.pools import DatabaseBusyError, history_read_connection
 
-    if not db_logger or not db_logger.pool:
+    if pool is None:
         raise HTTPException(status_code=500, detail="Database not available")
 
     # Clamp limit to prevent excessive queries
@@ -1813,7 +1808,7 @@ async def get_recent_requests(
             raise HTTPException(status_code=404, detail="API key not found")
         api_key_id = matches[0]
 
-    async with history_read_connection(db_logger.pool) as conn:
+    async with history_read_connection(pool) as conn:
         try:
             where_sql, params = _build_user_recent_requests_filters(
                 current_user["user_id"], model_id, api_key_id

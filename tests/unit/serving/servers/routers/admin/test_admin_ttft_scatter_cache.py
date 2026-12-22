@@ -73,7 +73,7 @@ def _scatter(ttft_ms: int) -> AdminTtftScatterResponse:
 def _client() -> AsyncClient:
     app = FastAPI(title="Admin TTFT scatter cache test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=MagicMock(pool=object())
+        router=FixedRouter(), db_pools=MagicMock(pool=object())
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)

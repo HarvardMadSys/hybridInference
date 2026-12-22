@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -342,6 +342,38 @@ class ModelConfig:
             self.pricing_source = dict(source)
 
 
+#: vLLM's request field naming the token ids whose logprobs to return at every
+#: output position (``serving.schemas.ChatCompletionRequest.logprob_token_ids``).
+LOGPROB_TOKEN_IDS = "logprob_token_ids"
+
+
+def takes_logprob_token_ids(adapter: Any) -> bool:
+    """Whether a route sends a request's ``logprob_token_ids`` to its upstream.
+
+    It does when its adapter forwards the field
+    (:attr:`BaseAdapter.forwards_logprob_token_ids`) and its ``supported_params``
+    name it. Any other route drops the field, and the client gets logprobs back
+    without the ids' own, with nothing to tell it so.
+    """
+    config = getattr(adapter, "config", None)
+    # Read as the literal True: a test double answers any attribute with a truthy Mock.
+    return getattr(adapter, "forwards_logprob_token_ids", False) is True and (
+        LOGPROB_TOKEN_IDS in (getattr(config, "supported_params", None) or ())
+    )
+
+
+def logprob_token_ids_refusal(model_id: str, adapters: Iterable[Any]) -> str | None:
+    """The 400 message for ``logprob_token_ids`` one of ``adapters`` would drop, or None.
+
+    ``adapters`` are the routes that may serve the request. Its router picks
+    among them, and fails over from one to another, without reading the
+    request's fields, so every one of them has to take the field.
+    """
+    if all(takes_logprob_token_ids(adapter) for adapter in adapters):
+        return None
+    return f"Model '{model_id}' does not support {LOGPROB_TOKEN_IDS}"
+
+
 class BaseAdapter(ABC):
     """Abstract base class for LLM provider adapters."""
 
@@ -355,6 +387,11 @@ class BaseAdapter(ABC):
     # (``serving.model_effort_capabilities``); for any other the configuration
     # does not say what reaches the provider.
     forwards_reasoning_effort: bool = False
+    # Whether this adapter puts a request's ``logprob_token_ids`` on the wire
+    # itself (for a route whose ``supported_params`` name it). A request that
+    # carries the field is refused unless every route that may serve it does
+    # (:func:`logprob_token_ids_refusal`).
+    forwards_logprob_token_ids: bool = False
     # Set by the factory; provider labels identify key pools and may differ.
     registered_kind: str | None = None
 

@@ -93,7 +93,7 @@ async def client(monkeypatch):
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=op_store,
         log_store=MagicMock(),
         routing_manager=None,

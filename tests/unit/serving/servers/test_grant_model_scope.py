@@ -58,13 +58,13 @@ def _grant_ctx(allowed: list[str] | None, **extra) -> dict:
     return ctx
 
 
-def _app(router_cls, user_ctx: dict, mock_db_logger) -> FastAPI:
+def _app(router_cls, user_ctx: dict, mock_db_pools) -> FastAPI:
     router_exec = FixedRouter()
     for model in (GRANTED, UNGRANTED):
         router_exec.register_route(model, [(DummyAdapter(_mk_cfg(model)), 1.0)])
 
     app = FastAPI()
-    app.state.services = AppServices(router=router_exec, db_logger=mock_db_logger)
+    app.state.services = AppServices(router=router_exec, db_pools=mock_db_pools)
     install_error_handlers(app)
     app.dependency_overrides[verify_api_key] = lambda: user_ctx
     app.include_router(router_cls.router)
@@ -99,31 +99,31 @@ _SURFACES = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_grant_cannot_call_a_model_it_does_not_name(module, path, body, mock_db_logger):
+async def test_a_grant_cannot_call_a_model_it_does_not_name(module, path, body, mock_db_pools):
     """**The case this file exists for.**
 
     The model is published, the owner's role can reach it, and the owner has
     not disabled it. The only thing standing between the caller and it is the
     grant's own list.
     """
-    app = _app(module, _grant_ctx([GRANTED]), mock_db_logger)
+    app = _app(module, _grant_ctx([GRANTED]), mock_db_pools)
 
     assert await _call(app, path, body(UNGRANTED)) == status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_grant_can_call_the_model_it_names(module, path, body, mock_db_logger):
+async def test_a_grant_can_call_the_model_it_names(module, path, body, mock_db_pools):
     """The other half. A gate that refuses everything would pass the test above
     while breaking every agent job, and nothing else here would notice."""
-    app = _app(module, _grant_ctx([GRANTED]), mock_db_logger)
+    app = _app(module, _grant_ctx([GRANTED]), mock_db_pools)
 
     assert await _call(app, path, body(GRANTED)) != status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_grant_is_still_subject_to_the_owners_denylist(module, path, body, mock_db_logger):
+async def test_a_grant_is_still_subject_to_the_owners_denylist(module, path, body, mock_db_pools):
     """A grant is the owner calling through a sandbox, so a model they disabled
     for themselves stays disabled — even though the mint listed it.
 
@@ -132,14 +132,14 @@ async def test_a_grant_is_still_subject_to_the_owners_denylist(module, path, bod
     agent.
     """
     ctx = _grant_ctx([GRANTED], disabled_models=[GRANTED])
-    app = _app(module, ctx, mock_db_logger)
+    app = _app(module, ctx, mock_db_pools)
 
     assert await _call(app, path, body(GRANTED)) == status.HTTP_404_NOT_FOUND
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_a_grant_that_resolved_to_nothing_calls_nothing(module, path, body, mock_db_logger):
+async def test_a_grant_that_resolved_to_nothing_calls_nothing(module, path, body, mock_db_pools):
     """An empty list is a grant whose requested models were all outside the
     role — the mint already decided the answer was nothing.
 
@@ -147,7 +147,7 @@ async def test_a_grant_that_resolved_to_nothing_calls_nothing(module, path, body
     only be an empty intersection. Reading it as "unrestricted" would invert
     exactly the case the mint had already refused.
     """
-    app = _app(module, _grant_ctx([]), mock_db_logger)
+    app = _app(module, _grant_ctx([]), mock_db_pools)
 
     assert await _call(app, path, body(GRANTED)) == status.HTTP_404_NOT_FOUND
 
@@ -164,9 +164,7 @@ def test_the_policy_distinguishes_absent_from_empty() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
-async def test_an_ordinary_api_key_is_not_subject_to_grant_scope(
-    module, path, body, mock_db_logger
-):
+async def test_an_ordinary_api_key_is_not_subject_to_grant_scope(module, path, body, mock_db_pools):
     """**The red line for this whole change**, stated as narrowly as it is true.
 
     The grant scope is a gate only a caller carrying `agent_allowed_models` can
@@ -180,7 +178,7 @@ async def test_an_ordinary_api_key_is_not_subject_to_grant_scope(
     other gates are held.
     """
     ctx = {"user_id": "user-1", "role": "pro", "authenticated": True, "is_admin": False}
-    app = _app(module, ctx, mock_db_logger)
+    app = _app(module, ctx, mock_db_pools)
 
     for model in (GRANTED, UNGRANTED):
         assert await _call(app, path, body(model)) != status.HTTP_404_NOT_FOUND
@@ -189,7 +187,7 @@ async def test_an_ordinary_api_key_is_not_subject_to_grant_scope(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "path", "body"), _SURFACES)
 async def test_an_api_key_still_obeys_the_gates_that_predate_grants(
-    module, path, body, mock_db_logger
+    module, path, body, mock_db_pools
 ):
     """The other half of the red line: nothing was loosened.
 
@@ -204,6 +202,6 @@ async def test_an_api_key_still_obeys_the_gates_that_predate_grants(
         "is_admin": False,
         "disabled_models": [GRANTED],
     }
-    app = _app(module, ctx, mock_db_logger)
+    app = _app(module, ctx, mock_db_pools)
 
     assert await _call(app, path, body(GRANTED)) == status.HTTP_404_NOT_FOUND

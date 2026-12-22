@@ -1,8 +1,8 @@
 # Hybrid Routing: RouteWise and Nimbus
 
-The [README](README.md) runs the default gateway: the `fixed` router, which
-splits traffic by the weights you choose. This page covers the two routers
-that decide request by request between your own GPUs and the cloud:
+The [Quickstart](README.md#quickstart) uses the default `fixed` router to
+split traffic by weight. You can use RouteWise and Nimbus independently
+or let RouteWise select a cloud provider when Nimbus declines a request.
 
 - [Start RouteWise](#start-routewise): pick a provider for each request by
   price and measured latency. The demo runs on your machine in a minute, with
@@ -160,6 +160,14 @@ automatic migration.
   ]
 }
 ```
+
+[Nimbus](https://github.com/HarvardMadSys/Nimbus) estimates local latency
+from a timing profile of your engine. The MIT-licensed
+[`llm-nimbus` package](https://pypi.org/project/llm-nimbus/) includes a
+Python library and a standalone server. See the
+[calibration guide](https://harvardmadsys.github.io/Nimbus/guide/sglang/)
+to build a profile for SGLang and the [paper](https://arxiv.org/abs/2612.26123)
+for the scheduling algorithm.
 
 The process derives each request's cutoff from `cloud_ttft` (required).
 For an uncached prompt, the estimated cloud first-token time is `fixed_ms`

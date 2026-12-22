@@ -44,9 +44,9 @@ def unreachable_database(monkeypatch):
 @pytest.fixture
 def no_services(monkeypatch):
     """Fail the test if bootstrap gets as far as building any store or router."""
-    init_db_logger = MagicMock(side_effect=AssertionError("database logger was created"))
-    monkeypatch.setattr(bootstrap, "_init_db_logger", init_db_logger)
-    return init_db_logger
+    init_db_pools = MagicMock(side_effect=AssertionError("database pools were created"))
+    monkeypatch.setattr(bootstrap, "_init_db_pools", init_db_pools)
+    return init_db_pools
 
 
 @pytest.mark.asyncio
@@ -118,7 +118,7 @@ async def test_configured_secrets_allow_startup_without_legacy_admin_token(
 
 def _boot_without_routes(monkeypatch) -> None:
     """Let bootstrap run to completion without a model registry or routing file."""
-    monkeypatch.setattr(bootstrap, "_init_db_logger", MagicMock(return_value=None))
+    monkeypatch.setattr(bootstrap, "_init_db_pools", MagicMock(return_value=None))
     monkeypatch.setattr(bootstrap, "_init_router_and_models", AsyncMock(return_value=({}, [])))
     monkeypatch.setattr(bootstrap, "_apply_routing_manager", MagicMock(return_value=None))
 
@@ -200,8 +200,8 @@ async def test_secrets_stored_in_the_database_satisfy_the_check(
 
     monkeypatch.setattr(bootstrap, "_load_app_config", load_from_database)
 
-    # Past the check, bootstrap reaches the database logger: the stub stops it.
-    with pytest.raises(AssertionError, match="database logger was created"):
+    # Past the check, bootstrap reaches the database pools: the stub stops it.
+    with pytest.raises(AssertionError, match="database pools were created"):
         await bootstrap.initialize()
     assert get_settings().api_key_secret == "stored-api"
 

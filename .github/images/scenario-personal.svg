@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="240" viewBox="0 0 520 240" role="img" aria-labelledby="personal-title personal-desc" stroke-linejoin="round" stroke-linecap="round">
+  <title id="personal-title">Personal deployment scenario</title>
+  <desc id="personal-desc">A DGX Spark serves a model locally. The gateway offloads requests to a cloud API that serves the same model.</desc>
+  <defs>
+    <g id="personal-cloud">
+      <path d="M-15 12a10 10 0 0 1-.8-20A15 15 0 0 1 13-7a9.5 9.5 0 0 1 1 19Z" stroke="currentColor" stroke-width="1.8" />
+    </g>
+    <marker id="personal-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path fill="#2463c9" d="M0 0 6 3 0 6Z" />
+    </marker>
+    <linearGradient id="spark-case" x2="0.95" y2="0.4">
+      <stop stop-color="#e0c795" />
+      <stop offset=".6" stop-color="#f4e4c1" />
+      <stop offset="1" stop-color="#dac18e" />
+    </linearGradient>
+    <pattern id="spark-fins" width="3.2" height="8" patternUnits="userSpaceOnUse">
+      <rect width="3.2" height="8" fill="#886e46" />
+      <rect width="1.7" height="8" fill="#cfb889" />
+    </pattern>
+    <pattern id="keys" width="8" height="7" patternUnits="userSpaceOnUse">
+      <rect x=".7" y=".7" width="6.6" height="5.6" rx="1.1" fill="#fafafa" stroke="#b2b2b4" stroke-width=".7" />
+    </pattern>
+  </defs>
+  <rect x="0.5" y="0.5" width="519" height="239" rx="12" fill="#ffffff" stroke="#e4e4e7" />
+  <g transform="translate(10, 8)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <path d="M13 162 144 88 325 116 195 191Z" fill="#f6f6f6" />
+    <path d="M129 134C152 133 156 160 200 146" stroke="#69696f" stroke-width="2.3" fill="none" />
+    <path d="m57 159 55-27 64 11-50 27Z" fill="#e5e5e6" />
+    <g stroke="#69696f" stroke-width="1.3">
+      <path d="M64 153v4l60 9 32-17v-4" fill="#adaeb2" />
+      <path d="m64 153 32-17 60 9-32 17Z" fill="#e0e0e2" />
+      <path d="M102 110v32l-12 7 32 5 15-9v-33Z" fill="#a7a8ac" />
+      <path d="M97 115v25l-7 9 29 4 7-9v-25Z" fill="#d8d8da" />
+    </g>
+    <g transform="matrix(1 .15 0 1 34 12)">
+      <rect x="5" y="-2" width="166" height="107" rx="6" fill="#8d8e93" stroke="#414146" stroke-width="1.5" />
+      <rect width="167" height="108" rx="5.5" fill="#22242a" stroke="#161719" stroke-width="1.5" />
+      <rect x="6" y="6" width="155" height="94" rx="2" fill="#f9f9f8" />
+      <path d="M6 17H161M34 17V100" stroke="#d2d2d5" />
+      <circle cx="13" cy="11.5" r="1.9" fill="#a51c30" />
+      <circle cx="20" cy="11.5" r="1.9" fill="#b0b0b3" />
+      <circle cx="27" cy="11.5" r="1.9" fill="#b0b0b3" />
+      <path d="M12 25h15M12 31h10M16 37h12M16 43h9M12 50h14M16 56h10" stroke="#a9abb1" stroke-width="2.2" />
+      <g fill="none" stroke-width="3.1">
+        <path d="M45 27h22M57 45h11M57 71h22M45 88h13" stroke="#a51c30" />
+        <path d="M73 27h43M57 36h30M74 45h20M69 54h35M85 71h17M57 80h34" stroke="#4c4e58" />
+        <path d="M93 36h10M99 45h39M69 62h28M96 80h23" stroke="#a2a6ae" />
+        <path d="M110 54h20M103 62h19" stroke="#4870a5" />
+      </g>
+      <path d="M64 84v8" stroke="#303239" stroke-width="1.5" />
+      <circle cx="83" cy="104" r="1" fill="#96969b" />
+    </g>
+    <g transform="matrix(1 .15 .89 -.52 17 185)">
+      <rect width="110" height="36" rx="4" fill="#babac0" stroke="#97989f" stroke-width="1.8" />
+      <rect y="3" width="110" height="36" rx="4" fill="#e6e6e8" stroke="#97989f" stroke-width="1.3" />
+      <rect x="3" y="6" width="104" height="29" fill="url(#keys)" />
+      <rect x="27" y="7" width="44" height="6" rx="1.3" fill="#ffffff" stroke="#b2b2b4" />
+    </g>
+    <g transform="translate(170 190) rotate(37)">
+      <rect x="-9" y="-14" width="19" height="30" rx="9" fill="#d1d2d6" stroke="#83848b" />
+      <rect x="-10" y="-16" width="19" height="29" rx="9" fill="#fafafa" stroke="#83848b" />
+      <path d="M0-14v7" stroke="#83848b" stroke-width="1.2" />
+    </g>
+
+    <path d="m188 163 47-28 96 14-49 30Z" fill="#e6e3df" />
+    <path d="m193 128 42-25 89 13v31q0 3-4 5l-39 23-88-14Z" fill="#a98d5e" stroke="#745c37" stroke-width="1.2" />
+    <path d="m282 142 42-25v30q0 3-4 5l-38 22Z" fill="#b69c6d" />
+    <g transform="matrix(1 .15 0 1 193 127)">
+      <rect width="89" height="35" rx="3" fill="#dec797" stroke="#745c37" stroke-width="1.3" />
+      <rect x="3" y="3" width="83" height="29" rx="1.5" fill="url(#spark-fins)" />
+      <circle cx="80" cy="25" r="2.1" fill="#edf7cb" stroke="#728644" stroke-width=".9" />
+    </g>
+    <path d="m195 126 39-23q2-1 6-.5l81 12q6 1 1 4l-38 22q-2 1.5-6 .8l-82-12.2q-5-.7-1-3.1Z" fill="url(#spark-case)" stroke="#957644" stroke-width="1.3" />
+    <path d="m204 126 32-19 74 10" fill="none" stroke="#fff5de" stroke-width="1.2" />
+
+    <path d="M286 104C309 58 338 58 372 77" fill="none" stroke="#2463c9" stroke-width="2.2" stroke-dasharray="5 5" marker-end="url(#personal-arrow)" />
+    <use href="#personal-cloud" transform="translate(420 90) scale(1.55)" color="#2463c9" fill="#eaf1fc" />
+    <path d="m408 87 8 8 16-17" fill="none" stroke="#2463c9" stroke-width="2.8" />
+    <g text-anchor="middle" font-weight="700" font-size="16">
+      <text x="252" y="207" fill="#18181b">DGX Spark</text>
+      <text x="420" y="140" fill="#2463c9">Cloud API</text>
+    </g>
+  </g>
+</svg>

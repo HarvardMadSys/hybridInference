@@ -1200,6 +1200,21 @@ msgstr ""
 "将此项设为对象即可为远端池启用 [RouteWise](#routewise)。填 `{}` 使用默认参数，也可指定参数，例如 "
 "`{\"budget_alpha\": 0.4}`。"
 
+#: ../operator/routing.md:438
+msgid ""
+"Set `cloud_ttft` to the expected first-token latency of your cloud "
+"provider. For local requests, [`llm-"
+"nimbus`](https://github.com/HarvardMadSys/Nimbus) uses a timing profile "
+"of your engine. See the [Nimbus "
+"documentation](https://harvardmadsys.github.io/Nimbus/) to calibrate the "
+"profile and set targets for time to first token and time per output "
+"token."
+msgstr ""
+"将 `cloud_ttft` 设为云端服务的预期首 token 延迟。对于本地请求，[`llm-"
+"nimbus`](https://github.com/HarvardMadSys/Nimbus) 使用引擎的耗时模型来预测延迟。请参阅 "
+"[Nimbus 文档](https://harvardmadsys.github.io/Nimbus/)，了解如何标定模型，以及如何设置首 "
+"token 延迟和每个输出 token 的耗时目标。"
+
 #: ../operator/routing.md:435
 #, python-brace-format
 msgid ""

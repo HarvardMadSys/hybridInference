@@ -48,6 +48,7 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.12"
+  DOCS_PYTHON_VERSION: "3.13"
   # deploy/docker/uv-requirements.txt pins the backend image's uv to this
   # release, with its hashes; bump both together.
   UV_VERSION: "0.5.0"
@@ -462,19 +463,15 @@ jobs:
           prune-cache: false
 
       - name: Set up Python
-        run: uv python install ${{ env.PYTHON_VERSION }}
+        run: uv python install ${{ env.DOCS_PYTHON_VERSION }}
 
       - name: Install dependencies
-        # --only-group: this job runs sphinx-build and nothing else, so it
-        # needs the `dev` group (which carries sphinx, myst-parser and
-        # sphinx-rtd-theme) but not the project or its runtime dependencies,
-        # which this job never imports.
         run: |
           set -euo pipefail
-          uv venv
+          uv venv --python "${DOCS_PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
-            if uv sync --only-group dev; then
+            if uv sync --only-group docs; then
               exit 0
             fi
             if [ "${attempt}" -lt 3 ]; then
@@ -497,7 +494,7 @@ jobs:
         # silently leaving the site stale. The checker covers what `-W` cannot
         # see: a translation reverts to English silently, so a stale or missing
         # catalog builds perfectly clean. Sphinx, myst-parser and
-        # sphinx-rtd-theme come from the `dev` dependency group, so the
+        # shibuya come from the `docs` dependency group, so the
         # versions track uv.lock.
         #
         # --no-sync: plain `uv run` would re-sync the environment and pull the
@@ -829,7 +826,7 @@ jobs:
           version: ${{ env.UV_VERSION }}
 
       - name: Set up Python
-        run: uv python install ${{ env.PYTHON_VERSION }}
+        run: uv python install "${PYTHON_VERSION}" "${DOCS_PYTHON_VERSION}"
 
       - name: Verify secret scanner coverage
         run: uv run --no-project --python "${PYTHON_VERSION}" python ops/ci/check_gitleaks_config.py
@@ -845,10 +842,17 @@ jobs:
           REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
           SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
         run: |
-          requirements="${RUNNER_TEMP}/audit-requirements.txt"
-          uv export --no-hashes --format requirements-txt -o "${requirements}"
-          uvx --python ${{ env.PYTHON_VERSION }} --from "pip-audit==${PIP_AUDIT_VERSION}" \
-            pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
+          # pip-audit evaluates environment markers with its own interpreter.
+          # Run it on the same Python that installs each dependency group.
+          audit() {
+            local python="$1" requirements="${RUNNER_TEMP}/audit-$1.txt"
+            shift
+            uv export --no-hashes --format requirements-txt "$@" -o "${requirements}"
+            uvx --python "${python}" --from "pip-audit==${PIP_AUDIT_VERSION}" \
+              pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
+          }
+          audit "${PYTHON_VERSION}"
+          audit "${DOCS_PYTHON_VERSION}" --only-group docs
 
   docker-build:
     # No custom name: skipped jobs do not expand matrix expressions in names;

@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 
 from serving.config.settings import get_settings
 from serving.servers.auth import encrypt_api_key
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import user_routes
 
@@ -74,7 +74,6 @@ def app(op_store, audit) -> FastAPI:
     app.include_router(user_routes.router)
     install_exception_handlers(app)
     app.dependency_overrides[get_operational_store] = lambda: op_store
-    app.dependency_overrides[get_db_logger] = lambda: None
     app.dependency_overrides[get_current_user] = lambda: {
         "user_id": "u-owner",
         "email": "owner@example.com",

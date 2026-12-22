@@ -3,41 +3,15 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock
 
 import pytest
-import pytest_asyncio
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import (
-    AppServices,
-    get_db_logger,
-    verify_admin_access,
-)
-from serving.servers.routers import admin as admin_router
-from tests.fixtures import postgres
+from tests.fixtures import provider_stats
 
 pytestmark = pytest.mark.dbtest
 
-
-def _build_admin_app(db_logger=None) -> FastAPI:
-    app = FastAPI(title="Admin Token Usage Test")
-    services = AppServices(
-        router=MagicMock(),
-        db_logger=db_logger,
-        routing_manager=None,
-    )
-    app.state.services = services  # type: ignore[attr-defined]
-    app.include_router(admin_router.router)
-    return app
-
-
-def _override_admin(app: FastAPI) -> None:
-    async def _fake_admin() -> str:
-        return "admin@test"
-
-    app.dependency_overrides[verify_admin_access] = _fake_admin
+pool = provider_stats.pool
 
 
 class _FakeAcquire:
@@ -78,7 +52,7 @@ class _FakePool:
 class TestTokenUsageAuth:
     @pytest.mark.asyncio
     async def test_route_requires_admin_auth(self):
-        app = _build_admin_app(db_logger=None)
+        app = provider_stats.app(authenticated=False)
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/admin/api/provider-token-usage")
@@ -88,12 +62,7 @@ class TestTokenUsageAuth:
 class TestTokenUsageValidation:
     @pytest.mark.asyncio
     async def test_invalid_range_rejected(self):
-        fake_db_logger = MagicMock()
-        fake_db_logger.pool = MagicMock()
-
-        app = _build_admin_app(db_logger=fake_db_logger)
-        _override_admin(app)
-        app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
+        app = provider_stats.app(object())
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -101,22 +70,15 @@ class TestTokenUsageValidation:
                 "/admin/api/provider-token-usage",
                 params={"range": "5m"},
             )
-        app.dependency_overrides.clear()
         assert resp.status_code == 422
 
     @pytest.mark.asyncio
     async def test_no_db_returns_503(self):
-        fake_db_logger = MagicMock()
-        fake_db_logger.pool = None
-
-        app = _build_admin_app(db_logger=fake_db_logger)
-        _override_admin(app)
-        app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
+        app = provider_stats.app()
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get("/admin/api/provider-token-usage")
-        app.dependency_overrides.clear()
         assert resp.status_code == 503
 
 
@@ -155,17 +117,13 @@ async def test_token_usage_hides_router_placeholder_rows():
             "request_count": 2,
         },
     ]
-    fake_db_logger = MagicMock()
-    fake_db_logger.pool = _FakePool(rows)
+    pool = _FakePool(rows)
 
-    app = _build_admin_app(db_logger=fake_db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: fake_db_logger
+    app = provider_stats.app(pool)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.get("/admin/api/provider-token-usage")
-    app.dependency_overrides.clear()
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -178,35 +136,12 @@ async def test_token_usage_hides_router_placeholder_rows():
         "cost_usd": 0.0123,
         "request_count": 2,
     }
-    assert "provider NOT IN ('', 'router')" in fake_db_logger.pool.conn.query
+    assert "provider NOT IN ('', 'router')" in pool.conn.query
 
 
 # ---------------------------------------------------------------------
 # Real Postgres happy-path tests (dbtest; see tests/fixtures/postgres.py)
 # ---------------------------------------------------------------------
-
-
-@pytest.fixture(scope="session")
-def pg_dsn() -> str:
-    return postgres.worker_dsn()
-
-
-@pytest_asyncio.fixture
-async def db_logger(pg_dsn: str):
-    from serving.storage.database import DatabaseLogger
-
-    logger = DatabaseLogger({"dsn": pg_dsn}, store_full_prompts=False)
-    await logger.initialize()
-    assert logger.pool is not None
-    async with logger.pool.acquire() as conn:
-        await conn.execute("TRUNCATE TABLE provider_hourly_stats")
-    try:
-        yield logger
-    finally:
-        assert logger.pool is not None
-        async with logger.pool.acquire() as conn:
-            await conn.execute("TRUNCATE TABLE provider_hourly_stats")
-        await logger.cleanup()
 
 
 async def _seed(
@@ -255,9 +190,8 @@ async def _seed(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_token_usage_24h_happy_path(db_logger):
+async def test_token_usage_24h_happy_path(pool):
     """One row per (provider, model_id), sorted DESC by total tokens, totals correct."""
-    pool = db_logger.pool
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     bucket = now - timedelta(hours=2)
 
@@ -288,9 +222,7 @@ async def test_token_usage_24h_happy_path(db_logger):
         requests=50,
     )
 
-    app = _build_admin_app(db_logger=db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: db_logger
+    app = provider_stats.app(pool)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -298,7 +230,6 @@ async def test_token_usage_24h_happy_path(db_logger):
             "/admin/api/provider-token-usage",
             params={"range": "24h"},
         )
-    app.dependency_overrides.clear()
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
@@ -330,9 +261,8 @@ async def test_token_usage_24h_happy_path(db_logger):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_token_usage_empty_window_returns_zero_totals(db_logger):
+async def test_token_usage_empty_window_returns_zero_totals(pool):
     """No rows in window -> 200 with rows=[] and zero totals."""
-    pool = db_logger.pool
 
     # Insert a row 60 days ago — falls outside any selectable range.
     old = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(days=60)
@@ -348,9 +278,7 @@ async def test_token_usage_empty_window_returns_zero_totals(db_logger):
         cost=0.001,
     )
 
-    app = _build_admin_app(db_logger=db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: db_logger
+    app = provider_stats.app(pool)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -358,7 +286,6 @@ async def test_token_usage_empty_window_returns_zero_totals(db_logger):
             "/admin/api/provider-token-usage",
             params={"range": "30d"},
         )
-    app.dependency_overrides.clear()
 
     assert resp.status_code == 200
     body = resp.json()
@@ -375,9 +302,8 @@ async def test_token_usage_empty_window_returns_zero_totals(db_logger):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_token_usage_window_inclusion(db_logger):
+async def test_token_usage_window_inclusion(pool):
     """Rows inside [from, to) included; rows outside excluded."""
-    pool = db_logger.pool
     now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
 
     # 2h ago: inside the 24h window
@@ -406,9 +332,7 @@ async def test_token_usage_window_inclusion(db_logger):
         cost=9.99,
     )
 
-    app = _build_admin_app(db_logger=db_logger)
-    _override_admin(app)
-    app.dependency_overrides[get_db_logger] = lambda: db_logger
+    app = provider_stats.app(pool)
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -416,7 +340,6 @@ async def test_token_usage_window_inclusion(db_logger):
             "/admin/api/provider-token-usage",
             params={"range": "24h"},
         )
-    app.dependency_overrides.clear()
 
     body = resp.json()
     providers = [r["provider"] for r in body["rows"]]

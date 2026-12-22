@@ -121,7 +121,7 @@ async def _sign_in_held_across(
 async def test_a_sign_in_overlapping_a_reset_link_is_refused(
     monkeypatch, auth_backend, auth_test_app, auth_app_client, test_user
 ):
-    op_store, _, db_logger, _ = auth_backend
+    op_store, _, db_pools, _ = auth_backend
     link = await _link(op_store, test_user["id"])
 
     async def reset() -> None:
@@ -129,7 +129,7 @@ async def test_a_sign_in_overlapping_a_reset_link_is_refused(
             "/auth/reset-password", json={"token": link, "new_password": NEW_PASSWORD}
         )
         assert response.status_code == 200, response.text
-        assert await _live_sessions(db_logger.pool, test_user["id"]) == 0
+        assert await _live_sessions(db_pools.pool, test_user["id"]) == 0
 
     signed_in, refreshed = await _sign_in_held_across(monkeypatch, auth_test_app, test_user, reset)
 
@@ -138,8 +138,8 @@ async def test_a_sign_in_overlapping_a_reset_link_is_refused(
     assert signed_in.json()["detail"] == "Invalid email or password"
     assert "set-cookie" not in signed_in.headers
     assert refreshed.status_code == 401
-    assert await _live_sessions(db_logger.pool, test_user["id"]) == 0
-    assert await _successes(db_logger.pool, test_user["id"]) == 0
+    assert await _live_sessions(db_pools.pool, test_user["id"]) == 0
+    assert await _successes(db_pools.pool, test_user["id"]) == 0
 
 
 async def _role(pool: Any, user_id: str) -> str:
@@ -167,7 +167,7 @@ async def test_a_sign_in_overlapping_a_reset_link_raises_no_account_in_admin_ema
     The refused sign-in leaves the account at free, with no promotion
     recorded; the owner's own sign-in, with the new password, raises it.
     """
-    op_store, _, db_logger, _ = auth_backend
+    op_store, _, db_pools, _ = auth_backend
     for settings in {id(s): s for s in (get_settings(), settings_module.settings)}.values():
         monkeypatch.setattr(settings, "admin_emails", test_user["email"].upper())
         monkeypatch.setattr(settings, "admin_two_factor_required", False)
@@ -184,21 +184,21 @@ async def test_a_sign_in_overlapping_a_reset_link_raises_no_account_in_admin_ema
     assert signed_in.status_code == 401, signed_in.text
     assert signed_in.json()["detail"] == "Invalid email or password"
     assert refreshed.status_code == 401
-    assert await _role(db_logger.pool, test_user["id"]) == "free"
-    assert await _promotions(db_logger.pool, test_user["id"]) == []
+    assert await _role(db_pools.pool, test_user["id"]) == "free"
+    assert await _promotions(db_pools.pool, test_user["id"]) == []
 
     owner = await auth_app_client.post(
         "/auth/login", json={"email": test_user["email"], "password": NEW_PASSWORD}
     )
     assert owner.status_code == 200, owner.text
     assert owner.json()["user"]["role"] == "admin"
-    assert await _promotions(db_logger.pool, test_user["id"]) == ["sign_in"]
+    assert await _promotions(db_pools.pool, test_user["id"]) == ["sign_in"]
 
 
 async def test_a_sign_in_overlapping_a_password_change_is_refused(
     monkeypatch, auth_backend, auth_test_app, auth_app_client, test_user
 ):
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
     owner = await auth_app_client.post(
         "/auth/login", json={"email": test_user["email"], "password": test_user["password"]}
     )
@@ -217,31 +217,31 @@ async def test_a_sign_in_overlapping_a_password_change_is_refused(
     assert signed_in.status_code == 401, signed_in.text
     assert refreshed.status_code == 401
     # The owner's own session alone, as the change promised.
-    assert await _live_sessions(db_logger.pool, test_user["id"]) == 1
+    assert await _live_sessions(db_pools.pool, test_user["id"]) == 1
     assert (await auth_app_client.get("/user/me", headers=_bearer(owner_token))).status_code == 200
 
 
 async def test_a_sign_in_overlapping_the_reset_command_is_refused(
     monkeypatch, auth_backend, auth_test_app, test_user
 ):
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
 
     async def reset() -> None:
-        store = reset_command.AccountStore(db_logger.pool)
+        store = reset_command.AccountStore(db_pools.pool)
         await reset_command.reset_password(store, test_user["email"], NEW_PASSWORD)
 
     signed_in, refreshed = await _sign_in_held_across(monkeypatch, auth_test_app, test_user, reset)
 
     assert signed_in.status_code == 401, signed_in.text
     assert refreshed.status_code == 401
-    assert await _live_sessions(db_logger.pool, test_user["id"]) == 0
+    assert await _live_sessions(db_pools.pool, test_user["id"]) == 0
 
 
 async def test_a_sign_in_overlapping_an_unrelated_write_still_signs_in(
     monkeypatch, auth_backend, auth_test_app, test_user
 ):
     """The re-check is the password's alone: another write to the account refuses nothing."""
-    op_store, _, db_logger, _ = auth_backend
+    op_store, _, db_pools, _ = auth_backend
 
     async def rename() -> None:
         await op_store.update_user_fields(test_user["id"], user_name="Renamed Meanwhile")
@@ -251,15 +251,15 @@ async def test_a_sign_in_overlapping_an_unrelated_write_still_signs_in(
 
     assert signed_in.status_code == 200, signed_in.text
     assert refreshed.status_code == 200
-    assert await _live_sessions(db_logger.pool, test_user["id"]) == 1
-    assert await _successes(db_logger.pool, test_user["id"]) == 1
+    assert await _live_sessions(db_pools.pool, test_user["id"]) == 1
+    assert await _successes(db_pools.pool, test_user["id"]) == 1
 
 
 async def test_a_password_change_overlapping_a_reset_link_does_not_undo_it(
     monkeypatch, auth_backend, auth_test_app, auth_app_client, test_user
 ):
     """Whoever holds a session and the old password cannot overwrite the reset's password."""
-    op_store, _, db_logger, _ = auth_backend
+    op_store, _, db_pools, _ = auth_backend
     link = await _link(op_store, test_user["id"])
     async with _client(auth_test_app) as other_browser:
         signed_in = await other_browser.post(
@@ -285,7 +285,7 @@ async def test_a_password_change_overlapping_a_reset_link_does_not_undo_it(
             hold.release.set()
         changed = await change
 
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         password_hash = await conn.fetchval(
             "SELECT password_hash FROM users WHERE id = $1", test_user["id"]
         )
@@ -294,4 +294,4 @@ async def test_a_password_change_overlapping_a_reset_link_does_not_undo_it(
     # Answered as a wrong current password: it no longer is the account's.
     assert changed.status_code == 400, changed.text
     assert changed.json()["detail"] == "Current password is incorrect."
-    assert await _live_sessions(db_logger.pool, test_user["id"]) == 0
+    assert await _live_sessions(db_pools.pool, test_user["id"]) == 0

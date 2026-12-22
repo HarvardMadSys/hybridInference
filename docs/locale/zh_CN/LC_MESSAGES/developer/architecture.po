@@ -836,6 +836,18 @@ msgstr ""
 "router（`apps/backend/routing/routewise/`）"
 
 #: ../developer/architecture.md
+msgid "`nimbus.py`"
+msgstr "`nimbus.py`"
+
+#: ../developer/architecture.md
+msgid ""
+"`NimbusRouter` checks local admission and routes overflow to the cloud "
+"using Fixed or RouteWise (`apps/backend/routing/nimbus.py`)"
+msgstr ""
+"`NimbusRouter` 检查本地准入结果，再通过 Fixed 或 RouteWise "
+"为需要转云的请求选择云端路由（`apps/backend/routing/nimbus.py`）"
+
+#: ../developer/architecture.md
 msgid "`weight.py`"
 msgstr "`weight.py`"
 
@@ -845,17 +857,17 @@ msgid ""
 "and remote endpoint groups for `RoutingManager`"
 msgstr "不是按模型的 router：`FixedRatioStrategy` 为 `RoutingManager` 在本地和远程端点组之间分配权重"
 
-#: ../developer/architecture.md:331
+#: ../developer/architecture.md:332
 msgid ""
-"A model's `router` is `fixed` or `routewise`; the catalog and routing "
-"policy refuse any other name. Each strategy's params model sets "
-"`extra=\"forbid\"`, so a typo in `router_params` is refused rather than "
-"ignored. See [Adding a routing strategy](routing-internals.md#adding-a"
-"-routing-strategy)."
+"Set a model's `router` to `fixed`, `routewise`, or `nimbus`. The registry"
+" rejects unknown router names. Each strategy's params model sets "
+"`extra=\"forbid\"` to reject unknown keys in `router_params`. See [Adding"
+" a routing strategy](routing-internals.md#adding-a-routing-strategy)."
 msgstr ""
-"模型的 `router` 为 `fixed` 或 `routewise`；模型目录和路由策略拒绝其他名称。每个策略的参数模型都设置了 "
-"`extra=\"forbid\"`，所以 `router_params` 中的拼写错误会被拒绝，而不是被忽略。见[添加路由策略"
-"](routing-internals.md#adding-a-routing-strategy)。"
+"模型的 `router` 可设为 `fixed`、`routewise` 或 "
+"`nimbus`。注册表会拒绝未知的路由器名称。各策略的参数模型都设置了 `extra=\"forbid\"`，以拒绝 "
+"`router_params` 中的未知字段。见[添加路由策略](routing-internals.md#adding-a-routing-"
+"strategy)。"
 
 #: ../developer/architecture.md:336
 msgid "Two layers of \"strategy\""
@@ -1171,6 +1183,18 @@ msgstr ""
 "`apps/backend/migrations/`；部署在重启后端之前应用它们，数据库尚未迁移到位时后端不会启动（[数据库](../operator/database.md)）。"
 
 #: ../developer/architecture.md:444
+msgid ""
+"`DatabasePools` in `pools.py` opens and closes both PostgreSQL pools "
+"and checks the erasure fence at startup. Authentication and budget "
+"checks use the request pool. Routes that run SQL directly can use "
+"`get_db_pool` for the general pool. Use `get_log_store` for request "
+"logs."
+msgstr ""
+"`pools.py` 中的 `DatabasePools` 负责创建和关闭两个 PostgreSQL 连接池，并在启动时校验数据擦除围栏。"
+"鉴权和预算检查使用请求专用池。直接执行 SQL 的路由可通过 `get_db_pool` 获取通用池。"
+"读写请求日志请使用 `get_log_store`。"
+
+#: ../developer/architecture.md:449
 msgid ""
 "Useful `api_logs` columns: `request_id`, `model_id`, `provider`, "
 "`served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token "

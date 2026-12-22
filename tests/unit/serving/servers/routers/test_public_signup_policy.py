@@ -15,7 +15,7 @@ from serving.auth.signup_policy import (
 from serving.config.distribution import get_distribution_config
 from serving.config.runtime_settings import init_runtime_settings
 from serving.config.settings import get_settings
-from serving.servers.deps import get_db_logger, get_operational_store
+from serving.servers.deps import get_operational_store
 from serving.servers.routers import auth_routes, site_config
 from serving.utils.request_ip import ClientIpInfo
 from tests.fixtures.application_documents import seed_site
@@ -43,7 +43,6 @@ async def signup_client(monkeypatch):
     app.include_router(auth_routes.router)
     app.include_router(site_config.router)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client, store
     invalidate_allowlist_cache()
@@ -182,7 +181,7 @@ async def test_signup_turnstile_omits_unresolved_remote_ip(monkeypatch):
     )
 
     with pytest.raises(HTTPException) as excinfo:
-        await auth_routes.signup(request, body, BackgroundTasks(), object(), None)
+        await auth_routes.signup(request, body, BackgroundTasks(), object())
 
     assert excinfo.value.status_code == 400
     check_signup.assert_awaited_once_with(unresolved)

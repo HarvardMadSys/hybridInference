@@ -135,7 +135,7 @@ class BrandingOrganization(_BrandingModel):
 
 
 class BrandingNavLink(_BrandingModel):
-    """One distribution-owned link rendered in the console navigation bar."""
+    """One distribution-owned link rendered in the console header or footer."""
 
     label: NonEmptyString
     url: NonEmptyString
@@ -162,6 +162,9 @@ class BrandingLinks(_BrandingModel):
     # upstream, and defaulted so a branding document written before this field
     # existed keeps loading against the strict model.
     nav: list[BrandingNavLink] = Field(default_factory=list)
+    # Extra footer links, after the named entries. Defaulted for the same
+    # reason as nav.
+    footer: list[BrandingNavLink] = Field(default_factory=list)
 
     @field_validator("docs_url", "github_url")
     @classmethod
@@ -281,4 +284,9 @@ class BrandingConfig(_BrandingModel):
             **self.links.model_dump(),
             "docs_url": validate_public_https_base_url(docs_url),
         }
+        # A console released before footer links parses `links` strictly, so
+        # an empty list is left out: a gateway upgraded ahead of its console
+        # then breaks only a deployment that has configured footer links.
+        if not self.links.footer:
+            del payload["links"]["footer"]
         return payload

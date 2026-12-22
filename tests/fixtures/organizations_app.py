@@ -52,10 +52,10 @@ def organization_routes(app):
 
 @pytest_asyncio.fixture(autouse=True)
 async def clean_organizations(auth_backend, clean_auth_tables):
-    _store, _log_store, db_logger, _backend = auth_backend
+    _store, _log_store, db_pools, _backend = auth_backend
 
     async def _wipe() -> None:
-        async with db_logger.pool.acquire() as conn:
+        async with db_pools.pool.acquire() as conn:
             await conn.execute("DELETE FROM orgs")
             await conn.execute("DELETE FROM spend_counters WHERE scope_id LIKE 'o:%'")
             await conn.execute("DELETE FROM admin_audit_log WHERE organization_id IS NOT NULL")
@@ -63,7 +63,7 @@ async def clean_organizations(auth_backend, clean_auth_tables):
             await conn.execute("DELETE FROM user_daily_cost WHERE user_id LIKE 'org-itest-%'")
 
     await _wipe()
-    yield db_logger.pool
+    yield db_pools.pool
     await _wipe()
 
 

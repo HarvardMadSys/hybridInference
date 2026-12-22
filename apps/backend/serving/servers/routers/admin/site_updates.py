@@ -14,7 +14,12 @@ from serving.schemas_admin import (
     UpdateSiteUpdateRequest,
 )
 from serving.servers.auth import log_admin_action
-from serving.servers.deps import get_admin_audit_actor, get_db_logger, verify_admin_access
+from serving.servers.deps import (
+    get_admin_audit_actor,
+    get_db_pool,
+    get_db_pools,
+    verify_admin_access,
+)
 
 router = APIRouter(prefix="/admin")
 
@@ -44,16 +49,16 @@ def _row_to_item(row) -> SiteUpdateItem:
 @router.get("/site-updates", response_model=ListSiteUpdatesResponse)
 async def list_site_updates(
     admin: str = Depends(verify_admin_access),
-    db=Depends(get_db_logger),
+    pool=Depends(get_db_pool),
 ) -> ListSiteUpdatesResponse:
     """List all site updates (published and drafts), newest first.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    if not db or not db.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    async with db.pool.acquire() as conn:
+    async with pool.acquire() as conn:
         rows = await conn.fetch(f"SELECT {_COLUMNS} FROM site_updates ORDER BY created_at DESC")
     items = [_row_to_item(r) for r in rows]
     return ListSiteUpdatesResponse(total=len(items), updates=items)
@@ -64,7 +69,7 @@ async def create_site_update(
     req: CreateSiteUpdateRequest,
     admin: str = Depends(verify_admin_access),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_logger),
+    db=Depends(get_db_pools),
 ) -> SiteUpdateItem:
     """Create a new site update.
 
@@ -107,7 +112,7 @@ async def update_site_update(
     update_id: str,
     req: UpdateSiteUpdateRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_logger),
+    db=Depends(get_db_pools),
 ) -> SiteUpdateItem:
     """Update one or more fields of an existing site update.
 
@@ -154,7 +159,7 @@ async def update_site_update(
 async def delete_site_update(
     update_id: str,
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_logger),
+    db=Depends(get_db_pools),
 ):
     """Delete a site update. Returns 404 when it does not exist.
 

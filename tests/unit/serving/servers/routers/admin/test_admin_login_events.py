@@ -26,7 +26,7 @@ async def admin_client(monkeypatch, mock_op_store):
     app = FastAPI()
     services = AppServices(
         router=MagicMock(),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=mock_op_store,
         log_store=MagicMock(),
     )

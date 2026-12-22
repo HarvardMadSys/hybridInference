@@ -16,6 +16,12 @@
         "label": "Example Project",
         "url": "https://project.example.com"
       }
+    ],
+    "footer": [
+      {
+        "label": "Example Program",
+        "url": "https://program.example.com"
+      }
     ]
   },
   "example": {

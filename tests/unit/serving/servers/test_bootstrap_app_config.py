@@ -13,6 +13,7 @@ from serving.observability.alert_history import (
     runtime as alert_history_runtime,
 )
 from serving.servers import bootstrap
+from tests.fixtures import postgres
 from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 
@@ -75,27 +76,25 @@ async def test_a_database_free_gateway_never_connects(boot_env, monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_the_database_logger_is_built_from_stored_values(boot_env, monkeypatch) -> None:
-    """DB_STORE_FULL_CONTENT and the fence secret reach the logger from the database."""
+async def test_database_pools_receive_the_stored_erasure_secret(boot_env, monkeypatch) -> None:
+    """The pool owner verifies the erasure fingerprint using the stored secret."""
     store = FakeAppConfigStore(
         [
-            row("DB_STORE_FULL_CONTENT", "true"),
             row("ERASURE_FENCE_SECRET", "stored-fence-secret", secret=True),
         ]
     )
     monkeypatch.setattr(bootstrap, "connect_app_config", AsyncMock(return_value=_connection()))
     monkeypatch.setattr(bootstrap, "AppConfigStore", lambda conn: store)
-    # Record the constructor call, then fail it: the gateway runs on without a logger.
-    database_logger = MagicMock(side_effect=RuntimeError("not in this test"))
-    monkeypatch.setattr(bootstrap, "DatabaseLogger", database_logger)
+    # Record the constructor call, then fail it: the gateway runs on without a database.
+    pools = MagicMock(side_effect=RuntimeError("not in this test"))
+    monkeypatch.setattr(bootstrap, "DatabasePools", pools)
     monkeypatch.setattr(bootstrap, "_init_router_and_models", AsyncMock(return_value=({}, [])))
     monkeypatch.setattr(bootstrap, "_apply_routing_manager", MagicMock(return_value=None))
 
     services = await bootstrap.initialize()
     await bootstrap.shutdown(services)
 
-    kwargs = database_logger.call_args.kwargs
-    assert kwargs["store_full_prompts"] is True
+    kwargs = pools.call_args.kwargs
     assert kwargs["fence_secret"] == "stored-fence-secret"
 
 
@@ -103,20 +102,23 @@ async def test_the_database_logger_is_built_from_stored_values(boot_env, monkeyp
 async def test_boot_wires_runtime_import_setup_state_and_refresh_loops(
     boot_env, monkeypatch
 ) -> None:
-    store = FakeAppConfigStore()
+    store = FakeAppConfigStore([row("DB_STORE_FULL_CONTENT", "true")])
     monkeypatch.setattr(bootstrap, "connect_app_config", AsyncMock(return_value=_connection()))
     monkeypatch.setattr(bootstrap, "AppConfigStore", lambda conn: store)
 
-    db_logger = AsyncMock()
-    db_logger.pool = MagicMock()
+    db_pools = AsyncMock()
+    db_pools.fence_secret = postgres.FENCE_SECRET
+    db_pools.request_pool = object()
+    db_pools.pool = MagicMock()
     connection = AsyncMock()
     connection.fetch.return_value = []
     connection.execute.return_value = "INSERT 0 0"
-    db_logger.pool.acquire.return_value.__aenter__.return_value = connection
-    monkeypatch.setattr(bootstrap, "_init_db_logger", MagicMock(return_value=db_logger))
+    db_pools.pool.acquire.return_value.__aenter__.return_value = connection
+    monkeypatch.setattr(bootstrap, "_init_db_pools", MagicMock(return_value=db_pools))
     monkeypatch.setattr(bootstrap, "_init_router_and_models", AsyncMock(return_value=({}, [])))
     monkeypatch.setattr(bootstrap, "_apply_routing_manager", MagicMock(return_value=None))
-    monkeypatch.setattr(bootstrap, "PostgresOperationalStore", MagicMock(return_value=AsyncMock()))
+    pg_store = MagicMock(return_value=AsyncMock())
+    monkeypatch.setattr(bootstrap, "PostgresOperationalStore", pg_store)
     operational_store = MagicMock()
     operational_store.list_settings = AsyncMock(return_value=[])
     operational_store.get_setting = AsyncMock(return_value=None)
@@ -134,7 +136,13 @@ async def test_boot_wires_runtime_import_setup_state_and_refresh_loops(
 
     services = await bootstrap.initialize()
     try:
-        import_environment_values.assert_awaited_once_with(db_logger.pool)
+        assert pg_store.call_args.args == (db_pools.pool,)
+        assert pg_store.call_args.kwargs["request_pool"] is db_pools.request_pool
+        assert pg_store.call_args.kwargs["fence_secret"] == db_pools.fence_secret
+        assert services.log_store.fence_secret == db_pools.fence_secret
+        assert services.log_store.pool is db_pools.pool
+        assert services.log_store.store_full_prompts is True
+        import_environment_values.assert_awaited_once_with(db_pools.pool)
         init_setup_state.assert_awaited_once_with(operational_store)
         operational_store.list_settings.assert_awaited()  # one-query warmup
         assert app_config._STATE.store is not None
@@ -150,7 +158,7 @@ async def test_boot_wires_runtime_import_setup_state_and_refresh_loops(
 def _boot_with_stored(monkeypatch, store: FakeAppConfigStore) -> None:
     monkeypatch.setattr(bootstrap, "connect_app_config", AsyncMock(return_value=_connection()))
     monkeypatch.setattr(bootstrap, "AppConfigStore", lambda conn: store)
-    monkeypatch.setattr(bootstrap, "_init_db_logger", MagicMock(return_value=None))
+    monkeypatch.setattr(bootstrap, "_init_db_pools", MagicMock(return_value=None))
     monkeypatch.setattr(bootstrap, "_init_router_and_models", AsyncMock(return_value=({}, [])))
     monkeypatch.setattr(bootstrap, "_apply_routing_manager", MagicMock(return_value=None))
     monkeypatch.setattr(bootstrap, "init_setup_state", AsyncMock())

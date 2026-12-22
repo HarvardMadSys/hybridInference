@@ -13,7 +13,6 @@ import json
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -91,7 +90,7 @@ async def _page(pool, user, *, offset=0, limit=50, model_id=None, key_prefix=Non
         model_id=model_id,
         key_prefix=key_prefix,
         current_user={"user_id": user},
-        db_logger=SimpleNamespace(pool=pool),
+        pool=pool,
         op_store=keys,
     )
 

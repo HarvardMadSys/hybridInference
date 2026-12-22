@@ -50,9 +50,9 @@ TOKEN_AUTH = {"Authorization": f"Bearer {TOKEN}"}
 @pytest_asyncio.fixture
 async def gateway(auth_backend, clean_auth_tables, monkeypatch):
     """Sign-in and the admin routes over the real stores."""
-    operational_store, _log_store, db_logger, _ = auth_backend
+    operational_store, _log_store, db_pools, _ = auth_backend
     # A hard delete writes the erasure fence, keyed with the suite's fence secret.
-    log_store = PostgresLogStore(db_logger.pool, fence_secret=postgres.FENCE_SECRET)
+    log_store = PostgresLogStore(db_pools.pool, fence_secret=postgres.FENCE_SECRET)
     await log_store.initialize()
     monkeypatch.setenv("ADMIN_TOKEN", TOKEN)
     monkeypatch.setenv("ERASURE_FENCE_PROTOCOL_READY", "true")
@@ -70,7 +70,7 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch):
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=MagicMock(routes={}, embedding_routes={}),
-        db_logger=db_logger,
+        db_pools=db_pools,
         operational_store=operational_store,
         log_store=log_store,
         routing_manager=None,
@@ -86,7 +86,7 @@ async def gateway(auth_backend, clean_auth_tables, monkeypatch):
             yield c
 
     async with browser() as client:
-        yield client, browser, operational_store, db_logger.pool
+        yield client, browser, operational_store, db_pools.pool
     login_rate_limit.reset_login_rate_limit_state()
 
 

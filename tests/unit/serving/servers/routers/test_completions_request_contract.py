@@ -5,7 +5,9 @@ dependency, router and request handling; only the upstream is a recording fake.
 Each test is about the gateway's own behaviour, so no provider is contacted:
 
 - ``X-Route-Pin`` forces a backend for admins only; anyone else's is ignored.
-- Every sampling and tool parameter a caller sets reaches the adapter.
+- Every sampling and tool parameter a caller sets reaches the adapter, except
+  ``logprob_token_ids`` a route that may serve the request would drop: that
+  request is a 400 before any adapter is called.
 - A malformed ``usage`` block from an upstream does not fail a request that
   succeeded: an unreadable count is billed as 0 and logged.
 - When the gateway buffers an upstream stream for a non-streaming caller, an
@@ -45,7 +47,14 @@ _HI = [{"role": "user", "content": "Hi"}]
 
 
 class RecordingAdapter(BaseAdapter):
-    """A fake upstream that records what it was asked and answers as told."""
+    """A fake upstream that records what it was asked and answers as told.
+
+    Like an OpenAI-compatible adapter, it forwards ``logprob_token_ids`` on a
+    route whose ``supported_params`` name them; ``declares`` lists the
+    parameters this route's do, beyond the defaults.
+    """
+
+    forwards_logprob_token_ids = True
 
     def __init__(
         self,
@@ -53,6 +62,8 @@ class RecordingAdapter(BaseAdapter):
         *,
         usage: dict[str, Any] | None = None,
         stream_script: list[Any] | None = None,
+        declares: tuple[str, ...] = ("logprobs", "top_logprobs", "logprob_token_ids"),
+        route_metadata: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(
             ModelConfig(
@@ -62,6 +73,8 @@ class RecordingAdapter(BaseAdapter):
                 base_url=f"http://{provider}.test",
                 context_length=8192,
                 max_output_length=4096,
+                supported_params=["temperature", "top_p", "max_tokens", *declares],
+                route_metadata=route_metadata or {},
             )
         )
         self.calls: list[dict[str, Any]] = []
@@ -106,10 +119,11 @@ def _user(*, admin: bool) -> dict[str, Any]:
 
 def _app(
     monkeypatch,
-    adapters: list[RecordingAdapter],
+    adapters: list[BaseAdapter],
     *,
     user: dict[str, Any] | None = None,
     force_streaming: bool = False,
+    log_store: Any = None,
 ) -> FastAPI:
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     router = FixedRouter()
@@ -118,7 +132,7 @@ def _app(
     runtime_settings.get_bool = AsyncMock(return_value=force_streaming)
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=router, db_logger=None, log_store=None, runtime_settings=runtime_settings
+        router=router, log_store=log_store, runtime_settings=runtime_settings
     )
     install_error_handlers(app)
     app.include_router(completions.router)
@@ -248,6 +262,116 @@ async def test_logprob_token_ids_without_logprobs_never_reach_the_adapter(monkey
     assert response.status_code == 400
     assert "logprob_token_ids needs logprobs set to true" in response.text
     assert alpha.calls == []
+
+
+# --- logprob_token_ids only where every route takes them ---------------------
+
+_TOKEN_IDS: dict[str, Any] = {"logprobs": True, "logprob_token_ids": [32, 33]}
+_UNSUPPORTED = f"Model '{_MODEL}' does not support logprob_token_ids"
+
+
+class _NativeAdapter(RecordingAdapter):
+    """A route whose adapter never forwards the field, as Claude's or Gemini's."""
+
+    forwards_logprob_token_ids = False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_logprob_token_ids_a_route_would_drop_are_a_400_before_any_adapter(
+    monkeypatch, stream
+):
+    """The route would drop the ids and answer with ordinary logprobs, as on 2026-12-20."""
+    alpha = RecordingAdapter("alpha", declares=("logprobs", "top_logprobs"))
+    log_store = MagicMock()
+    log_store.log_request = AsyncMock()
+    app = _app(monkeypatch, [alpha], log_store=log_store)
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    # A 400 with a JSON body, not a 200 stream that ends in an error event.
+    assert response.status_code == 400
+    assert not response.headers["content-type"].startswith("text/event-stream")
+    assert response.json()["error"]["message"] == _UNSUPPORTED
+    assert alpha.calls == []
+    for _ in range(200):
+        if log_store.log_request.await_count:
+            break
+        await asyncio.sleep(0.001)
+    logged = log_store.log_request.await_args.kwargs
+    assert (logged["status_code"], logged["error"]) == (400, _UNSUPPORTED)
+
+
+@pytest.mark.parametrize(
+    "make_other",
+    [
+        pytest.param(lambda: RecordingAdapter("beta", declares=("logprobs",)), id="undeclared"),
+        pytest.param(lambda: _NativeAdapter("beta"), id="declared-on-an-adapter-that-drops-it"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_one_route_that_would_drop_logprob_token_ids_refuses_them(
+    monkeypatch, make_other, stream
+):
+    """Its router may pick, or fail over to, any route, whatever the request carries."""
+    alpha, other = RecordingAdapter("alpha"), make_other()
+    app = _app(monkeypatch, [alpha, other])
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == _UNSUPPORTED
+    assert alpha.calls == other.calls == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_logprob_token_ids_reach_routes_that_all_take_them(monkeypatch, stream):
+    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
+    app = _app(monkeypatch, [alpha, beta])
+
+    response = await _post(app, stream=stream, **_TOKEN_IDS)
+
+    assert response.status_code == 200, response.text
+    [received] = alpha.calls + beta.calls
+    assert received["logprob_token_ids"] == [32, 33]
+
+
+async def test_a_lab_route_does_not_refuse_an_interactive_requests_token_ids(monkeypatch):
+    """A lab route serves batch work only, so it never serves this request."""
+    alpha = RecordingAdapter("alpha")
+    lab = RecordingAdapter("lab", declares=(), route_metadata={"lab_machine": "lab-a"})
+    app = _app(monkeypatch, [alpha, lab])
+
+    response = await _post(app, **_TOKEN_IDS)
+
+    assert response.status_code == 200, response.text
+    assert alpha.calls[0]["logprob_token_ids"] == [32, 33]
+    assert lab.calls == []
+
+
+async def test_an_empty_logprob_token_ids_asks_for_nothing_and_is_served(monkeypatch):
+    """Dropped, an empty list changes nothing, so a route that drops it may serve it."""
+    alpha = RecordingAdapter("alpha", declares=())
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, logprobs=True, logprob_token_ids=[])
+
+    assert response.status_code == 200, response.text
+    assert len(alpha.calls) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_request_without_logprob_token_ids_is_served_by_a_route_without_them(
+    monkeypatch, stream
+):
+    alpha = RecordingAdapter("alpha", declares=())
+    app = _app(monkeypatch, [alpha])
+
+    response = await _post(app, stream=stream, logprobs=True, top_logprobs=3)
+
+    assert response.status_code == 200, response.text
+    [received] = alpha.calls
+    assert (received["logprobs"], received["top_logprobs"]) == (True, 3)
+    assert "logprob_token_ids" not in received
 
 
 # --- a malformed usage block -------------------------------------------------

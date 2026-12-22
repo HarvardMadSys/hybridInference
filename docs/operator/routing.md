@@ -470,6 +470,12 @@ bypasses admission to reach SGLang.
 | `cloud_max_input_tokens` | no limit | Longer prompts go to no cloud route; if the process still declines one, it gets a 503 |
 | `routewise` | `null` | An object enables [RouteWise](#routewise) for the remote pool. Use `{}` for defaults or supply settings such as `{"budget_alpha": 0.4}`. |
 
+Set `cloud_ttft` to the expected first-token latency of your cloud provider.
+For local requests, [`llm-nimbus`](https://github.com/HarvardMadSys/Nimbus)
+uses a timing profile of your engine. See the
+[Nimbus documentation](https://harvardmadsys.github.io/Nimbus/) to calibrate
+the profile and set targets for time to first token and time per output token.
+
 In the model editor, **Remote router** controls `router_params.routewise`.
 Omit the key or set it to `null` for **Fixed** (the default).
 `FixedCloudBackend` uses the shared `FixedRouter` to split traffic by weight

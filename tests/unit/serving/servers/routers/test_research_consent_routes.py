@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
@@ -22,7 +22,7 @@ from serving.config.distribution import get_distribution_config
 from serving.config.runtime_settings import init_runtime_settings
 from serving.config.settings import get_settings
 from serving.schemas_auth import PhoneSignupRequest
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, phone_auth_routes, site_config, user_routes
 from tests.fixtures.auth_factories import create_signup_request
@@ -75,7 +75,6 @@ async def signup_client(monkeypatch, store):
     app.include_router(auth_routes.router)
     app.include_router(site_config.router)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: None
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
@@ -164,7 +163,7 @@ def phone_signup(monkeypatch, store):
         body = PhoneSignupRequest(
             phone="+8613800138000", code="123456", user_name="Tester", accepted_tos=True, **fields
         )
-        return await phone_auth_routes.phone_signup(request, body, BackgroundTasks(), store, None)
+        return await phone_auth_routes.phone_signup(request, body, BackgroundTasks(), store)
 
     return sign_up
 
@@ -229,21 +228,13 @@ def _row(**overrides: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-def db_logger() -> MagicMock:
-    logger = MagicMock()
-    logger.log_admin_action = AsyncMock()
-    return logger
-
-
-@pytest.fixture
-async def user_client(store, db_logger):
+async def user_client(store):
     store.get_organization_membership.return_value = None
     store.get_user_avatar.return_value = None
     app = FastAPI()
     install_exception_handlers(app)
     app.include_router(user_routes.router)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: db_logger
     app.dependency_overrides[get_current_user] = lambda: {
         "user_id": USER_ID,
         "email": "a@example.edu",
@@ -286,7 +277,7 @@ async def test_no_account_is_asked_while_the_deployment_does_not_ask(user_client
     store.get_research_consent_at.assert_not_awaited()
 
 
-async def test_accepting_records_the_consent_and_audits_it(user_client, store, db_logger):
+async def test_accepting_records_the_consent_and_audits_it(user_client, store):
     _deployment_asks(store, True)
     store.record_research_consent.return_value = CONSENTED
 
@@ -295,7 +286,8 @@ async def test_accepting_records_the_consent_and_audits_it(user_client, store, d
     assert response.status_code == 200, response.text
     assert response.json() == {"research_consent_at": "2026-12-02T10:00:00Z"}
     store.record_research_consent.assert_awaited_once_with(USER_ID)
-    audit = db_logger.log_admin_action.await_args.kwargs
+    store.log_admin_action.assert_awaited_once()
+    audit = store.log_admin_action.await_args.kwargs
     assert audit["action"] == "give_research_consent"
     assert audit["target"].id == USER_ID
 

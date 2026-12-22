@@ -4683,7 +4683,8 @@ COUNT_TOKENS_MAX_CHARS = 2_000_000
 def _count_request_tokens(body: dict[str, Any]) -> int:
     """The ``input_tokens`` count_tokens reports for an Anthropic request body.
 
-    The messages as translated for an OpenAI-backed upstream, plus the tool
+    The messages as translated for an OpenAI-backed upstream, with the
+    reasoning that carries earlier turns' thinking (#2137), plus the tool
     schemas, which are billed as input, approximated by their serialized size.
     Runs in the tokenizer pool, on a body no other code is using.
     """
@@ -4691,10 +4692,17 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
 
     oai_messages, oai_params = anthropic_request_to_openai(body)
     tools = oai_params.get("tools")
+    extra_texts = [
+        reasoning
+        for message in oai_messages
+        if isinstance(reasoning := message.get("reasoning_content"), str) and reasoning
+    ]
+    if tools:
+        extra_texts.append(json.dumps(tools))
     return estimate_prompt_tokens_bounded(
         oai_messages,
         max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=(json.dumps(tools),) if tools else (),
+        extra_texts=tuple(extra_texts),
     )
 
 

@@ -61,7 +61,6 @@ from serving.schemas_auth import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_operational_store,
     user_audit_actor,
 )
@@ -427,7 +426,6 @@ async def sso_callback(
     state: str | None = None,
     error: str | None = None,
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> RedirectResponse:
     """Receive the browser back from the provider and finish what the flow started.
 
@@ -489,7 +487,6 @@ async def sso_callback(
         request=request,
         background_tasks=background_tasks,
         op_store=op_store,
-        db_logger=db_logger,
         provider=provider,
         flow=flow,
         identity=identity,
@@ -503,7 +500,6 @@ async def _finish_login(
     request: Request,
     background_tasks: BackgroundTasks,
     op_store: Any,
-    db_logger: Any,
     provider: SsoProvider,
     flow: dict[str, Any],
     identity: oidc.ExternalIdentity,
@@ -515,7 +511,7 @@ async def _finish_login(
     if resolution.created is not None:
         created = resolution.created
         await log_admin_action(
-            db_logger,
+            op_store,
             action="create_user",
             actor=AuditActor.anonymous(client_ip),
             target=AuditTarget.user(created["id"]),
@@ -551,7 +547,7 @@ async def _finish_login(
     if resolution.joined_organization is not None:
         member = resolution.created or resolution.user or {}
         await organizations.log_join(
-            db_logger,
+            op_store,
             user_id=member["id"],
             organization_id=resolution.joined_organization,
             provider=provider,
@@ -644,7 +640,6 @@ async def _finish_reauth(
     request: Request,
     background_tasks: BackgroundTasks,
     op_store: Any,
-    db_logger: Any,
     provider: SsoProvider,
     flow: dict[str, Any],
     identity: oidc.ExternalIdentity,
@@ -680,7 +675,6 @@ async def _finish_link(
     request: Request,
     background_tasks: BackgroundTasks,
     op_store: Any,
-    db_logger: Any,
     provider: SsoProvider,
     flow: dict[str, Any],
     identity: oidc.ExternalIdentity,
@@ -733,7 +727,7 @@ async def _finish_link(
         return _flow_error(flow, codes.get(outcome, "failed"))
     client_ip = get_client_ip(request)
     await log_admin_action(
-        db_logger,
+        op_store,
         action="link_sso_identity",
         details={"sso_provider": provider.id, "email": identity.email},
         actor=AuditActor.user(flow["user_id"], client_ip),
@@ -742,7 +736,7 @@ async def _finish_link(
     joined = await organizations.joined_organization(op_store, flow["user_id"], membership)
     if joined is not None:
         await organizations.log_join(
-            db_logger,
+            op_store,
             user_id=flow["user_id"],
             organization_id=joined,
             provider=provider,
@@ -799,7 +793,6 @@ async def confirm_pending_link(
     response: Response,
     current_user: dict[str, Any] = Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> SsoMessageResponse:
     """Link the waiting identity to the signed-in account, at its owner's request.
 
@@ -844,7 +837,7 @@ async def confirm_pending_link(
     )
     _raise_unless_linked(outcome)
     await log_admin_action(
-        db_logger,
+        op_store,
         action="link_sso_identity",
         details={"sso_provider": pending["provider_id"], "email": pending["email"]},
         actor=user_audit_actor(request, current_user),
@@ -854,7 +847,7 @@ async def confirm_pending_link(
     provider = organizations.configured_provider(pending["provider_id"])
     if joined is not None and provider is not None:
         await organizations.log_join(
-            db_logger,
+            op_store,
             user_id=current_user["user_id"],
             organization_id=joined,
             provider=provider,
@@ -1115,7 +1108,6 @@ async def unlink_identity(
     body: SsoUnlinkIdentityRequest,
     current_user: dict[str, Any] = Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> SsoMessageResponse:
     """Remove one of the signed-in account's identities, confirmed by its owner.
 
@@ -1146,7 +1138,7 @@ async def unlink_identity(
             "disconnecting it.",
         )
     await log_admin_action(
-        db_logger,
+        op_store,
         action="unlink_sso_identity",
         details={"identity_id": identity_id},
         actor=user_audit_actor(request, current_user),

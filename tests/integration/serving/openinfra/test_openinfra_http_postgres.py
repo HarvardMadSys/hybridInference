@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -13,7 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
 from serving.openinfra import config, dashboard
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.servers.routers import openinfra
 from tests.fixtures import postgres
 from tests.fixtures.application_documents import seed_site
@@ -52,7 +51,7 @@ async def client(monkeypatch, tmp_path):
         await conn.execute(f"TRUNCATE {', '.join(TABLES)}")
     app = FastAPI()
     app.include_router(openinfra.router)
-    app.dependency_overrides[get_db_logger] = lambda: SimpleNamespace(pool=pool)
+    app.dependency_overrides[get_db_pool] = lambda: pool
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
             yield http

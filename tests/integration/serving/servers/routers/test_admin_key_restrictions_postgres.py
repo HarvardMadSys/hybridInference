@@ -112,7 +112,7 @@ async def gateway(auth_app_services, clean_auth_tables, monkeypatch):
         return {"user_id": user_ctx["user_id"]}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        yield Gateway(client, auth_app_services.operational_store, auth_app_services.db_logger.pool)
+        yield Gateway(client, auth_app_services.operational_store, auth_app_services.db_pools.pool)
     reset_key_exchange_rate_limit_state()
     get_settings.cache_clear()
 

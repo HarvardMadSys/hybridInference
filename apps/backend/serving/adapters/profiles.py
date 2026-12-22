@@ -220,7 +220,7 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
       the contiguous run immediately following that assistant answers its id.
       If some entries are orphaned the list is filtered; if none survive the
       ``tool_calls`` key is removed, and an assistant message left without
-      content is dropped entirely.
+      content or ``reasoning_content`` is dropped entirely.
     - A ``tool`` message survives only if its governing assistant (the nearest
       preceding non-tool message) kept a matching tool_call id; otherwise it
       is downgraded to a plain user message carrying the same content.
@@ -261,8 +261,12 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
             else:
                 stripped = {k: v for k, v in msg.items() if k != "tool_calls"}
                 content = stripped.get("content")
-                if content is None or content == "":
+                if (content is None or content == "") and not stripped.get("reasoning_content"):
                     continue  # tool_calls-only turn: nothing left worth sending
+                if content is None:
+                    # The turn's reasoning (#2137) is still worth sending; an
+                    # assistant message without tool_calls needs a content.
+                    stripped["content"] = ""
                 normalized.append(stripped)
         elif msg.get("role") == "tool":
             governing = i - 1

@@ -101,7 +101,7 @@ async def _post(engine: _Engine, **body: Any) -> Any:
     router.register_route(MODEL, [(engine, 1.0)])
     app = FastAPI()
     app.state.services = AppServices(
-        router=router, db_logger=None, log_store=None, runtime_settings=runtime_settings
+        router=router, log_store=None, runtime_settings=runtime_settings
     )
     install_error_handlers(app)
     app.include_router(completions.router)

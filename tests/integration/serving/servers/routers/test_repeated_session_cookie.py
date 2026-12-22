@@ -304,7 +304,7 @@ async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
     account must not be added there, or the stranger's next refresh would act
     as it.
     """
-    _, _, db_logger, _ = auth_backend
+    _, _, db_pools, _ = auth_backend
     rotated = create_refresh_token()
     original = auth_routes.complete_sign_in
 
@@ -336,14 +336,14 @@ async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
     listing = await send(auth_app_client, "GET", "/auth/accounts", cookie_set_by(refreshed))
     assert [account["id"] for account in listing.json()["accounts"]] == [stranger["id"]]
     # The session the sign-in opened is revoked: nothing can reach it.
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         revoked = await conn.fetch(
             "SELECT revoked FROM auth_sessions WHERE user_id = $1", test_user["id"]
         )
     assert [row["revoked"] for row in revoked] == [True]
     # Refused, and recorded as refused with what refused it; not signed in, so
     # no last sign-in either.
-    async with db_logger.pool.acquire() as conn:
+    async with db_pools.pool.acquire() as conn:
         events = await conn.fetch(
             "SELECT outcome, failure_reason FROM login_events WHERE user_id = $1 ORDER BY id",
             test_user["id"],

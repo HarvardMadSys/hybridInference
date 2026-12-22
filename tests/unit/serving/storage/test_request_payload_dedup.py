@@ -19,12 +19,10 @@ Two real cases would otherwise lose data outright:
 from __future__ import annotations
 
 import json
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from serving.storage.bounded_log import LOGGED_FIELDS_MAX_CHARS
-from serving.storage.database import DatabaseLogger
 from serving.storage.payload_dedup import MESSAGE_RESIDUAL_KEY, strip_duplicated_payload_keys
 from tests.fixtures.api_log_capture import _log, _store_with_capture
 
@@ -36,20 +34,6 @@ TOOLS_ARG = 26
 
 SAMPLE_MESSAGES = [{"role": "user", "content": "hi"}]
 SAMPLE_TOOLS = [{"name": "Bash"}]
-
-
-def _db_logger_with_capture() -> tuple[DatabaseLogger, MagicMock]:
-    """Return a DatabaseLogger wired to a mock pool, plus the captured conn."""
-    conn = MagicMock()
-    conn.execute = AsyncMock(return_value="INSERT 0 1")
-    acquire_cm = MagicMock()
-    acquire_cm.__aenter__ = AsyncMock(return_value=conn)
-    acquire_cm.__aexit__ = AsyncMock(return_value=None)
-    pool = MagicMock()
-    pool.acquire.return_value = acquire_cm
-    db = DatabaseLogger({}, store_full_prompts=True)
-    db.pool = pool
-    return db, conn
 
 
 def _sample_body() -> dict:
@@ -189,53 +173,16 @@ async def test_postgres_store_privacy_mode_still_stores_no_payload() -> None:
     assert conn.execute.await_args.args[REQUEST_PAYLOAD_ARG] is None
 
 
-# -- DatabaseLogger write path -----------------------------------------------
-
-
 @pytest.mark.asyncio
-async def test_database_logger_strips_duplicated_keys_but_keeps_the_rest() -> None:
-    db, conn = _db_logger_with_capture()
-    body = _sample_body()
-    await db.log_request(
-        request_id="req-1",
-        model_id="glm-5.1",
-        provider="zhipu",
-        prompt=body["messages"],
-        response={"message": {"content": "ok"}},
-        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        latency_ms=10,
-        status_code=200,
-        params={"tools": body["tools"]},
-        request_payload=body,
-    )
-
-    args = conn.execute.await_args.args
-    stored = json.loads(args[REQUEST_PAYLOAD_ARG])
-    assert "messages" not in stored
-    assert "tools" not in stored
-    assert stored["model"] == "glm-5.1"
-    assert stored["system"] == "You are Claude Code, an agent."
-    assert json.loads(args[PROMPT_ARG])[0]["content"] == "hi"
-    assert json.loads(args[TOOLS_ARG])[0]["name"] == "Bash"
-    # The caller's body is untouched.
-    assert body == _sample_body()
-
-
-@pytest.mark.asyncio
-async def test_database_logger_keeps_tools_on_an_early_error_row() -> None:
-    db, conn = _db_logger_with_capture()
-    body = _sample_body()
-    await db.log_request(
-        request_id="req-1",
-        model_id="glm-5.1",
-        provider="zhipu",
-        prompt=body["messages"],
+async def test_postgres_store_keeps_tools_on_an_early_error_row() -> None:
+    store, conn = _store_with_capture()
+    await _log(
+        store,
         response=None,
         usage=None,
-        latency_ms=3,
         status_code=404,
         params={"stream": False},
-        request_payload=body,
+        request_payload=_sample_body(),
     )
 
     args = conn.execute.await_args.args
@@ -244,26 +191,15 @@ async def test_database_logger_keeps_tools_on_an_early_error_row() -> None:
 
 
 @pytest.mark.asyncio
-async def test_database_logger_handles_json_string_and_none_payloads() -> None:
-    db, conn = _db_logger_with_capture()
-    base = {
-        "request_id": "req-1",
-        "model_id": "glm-5.1",
-        "provider": "zhipu",
-        "prompt": [{"role": "user", "content": "hi"}],
-        "response": {"message": {"content": "ok"}},
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        "latency_ms": 10,
-        "status_code": 200,
-    }
-    await db.log_request(**base, request_payload=json.dumps(_sample_body()))
+async def test_postgres_store_handles_json_string_and_none_payloads() -> None:
+    store, conn = _store_with_capture()
+    await _log(store, request_payload=json.dumps(_sample_body()))
     inner = json.loads(conn.execute.await_args.args[REQUEST_PAYLOAD_ARG])
     assert isinstance(inner, str)
     assert "messages" not in json.loads(inner)
 
-    db2, conn2 = _db_logger_with_capture()
-    await db2.log_request(**base, request_payload=None)
-    assert conn2.execute.await_args.args[REQUEST_PAYLOAD_ARG] is None
+    await _log(store, request_payload=None)
+    assert conn.execute.await_args.args[REQUEST_PAYLOAD_ARG] is None
 
 
 @pytest.mark.asyncio

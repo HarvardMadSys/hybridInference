@@ -56,7 +56,7 @@ def pg_dsn() -> str:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[Any, None]:
+async def pool(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerator[asyncpg.Pool, None]:
     """A pool scoped to a private schema holding a fresh ``api_logs``.
 
     Schema-per-test rather than TRUNCATE: CI runs several test files against one
@@ -108,7 +108,7 @@ async def db_logger(pg_dsn: str, request: pytest.FixtureRequest) -> AsyncGenerat
     _PERF_BREAKDOWN_CACHE.clear()
     _PERF_TREND_CACHE.clear()
     try:
-        yield SimpleNamespace(pool=pool)
+        yield pool
     finally:
         _PERF_BREAKDOWN_CACHE.clear()
         _PERF_TREND_CACHE.clear()
@@ -304,13 +304,13 @@ def _mixed_rows() -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_group_metrics_match_row_level_computation(db_logger):
+async def test_group_metrics_match_row_level_computation(pool):
     """Every number the panel shows equals the same statistic computed in Python."""
     rows = _mixed_rows()
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
     by_key = {(g.model_id, g.endpoint_id): g for g in response.groups}
 
@@ -342,12 +342,12 @@ async def test_group_metrics_match_row_level_computation(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_unmeasurable_rows_count_as_traffic_but_not_as_samples(db_logger):
+async def test_unmeasurable_rows_count_as_traffic_but_not_as_samples(pool):
     """A short decode window still counts as a request; it is not a throughput sample."""
-    await _seed(db_logger.pool, _mixed_rows())
+    await _seed(pool, _mixed_rows())
 
     response = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
     local = next(g for g in response.groups if g.endpoint_id == "glm-4.6:local-12003")
 
@@ -371,7 +371,7 @@ def _summary(dist: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_request_shape_is_summarized_over_the_same_rows(db_logger):
+async def test_request_shape_is_summarized_over_the_same_rows(pool):
     """Input, cached and output tokens per request, each over the rows that report it."""
     rows = [
         # Five requests that report all three: inputs 1k..5k, half of each read
@@ -395,10 +395,10 @@ async def test_request_shape_is_summarized_over_the_same_rows(db_logger):
         # Another endpoint keeps its own shape.
         _row("remote", served_endpoint="glm-4.6:zai-api", prompt=40, cache_read=10, completion=4),
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
     by_endpoint = {g.endpoint_id: g for g in response.groups}
     local = by_endpoint["glm-4.6:local-12003"]
@@ -427,12 +427,12 @@ async def test_request_shape_is_summarized_over_the_same_rows(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_request_shape_is_undefined_when_no_request_reports_usage(db_logger):
+async def test_request_shape_is_undefined_when_no_request_reports_usage(pool):
     """A route whose requests report no usage shows no shape, not zeros."""
-    await _seed(db_logger.pool, [_row("a", prompt=0), _row("b", prompt=None)])
+    await _seed(pool, [_row("a", prompt=0), _row("b", prompt=None)])
 
     response = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
     (group,) = response.groups
 
@@ -444,7 +444,7 @@ async def test_request_shape_is_undefined_when_no_request_reports_usage(db_logge
 
 
 @pytest.mark.asyncio
-async def test_group_cap_reports_truncation(db_logger, monkeypatch):
+async def test_group_cap_reports_truncation(pool, monkeypatch):
     """The cap keeps the busiest routes and says the tail was dropped."""
     from serving.servers.routers.admin import metrics as admin_metrics
 
@@ -454,10 +454,10 @@ async def test_group_cap_reports_truncation(db_logger, monkeypatch):
         *[_row(f"mid-{i}", served_endpoint="ep-mid") for i in range(2)],
         _row("quiet-0", served_endpoint="ep-quiet"),
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert response.truncated is True
@@ -466,17 +466,17 @@ async def test_group_cap_reports_truncation(db_logger, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_summary_reconciles_with_the_list_views_decode_column(db_logger):
+async def test_summary_reconciles_with_the_list_views_decode_column(pool):
     """The panel's numbers and the table's per-row Decode column agree.
 
     Both surfaces are driven through HTTP here, so the handler's clamping, the
     per-filter cache and the response models are all in the path.
     """
     rows = _mixed_rows()
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     app = FastAPI()
-    app.state.services = AppServices(router=FixedRouter(), db_logger=db_logger)
+    app.state.services = AppServices(router=FixedRouter(), db_pools=SimpleNamespace(pool=pool))
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
 
@@ -507,22 +507,22 @@ async def test_summary_reconciles_with_the_list_views_decode_column(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_filters_narrow_the_same_rows_as_the_list_view(db_logger):
+async def test_filters_narrow_the_same_rows_as_the_list_view(pool):
     """The shared filter builder is applied to the aggregate, not just the list."""
-    await _seed(db_logger.pool, [*_mixed_rows(), _row("other-user", user_id="user-2")])
+    await _seed(pool, [*_mixed_rows(), _row("other-user", user_id="user-2")])
 
     only_bob = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id="bob@example", session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id="bob@example", session_id=None, model_id=None, request_type=None
     )
     assert [g.request_count for g in only_bob.groups] == [1]
 
     only_legacy = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id="LEGACY", request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id="LEGACY", request_type=None
     )
     assert {g.model_id for g in only_legacy.groups} == {"legacy-model"}
 
     wide = await _load_request_perf_breakdown(
-        db_logger, days=90, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=90, user_id=None, session_id=None, model_id=None, request_type=None
     )
     local_wide = next(g for g in wide.groups if g.endpoint_id == "glm-4.6:local-12003")
     # The 40-day-old row is in range now.
@@ -547,7 +547,7 @@ def _inside_hour_bucket(hours_back: int) -> datetime:
 
 
 @pytest.mark.asyncio
-async def test_trend_locates_a_regression_in_the_hour_it_happened(db_logger):
+async def test_trend_locates_a_regression_in_the_hour_it_happened(pool):
     """A slowdown confined to one hour shows up in that hour's bucket alone."""
     rows = []
     # Two healthy hours: TTFT 200/400 ms, 41 tokens over a 4 s decode window.
@@ -574,10 +574,10 @@ async def test_trend_locates_a_regression_in_the_hour_it_happened(db_logger):
         )
         for i, ttft in enumerate((4000, 6000))
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_trend(
-        db_logger, days=1, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=1, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert response.bucket_minutes == 60
@@ -608,15 +608,15 @@ async def test_trend_locates_a_regression_in_the_hour_it_happened(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_trend_quiet_buckets_are_present_and_empty(db_logger):
+async def test_trend_quiet_buckets_are_present_and_empty(pool):
     """A gap in traffic stays a gap rather than a line drawn across it."""
     await _seed(
-        db_logger.pool,
+        pool,
         [_row("only-one", ttft=300, latency=4300, completion=41, at=_inside_hour_bucket(3))],
     )
 
     response = await _load_request_perf_trend(
-        db_logger, days=1, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=1, user_id=None, session_id=None, model_id=None, request_type=None
     )
     buckets = response.series[0].buckets
 
@@ -629,7 +629,7 @@ async def test_trend_quiet_buckets_are_present_and_empty(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_trend_keeps_endpoints_apart_on_one_shared_axis(db_logger):
+async def test_trend_keeps_endpoints_apart_on_one_shared_axis(pool):
     """Two endpoints of a model stay separate series, busiest first."""
     rows = [
         *[
@@ -648,10 +648,10 @@ async def test_trend_keeps_endpoints_apart_on_one_shared_axis(db_logger):
             for i in range(2)
         ],
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_trend(
-        db_logger, days=1, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=1, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert [(s.endpoint_id, s.request_count) for s in response.series] == [
@@ -669,7 +669,7 @@ async def test_trend_keeps_endpoints_apart_on_one_shared_axis(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_trend_series_cap_reports_truncation(db_logger, monkeypatch):
+async def test_trend_series_cap_reports_truncation(pool, monkeypatch):
     """Past the cap the busiest routes are kept and the drop is reported."""
     from serving.servers.routers.admin import metrics as admin_metrics
 
@@ -682,10 +682,10 @@ async def test_trend_series_cap_reports_truncation(db_logger, monkeypatch):
         *[_row(f"mid-{i}", served_endpoint="ep-mid", at=_inside_hour_bucket(2)) for i in range(2)],
         _row("quiet-0", served_endpoint="ep-quiet", at=_inside_hour_bucket(2)),
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     response = await _load_request_perf_trend(
-        db_logger, days=1, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=1, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert response.truncated is True
@@ -693,12 +693,12 @@ async def test_trend_series_cap_reports_truncation(db_logger, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_trend_coarsens_the_bucket_for_a_longer_window(db_logger):
+async def test_trend_coarsens_the_bucket_for_a_longer_window(pool):
     """A week comes back as 6-hour buckets, not 168 hourly points."""
-    await _seed(db_logger.pool, [_row("one", ttft=300, latency=4300, completion=41, age_days=2)])
+    await _seed(pool, [_row("one", ttft=300, latency=4300, completion=41, age_days=2)])
 
     week = await _load_request_perf_trend(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert week.bucket_minutes == 360
@@ -707,11 +707,11 @@ async def test_trend_coarsens_the_bucket_for_a_longer_window(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_hours_window_drops_older_rows_and_buckets_finer(db_logger):
+async def test_hours_window_drops_older_rows_and_buckets_finer(pool):
     """An hour's summary and trend count only that hour, in 5-minute buckets."""
     now = datetime.now(UTC)
     await _seed(
-        db_logger.pool,
+        pool,
         [
             _row("recent", ttft=300, latency=4300, completion=41, at=now - timedelta(minutes=20)),
             _row("earlier", ttft=900, latency=4900, completion=41, at=now - timedelta(hours=3)),
@@ -719,9 +719,9 @@ async def test_hours_window_drops_older_rows_and_buckets_finer(db_logger):
     )
     filters = {"user_id": None, "session_id": None, "model_id": None, "request_type": None}
 
-    hour = await _load_request_perf_breakdown(db_logger, days=1, hours=1, **filters)
-    six = await _load_request_perf_breakdown(db_logger, days=1, hours=6, **filters)
-    trend = await _load_request_perf_trend(db_logger, days=1, hours=1, **filters)
+    hour = await _load_request_perf_breakdown(pool, days=1, hours=1, **filters)
+    six = await _load_request_perf_breakdown(pool, days=1, hours=6, **filters)
+    trend = await _load_request_perf_trend(pool, days=1, hours=1, **filters)
 
     assert hour.hours == 1
     assert [g.request_count for g in hour.groups] == [1]
@@ -733,15 +733,15 @@ async def test_hours_window_drops_older_rows_and_buckets_finer(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_trend_totals_reconcile_with_the_flat_summary(db_logger):
+async def test_trend_totals_reconcile_with_the_flat_summary(pool):
     """The trend and the summary above it describe the same rows."""
-    await _seed(db_logger.pool, _mixed_rows())
+    await _seed(pool, _mixed_rows())
 
     trend = await _load_request_perf_trend(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
     flat = await _load_request_perf_breakdown(
-        db_logger, days=7, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=7, user_id=None, session_id=None, model_id=None, request_type=None
     )
 
     assert {(s.model_id, s.endpoint_id): s.request_count for s in trend.series} == {
@@ -752,7 +752,7 @@ async def test_trend_totals_reconcile_with_the_flat_summary(db_logger):
 
 
 @pytest.mark.asyncio
-async def test_trend_returns_a_named_route_even_below_the_cap(db_logger, monkeypatch):
+async def test_trend_returns_a_named_route_even_below_the_cap(pool, monkeypatch):
     """Asking for one route returns it whether or not it is among the busiest.
 
     The summary lists far more routes than the trend caps at, and every one of
@@ -768,18 +768,18 @@ async def test_trend_returns_a_named_route_even_below_the_cap(db_logger, monkeyp
         ],
         _row("quiet-0", served_endpoint="ep-quiet", ttft=900, at=_inside_hour_bucket(2)),
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     # Unselected: the cap keeps only the busiest, and says so.
     capped = await _load_request_perf_trend(
-        db_logger, days=1, user_id=None, session_id=None, model_id=None, request_type=None
+        pool, days=1, user_id=None, session_id=None, model_id=None, request_type=None
     )
     assert [s.endpoint_id for s in capped.series] == ["ep-busy"]
     assert capped.truncated is True
 
     # Selected: the quiet route comes back on its own.
     selected = await _load_request_perf_trend(
-        db_logger,
+        pool,
         days=1,
         user_id=None,
         session_id=None,
@@ -795,7 +795,7 @@ async def test_trend_returns_a_named_route_even_below_the_cap(db_logger, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_trend_route_selection_distinguishes_models_sharing_an_endpoint(db_logger):
+async def test_trend_route_selection_distinguishes_models_sharing_an_endpoint(pool):
     """Two models can share an endpoint id; selecting one must not return both.
 
     Rows logged before ``served_endpoint_id`` existed fall back to the provider
@@ -823,10 +823,10 @@ async def test_trend_route_selection_distinguishes_models_sharing_an_endpoint(db
             at=_inside_hour_bucket(2),
         ),
     ]
-    await _seed(db_logger.pool, rows)
+    await _seed(pool, rows)
 
     selected = await _load_request_perf_trend(
-        db_logger,
+        pool,
         days=1,
         user_id=None,
         session_id=None,

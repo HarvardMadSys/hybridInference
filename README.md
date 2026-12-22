@@ -1,149 +1,79 @@
 <p align="center">
-  <a href="https://seas.harvard.edu/"><img src=".github/images/harvard-seas.svg" width="343" height="114" alt="Harvard John A. Paulson School of Engineering and Applied Sciences" /></a>
+  <a href="https://seas.harvard.edu/"><img src=".github/images/harvard-seas.svg" width="258" alt="Harvard John A. Paulson School of Engineering and Applied Sciences" /></a>
 </p>
 
 <h1 align="center">HybridInference</h1>
 
 <p align="center">
-  <b>One gateway for your own GPUs and every model API, routed for cost and latency.</b>
+  <b>A Hybrid LLM Inference Gateway for Local GPUs and Cloud APIs</b>
 </p>
 
 <p align="center">
+<a href="https://www.hybridinference.org/"><b>Website</b></a> |
 <a href="https://demo.hybridinference.org/"><b>Live Demo</b></a> |
 <a href="https://doc.hybridinference.org/"><b>Documentation</b></a> |
-<a href="https://arxiv.org/abs/2612.26123"><b>Nimbus</b></a> |
-<a href="#routewise"><b>RouteWise (EuroSys '27)</b></a> |
+<a href="https://github.com/HarvardMadSys/RouteWise"><b>RouteWise</b></a> |
+<a href="https://github.com/HarvardMadSys/Nimbus"><b>Nimbus</b></a> |
 <a href="https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw"><b>Join Slack</b></a>
 </p>
 
-HybridInference is an open-source, self-hosted LLM gateway. It puts your own
-GPUs (vLLM, SGLang, Ollama) and remote providers (DeepSeek, Zhipu, OpenRouter,
-Anthropic, Gemini and more) behind one OpenAI- and Anthropic-compatible API,
-with accounts, quotas and an admin console. It is built by the
-[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/) at Harvard SEAS and
-runs [FreeInference](https://freeinference.org/), Harvard SEAS's free inference
-service.
+HybridInference is an open-source LLM gateway from the
+[Harvard MadSys Lab](https://juncheng.seas.harvard.edu/). You host the gateway
+and point your OpenAI or Anthropic clients at a single endpoint. Each model
+can run locally, in the cloud, or both.
 
-## Why HybridInference
+## Why Hybrid?
 
-- **Cost-aware routing.** [RouteWise](ROUTING.md#start-routewise), introduced in
-  our EuroSys '27 paper, selects a provider for each request based on price and
-  observed time-to-first-token (TTFT). A single knob controls your spending
-  budget. When a request risks missing its latency target, RouteWise can hedge
-  it with a backup provider.
+When several coding agents start at once, requests can pile up on a shared
+GPU server. You could buy enough GPUs for the busiest hour, but many would
+sit idle the rest of the day. HybridInference lets you use your GPUs for
+steady traffic and pay for cloud inference as demand rises.
 
-- **Local GPUs first, cloud on demand.** [Nimbus](https://arxiv.org/abs/2612.26123)
-  runs alongside your inference engine. [Enable Nimbus](ROUTING.md#enable-nimbus)
-  to offload requests to the cloud when its calibrated timing model predicts
-  that local GPUs would miss the latency target.
+- **[Nimbus](https://github.com/HarvardMadSys/Nimbus)** keeps cloud costs down
+  by offloading only when it predicts your GPUs would miss a latency target.
+  Even on a busy GPU, a request can wait locally if its first token will
+  arrive on time and active streams can maintain their target speed.
+- **[RouteWise](https://github.com/HarvardMadSys/RouteWise)** (EuroSys '27)
+  routes requests across multiple providers serving the same model. A single
+  knob (α) lets you choose a point on the cost–latency Pareto frontier.
+  With hedging enabled, RouteWise can send a backup request to another
+  provider if the first is slow to respond, reducing tail latency.
 
-- **Flexible routing.** Route requests across local and cloud
-  providers with weighted traffic splits, health-aware failover, and
-  [session affinity](docs/operator/routing.md#session-affinity).
-  [Queue-wait offload](docs/operator/routing.md#queue-wait-offload) sends
-  requests to the cloud only when local servers cannot start them in time.
+You can use either router on its own or let RouteWise choose the provider
+for each request Nimbus offloads.
 
-- **OpenAI- and Anthropic-compatible APIs.** Support for OpenAI's Chat
-  Completions, Completions, [Responses](docs/user/api.md#the-responses-api),
-  and Embeddings APIs, as well as
-  [Anthropic's Messages API](docs/user/api.md#anthropics-messages-api).
-  Most existing SDKs and tools work unchanged, including
-  [Claude Code](docs/user/claude-code-setup.md).
+## Deployment Scenarios
 
-- **Batch inference on spare GPU capacity.** Run benchmarks and offline
-  workloads through an OpenAI-compatible [Batch API](docs/user/batches.md).
-  By default, batch jobs run locally and yield to interactive traffic.
-  They can also borrow idle [lab GPUs](docs/operator/batches.md#lab-machines)
-  that owners can reclaim at any time, or
-  [wait for cluster jobs](docs/operator/add-local-model.md#showing-the-queue-in-the-admin-console)
-  to launch models on demand.
-
-- **Shadow experiments on production traffic.**
-  [Experiments](docs/operator/experiments.md) replay sampled requests against
-  alternative inference engines, models, routers, or prompts to compare
-  latency, success rates, and cost without affecting user responses or bills.
-  External researchers can propose experiments through the
-  [research platform](docs/operator/research-platform.md), with administrators
-  retaining control over execution.
-
-- **Multi-tenant access and cost management.** Manage user approvals and
-  suspensions, daily quotas, per-user concurrency limits, and model access.
-  Create [organizations](docs/operator/organizations.md) with
-  [single sign-on (SSO)](docs/operator/sso.md) and independent spending limits.
-
-- **Public infrastructure observability.**
-  [OpenInfra](docs/operator/openinfra.md) provides a public dashboard with
-  live metrics from your GPU fleet.
-
-
-## See It Running
-
-The [live demo](https://demo.hybridinference.org/) runs both consoles with
-invented data and no sign-up:
-[open the admin console](https://demo.hybridinference.org/auth/demo/admin)
-(read-only) or
-[a user's dashboard](https://demo.hybridinference.org/auth/demo/user).
-
-HybridInference runs production inference services for AI labs, enterprises
-and universities:
-
-<p>
-  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
-  &nbsp;
-  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
-</p>
+| Personal | Team |
+|:---:|:---:|
+| <a href="https://www.hybridinference.org/tutorial/#personal"><img src=".github/images/scenario-personal.svg" width="390" alt="Personal setup guide. A workstation offloads requests to a cloud API." /></a> | <a href="https://www.hybridinference.org/tutorial/#company"><img src=".github/images/scenario-team.svg" width="390" alt="Team setup guide. RouteWise selects a cloud provider for offloaded requests." /></a> |
+| Run a model on your workstation, such as an NVIDIA DGX Spark. Offload requests to a cloud API serving the same model. | Share a GPU server with separate keys and quotas for each team. RouteWise selects a cloud provider for each offloaded request. |
 
 ## Quickstart
 
-### Full stack in Docker
+### With Docker
 
-You need Git, Make, Python 3.11–3.13 and Docker with Compose. A simulated
-provider stands in for real models, so you need no GPU or provider key.
+Run the gateway with a simulated provider. You need Git, GNU Make, Python
+3.11–3.13 and Docker with Compose v2. No GPU or API key is required.
 
 ```bash
-git clone https://github.com/HarvardMadSys/hybridInference.git hybridinference
-cd hybridinference
-
+git clone https://github.com/HarvardMadSys/hybridInference.git
+cd hybridInference
 make up DISTRIBUTION=example
 make smoke DISTRIBUTION=example
-make demo DISTRIBUTION=example
 ```
 
-Open [localhost:13001/setup](http://localhost:13001/setup) and enter the
-one-time setup code from the backend log:
+`EXAMPLE_SMOKE_OK` means the gateway routed a chat request and received the
+expected reply. Run `make down DISTRIBUTION=example` to stop.
 
-```bash
-docker logs hybridinference-example-backend 2>&1 | grep 'setup code'
-```
+### Without Docker
 
-Create the administrator. The password needs at least eight characters, with
-an uppercase letter, a lowercase letter and a number. The next step,
-**Configure**, lists the deployment's settings, already filled in for the
-example: press **Save and continue**, or skip it, since you can't come back to
-this page later and every setting is also in **Admin**.
-
-Then create an API key under **API Keys**, or open **Chat** and send a message
-with Ctrl+Enter (Cmd+Enter on macOS): the model always replies
-`RUNNABLE_EXAMPLE_OK`. Run `make demo-down DISTRIBUTION=example` to stop; the
-database volume is kept.
-
-A gateway starts with no models and shows **Ask admin to configure** until you
-[add providers and routes](docs/operator/configuration.md#runtime-configuration-from-the-admin-console).
-The [full tutorial](docs/operator/router-tutorial.md) goes on to API calls,
-request history and a
-[local inference server](docs/operator/router-tutorial.md#stage-3-replace-the-fake-provider-with-local-inference).
-
-### Backend only, against real models
-
-With [Python and uv](docs/operator/installation.md#development-checkout-no-docker)
-and an OpenRouter key, run this from the repository root. The reference catalog
-serves two models through OpenRouter, and `llama-3.1-8b-hybrid`, which prefers
-a local server at `localhost:11434` and falls back to OpenRouter.
+Set `OPENROUTER_API_KEY` in your shell, then run the following commands
+from the repository root with `uv`. The gateway listens on localhost with
+authentication and the database disabled.
 
 ```bash
 uv sync
-export OPENROUTER_API_KEY=sk-or-...
-
 PYTHONPATH=apps/backend \
   MODEL_CATALOG="$(cat config/examples/models.openrouter.json)" \
   ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
@@ -151,62 +81,50 @@ PYTHONPATH=apps/backend \
   uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
 ```
 
-Then, from another terminal:
+In another terminal, send a test request. OpenRouter may charge for it.
 
 ```bash
-curl localhost:8080/v1/models
-
 curl localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model": "llama-3.1-8b", "messages": [{"role": "user", "content": "hi"}]}'
+  -d '{"model":"llama-3.1-8b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-## Hybrid Routing
+## Features
 
-The Quickstart uses the default `fixed` router, which splits traffic by the
-weights you choose. [ROUTING.md](ROUTING.md) turns on the two routers that
-decide request by request between your GPUs and the cloud:
+- **API compatibility.** Use OpenAI Chat Completions, Completions, Responses,
+  Embeddings and Batch, or Anthropic Messages.
+- **Shared GPUs.** Connect vLLM, SGLang or Ollama on dedicated servers, lab
+  workstations or GPUs allocated through Slurm. Clients keep the same model
+  name as GPU allocations change.
+- **Per-model routing.** The default `fixed` router supports weighted traffic
+  splits and session affinity. You can also use RouteWise, Nimbus or both.
+- **Failover.** Before streaming starts, the default router can retry a failed
+  request on another endpoint serving the same model.
+- **Team access and budgets.** Configure SSO, model access and per-user
+  concurrency limits in the admin console. Set budgets per account, project
+  or API key. The gateway reserves each request's estimated cost until it finishes.
+- **Batch inference.** Run offline jobs on spare capacity. As interactive
+  traffic grows, the scheduler starts fewer batch requests.
+- **Request logs.** See the endpoint, time to first token, token counts and
+  cost for each request. Prompt and response logging is off by default.
+- **Shadow experiments.** Compare latency, cost and success rates across engines
+  or routers on a sample of live requests. Users see only the original response.
 
-- **[Start RouteWise](ROUTING.md#start-routewise)**: a runnable demo in which
-  RouteWise picks between a cheap, slow provider and a fast, expensive one, and
-  how to use it for a real model.
-- **[Enable Nimbus](ROUTING.md#enable-nimbus)**: put an admission process in
-  front of your engine, give the model `router: nimbus`, and send what the
-  engine declines to the cloud.
+## Trusted by Industry and Research
 
-## Documentation
+<p>
+  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" alt="FreeInference at Harvard SEAS" /></a>
+  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
+</p>
 
-**[doc.hybridinference.org](https://doc.hybridinference.org/)**, also in
-[Simplified Chinese](https://doc.hybridinference.org/zh_CN/), has guides for
-[users](docs/user/index.md), [operators](docs/operator/index.md) and
-[developers](docs/developer/index.md). Edit its sources in [`docs/`](docs/), not a copy.
-
-| If you want to | Start here |
-|---|---|
-| Follow the tutorial through to a local vLLM, SGLang, or Ollama server | [Full tutorial](docs/operator/router-tutorial.md) |
-| Run your own gateway against real providers | [Installation](docs/operator/installation.md) |
-| Start RouteWise or enable Nimbus | [ROUTING.md](ROUTING.md) |
-| Understand how a request becomes a routing decision | [Architecture](docs/developer/architecture.md) |
-| Add a model, a local server, or a new provider | [Adding a New Model](docs/operator/adding-models.md) |
-| Operate one in production | [Deployment Guide](docs/operator/deployment.md) |
-| Upgrade a deployment that used YAML configuration files | [Upgrade notes](docs/operator/configuration.md#model-and-routing-documents-in-the-database) |
-| Follow changing Kubernetes proxy Pod addresses | [Proxy discovery deployment guide](deploy/kubernetes/proxy-discovery/README.md) |
-| Report a bug, request a feature, or work on the codebase | [Contributing](docs/developer/contributing.md), with the [repository layout](docs/developer/contributing.md#repository-layout) |
-
-## Community and Support
-
-Ask questions and report bugs in the
-[issue tracker](https://github.com/HarvardMadSys/hybridInference/issues), and
-join development on [Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
-Report security issues privately, as [SECURITY.md](SECURITY.md) describes.
+Harvard SEAS and Tencent SSV use HybridInference to run public inference
+services for research and education.
 
 ## Citation
 
-### RouteWise
-
-If you use HybridInference or RouteWise in your research, please cite
-*[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)*,
-to appear at [EuroSys '27](https://2027.eurosys.org/).
+If you use [RouteWise](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)
+or [Nimbus](https://arxiv.org/abs/2612.26123) in your research, please cite
+the corresponding paper.
 
 ```bibtex
 @inproceedings{tian2027routewise,
@@ -222,11 +140,6 @@ to appear at [EuroSys '27](https://2027.eurosys.org/).
 }
 ```
 
-### Nimbus
-
-If you use Nimbus in your research, please cite
-*[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*.
-
 ```bibtex
 @misc{liu2026nimbus,
   title         = {Hybrid Inference: Serving {LLMs} on Local {GPUs} with {SLO}-Aware Remote Offloading},
@@ -239,19 +152,18 @@ If you use Nimbus in your research, please cite
 }
 ```
 
-## Provider Terms
+## Community
 
-You connect providers with your own credentials. This project ships none, so
-each provider's terms bind you, not the gateway. Read them before you add a
-route. Many subscription and
-coding-plan tiers are licensed for individual personal use and forbid
-reselling, sharing or otherwise redistributing their capacity. The gateway will
-let you configure such a route, but that doesn't make it permitted. Route a
-personally licensed plan only for your own personal, non-commercial or
-research use.
+- [Join Slack](https://join.slack.com/t/hybridinference/shared_invite/zt-4a6csrbu8-JgrTHo_CgcK6G0FnejGwfw).
+- Report bugs or request features in [GitHub Issues](https://github.com/HarvardMadSys/hybridInference/issues).
+  The [contributing guide](docs/developer/contributing.md) explains what to include.
+
+Please [report security vulnerabilities privately](SECURITY.md).
 
 ## License
 
-This repository is licensed under the [MIT License](LICENSE). It covers the
-source code only and grants no rights to any third-party model, API or
-subscription you route to.
+The [MIT License](LICENSE) covers the source code only.
+
+Bring your own credentials and check each provider's terms before routing traffic.
+Many personal subscriptions and coding plans prohibit sharing or reselling
+access. Use them only for workloads the provider permits.

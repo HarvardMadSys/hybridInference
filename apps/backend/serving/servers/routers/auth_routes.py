@@ -75,7 +75,6 @@ from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_current_user,
     get_current_user_to_sign_out,
-    get_db_logger,
     get_operational_store,
     user_audit_actor,
 )
@@ -300,7 +299,6 @@ async def signup(
     body: SignupRequest,
     background_tasks: BackgroundTasks,
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> SignupResponse:
     """Register a new user account.
 
@@ -469,7 +467,7 @@ async def signup(
     # Registration is unauthenticated: the requester is anonymous, and the
     # account it created is the target.
     await log_admin_action(
-        db_logger,
+        op_store,
         action="create_user",
         actor=AuditActor.anonymous(client_ip),
         target=AuditTarget.user(user_id),
@@ -1325,7 +1323,6 @@ async def confirm_email_bind(
     background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> BindEmailResponse:
     """Add the address of a link ``POST /auth/email/bind`` sent to the account that asked.
 
@@ -1393,7 +1390,7 @@ async def confirm_email_bind(
         background_tasks.add_task(send_email_changed_email, previous_email, pending_email)
     await op_store.mark_verification_used(token_hash)
     await log_admin_action(
-        db_logger,
+        op_store,
         action="bind_email",
         details={"email": pending_email},
         actor=user_audit_actor(request, current_user),
@@ -1601,7 +1598,6 @@ async def bind_email(
     background_tasks: BackgroundTasks,
     current_user=Depends(get_current_user),
     op_store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> BindEmailResponse:
     """Bind an email address to the signed-in account, or change it.
 
@@ -1692,7 +1688,7 @@ async def bind_email(
         account_phone=user_row.get("phone") if user_row.get("phone_verified") else None,
     )
     await log_admin_action(
-        db_logger,
+        op_store,
         action="request_bind_email",
         details={"email": normalized_email},
         actor=user_audit_actor(request, current_user),
