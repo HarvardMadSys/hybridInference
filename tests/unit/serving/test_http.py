@@ -473,3 +473,57 @@ def test_other_errors_are_not_upstream_timeouts(status, body):
     assert not isinstance(
         _upstream_status_error(_ErrorResp(status, body), body), UpstreamRequestTimedOut
     )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_shared_http_client_sends_compact_utf8_json_over_the_wire():
+    """Upstream JSON bodies must emit raw UTF-8 without whitespace padding."""
+    from aiohttp import web
+
+    received_raw: list[bytes] = []
+    received_json: list[dict] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        raw = await request.read()
+        received_raw.append(raw)
+        received_json.append(json.loads(raw.decode("utf-8")))
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/v1/messages", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    client = AsyncHTTPClient()
+    cjk_text = "你好世界测试推理网关" * 1000
+    payload = {
+        "model": "claude-opus-4.7",
+        "messages": [{"role": "user", "content": f"{cjk_text} 🚀"}],
+    }
+    try:
+        res = await client.json_post(f"http://127.0.0.1:{port}/v1/messages", json=payload)
+        assert res == {"ok": True}
+
+        # Lone UTF-16 surrogates still serialize cleanly without UnicodeEncodeError.
+        surrogate_payload = {"text": "bad:\ud800"}
+        res2 = await client.json_post(
+            f"http://127.0.0.1:{port}/v1/messages", json=surrogate_payload
+        )
+        assert res2 == {"ok": True}
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+    wire_cjk = received_raw[0]
+    default_encoded = json.dumps(payload).encode("utf-8")
+    assert received_json[0] == payload
+    assert b"\\u" not in wire_cjk
+    assert b": " not in wire_cjk
+    assert len(wire_cjk) < len(default_encoded) * 0.6
+
+    assert received_json[1] == surrogate_payload
+    assert b"\\ud800" in received_raw[1]
