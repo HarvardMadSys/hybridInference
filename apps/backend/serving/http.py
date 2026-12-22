@@ -56,6 +56,23 @@ _UNDECODABLE_MEDIA_RE = re.compile(
 )
 
 
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _dump_json(payload: Any) -> str:
+    r"""Serialize *payload* as compact UTF-8 JSON for upstream HTTP requests.
+
+    Keeps non-ASCII text (such as CJK prompts) as raw UTF-8 instead of
+    ``\uXXXX`` escapes and drops insignificant whitespace. Falls back to ASCII
+    escaping if *payload* carries a lone UTF-16 surrogate that UTF-8 cannot
+    encode.
+    """
+    text = jsonlib.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if not text.isascii() and _LONE_SURROGATE_RE.search(text):
+        return jsonlib.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return text
+
+
 def _upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseError:
     """Build the ``ClientResponseError`` raised for an upstream error response.
 
@@ -543,6 +560,7 @@ async def probe_session(socket_factory: Any) -> AsyncIterator[None]:
     session = aiohttp.ClientSession(
         timeout=connect_bounded(aiohttp.ClientTimeout(total=60)),
         connector=aiohttp.TCPConnector(socket_factory=socket_factory, force_close=True),
+        json_serialize=_dump_json,
         trace_configs=[_refusing_redirects()],
     )
     token = _PROBE_SESSION.set(session)
@@ -600,6 +618,7 @@ class AsyncHTTPClient:
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
+                json_serialize=_dump_json,
                 # Nor is a redirect followed: it would carry the request and
                 # its key to wherever the upstream pointed.
                 trace_configs=[_refusing_redirects()],
