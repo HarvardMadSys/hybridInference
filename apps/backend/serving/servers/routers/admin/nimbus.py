@@ -71,23 +71,6 @@ async def _settings(store, op_store, strategy_key: str | None) -> dict[str, str]
     return {row["key"]: row["value"] for row in rows}
 
 
-def _committed_strategy(
-    services: AppServices,
-    model_id: str,
-    entries: dict,
-    stored_strategy: str | None,
-) -> str | None:
-    """Resolve the model's committed strategy from PostgreSQL settings before worker memory."""
-    entry = entries.get(model_id)
-    if entry is not None and entry["active"]:
-        return "nimbus"
-    if stored_strategy in ("fixed", "routewise"):
-        return stored_strategy
-    if getattr(services, "router", None) is None:
-        return None
-    return provider_routes._configured_strategy_for_model(services, model_id)
-
-
 @router.get("/instances")
 async def list_instances(
     model_id: str | None = None,
@@ -110,7 +93,9 @@ async def list_instances(
     if model_id is not None:
         entry = entries.get(model_id)
         model = entry or provider_routes.nimbus_model_defaults(services, model_id)
-        strategy = _committed_strategy(services, model_id, entries, stored_strategy)
+        strategy = provider_routes.committed_model_strategy(
+            services, model_id, entries, stored_strategy
+        )
         if entry is None and strategy != "nimbus":
             model = {**model, "active": False}
         models = {path: names for path, names in models.items() if model_id in names}
@@ -445,7 +430,9 @@ async def save_model(
     before = writer.check_version(settings, payload.expected_epoch, payload.expected_revision)
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
     stored_strategy = settings.get(key)
-    current_strategy = _committed_strategy(services, model_id, models, stored_strategy)
+    current_strategy = provider_routes.committed_model_strategy(
+        services, model_id, models, stored_strategy
+    )
     if current_strategy is not None and payload.expected_strategy != current_strategy:
         raise HTTPException(409, _CONFLICT)
     old_model = models.get(model_id, {})

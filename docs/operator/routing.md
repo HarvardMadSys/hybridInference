@@ -256,9 +256,11 @@ Nothing is offloaded for:
   offload input;
 - `/v1/messages`, which uses the offload route only when nothing else is
   eligible;
-- `routewise` models and models with `hybrid_composition: true`. The admin API
-  refuses an offload route on either, or switching a model that has one to
-  `routewise`; older stored policies show as inactive.
+- models using `routewise`, `nimbus` or `hybrid_composition: true`. Offload
+  requires the shared Fixed router, even when Nimbus uses Fixed for cloud
+  traffic. Clear the offload route before switching to RouteWise or Nimbus.
+  If routing changes during an offload edit, the API returns `409`. Reload
+  the model before trying again.
 
 ### Engine waits
 

@@ -23,6 +23,7 @@ from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
     nimbus,
+    offload_routes,
     provider_definitions,
     provider_routes,
     routing_weights,
@@ -633,6 +634,152 @@ async def test_exit_with_dead_engine_before_worker_installs_model(workers, missi
         assert res.status_code == 200, res.text
         assert reader.model_router_registry.get_router_name(MODEL) == target
         assert [a.config.base_url for a, _ in reader.router.routes[MODEL].adapters] == [CLOUD]
+
+
+@pytest.mark.parametrize("target", ["nimbus", "routewise", "concurrent-nimbus"])
+async def test_offload_cannot_overwrite_a_strategy_switch(
+    workers, missing_hosts, monkeypatch, target
+):
+    (reader, writer), store, _ = workers
+    await _add_canary(store, weight=1.0)
+    reader.offload_route_resolver = OffloadRouteResolver(store)
+    assert await reader.routing_sync.refresh()
+    async with (
+        _client(reader, offload_routes.router) as a,
+        _client(writer, provider_routes.router) as b,
+    ):
+        if target == "concurrent-nimbus":
+            transaction = AppConfigStore.transaction
+
+            @asynccontextmanager
+            async def interleave(self, **kwargs):
+                monkeypatch.setattr(AppConfigStore, "transaction", transaction)
+                # B activates Nimbus after A validated Fixed, before A takes the write lock.
+                assert (await _save(b, cap=1)).status_code == 200
+                async with transaction(self, **kwargs) as tx:
+                    yield tx
+
+            monkeypatch.setattr(AppConfigStore, "transaction", interleave)
+        elif target == "routewise":
+            assert (await _switch_to_routewise(b, target)).status_code == 200
+        else:
+            # The ordinary strategy key stays Fixed while Nimbus owns the model.
+            assert (await _save(b, cap=1)).status_code == 200
+        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        res = await a.put(
+            f"/admin/routing/offload-routes/{MODEL}", json={"route_id": CANARY, "wait_seconds": 1}
+        )
+        assert res.status_code == (409 if target == "concurrent-nimbus" else 422), res.text
+    assert await store.get_setting(offload_route_setting_key(MODEL)) is None
+    assert reader.offload_route_resolver.get_offload_policy(MODEL) is None
+    assert await reader.routing_sync.refresh()
+    if target == "routewise":
+        assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+    else:
+        for worker in (reader, writer):
+            owner = worker.model_router_registry.get_router(MODEL)
+            assert owner.params.cloud_max_input_tokens == 1
+            # Force a cloud-only request and verify the committed cap before dispatch.
+            completion = AsyncMock()
+            for adapter, _ in worker.router.routes[MODEL].adapters:
+                monkeypatch.setattr(adapter, "chat_completion", completion)
+            with pytest.raises(AllCircuitsOpenError, match="cloud_max_input_tokens"):
+                await owner.chat_completion(
+                    MODEL,
+                    [{"role": "user", "content": "Long input. " * 100}],
+                    parallel_tool_calls=False,
+                )
+            completion.assert_not_awaited()
+
+
+async def test_offload_checks_committed_routes_and_allows_inactive_nimbus(
+    workers, missing_hosts, monkeypatch
+):
+    (reader, writer), store, _ = workers
+    await _add_canary(store, weight=1.0)
+    reader.offload_route_resolver = OffloadRouteResolver(store)
+    assert await reader.routing_sync.refresh()
+    path = f"/admin/routing/offload-routes/{MODEL}"
+    policy = {"route_id": CANARY, "wait_seconds": 1}
+    async with _client(reader, offload_routes.router) as a, _client(writer) as b:
+        assert (await _save(b, strategy="fixed")).status_code == 200
+        assert (await a.put(path, json=policy)).status_code == 200
+        assert (await a.delete(path)).status_code == 200
+        assert await store.delete_provider_route_candidate(MODEL, CANARY)
+        # The disconnected worker still lists the deleted route.
+        assert len(reader.router.routes[MODEL].adapters) == 2
+        assert (await a.put(path, json=policy)).status_code == 400
+        monkeypatch.setattr(app_config, "attached_store", lambda: None)
+        assert (await a.put(path, json=policy)).status_code == 503
+    assert await store.get_setting(offload_route_setting_key(MODEL)) is None
+
+
+@pytest.mark.parametrize("overlap", ["poll", "local-write"])
+async def test_offload_reload_cannot_acknowledge_a_skipped_strategy(
+    workers, missing_hosts, monkeypatch, overlap
+):
+    processes, store, pool = workers
+    await _add_canary(store, weight=1.0)
+    processes.append(await _worker(pool, store))
+    admin, writer, observer = processes
+    admin.offload_route_resolver = OffloadRouteResolver(store)
+    observer.offload_route_resolver = resolver = OffloadRouteResolver(store)
+    assert await admin.routing_sync.refresh()
+    path = f"/admin/routing/offload-routes/{MODEL}"
+    async with (
+        _client(admin, offload_routes.router) as a,
+        _client(writer, provider_routes.router) as b,
+    ):
+        res = await a.put(path, json={"route_id": CANARY, "wait_seconds": 1})
+        assert res.status_code == 200, res.text
+        assert await observer.routing_sync.refresh()
+        assert (await a.delete(path)).status_code == 200
+        assert (await _switch_to_routewise(b, "routewise")).status_code == 200
+    assert resolver.get_offload_policy(MODEL) is not None
+    before = observer.routing_sync.applied[MODEL]
+    original = store.list_settings
+    started, done = asyncio.Event(), asyncio.Event()
+    poll = None
+
+    async def tick(action, **kwargs):
+        started.set()
+        await action()
+
+    async def load():
+        nonlocal poll
+        rows = await original()
+        if asyncio.current_task() is poll:
+            # Hold the periodic result until the synchronizer reports its status.
+            await done.wait()
+        elif not started.is_set():
+            if overlap == "poll":
+                poll = asyncio.create_task(bootstrap._refresh_offload_route_snapshots(resolver))
+                await asyncio.wait_for(started.wait(), timeout=5)
+            else:
+                # An unrelated write can fence the in-flight reload, even with a poll lock.
+                resolver.clear_model("other")
+                started.set()
+        return rows
+
+    monkeypatch.setattr(bootstrap, "_run_periodic_refresh", tick)
+    monkeypatch.setattr(store, "list_settings", load)
+    try:
+        applied = await observer.routing_sync.refresh()
+    finally:
+        done.set()
+        if poll is not None:
+            await poll
+    assert started.is_set()
+    if overlap == "poll":
+        assert applied
+        assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
+    else:
+        assert not applied
+        assert observer.routing_sync.applied[MODEL] == before
+        assert observer.routing_sync.state == "failed"
+    assert await observer.routing_sync.refresh()
+    assert observer.model_router_registry.get_router_name(MODEL) == "routewise"
+    assert resolver.get_offload_policy(MODEL) is None
 
 
 async def test_strategy_refresh_observes_cleared_offload(workers, missing_hosts):

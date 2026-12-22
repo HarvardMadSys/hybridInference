@@ -843,13 +843,8 @@ msgid ""
 msgstr "`/v1/messages`：只有在没有其他合格路由时才使用卸载路由；"
 
 #: ../operator/routing.md:259
-msgid ""
-"`routewise` models and models with `hybrid_composition: true`. The admin "
-"API refuses an offload route on either, or switching a model that has one"
-" to `routewise`; older stored policies show as inactive."
-msgstr ""
-"`routewise` 模型，以及设置了 `hybrid_composition: true` 的模型。管理 API "
-"拒绝为它们设置卸载路由，也拒绝把已有卸载路由的模型切换到 `routewise`；之前保存的策略显示为未生效。"
+msgid "models using `routewise`, `nimbus` or `hybrid_composition: true`. Offload requires the shared Fixed router, even when Nimbus uses Fixed for cloud traffic. Clear the offload route before switching to RouteWise or Nimbus. If routing changes during an offload edit, the API returns `409`. Reload the model before trying again."
+msgstr "使用 `routewise`、`nimbus` 或 `hybrid_composition: true` 的模型。卸载功能只适用于共享的 Fixed 路由器。即使 Nimbus 的云端使用 Fixed，也无法设置卸载路由。切换到 RouteWise 或 Nimbus 前，请先清除卸载路由。如果在编辑卸载路由期间路由配置发生变化，接口会返回 `409`。请重新加载模型后再试。"
 
 #: ../operator/routing.md:263
 msgid "Engine waits"

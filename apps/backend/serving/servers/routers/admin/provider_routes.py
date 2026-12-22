@@ -467,6 +467,23 @@ def _configured_strategy_for_model(services: AppServices, model_id: str) -> str:
     return _strategy_for_model(services, model_id)
 
 
+def committed_model_strategy(
+    services: AppServices,
+    model_id: str,
+    entries: dict,
+    stored_strategy: str | None,
+) -> str | None:
+    """Resolve the model's committed strategy from PostgreSQL settings before worker memory."""
+    entry = entries.get(model_id)
+    if entry is not None and entry["active"]:
+        return "nimbus"
+    if stored_strategy in ("fixed", "routewise"):
+        return stored_strategy
+    if getattr(services, "router", None) is None:
+        return None
+    return _configured_strategy_for_model(services, model_id)
+
+
 def _require_model_router_registry(services: AppServices) -> ModelRouterRegistry:
     """Return the model router registry or raise a stable admin error."""
     registry = services.model_router_registry
@@ -513,6 +530,10 @@ def _model_id_from_required_role_setting_key(key: str) -> str | None:
         return None
     model_id = key[len(MODEL_REQUIRED_ROLE_SETTING_PREFIX) :]
     return model_id or None
+
+
+class _OffloadStrategyConflict(HTTPException):
+    """A stored strategy may need a fresher offload snapshot before it can apply."""
 
 
 def _validate_model_router_strategy(
@@ -563,7 +584,7 @@ def _validate_model_router_strategy(
     if strategy != "fixed" and _offload_route_id(services, model_id) is not None:
         # Offload is a FixedRouter behavior; switching away would leave the
         # model's reserved route silently back in ordinary selection.
-        raise HTTPException(
+        raise _OffloadStrategyConflict(
             status_code=422,
             detail=(
                 f"clear the model's offload route before switching to {strategy}: "
@@ -9558,6 +9579,10 @@ def _stored_strategy_applies(services, model_id: str, strategy: str) -> bool:
     """Whether the model can take its stored strategy; a warning, as at boot, when not."""
     try:
         _validate_model_router_strategy(services, model_id, strategy)
+    except _OffloadStrategyConflict:
+        # An offload reload can be superseded by a local write. Do not
+        # acknowledge the revision while we are still serving the old router.
+        raise
     except (HTTPException, ValueError) as exc:
         if not _is_unbuildable_route(exc):
             raise
