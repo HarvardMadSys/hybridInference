@@ -1422,8 +1422,9 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 # `supported_params` lists it (openai_compat). What was missing is the
 # translation and, more importantly, the domain check: the accepted values are
 # per-model (glm-5.3 takes low/high/max and has no medium), so a value this
-# model never declared is dropped here with a warning rather than sent upstream
-# to become a 400 nobody can trace back to a CLI flag.
+# model never declared is dropped here, and logged, rather than sent upstream
+# to become a 400 nobody can trace back to a CLI flag. The line is INFO: the
+# drop is the documented outcome, and a client can repeat it on every request.
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
@@ -1478,14 +1479,14 @@ def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> N
         body["reasoning_effort"] = effort
         return
     if not contract.forwards:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} does not support reasoning_effort"
         )
         return
     declared = contract.levels or ()
     if effort not in declared:
-        logger.warning(
+        logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} declares {sorted(declared)}"
         )
