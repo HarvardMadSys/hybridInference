@@ -20,7 +20,6 @@ def nimbus_backup_setting(
     import json
 
     from serving.config.nimbus_routes import SETTING_KEY
-
     from serving.nimbus_manager.contract import lease_path
 
     engine = {
