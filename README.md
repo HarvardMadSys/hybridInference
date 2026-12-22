@@ -51,43 +51,21 @@ for each request Nimbus offloads.
 
 ## Quickstart
 
-### With Docker
-
-Run the gateway with a simulated provider. You need Git, GNU Make, Python
-3.11–3.13 and Docker with Compose v2. No GPU or API key is required.
+Try the [live demo](https://demo.hybridinference.org/) in your browser, or
+deploy your own gateway with Docker Compose:
 
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git
 cd hybridInference
-make up DISTRIBUTION=example
-make smoke DISTRIBUTION=example
+make up
 ```
 
-`EXAMPLE_SMOKE_OK` means the gateway routed a chat request and received the
-expected reply. Run `make down DISTRIBUTION=example` to stop.
+Get the one-time setup code from `docker logs hybridinference-backend 2>&1 | grep 'setup code'`,
+then open `http://localhost:3001` to create your admin account, connect your
+GPUs or cloud API keys, and route requests through `http://localhost:8080/v1`.
 
-### Without Docker
-
-Set `OPENROUTER_API_KEY` in your shell, then run the following commands
-from the repository root with `uv`. The gateway listens on localhost with
-authentication and the database disabled.
-
-```bash
-uv sync
-PYTHONPATH=apps/backend \
-  MODEL_CATALOG="$(cat config/examples/models.openrouter.json)" \
-  ROUTING_POLICY="$(cat config/examples/routing.minimal.json)" \
-  DB_ENABLED=false USER_AUTH_ENABLED=false \
-  uv run uvicorn serving.servers.app:app --no-proxy-headers --port 8080
-```
-
-In another terminal, send a test request. OpenRouter may charge for it.
-
-```bash
-curl localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"llama-3.1-8b","messages":[{"role":"user","content":"Hello"}]}'
-```
+To enable Nimbus and RouteWise on your hardware, follow the
+[deployment tutorial](https://www.hybridinference.org/tutorial/).
 
 ## Features
 
@@ -113,8 +91,9 @@ curl localhost:8080/v1/chat/completions \
 ## Trusted by Industry and Research
 
 <p>
-  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" alt="FreeInference at Harvard SEAS" /></a>
-  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
+  <a href="https://freeinference.org/"><img src=".github/images/freeinference.svg" width="232" height="92" alt="FreeInference at Harvard SEAS" /></a>
+  &nbsp;
+  <a href="https://freeinference.qq.com/"><img src=".github/images/tencent-freeinference.svg" width="232" height="92" alt="Tencent FreeInference (腾讯公益推理平台)" /></a>
 </p>
 
 Harvard SEAS and Tencent SSV use HybridInference to run public inference
@@ -122,9 +101,10 @@ services for research and education.
 
 ## Citation
 
-If you use [RouteWise](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)
-or [Nimbus](https://arxiv.org/abs/2612.26123) in your research, please cite
-the corresponding paper.
+If you use HybridInference, RouteWise or Nimbus in your research, please cite:
+
+- *[RouteWise: Latency–Cost Optimization for Multi-Provider LLM Routing](https://github.com/HarvardMadSys/RouteWise/blob/main/docs/paper/routewise.pdf)* (EuroSys '27)
+- *[Hybrid Inference: Serving LLMs on Local GPUs with SLO-Aware Remote Offloading](https://arxiv.org/abs/2612.26123)*
 
 ```bibtex
 @inproceedings{tian2027routewise,
