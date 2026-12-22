@@ -354,3 +354,143 @@ async def test_an_environment_site_configuration_with_a_key_named_like_a_cookie_
 
     assert store.rows["SITE_CONFIGURATION"].value == COOKIE_POLICY_SITE
     assert get_active_distribution_config().distribution.id == "example-site"
+
+
+# --- a stored catalog with an outdated model entry stays editable in Admin -----
+
+LEGACY_NIMBUS_CATALOG = json.dumps(
+    {
+        "models": [
+            {"id": "kept-chat", "provider": "vllm", "base_url": "http://localhost:9/v1"},
+            {
+                "id": "glm-5.3-flash-l4",
+                "provider": "sglang",
+                "router": "nimbus",
+                "router_params": {"cloud_ttft": {"fixed_ms": 800, "per_input_token_ms": 0.04}},
+                "route": [
+                    {
+                        "kind": "sglang",
+                        "base_url": "http://127.0.0.1:30000/v1",
+                        "deployment_type": "self_hosted",
+                        "admission": "nimbus",
+                    },
+                    {
+                        "kind": "openai_compat",
+                        "base_url": "https://provider.example/v1",
+                        "deployment_type": "provider_api",
+                    },
+                ],
+            },
+        ]
+    }
+)
+
+
+async def test_a_stored_catalog_with_an_invalid_model_entry_stays_visible_for_repair(caplog):
+    """Valid models stay in force and Admin receives the full catalog to remove the bad entry."""
+    from serving.config import nimbus_catalog
+
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        store = await load([row("MODEL_CATALOG", LEGACY_NIMBUS_CATALOG)])
+
+    assert [m["id"] for m in get("models")["models"]] == ["kept-chat", "glm-5.3-flash-l4"]
+    assert nimbus_catalog.socket_models() == {}
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "database"
+    assert entry["value"] == LEGACY_NIMBUS_CATALOG
+    assert entry["invalid"] == (
+        'admission: "nimbus" requires an absolute Unix socket path in '
+        "admission_lease_socket (model 'glm-5.3-flash-l4', route 1)"
+    )
+    assert "Stored MODEL_CATALOG has invalid model entries" in caplog.text
+
+    # Saving without fixing or removing the broken model is still refused.
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.update({"MODEL_CATALOG": LEGACY_NIMBUS_CATALOG}, updated_by="admin")
+    assert refused.value.status_code == 400
+    assert "glm-5.3-flash-l4" in refused.value.detail
+
+    # Removing the broken model saves cleanly and clears the invalid notice.
+    repaired = json.dumps({"models": [json.loads(LEGACY_NIMBUS_CATALOG)["models"][0]]})
+    [change] = await app_config.update({"MODEL_CATALOG": repaired}, updated_by="admin")
+    assert change.audit_details() == {"key": "MODEL_CATALOG", "changed": True}
+    assert store.rows["MODEL_CATALOG"].value == repaired
+    after = _described("MODEL_CATALOG")
+    assert (after["invalid"], after["value"]) == (None, repaired)
+
+
+@pytest.mark.parametrize(("keep", "reason"), [(0, "cloud route"), (1, "admission")])
+async def test_nimbus_requires_both_pools_on_save_and_restore(keep, reason):
+    document = json.loads(LEGACY_NIMBUS_CATALOG)
+    model = document["models"][1]
+    model["route"][0]["admission_lease_socket"] = "/tmp/test.sock"
+    model["route"] = [model["route"][keep]]
+    raw = json.dumps(document)
+    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
+    await load([row("MODEL_CATALOG", raw)])
+    assert reason in _described("MODEL_CATALOG")["invalid"]
+
+
+async def test_implicit_router_validates_against_the_proposed_policy():
+    store = await load()
+    model = {"id": "implicit", "provider": "vllm", "router_params": {"local_fraction": 2}}
+    raw = json.dumps({"models": [model]})
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    assert "MODEL_CATALOG" not in store.rows
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    model["router_params"] = {"latency_slo_sec": 2.5}
+    valid = json.dumps({"models": [model]})
+    await app_config.update(
+        {"MODEL_CATALOG": valid, "ROUTING_POLICY": '{"default_router":"routewise"}'},
+        updated_by="admin",
+    )
+    assert _described("MODEL_CATALOG")["invalid"] is None
+    with pytest.raises(app_config.ConfigUpdateError, match="latency_slo_sec"):
+        await app_config.update({"ROUTING_POLICY": "{}"}, updated_by="admin")
+    await app_config.update({"ROUTING_POLICY": "{}", "ENABLE_ROUTEWISE": True}, updated_by="admin")
+    assert _described("MODEL_CATALOG")["invalid"] is None
+
+
+async def test_invalid_implicit_params_are_not_imported(monkeypatch):
+    raw = '{"models":[{"id":"bad","provider":"vllm","router_params":{"local_fraction":2}}]}'
+    monkeypatch.setenv("MODEL_CATALOG", raw)
+    store = await load(bootstrap=True)
+    assert "MODEL_CATALOG" not in store.rows
+    assert "local_fraction" in _described("MODEL_CATALOG")["invalid"]
+
+
+async def test_duplicate_json_keys_cannot_smuggle_inline_credentials_or_cookies():
+    shadowed_key = (
+        '{"models": [{"id": "one", "provider": "vllm", '
+        f'"api_key": "{INLINE}", "api_key": "${{ONE_KEY}}"'
+        "}]}"
+    )
+    await load([row("MODEL_CATALOG", shadowed_key)])
+    entry = _described("MODEL_CATALOG")
+    assert entry["source"] == "default"
+    assert entry["value"] is None
+    assert (
+        entry["invalid"] == "/models/0/api_key must reference a separate secret setting as ${NAME}"
+    )
+    assert INLINE not in json.dumps(app_config.describe(), default=str)
+
+    shadowed_cookie = (
+        '{"models": [{"id": "one", "provider": "vllm"}], '
+        f'"session_cookies": {{"chat": "{COOKIE}", "chat": "${{CHAT_COOKIE}}"}}}}'
+    )
+    await load([row("MODEL_CATALOG", shadowed_cookie)])
+    cookie_entry = _described("MODEL_CATALOG")
+    assert COOKIE not in cookie_entry["value"]
+    with pytest.raises(app_config.ConfigUpdateError):
+        await app_config.update({"MODEL_CATALOG": shadowed_cookie}, updated_by="admin")

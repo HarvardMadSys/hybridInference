@@ -163,6 +163,7 @@ class AppServices:
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
+    nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
     # Models whose stored routes start could not build for a fault that can pass;
     # the routing refresh (``routing_sync``) takes them and tries them again.
@@ -197,18 +198,11 @@ async def get_embedding_adapters(
     return services.embedding_adapters or {}
 
 
-async def get_db_pools(
-    services: AppServices = Depends(get_services),
-) -> DatabasePools | None:
-    """Return the pool owner for operations that also audit through it."""
-    return services.db_pools
-
-
 async def get_db_pool(
-    db: DatabasePools | None = Depends(get_db_pools),
+    services: AppServices = Depends(get_services),
 ) -> asyncpg.Pool | None:
     """Return the general pool, leaving each route's no-database response intact."""
-    return db.pool if db is not None else None
+    return services.db_pools.pool if services.db_pools is not None else None
 
 
 async def get_operational_store(

@@ -200,6 +200,10 @@ class RouteConfig:
     admin_only: bool = False
     required_role: str = "free"
     published: bool = True
+    # The stored local engine is waiting on DNS. Keep Nimbus cloud policy active.
+    nimbus_local_pending: bool = False
+    # A committed Nimbus policy cannot yet be enforced by this worker.
+    nimbus_policy_blocked: bool = False
 
 
 @dataclass(kw_only=True)
@@ -1955,6 +1959,12 @@ class FixedRouter:
             route = self.routes.get(model_id)
             return route.canonical_model_id if route and route.canonical_model_id else model_id
 
+    def check_dispatch_allowed(self, model_id: str) -> None:
+        """Refuse dispatch while a committed model policy cannot be enforced here."""
+        route = self.routes.get(model_id)
+        if route is not None and route.nimbus_policy_blocked:
+            raise AllCircuitsOpenError(f"Waiting for the Nimbus policy for model {model_id}")
+
     def route_admin_exclusion(self, model_id: str | None, adapter: BaseAdapter) -> str | None:
         """Why an administrator took *adapter* out of *model_id*'s routing, or None.
 
@@ -2226,7 +2236,7 @@ class FixedRouter:
         a batch item: only then are lab routes listed.
         """
         route = self.routes.get(model_id)
-        if not route or not route.published or not route.adapters:
+        if not route or not route.published or not route.adapters or route.nimbus_policy_blocked:
             return []
         effective = self._get_effective_adapters(model_id, route, batch=batch)
         with self._lock:
@@ -2417,6 +2427,8 @@ class FixedRouter:
         route = self.routes.get(model_id)
         if not route or not route.published or not route.adapters:
             return None
+
+        self.check_dispatch_allowed(model_id)
 
         # A selection over the model's whole route says what the model can do
         # with this request's media; a scoped one only what its range can, and

@@ -17,7 +17,7 @@ import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 import { STANDARD_EFFORT_LEVELS } from '@/lib/utils/reasoningEffort';
 
-import { currentInput, type ConfigDraft } from './configDrafts';
+import { catalogWithheld, currentInput, type ConfigDraft } from './configDrafts';
 import {
   isJsonObject,
   parseDocument,
@@ -53,6 +53,7 @@ import {
   parseNumberField,
   routesOf,
   stringAt,
+  validLeaseSocket,
   withAdvancedKeys,
   withExplicitRoutes,
   withKey,
@@ -133,6 +134,33 @@ export function ModelCatalogEditor({
   const catalog = useMemo(() => parseCatalog(text), [text]);
   const [view, setView] = useState<View>(() => (catalog !== null ? 'models' : 'json'));
   const shown: View = view === 'models' && catalog !== null ? 'models' : 'json';
+  const storedRowRefused = catalogWithheld(entry);
+  const shownCatalogHasSkippedEntries = Boolean(entry.invalid) && !storedRowRefused;
+
+  if (storedRowRefused && draft === undefined) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[12px] text-red-800"
+      >
+        <p className="font-medium">Stored catalog could not be loaded</p>
+        <p className="mt-1">
+          {entry.source === 'environment'
+            ? 'The gateway is using the environment catalog. Replacing the hidden catalog starts from that fallback.'
+            : 'The stored catalog is hidden. Replacing it starts with an empty catalog.'}{' '}
+          Back up the stored configuration before replacing it.
+        </p>
+        <button
+          type="button"
+          className={`${BUTTON_SECONDARY} mt-3`}
+          disabled={disabled}
+          onClick={() => onChange(entry.key, { kind: 'value', value: text })}
+        >
+          Replace stored catalog
+        </button>
+      </div>
+    );
+  }
 
   let note = 'The whole catalog as JSON.';
   if (shown === 'models') note = 'Each model is a card. Changes apply after Save and a restart.';
@@ -145,6 +173,30 @@ export function ModelCatalogEditor({
 
   return (
     <div>
+      {shownCatalogHasSkippedEntries ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+        >
+          Invalid model entries are skipped at startup until fixed or removed: {entry.invalid}
+        </div>
+      ) : null}
+      {storedRowRefused ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800"
+        >
+          Saving this replacement will overwrite the hidden catalog.
+          <button
+            type="button"
+            className={BUTTON_GHOST}
+            disabled={disabled}
+            onClick={() => onChange(entry.key, undefined)}
+          >
+            Cancel replacement
+          </button>
+        </div>
+      ) : null}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -242,11 +294,12 @@ function CatalogForm({
     setSession(current);
   }
 
+  const refusalReason = serverError ?? entry.invalid ?? undefined;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const open = new Set<string>();
     current.uids.forEach((uid, index) => {
       const id = stringAt(models[index], 'id');
-      if (models.length <= 2 || namedInRefusal(serverError, id)) open.add(uid);
+      if (models.length <= 2 || namedInRefusal(refusalReason, id)) open.add(uid);
     });
     return open;
   });
@@ -439,7 +492,7 @@ function CatalogForm({
               fieldErrors={Object.entries(current.errors)
                 .filter(([key]) => key.startsWith(`${uid}:`))
                 .map(([, message]) => message)}
-              refused={namedInRefusal(serverError, id)}
+              refused={namedInRefusal(refusalReason, id)}
               kindsListId={`${listId}-kinds`}
               defaultRouter={defaultRouter}
               linkToRoutes={linkToRoutes}
@@ -1049,8 +1102,28 @@ function RoutesSection({
                   value={stringAt(route, 'admission')}
                   options={ADMISSIONS}
                   defaultLabel="None"
-                  onChange={(value) => set('admission', value === '' ? undefined : value)}
+                  onChange={(value) => {
+                    const next = withKey(route, 'admission', value || undefined);
+                    if (!value) {
+                      delete next.admission_lease_socket;
+                      delete next.admission_json_formats;
+                    }
+                    setRoute(index, next);
+                  }}
                 />
+                {route.admission === 'nimbus' ? (
+                  <TextInput
+                    id={`${rid}-admission_lease_socket`}
+                    label="Lease socket"
+                    required
+                    mono
+                    value={stringAt(route, 'admission_lease_socket')}
+                    invalid={!validLeaseSocket(stringAt(route, 'admission_lease_socket'))}
+                    placeholder="/run/nimbus/lease.sock"
+                    hint="Use the Nimbus socket for the SGLang engine at Base URL."
+                    onChange={(value) => set('admission_lease_socket', value || undefined)}
+                  />
+                ) : null}
               </div>
               <div className="mt-2.5">
                 <Checkbox

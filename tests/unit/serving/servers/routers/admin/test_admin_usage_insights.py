@@ -19,7 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.servers.deps import AppServices, get_admin_audit_actor, verify_admin_access
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import usage_insights
-from tests.fixtures.audit import ADMIN_ACTOR
+from tests.fixtures.audit import ADMIN_ACTOR, AuditRowRecorder
 
 
 def _sample_rows():
@@ -123,8 +123,6 @@ class TestAdminUsageInsightsAnalyze:
         mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetch = AsyncMock(return_value=_sample_rows())
         mock_conn.fetchrow = AsyncMock(return_value={"id": "user-123"})
-        # SQL-based routes write the audit row through the general pool.
-        mock_conn.execute = AsyncMock()
 
         app = FastAPI(title="Usage Insights Test")
         services = AppServices(
@@ -177,18 +175,10 @@ class TestAdminUsageInsightsAnalyze:
         assert resp.json()["scope"] == scope
 
     @pytest.mark.asyncio
-    async def test_analyze_audit_row_names_actor_and_user_target(
-        self, admin_app, mock_db_pools, _patch_llm
-    ):
-        """The raw pool path writes the same attributed row as the store.
-
-        The row's actor is the admitted admin account and its source the
-        trusted address; the analysed user is a typed user target, so it is
-        also in ``target_user_id`` for the user filter and erasure.
-        """
-        from serving.storage.audit_schema import INSERT_SQL
-
-        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
+    async def test_analyze_audit_row_names_actor_and_user_target(self, admin_app, _patch_llm):
+        """The audit row names the admitted admin, trusted address and analysed account."""
+        audit = AuditRowRecorder()
+        admin_app.state.services.operational_store.log_admin_action = audit.log_admin_action
         admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
         admin_app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
         transport = ASGITransport(app=admin_app)
@@ -199,18 +189,14 @@ class TestAdminUsageInsightsAnalyze:
         admin_app.dependency_overrides.clear()
 
         assert resp.status_code == 200
-        inserts = [c.args for c in mock_conn.execute.await_args_list if c.args[0] == INSERT_SQL]
-        assert len(inserts) == 1
-        (_sql, admin_ip, action, target_user_id, _details, success, *attribution, organization) = (
-            inserts[0]
-        )
-        assert action == "usage_insights_analyze"
-        assert success is True
-        assert admin_ip == "203.0.113.10"
-        assert target_user_id == "user-999"
-        assert attribution == ["admin", "admin-1", "203.0.113.10", "user", "user-999"]
-        # An action of the deployment belongs to no organization.
-        assert organization is None
+        [row] = audit.rows
+        assert row["action"] == "usage_insights_analyze"
+        assert row["success"] is True
+        assert row["admin_ip"] == row["source_ip"] == "203.0.113.10"
+        assert (row["actor_type"], row["actor_id"]) == ("admin", "admin-1")
+        assert row["target_user_id"] == row["target_id"] == "user-999"
+        assert row["target_type"] == "user"
+        assert row["organization_id"] is None
 
     @pytest.mark.asyncio
     async def test_analyze_400_when_not_configured(self, mock_db_pools, _patch_llm):
@@ -302,6 +288,10 @@ class TestAdminUsageInsightsSamples:
 
         assert resp.status_code == 200
         assert called["llm"] is False
+        audit = admin_app.state.services.operational_store.log_admin_action
+        audit.assert_awaited_once()
+        assert audit.await_args.kwargs["action"] == "usage_insights_samples"
+        assert audit.await_args.kwargs["actor"] is ADMIN_ACTOR
         body = resp.json()
         assert body["sampled_requests"] == 2
         assert body["scope"] == "all users"

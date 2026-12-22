@@ -5,6 +5,10 @@ field or ignore it. So the request fields travel only to models whose
 ``supported_params`` declare them, and whatever the upstream returns has to
 reach the client on every path: non-streaming, streamed, and streamed upstream
 but buffered into one JSON body (``force_chat_completions_streaming``).
+
+``logprob_token_ids`` a route would drop are refused instead: only a route
+whose adapter forwards them and whose ``supported_params`` declare them takes
+them, and a request is served only when every route that may serve it does.
 """
 
 from __future__ import annotations
@@ -16,8 +20,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from serving.adapters.base import ModelConfig
+from serving.adapters.anthropic import AnthropicAdapter
+from serving.adapters.base import ModelConfig, logprob_token_ids_refusal, takes_logprob_token_ids
+from serving.adapters.claude import ClaudeAdapter
+from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.adapters.openrouter import OpenRouterAdapter
 from serving.protocols.request_limits import MAX_LOGPROB_TOKEN_IDS
 from serving.schemas import ChatCompletionRequest
 from serving.servers.routers.completions import _streaming_response_with_keepalive
@@ -112,6 +120,47 @@ async def test_a_model_that_declares_logprobs_alone_gets_no_token_ids():
     sent = post.call_args.args[1]
     assert sent["logprobs"] is True
     assert "logprob_token_ids" not in sent
+
+
+def _config(*supported: str) -> ModelConfig:
+    return ModelConfig(
+        id="allam-7b",
+        name="ALLaM 7B",
+        provider="vllm",
+        base_url="http://mock.local/v1",
+        api_key="key",
+        supported_params=["temperature", "max_tokens", *supported],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("adapter_class", "takes"),
+    [
+        (OpenAICompatAdapter, True),
+        (OpenRouterAdapter, True),
+        # Their requests are built field by field, and this is no field of theirs.
+        (ClaudeAdapter, False),
+        (AnthropicAdapter, False),
+        (GeminiAdapter, False),
+    ],
+)
+def test_a_route_takes_logprob_token_ids_only_where_its_adapter_forwards_them(adapter_class, takes):
+    assert takes_logprob_token_ids(adapter_class(_config("logprobs", "logprob_token_ids"))) is takes
+    assert takes_logprob_token_ids(adapter_class(_config("logprobs", "top_logprobs"))) is False
+
+
+@pytest.mark.unit
+def test_logprob_token_ids_are_refused_unless_every_route_takes_them():
+    takes = _adapter("logprobs", "logprob_token_ids")
+    drops = _adapter("logprobs")
+
+    assert logprob_token_ids_refusal("allam-7b", [takes, takes]) is None
+    for routes in ([drops], [takes, drops], [drops, takes]):
+        assert (
+            logprob_token_ids_refusal("allam-7b", routes)
+            == "Model 'allam-7b' does not support logprob_token_ids"
+        )
 
 
 @pytest.mark.unit

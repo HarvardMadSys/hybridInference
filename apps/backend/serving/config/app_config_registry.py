@@ -969,6 +969,12 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         one_time=True,
     ),
     ConfigEntry(
+        "HF_TOKEN",
+        "providers",
+        "Hugging Face token for gated tokenizers on managed Nimbus instances.",
+        secret=True,
+    ),
+    ConfigEntry(
         "LOCAL_API_KEY",
         "providers",
         "Shared secret for the local inference proxies. Also the documentation "
@@ -2017,6 +2023,7 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
     "DB_NAME": "database connection",
     "DB_USER": "database connection",
     "DB_PASSWORD": "database connection",
+    "DB_PASSWORD_FILE": "database connection",
     "DB_ENABLED": "database connection",
     "LOG_FILE": "process wiring",
     "BACKEND_EXTENSIONS": "process wiring: imports code at boot",

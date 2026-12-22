@@ -10,9 +10,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Request
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from serving.servers.deps import get_admin_audit_actor, get_db_pool, get_operational_store
+from serving.servers.routers.admin import export
 from tests.fixtures.audit import ADMIN_ACTOR
 
 
@@ -76,52 +78,42 @@ def _request() -> Request:
 
 def _filters(**overrides: Any):
     """The filters a test hands the route when it calls it without the app: all of 2024."""
-    from serving.servers.routers.admin.export import ExportFilters
-
-    return ExportFilters(
+    return export.ExportFilters(
         start_time=datetime(2024, 1, 1, tzinfo=UTC),
         end_time=datetime(2024, 12, 31, tzinfo=UTC),
         **overrides,
     )
 
 
-def _make_mock_db(rows_per_batch: list[list[dict]]):
-    """Return a mock db_pools whose pool yields rows_per_batch in successive fetches."""
-    mock_db = MagicMock()
-    mock_pool = MagicMock()
-    mock_db.pool = mock_pool
-
-    fetch_results = iter(rows_per_batch)
-
-    mock_conn = AsyncMock()
-    mock_conn.fetch = AsyncMock(side_effect=lambda *a, **kw: next(fetch_results, []))
-
-    acquire_ctx = MagicMock()
-    acquire_ctx.__aenter__ = AsyncMock(return_value=mock_conn)
-    acquire_ctx.__aexit__ = AsyncMock(return_value=None)
-    mock_pool.acquire = MagicMock(return_value=acquire_ctx)
-    mock_db.log_admin_action = AsyncMock()
-
-    return mock_db
+def _make_mock_pool(rows_per_batch: list[list[dict]]):
+    """Return a pool whose connection serves one page per fetch."""
+    pool = MagicMock()
+    conn = pool.acquire.return_value.__aenter__.return_value
+    conn.fetch = AsyncMock(side_effect=itertools.chain(rows_per_batch, itertools.repeat([])))
+    return pool
 
 
-def test_export_no_db_returns_500():
-    """Returns 500 when db_pools has no pool."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
-    no_db = MagicMock()
-    no_db.pool = None
+def _client(pool, op_store) -> TestClient:
+    app = FastAPI()
+    app.include_router(export.router)
     app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: no_db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z",
-        )
-    finally:
-        app.dependency_overrides.clear()
+    app.dependency_overrides[get_db_pool] = lambda: pool
+    app.dependency_overrides[get_operational_store] = lambda: op_store
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("missing", ["pool", "store"])
+def test_export_requires_both_data_and_audit_stores(missing):
+    pool = None if missing == "pool" else _make_mock_pool([])
+    store = None if missing == "store" else AsyncMock()
+    resp = _client(pool, store).get(
+        "/admin/export/requests?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z",
+    )
     assert resp.status_code == 500
+    if pool is not None:
+        pool.acquire.assert_not_called()
+    if store is not None:
+        store.log_admin_action.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -164,32 +156,24 @@ def test_export_no_db_returns_500():
 )
 def test_export_applies_a_filter_and_audits_it(name, value, predicates):
     """Each filter reaches the SQL query, and the audit row records it."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
-    db = _make_mock_db([[_make_mock_row()], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests",
-            params={
-                "start_time": "2024-01-01T00:00:00Z",
-                "end_time": "2024-12-31T23:59:59Z",
-                name: value,
-            },
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[_make_mock_row()], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests",
+        params={
+            "start_time": "2024-01-01T00:00:00Z",
+            "end_time": "2024-12-31T23:59:59Z",
+            name: value,
+        },
+    )
 
     assert resp.status_code == 200
     assert len([line for line in resp.text.strip().split("\n") if line]) == 1
-    query = db.pool.acquire.return_value.__aenter__.return_value.fetch.call_args[0][0]
+    query = pool.acquire.return_value.__aenter__.return_value.fetch.call_args[0][0]
     for predicate in predicates:
         assert predicate in query
-    db.log_admin_action.assert_awaited_once()
-    assert db.log_admin_action.await_args.kwargs["details"][name] == value
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["details"][name] == value
 
 
 def test_export_matches_the_model_exactly_when_asked():
@@ -198,34 +182,26 @@ def test_export_matches_the_model_exactly_when_asked():
     A substring would take in every model whose id contains this one, so the
     file would hold errors of models the Request log left out.
     """
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
-    db = _make_mock_db([[_make_mock_row()], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests",
-            params={
-                "start_time": "2024-01-01T00:00:00Z",
-                "end_time": "2024-12-31T23:59:59Z",
-                # An underscore is a LIKE wildcard: an exact match binds it as is.
-                "model_id": "qwen4_35b",
-                "model_exact": "true",
-            },
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[_make_mock_row()], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests",
+        params={
+            "start_time": "2024-01-01T00:00:00Z",
+            "end_time": "2024-12-31T23:59:59Z",
+            # An underscore is a LIKE wildcard: an exact match binds it as is.
+            "model_id": "qwen4_35b",
+            "model_exact": "true",
+        },
+    )
 
     assert resp.status_code == 200
-    call_args = db.pool.acquire.return_value.__aenter__.return_value.fetch.call_args
+    call_args = pool.acquire.return_value.__aenter__.return_value.fetch.call_args
     query = call_args[0][0]
     assert "l.model_id = $3" in query
     assert "model_id ILIKE" not in query
     assert call_args[0][3] == "qwen4_35b"
-    details = db.log_admin_action.await_args.kwargs["details"]
+    details = store.log_admin_action.await_args.kwargs["details"]
     assert (details["model_id"], details["model_exact"]) == ("qwen4_35b", True)
 
 
@@ -236,25 +212,17 @@ def test_export_applies_session_id_filter():
     Export downloaded every session, in a file that looks like the filtered
     view.
     """
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
     row = _make_mock_row(user_id="user-1")
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&session_id=7c6b5a49-3827",
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[row], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests"
+        "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
+        "&session_id=7c6b5a49-3827",
+    )
 
     assert resp.status_code == 200
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
+    mock_conn = pool.acquire.return_value.__aenter__.return_value
     call_args = mock_conn.fetch.call_args
     assert call_args is not None
     query = call_args[0][0]
@@ -265,11 +233,11 @@ def test_export_applies_session_id_filter():
     # And the audit entry says which conversation was taken: two session-scoped
     # exports with otherwise identical filters must not be indistinguishable in
     # the log that exists to record what was accessed.
-    db.log_admin_action.assert_awaited_once()
-    assert db.log_admin_action.await_args.kwargs["details"]["session_id"] == "7c6b5a49-3827"
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["details"]["session_id"] == "7c6b5a49-3827"
     # The row names the admitted actor; the user filter is a search string,
     # not a user target.
-    audit_kwargs = db.log_admin_action.await_args.kwargs
+    audit_kwargs = store.log_admin_action.await_args.kwargs
     assert audit_kwargs["actor"] is ADMIN_ACTOR
     assert audit_kwargs.get("target") is None
     assert audit_kwargs.get("target_user_id") is None
@@ -282,31 +250,23 @@ def test_export_outcome_isolates_client_disconnects_and_is_audited():
     the table to client disconnects must download those rows — not the whole
     error stream ``outcome=errors`` matches.
     """
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
     row = _make_mock_row(error="Client disconnected before the stream completed", status_code=499)
-    db = _make_mock_db([[row], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&outcome=client_disconnect",
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[row], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests"
+        "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
+        "&outcome=client_disconnect",
+    )
 
     assert resp.status_code == 200
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
+    mock_conn = pool.acquire.return_value.__aenter__.return_value
     query = mock_conn.fetch.call_args[0][0]
     assert "l.status_code = 499 AND l.metadata->>'terminal_state' = 'client_disconnect'" in query
     assert "l.error IS NOT NULL" not in query
 
-    db.log_admin_action.assert_awaited_once()
-    assert db.log_admin_action.await_args.kwargs["details"]["outcome"] == "client_disconnect"
+    store.log_admin_action.assert_awaited_once()
+    assert store.log_admin_action.await_args.kwargs["details"]["outcome"] == "client_disconnect"
 
 
 @pytest.mark.parametrize("research_consent", [True, False])
@@ -318,54 +278,38 @@ def test_a_research_export_takes_only_requests_sent_after_consent(research_conse
     out. Accounts are then named by id alone: no name or email is read. The
     audit row says which kind of export it was.
     """
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
-    db = _make_mock_db([[_make_mock_row()], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            f"&research_consent={'true' if research_consent else 'false'}",
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[_make_mock_row()], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests"
+        "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
+        f"&research_consent={'true' if research_consent else 'false'}",
+    )
 
     assert resp.status_code == 200
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
+    mock_conn = pool.acquire.return_value.__aenter__.return_value
     query = mock_conn.fetch.call_args[0][0]
     predicate = "u.research_consent_at IS NOT NULL AND l.timestamp >= u.research_consent_at"
     assert (predicate in query) is research_consent
     assert "LEFT JOIN users u ON u.id = l.user_id" in query
     assert ("NULL::text AS user_name, NULL::text AS user_email" in query) is research_consent
     assert ("u.user_name, u.email AS user_email" in query) is not research_consent
-    details = db.log_admin_action.await_args.kwargs["details"]
+    details = store.log_admin_action.await_args.kwargs["details"]
     assert details["research_consent"] is research_consent
 
 
 def test_export_rejects_unknown_outcome():
     """A mistyped outcome must not silently stream the unfiltered range."""
-    from serving.servers.app import app
-    from serving.servers.deps import get_admin_audit_actor, get_db_pools
-
-    db = _make_mock_db([[], []])
-    app.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    app.dependency_overrides[get_db_pools] = lambda: db
-    try:
-        client = TestClient(app)
-        resp = client.get(
-            "/admin/export/requests"
-            "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
-            "&outcome=disconnects",
-        )
-    finally:
-        app.dependency_overrides.clear()
+    store = AsyncMock()
+    pool = _make_mock_pool([[], []])
+    resp = _client(pool, store).get(
+        "/admin/export/requests"
+        "?start_time=2024-01-01T00:00:00Z&end_time=2024-12-31T23:59:59Z"
+        "&outcome=disconnects",
+    )
 
     assert resp.status_code == 422
-    mock_conn = db.pool.acquire.return_value.__aenter__.return_value
+    mock_conn = pool.acquire.return_value.__aenter__.return_value
     mock_conn.fetch.assert_not_called()
 
 
@@ -378,23 +322,23 @@ def test_export_is_audited_before_any_row_is_streamed():
     """
     import asyncio
 
-    from serving.servers.routers.admin import export as export_routes
-
-    db = _make_mock_db([[_make_mock_row()], []])
+    store = AsyncMock()
+    pool = _make_mock_pool([[_make_mock_row()], []])
 
     response = asyncio.run(
-        export_routes.admin_export_requests(
+        export.admin_export_requests(
             request=_request(),
             filters=_filters(include_content=True),
             actor=ADMIN_ACTOR,
-            db=db,
+            pool=pool,
+            op_store=store,
         )
     )
 
     # Not one byte of the body read yet.
     assert response.body_iterator is not None
-    db.log_admin_action.assert_awaited_once()
-    audit_kwargs = db.log_admin_action.await_args.kwargs
+    store.log_admin_action.assert_awaited_once()
+    audit_kwargs = store.log_admin_action.await_args.kwargs
     assert audit_kwargs["details"]["include_content"] is True
     # Written at request time, it still names the admitted actor and no target.
     assert audit_kwargs["actor"] is ADMIN_ACTOR
@@ -402,10 +346,8 @@ def test_export_is_audited_before_any_row_is_streamed():
     assert audit_kwargs.get("admin_ip") is None
 
 
-def _tracking_db(rows_per_batch: list[list[dict]]):
-    """A mock db_pools whose pool records how many connections are out at a time."""
-    mock_db = MagicMock()
-    mock_db.log_admin_action = AsyncMock()
+def _tracking_pool(rows_per_batch: list[list[dict]]):
+    """Record how many connections are out at a time."""
     fetch_results = iter(rows_per_batch)
     state = {"held": 0, "acquired": 0}
 
@@ -422,19 +364,18 @@ def _tracking_db(rows_per_batch: list[list[dict]]):
             state["held"] -= 1
             return False
 
-    mock_db.pool = MagicMock()
-    mock_db.pool.acquire = MagicMock(side_effect=lambda *a, **kw: _Acquire())
-    return mock_db, state
+    pool = MagicMock()
+    pool.acquire.side_effect = _Acquire
+    return pool, state
 
 
-async def _export(db):
-    from serving.servers.routers.admin import export as export_routes
-
-    return await export_routes.admin_export_requests(
+async def _export(pool):
+    return await export.admin_export_requests(
         request=_request(),
         filters=_filters(),
         actor=ADMIN_ACTOR,
-        db=db,
+        pool=pool,
+        op_store=AsyncMock(),
     )
 
 
@@ -444,14 +385,15 @@ def test_export_sends_a_page_per_chunk_with_the_same_lines():
 
     full_batch = [_make_mock_row(request_id=f"req-{i}") for i in range(500)]
     partial_batch = [_make_mock_row(request_id=f"req-{i}") for i in range(500, 502)]
-    db, _ = _tracking_db([full_batch, partial_batch])
+    pool, state = _tracking_pool([full_batch, partial_batch])
 
     async def chunks_of_export() -> list[str]:
-        response = await _export(db)
+        response = await _export(pool)
         return [chunk async for chunk in response.body_iterator]
 
     chunks = asyncio.run(chunks_of_export())
 
+    assert state == {"held": 0, "acquired": 2}
     assert len(chunks) == 2
     assert [chunk.count("\n") for chunk in chunks] == [500, 2]
     lines = "".join(chunks).split("\n")
@@ -499,8 +441,6 @@ def _old_line(row: dict, include_content: bool) -> str:
 
 
 def test_a_line_written_in_pieces_is_the_line_written_whole():
-    from serving.servers.routers.admin import export
-
     slice_chars = export._FIELD_SLICE_CHARS
     # Quotes, backslashes, control characters, an astral emoji and accents,
     # with a slice boundary falling between a surrogate pair's halves in the
@@ -539,23 +479,20 @@ class _Pool:
 
 
 @pytest.mark.asyncio
-async def test_a_page_goes_out_in_bounded_chunks_with_the_loop_given_back(monkeypatch):
+async def test_a_page_goes_out_in_bounded_chunks_with_the_loop_given_back():
     """A page of long prompts was one 35-126 MB string, built in one 114-375 ms step."""
     import asyncio
 
-    from serving.servers.routers.admin import export
-
-    monkeypatch.setattr(export, "log_admin_action", AsyncMock())
     prompt = json.dumps([{"role": "user", "content": "x" * 100_000}])
     rows = [_make_mock_row(request_id=f"req-{i:03d}", prompt=prompt) for i in range(40)]
-    db = MagicMock()
-    db.pool = _Pool([rows])
+    pool = _Pool([rows])
 
     response = await export.admin_export_requests(
         request=_request(),
         filters=_filters(include_content=True),
         actor=ADMIN_ACTOR,
-        db=db,
+        pool=pool,
+        op_store=AsyncMock(),
     )
 
     ticks = 0

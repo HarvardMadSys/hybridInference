@@ -44,10 +44,11 @@ Set a model's router in `router:`; otherwise it uses `default_router` from
 |---|---|
 | `fixed` (default) | Weighted random choice with fallback. Its only effective setting is `router_params.hybrid_composition` (default `false`), the experimental [hybrid composition](../developer/routing-internals.md#hybrid-composition) |
 | `routewise` | Cost- and latency-aware choice; see [RouteWise](#routewise) |
-| `nimbus` | An admission process beside the engine accepts or declines each request, and cloud routes take the rest; see [Nimbus admission](#nimbus-admission) |
+| `nimbus` | Nimbus decides whether SGLang can serve a request. The gateway sends declined requests to the cloud. See [Nimbus admission](#nimbus-admission) |
 
 Strategy settings go in `router_params:`. Admin refuses a catalog with an
-unknown `router:` or `router_params:` key; a stored one registers no models. An
+unknown `router:` or `router_params:` key; a stored invalid model entry is
+skipped while valid models continue to register. An
 unknown `default_router` is refused too. `ENABLE_ROUTEWISE=true` makes
 `routewise` the default when `default_router` is `fixed`. Aliases share their
 model's router.
@@ -208,7 +209,7 @@ only outbound admission and the hybrid composition's local/cloud split:
 |---|---|
 | `self_hosted` | an engine you operate, including on a LAN or cluster DNS |
 | `provider_api` | a provider account, even behind a loopback proxy |
-| omitted in catalog | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
+| omitted in catalog (invalid for Nimbus admission routes) | resolved at boot to `self_hosted` for `localhost`, `127.0.0.1`, `0.0.0.0` and `host.docker.internal`, or `provider_api` otherwise |
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -256,9 +257,11 @@ Nothing is offloaded for:
   offload input;
 - `/v1/messages`, which uses the offload route only when nothing else is
   eligible;
-- `routewise` models and models with `hybrid_composition: true`. The admin API
-  refuses an offload route on either, or switching a model that has one to
-  `routewise`; older stored policies show as inactive.
+- models using `routewise`, `nimbus` or `hybrid_composition: true`. Offload
+  requires the shared Fixed router, even when Nimbus uses Fixed for cloud
+  traffic. Clear the offload route before switching to RouteWise or Nimbus.
+  If routing changes during an offload edit, the API returns `409`. Reload
+  the model before trying again.
 
 ### Engine waits
 
@@ -392,11 +395,15 @@ models with no override or `router_params:` value.
 
 ## Nimbus admission
 
-Use `router: nimbus` when a Nimbus admission process runs beside the engine.
-The process lets the engine serve each request or declines it with a 409.
-Declined requests, and those that fail locally before any output, go to the
-cloud routes once. The process owns the engine's queue, so the gateway doesn't
-queue these routes.
+With `router: nimbus`, the gateway requests a lease over a Unix socket.
+If Nimbus grants the lease, the gateway streams directly from SGLang.
+On a decline, it sends the request to the cloud pool. Chat Completions
+can also fall back on a local failure before output starts. Messages
+only switches pools on a decline.
+
+To add a local engine without a gateway restart, follow
+[Managing Nimbus in Admin](#managing-nimbus-in-admin). The example below
+uses a static catalog entry and an external socket.
 
 ```json
 {
@@ -411,9 +418,10 @@ queue these routes.
       "route": [
         {
           "kind": "sglang",
-          "base_url": "http://127.0.0.1:8001/v1",
+          "base_url": "http://127.0.0.1:30000/v1",
           "deployment_type": "self_hosted",
-          "admission": "nimbus"
+          "admission": "nimbus",
+          "admission_lease_socket": "/run/nimbus/lease.sock"
         },
         {
           "kind": "openai_compat",
@@ -427,7 +435,35 @@ queue these routes.
 }
 ```
 
-The first route's `base_url` is the admission process, not the engine.
+Run Nimbus 0.3.0 on the gateway host with `--engine sglang`,
+`--engine-url http://127.0.0.1:30000`, the engine's `--profile` and
+`--lease-socket /run/nimbus/lease.sock`. Give all gateway workers access to
+the same socket, including old and new instances during a rolling update.
+Only one Nimbus process can manage a given engine's queue.
+
+Nimbus 0.3.0 keeps `certified_commit` as the default. For `--policy`,
+rename `fcfs_spillover` to `eager` and `fcfs_cutoff` to `lazy`.
+If you used `fcfs`, `greedy` or `all_remote`, review the
+[Nimbus upgrade notes](https://github.com/HarvardMadSys/Nimbus/releases/tag/v0.3.0)
+before restarting. Those policies were removed.
+
+SGLang can run on another host. Use its address in both `--engine-url` and
+`base_url`, adding `/v1` to `base_url`. If Nimbus cannot reach the cache event
+address advertised by SGLang, set `--kv-events-endpoint` to a reachable
+ZeroMQ endpoint. For `GET /router/state`, use Nimbus's separate HTTP listener
+(`--listen`, default `127.0.0.1:8000`).
+
+The socket must belong to the Nimbus process managing that exact SGLang
+endpoint. Match the engine model, tokenizer and chat template. The gateway
+sends the conversation to Nimbus for admission and to SGLang for generation.
+A lease frame can carry at most 16 MiB. Set an explicit output limit for
+comparable runs. Without a limit the direct route uses SGLang's default.
+
+**Migrating from the HTTP proxy** requires a manual catalog update. In one
+edit, point `base_url` at SGLang's `/v1` endpoint and add the corresponding
+`admission_lease_socket`. The gateway rejects `admission: "nimbus"` routes
+without a socket path. If the socket is unavailable, the gateway never
+bypasses admission to reach SGLang.
 
 | `router_params` | Default | Meaning |
 |---|---|---|
@@ -460,13 +496,14 @@ budget and cutoff margin.
 The router validates the following requirements at startup.
 
 - Configure at least one route with `admission: "nimbus"` and one cloud route.
-- Each admission route must be self-hosted (`deployment_type: self_hosted`,
-  or inferred at boot), text-only and `on_demand`.
+- Each admission route must serve text-only chat with `provider_type: on_demand`,
+  `deployment_type: self_hosted`, `kind: sglang` or `kind: openai_compat`,
+  and an absolute path in `admission_lease_socket`.
 - All other routes must be cloud routes with addresses distinct from the
   admission routes.
 
-Make sure only the process can reach the engine: the gateway can't detect a
-route that bypasses it.
+Keep all traffic to the engine under the same Nimbus process. A route
+that bypasses admission invalidates its view of the queue.
 
 These requests go straight to the cloud routes:
 
@@ -477,11 +514,131 @@ These requests go straight to the cloud routes:
 
 JSON `response_format` requests (`json_object`, or `json_schema` with a `name`
 and `schema`) can use a route with `admission_json_formats: true`, which needs
-the model's `supports_structured_output`. Set it only once the process's
-`/router/state` reports `json_formats: true` (an engine that enforces the
-format, such as SGLang with a grammar backend); older processes reject the
-format with a 400. See the
+the model's `supports_structured_output`. Enable it only after SGLang
+can enforce the format and Nimbus reports `json_formats: true` at
+`/router/state`. See the
 [Nimbus admission design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
+
+### Managing Nimbus in Admin
+
+Use **Admin → Routing → Routes** to configure Nimbus for a model. The
+optional `nimbus-manager` service runs one Nimbus process per SGLang engine
+and keeps it running across gateway rollouts. If you run Nimbus yourself,
+skip to **Connect an engine** and use an external socket.
+
+Expand **Nimbus decisions** under **Local** to see how many requests the
+local engines and the remote pool served over the last 24 hours, 7 days or
+30 days. Each successful request counts once, even after a retry or a hedge.
+The chart excludes probes, cancellations, failures and older logs without a
+recorded Nimbus destination. Both Fixed and RouteWise cloud pools count as
+**Remote**. For the provider breakdown with RouteWise, expand
+**RouteWise decisions** under **Remote**.
+
+**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR`
+(default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances.
+Move any external socket using that layout and update its catalog entry first.
+
+Run the manager and workers on one host with the same UID and local runtime
+directory. During a rolling upgrade, workers that predate the live Nimbus
+settings use the model's cloud pool only for routes added here. Workers with
+the new settings check leases and share the file locks used for draining.
+Wait until all workers have upgraded and applied the policy before relying
+on its cloud input limit.
+
+#### Start the manager
+
+With Docker Compose, recreate existing backend containers during the upgrade
+to mount `nimbus_run` read-only. For rollouts across Compose projects, set
+`NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
+manager from the repository root.
+
+```sh
+docker compose -f deploy/docker/docker-compose.yml --env-file .env \
+  --profile nimbus up -d --build nimbus-manager
+```
+
+With systemd, run these commands from `/srv/hybridInference`. The supplied
+unit runs as `hybridinference` and creates `/run/nimbus`.
+
+```sh
+UV_PROJECT_ENVIRONMENT=/srv/hybridInference/.venv-nimbus \
+  uv sync --locked --no-dev --extra nimbus-manager
+sudo install -m 0644 deploy/systemd/hybrid_inference_nimbus_manager.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hybrid_inference_nimbus_manager.service
+```
+
+#### Connect an engine
+
+1. In **Admin → Routing → Routes**, select a model with a working cloud
+   route. Clear any [queue-wait offload](#queue-wait-offload) setting.
+   Choose **Nimbus** under **Routing policy**. In **Local**, click **Add local engine**.
+2. Enter the **SGLang Engine URL** as an HTTP or HTTPS origin, optionally
+   ending in `/v1`. Both the gateway and manager must reach it. For SGLang on
+   the Docker host, try `http://host.docker.internal:30000`.
+3. Choose **Managed process** to upload a profile calibrated for this model,
+   hardware and engine configuration. Set the policy and optional SLO
+   overrides. For **External socket**, enter the absolute path of the lease
+   socket for this exact engine.
+4. Set **Provider model ID** to the name SGLang serves. If needed, enter the
+   stored **API key ID**. The gateway uses these for generation. Nimbus uses
+   the profile's `name` for its tokenizer and probes SGLang independently.
+   Ensure its probes can reach the engine without the gateway's key.
+5. Click **Add engine** and confirm the destination. Saving creates the local
+   route and any managed instance together. Each model supports at most one
+   local Nimbus engine. Turn on **Enabled** and wait for **Running**.
+6. In **Remote**, choose **Fixed** or **RouteWise**. Enter both cloud TTFT
+   estimates in milliseconds, the fixed delay and the delay per input token.
+   The example values are placeholders. Set a maximum cloud input length if
+   needed, then save the routing policy. Workers pick up the change without
+   a backend restart.
+
+For a managed process, use a Hugging Face model ID in the profile's `name`.
+Store `HF_TOKEN` as a gateway secret setting for gated tokenizers. KV events
+default to port `5557` on the engine host. To override it, enter
+`tcp://host:port`. With `ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS=0`, enter
+the KV endpoint explicitly and use public addresses for both connections.
+
+Only one managed process can own an engine URL. Drain and stop any external
+Nimbus for the same engine first. To move to another host, turn off
+**Enabled**, wait for **Stopped**, remove the old engine, and add the new
+engine with its own profile. A bound engine's URL is fixed, including during
+backup restores.
+
+The **Enabled** switch starts or drains and stops a managed process (or toggles
+an external socket route). Switching the routing policy back to **Fixed** or
+**RouteWise** leaves the local route inactive while keeping a warm managed
+process running. External processes remain under your control.
+
+#### Stop or restart an instance
+
+The engine card refreshes every five seconds for managed processes and surfaces
+warnings only when ZMQ KV events disconnect, SGLang load polling fails, or
+reported engine load diverges.
+
+Turning off **Enabled**, clicking **Restart**, or changing launch settings
+drains the instance and shows `Draining (N in flight)` until active streams
+finish. New requests can use eligible cloud routes. Requests pinned to this
+engine or without an eligible cloud route get a 503. The offload reason is
+`nimbus_draining` during a drain and `nimbus_disabled` while stopped.
+
+Workers hold a shared lock from before tokenization through the end of each
+stream. The manager waits for an exclusive lock and an idle Nimbus router,
+even when the active lease count is already zero. Normal drains have no
+timeout. **Force Stop** and **Force Restart** can interrupt active requests.
+Drain instances before stopping the manager service itself.
+
+Before removing a local engine from an active Nimbus model, switch the routing
+policy to **Fixed** or **RouteWise**. Turn off **Enabled** and wait for
+**Stopped** before removing a managed engine. Removal also deletes the managed
+configuration. Removing an external socket leaves its process running.
+
+A backup must include a model binding for each managed instance. A restore
+that removes an instance requires the same stop confirmation. Each worker
+applies the model's routes and Nimbus policy together. If SGLang is disabled
+or its hostname cannot be resolved, the cloud input limit still applies.
+If the worker cannot enforce that limit, new requests for the model receive
+a 503 until the worker can apply the policy.
 
 ## Reserving upstream keys for a tier
 
@@ -645,6 +802,10 @@ Admin routing endpoints, all requiring admin authentication:
 | `POST` / `DELETE /admin/routing/provider-route-removals/{model_id}/{route_id}` | Delete or restore a registry route in this deployment, leaving the catalog unchanged. |
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
+| `GET /admin/nimbus/instances?model_id={id}` | Read a model's Nimbus settings, current strategy, managed process status, epoch and revision. |
+| `GET /admin/nimbus/decisions?model_id={id}&range=24h` | Read local and remote request counts by time bucket. The range defaults to `24h` and also accepts `7d` and `30d`. |
+| `PUT /admin/nimbus/model?model_id={id}` | Save local engines and the remote policy together. Supply the epoch, revision and strategy you read as `expected_epoch`, `expected_revision` and `expected_strategy`. |
+| `POST /admin/nimbus/instances/{id}/start` | Start a managed process. Use `/stop` or `/restart` for the other actions. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one. See [Queue-wait offload](#queue-wait-offload). |
 | `/admin/provider-definitions` | The provider registry: `GET`, `POST` (custom, key optional), `PATCH` / `DELETE .../{provider}`. `POST .../verify` and `POST .../discover` probe a server or list its models without saving. |
 | `/admin/experiments` | Shadow experiments on another route, model or router. See [Experiments](experiments.md). |
@@ -655,8 +816,15 @@ The console tabs behind these are described in
 
 ### Checks and confirmations on route changes
 
-Each `POST` or `PUT` that changes a route has a `...-verifications` twin that
-tests the upstream without saving, and a save runs the same test first. Each
+The strategy and Nimbus model endpoints check the same committed routes,
+weights and exclusions. When switching to RouteWise, unequal positive
+weights in its candidate pool return `422`. For Nimbus this check covers
+only the cloud pool. If another edit changes the model or shared provider
+configuration during validation, the save returns `409`. Reload the model
+and review the changes before saving again.
+
+Provider route edits have a `...-verifications` endpoint that tests the
+upstream without saving. A save runs the same test first. Each
 test, failed or not, is audited as `routing.provider_routes.verify`.
 
 The test sends the provider's stored keys to the route's base URL, so it's only

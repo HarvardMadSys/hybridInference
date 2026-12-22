@@ -1,6 +1,6 @@
-"""A non-streaming chat to a model an admission process answers for goes upstream as a stream.
+"""A leased generation streams from SGLang even for a non-streaming chat.
 
-The process beside the engine serves streams only (``ModelConfig.admission``).
+Nimbus needs token progress throughout generation.
 On the online chat routes a non-streaming request is sent upstream as a stream
 and buffered into the same non-streaming answer, whatever
 ``force_chat_completions_streaming`` says, unless only the non-streaming path
@@ -48,6 +48,8 @@ class _Engine(BaseAdapter):
                 max_output_length=4096,
                 supported_params=["temperature", "max_tokens"],
                 admission=admission,
+                deployment_type="self_hosted",
+                admission_lease_socket="/run/nimbus/test.sock" if admission else None,
             )
         )
         self.reply = "Test response"

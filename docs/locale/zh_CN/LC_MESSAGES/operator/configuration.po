@@ -73,8 +73,8 @@ msgid "Database connection, host ports and container networking"
 msgstr "数据库连接、主机端口和容器网络"
 
 #: ../operator/configuration.md
-msgid "`.env` and Compose; `.env.example` lists them"
-msgstr "`.env` 和 Compose；`.env.example` 列出了这些项"
+msgid "Compose defaults or deployment overrides (see `.env.example`)"
+msgstr "Compose 默认值或自定义部署配置（见 `.env.example`）"
 
 #: ../operator/configuration.md
 msgid "Persistent lifecycle options"
@@ -550,11 +550,9 @@ msgstr "在这里做什么"
 msgid "**Routes**"
 msgstr "**Routes**"
 
-#: ../operator/configuration.md
-msgid ""
-"Create models, verify routes, edit targets and capabilities, adjust "
-"weights, disable or remove routes"
-msgstr "创建模型、验证路由、编辑目标和能力、调整权重，以及禁用或移除路由"
+#: ../operator/configuration.md:0
+msgid "Create models, verify routes, edit targets and capabilities, adjust weights, disable or remove routes, [manage Nimbus](routing.md#managing-nimbus-in-admin)"
+msgstr "创建模型、验证路由、编辑目标和能力、调整权重、停用或移除路由，以及[管理 Nimbus](routing.md#managing-nimbus-in-admin)"
 
 #: ../operator/configuration.md
 msgid "**Models**"

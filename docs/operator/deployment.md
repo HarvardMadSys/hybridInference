@@ -349,11 +349,12 @@ mode, switched on with every process stopped.
 
 ## Configuration
 
-`.env` holds the database connection and container settings; everything else,
-including models, routing, alert rules and branding, lives in the database
-([Settings stored in the database](configuration.md#settings-stored-in-the-database)).
-Remove the retired `*_CONFIG_PATH`, `DISTRIBUTION_CONFIG_PATH` and
-`DISTRIBUTION_CONFIG_MODE` variables and their files; the backend ignores them
+The standalone stack manages its database login in Docker. Existing
+deployments can keep their connection and container settings in `.env`. Manage
+models, routing, alert rules and branding in Admin ([Settings stored in the
+database](configuration.md#settings-stored-in-the-database)). Remove the
+retired `*_CONFIG_PATH`, `DISTRIBUTION_CONFIG_PATH` and
+`DISTRIBUTION_CONFIG_MODE` variables and their files. The backend ignores them
 and warns at startup.
 
 ### Upgrading a deployment that kept its settings in `.env`
@@ -935,9 +936,10 @@ doesn't apply, and a shorter environment value stops the gateway starting.
 
 ### Resetting the stack
 
-`make down && make up` keeps the data. The volume is `external: true`, so
-`docker compose down -v` doesn't remove it either. To start empty, remove it by
-name:
+The database and its managed login survive `make down` and `docker compose
+down -v`. Both volumes are external. Removing only the data volume starts an
+empty database with the same login. Keep `hybridinference_postgres_login` for
+as long as you need access to the data.
 
 ```bash
 make down

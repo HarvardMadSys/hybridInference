@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import re
 import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -146,6 +147,7 @@ from serving.servers.routers.routing_refusal import (
     unsupported_modality_refusal,
 )
 from serving.servers.routewise_compat import RouteWiseRouter
+from serving.servers.sse import MAX_FRAME_CHARS, SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.bounded_log import bound_rejected_log_payload
@@ -1916,7 +1918,7 @@ def _finalize_block(block: dict) -> None:
         raw = block.pop("_partial_json")
         try:
             block["input"] = json.loads(raw) if raw else block.get("input") or {}
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             if raw:
                 block["input"] = raw  # type: ignore[assignment]
 
@@ -2442,50 +2444,121 @@ def _finalize_cancelled_message(
         logger.exception(f"[{request_id}] Logging a cancelled request failed")
 
 
-_SSE_LEFTOVER_CAP = 65536
+_SSE_MAX_FRAME_CHARS = MAX_FRAME_CHARS
+# Two consecutive SSE line endings (CRLF, lone CR, or LF). ``\r(?!\n)`` keeps
+# a single CRLF indivisible so the regex cannot backtrack and split ``\r\n``
+# into ``\r`` + ``\n``.
+_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)")
 
 
-def _parse_sse_chunk(buffer: bytes, raw: bytes) -> tuple[list[tuple[str, str]], bytes]:
-    r"""Extract complete SSE events from *buffer* + *raw*; return (events, leftover).
+class _MessagesSSEParser:
+    """Incremental SSE framing for ``/v1/messages`` stream accounting.
 
-    Events are delimited by a blank line; both ``\n\n`` and ``\r\n\r\n``
-    are recognized. The trailing partial event is returned as *leftover* so the
-    caller can prepend it to the next chunk. Leftover is capped at
-    ``_SSE_LEFTOVER_CAP`` bytes; a malformed stream without separators will be
-    discarded rather than grow without bound.
+    Wraps the shared linear-time :class:`SSEParser` so batched chunks, split
+    CRLF/UTF-8 sequences and large frames (such as buffered tool-call
+    arguments past 64 KiB) are parsed without quadratic rescanning or silent
+    truncation, while keeping accounting best-effort: an unterminated frame
+    past ``max_frame_chars`` is dropped until the next blank line rather than
+    disrupting the forwarded client stream.
     """
-    buffer = buffer + raw
-    events: list[tuple[str, str]] = []
-    pos = 0
-    while True:
-        sep_n = buffer.find(b"\n\n", pos)
-        sep_r = buffer.find(b"\r\n\r\n", pos)
-        if sep_n >= 0 and (sep_r < 0 or sep_n < sep_r):
-            sep, sep_len = sep_n, 2
-        elif sep_r >= 0:
-            sep, sep_len = sep_r, 4
-        else:
+
+    __slots__ = (
+        "_drop_tail",
+        "_dropping_oversized",
+        "_max_frame_chars",
+        "_oversized_dropped",
+        "_parser",
+    )
+
+    def __init__(self, *, max_frame_chars: int = _SSE_MAX_FRAME_CHARS) -> None:
+        self._max_frame_chars = max_frame_chars
+        self._parser = SSEParser(max_frame_chars=max_frame_chars)
+        self._oversized_dropped = False
+        self._dropping_oversized = False
+        self._drop_tail = b""
+
+    def feed(self, raw: bytes) -> list[tuple[str, str]]:
+        """Feed *raw* bytes and return complete ``(event_type, data)`` pairs."""
+        events: list[tuple[str, str]] = []
+        pending = raw
+        while pending:
+            if self._dropping_oversized:
+                rest = self._consume_oversized(pending)
+                if rest is None:
+                    break
+                self._dropping_oversized = False
+                self._drop_tail = b""
+                pending = rest
+                continue
+            try:
+                messages = self._parser.feed(pending)
+            except SSEFrameTooLarge as exc:
+                events.extend(self._to_events(exc.messages))
+                if not self._oversized_dropped:
+                    self._oversized_dropped = True
+                    logger.warning(
+                        "Messages SSE accounting frame exceeded %d chars without ending; "
+                        "dropping oversized partial frame",
+                        self._max_frame_chars,
+                    )
+                self._drop_tail = self._parser.trailing_eol_bytes
+                self._dropping_oversized = True
+                self._parser = SSEParser(max_frame_chars=self._max_frame_chars)
+                break
+            events.extend(self._to_events(messages))
             break
-        block = buffer[pos:sep].decode("utf-8", errors="replace").strip()
-        pos = sep + sep_len
-        if not block:
-            continue
-        event_type = ""
-        data_lines: list[str] = []
-        # LF, not ``str.splitlines``: that also breaks on U+2028, U+2029 and
-        # U+0085, which JSON carries raw inside strings. A CRLF line keeps its
-        # CR here, and the strip below removes it.
-        for line in block.split("\n"):
-            if line.startswith("event:"):
-                event_type = line[len("event:") :].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[len("data:") :].strip())
-        if data_lines:
-            events.append((event_type, "\n".join(data_lines)))
-    leftover = buffer[pos:]
-    if len(leftover) > _SSE_LEFTOVER_CAP:
-        leftover = b""
-    return events, leftover
+        return events
+
+    def flush(self) -> list[tuple[str, str]]:
+        """Flush any unterminated trailing event on a clean end of body."""
+        if self._dropping_oversized:
+            self._dropping_oversized = False
+            self._drop_tail = b""
+            return []
+        if self._parser.has_incomplete_utf8:
+            # The stream ended mid-multibyte UTF-8 sequence, so the trailing
+            # frame on the wire is genuinely truncated and must not be credited
+            # or terminated as a complete event.
+            self._parser.flush()
+            return []
+        return self._to_events(self._parser.flush())
+
+    def _consume_oversized(self, raw: bytes) -> bytes | None:
+        """Discard *raw* until the next SSE blank line; return trailing bytes or None."""
+        combined = self._drop_tail + raw
+        if combined.endswith(b"\r"):
+            held_cr = b"\r"
+            scan = combined[:-1]
+        else:
+            held_cr = b""
+            scan = combined
+        match = _SSE_BLANK_LINE_RE.search(scan)
+        if match is not None:
+            return combined[match.end() :]
+        if scan.endswith(b"\r\n"):
+            self._drop_tail = b"\r\n" + held_cr
+        elif scan.endswith(b"\n"):
+            self._drop_tail = b"\n" + held_cr
+        elif scan.endswith(b"\r"):
+            self._drop_tail = b"\r" + held_cr
+        else:
+            self._drop_tail = held_cr
+        return None
+
+    @staticmethod
+    def _to_events(messages: list[SSEMessage] | tuple[SSEMessage, ...]) -> list[tuple[str, str]]:
+        events: list[tuple[str, str]] = []
+        for message in messages:
+            if not message.data:
+                continue
+            event_type = (message.event or "").strip()
+            data = (
+                "\n".join(line.strip() for line in message.data.split("\n"))
+                if "\n" in message.data
+                else message.data.rstrip()
+            )
+            events.append((event_type, data))
+        return events
 
 
 def _shape_error(body: dict[str, Any]) -> str | None:
@@ -3417,7 +3490,11 @@ async def execute_messages(
                 status_code=outcome.status,
                 pricing={},
                 metadata={
-                    **{key: value for key, value in metadata.items() if key != "endpoint_id"},
+                    **{
+                        key: value
+                        for key, value in metadata.items()
+                        if key not in {"endpoint_id", "nimbus"}
+                    },
                     "offload": spill.offload,
                 },
                 params=params_for_log,
@@ -3630,6 +3707,10 @@ async def execute_messages(
         # other rung of its fallback chain is reachable.
         "endpoint_id": dispatch_endpoint_id,
     }
+    if nimbus is not None and not is_synthetic_probe and ctx.shadow is None:
+        # Messages selects the pool itself. A decline re-enters here on the
+        # cloud pass, which writes the single request log for both passes.
+        metadata["nimbus"] = nimbus.decision_metadata(canonical, local=admission_spill is not None)
     if offload_reason is not None:
         metadata["offload"] = offload_reason
     # The session resolved from the client's request, back where the body was
@@ -3709,7 +3790,7 @@ async def execute_messages(
             ttft_ms: int | None = None
             ttft_buffer = b""
             response_acc: dict | None = None
-            sse_buffer = b""
+            sse_parser = _MessagesSSEParser()
             # An auto request's stream names the auto model, not the one serving it.
             renamer = (
                 AnthropicStreamModelRenamer(auto_selection.requested)
@@ -3735,24 +3816,24 @@ async def execute_messages(
                 # upstream, connection included, wherever it was waiting.
                 chunk_queue = StreamQueue()
 
-                def _account_sse(raw: bytes) -> bool:
-                    """Parse ``raw`` into events and apply them to this request's state.
+                def _account_events(events: list[tuple[str, str]]) -> bool:
+                    """Apply parsed SSE ``events`` to this request's state.
 
                     Shared by the per-chunk path and the end-of-body drain so
                     both account an event identically. Does not touch the wire --
                     the caller owns that.
 
-                    Returns whether every event it extracted was well-formed,
-                    which is what tells the drain apart from a truncation: a
-                    complete event that merely lost its delimiter parses, and an
-                    upstream that stopped mid-event does not. A malformed event
-                    is skipped before ``_apply_sse_payload`` and
-                    ``_is_content_delta`` see it, so a truncation accounts
-                    nothing either way; the return exists so the wire and the
-                    accounting cannot disagree about what was delivered.
+                    Returns whether at least one event was extracted and every
+                    event was well-formed JSON, which tells the drain apart from
+                    a truncation: a complete event that merely lost its
+                    delimiter parses, and an upstream that stopped mid-event
+                    does not. A malformed event is skipped before
+                    ``_apply_sse_payload`` and ``_is_content_delta`` see it, so
+                    a truncation accounts nothing either way; the return exists
+                    so the wire and the accounting cannot disagree about what
+                    was delivered.
                     """
-                    nonlocal sse_buffer, response_acc, health_success_recorded, usage_reported
-                    events, sse_buffer = _parse_sse_chunk(sse_buffer, raw)
+                    nonlocal response_acc, health_success_recorded, usage_reported
                     well_formed = bool(events)
                     for event_type, data in events:
                         # Parsed once, here, for all three uses: the
@@ -3761,7 +3842,7 @@ async def execute_messages(
                         # each skipped it on its own before.
                         try:
                             payload = json.loads(data)
-                        except (json.JSONDecodeError, ValueError):
+                        except (json.JSONDecodeError, ValueError, RecursionError):
                             well_formed = False
                             continue
                         response_acc = _apply_sse_payload(response_acc, event_type, payload)
@@ -3847,12 +3928,12 @@ async def execute_messages(
                         # here on.
                         saw_upstream_frame = True
                         if item is _STREAM_SENTINEL:
-                            # Clean end of body. ``_parse_sse_chunk`` only emits
-                            # an event once it sees the blank line SSE delimits
-                            # events with, so an upstream that closed straight
-                            # after its last event left it in ``sse_buffer``.
-                            # Complete the frame and account it: that event is
-                            # normally message_delta / message_stop, carrying
+                            # Clean end of body. ``_MessagesSSEParser`` only
+                            # emits an event once it sees the blank line SSE
+                            # delimits events with, so an upstream that closed
+                            # straight after its last event left it pending in
+                            # ``sse_parser``. Flush and account it: that event
+                            # is normally message_delta / message_stop, carrying
                             # the output-token total and stop_reason, and when
                             # it holds the only content-bearing delta, dropping
                             # it also costs this endpoint the success credit
@@ -3877,7 +3958,7 @@ async def execute_messages(
                             # blank line, which SSE ignores. A truncated residue
                             # gets neither the credit nor the delimiter, so it
                             # is never dressed up as a complete answer.
-                            if sse_buffer.strip() and _account_sse(b"\n\n"):
+                            if _account_events(sse_parser.flush()):
                                 tail = renamer.feed(b"\n\n") if renamer is not None else b"\n\n"
                                 if tail:
                                     yield tail
@@ -3909,7 +3990,7 @@ async def execute_messages(
                                     ttft_buffer = b""
                             elif len(ttft_buffer) > 16384:
                                 ttft_buffer = b""
-                        _account_sse(chunk)
+                        _account_events(sse_parser.feed(chunk))
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
                             if not chunk:
@@ -4683,7 +4764,8 @@ COUNT_TOKENS_MAX_CHARS = 2_000_000
 def _count_request_tokens(body: dict[str, Any]) -> int:
     """The ``input_tokens`` count_tokens reports for an Anthropic request body.
 
-    The messages as translated for an OpenAI-backed upstream, plus the tool
+    The messages as translated for an OpenAI-backed upstream, with the
+    reasoning that carries earlier turns' thinking (#2137), plus the tool
     schemas, which are billed as input, approximated by their serialized size.
     Runs in the tokenizer pool, on a body no other code is using.
     """
@@ -4691,10 +4773,17 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
 
     oai_messages, oai_params = anthropic_request_to_openai(body)
     tools = oai_params.get("tools")
+    extra_texts = [
+        reasoning
+        for message in oai_messages
+        if isinstance(reasoning := message.get("reasoning_content"), str) and reasoning
+    ]
+    if tools:
+        extra_texts.append(json.dumps(tools))
     return estimate_prompt_tokens_bounded(
         oai_messages,
         max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=(json.dumps(tools),) if tools else (),
+        extra_texts=tuple(extra_texts),
     )
 
 

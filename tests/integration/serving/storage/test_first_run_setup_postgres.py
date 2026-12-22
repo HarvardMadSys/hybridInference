@@ -12,6 +12,7 @@ import json
 import pytest
 import pytest_asyncio
 
+from ops.admin import show_setup_code
 from serving.storage.pools import DatabasePools
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
@@ -176,3 +177,23 @@ async def test_existing_users_record_the_marker_and_drop_the_code(setup_store):
     # Settled: answered without touching the marker again.
     assert await _code(store, "THIRDCODE234") is None
     assert (await store.get_setting(_MARKER))["value"] == "2026-10-10T12:00:00+00:00"
+
+
+async def test_terminal_only_shows_the_current_pending_setup_code(setup_store, monkeypatch, capsys):
+    store, _pool = setup_store
+
+    async def connect(_settings):
+        return await postgres.connect()
+
+    monkeypatch.setattr(show_setup_code, "connect", connect)
+    await show_setup_code.main()
+    assert capsys.readouterr().out == ""
+    assert await store.get_setting(_CODE) is None
+
+    await _code(store, "ABCDEFGHJKLM")
+    await show_setup_code.main()
+    assert capsys.readouterr().out == "Setup code: ABCD-EFGH-JKLM\n"
+
+    assert await _claim(store, 1)
+    await show_setup_code.main()
+    assert capsys.readouterr().out == ""

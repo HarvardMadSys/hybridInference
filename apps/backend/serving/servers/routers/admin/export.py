@@ -30,11 +30,11 @@ from serving.servers.deps import (
     get_admin_session_id,
     get_admin_user_id,
     get_db_pool,
-    get_db_pools,
     get_operational_store,
 )
 from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
+    require_audited_pool,
     require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
@@ -46,7 +46,10 @@ from serving.utils.logging import get_logger
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
 
+    import asyncpg
+
     from serving.audit import AuditActor
+    from serving.storage.base import OperationalStore
 
 logger = get_logger(__name__)
 
@@ -336,7 +339,8 @@ async def _export_response(
     filters: ExportFilters,
     *,
     actor: AuditActor,
-    db: Any,
+    pool: asyncpg.Pool | None,
+    op_store: OperationalStore | None,
     via: str,
 ) -> StreamingResponse:
     """Audit an export and stream its rows as JSONL.
@@ -345,7 +349,7 @@ async def _export_response(
     ``GET /admin/export/requests``, ``"download_link"`` for a link the console
     had issued.
     """
-    pool = require_db_pool(db.pool if db else None)
+    pool = require_audited_pool(pool, op_store)
 
     where_clauses, params = _where(filters)
     include_content = filters.include_content
@@ -373,7 +377,7 @@ async def _export_response(
     # download the client drops is cancelled with its generator, and an audit
     # write there would be cancelled with it.
     await log_admin_action(
-        db,
+        op_store,
         action="export_requests",
         actor=actor,
         details={
@@ -483,7 +487,8 @@ async def admin_export_requests(
     request: Request,
     filters: ExportFilters = Depends(export_filters),
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> StreamingResponse:
     """Stream all request logs matching the given filters as JSONL.
 
@@ -493,7 +498,9 @@ async def admin_export_requests(
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    return await _export_response(request, filters, actor=actor, db=db, via="direct")
+    return await _export_response(
+        request, filters, actor=actor, pool=pool, op_store=op_store, via="direct"
+    )
 
 
 @router.post("/export/requests/link")
@@ -549,8 +556,8 @@ async def admin_export_request_link(
 async def admin_export_request_download(
     request: Request,
     token: str,
+    pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
-    db=Depends(get_db_pools),
 ) -> StreamingResponse:
     """Download the export a link from :func:`admin_export_request_link` names.
 
@@ -573,7 +580,8 @@ async def admin_export_request_download(
         request,
         filters,
         actor=get_admin_audit_actor(request),
-        db=db,
+        pool=pool,
+        op_store=op_store,
         via="download_link",
     )
 

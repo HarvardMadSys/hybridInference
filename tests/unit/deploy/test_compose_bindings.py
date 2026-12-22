@@ -119,6 +119,27 @@ def test_example_keeps_its_local_ports_and_accepts_a_host_override(
         assert (port["host_ip"], port["published"], port["target"]) == expected
 
 
+def test_only_the_opt_in_manager_can_write_the_shared_nimbus_runtime(
+    tmp_path: Path, docker_cli: str
+) -> None:
+    default = _render(tmp_path, docker_cli, None)
+    assert "nimbus-manager" not in default["services"]
+    assert default["volumes"]["nimbus_run"]["name"] == f"{default['name']}_nimbus_run"
+
+    config = _render(
+        tmp_path,
+        docker_cli,
+        None,
+        extra=("COMPOSE_PROFILES=nimbus", "NIMBUS_RUN_VOLUME=shared-nimbus"),
+    )
+    assert config["volumes"]["nimbus_run"]["name"] == "shared-nimbus"
+    for name, read_only in (("backend", True), ("nimbus-manager", False)):
+        mounts = config["services"][name]["volumes"]
+        (runtime,) = [mount for mount in mounts if mount["target"] == "/run/nimbus"]
+        assert runtime["source"] == "nimbus_run"
+        assert runtime.get("read_only", False) is read_only
+
+
 @pytest.mark.parametrize("published", [False, True])
 def test_pgadmin_renders_with_its_own_login_and_no_port_unless_published(
     tmp_path: Path, docker_cli: str, published: bool
@@ -337,3 +358,47 @@ def test_copying_the_ops_env_example_changes_no_choice(tmp_path: Path, docker_cl
     # The profile from .env still applies, and the shell's PGADMIN_PUBLISH too.
     (port,) = services["pgadmin"]["ports"]
     assert (port["host_ip"], port["published"]) == ("127.0.0.1", "5050")
+
+
+def test_standalone_mounts_the_login_only_where_needed(tmp_path: Path, docker_cli: str) -> None:
+    """The backend and the scratch server only read the live login."""
+    args = [docker_cli, "compose", "-f", str(COMPOSE)]
+    for name in ("standalone", "restore-check", "restore-standalone"):
+        args.extend(["-f", str(COMPOSE.with_name(f"docker-compose.{name}.yml"))])
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "DOCKER_CONFIG") if k in os.environ}
+    env.update(
+        BACKEND_ENV_FILE=os.devnull,
+        DB_NAME="hybridinference",
+        DB_USER="hybridinference",
+        DB_PASSWORD="",
+        RESTORE_CHECK_NAME="scratch",
+        RESTORE_CHECK_IMAGE=yaml.safe_load(COMPOSE.read_text())["services"]["postgres"]["image"],
+    )
+    result = subprocess.run(
+        [*args, "config", "--format", "json"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    config = json.loads(result.stdout)
+    assert config["volumes"]["postgres_login"]["external"]
+    services = config["services"]
+    mounts = {
+        name: mount.get("read_only", False)
+        for name, service in services.items()
+        for mount in service.get("volumes", [])
+        if mount.get("source") == "postgres_login"
+    }
+    assert mounts == {"postgres": False, "backend": True, "restore-check": True}
+    assert services["postgres"]["command"][0] == "postgres"
+    assert services["backend"]["environment"]["DB_PASSWORD_FILE"] == "/run/pg-login/password"
+    assert (
+        services["restore-check"]["environment"]["POSTGRES_PASSWORD_FILE"]
+        == "/run/pg-login/password"
+    )
+    assert not any(
+        mount["source"] == "postgres_data" for mount in services["restore-check"]["volumes"]
+    )

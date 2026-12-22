@@ -154,6 +154,7 @@ class _LocalNimbusDecliningAdapter(BaseAdapter):
                 base_url="http://localhost:18000/v1",
                 api_key="local",
                 admission="nimbus",
+                admission_lease_socket="/run/nimbus/test.sock",
                 deployment_type="self_hosted",
                 max_output_length=1024,
                 context_length=32768,
@@ -212,19 +213,28 @@ def _build_messages_app(
     return app, comp_logger, tracker
 
 
-async def _send_messages(client: AsyncClient, *, stream: bool) -> tuple[int, str, str]:
+async def _send_messages(
+    client: AsyncClient, *, stream: bool, surface: str = "messages", model: str = MODEL
+) -> tuple[int, str, str]:
     payload = {
-        "model": MODEL,
+        "model": model,
         "max_tokens": 64,
         "messages": [{"role": "user", "content": "hello"}],
         "stream": stream,
     }
+    path = f"/v1/{surface}"
     if not stream:
-        resp = await client.post("/v1/messages", json=payload)
+        resp = await client.post(path, json=payload)
         data = resp.json()
-        text = data["content"][0]["text"] if resp.status_code == 200 else json.dumps(data)
+        if resp.status_code != 200:
+            return resp.status_code, json.dumps(data), resp.text
+        text = (
+            data["content"][0]["text"]
+            if surface == "messages"
+            else data["choices"][0]["message"]["content"]
+        )
         return resp.status_code, text, resp.text
-    async with client.stream("POST", "/v1/messages", json=payload) as resp:
+    async with client.stream("POST", path, json=payload) as resp:
         raw = (await resp.aread()).decode("utf-8")
         return resp.status_code, raw, raw
 
@@ -419,12 +429,13 @@ async def test_messages_fixed_openrouter_baseline_logs_upstream_cost_and_provide
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["messages", "chat/completions"])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("strategy", ["routewise", "fixed", "fixed_fallback"])
-async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
-    monkeypatch, stream: bool, strategy: str
+async def test_nimbus_offload_dispatches_through_cloud_pool(
+    monkeypatch, surface: str, stream: bool, strategy: str
 ) -> None:
-    """Declined Nimbus /v1/messages requests use the configured cloud pool, including pre-token fallback."""
+    """Both APIs log the cloud winner once, including after a pre-token fallback."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     local = _LocalNimbusDecliningAdapter()
     expensive, exp_calls = _make_or_adapter(
@@ -451,7 +462,11 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
     if strategy != "routewise":
         monkeypatch.setattr("routing.routers.random.random", lambda: 0.5)
     weights = {"routewise": (1, 1), "fixed": (1, 99), "fixed_fallback": (99, 1)}[strategy]
-    table.register_route(MODEL, [(local, 1.0), (expensive, weights[0]), (cheap, weights[1])])
+    # Alternate registry aliases with the canonical name on both surfaces.
+    requested = "glm-alias" if strategy == "fixed_fallback" else MODEL
+    table.register_route(
+        MODEL, [(local, 1.0), (expensive, weights[0]), (cheap, weights[1])], aliases=["glm-alias"]
+    )
     registry = ModelRouterRegistry(
         {
             MODEL: {
@@ -470,18 +485,23 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
     log_store = AsyncMock()
     log_store.log_request.side_effect = lambda *a, **kw: logged.set()
     op_store = AsyncMock()
-    app, comp_logger, _tracker = _build_messages_app(
+    app, comp_logger, tracker = _build_messages_app(
         table=table, registry=registry, log_store=log_store, op_store=op_store
     )
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            status, body_or_text, raw = await _send_messages(client, stream=stream)
+            status, body_or_text, raw = await _send_messages(
+                client, stream=stream, surface=surface, model=requested
+            )
             assert status == 200, raw
             assert "cloud-cheap" in body_or_text
+            assert '"nimbus"' not in raw
             await asyncio.wait_for(logged.wait(), 3)
             if anthropic_messages._cost_increment_tasks:
                 await asyncio.gather(*anthropic_messages._cost_increment_tasks)
+            if tracker._background_tasks:
+                await asyncio.gather(*tracker._background_tasks)
     finally:
         await comp_logger.stop()
         await nimbus_router.stop()
@@ -489,8 +509,14 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
     assert local.calls == 1
     assert exp_calls["count"] == int(strategy == "fixed_fallback")
     assert cheap_calls["count"] == 1
+    log_store.log_request.assert_awaited_once()
     row = log_store.log_request.call_args.kwargs
     assert row["metadata"]["offload"] == "declined_at_cutoff"
+    assert row["model_id"] == requested
+    decision = {"destination": "remote"}
+    if requested != MODEL:
+        decision["model_id"] = MODEL
+    assert row["metadata"]["nimbus"] == decision
     assert row["metadata"]["openrouter_provider"] == "DeepInfra"
     assert row["upstream_cost_usd"] == pytest.approx(0.000073)
     if strategy != "routewise":
@@ -502,7 +528,8 @@ async def test_messages_nimbus_offload_dispatches_through_cloud_pool(
     assert cloud_rw is not None
     cloud_profile = cloud_rw._latency_profiles[f"{MODEL}:openrouter:cheap"]
     now = time.time()
-    if stream:
+    # Chat buffers a streamed answer for non-streaming admission requests.
+    if stream or surface == "chat/completions":
         assert cloud_profile.total_count(now) == 1
     else:
         assert cloud_profile.untimed_success_count(now) == 1

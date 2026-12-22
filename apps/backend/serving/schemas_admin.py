@@ -2345,6 +2345,25 @@ class RoutewiseHedgeSummary(BaseModel):
     median_hedge_delay_ms: float | None = None
 
 
+class NimbusDecisionBucket(BaseModel):
+    """Successful Nimbus requests by final destination in one time bucket."""
+
+    bucket_start: datetime
+    local: int
+    remote: int
+
+
+class NimbusDecisionsResponse(BaseModel):
+    """Final destinations for one model, with empty time buckets omitted."""
+
+    model_id: str
+    range: Literal["24h", "7d", "30d"]
+    bucket_seconds: int
+    local: int
+    remote: int
+    buckets: list[NimbusDecisionBucket]
+
+
 class RoutewiseDecisionBucketHedge(BaseModel):
     """Hedge outcome counts over all routewise rows in one time bucket.
 
@@ -2708,6 +2727,57 @@ class PutLabMachineRequest(BaseModel):
         return validate_lab_machine_status_url(value)
 
 
+class NimbusInstanceSpec(BaseModel):
+    """Launch settings for one managed SGLang admission process."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool = False
+    label: str = ""
+    engine_url: str
+    kv_events_endpoint: str | None = None
+    policy: str = "certified_commit"
+    base_profile_json: str
+    slo_override: dict[str, Any] | None = None
+
+
+class SaveNimbusInstanceRequest(NimbusInstanceSpec):
+    """Update a catalog-bound process without moving its engine."""
+
+    expected_epoch: str
+    expected_revision: StrictInt
+    password: str | None = Field(default=None, exclude=True, repr=False)
+
+
+class NimbusEngineInput(BaseModel):
+    """A local route and, when creating or editing a managed process, its settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    route_id: str | None = None
+    instance_id: str | None = None
+    base_url: str
+    admission_lease_socket: str | None = None
+    provider_model_id: str = Field(min_length=1, max_length=512)
+    api_key_id: str | None = Field(default=None, min_length=1, max_length=128)
+    weight: float = Field(default=1, ge=0, strict=True, allow_inf_nan=False)
+    disabled: StrictBool = False
+    spec: NimbusInstanceSpec | None = None
+
+
+class SaveNimbusModelRequest(BaseModel):
+    """Replace one model's local routes and remote admission settings together."""
+
+    model_config = ConfigDict(extra="forbid")
+    expected_epoch: str
+    expected_revision: StrictInt
+    expected_strategy: Literal["fixed", "routewise", "nimbus"]
+    strategy: Literal["fixed", "routewise", "nimbus"]
+    remote_strategy: Literal["fixed", "routewise"]
+    cloud_ttft: dict[str, Any] | None = None
+    cloud_max_input_tokens: StrictInt | None = Field(default=None, ge=1)
+    engines: list[NimbusEngineInput] = Field(max_length=1)
+    password: str | None = Field(default=None, exclude=True, repr=False)
+
+
 class RouteWeightItem(BaseModel):
     """Current route weight state for one model endpoint."""
 
@@ -2845,6 +2915,8 @@ class ProviderRouteItem(BaseModel):
     deployment_type: Literal["self_hosted", "provider_api"] = "provider_api"
     self_hosted: bool = False
     admission: Literal["nimbus"] | None = None
+    admission_lease_socket: str | None = None
+    nimbus_instance_id: str | None = None
     api_key_id: str | None = None
     api_key: ProviderRouteApiKeyRef
     provider_model_id: str | None = None
@@ -3891,6 +3963,8 @@ __all__ = [
     "ListUsersResponse",
     "ModelOffloadRouteResponse",
     "ModelVisibilityItem",
+    "NimbusDecisionBucket",
+    "NimbusDecisionsResponse",
     "OffloadRouteItem",
     "OpenRouterProviderOption",
     "ProbeProviderDefinitionRequest",

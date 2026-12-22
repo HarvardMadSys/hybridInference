@@ -212,6 +212,42 @@ class TestBootstrapInitialization:
         assert refresh_state.rebuild_pending is False
         assert rebuild.call_count == 2
 
+    @pytest.mark.parametrize(
+        ("attr", "refresh"),
+        [
+            ("weight_override_resolver", bootstrap._refresh_weight_override_snapshots),
+            ("route_state_resolver", bootstrap._refresh_route_state_snapshots),
+            ("disabled_provider_resolver", bootstrap._refresh_disabled_provider_snapshots),
+        ],
+    )
+    async def test_admin_reload_waits_for_background_rebuild(self, monkeypatch, attr, refresh):
+        """Validation must read after an in-flight poll has published its snapshot."""
+        started, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def load_all():
+            events.append("read")
+            started.set()
+            await release.wait()
+            return True
+
+        resolver = SimpleNamespace(load_all=load_all)
+        services = SimpleNamespace(**{attr: resolver})
+        monkeypatch.setattr(
+            bootstrap, "rebuild_cached_routewise_routers", lambda _: events.append("rebuild")
+        )
+        poll = asyncio.create_task(refresh(resolver, interval_seconds=0))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            # Release the poll only after the admin path has attempted to reload.
+            asyncio.get_running_loop().call_soon(release.set)
+            await bootstrap.reload_effective_route_resolvers(services)
+            assert events == ["read", "rebuild", "read", "rebuild"]
+        finally:
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+
     @pytest.mark.asyncio
     async def test_initialize_with_database(self, mock_env, monkeypatch):
         """Test initialization with PostgreSQL database enabled."""
@@ -422,6 +458,45 @@ models:
         assert canonical._health_registry is services.router._health_registry
 
     @pytest.mark.asyncio
+    async def test_router_failure_removes_embedding_dispatch_and_gate(self, mock_env, monkeypatch):
+        from routing.model_router_registry import ModelRouterRegistry
+        from serving.config import app_config
+
+        models = [
+            {
+                "id": name,
+                "aliases": [name + "-alias"],
+                "type": "embedding",
+                "provider": "vllm",
+                "base_url": "http://localhost:9/v1",
+            }
+            for name in ("bad", "good")
+        ]
+        monkeypatch.setenv("MODEL_CATALOG", json.dumps({"models": models}))
+        original = ModelRouterRegistry.get_router
+
+        def fail_one(registry, model_id):
+            if model_id == "bad":
+                raise ValueError("private adapter details")
+            return original(registry, model_id)
+
+        monkeypatch.setattr(ModelRouterRegistry, "get_router", fail_one)
+        with patch.object(bootstrap, "_init_db_pools", return_value=None):
+            services = await bootstrap.initialize()
+            try:
+                assert set(services.embedding_adapters) == {"good", "good-alias"}
+                assert set(services.router.embedding_routes) == {"good", "good-alias"}
+                for name in ("bad", "bad-alias"):
+                    assert not services.model_router_registry.has_model(name)
+                entry = next(
+                    e for e in app_config.describe()["entries"] if e["key"] == "MODEL_CATALOG"
+                )
+                assert "model 'bad'" in entry["invalid"]
+                assert "private adapter details" not in entry["invalid"]
+            finally:
+                await bootstrap.shutdown(services)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("remote_strategy", ["fixed", "routewise"])
     async def test_nimbus_manages_remote_pool_through_its_owner(
         self, mock_env, monkeypatch, remote_strategy
@@ -440,9 +515,10 @@ models:
                     "route": [
                         {
                             "kind": "sglang",
-                            "base_url": "https://admission.example/v1",
+                            "base_url": "https://engine.example/v1",
                             "deployment_type": "self_hosted",
                             "admission": "nimbus",
+                            "admission_lease_socket": "/run/nimbus/test.sock",
                         },
                         {
                             "kind": "openai_compat",

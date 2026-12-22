@@ -16,7 +16,7 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from serving import grants, organizations, quota
 from serving.accounting import get_accounting_policy, money_decimal
-from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.audit import AuditActor, AuditTarget
 from serving.auth import on_behalf
 from serving.config.app_config import config_value
 from serving.config.settings import get_settings, has_role
@@ -53,7 +53,7 @@ from serving.servers.deps import (
 from serving.servers.request_body import decode_json_body
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, ledger_for
 from serving.storage.base import OperationalStore
-from serving.storage.pools import DatabaseBusyError, DatabasePools
+from serving.storage.pools import DatabaseBusyError
 from serving.user_tags import (
     TAG_ALLOWED_MODELS_KEY,
     TAG_MAX_CONCURRENT_KEY,
@@ -2109,7 +2109,7 @@ def _next_utc_midnight() -> datetime:
 
 
 async def log_admin_action(
-    db: OperationalStore | DatabasePools | None,
+    op_store: OperationalStore | None,
     *,
     action: str,
     details: dict[str, Any] | None = None,
@@ -2118,48 +2118,15 @@ async def log_admin_action(
     target: AuditTarget | None = None,
     organization_id: str | None = None,
 ) -> None:
-    """Log an action to the audit trail.
-
-    Accepts an OperationalStore or the pool owner used by SQL-based routes.
-    Both write the same row (``serving.storage.audit_schema``).
-
-    The row is attributed to *actor* and *target* (see :mod:`serving.audit`):
-    its source address comes from the actor, and ``target_user_id`` is set
-    only for a user target.
-
-    Args:
-        db: OperationalStore or DatabasePools instance
-        action: Action type (e.g., 'create_key', 'revoke_key')
-        details: Additional context (will be stored as JSONB)
-        success: Whether the action succeeded
-        actor: Who acted
-        target: What was acted on
-        organization_id: The organization the row belongs to, if any
-    """
+    """Record an action and its attribution when the operational store is configured."""
     if not action:
         raise ValueError("log_admin_action needs an action")
-    if not db:
-        return  # Silently skip if logging not configured
-
-    if hasattr(db, "log_admin_action"):
-        await db.log_admin_action(
+    if op_store is not None:
+        await op_store.log_admin_action(
             action=action,
             details=details,
             success=success,
             actor=actor,
             target=target,
             organization_id=organization_id,
-        )
-        return
-
-    # SQL-based routes share the general pool with the operational store.
-    if not getattr(db, "pool", None):
-        return
-
-    from serving.storage.audit_schema import insert_audit_row
-
-    columns = audit_columns(actor=actor, target=target, organization_id=organization_id)
-    async with db.pool.acquire() as conn:
-        await insert_audit_row(
-            conn, columns=columns, action=action, details=details, success=success
         )

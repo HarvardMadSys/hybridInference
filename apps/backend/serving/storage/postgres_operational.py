@@ -23,6 +23,7 @@ from serving.adapters.upstream_limiter import (
     resolve_deployment_classification,
 )
 from serving.audit import AuditActor, AuditTarget, audit_columns
+from serving.config.app_config_store import CONFIG_WRITE_LOCK_SQL, AppConfigStore
 from serving.config.settings import (
     ROLE_RANK,
     VALID_ROLES,
@@ -50,6 +51,7 @@ from serving.storage.audit_schema import (
 from serving.storage.base import (
     ADMIN_EMAILS_PROMOTION,
     USER_PREFERENCES_MAX_BYTES,
+    AccountKeyDeleteResult,
     BrowserSignIn,
     CostIncrement,
     CostWriteOutcomeUnknown,
@@ -3309,6 +3311,61 @@ class PostgresOperationalStore(
         del old["id"]
         return old, dict(after)
 
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Serialize self-service key removal with rotation and account quota changes."""
+        async with self._pool.acquire() as conn, conn.transaction():
+            await _lock_account_keys(conn, account_id)
+            revoked = await conn.fetchrow(
+                """
+                UPDATE api_keys SET status = 'revoked'
+                WHERE account_id = $1 AND key_prefix = $2 AND status = 'active'
+                RETURNING user_id
+                """,
+                account_id,
+                key_prefix,
+            )
+            if revoked is not None:
+                return AccountKeyDeleteResult("revoked", revoked["user_id"] or account_id)
+
+            status = await conn.fetchval(
+                "SELECT status FROM api_keys WHERE account_id = $1 AND key_prefix = $2",
+                account_id,
+                key_prefix,
+            )
+            if status is None:
+                return AccountKeyDeleteResult("not_found")
+            if status != "revoked":
+                return AccountKeyDeleteResult("invalid_status")
+
+            # A revoked key can still carry an administrator's limits for the
+            # next key. Do not discard them while there is no other live key.
+            deleted = await conn.fetchrow(
+                """
+                DELETE FROM api_keys AS k
+                WHERE k.account_id = $1 AND k.key_prefix = $2 AND k.status = 'revoked'
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM api_keys AS live
+                      WHERE live.user_id = k.user_id AND live.status <> 'revoked'
+                    )
+                    OR (
+                      k.quota_monthly_cost_usd IS NULL
+                      AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
+                    )
+                  )
+                RETURNING k.user_id
+                """,
+                account_id,
+                key_prefix,
+                new_key_daily_quota_usd,
+                Decimal(str(quota.DEFAULT_DAILY_QUOTA_USD)),
+            )
+            if deleted is None:
+                return AccountKeyDeleteResult("holds_account_limits")
+            return AccountKeyDeleteResult("deleted", deleted["user_id"] or account_id)
+
     async def rotate_key(
         self,
         account_id: str,
@@ -5153,6 +5210,49 @@ class PostgresOperationalStore(
             )
         return [dict(r) for r in rows]
 
+    async def _guard_nimbus_target(
+        self,
+        conn: asyncpg.Connection,
+        model_id: str,
+        route_id: str,
+        base_url: str,
+        *,
+        override: bool = False,
+    ) -> None:
+        """Serialize ordinary route writes with Nimbus binding, including first use.
+
+        A concurrent admin can add the binding after a worker checked its local
+        routes. Read the settings only after acquiring the configuration lock,
+        on the same transaction that will write the candidate or override.
+        """
+        from serving.config import nimbus_instances, nimbus_routes
+
+        await conn.execute(CONFIG_WRITE_LOCK_SQL)
+        store = self.on_connection(conn)
+        models = await nimbus_routes.load(store)
+        instances = (await nimbus_instances.load_document(store))["instances"]
+        if not models and not instances:
+            return
+        address = nimbus_routes.address(base_url)
+        if address in nimbus_routes.engine_addresses(models) or any(
+            engine["route_id"] == route_id
+            for model in models.values()
+            for engine in model["engines"]
+        ):
+            raise nimbus_routes.NimbusRouteConflict("Cannot bypass a runtime Nimbus lease")
+        for instance_id, spec in instances.items():
+            if address != nimbus_routes.address(spec["engine_url"]):
+                continue
+            # A legacy catalog override inherits its existing admission gate.
+            # A candidate always creates an independent route with no gate.
+            from serving.config.nimbus_catalog import matches_managed_override
+
+            if override and await matches_managed_override(
+                AppConfigStore(conn), model_id, route_id, base_url, instance_id
+            ):
+                return
+            raise nimbus_routes.NimbusRouteConflict("Cannot bypass a managed Nimbus lease")
+
     async def upsert_provider_route_config(
         self,
         model_id: str,
@@ -5178,7 +5278,8 @@ class PostgresOperationalStore(
         else:
             normalized_deployment_type = deployment_type
             normalized_inferred = bool(deployment_type_inferred)
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await self._guard_nimbus_target(conn, model_id, route_id, base_url, override=True)
             await conn.execute(
                 "INSERT INTO provider_route_configs "
                 "(model_id, route_id, provider, openrouter_sort, base_url, api_key_id, "
@@ -5268,7 +5369,8 @@ class PostgresOperationalStore(
         normalized_deployment_type, normalized_inferred = resolve_deployment_classification(
             deployment_type, base_url, inferred=deployment_type_inferred
         )
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn, conn.transaction():
+            await self._guard_nimbus_target(conn, model_id, route_id, base_url)
             await conn.execute(
                 "INSERT INTO provider_route_candidates "
                 "(model_id, route_id, route_type, provider, openrouter_sort, base_url, api_key_id, "
@@ -5342,6 +5444,7 @@ class PostgresOperationalStore(
             deployment_type, base_url, inferred=deployment_type_inferred
         )
         async with self._pool.acquire() as conn, conn.transaction():
+            await self._guard_nimbus_target(conn, model_id, route_id, base_url)
             updated_at = await conn.fetchval(
                 "UPDATE provider_route_candidates SET "
                 "provider = $4, openrouter_sort = $5, base_url = $6, api_key_id = $7, "
@@ -5581,7 +5684,12 @@ class PostgresOperationalStore(
         setting_keys: Sequence[str],
     ) -> bool:
         """Atomically delete all persisted state owned by a runtime model."""
+        from serving.config import nimbus_routes
+
         async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(CONFIG_WRITE_LOCK_SQL)
+            if model_id in await nimbus_routes.load(self.on_connection(conn)):
+                raise nimbus_routes.NimbusRouteConflict("Remove the model's Nimbus routes first")
             candidate_tag = await conn.execute(
                 "DELETE FROM provider_route_candidates WHERE model_id = $1",
                 model_id,
@@ -6719,7 +6827,16 @@ class PostgresOperationalStore(
 
     async def delete_provider_key(self, key_id: str) -> bool:
         """Hard-delete the provider key row. Returns True when a row was removed."""
-        async with self._pool.acquire() as conn:
+        from serving.config import nimbus_routes
+
+        async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(CONFIG_WRITE_LOCK_SQL)
+            if key_id in nimbus_routes.pinned_keys(
+                await nimbus_routes.load(self.on_connection(conn))
+            ):
+                raise nimbus_routes.NimbusRouteConflict(
+                    "Unbind the API key from its Nimbus engine first"
+                )
             tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE id = $1",
                 key_id,

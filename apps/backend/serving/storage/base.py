@@ -106,6 +106,13 @@ cookie hash ``changed`` since the sign-in read it.
 """
 
 
+class AccountKeyDeleteResult(NamedTuple):
+    """The outcome for one account key. Only a changed key names its owner."""
+
+    status: Literal["revoked", "deleted", "not_found", "holds_account_limits", "invalid_status"]
+    key_owner: str | None = None
+
+
 class CostIncrement(NamedTuple):
     """One addition to the cost counters (``user_daily_cost``, ``api_key_daily_cost``).
 
@@ -1288,6 +1295,15 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def delete_account_key(
+        self, account_id: str, key_prefix: str, *, new_key_daily_quota_usd: Decimal
+    ) -> AccountKeyDeleteResult:
+        """Revoke an active key or remove a revoked one under the account's key lock.
+
+        Keep the last key if it carries stricter limits than a new key would inherit.
+        """
+
+    @abstractmethod
     async def rotate_key(
         self,
         account_id: str,
@@ -2225,6 +2241,28 @@ class OperationalStore(ABC):
         ``today`` returns the current day's total.
         ``month`` sums all days in the current UTC month.
         """
+
+    @abstractmethod
+    async def get_user_cost_history(self, user_id: str, days: int = 7) -> list[Row]:
+        """Return daily costs in ascending UTC date order, omitting days without activity."""
+
+    @abstractmethod
+    async def get_bulk_user_cost_history(
+        self, user_ids: list[str], days: int = 7
+    ) -> dict[str, list[Row]]:
+        """Return daily cost histories grouped by user ID."""
+
+    @abstractmethod
+    async def get_users_summary(
+        self,
+        *,
+        top_n: int = 5,
+        anomaly_multiplier: float = 5.0,
+        anomaly_min_today: Decimal | None = None,
+        anomaly_min_history_days: int = 3,
+        near_quota_pct: float = 0.80,
+    ) -> Row:
+        """Summarize pending users, top spenders, spending anomalies and users near quota."""
 
     @abstractmethod
     async def query_users_at_daily_quota(

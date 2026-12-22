@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import secrets
-from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -126,14 +125,10 @@ async def store():
         await pool.close()
 
 
-@pytest.mark.parametrize("writer_kind", ["store", "cache", "legacy_pool"])
-async def test_the_store_round_trips_attribution(store, writer_kind):
-    op_store, pool = store
-    writer = {
-        "store": op_store,
-        "cache": CachedOperationalStore(op_store, InMemoryCache()),
-        "legacy_pool": SimpleNamespace(pool=pool),
-    }[writer_kind]
+@pytest.mark.parametrize("cached", [False, True])
+async def test_the_store_round_trips_attribution(store, cached):
+    op_store, _ = store
+    writer = CachedOperationalStore(op_store, InMemoryCache()) if cached else op_store
     await log_admin_action(
         writer,
         action="itest.attr.new",

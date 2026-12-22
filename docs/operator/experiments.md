@@ -263,8 +263,8 @@ remote media the request links to again. A Responses request reads its
   waiting for an upstream slot: if none is free it ends as `no_capacity`.
 
 A route target runs on exactly that route, at any weight, outside every router,
-recording no endpoint health or routing state; behind a Nimbus admission
-process it gets the terms the target model's router plans for it. A model
+recording no endpoint health or routing state. On a Nimbus route it requests
+a lease with the terms the target model's router plans for it. A model
 target without a route picks among its weighted routes, the same way for every
 request of a sample unit. A router target goes through that model's live
 router, which learns from the shadows and may set the upstream priority itself

@@ -189,6 +189,7 @@ async def test_per_token_rate_router_params_are_not_treated_as_credentials(
                         "base_url": "http://127.0.0.1:8001/v1",
                         "deployment_type": "self_hosted",
                         "admission": "nimbus",
+                        "admission_lease_socket": "/run/nimbus/test.sock",
                     },
                     {
                         "kind": "openai_compat",

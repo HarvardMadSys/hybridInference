@@ -21,7 +21,9 @@ from serving.servers.restart import WATCHDOG_SECONDS
 
 REPO = Path(__file__).resolve().parents[3]
 DOCKER = REPO / "deploy" / "docker"
-SYSTEMD_UNITS = sorted((REPO / "deploy" / "systemd").glob("*.service"))
+SYSTEMD = REPO / "deploy" / "systemd"
+MANAGER = SYSTEMD / "hybrid_inference_nimbus_manager.service"
+SYSTEMD_UNITS = sorted(unit for unit in SYSTEMD.glob("*.service") if unit != MANAGER)
 
 # The lifespan shutdown's own flushes are bounded at 10 s each (bootstrap.py),
 # and a normal one takes a second or two; leave it at least this much.
@@ -68,3 +70,18 @@ def test_systemd_units_bound_the_wait_for_open_requests(unit: Path) -> None:
 
 def test_the_scan_still_sees_the_systemd_units() -> None:
     assert {unit.name for unit in SYSTEMD_UNITS} >= {"hybrid_inference.service"}
+
+
+def test_nimbus_manager_survives_gateway_restarts_and_owns_a_private_runtime() -> None:
+    manager = MANAGER.read_text().splitlines()
+    gateway = (SYSTEMD / "hybrid_inference.service").read_text().splitlines()
+
+    for setting in ("User=hybridinference", "Group=hybridinference"):
+        assert setting in manager and setting in gateway
+    assert "RuntimeDirectory=nimbus" in manager
+    assert "RuntimeDirectoryMode=0700" in manager
+    assert "UMask=0077" in manager
+    assert "KillMode=mixed" in manager
+    assert not any("hybrid_inference.service" in line for line in manager)
+    (command,) = [line for line in manager if line.startswith("ExecStart=")]
+    assert command.endswith("python -m serving.nimbus_manager --runtime-dir /run/nimbus")

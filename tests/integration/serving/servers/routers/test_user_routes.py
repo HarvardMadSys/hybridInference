@@ -3,6 +3,7 @@
 Run with: make test-db
 """
 
+import asyncio
 import json
 
 import pytest
@@ -419,6 +420,93 @@ class TestAPIKeyManagement:
         assert response.json()["status"] == "deleted"
 
         assert await operational_store.get_key_owner_for_audit(key_hash) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("action", "expected_status"), [("revoke_key", "revoked"), ("delete_key", None)]
+    )
+    async def test_key_change_is_visible_before_a_failed_audit(
+        self,
+        auth_app_client,
+        test_user_with_key,
+        auth_headers,
+        auth_backend,
+        monkeypatch,
+        action,
+        expected_status,
+    ):
+        """An audit outage cannot leave old entries in any of the three identity caches."""
+        from serving.servers.auth import hash_api_key
+
+        store, _, pools, _ = auth_backend
+        prefix = test_user_with_key["key_prefix"]
+        key_hash = hash_api_key(test_user_with_key["api_key"])
+        if action == "delete_key":
+            await pools.pool.execute(
+                "UPDATE api_keys SET status = 'revoked' WHERE key_hash = $1", key_hash
+            )
+        else:
+            assert await store.get_auth_context_by_key_hash(key_hash) is not None
+            assert await store.get_auth_context_lightweight(key_hash) is not None
+        owner = await store.get_key_owner_for_audit(key_hash)
+        assert owner["key_status"] == ("active" if action == "revoke_key" else "revoked")
+
+        async def fail_audit(**kwargs):
+            # Check inside the audit call so clearing in an outer finally would fail too.
+            assert kwargs["action"] == action
+            assert await store.get_auth_context_by_key_hash(key_hash) is None
+            assert await store.get_auth_context_lightweight(key_hash) is None
+            owner = await store.get_key_owner_for_audit(key_hash)
+            assert (owner["key_status"] if owner else None) == expected_status
+            raise RuntimeError("audit unavailable")
+
+        monkeypatch.setattr(store, "log_admin_action", fail_audit)
+        with pytest.raises(RuntimeError, match="audit unavailable"):
+            await auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+        assert (
+            await pools.pool.fetchval("SELECT status FROM api_keys WHERE key_hash = $1", key_hash)
+            == expected_status
+        )
+
+    @pytest.mark.asyncio
+    async def test_removing_a_revoked_key_waits_for_a_concurrent_quota_cut(
+        self, auth_app_client, test_user_with_key, auth_headers, auth_db_pools
+    ):
+        """A pending monthly cap must protect the last key when the delete reaches it."""
+        from serving.storage.postgres_operational import _lock_account_keys
+
+        pool = auth_db_pools.pool
+        prefix = test_user_with_key["key_prefix"]
+        await pool.execute("UPDATE api_keys SET status = 'revoked' WHERE key_prefix = $1", prefix)
+        # Release the transaction's lock before joining the task that needs it.
+        async with (
+            asyncio.timeout(10),
+            asyncio.TaskGroup() as tasks,
+            pool.acquire() as conn,
+            conn.transaction(),
+        ):
+            await _lock_account_keys(conn, test_user_with_key["id"])
+            removal = tasks.create_task(
+                auth_app_client.delete(f"/user/api-keys/{prefix}", headers=auth_headers)
+            )
+            # Change the quota only once PostgreSQL sees the delete waiting for this lock.
+            while not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+                "AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            ):
+                assert not removal.done(), "delete finished without taking the account lock"
+            await conn.execute(
+                "UPDATE api_keys SET quota_monthly_cost_usd = 5 WHERE key_prefix = $1",
+                prefix,
+            )
+
+        assert removal.result().status_code == 409
+        assert (
+            await pool.fetchval(
+                "SELECT quota_monthly_cost_usd FROM api_keys WHERE key_prefix = $1", prefix
+            )
+            == 5
+        )
 
     @pytest.mark.asyncio
     async def test_delete_api_key_not_found(

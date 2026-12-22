@@ -1,13 +1,7 @@
 """A config restore leaves every RouteWise model on a started, tracked router.
 
-The restore reconciles the live route table with the restored store: it resets
-each model to its configured router, then re-applies the persisted strategy
-overrides and runtime routes. A ``router: routewise`` model was detached even
-when nothing overrode it, so its warm router was stopped and the next request
-built a replacement lazily: never started (no quota refresh loop, so its quota
-legs were never ready and traffic went to paid legs), never attached to the
-operational store, and not tracked for shutdown. Routers the persisted
-overrides built were left unstarted the same way.
+Restoring one model preserves its warm router until the replacement is
+ready. An unchanged owner keeps its quota refresh loop and learned state.
 """
 
 from __future__ import annotations
@@ -64,3 +58,31 @@ async def test_a_routewise_model_keeps_its_warm_router(admin_client):
     # What it learned is still there.
     assert live._latency_profiles["rw-model:openrouter-api"].sample_count(time.time()) == 1
     await live.stop()
+
+
+@pytest.mark.asyncio
+async def test_restore_reads_the_complete_override_before_replacing_a_live_router(admin_client):
+    _client, op_store, route_executor, _fake, _verify = admin_client
+    model = "restored"
+    _register_on_demand_only_route(route_executor, model_id=model)
+    services, registry = _services(route_executor, op_store, {model: {"router": "fixed"}})
+    op_store.list_settings.return_value = [
+        {"key": f"model_router_strategy:{model}", "value": "routewise"}
+    ]
+    await reconcile_live_routes_from_store(services, op_store)
+    owner = registry.get_router(model)
+    try:
+        _assert_serving(owner, services, op_store)
+        op_store.list_settings.side_effect = RuntimeError("settings unavailable")
+        with pytest.raises(RuntimeError, match="settings unavailable"):
+            await reconcile_live_routes_from_store(services, op_store)
+        assert registry.get_router(model) is owner
+        _assert_serving(owner, services, op_store)
+
+        op_store.list_settings.side_effect = None
+        op_store.list_settings.return_value = []
+        await reconcile_live_routes_from_store(services, op_store)
+        assert registry.get_router(model) is route_executor
+        assert owner not in services.managed_routers
+    finally:
+        await owner.stop()

@@ -173,6 +173,8 @@ class _State:
     discovered: dict[str, DiscoveredReference] = field(default_factory=dict)
     #: Stored values that could not be applied, with the reason.
     invalid: dict[str, str] = field(default_factory=dict)
+    #: Safe diagnostics from constructing routers against the boot catalog.
+    router_failures: dict[str, str] = field(default_factory=dict)
     #: Environment values that break a rule with a stored value, with the rule.
     #: The stored value wins, so their default applies instead.
     environment_aside: dict[str, str] = field(default_factory=dict)
@@ -327,6 +329,50 @@ def _cookie_problem(key: str, raw: str | None) -> str | None:
     from serving.config.documents import inline_cookie_problem
 
     return inline_cookie_problem(key, raw)
+
+
+def _catalog_default_router(rows: Mapping[str, ConfigRow]) -> str:
+    """Mirror bootstrap using the proposed settings, including pending restarts."""
+    from routing.config import routing_config_from_data
+    from serving.config.documents import parse
+
+    raw = _resolve(rows, "ROUTING_POLICY", _document_entry("ROUTING_POLICY"))
+    try:
+        name = routing_config_from_data(parse(raw or "")).default_router
+    except ValueError:
+        # An invalid policy has its own diagnostic and falls back at boot.
+        name = "fixed"
+    flag = registry.static_entry("ENABLE_ROUTEWISE")
+    if name == "fixed" and flag and _typed(flag, _resolve(rows, flag.key, flag)) is True:
+        return "routewise"
+    return name
+
+
+def _catalog_entry_problem(
+    key: str, raw: str | None, rows: Mapping[str, ConfigRow] | None = None
+) -> str | None:
+    """Why a write cannot store *raw* as *key*: invalid model entries in ``MODEL_CATALOG``.
+
+    An already-stored catalog with an invalid entry stays in force so its valid
+    models keep serving and Admin still shows the full catalog for repair, while
+    reporting the invalid entry and refusing any write that leaves one behind.
+    """
+    from serving.config.documents import catalog_entry_problem
+
+    if key != "MODEL_CATALOG" or not raw:
+        return None
+    default = _catalog_default_router(rows) if rows is not None else None
+    return catalog_entry_problem(key, raw, default_router=default)
+
+
+def record_router_failure(model_id: str, *, nimbus: bool) -> None:
+    """Keep boot-only problems visible without exposing expanded values or exceptions."""
+    reason = (
+        "Nimbus could not initialize. Check the admission and cloud routes after key resolution"
+        if nimbus
+        else "Router initialization failed. Check router parameters and backend logs"
+    )
+    _STATE.router_failures[model_id] = f"{reason} (model {model_id!r})"
 
 
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
@@ -576,6 +622,11 @@ def configured_value(key: str, default: str | None = None) -> str | None:
     if entry is not None and _value_problem(entry, value):
         return default
     return value if value is not None else default
+
+
+async def transaction_document(transaction: AppConfigStore, key: str) -> str:
+    """Resolve a document inside a write transaction, including an environment seed."""
+    return _resolve(await transaction.fetch_all(), key, _document_entry(key)) or ""
 
 
 def _configured(key: str) -> str:
@@ -1209,6 +1260,7 @@ def _apply(
     state.generation += 1
     if boot:
         state.boot_rows = dict(rows)
+        state.router_failures.clear()
     state.rows = rows
     state.discovered = _discover(rows)
     state.resets = dict(resets or {})
@@ -1245,6 +1297,14 @@ def _apply(
                 "to a secret setting and write ${NAME} in its place.",
                 key,
                 ", ".join(cookies),
+            )
+        entry_problem = None if key in refused else _catalog_entry_problem(key, row.value, rows)
+        if entry_problem is not None:
+            logger.warning(
+                "Stored %s has invalid model entries (%s): valid models remain in force, and "
+                "invalid entries are skipped until corrected in Admin.",
+                key,
+                entry_problem,
             )
     logging_utils.setup_logging()
     _notify()
@@ -1363,13 +1423,22 @@ async def _import_environment(
             if problem is not None:
                 logger.warning("Not importing invalid %s from the environment: %s", key, problem)
                 continue
-            # Nor one that holds a cookie inline, which still applies from the
-            # environment, as a stored one does.
+            # Nor one that holds a cookie inline or an invalid catalog entry,
+            # which still applies its valid models from the environment.
             problem = _cookie_problem(key, value)
             if problem is not None:
                 logger.warning(
                     "Not importing %s from the environment: %s. It applies from the environment "
                     "until the cookie moves to a secret setting.",
+                    key,
+                    problem,
+                )
+                continue
+            problem = _catalog_entry_problem(key, value, rows)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. Valid models still apply from "
+                    "the environment until the catalog is corrected.",
                     key,
                     problem,
                 )
@@ -1858,7 +1927,9 @@ def _stored_form(entry: ConfigEntry, value: Any) -> str:
         raw = value
     else:
         raise ConfigUpdateError(400, f"{key}: must be a string.")
-    problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
+    problem = (
+        _value_problem(entry, raw) or _cookie_problem(key, raw) or _catalog_entry_problem(key, raw)
+    )
     if problem:
         raise ConfigUpdateError(400, f"{key}: {problem}.")
     return raw
@@ -1932,6 +2003,17 @@ def _damage(
                     "variable first"
                 )
             return _Damage(key, (problem,))
+    # Only the complete proposed snapshot can decide which strategy owns
+    # inherited router_params. This covers saves, resets and backup restores.
+    if {"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"}.intersection(written):
+        catalog = _document_entry("MODEL_CATALOG")
+        raw = _resolve(after, "MODEL_CATALOG", catalog)
+        problem = _catalog_entry_problem("MODEL_CATALOG", raw, after)
+        if problem and (
+            "MODEL_CATALOG" in written
+            or problem != _catalog_entry_problem("MODEL_CATALOG", raw, rows)
+        ):
+            return _Damage("MODEL_CATALOG", (problem,))
     if not any(
         (entry := registry.static_entry(key)) is not None and entry.field is not None
         for key in written
@@ -2050,6 +2132,25 @@ async def _transact(
     raise AssertionError("unreachable")
 
 
+async def _validate_managed_targets(
+    transaction: AppConfigStore,
+    target: Mapping[str, ConfigRow],
+    changed: Iterable[str],
+    updated_by: str,
+) -> None:
+    # A catalog destination may be a whole-value ${SETTING} reference. Check
+    # the proposed snapshot even when only the referenced URL has changed.
+    raw = _resolve(target, "MODEL_CATALOG", _document_entry("MODEL_CATALOG")) or ""
+    if not any(key == "MODEL_CATALOG" or "${" + key + "}" in raw for key in changed):
+        return
+    from serving.config.nimbus_catalog import validate_catalog_write
+
+    try:
+        await validate_catalog_write(transaction, raw, updated_by=updated_by, target=target)
+    except ValueError as exc:
+        raise ConfigUpdateError(422, str(exc)) from exc
+
+
 async def update(
     values: Mapping[str, Any],
     new_secrets: Mapping[str, bool] | None = None,
@@ -2145,10 +2246,12 @@ async def update(
                 )
             flagged.append(key)
             changes.append(ConfigChange(key, True, marked_secret=True, flag_only=True))
-        damage = _damage(rows, {**rows, **{row.key: row for row in pending}}, list(values))
+        target = {**rows, **{row.key: row for row in pending}}
+        damage = _damage(rows, target, list(values))
         if damage is not None:
             raise ConfigUpdateError(400, damage.saving())
         if pending:
+            await _validate_managed_targets(transaction, target, values, updated_by)
             await transaction.write(pending)
         if flagged:
             await transaction.mark_secret(flagged)
@@ -2220,6 +2323,7 @@ async def delete(
             if damage is not None:
                 raise ConfigUpdateError(409, damage.resetting())
             new_raw = _resolve(remaining, key, entry)
+            await _validate_managed_targets(transaction, remaining, [key], updated_by)
             # As for update: neither a secret row's value nor a document its
             # validator refuses (the stored one, or the environment's that the
             # reset puts back) reaches the audit log.
@@ -2258,20 +2362,31 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     pending = set(health.pending_restart)
     entries: list[dict[str, Any]] = []
     for key, entry in state.entries.items():
-        invalid = _refusal(key, entry)
+        row = state.rows.get(key)
+        raw, source = _in_force_raw(key, entry)
+        invalid = _refusal(key, entry) or (
+            _catalog_entry_problem(key, raw, state.rows) if source != "default" else None
+        )
+        if (
+            key == "MODEL_CATALOG"
+            and source != "default"
+            and state.router_failures
+            and not pending.intersection({"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"})
+        ):
+            failures = [
+                message
+                for model_id, message in state.router_failures.items()
+                if f"model {model_id!r}" not in (invalid or "")
+            ]
+            invalid = "; ".join(filter(None, [invalid, *failures[:_REASONS_SHOWN]]))
         if offered_only and not (
             registry.is_offered(entry) or invalid or key in missing or key in pending
         ):
             continue
-        row = state.rows.get(key)
         # A reset row stores no value but still records who reset the setting
         # and when; the console offers "Mark as secret" on it by that stamp.
         stamped = row if row is not None else state.resets.get(key)
         environ_value = _environ_value(key, entry)
-        # What is in force: a refused row reports the environment or default
-        # that applies in its place, and an environment value a stored value
-        # wins over reports its default.
-        raw, source = _in_force_raw(key, entry)
         secret = entry.secret or (row is not None and row.secret)
         # A cookie a document holds inline is a credential the page never gets.
         shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
@@ -2442,10 +2557,13 @@ def _is_secret_row(key: str, row: ConfigRow, entries: Mapping[str, ConfigEntry])
 def _invalid_document(entry: ConfigEntry, raw: str | None) -> bool:
     """Whether *raw* is a document no write would store, which may carry a credential inline.
 
-    One its validator refuses, or one that holds a cookie inline (:func:`_inline_cookies`).
+    One its validator refuses, one that holds a cookie inline
+    (:func:`_inline_cookies`), or a catalog with an invalid model entry.
     """
     return entry.validator is not None and (
-        _value_problem(entry, raw) is not None or bool(_inline_cookies(entry.key, raw))
+        _value_problem(entry, raw) is not None
+        or bool(_inline_cookies(entry.key, raw))
+        or _catalog_entry_problem(entry.key, raw) is not None
     )
 
 
@@ -2627,7 +2745,11 @@ def _plan_restore(
             parsed = parse_text_value(key, raw)
             raw = _stored_form(entry, parsed)
         else:
-            problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
+            problem = (
+                _value_problem(entry, raw)
+                or _cookie_problem(key, raw)
+                or _catalog_entry_problem(key, raw)
+            )
             if problem:
                 raise ConfigUpdateError(400, f"{key}: {problem}.")
 

@@ -85,6 +85,7 @@ function Harness({
         entry={entry}
         draft={draft}
         onChange={(_key, next) => setDraft(next)}
+        onReset={() => {}}
         serverError={serverError}
         defaultRouter={defaultRouter}
         linkToRoutes={linkToRoutes}
@@ -123,6 +124,12 @@ const type = (scope: ReturnType<typeof card>, label: string, value: string) =>
   fireEvent.change(scope.getByLabelText(label), { target: { value } });
 /** The first route's weight: a number field every route row has. */
 const firstWeight = (scope: ReturnType<typeof card>) => scope.getAllByLabelText('Weight')[0];
+
+function enableNimbus(scope: ReturnType<typeof card>) {
+  fireEvent.change(scope.getAllByLabelText('Adapter kind')[0], { target: { value: 'sglang' } });
+  chooseValue(scope.getAllByLabelText('Deployment')[0], 'self_hosted');
+  chooseValue(scope.getAllByLabelText('Admission')[0], 'nimbus');
+}
 
 afterEach(() => cleanup());
 
@@ -364,7 +371,8 @@ describe('the model catalog editor', () => {
     chooseValue(a.getByLabelText('Router'), 'nimbus');
     type(a, 'Cloud TTFT fixed (ms)', '250');
     type(a, 'Cloud TTFT per token (ms)', '0.04');
-    chooseValue(a.getAllByLabelText('Admission')[0], 'nimbus');
+    enableNimbus(a);
+    type(a, 'Lease socket *', '/run/nimbus/lease.sock');
     fireEvent.click(a.getByRole('button', { name: /Advanced/ }));
     type(a, 'Other model settings as JSON', '{');
     expect(latest).toMatchObject({ error: expect.stringContaining('Advanced JSON') });
@@ -374,6 +382,25 @@ describe('the model catalog editor', () => {
       values: { MODEL_CATALOG: expect.any(String) },
       errors: {},
     });
+  });
+
+  it('removes the socket and JSON format flag together when admission is disabled', () => {
+    const route = { kind: 'sglang', deployment_type: 'self_hosted', weight: 1 };
+    const local = {
+      ...route,
+      admission: 'nimbus',
+      admission_lease_socket: '/run/nimbus/lease.sock',
+      admission_json_formats: true,
+    };
+    renderCatalog(
+      catalogEntry({ models: [{ id: 'm', supports_structured_output: true, route: [local] }] }),
+    );
+    const a = card('m');
+    expect(a.getByLabelText('Lease socket *')).toHaveValue('/run/nimbus/lease.sock');
+    chooseValue(a.getByLabelText('Admission'), '');
+    expect(a.queryByLabelText(/Lease socket/)).not.toBeInTheDocument();
+    expect(draftDocument().models[0].route).toEqual([route]);
+    expect(latest).not.toHaveProperty('error');
   });
 
   it('edits Nimbus router fields, route admission, reshapes RouteWise params, and clears errors on switch', () => {
@@ -405,8 +432,10 @@ describe('the model catalog editor', () => {
     type(a, 'Cloud TTFT fixed (ms)', '250');
     type(a, 'Cloud TTFT per token (ms)', '0.04');
     type(a, 'Cloud max input tokens', '131072');
-    const admissionSelects = a.getAllByLabelText('Admission');
-    chooseValue(admissionSelects[0], 'nimbus');
+    expect(a.queryByLabelText(/Lease socket/)).not.toBeInTheDocument();
+    enableNimbus(a);
+    expect(latest).toMatchObject({ error: expect.stringContaining('Lease socket') });
+    type(a, 'Lease socket *', '/run/nimbus/lease.sock');
 
     expect(latest).not.toHaveProperty('error');
     const nimbusModel = draftDocument().models[0];
@@ -417,6 +446,7 @@ describe('the model catalog editor', () => {
       cloud_max_input_tokens: 131072,
     });
     expect(nimbusModel.route[0].admission).toBe('nimbus');
+    expect(nimbusModel.route[0].admission_lease_socket).toBe('/run/nimbus/lease.sock');
     expect(nimbusModel.route[1].admission).toBeUndefined();
     expect(a.getByText('nimbus admission')).toBeInTheDocument();
     // admission is a form field, not shown under "kept as is".
@@ -439,5 +469,100 @@ describe('the model catalog editor', () => {
     expect(a.queryByLabelText('Cloud TTFT fixed (ms)')).not.toBeInTheDocument();
     expect(draftDocument().models[0].router).toBe('fixed');
     expect(draftDocument().models[0].router_params).toBeUndefined();
+  });
+
+  it('shows all stored models, expands the offending card, and lets an admin remove it when entry.invalid is set', () => {
+    const threeModels = {
+      models: [
+        CATALOG.models[0],
+        CATALOG.models[1],
+        {
+          id: 'glm-5.3-flash-l4',
+          provider: 'vllm',
+          processor: 'unknown-processor',
+          base_url: 'http://127.0.0.1:30000/v1',
+        },
+      ],
+    };
+    renderCatalog({
+      ...catalogEntry(threeModels),
+      invalid: "processor must be one of: default (model 'glm-5.3-flash-l4')",
+    });
+
+    expect(screen.queryByText('No models yet')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "Invalid model entries are skipped at startup until fixed or removed: processor must be one of: default (model 'glm-5.3-flash-l4')",
+    );
+    // With 3 models, healthy cards start collapsed while the refused card starts open and flagged.
+    expect(card('chat-a').queryByLabelText(/Model id/)).not.toBeInTheDocument();
+    const broken = card('glm-5.3-flash-l4');
+    expect(broken.getByText('refused')).toBeInTheDocument();
+    expect(broken.getByLabelText(/Model id/)).toHaveValue('glm-5.3-flash-l4');
+
+    fireEvent.click(broken.getByRole('button', { name: 'Remove model' }));
+    fireEvent.click(broken.getByRole('button', { name: 'Remove' }));
+    expect(draftDocument().models.map((m: { id: string }) => m.id)).toEqual(['chat-a', 'embed-b']);
+    expect(latest).not.toHaveProperty('error');
+  });
+
+  it('locks a withheld catalog until replacement is explicitly requested', () => {
+    const entry = {
+      ...catalogEntry(''),
+      is_set: false,
+      source: 'default' as const,
+      updated_at: '2026-12-22T00:00:00Z',
+      invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
+    };
+    renderCatalog(entry);
+
+    expect(screen.queryByText('No models yet')).not.toBeInTheDocument();
+    expect(screen.getByText('Stored catalog could not be loaded')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ Add model' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'JSON' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset MODEL_CATALOG' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Replace stored catalog' }));
+    expect(buildPatch([entry], { MODEL_CATALOG: latest! }).values).toEqual({});
+    expect(screen.getByRole('button', { name: '+ Add model' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: JSON.stringify(CATALOG) } });
+    expect(draftDocument()).toEqual(CATALOG);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(screen.queryByRole('button', { name: 'JSON' })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('warns when a refused database row falls back to the environment catalog', () => {
+    renderCatalog({
+      ...catalogEntry(CATALOG),
+      source: 'environment',
+      updated_at: '2026-12-22T00:00:00Z',
+      invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('environment');
+    expect(screen.queryByRole('button', { name: '+ Add model' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Replace stored catalog' }));
+    expect(card('chat-a')).toBeDefined();
+    expect(screen.getByRole('alert')).toHaveTextContent('overwrite');
+    expect(
+      screen.getByText(
+        'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('opens in JSON view instead of dropping non-object route entries', () => {
+    renderCatalog(
+      catalogEntry({
+        models: [{ id: 'mixed', provider: 'vllm', route: ['legacy', { kind: 'vllm' }] }],
+      }),
+    );
+
+    expect(screen.getByRole('button', { name: 'JSON' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Models' })).toBeDisabled();
   });
 });

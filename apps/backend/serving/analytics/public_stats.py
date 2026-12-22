@@ -441,12 +441,18 @@ def public_model_names(
         # unknown-cost model without an explicit required_role publishes as
         # pro, so the public page's visibility agrees with what the gate
         # enforces.
-        role = overrides.get(model_id) or default_required_role_for_model(model)
+        try:
+            role = overrides.get(model_id) or default_required_role_for_model(model)
+        except Exception:
+            continue
         if model.get("admin_only") or not has_role(PUBLIC_MODEL_ROLE, role):
             continue
         names[model_id] = model_id
-        for alias in model.get("aliases") or []:
-            names.setdefault(str(alias), model_id)
+        raw_aliases = model.get("aliases")
+        if isinstance(raw_aliases, list):
+            for alias in raw_aliases:
+                if isinstance(alias, str) and alias:
+                    names.setdefault(alias, model_id)
 
     if models_config.get("auto") is None:
         return names

@@ -1,8 +1,7 @@
-"""The Nimbus router (``router: nimbus``): the admission process beside the engine decides.
+"""The Nimbus router asks for a lease before dispatching to a local engine.
 
-A real shared ``FixedRouter`` holds one route that declares the process and one
-cloud route. The process is a fake adapter that serves, declines or fails as the
-test says, and records what the gateway told it about each request.
+A real shared FixedRouter holds a fake leased engine and a cloud route.
+The engine adapter records the admission information for each request.
 """
 
 from __future__ import annotations
@@ -66,7 +65,7 @@ JSON_SCHEMA = {"name": "answer", "schema": {"type": "object"}}
 
 
 class _Process(BaseAdapter):
-    """A route answered by the admission process: it serves, or raises what the test gives it."""
+    """Simulate a leased engine response, an admission decline or an upstream error."""
 
     def __init__(
         self,
@@ -86,6 +85,8 @@ class _Process(BaseAdapter):
                 endpoint_id=f"{MODEL}:local-{port}",
                 context_length=8192,
                 admission=admission,
+                deployment_type="self_hosted",
+                admission_lease_socket=f"/run/nimbus/{port}.sock" if admission else None,
                 **config,
             )
         )
@@ -277,9 +278,15 @@ async def test_a_model_needs_a_declared_route_and_a_cloud_route():
         await _nimbus(_Process())
 
 
+async def test_a_nimbus_route_must_remain_self_hosted():
+    process = _Process()
+    process.config.deployment_type = "provider_api"
+    with pytest.raises(NimbusRoutingError, match="set deployment_type: self_hosted"):
+        await _nimbus(process, _Cloud())
+
+
 async def test_a_bare_engine_beside_the_process_is_refused():
-    # A self-hosted route with no process in front has no queue at all here, and
-    # one at the process's own address would reach past it.
+    # Both a second route to the same engine and another unleased engine bypass admission.
     with pytest.raises(NimbusRoutingError, match="without declaring"):
         await _nimbus(_Process(), _Process(admission=None), _Cloud())
     with pytest.raises(NimbusRoutingError, match="self-hosted and declares no admission"):
@@ -301,9 +308,9 @@ async def test_cloud_and_local_grants_keep_endpoint_ids_distinct_from_provider_l
         plan = router.surface_plan(MODEL, 10)
         assert plan.local == {PROCESS_ID}
         assert plan.cloud == {cloud.config.endpoint_id}
-        assert (await router.chat_completion(MODEL, MESSAGES))["_routing"][
-            "endpoint_id"
-        ] == PROCESS_ID
+        routing = (await router.chat_completion(MODEL, MESSAGES))["_routing"]
+        assert routing["endpoint_id"] == PROCESS_ID
+        assert routing["nimbus"] == {"destination": "local"}
         probes = await router.cloud_routewise_router.run_probe_once(idle_only=False)
         assert [probe.endpoint_id for probe in probes] == [cloud.config.endpoint_id]
         assert process.calls == 1
@@ -364,6 +371,7 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode, params):
         assert router.cloud_routewise_router is not None
         assert routing["routewise"]
     assert routing["offload"] == "declined_at_cutoff"
+    assert routing["nimbus"] == {"destination": "remote"}
     # Nothing reached the engine: no failed attempt, and nothing against the route.
     assert not routing.get("failed_attempts")
     assert _availability(router, PROCESS_ID) == 1.0
@@ -766,6 +774,7 @@ async def test_a_request_the_process_keeps_when_the_cloud_cannot_take_it_is_serv
     chunks = await _stream(router, LONG_MESSAGES)
 
     assert _content(chunks) == "engine"
+    assert _routing(chunks)["nimbus"] == {"destination": "local"}
     assert math.isinf(process.told[0].remote_ttft_ms)
 
 
@@ -779,6 +788,7 @@ async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     assert _content(chunks) == "cloud"
     assert routing["fallback"] is True
     assert "offload" not in routing
+    assert routing["nimbus"] == {"destination": "remote"}
     assert [a["endpoint_id"] for a in routing["failed_attempts"]] == [PROCESS_ID]
 
 
@@ -812,6 +822,7 @@ async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
 
     assert _content(chunks) == "cloud"
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
+    assert _routing(chunks)["nimbus"] == {"destination": "remote"}
     assert process.calls == 0
 
 
@@ -894,6 +905,7 @@ async def test_a_pinned_request_is_dispatched_by_the_shared_router_as_pinned():
     )
 
     assert resp["choices"][0]["message"]["content"] == "cloud"
+    assert "nimbus" not in resp["_routing"]
     assert process.calls == 0
 
 

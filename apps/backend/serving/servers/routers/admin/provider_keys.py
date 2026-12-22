@@ -13,7 +13,7 @@ from serving.admin.provider_key_probe import (
     probe_provider_key_with_existing_route,
 )
 from serving.audit import AuditActor, AuditTarget
-from serving.config import app_config
+from serving.config import app_config, nimbus_routes
 from serving.config.settings import ROLE_RANK
 from serving.schemas_admin import (
     AddProviderApiKeyRequest,
@@ -663,7 +663,10 @@ def _catalog_models_left_keyless(cleared: set[str]) -> _StrandedRoutes:
         for model in models if isinstance(models, list) else []:
             if not isinstance(model, dict):
                 continue
-            for route in model.get("route") or [{}]:
+            raw_routes = model.get("route")
+            if raw_routes is not None and not isinstance(raw_routes, list):
+                continue
+            for route in raw_routes or [{}]:
                 if not isinstance(route, dict) or route.get("optional"):
                     continue
                 refs = route.get("api_keys")
@@ -1473,7 +1476,10 @@ async def delete_provider_key(
         raise HTTPException(404, f"Provider key {key_id!r} not found")
     provider, raw_key = target
 
-    deleted = await op_store.delete_provider_key(key_id)
+    try:
+        deleted = await op_store.delete_provider_key(key_id)
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not deleted:
         raise HTTPException(404, f"Provider key {key_id!r} not found")
 

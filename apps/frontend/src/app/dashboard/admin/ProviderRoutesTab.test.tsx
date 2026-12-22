@@ -1,11 +1,70 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  render as renderUi,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import { cloneElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  getNimbusDecisions,
+  getNimbusModel,
+  saveNimbusModel,
+  type NimbusInstances,
+} from '@/lib/api/nimbus';
 import { ProviderRoutesTab } from './ProviderRoutesTab';
+
+// JSDOM has no layout. Give Recharts a fixed viewport in place of ResizeObserver.
+vi.mock('recharts', async (original) => ({
+  ...(await original<typeof import('recharts')>()),
+  ResponsiveContainer: ({ children }: { children: React.ReactElement }) =>
+    cloneElement(children, { width: 640, height: 210 }),
+}));
+
+vi.mock('@/lib/api/nimbus', async (original) => ({
+  ...(await original<typeof import('@/lib/api/nimbus')>()),
+  getNimbusModel: vi.fn(),
+  getNimbusDecisions: vi.fn(),
+  saveNimbusModel: vi.fn(),
+}));
+
+const emptyNimbus: NimbusInstances = {
+  epoch: 'test',
+  revision: 1,
+  manager_reachable: true,
+  manager_applied: true,
+  kv_endpoint_required: false,
+  runtime_dir: '/run/nimbus',
+  instances: [],
+  external_sockets: [],
+  model: {
+    active: false,
+    remote_strategy: 'fixed',
+    cloud_ttft: null,
+    cloud_max_input_tokens: null,
+    engines: [],
+  },
+};
+beforeEach(() => {
+  vi.mocked(getNimbusModel).mockResolvedValue(emptyNimbus);
+});
+
+function render(ui: React.ReactElement) {
+  const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
+  return renderUi(ui, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+}
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 
@@ -414,7 +473,18 @@ describe('ProviderRoutesTab', () => {
     const fixedLocal: ProviderRoute = { ...localRoute, remote_strategy: 'fixed' };
     const fixedRemote: ProviderRoute = { ...cloudRoute, remote_strategy: 'fixed' };
 
-    const showRoutes = (routes: ProviderRoute[]) => {
+    const showRoutes = (routes: ProviderRoute[], snapshot?: NimbusInstances) => {
+      vi.mocked(getNimbusModel).mockResolvedValue(
+        snapshot ?? {
+          ...emptyNimbus,
+          model: {
+            ...emptyNimbus.model,
+            active: routes[0]?.strategy === 'nimbus',
+            remote_strategy: routes[0]?.remote_strategy === 'routewise' ? 'routewise' : 'fixed',
+            cloud_ttft: { fixed_ms: 100, per_input_token_ms: 0.02 },
+          },
+        },
+      );
       vi.mocked(listProviderRoutes).mockResolvedValue({
         provider_options: providerOptions,
         openrouter_provider_options: openRouterProviderOptions,
@@ -423,72 +493,335 @@ describe('ProviderRoutesTab', () => {
       render(<ProviderRoutesTab />);
     };
 
+    it('loads Nimbus traffic on expansion, changes the window and resets on model change', async () => {
+      const empty = {
+        model_id: 'minimax-fast',
+        range: '7d' as const,
+        bucket_seconds: 21600,
+        local: 0,
+        remote: 0,
+        buckets: [],
+      };
+      vi.mocked(getNimbusDecisions)
+        .mockResolvedValueOnce({
+          ...empty,
+          range: '24h',
+          bucket_seconds: 3600,
+          local: 96,
+          remote: 4,
+          buckets: [{ bucket_start: new Date().toISOString(), local: 96, remote: 4 }],
+        })
+        .mockResolvedValueOnce(empty)
+        .mockRejectedValueOnce(new Error('Statistics unavailable'));
+      showRoutes([
+        fixedLocal,
+        fixedRemote,
+        { ...fixedLocal, model_id: 'qwen3-8b', route_id: 'engine-b', endpoint_id: 'engine-b' },
+      ]);
+      const local = within(await screen.findByTestId('nimbus-local-card'));
+      const toggle = local.getByRole('button', { name: 'Nimbus decisions' });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(getNimbusDecisions).not.toHaveBeenCalled();
+      fireEvent.click(toggle);
+      expect(await local.findByText('100 requests · 96.0% Local · 4.0% Remote')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenCalledWith('minimax-fast', '24h');
+      const panel = within(local.getByRole('region', { name: 'Nimbus decisions' }));
+      expect(panel.getByText('Local')).toBeVisible();
+      expect(panel.getByText('Remote')).toBeVisible();
+      expect(panel.queryByText(/SLO|committed|admitted|declined/i)).toBeNull();
+      fireEvent.click(panel.getByRole('button', { name: '7d' }));
+      expect(await panel.findByText('No Nimbus decisions in this window.')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenLastCalledWith('minimax-fast', '7d');
+      expect(panel.queryByText(/96.0% Local/)).toBeNull();
+      chooseValue(screen.getByLabelText('Selected model'), 'qwen3-8b');
+      const next = await screen.findByRole('button', { name: 'Nimbus decisions', expanded: false });
+      expect(getNimbusDecisions).toHaveBeenCalledTimes(2);
+      fireEvent.click(next);
+      expect(await screen.findByText('Statistics unavailable')).toBeVisible();
+      expect(getNimbusDecisions).toHaveBeenLastCalledWith('qwen3-8b', '24h');
+    });
+
     const cardHeaders = (card: HTMLElement) =>
       Array.from(
         within(card).getByText('Actions').parentElement!.children,
         (cell) => cell.textContent,
       );
 
+    it.each([
+      ['nimbus', '/custom/gpu/lease.sock', 'Managed instance'],
+      ['fixed', '/opt/nimbus/lease.sock', 'External socket'],
+    ])('preserves a Nimbus lease binding under %s routing', async (strategy, socket, label) => {
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'local', keys: [] });
+      showRoutes([
+        {
+          ...localRoute,
+          strategy,
+          configured_strategy: 'nimbus',
+          deployment_type: 'self_hosted',
+          admission_lease_socket: socket,
+          nimbus_instance_id: label === 'Managed instance' ? 'gpu' : null,
+        },
+        { ...cloudRoute, strategy },
+      ]);
+      const row = within(
+        (await screen.findByText(localRoute.endpoint_id)).closest<HTMLElement>('.grid')!,
+      );
+      fireEvent.click(row.getByRole('button', { name: 'Edit' }));
+      const editor = within(screen.getByRole('dialog'));
+      if (label === 'Managed instance') {
+        expect(editor.queryByText(socket)).not.toBeInTheDocument();
+        expect(editor.getByText(/Managed instance/)).toBeVisible();
+      } else {
+        expect(editor.getByText(socket).parentElement).toHaveTextContent(label);
+      }
+      expect(editor.queryByRole('link', { name: 'Nimbus' })).not.toBeInTheDocument();
+      expect(editor.getByRole('link', { name: 'model catalog' })).toHaveAttribute(
+        'href',
+        '/dashboard/admin/routing/models',
+      );
+      expect(editor.getByLabelText('Override provider')).toBeDisabled();
+      expect(editor.getByLabelText('Base URL')).toHaveAttribute('readonly');
+      expect(editor.getByLabelText('Deployment type')).toBeDisabled();
+      expect(editor.getByLabelText('Provider model ID')).toHaveAttribute('readonly');
+      await waitFor(() => expect(editor.getByLabelText('API key')).toBeEnabled());
+      fireEvent.click(editor.getByRole('button', { name: 'Verify' }));
+      expect(verifyProviderRoute).toHaveBeenCalledWith(
+        localRoute.model_id,
+        localRoute.route_id,
+        expect.objectContaining({ base_url: localRoute.base_url }),
+      );
+    });
+
     it('allows switching a catalog Nimbus model live to fixed and back to nimbus', async () => {
       showRoutes([
         { ...localRoute, configured_strategy: 'nimbus' },
         { ...cloudRoute, configured_strategy: 'nimbus' },
       ]);
-      vi.mocked(updateProviderRouteStrategy)
-        .mockResolvedValueOnce({
-          model_id: 'minimax-fast',
-          strategy: 'fixed',
-          configured_strategy: 'nimbus',
-          provider_options: providerOptions,
-          openrouter_provider_options: openRouterProviderOptions,
-          routes: [
-            {
-              ...localRoute,
-              strategy: 'fixed',
-              configured_strategy: 'nimbus',
-              remote_strategy: null,
-            },
-            {
-              ...cloudRoute,
-              strategy: 'fixed',
-              configured_strategy: 'nimbus',
-              remote_strategy: null,
-            },
-          ],
-        })
-        .mockResolvedValueOnce({
-          model_id: 'minimax-fast',
-          strategy: 'nimbus',
-          configured_strategy: 'nimbus',
-          remote_strategy: 'routewise',
-          provider_options: providerOptions,
-          openrouter_provider_options: openRouterProviderOptions,
-          routes: [
-            { ...localRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
-            { ...cloudRoute, strategy: 'nimbus', configured_strategy: 'nimbus' },
-          ],
-        });
-
       const policy = await screen.findByLabelText('Routing policy');
+      await screen.findByLabelText('Remote router');
       expect(policy).toHaveTextContent(/^Nimbus$/);
       chooseValue(policy, 'fixed');
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: providerOptions,
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [localRoute, cloudRoute].map((row) => ({
+          ...row,
+          configured_strategy: 'nimbus',
+          strategy: 'fixed',
+          remote_strategy: null,
+        })),
+      });
+      const snapshot = {
+        ...emptyNimbus,
+        model: { ...emptyNimbus.model, cloud_ttft: { fixed_ms: 100, per_input_token_ms: 0.02 } },
+      };
+      vi.mocked(getNimbusModel).mockResolvedValue(snapshot);
+      const save = () =>
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+        );
+      save();
+      await screen.findByText('Inactive while policy is Fixed');
+      expect(saveNimbusModel).toHaveBeenCalledWith(
+        expect.anything(),
+        'minimax-fast',
+        expect.objectContaining({ strategy: 'fixed' }),
       );
+      expect(updateProviderRouteStrategy).not.toHaveBeenCalled();
+      await waitFor(() => expect(policy).toBeEnabled());
+      chooseValue(policy, 'nimbus');
+      save();
       await waitFor(() =>
-        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'fixed'),
+        expect(saveNimbusModel).toHaveBeenLastCalledWith(
+          snapshot,
+          'minimax-fast',
+          expect.objectContaining({ strategy: 'nimbus' }),
+        ),
       );
+    });
 
-      const switchedPolicy = await screen.findByLabelText('Routing policy');
-      expect(switchedPolicy).toHaveTextContent(/^Fixed$/);
-      chooseValue(switchedPolicy, 'nimbus');
+    it('keeps the selected model and policy stable while adding an engine to a new Nimbus draft', async () => {
+      showRoutes([{ ...fixedRemote, strategy: 'fixed' }], emptyNimbus);
+      const policy = await screen.findByLabelText('Routing policy');
+      chooseValue(policy, 'nimbus');
+      await screen.findByText('No local routes configured.');
+      vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'sglang', keys: [] });
+      fireEvent.click(screen.getByRole('button', { name: 'Add local engine' }));
+      expect(screen.getByLabelText('Selected model')).toBeDisabled();
+      expect(policy).toBeDisabled();
+      expect(
+        screen.getByRole('button', { name: 'Discard changes to minimax-fast routing policy' }),
+      ).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      fireEvent.change(screen.getByLabelText('Cloud TTFT fixed (ms)'), { target: { value: '20' } });
+      fireEvent.change(screen.getByLabelText('Cloud TTFT per input token (ms)'), {
+        target: { value: '0' },
+      });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
+      );
+      expect(await screen.findByText(/Add or enable a local engine/)).toBeVisible();
+      expect(saveNimbusModel).not.toHaveBeenCalled();
+    });
+
+    const externalEngine = {
+      route_id: 'nimbus-0123456789abcdef',
+      instance_id: null,
+      base_url: 'http://gpu:30000/v1',
+      provider_model_id: 'test-model',
+      api_key_id: null,
+      weight: 1,
+      disabled: false,
+      admission_lease_socket: '/external.sock',
+    };
+
+    it('uses the scoped policy for warm engines even if the route list still shows Nimbus', async () => {
+      const snapshot: NimbusInstances = {
+        ...emptyNimbus,
+        strategy: 'routewise',
+        model: { ...emptyNimbus.model, engines: [externalEngine] },
+      };
+      showRoutes([fixedRemote], snapshot);
+      await screen.findByText('Inactive while policy is RouteWise');
+      expect(screen.getByLabelText('Routing policy')).toHaveTextContent('RouteWise');
+      expect(screen.queryByLabelText('Cloud TTFT fixed (ms)')).toBeNull();
+      fireEvent.click(screen.getByRole('switch', { name: 'Enabled' }));
+      await waitFor(() =>
+        expect(saveNimbusModel).toHaveBeenCalledWith(
+          snapshot,
+          'minimax-fast',
+          expect.objectContaining({ strategy: 'routewise', remote_strategy: 'fixed' }),
+          undefined,
+        ),
+      );
+    });
+
+    it('requires removing engine bindings before deleting the last provider', async () => {
+      const snapshot = {
+        ...emptyNimbus,
+        model: { ...emptyNimbus.model, engines: [externalEngine] },
+      };
+      showRoutes([{ ...fixedRemote, source: 'runtime', strategy: 'fixed' }], snapshot);
+      await screen.findByText('Inactive while policy is Fixed');
+      fireEvent.click(
+        within(screen.getByTestId('nimbus-remote-card')).getByRole('button', { name: 'Delete' }),
+      );
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining('Remove the local Nimbus engines'),
+      );
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    it('drops engine controls when removing the last provider deletes the model', async () => {
+      showRoutes([{ ...fixedRemote, source: 'runtime', strategy: 'fixed' }], emptyNimbus);
+      const policy = await screen.findByLabelText('Routing policy');
+      chooseValue(policy, 'nimbus');
+      vi.mocked(deleteProviderRouteCandidate).mockResolvedValue({
+        model_id: 'minimax-fast',
+        strategy: 'fixed',
+        provider_options: providerOptions,
+        routes: [],
+      });
+      await screen.findByText('Inactive while policy is Fixed');
+      fireEvent.click(
+        within(screen.getByTestId('nimbus-remote-card')).getByRole('button', { name: 'Delete' }),
+      );
+      confirmAction('Delete');
+      expect(await screen.findByText('No provider routes available.')).toBeVisible();
+      expect(screen.queryByTestId('nimbus-local-card')).toBeNull();
+      expect(screen.getByLabelText('Routing policy')).toBeDisabled();
+    });
+
+    it('requires explicit TTFT before activating a runtime model and preserves the local row', async () => {
+      const snapshot = {
+        ...emptyNimbus,
+        model: { ...emptyNimbus.model, engines: [externalEngine] },
+      };
+      showRoutes([{ ...fixedRemote, source: 'runtime', strategy: 'fixed' }], snapshot);
+      await screen.findByText('Inactive while policy is Fixed');
+      expect(getNimbusModel).toHaveBeenCalledWith('minimax-fast');
+      chooseValue(screen.getByLabelText('Routing policy'), 'nimbus');
+      expect(screen.queryByRole('button', { name: 'Nimbus decisions' })).toBeNull();
+      const fixed = screen.getByLabelText('Cloud TTFT fixed (ms)');
+      const perToken = screen.getByLabelText('Cloud TTFT per input token (ms)');
+      expect(fixed).toHaveValue(null);
+      expect(fixed).toHaveAttribute('placeholder', '250');
+      expect(perToken).toHaveValue(null);
+      expect(perToken).toHaveAttribute('placeholder', '0.04');
+      const save = screen.getByRole('button', {
+        name: 'Save changes to minimax-fast routing policy',
+      });
+      fireEvent.click(save);
+      expect(await screen.findByText(/Enter both Cloud TTFT/)).toBeVisible();
+      expect(saveNimbusModel).not.toHaveBeenCalled();
+      fireEvent.change(fixed, { target: { value: '0' } });
+      fireEvent.change(perToken, { target: { value: '0.04' } });
+      fireEvent.change(screen.getByLabelText('Cloud max input tokens'), {
+        target: { value: '8192' },
+      });
+      chooseValue(screen.getByLabelText('Remote router'), 'routewise');
+      fireEvent.click(save);
+      await waitFor(() =>
+        expect(saveNimbusModel).toHaveBeenCalledWith(snapshot, 'minimax-fast', {
+          strategy: 'nimbus',
+          remote_strategy: 'routewise',
+          engines: [externalEngine],
+          cloud_ttft: { fixed_ms: 0, per_input_token_ms: 0.04 },
+          cloud_max_input_tokens: 8192,
+        }),
+      );
+    });
+
+    it('keeps a dynamic route out of the generic route actions and applies edits without switching strategy', async () => {
+      const engine = {
+        route_id: 'nimbus-0123456789abcdef',
+        instance_id: null,
+        base_url: 'http://gpu:30000/v1',
+        provider_model_id: 'test-model',
+        api_key_id: null,
+        weight: 1,
+        disabled: false,
+        admission_lease_socket: '/external.sock',
+      };
+      const snapshot = {
+        ...emptyNimbus,
+        model: {
+          ...emptyNimbus.model,
+          active: true,
+          cloud_ttft: { fixed_ms: 500, per_input_token_ms: 0.05 },
+          engines: [engine],
+        },
+      };
+      showRoutes(
+        [{ ...fixedLocal, route_id: engine.route_id, endpoint_id: 'runtime-only' }, fixedRemote],
+        snapshot,
+      );
+      expect(await screen.findByText(/external\.sock/)).toBeVisible();
+      expect(screen.queryByText('runtime-only')).not.toBeInTheDocument();
+      expect(
+        within(screen.getByTestId('nimbus-local-card')).queryByRole('button', {
+          name: 'Add local engine',
+        }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(screen.getByTestId('nimbus-local-card')).queryByRole('button', { name: 'Delete' }),
+      ).not.toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText('Cloud TTFT fixed (ms)'), {
+        target: { value: '125' },
+      });
       fireEvent.click(
         screen.getByRole('button', { name: 'Save changes to minimax-fast routing policy' }),
       );
       await waitFor(() =>
-        expect(updateProviderRouteStrategy).toHaveBeenCalledWith('minimax-fast', 'nimbus'),
+        expect(saveNimbusModel).toHaveBeenCalledWith(
+          snapshot,
+          'minimax-fast',
+          expect.objectContaining({
+            strategy: 'nimbus',
+            cloud_ttft: { fixed_ms: 125, per_input_token_ms: 0.05 },
+          }),
+        ),
       );
-      expect(await screen.findByTestId('nimbus-local-card')).toBeInTheDocument();
     });
 
     it('saves Fixed remote and multi-engine local weights from a single bar', async () => {
@@ -613,6 +946,11 @@ describe('ProviderRoutesTab', () => {
       expect(quotaRow.getByText('of 5,000 today')).toBeInTheDocument();
 
       fireEvent.click(within(remoteCard).getByRole('button', { name: /RouteWise decisions/i }));
+      expect(screen.getByRole('button', { name: 'Nimbus decisions' })).toHaveAttribute(
+        'aria-expanded',
+        'false',
+      );
+      expect(getNimbusDecisions).not.toHaveBeenCalled();
       expect(await within(remoteCard).findByTestId('routewise-quota-summary')).toHaveTextContent(
         '4,877 left / 5,000',
       );

@@ -109,6 +109,7 @@ export const FORM_ROUTE_KEYS = [
   'weight',
   'deployment_type',
   'admission',
+  'admission_lease_socket',
   'optional',
 ] as const;
 
@@ -131,6 +132,15 @@ export function parseCatalog(text: string): Catalog | null {
   if (document === null || !keepsItsValues(text)) return null;
   const models = document.models ?? [];
   if (!Array.isArray(models) || !models.every(isJsonObject)) return null;
+  for (const model of models) {
+    if (
+      model.route !== undefined &&
+      model.route !== null &&
+      (!Array.isArray(model.route) || !model.route.every(isJsonObject))
+    ) {
+      return null;
+    }
+  }
   return { document, models: models as JsonObject[] };
 }
 
@@ -447,6 +457,17 @@ export function duplicateModel(model: JsonObject, taken: readonly string[]): Jso
   return withKey(withKey(copy, 'id', id), 'aliases', undefined);
 }
 
+export function validLeaseSocket(path: string): boolean {
+  return (
+    path.startsWith('/') &&
+    !path.endsWith('/') &&
+    !path.endsWith('/.') &&
+    !path.endsWith('/..') &&
+    !path.includes('://') &&
+    !/[\x00-\x1f\x7f]/.test(path)
+  );
+}
+
 /** What is wrong with each model that the form can tell, by position. */
 export function modelProblems(
   models: readonly JsonObject[],
@@ -483,8 +504,28 @@ export function modelProblems(
       }
     } else {
       routes.forEach((route, number) => {
-        if (!stringAt(route, 'kind') && !stringAt(model, 'provider')) {
-          add(index, `Route ${number + 1} needs an adapter kind (or the model a provider).`);
+        const kind = stringAt(route, 'kind') || stringAt(model, 'provider');
+        const label = `Route ${number + 1}`;
+        if (!kind) {
+          add(index, `${label} needs an adapter kind (or the model a provider).`);
+        }
+        if (route.admission !== 'nimbus') {
+          if (route.admission_lease_socket != null) {
+            add(index, `${label} requires Nimbus admission to use a lease socket.`);
+          }
+          return;
+        }
+        if (!validLeaseSocket(stringAt(route, 'admission_lease_socket'))) {
+          add(index, `${label} needs an absolute Unix socket path in Lease socket.`);
+        }
+        if (route.deployment_type !== 'self_hosted') {
+          add(index, `${label} with Nimbus admission must use self_hosted deployment.`);
+        }
+        if (kind && kind !== 'sglang' && kind !== 'openai_compat') {
+          add(index, `${label} with Nimbus admission must use sglang or openai_compat.`);
+        }
+        if ((model.type || model.model_type || 'chat') !== 'chat') {
+          add(index, `${label} with Nimbus admission requires a chat model.`);
         }
       });
     }
@@ -546,12 +587,6 @@ export function modelProblems(
         const remoteRouter = nimbusRemoteRouter(model);
         routes.forEach((route, number) => {
           const admission = stringAt(route, 'admission') === 'nimbus';
-          if (admission && stringAt(route, 'deployment_type') === 'provider_api') {
-            add(
-              index,
-              `Route ${number + 1} with Nimbus admission must use self_hosted deployment.`,
-            );
-          }
           const providerType = stringAt(route, 'provider_type').trim().toLowerCase();
           if (providerType === 'quota' || providerType === 'concurrency') {
             if (admission) {

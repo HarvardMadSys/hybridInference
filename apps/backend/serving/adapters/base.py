@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -45,6 +45,24 @@ def validate_admission(value: object) -> Admission | None:
     if value != "nimbus":
         raise ValueError('admission must be "nimbus" when given')
     return "nimbus"
+
+
+def validate_admission_lease_socket(value: object, admission: object) -> None:
+    """Require a usable Unix path exactly when the route needs a Nimbus lease."""
+    if admission is None:
+        if value is not None:
+            raise ValueError('admission_lease_socket requires admission: "nimbus"')
+        return
+    if (
+        not isinstance(value, str)
+        or not value.startswith("/")
+        or value.rsplit("/", 1)[-1] in {"", ".", ".."}
+        or "://" in value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(
+            'admission: "nimbus" requires an absolute Unix socket path in admission_lease_socket'
+        )
 
 
 @dataclass
@@ -212,21 +230,11 @@ class ModelConfig:
     # (higher integer first): vLLM's priority policy reads the opposite way, and
     # a remote provider has no reason to accept the field at all.
     priority_scheduling: bool = False
-    # Which admission process answers at this endpoint in the engine's place,
-    # or None when the endpoint is the engine itself. ``"nimbus"``: a Nimbus
-    # router in admission-only mode beside the engine, which holds the engine's
-    # queue itself and may decline a request back to this gateway with a 409
-    # whose body has a ``nimbus`` object. The OpenAI-compatible adapter raises
-    # that answer as ``EngineDeclined`` rather than as an upstream error; from
-    # a route that declares nothing, the same answer stays an ordinary 409.
-    # Route-level only: it states what one address serves.
+    # Nimbus routes point at SGLang and acquire a lease over this socket
+    # before each generation. Neither field is inherited by cloud routes.
     admission: Admission | None = None
-    # Whether that admission process passes a JSON ``response_format`` on to its
-    # engine, so the Nimbus router may send it a request that asks for one.
-    # Nimbus does where its engine holds the reply to the format (SGLang with a
-    # grammar backend) and reports it as ``json_formats`` in ``/router/state``;
-    # an older process refuses one with a 400. Off unless declared: route-level
-    # only, beside ``admission``, since it states what one process does.
+    admission_lease_socket: str | None = None
+    # Whether this engine can enforce a JSON response_format on a leased chat.
     admission_json_formats: bool = False
     # Whether a ``*_tokens_details`` key that arrives null from this endpoint
     # means "measured, nothing cached" (0) rather than "this server does not
@@ -301,6 +309,11 @@ class ModelConfig:
         """
         self.deployment_type = validate_deployment_type(self.deployment_type)
         self.admission = validate_admission(self.admission)
+        validate_admission_lease_socket(self.admission_lease_socket, self.admission)
+        if self.admission == "nimbus" and (
+            self.deployment_type != "self_hosted" or self.model_type != "chat"
+        ):
+            raise ValueError("Nimbus admission requires a self_hosted chat route")
         if self.pricing_currency not in ("USD", "CNY"):
             raise ValueError("pricing_currency must be USD or CNY")
         for _name in ("extra_body", "extra_headers", "extra_query", "route_metadata"):
@@ -329,6 +342,38 @@ class ModelConfig:
             self.pricing_source = dict(source)
 
 
+#: vLLM's request field naming the token ids whose logprobs to return at every
+#: output position (``serving.schemas.ChatCompletionRequest.logprob_token_ids``).
+LOGPROB_TOKEN_IDS = "logprob_token_ids"
+
+
+def takes_logprob_token_ids(adapter: Any) -> bool:
+    """Whether a route sends a request's ``logprob_token_ids`` to its upstream.
+
+    It does when its adapter forwards the field
+    (:attr:`BaseAdapter.forwards_logprob_token_ids`) and its ``supported_params``
+    name it. Any other route drops the field, and the client gets logprobs back
+    without the ids' own, with nothing to tell it so.
+    """
+    config = getattr(adapter, "config", None)
+    # Read as the literal True: a test double answers any attribute with a truthy Mock.
+    return getattr(adapter, "forwards_logprob_token_ids", False) is True and (
+        LOGPROB_TOKEN_IDS in (getattr(config, "supported_params", None) or ())
+    )
+
+
+def logprob_token_ids_refusal(model_id: str, adapters: Iterable[Any]) -> str | None:
+    """The 400 message for ``logprob_token_ids`` one of ``adapters`` would drop, or None.
+
+    ``adapters`` are the routes that may serve the request. Its router picks
+    among them, and fails over from one to another, without reading the
+    request's fields, so every one of them has to take the field.
+    """
+    if all(takes_logprob_token_ids(adapter) for adapter in adapters):
+        return None
+    return f"Model '{model_id}' does not support {LOGPROB_TOKEN_IDS}"
+
+
 class BaseAdapter(ABC):
     """Abstract base class for LLM provider adapters."""
 
@@ -342,6 +387,11 @@ class BaseAdapter(ABC):
     # (``serving.model_effort_capabilities``); for any other the configuration
     # does not say what reaches the provider.
     forwards_reasoning_effort: bool = False
+    # Whether this adapter puts a request's ``logprob_token_ids`` on the wire
+    # itself (for a route whose ``supported_params`` name it). A request that
+    # carries the field is refused unless every route that may serve it does
+    # (:func:`logprob_token_ids_refusal`).
+    forwards_logprob_token_ids: bool = False
     # Set by the factory; provider labels identify key pools and may differ.
     registered_kind: str | None = None
 

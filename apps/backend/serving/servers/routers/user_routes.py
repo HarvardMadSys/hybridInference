@@ -39,7 +39,6 @@ from serving.exceptions import (
     user_safe_error_for_log,
 )
 from serving.model_access import route_canonical_model_id
-from serving.quota import DEFAULT_DAILY_QUOTA_USD
 from serving.schemas import ModelList
 from serving.schemas_auth import (
     ActiveHoursResponse,
@@ -84,7 +83,6 @@ from serving.servers.concurrency import get_user_concurrency_for_role
 from serving.servers.deps import (
     get_current_user,
     get_db_pool,
-    get_db_pools,
     get_embedding_adapters,
     get_log_store,
     get_model_visibility_resolver,
@@ -1080,7 +1078,6 @@ async def delete_api_key(
     request: Request,
     key_prefix: str,
     current_user=Depends(get_current_user),
-    db=Depends(get_db_pools),
     op_store=Depends(get_operational_store),
 ) -> APIKeyDeleteResponse:
     """Revoke an active key or remove a revoked key owned by the current user.
@@ -1089,123 +1086,41 @@ async def delete_api_key(
     the next key -- the account has no unrevoked key -- and that quota is
     tighter than a new key's.
     """
-    if not db or not db.pool:
+    if not op_store:
         raise HTTPException(status_code=500, detail="Database not available")
 
-    existing = None
-    response: APIKeyDeleteResponse | None = None
-    audit_action: str | None = None
-    audit_details: dict[str, Any] | None = None
-    # Whose cached auth the change evicts: the key's owner, which is the
-    # account it was found under.
-    key_owner: str = current_user["user_id"]
-
-    async with db.pool.acquire() as conn:
-        revoked = await conn.fetchrow(
-            """
-            UPDATE api_keys
-            SET status = 'revoked'
-            WHERE account_id = $1 AND key_prefix = $2 AND status = 'active'
-            RETURNING key_prefix, status, user_id
-            """,
-            current_user["user_id"],
-            key_prefix,
-        )
-        if revoked:
-            key_owner = revoked.get("user_id") or key_owner
-            logger.info(
-                "API key revoked for user: %s key_prefix=%s",
-                current_user["user_id"],
-                key_prefix,
-            )
-            response = APIKeyDeleteResponse(
-                key_prefix=revoked["key_prefix"],
-                status=revoked["status"],
-                message="API key revoked.",
-            )
-            audit_action = "revoke_key"
-            audit_details = {"actor": "user", "key_prefix": revoked["key_prefix"]}
-        else:
-            existing = await conn.fetchrow(
-                """
-                SELECT status
-                FROM api_keys
-                WHERE account_id = $1 AND key_prefix = $2
-                """,
-                current_user["user_id"],
-                key_prefix,
-            )
-            if existing and existing["status"] == "revoked":
-                # With no unrevoked key, the revoked keys are where the account's
-                # quota is kept: the next key takes it from them (the store's
-                # ``create_key``). One that holds a tighter limit than a new key
-                # would start with stays until the account has a live key again,
-                # or removing it would reset a limit an admin set.
-                deleted = await conn.fetchrow(
-                    """
-                    DELETE FROM api_keys AS k
-                    WHERE k.account_id = $1 AND k.key_prefix = $2 AND k.status = 'revoked'
-                      AND (
-                        EXISTS (
-                          SELECT 1 FROM api_keys AS live
-                          WHERE live.user_id = k.user_id AND live.status <> 'revoked'
-                        )
-                        OR (
-                          k.quota_monthly_cost_usd IS NULL
-                          AND COALESCE(k.quota_daily_cost_usd, $4::numeric) >= $3::numeric
-                        )
-                      )
-                    RETURNING k.key_prefix, k.user_id
-                    """,
-                    current_user["user_id"],
-                    key_prefix,
-                    await _new_key_daily_quota(current_user),
-                    Decimal(str(DEFAULT_DAILY_QUOTA_USD)),
-                )
-                if deleted is None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            "This revoked key holds your account's limits while you have no "
-                            "other key. Create a new key first; this one can be removed then."
-                        ),
-                    )
-                key_owner = deleted.get("user_id") or key_owner
-                logger.info(
-                    "Revoked API key removed for user: %s key_prefix=%s",
-                    current_user["user_id"],
-                    key_prefix,
-                )
-                response = APIKeyDeleteResponse(
-                    key_prefix=deleted["key_prefix"],
-                    status="deleted",
-                    message="Revoked API key removed.",
-                )
-                audit_action = "delete_key"
-                audit_details = {"actor": "user", "key_prefix": deleted["key_prefix"]}
-
-    if response and audit_action:
-        await log_admin_action(
-            db,
-            action=audit_action,
-            details=audit_details,
-            actor=user_audit_actor(request, current_user),
-            target=AuditTarget.user(current_user["user_id"]),
-        )
-        # Both branches write api_keys directly, bypassing
-        # CachedOperationalStore, so the auth cache is evicted here rather than
-        # by the store. Revoking, so the key cannot be used afterwards; and
-        # deleting, because the audit lookup caches revoked rows the auth
-        # lookups never did (see ``get_key_owner_for_audit``) and would go on
-        # naming the former owner of a key that no longer exists. Only the
-        # owner's entries: every one of them is tagged with the owner.
-        if op_store:
-            await op_store.invalidate_user_auth_caches(key_owner)
-        return response
-
-    if not existing:
+    account_id = current_user["user_id"]
+    result = await op_store.delete_account_key(
+        account_id, key_prefix, new_key_daily_quota_usd=await _new_key_daily_quota(current_user)
+    )
+    if result.status == "not_found":
         raise HTTPException(status_code=404, detail="API key not found")
-    raise HTTPException(status_code=409, detail="Only active or revoked API keys can be deleted")
+    if result.status == "holds_account_limits":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This revoked key holds your account's limits while you have no "
+                "other key. Create a new key first; this one can be removed then."
+            ),
+        )
+    if result.status == "invalid_status":
+        raise HTTPException(
+            status_code=409, detail="Only active or revoked API keys can be deleted"
+        )
+
+    if result.status == "revoked":
+        action, message = "revoke_key", "API key revoked."
+    else:
+        action, message = "delete_key", "Revoked API key removed."
+    logger.info("API key %s for user: %s key_prefix=%s", result.status, account_id, key_prefix)
+    await log_admin_action(
+        op_store,
+        action=action,
+        details={"actor": "user", "key_prefix": key_prefix},
+        actor=user_audit_actor(request, current_user),
+        target=AuditTarget.user(account_id),
+    )
+    return APIKeyDeleteResponse(key_prefix=key_prefix, status=result.status, message=message)
 
 
 async def _rotate_api_key(

@@ -186,6 +186,27 @@ def test_normalize_messages_orphan_tool_calls_without_content_drops_message(cont
     ]
 
 
+@pytest.mark.parametrize("content", [None, ""])
+def test_normalize_messages_orphan_tool_calls_keep_a_turn_with_reasoning(content) -> None:
+    """Thinking from an earlier turn (#2137) stays when its unanswered calls go."""
+    messages = [
+        {"role": "user", "content": "hi"},
+        {
+            "role": "assistant",
+            "content": content,
+            "reasoning_content": "I should look first.",
+            "tool_calls": [_tool_call("a")],
+        },
+        {"role": "user", "content": "never mind"},
+    ]
+    result = normalize_messages_for_profile(ProviderProfile.MINIMAX, messages)
+    assert result == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "reasoning_content": "I should look first."},
+        {"role": "user", "content": "never mind"},
+    ]
+
+
 def test_normalize_messages_orphan_tool_after_user_becomes_user() -> None:
     """A tool result whose governing message is a user turn is downgraded."""
     messages = [

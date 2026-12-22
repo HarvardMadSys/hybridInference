@@ -184,6 +184,11 @@ class AppConfigStore:
             revisions.check_expected(expected, version)
             yield AppConfigStore(conn, locked_version=version)
 
+    async def fetch_setting(self, key: str) -> str | None:
+        """Read a site setting on the connection that holds the configuration lock."""
+        async with self._connection() as conn:
+            return await conn.fetchval("SELECT value FROM site_settings WHERE key = $1", key)
+
     async def current_version(self) -> revisions.SourceVersion | None:
         """Return the source version as this connection sees it now.
 

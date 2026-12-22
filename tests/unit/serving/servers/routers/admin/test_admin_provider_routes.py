@@ -30,6 +30,7 @@ from serving.config.routewise_model_settings import model_routewise_setting_keys
 from serving.config.settings import get_settings
 from serving.exceptions import TwoFactorRequiredError
 from serving.model_effort_capabilities import model_effort_domain
+from serving.nimbus_manager.contract import lease_path
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.reserved_models import ENV_RESERVED_MODELS
 from serving.servers.deps import AppServices, verify_admin_access
@@ -182,6 +183,7 @@ def _register_nimbus_model(client, route_table, **router_params):
         for name in ("engine", "cloud")
     ]
     engine.config.admission = "nimbus"
+    engine.config.admission_lease_socket = "/run/nimbus/leases.sock"
     engine.config.deployment_type = "self_hosted"
     route_table.register_route(model_id, [(engine, 1.0), (cloud, 1.0)])
     registry = ModelRouterRegistry(
@@ -399,8 +401,7 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
     client, op_store, route_table, _, _ = admin_client
     services = client.app.state.services
     model_id = _register_nimbus_model(client, route_table, routewise={})
-    # The engine's route, the template an added route is cloned from, says its
-    # process passes JSON formats on; an added cloud route has no process.
+    # A cloud route cloned from this engine cannot inherit its lease or JSON declaration.
     engine = route_table.routes[model_id].adapters[0][0]
     engine.config.admission_json_formats = True
     owner = services.model_router_registry.get_router(model_id)
@@ -434,6 +435,7 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
             if adapter.config.endpoint_id == row["endpoint_id"]
         )
         assert added_config.admission_json_formats is False
+        assert added_config.admission_lease_socket is None
         assert row["route_type"] == route_type
         assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
         if route_type == "quota":
@@ -445,6 +447,126 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
             assert row["concurrency_limit"] == 10
     finally:
         await owner.stop()
+
+
+async def test_lease_socket_survives_reload_but_cannot_move_to_another_engine(
+    admin_client, monkeypatch
+):
+    client, op_store, table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, table)
+    original = table.routes[model_id].adapters[0][0]
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    target = {
+        "provider": "chutes",
+        "provider_model_id": "demo",
+        "base_url": "https://engine.example/v1",
+        "deployment_type": "self_hosted",
+    }
+    op_store.list_all_provider_route_configs.return_value = [
+        {"model_id": model_id, "route_id": "engine", **target}
+    ]
+    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    restored = table.routes[model_id].adapters[0][0]
+    assert restored is not original
+    url = f"/admin/routing/provider-routes/{model_id}"
+    local, remote = (await client.get(url, headers=AUTH)).json()["routes"]
+    assert local["admission_lease_socket"] == original.config.admission_lease_socket
+    assert remote["admission_lease_socket"] is None
+
+    response = await client.put(
+        f"{url}/engine", json={**target, "provider_model_id": "other"}, headers=AUTH
+    )
+    assert response.status_code == 422
+    assert "Nimbus lease" in response.json()["detail"]
+    # An added fallback must not hit this engine through a different path.
+    response = await client.post(
+        f"/admin/routing/provider-route-candidates/{model_id}",
+        json={
+            "route_type": "on_demand",
+            "capabilities": RUNTIME_CAPABILITIES,
+            "upstream_provider": "chutes",
+            "base_url": "https://engine.example/v2",
+            "provider_model_id": "demo",
+            "deployment_type": "provider_api",
+        },
+        headers=AUTH,
+    )
+    assert response.status_code == 422, response.text
+    assert "Nimbus lease" in response.json()["detail"]
+    verify.assert_not_awaited()
+    op_store.upsert_provider_route_config.assert_not_awaited()
+
+
+@pytest.mark.parametrize("scenario", ["managed", "external", "commit_failed", "same_target"])
+async def test_provider_override_respects_latest_managed_binding(
+    admin_client, monkeypatch, scenario
+):
+    from serving.config.app_config_store import ConfigRow
+
+    client, op_store, table, _, verify = admin_client
+    model_id = _register_nimbus_model(client, table)
+    adapter = table.routes[model_id].adapters[0][0]
+    if scenario != "external":
+        adapter.config.admission_lease_socket = lease_path("gpu")
+    monkeypatch.setenv("CHUTES_API_KEY", "example-key")
+    doc = {"instances": {"gpu": {"engine_url": "https://engine.example"}}}
+    monkeypatch.setattr(provider_routes, "load_nimbus_document", AsyncMock(return_value=doc))
+    monkeypatch.setattr(provider_routes, "_keys_go_to", AsyncMock(return_value=True))
+    bound = {
+        "kind": "sglang",
+        "route_metadata": {"route_id": "engine"},
+        "deployment_type": "self_hosted",
+        "admission": "nimbus",
+        "base_url": "https://engine.example/v1",
+        "admission_lease_socket": lease_path("gpu"),
+    }
+    if scenario in ("managed", "external"):
+        bound.update(
+            base_url="https://other.example/v1", admission_lease_socket=lease_path("other")
+        )
+    catalog = {"models": [{"id": model_id, "route": [bound]}]}
+    tx = MagicMock()
+    tx.transaction.return_value.__aenter__.return_value = tx
+    tx.fetch_setting = AsyncMock(return_value=None)
+    tx.fetch_all = AsyncMock(
+        return_value={"MODEL_CATALOG": ConfigRow("MODEL_CATALOG", json.dumps(catalog))}
+    )
+    op_store.on_connection = MagicMock(return_value=op_store)
+    monkeypatch.setattr(provider_routes.app_config, "attached_store", lambda: tx)
+    url = f"/admin/routing/provider-routes/{model_id}"
+    local, remote = (await client.get(url, headers=AUTH)).json()["routes"]
+    assert local["nimbus_instance_id"] == ("gpu" if scenario != "external" else None)
+    assert remote["nimbus_instance_id"] is None
+
+    async def update():
+        return await client.put(
+            f"{url}/engine",
+            json={
+                "provider": "chutes",
+                "provider_model_id": "demo",
+                "base_url": "https://engine.example/v1",
+                "deployment_type": "self_hosted",
+            },
+            headers=AUTH,
+        )
+
+    if scenario == "commit_failed":
+        tx.transaction.return_value.__aexit__.side_effect = RuntimeError("commit failed")
+        with pytest.raises(RuntimeError, match="commit failed"):
+            await update()
+        assert table.routes[model_id].adapters[0][0] is adapter
+        op_store.upsert_provider_route_config.assert_awaited_once()
+        return
+    response = await update()
+    verify.assert_awaited_once()
+    if scenario == "same_target":
+        assert response.status_code == 200, response.text
+        op_store.upsert_provider_route_config.assert_awaited_once()
+    else:
+        assert response.status_code == 409, response.text
+        assert "Managed Nimbus" in response.json()["detail"]
+        op_store.upsert_provider_route_config.assert_not_awaited()
+        assert table.routes[model_id].adapters[0][0] is adapter
 
 
 @pytest.mark.asyncio
@@ -469,7 +591,7 @@ async def test_nimbus_refuses_to_add_a_bare_engine(admin_client, monkeypatch):
     ("route_id", "deployment_type", "expected_detail"),
     [
         ("engine", "auto", None),
-        ("engine", "provider_api", "Nimbus admission"),
+        ("engine", "provider_api", "Nimbus lease"),
         ("cloud", "self_hosted", "Nimbus admission"),
     ],
 )

@@ -277,6 +277,18 @@ msgstr ""
 "`RouteWiseCloudBackend`，并管理一个仅服务于该模型云端路由的 `RouteWiseRouter`，负责 `quota` 和 "
 "`concurrency` 资源记账、对冲请求、延迟探测和模型级 RouteWise 设置。"
 
+#: ../developer/routing-internals.md:57
+msgid "Live Nimbus routes"
+msgstr "实时配置 Nimbus 路由"
+
+#: ../developer/routing-internals.md:59
+msgid "A model edited in **Routing → Routes** keeps its cloud policy in `model_router_strategy:<id>` as `fixed` or `routewise`. The gateway stores local routes and cloud timing settings separately in `nimbus_model_routes`, and process settings in `nimbus_managed_instances`. A binding change updates the settings and the affected model's routing revision in one transaction."
+msgstr "在 **Routing → Routes** 中编辑的模型将云端路由策略存入 `model_router_strategy:<id>`，取值为 `fixed` 或 `routewise`。网关将本地路由和云端延迟参数单独存入 `nimbus_model_routes`，进程配置存入 `nimbus_managed_instances`。绑定发生变化时，相关设置和受影响模型的路由修订号在同一个事务内更新。"
+
+#: ../developer/routing-internals.md:65
+msgid "Only workers that understand the local routes attach a `NimbusLeaseGate`. Older workers read the cloud policy and cloud candidates during a rollout. Keep local destinations out of `provider_route_candidates`. An older worker can ignore unfamiliar capability fields and send requests directly to a candidate without asking Nimbus."
+msgstr "只有能识别本地路由的工作进程才会挂载 `NimbusLeaseGate`。滚动升级期间，旧工作进程读取云端路由策略和云端候选路由。不要将本地引擎地址写入 `provider_route_candidates`。旧工作进程可能忽略不认识的能力字段，绕过 Nimbus 准入直接将请求发往候选地址。"
+
 #: ../developer/routing-internals.md:52
 msgid "Leaves, pools, and dispatch instructions"
 msgstr "叶子、池与分派指令"

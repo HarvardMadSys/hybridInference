@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import json
+import time
 from typing import Any
 
 import pytest
@@ -152,13 +153,14 @@ def test_the_output_text_skips_what_is_not_a_block():
 
 
 def test_crlf_and_lf_separated_events_are_both_split():
-    events, leftover = amod._parse_sse_chunk(
-        b"",
-        b'event: message_start\r\ndata: {"a": 1}\r\n\r\n'
+    parser = amod._MessagesSSEParser()
+    events = parser.feed(
+        b'event: message_start \r\ndata: {"a": 1} \r\n\r\n'
+        b": keepalive\n\n"  # comment frame carries no data
         b"\n\n"  # an empty block between events
         b'event: ping\ndata: {"b": 2}\n\n'
         b"event: content_block_delta\ndata: one\ndata: two\n\n"
-        b"event: partial\ndata: {",
+        b"event: partial\ndata: {"
     )
 
     assert events == [
@@ -166,24 +168,124 @@ def test_crlf_and_lf_separated_events_are_both_split():
         ("ping", '{"b": 2}'),
         ("content_block_delta", "one\ntwo"),
     ]
-    assert leftover == b"event: partial\ndata: {"
+    assert parser.flush() == [("partial", "{")]
 
 
 @pytest.mark.parametrize("separator", [chr(0x2028), chr(0x2029), chr(0x85)])
 def test_unicode_line_separators_inside_data_do_not_split_the_line(separator):
     # Only CR, LF and CRLF end an SSE line; JSON carries these raw inside strings.
     data = json.dumps({"delta": {"text": f"a{separator}b"}}, ensure_ascii=False)
+    raw = f"event: content_block_delta\ndata: {data}\n\n".encode()
+    # Split right inside the multibyte UTF-8 separator to verify incremental decoding.
+    sep_offset = raw.index(separator.encode()) + 1
 
-    events, _ = amod._parse_sse_chunk(b"", f"event: content_block_delta\ndata: {data}\n\n".encode())
+    parser = amod._MessagesSSEParser()
+    assert parser.feed(raw[:sep_offset]) == []
+    events = parser.feed(raw[sep_offset:])
 
     assert events == [("content_block_delta", data)]
 
 
 def test_a_stream_that_never_separates_its_events_is_not_buffered_forever():
-    events, leftover = amod._parse_sse_chunk(b"", b"data: " + b"x" * (amod._SSE_LEFTOVER_CAP + 1))
+    parser = amod._MessagesSSEParser(max_frame_chars=128)
 
-    assert events == []
-    assert leftover == b""
+    # Completed events earlier in the same read survive the trailing overflow.
+    assert parser.feed(
+        b'event: message_start\ndata: {"a": 1}\n\n' + b"event: big\ndata: " + b"x" * 200
+    ) == [("message_start", '{"a": 1}')]
+    # Mid-frame decoy data lines before the next blank line are discarded.
+    assert parser.feed(b'more\ndata: {"decoy": true}\n') == []
+    assert parser.flush() == []
+
+    # After resynchronizing on a blank line (even split across reads), parsing resumes.
+    parser2 = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser2.feed(b"data: " + b"x" * 200 + b"\r\n\r") == []
+    assert parser2.feed(b'\nevent: message_delta\ndata: {"usage":{"output_tokens":3}}\n\n') == [
+        ("message_delta", '{"usage":{"output_tokens":3}}')
+    ]
+
+
+def test_oversized_recovery_does_not_treat_single_crlf_as_blank_line():
+    """Single CRLF line endings inside an oversized frame must not end discard mode early."""
+    parser = amod._MessagesSSEParser(max_frame_chars=128)
+
+    assert parser.feed(b"event: big\r\ndata: " + b"x" * 200 + b"\r\n") == []
+    # Single CRLF (inline and split across reads) stays inside the discarded frame.
+    assert parser.feed(b'event: fake\r\ndata: {"decoy": 1}\r') == []
+    assert parser.feed(b'\nevent: fake2\r\ndata: {"decoy": 2}\r\n') == []
+    # Only a real blank line (\r\n\r\n) ends the discarded frame and resumes parsing.
+    assert parser.feed(
+        b'\r\nevent: message_delta\r\ndata: {"usage":{"output_tokens":7}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":7}}')]
+
+    # Single-chunk CRLF continuation followed by CRLF blank line discards the decoy too.
+    parser_inline = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_inline.feed(b"data: " + b"x" * 200) == []
+    assert parser_inline.feed(
+        b'\r\nevent: fake\r\ndata: {"decoy": 3}\r\n\r\n'
+        b'event: message_delta\r\ndata: {"usage":{"output_tokens":9}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":9}}')]
+
+    # Bare CR blank line (\r\r) still resynchronizes.
+    parser_cr = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_cr.feed(b"data: " + b"x" * 200 + b"\r") == []
+    assert parser_cr.feed(b'\revent: ping\ndata: {"ok":true}\n\n') == [("ping", '{"ok":true}')]
+
+
+def test_finalize_block_handles_deeply_nested_tool_json_without_recursion_error():
+    """Deeply nested tool arguments retained past 64 KiB must not crash block finalization."""
+    raw = ("[" * 15000) + ("]" * 15000)
+    block: dict[str, Any] = {
+        "type": "tool_use",
+        "id": "t1",
+        "name": "fn",
+        "input": {},
+        "_partial_json": raw,
+    }
+
+    amod._finalize_block(block)
+
+    assert block["input"] == raw
+    assert "_partial_json" not in block
+
+
+def test_large_event_past_64kb_split_across_reads_is_preserved():
+    """Frames larger than the old 64 KiB cap (e.g. large tool call args) must survive."""
+    large_json = json.dumps({"payload": "x" * (200 * 1024)})
+    payload = json.dumps(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": large_json},
+        }
+    )
+    raw = f"event: content_block_delta\ndata: {payload}\n\n".encode()
+
+    parser = amod._MessagesSSEParser()
+    events: list[tuple[str, str]] = []
+    for offset in range(0, len(raw), 4096):
+        events.extend(parser.feed(raw[offset : offset + 4096]))
+
+    assert events == [("content_block_delta", payload)]
+
+
+def test_batched_lf_events_parse_in_linear_time():
+    """Batched LF-only chunks must not rescan the remaining buffer for CRLF per event."""
+    count = 8192
+    one_event = (
+        b"event: content_block_delta\n"
+        b'data: {"type":"content_block_delta","index":0,'
+        b'"delta":{"type":"text_delta","text":"a"}}\n\n'
+    )
+    batch = one_event * count
+
+    parser = amod._MessagesSSEParser()
+    start = time.perf_counter()
+    events = parser.feed(batch)
+    elapsed = time.perf_counter() - start
+
+    assert len(events) == count
+    assert elapsed < 1.0, f"parsing {count} batched LF events took {elapsed:.3f}s"
 
 
 # --- malformed requests ---------------------------------------------------------------

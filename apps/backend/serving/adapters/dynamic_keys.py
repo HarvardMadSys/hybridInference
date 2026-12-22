@@ -944,6 +944,14 @@ async def _list_route_bound_db_key_ids(operational_store: OperationalStore) -> s
             key_id = row.get("api_key_id")
             if _is_db_provider_key_id(key_id):
                 key_ids.add(key_id)
+    # Local engines do not have candidate rows. A key pinned to one
+    # must not be injected into unrelated adapters on the next refresh.
+    from serving.config import nimbus_routes
+
+    if hasattr(operational_store, "get_setting"):
+        row = await operational_store.get_setting(nimbus_routes.SETTING_KEY)
+        if row is not None and isinstance(row["value"], str):
+            key_ids.update(nimbus_routes.pinned_keys(nimbus_routes.decode(row["value"])))
     return key_ids
 
 

@@ -10,8 +10,157 @@ def _switch_strategy(reg, model_id: str, strategy: str) -> None:
     reg.commit_router_strategy_change(reg.prepare_router_strategy_change(model_id, strategy))
 
 
+@pytest.fixture
+def staged_nimbus_table():
+    """Stage the local and cloud routes before publishing the model."""
+    from routing.routers import FixedRouter
+    from serving.adapters import ModelConfig, OpenAICompatAdapter
+
+    fixed = FixedRouter()
+    local = OpenAICompatAdapter(
+        ModelConfig(
+            id="m",
+            name="m",
+            provider="engine",
+            endpoint_id="local",
+            base_url="http://localhost:18000/v1",
+            admission="nimbus",
+            deployment_type="self_hosted",
+            admission_lease_socket="/run/nimbus/test.sock",
+        )
+    )
+    cloud = OpenAICompatAdapter(
+        ModelConfig(
+            id="m",
+            name="m",
+            provider="cloud",
+            endpoint_id="remote",
+            base_url="https://cloud.example/v1",
+        )
+    )
+    fixed.register_route("m", [(local, 1.0), (cloud, 1.0)], aliases=["alias"], published=False)
+    return fixed
+
+
 @pytest.mark.unit
 class TestModelRouterRegistry:
+    def test_runtime_nimbus_params_are_staged_validated_and_cleared(self, staged_nimbus_table):
+        from routing.model_router_registry import ModelRouterRegistry
+
+        reg = ModelRouterRegistry({}, shared_fixed_router=staged_nimbus_table)
+        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
+        reg.validate_router_strategy("alias", "nimbus", nimbus_params=params)
+        assert reg.registered_models() == {}
+
+        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=params)
+        assert change.router.model_id == "m"
+        assert not change.router.route_problems()
+        assert reg.get_router("m") is staged_nimbus_table
+        assert reg.get_nimbus_params("alias") is None
+
+        def fail_swap():
+            raise RuntimeError("route-table swap failed")
+
+        with pytest.raises(RuntimeError, match="route-table swap failed"):
+            reg.commit_router_strategy_change(change, before_publish=fail_swap)
+        assert reg.get_router("alias") is staged_nimbus_table
+        assert reg.get_nimbus_params("m") is None
+        active = reg.commit_router_strategy_change(change)
+        normalized = {**params, "routewise": None, "cloud_max_input_tokens": None}
+        assert reg.get_nimbus_params("m") == normalized
+        assert reg.get_router("alias") is active
+        reg.validate_router_strategy("m", "nimbus")
+        same = reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=normalized)
+        assert same.router is active
+        assert reg.prepare_router_strategy_change("alias", "nimbus").router is active
+
+        with pytest.raises(ValueError, match="cloud_ttft"):
+            reg.validate_router_strategy("alias", "nimbus", nimbus_params={})
+        with pytest.raises(ValueError, match="cloud_max_input_tokens"):
+            reg.prepare_router_strategy_change(
+                "m", "nimbus", nimbus_params={**params, "cloud_max_input_tokens": 0}
+            )
+        assert reg.get_router("m") is active
+        _switch_strategy(reg, "alias", "fixed")
+        assert reg.get_nimbus_params("m") is None
+        with pytest.raises(ValueError, match="cloud_ttft"):
+            reg.validate_router_strategy("m", "nimbus")
+
+    def test_same_strategy_nimbus_changes_are_fenced_and_reversible(self, staged_nimbus_table):
+        from routing.model_router_registry import (
+            ModelRouterRegistry,
+            StaleRouterStrategyChangeError,
+        )
+
+        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
+        reg = ModelRouterRegistry(
+            {"m": {"router": "nimbus", "router_params": params}},
+            shared_fixed_router=staged_nimbus_table,
+        )
+        original = reg.get_router("m")
+        defaults = reg.get_nimbus_params("m")
+        updated = {**params, "routewise": {"budget_alpha": 0.4}, "cloud_max_input_tokens": 4096}
+        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=updated)
+        assert change.router is not original
+        assert change.router.cloud_routewise_router is not None
+        assert reg.get_nimbus_params("m") == defaults
+        assert not reg.nimbus_uses_routewise("m")
+        active = reg.commit_router_strategy_change(change)
+        assert reg.runtime_override_for_router(active).strategy == "nimbus"
+        assert reg.get_catalog_nimbus_params("alias") == defaults
+        assert reg.nimbus_uses_routewise("alias")
+        assert reg.get_configured_routewise_params("m") == updated["routewise"]
+        stale = reg.prepare_router_strategy_change("m", None)
+        assert stale.router.params.model_dump() == defaults
+
+        changed_cap = reg.get_nimbus_params("alias")
+        changed_cap["cloud_max_input_tokens"] = 8192
+        assert reg.get_nimbus_params("m") == updated
+        change = reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=changed_cap)
+        assert change.router is not active
+        reg.commit_router_strategy_change(change)
+        with pytest.raises(StaleRouterStrategyChangeError):
+            reg.commit_router_strategy_change(stale)
+        reg._invalidate_router_cache("m")
+        assert reg.get_router("alias").params.cloud_max_input_tokens == 8192
+
+        restored = reg.commit_router_strategy_change(reg.prepare_router_strategy_change("m", None))
+        assert restored.params.model_dump() == defaults
+        assert reg.runtime_override_for_router(restored) is None
+        assert reg.get_configured_routewise_params("m") == {}
+        reg.commit_router_strategy_change(
+            reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=updated)
+        )
+        reg.clear_router_override("alias")
+        assert reg.get_cached_router("m") is None
+        assert reg.get_nimbus_params("m") == defaults
+        assert not reg.nimbus_uses_routewise("m")
+
+    @pytest.mark.parametrize("strategy", ["nimbus", "routewise"])
+    def test_fixed_cloud_preserves_catalog_routewise_defaults(self, staged_nimbus_table, strategy):
+        from routing.model_router_registry import ModelRouterRegistry
+
+        rw = {"budget_alpha": 0.4}
+        params = {"cloud_ttft": {"fixed_ms": 250, "per_input_token_ms": 0.04}}
+        catalog = {**params, "routewise": rw} if strategy == "nimbus" else rw
+        reg = ModelRouterRegistry(
+            {"m": {"router": strategy, "router_params": catalog}},
+            shared_fixed_router=staged_nimbus_table,
+        )
+        reg.commit_router_strategy_change(
+            reg.prepare_router_strategy_change("m", "nimbus", nimbus_params=params)
+        )
+        assert not reg.nimbus_uses_routewise("m")
+        assert reg.get_configured_routewise_params("alias") == rw
+        assert reg.get_nimbus_params("m")["routewise"] is None
+        assert (reg.get_catalog_nimbus_params("alias") is None) == (strategy == "routewise")
+        restored = {**params, "routewise": reg.get_configured_routewise_params("m")}
+        reg.commit_router_strategy_change(
+            reg.prepare_router_strategy_change("alias", "nimbus", nimbus_params=restored)
+        )
+        assert reg.nimbus_uses_routewise("m")
+        assert reg.get_configured_routewise_params("alias") == rw
+
     def test_public_model_metadata_accessors_do_not_construct_unknown_router(self):
         from routing.model_router_registry import ModelRouterRegistry
         from routing.routers import FixedRouter

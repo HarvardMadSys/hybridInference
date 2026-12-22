@@ -84,7 +84,7 @@ def test_quickstart_routing_example_declares_no_endpoint():
     import yaml
 
     example = REPO_ROOT / "config" / "examples" / "routing.minimal.json"
-    assert example.exists(), "README.md#quickstart seeds ROUTING_POLICY from here"
+    assert example.exists(), "ROUTING.md seeds ROUTING_POLICY from here"
 
     config = yaml.safe_load(example.read_text())
     assert config["local_deployment"] == []
@@ -94,5 +94,5 @@ def test_quickstart_routing_example_declares_no_endpoint():
     assert "routing_strategy" not in config
     assert "routing_parameter" not in config
 
-    readme = (REPO_ROOT / "README.md").read_text()
-    assert 'ROUTING_POLICY="$(cat config/examples/routing.minimal.json)"' in readme
+    routing_guide = (REPO_ROOT / "ROUTING.md").read_text()
+    assert 'ROUTING_POLICY="$(cat config/examples/routing.minimal.json)"' in routing_guide

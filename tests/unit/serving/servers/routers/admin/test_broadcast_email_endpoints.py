@@ -9,71 +9,28 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.audit import AuditTarget
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
-
-
-class _AcquireContext:
-    def __init__(self, connection: AsyncMock) -> None:
-        self._connection = connection
-
-    async def __aenter__(self) -> AsyncMock:
-        return self._connection
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: Any,
-    ) -> None:
-        return None
-
-
-class _TransactionContext:
-    """Mocks `async with conn.transaction(): ...` as a no-op."""
-
-    async def __aenter__(self) -> None:
-        return None
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: Any,
-    ) -> None:
-        return None
+from serving.storage.base import OperationalStore
 
 
 @pytest.fixture
-def mocked_db_pools():
-    logger = MagicMock()
-    connection = AsyncMock()
-    connection.fetch = AsyncMock()
-    connection.fetchrow = AsyncMock()
-    connection.execute = AsyncMock()
-    connection.executemany = AsyncMock()
-    connection.transaction = MagicMock(return_value=_TransactionContext())
-    pool = MagicMock()
-    pool.acquire.side_effect = lambda: _AcquireContext(connection)
-    logger.pool = pool
-    return logger, connection
-
-
-@pytest.fixture
-async def admin_client(monkeypatch, mocked_db_pools):
-    logger, connection = mocked_db_pools
+async def admin_client(monkeypatch, mock_db_pools):
+    connection = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
+    store = MagicMock(spec=OperationalStore)
     app = FastAPI(title="Broadcast Email Test")
 
     services = AppServices(
         router=MagicMock(),
-        db_pools=logger,
+        db_pools=mock_db_pools,
+        operational_store=store,
         routing_manager=None,
     )
     app.state.services = services  # type: ignore[attr-defined]
@@ -82,12 +39,10 @@ async def admin_client(monkeypatch, mocked_db_pools):
     transport = ASGITransport(app=app)
     client = AsyncClient(transport=transport, base_url="http://test")
 
-    mock_log_action = AsyncMock()
-    monkeypatch.setattr("serving.servers.routers.admin.broadcast.log_admin_action", mock_log_action)
     monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
 
     try:
-        yield client, connection, mock_log_action
+        yield client, connection, store.log_admin_action
     finally:
         await client.aclose()
 
@@ -219,7 +174,7 @@ async def test_preview_applies_spend_filter(admin_client):
 @pytest.mark.asyncio
 async def test_create_snapshots_recipients_with_spend_filter(admin_client, monkeypatch):
     """The recipient snapshot query carries the spend gate and its bound param."""
-    client, conn, _log = admin_client
+    client, conn, log_action = admin_client
     conn.fetch.return_value = [{"id": "u1", "email": "a@example.com"}]
 
     monkeypatch.setattr(
@@ -240,6 +195,9 @@ async def test_create_snapshots_recipients_with_spend_filter(admin_client, monke
     )
     assert resp.status_code == 200
     assert resp.json()["recipient_count"] == 1
+    log_action.assert_awaited_once()
+    assert log_action.await_args.kwargs["action"] == "broadcast_email_create"
+    assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", resp.json()["id"])
 
     snapshot_calls = [c for c in conn.fetch.await_args_list if "FROM users" in str(c.args[0])]
     assert snapshot_calls, "expected the recipient snapshot query"
@@ -337,7 +295,9 @@ async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypa
         c for c in conn.execute.await_args_list if "status = 'cancelled'" in str(c.args[0])
     ]
     assert update_calls
-    log_action.assert_awaited()
+    log_action.assert_awaited_once()
+    assert log_action.await_args.kwargs["action"] == "broadcast_email_cancel"
+    assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", "some-id")
 
 
 @pytest.mark.asyncio

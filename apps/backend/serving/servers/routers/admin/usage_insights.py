@@ -49,11 +49,11 @@ from serving.schemas_admin import (
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     get_admin_audit_actor,
-    get_db_pools,
+    get_db_pool,
     get_operational_store,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import require_db_pool
+from serving.servers.routers.admin._common import require_audited_pool
 from serving.utils.logging import get_logger
 from serving.utils.prompt_sampling import (
     as_payload_dict,
@@ -609,7 +609,8 @@ async def _collect_samples(
 async def admin_sample_usage(
     payload: UsageInsightsRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> UsageInsightsSamplesResponse:
     """Return the same random sample Analyze usage would send to the LLM.
 
@@ -617,13 +618,13 @@ async def admin_sample_usage(
     returns immediately. Each sample is the request's user-turn text (plus the
     system-prompt opener and client user-agent), not the full conversation.
     """
-    pool = require_db_pool(db.pool if db else None)
+    pool = require_audited_pool(pool, op_store)
 
     async with pool.acquire() as conn:
         samples, user_id, scope = await _collect_samples(conn, payload)
 
     await log_admin_action(
-        db,
+        op_store,
         action="usage_insights_samples",
         details={"sampled_requests": len(samples), "scope": scope},
         actor=actor,
@@ -641,13 +642,11 @@ async def admin_sample_usage(
 async def admin_analyze_usage(
     payload: UsageInsightsRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
-    db=Depends(get_db_pools),
+    pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
 ) -> UsageInsightsResponse:
     """Sample stored request payloads and summarize how users use the gateway."""
-    pool = require_db_pool(db.pool if db else None)
-    if not op_store:
-        raise HTTPException(500, "Database not configured")
+    pool = require_audited_pool(pool, op_store)
 
     engine = await engines.from_store(op_store)
     if engine.problem:
@@ -673,7 +672,7 @@ async def admin_analyze_usage(
     )
 
     await log_admin_action(
-        db,
+        op_store,
         action="usage_insights_analyze",
         details={"sampled_requests": used, "model": engine.label, "scope": scope},
         actor=actor,

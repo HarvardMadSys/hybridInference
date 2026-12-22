@@ -326,6 +326,14 @@ _REFUSED = {
         {"models": [_model(router="skylark")]},
         "router names no routing strategy",
     ),
+    "non-object router_params without explicit router": (
+        {"models": [_model(router_params=7)]},
+        r"router_params must be an object \(model 'chat'\)",
+    ),
+    "unsupported pricing_currency": (
+        {"models": [_model(pricing_currency="EUR")]},
+        r"pricing_currency must be USD or CNY \(model 'chat', route 1\)",
+    ),
     "invalid router params": (
         {"models": [_model(router="fixed", router_params={"unexpected": 1})]},
         r"router_params is not valid for this router: /unexpected Extra inputs",

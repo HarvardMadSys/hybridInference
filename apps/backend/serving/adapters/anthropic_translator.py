@@ -309,6 +309,7 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
     tool_calls: list[dict[str, Any]] = []
     tool_results: list[dict[str, Any]] = []
     text_only_buffer: list[str] = []
+    reasoning_parts: list[str] = []
 
     for block in content:
         if isinstance(block, str):
@@ -349,7 +350,16 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
         elif btype == "tool_result":
             tool_results.append(_translate_tool_result(block, carry_images=tool_images))
 
-        # Unknown blocks ignored.
+        elif btype == "thinking" and role == "assistant":
+            # An earlier turn's chain of thought, returned by the client. On an
+            # OpenAI-compatible upstream it is the assistant message's
+            # reasoning, as on /v1/chat/completions (#2137); the signature is
+            # Anthropic's alone and goes nowhere.
+            thought = block.get("thinking")
+            if isinstance(thought, str) and thought:
+                reasoning_parts.append(thought)
+
+        # Unknown blocks ignored, redacted_thinking too: it has no text to send.
 
     out: list[dict[str, Any]] = []
 
@@ -361,9 +371,11 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
     # -> tool(...), which strict upstreams reject.
     out.extend(tool_results)
 
-    # Build the primary translated message (text + image parts + tool_calls).
+    # Build the primary translated message (text + image parts + tool_calls +
+    # reasoning). A thinking-only turn (a reply cut off while thinking) is still
+    # an assistant turn, sent with empty content.
     has_image = any(p.get("type") == "image_url" for p in text_parts)
-    if text_parts or tool_calls:
+    if text_parts or tool_calls or reasoning_parts:
         primary: dict[str, Any] = {"role": role}
         if has_image:
             primary["content"] = text_parts
@@ -374,9 +386,11 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
             # only when there were no text blocks at all: an all-empty buffer
             # keeps content="" (a valid message), never None without tool_calls.
             joined = "\n\n".join(t for t in text_only_buffer if t)
-            primary["content"] = joined if text_only_buffer else None
+            primary["content"] = joined if text_only_buffer else (None if tool_calls else "")
         if tool_calls:
             primary["tool_calls"] = tool_calls
+        if reasoning_parts:
+            primary["reasoning_content"] = "\n\n".join(reasoning_parts)
         out.append(primary)
 
     return out
@@ -1558,6 +1572,31 @@ class OpenAIToAnthropicStreamTranslator:
 # ---------------------------------------------------------------------------
 
 
+def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int]) -> None:
+    """Fold usage counters from one parsed Anthropic SSE event object into *usage*."""
+    event_type = obj.get("type", "")
+    if event_type == "message_start":
+        msg = obj.get("message")
+        msg_usage = msg.get("usage") if isinstance(msg, dict) else None
+        if not isinstance(msg_usage, dict):
+            return
+        if "input_tokens" in msg_usage:
+            usage["input_tokens"] = int(msg_usage["input_tokens"])
+        if "cache_creation_input_tokens" in msg_usage:
+            usage["cache_creation_input_tokens"] = int(msg_usage["cache_creation_input_tokens"])
+        if "cache_read_input_tokens" in msg_usage:
+            usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
+    elif event_type == "message_delta":
+        delta_usage = obj.get("usage")
+        if not isinstance(delta_usage, dict):
+            return
+        if "output_tokens" in delta_usage:
+            usage["output_tokens"] = int(delta_usage["output_tokens"])
+        for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if k in delta_usage:
+                usage[k] = int(delta_usage[k])
+
+
 def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
     """Best-effort parse of Anthropic SSE frames to extract usage counters.
 
@@ -1580,24 +1619,8 @@ def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
                 obj = json.loads(payload)
             except json.JSONDecodeError:
                 continue
-            event_type = obj.get("type", "")
-            if event_type == "message_start":
-                msg_usage = (obj.get("message") or {}).get("usage") or {}
-                if "input_tokens" in msg_usage:
-                    usage["input_tokens"] = int(msg_usage["input_tokens"])
-                if "cache_creation_input_tokens" in msg_usage:
-                    usage["cache_creation_input_tokens"] = int(
-                        msg_usage["cache_creation_input_tokens"]
-                    )
-                if "cache_read_input_tokens" in msg_usage:
-                    usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
-            elif event_type == "message_delta":
-                delta_usage = obj.get("usage") or {}
-                if "output_tokens" in delta_usage:
-                    usage["output_tokens"] = int(delta_usage["output_tokens"])
-                for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-                    if k in delta_usage:
-                        usage[k] = int(delta_usage[k])
+            if isinstance(obj, dict):
+                extract_anthropic_usage_from_event(obj, usage)
     except Exception:
         # Best-effort: never disturb the streaming pass-through. Failures
         # here only affect DB-logged usage counts.

@@ -47,7 +47,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import require_db_pool
+from serving.servers.routers.admin._common import DECISIONS_RANGE_SECONDS, require_db_pool
 from serving.servers.routewise_compat import RouteWiseRouter, routewise_router_for
 from serving.utils.logging import get_logger
 
@@ -55,13 +55,6 @@ router = APIRouter(prefix="/admin/routewise")
 logger = get_logger(__name__)
 
 ROUTEWISE_KEYS = ROUTEWISE_SETTING_KEYS
-
-# Maps each decisions range to its (lookback window, time-bucket) size in seconds.
-DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
-    "24h": (86_400, 3_600),
-    "7d": (604_800, 21_600),
-    "30d": (2_592_000, 86_400),
-}
 
 # The endpoint that actually served a request. A hedge backup win is served by
 # ``backup_provider`` (its tier in ``backup_provider_type``); every other request

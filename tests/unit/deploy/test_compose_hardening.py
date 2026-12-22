@@ -45,8 +45,12 @@ def test_the_overlays_keep_the_base_log_rotation() -> None:
     assert OVERLAYS, "the overlay scan went blind"
     base = _services()
     for overlay in OVERLAYS:
+        # The login mount extends the restore drill, which owns its logging.
+        parent = base
+        if overlay.name == "docker-compose.restore-standalone.yml":
+            parent = _services(COMPOSE.with_name("docker-compose.restore-check.yml"))
         for name, service in _services(overlay).items():
-            if name in base:
+            if name in parent:
                 assert "logging" not in service, f"{overlay.name} overrides {name}'s logging"
             else:
                 assert service.get("logging") == ROTATED, f"{overlay.name} adds {name} unrotated"
@@ -118,7 +122,7 @@ def test_no_service_but_pgadmin_gains_privileges_through_exec() -> None:
     """pgAdmin binds port 80 through a file capability; no-new-privileges would refuse it."""
     services = _services()
 
-    for name in ("backend", "frontend", "postgres"):
+    for name in ("backend", "frontend", "postgres", "nimbus-manager"):
         assert "no-new-privileges:true" in services[name].get("security_opt", []), name
     assert "security_opt" not in services["pgadmin"]
 
@@ -132,6 +136,22 @@ def test_the_console_and_gateway_drop_the_capabilities_they_do_not_use() -> None
     # host directories needs, whoever owns the files in them.
     assert services["backend"]["cap_drop"] == ["ALL"]
     assert sorted(services["backend"]["cap_add"]) == ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID"]
+
+
+def test_nimbus_manager_gets_only_its_runtime_and_a_dedicated_cache() -> None:
+    services = _services()
+    manager = services["nimbus-manager"]
+
+    assert manager["profiles"] == ["nimbus"]
+    assert manager["cap_drop"] == ["ALL"]
+    assert (
+        not {"cap_add", "ports", "expose", "env_file", "environment", "depends_on"} & manager.keys()
+    )
+    assert "nimbus-manager" not in services["backend"]["depends_on"]
+    assert set(manager["volumes"]) == {
+        "nimbus_run:/run/nimbus",
+        "nimbus_cache:/app/var/data/huggingface",
+    }
 
 
 def test_pgadmin_is_reachable_only_from_the_console_and_its_database() -> None:

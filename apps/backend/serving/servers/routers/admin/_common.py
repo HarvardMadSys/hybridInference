@@ -19,12 +19,31 @@ from serving.schemas_admin import AdminHistogramBucket
 if TYPE_CHECKING:
     import asyncpg
 
+    from serving.storage.base import OperationalStore
+
+
+# Nimbus and RouteWise use the same lookback windows and bucket widths, in seconds.
+DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
+    "24h": (86_400, 3_600),
+    "7d": (604_800, 21_600),
+    "30d": (2_592_000, 86_400),
+}
+
 
 def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
     """Enforce the admin analytics routes' existing missing-database response."""
     if pool is None:
         raise HTTPException(500, "Database not configured")
     return pool
+
+
+def require_audited_pool(
+    pool: asyncpg.Pool | None, op_store: OperationalStore | None
+) -> asyncpg.Pool:
+    """Require the audit writer before an analytics route accesses the data."""
+    if op_store is None:
+        raise HTTPException(500, "Database not configured")
+    return require_db_pool(pool)
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -292,3 +311,10 @@ def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
         (adapter, float(weight), endpoint_id_for_adapter(adapter))
         for adapter, weight in route.adapters
     ]
+
+
+def nimbus_engine(adapter: Any) -> dict | None:
+    """Return the runtime binding for an adapter owned by the Nimbus model editor."""
+    metadata = getattr(adapter.config, "route_metadata", None) or {}
+    engine = metadata.get("nimbus_engine")
+    return engine if isinstance(engine, dict) else None

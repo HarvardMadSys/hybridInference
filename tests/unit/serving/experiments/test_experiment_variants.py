@@ -76,7 +76,7 @@ _EMPTY = Inventory(routes={}, serves_users=frozenset(), user_upstreams={})
         # An unknown window is no limit.
         ({"context_length": None}, RequestNeeds(context_tokens=10**9), None),
         ({"context_length": 0}, RequestNeeds(context_tokens=10**9), None),
-        # A route an admission process answers serves streams only.
+        # A leased engine needs a stream to report token progress.
         ({"admission": object()}, RequestNeeds(streams=False), "stream_mode"),
         ({"admission": object()}, RequestNeeds(streams=True), None),
     ],
@@ -550,7 +550,12 @@ def test_a_messages_target_tells_an_admission_process_the_experiments_session():
             asked.append((model_id, prefill, kwargs))
             return SimpleNamespace(terms=terms)
 
-    upstream = _upstream("chat-b:candidate", admission="nimbus")
+    upstream = _upstream(
+        "chat-b:candidate",
+        admission="nimbus",
+        deployment_type="self_hosted",
+        admission_lease_socket="/run/nimbus/test.sock",
+    )
     target = MessagesTarget(
         _route_plan(upstream),
         experiment_id=EXPERIMENT_ID,

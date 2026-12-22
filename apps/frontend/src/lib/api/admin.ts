@@ -4114,7 +4114,8 @@ export async function runRoutewiseProbe(
 // RouteWise Decisions (aggregate selection distribution per model)
 // ========================================
 
-export type RoutewiseDecisionsRange = '24h' | '7d' | '30d';
+export type DecisionsRange = '24h' | '7d' | '30d';
+export type RoutewiseDecisionsRange = DecisionsRange;
 
 export interface RoutewiseSelectionShareItem {
   endpoint: string;
@@ -4231,6 +4232,8 @@ export interface ProviderRoute {
   deployment_type?: RouteDeploymentType;
   self_hosted?: boolean;
   admission?: 'nimbus' | null;
+  admission_lease_socket?: string | null;
+  nimbus_instance_id?: string | null;
   api_key_id: string | null;
   api_key: ProviderRouteApiKeyRef;
   provider_model_id: string | null;

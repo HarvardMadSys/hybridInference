@@ -26,6 +26,10 @@ services:
     volumes:
       - type: tmpfs
         target: /app/var/data
+      # The example has no managed Nimbus. Keep Stage 1 free of named volumes.
+      - type: tmpfs
+        target: /run/nimbus
+        read_only: true
 
   example-provider:
     build:

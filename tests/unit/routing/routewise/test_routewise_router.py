@@ -2781,6 +2781,8 @@ class TestRetiredPrefixCacheCostAdjustment:
             base_url="http://localhost:18000/v1",
             endpoint_id="test-model:local-18000",
             admission="nimbus",
+            deployment_type="self_hosted",
+            admission_lease_socket="/run/nimbus/test.sock",
         )
         cloud = MagicMock()
         cloud.config = ModelConfig(

@@ -8,7 +8,7 @@ needs no provider account, API key or `.env`, if you'd rather try one first.
 
 | For | Requirement |
 |---|---|
-| The Docker stack | Docker Engine 24+ and Docker Compose v2+ |
+| The Docker stack | Docker Engine 24+, Docker Compose v2+ and GNU Make |
 | A source checkout | Python 3.11–3.13 (3.12 recommended) and [uv](https://github.com/astral-sh/uv) |
 | Running the console outside Docker | Node.js 22 |
 
@@ -19,15 +19,20 @@ Use Linux or macOS.
 ```bash
 git clone https://github.com/HarvardMadSys/hybridInference.git hybridinference
 cd hybridinference
-cp .env.example .env
+make up
 ```
 
-Fill in `DB_USER` and `DB_PASSWORD` in `.env` (`DB_NAME` is already set;
-Compose needs all three). Nothing else goes in `.env`: provider keys, mail,
-proxy trust and the rest are set from the console and stored in the database.
+On a fresh standalone installation, `make up` starts PostgreSQL and generates
+a random password in the Docker volume `hybridinference_postgres_login`. It
+never creates an `.env` file. The web administrator account is created
+separately in the console.
+
+Keep the login volume with your database. If you already use an `.env` file or
+a distribution, keep its existing connection settings. For a custom login, set
+`DB_NAME`, `DB_USER` and `DB_PASSWORD` in the environment before the first
+start and supply the same values on subsequent runs.
 
 ```bash
-make up     # creates the external volume, then brings up Compose
 make ps     # show the services and their health
 curl -s http://localhost:8080/health
 ```
@@ -38,14 +43,19 @@ exposing any of them.
 
 Data lives in the volume `hybridinference_postgres_data`, which
 `docker compose down -v` doesn't delete
-([Resetting the stack](deployment.md#resetting-the-stack)). After editing
-`.env`, run `make up`; `make restart` keeps the old values.
+([Resetting the stack](deployment.md#resetting-the-stack)). For an existing database, see
+[Changing database credentials](database.md#changing-database-credentials).
 
 ### First-run setup
 
 On first start against an empty database, the backend generates
 `JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects API
-keys), stores them in the database, and logs a one-time setup code:
+keys), stores them in the database, and logs a one-time setup code.
+
+On a fresh standalone install, `make up` waits for the services to be ready
+and shows the code in your terminal until you create the first administrator.
+It omits the code in CI and when output is redirected. If you need the code
+during setup, check the backend logs.
 
 ```bash
 docker logs hybridinference-backend 2>&1 | grep 'setup code'
@@ -210,7 +220,7 @@ In a development checkout, `make check` runs the linters and default tests
 | Symptom | Fix |
 |---|---|
 | `required variable DB_USER is missing a value: DB_USER must be set in .env file` | Fill in `DB_USER` and `DB_PASSWORD` in `.env` |
-| `env file ... .env not found` | `cp .env.example .env` before `make up` |
+| `env file ... .env not found` | Restore the original environment file if your deployment uses one. A fresh standalone `make up` needs no file. |
 | `Authentication configuration incomplete: set JWT_SECRET_KEY, API_KEY_SECRET` | The backend couldn't read its settings from the database; an earlier `Configuration load failed after 3 attempts` line says why. Fix the connection, don't add the secrets to `.env` |
 | The setup page rejects the code | Use the code from the last line `docker logs` prints. No code at all means setup is complete: sign in, or [reset the password](deployment.md#resetting-a-forgotten-password) |
 | A banner says a setting is missing | Fill in the settings marked **Missing** in **Admin → Settings**. Catalog provider keys are never required: until set, their routes are skipped and logged |
