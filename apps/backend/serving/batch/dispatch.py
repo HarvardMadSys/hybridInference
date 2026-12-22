@@ -204,6 +204,7 @@ async def dispatch_item(
     protocol_profile: str | None = None,
     timeout_s: float | None = None,
     spend_reservation: Any = None,
+    more_queued: bool | None = None,
 ) -> DispatchResult:
     """Run one batch item's request and report how it went. Never raises.
 
@@ -224,6 +225,10 @@ async def dispatch_item(
         spend_reservation: The attempt's shared spend reservation, if any:
             published in its request scope so the costs it records are settled
             with it (``req_ctx.SPEND_RESERVATION``).
+        more_queued: Whether other items of the model were queued when this one
+            was claimed: published in its request scope
+            (``req_ctx.BATCH_MORE_QUEUED``) for an on-demand route's proxy.
+            None publishes nothing.
 
     Returns:
         The outcome. Cancellation still propagates, as it must.
@@ -243,6 +248,7 @@ async def dispatch_item(
             protocol_profile=protocol_profile,
             timeout_s=timeout_s,
             spend_reservation=spend_reservation,
+            more_queued=more_queued,
         ),
         name=f"batch_dispatch:{batch_id}",
         context=contextvars.Context(),
@@ -262,6 +268,7 @@ async def _dispatch(
     protocol_profile: str | None,
     timeout_s: float | None,
     spend_reservation: Any = None,
+    more_queued: bool | None = None,
 ) -> DispatchResult:
     if not isinstance(body, dict):
         return replace(_failure(400, "The request body must be a JSON object."), dispatched=False)
@@ -283,6 +290,8 @@ async def _dispatch(
     }
     if spend_reservation is not None and getattr(spend_reservation, "charge", None) is not None:
         seed[req_ctx.SPEND_RESERVATION] = spend_reservation
+    if more_queued is not None:
+        seed[req_ctx.BATCH_MORE_QUEUED] = more_queued
     result: Any = None
     # The upstream may have run, and charged, without its billing point reporting it:
     # an attempt abandoned at its deadline, or one that crashed.

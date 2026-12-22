@@ -526,6 +526,22 @@ def _caller_role() -> str | None:
     return role if isinstance(role, str) and role else None
 
 
+#: Sent with a batch item's attempt to an on-demand route: ``1`` while other items
+#: of its model were queued when it was claimed, ``0`` when it was among the last.
+#: The proxy in front of an on-demand GPU job reads it to stop the job once the
+#: model's batch work has run out. Never sent to another route, nor for a request
+#: that is not a batch item.
+BATCH_QUEUED_HEADER = "X-FI-Batch-Queued"
+
+
+def _batch_more_queued() -> bool | None:
+    """The current batch attempt's ``req_ctx.BATCH_MORE_QUEUED``, or None outside one."""
+    from serving.utils import context as req_ctx
+
+    value = req_ctx.get().get(req_ctx.BATCH_MORE_QUEUED)
+    return value if isinstance(value, bool) else None
+
+
 def _pool_affinity_key() -> str | None:
     """Return the caller identity the key pool binds an upstream key to.
 
@@ -987,6 +1003,8 @@ class OpenAICompatAdapter(BaseAdapter):
 
         if self.config.admission == "nimbus" and (session := admission_session()):
             headers[SESSION_HEADER] = session
+        if self.config.on_demand and (queued := _batch_more_queued()) is not None:
+            headers[BATCH_QUEUED_HEADER] = "1" if queued else "0"
         return headers
 
     async def _acquire_upstream_slot(self, api_key: str | None) -> UpstreamSlot:
