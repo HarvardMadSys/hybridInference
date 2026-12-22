@@ -21,11 +21,21 @@ if TYPE_CHECKING:
     from serving.config.app_config_store import AppConfigStore, ConfigRow
 
 
+def _valid_model_id(model: Any) -> str | None:
+    if not isinstance(model, dict):
+        return None
+    model_id = model.get("id")
+    return model_id if isinstance(model_id, str) and model_id.strip() else None
+
+
 def _routes(catalog: dict) -> Iterator[tuple[dict, dict]]:
     for model in catalog.get("models") or []:
-        if not isinstance(model, dict):
+        if _valid_model_id(model) is None:
             continue
-        for route in model.get("route") or []:
+        routes = model.get("route")
+        if not isinstance(routes, list):
+            continue
+        for route in routes:
             if isinstance(route, dict) and route.get("admission") == "nimbus":
                 yield model, route
 
@@ -34,7 +44,10 @@ def socket_models() -> dict[str, list[str]]:
     """Include disabled routes and pending catalog edits in the administrator's view."""
     result: dict[str, list[str]] = {}
     for model, route in _routes(documents.get("models", configured=True)):
-        models = result.setdefault(route["admission_lease_socket"], [])
+        socket = route.get("admission_lease_socket")
+        if not isinstance(socket, str) or not socket:
+            continue
+        models = result.setdefault(socket, [])
         if model["id"] not in models:
             models.append(model["id"])
     return result
@@ -47,13 +60,19 @@ def _bindings(catalog: dict) -> Iterator[tuple[str, str, str, dict]]:
     for model, route in _routes(catalog):
         instance_id = managed_id(route.get("admission_lease_socket"))
         if instance_id is not None:
-            metadata = dict(model.get("route_metadata") or {})
+            raw_meta = model.get("route_metadata")
+            metadata = dict(raw_meta) if isinstance(raw_meta, dict) else {}
             if isinstance(route.get("route_metadata"), dict):
                 metadata.update(route["route_metadata"])
-            kind = route.get("kind") or model.get("provider")
-            base_url = route.get("base_url") or model.get("base_url")
-            route_id = str(
-                metadata.get("route_id") or _make_provider_id(model["id"], kind, base_url)
+            raw_kind = route.get("kind") or model.get("provider")
+            kind = raw_kind if isinstance(raw_kind, str) else ""
+            raw_url = route.get("base_url") or model.get("base_url")
+            base_url = raw_url if isinstance(raw_url, str) else None
+            raw_route_id = metadata.get("route_id")
+            route_id = (
+                raw_route_id
+                if isinstance(raw_route_id, str) and raw_route_id
+                else _make_provider_id(model["id"], kind, base_url or "")
             )
             yield model["id"], route_id, instance_id, {**route, "base_url": base_url}
 
@@ -107,8 +126,16 @@ async def validate_catalog_write(
         return
     old = await _catalog(tx)
     if runtime:
-        old_ids = {model["id"] for model in old.get("models") or []}
-        new_ids = {model["id"] for model in catalog.get("models") or []}
+        old_ids = {
+            model_id
+            for model in old.get("models") or []
+            if (model_id := _valid_model_id(model)) is not None
+        }
+        new_ids = {
+            model_id
+            for model in catalog.get("models") or []
+            if (model_id := _valid_model_id(model)) is not None
+        }
         if (old_ids ^ new_ids) & runtime.keys():
             raise ValueError("Remove the Nimbus bindings before deleting or renaming the model")
     document = decode_document(value)
@@ -229,7 +256,11 @@ async def static_owners(
 ) -> tuple[set[str], set[tuple[str, str]]]:
     """Identify catalog models and legacy bindings retained across a restore."""
     catalog = await _catalog(tx)
-    models = {model["id"] for model in catalog.get("models") or []}
+    models = {
+        model_id
+        for model in catalog.get("models") or []
+        if (model_id := _valid_model_id(model)) is not None
+    }
     owners = {(model, key) for model, _, key, _ in _bindings(catalog) if key in instance_ids}
     return models & model_ids, owners
 
@@ -269,14 +300,25 @@ async def _validate_destinations(
         nimbus_routes.address(spec["engine_url"]): lease_path(key)
         for key, spec in document["instances"].items()
     }
-    static = {model["id"]: model for model in catalog.get("models") or []}
+    static = {
+        model_id: model
+        for model in catalog.get("models") or []
+        if (model_id := _valid_model_id(model)) is not None
+    }
     cloud, declared = set(), set()
 
     def check_route(route_id, base_url, socket=None):
-        address = nimbus_routes.address(base_url) if base_url else None
-        if address in managed and managed[address] != socket:
+        clean_url = base_url if isinstance(base_url, str) else None
+        clean_route_id = route_id if isinstance(route_id, str) else None
+        clean_socket = socket if isinstance(socket, str) else None
+        address = nimbus_routes.address(clean_url) if clean_url else None
+        if address in managed and managed[address] != clean_socket:
             raise ValueError("Cannot bypass a managed Nimbus lease")
-        if route_id in routes or socket in sockets or address in addresses:
+        if (
+            (clean_route_id is not None and clean_route_id in routes)
+            or (clean_socket is not None and clean_socket in sockets)
+            or (address is not None and address in addresses)
+        ):
             raise ValueError("A runtime Nimbus engine conflicts with an existing route or override")
 
     for model_id, model in static.items():
@@ -285,28 +327,47 @@ async def _validate_destinations(
             catalog_model_type(model) != "chat" or model.get("model_type", "chat") != "chat"
         ):
             raise ValueError("Nimbus bindings require a chat model")
-        if any(alias in models for alias in model.get("aliases") or []):
+        raw_aliases = model.get("aliases")
+        aliases = (
+            [alias for alias in raw_aliases if isinstance(alias, str)]
+            if isinstance(raw_aliases, list)
+            else []
+        )
+        if any(alias in models for alias in aliases):
             raise ValueError("Nimbus bindings require the canonical model ID")
-        for route in model.get("route") or [{}]:
-            url = route.get("base_url") or model.get("base_url")
+        raw_routes = model.get("route")
+        route_list = raw_routes if isinstance(raw_routes, list) and raw_routes else [{}]
+        for route in route_list:
+            if not isinstance(route, dict):
+                continue
+            raw_url = route.get("base_url") or model.get("base_url")
+            url = raw_url if isinstance(raw_url, str) else None
             if (ref := _template_var(url)) is not None:
                 if target is None:
                     target = await tx.fetch_all()
                 url = app_config._resolve(target, ref, static_entry(ref))
-            metadata = dict(model.get("route_metadata") or {})
-            metadata.update(route.get("route_metadata") or {})
+            metadata = (
+                dict(model["route_metadata"])
+                if isinstance(model.get("route_metadata"), dict)
+                else {}
+            )
+            if isinstance(route.get("route_metadata"), dict):
+                metadata.update(route["route_metadata"])
             leased = route.get("admission") == "nimbus"
-            socket = route.get("admission_lease_socket") if leased else None
+            raw_socket = route.get("admission_lease_socket") if leased else None
+            socket = raw_socket if isinstance(raw_socket, str) else None
             check_route(metadata.get("route_id"), url, socket)
             if leased:
                 declared.add(model_id)
-            elif (
-                resolve_deployment_type(
-                    route.get("deployment_type") or model.get("deployment_type"), url
-                )
-                == "provider_api"
-            ):
-                cloud.add(model_id)
+            else:
+                try:
+                    dep_type = resolve_deployment_type(
+                        route.get("deployment_type") or model.get("deployment_type"), url
+                    )
+                except ValueError:
+                    dep_type = None
+                if dep_type == "provider_api":
+                    cloud.add(model_id)
 
     async with tx.connection() as conn:
         rows = await conn.fetch(

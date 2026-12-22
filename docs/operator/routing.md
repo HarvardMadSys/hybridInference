@@ -47,7 +47,8 @@ Set a model's router in `router:`; otherwise it uses `default_router` from
 | `nimbus` | Nimbus decides whether SGLang can serve a request. The gateway sends declined requests to the cloud. See [Nimbus admission](#nimbus-admission) |
 
 Strategy settings go in `router_params:`. Admin refuses a catalog with an
-unknown `router:` or `router_params:` key; a stored one registers no models. An
+unknown `router:` or `router_params:` key; a stored invalid model entry is
+skipped while valid models continue to register. An
 unknown `default_router` is refused too. `ENABLE_ROUTEWISE=true` makes
 `routewise` the default when `default_router` is `fixed`. Aliases share their
 model's router.

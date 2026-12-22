@@ -469,4 +469,84 @@ describe('the model catalog editor', () => {
     expect(draftDocument().models[0].router).toBe('fixed');
     expect(draftDocument().models[0].router_params).toBeUndefined();
   });
+
+  it('shows all stored models, expands the offending card, and lets an admin remove it when entry.invalid is set', () => {
+    const threeModels = {
+      models: [
+        CATALOG.models[0],
+        CATALOG.models[1],
+        {
+          id: 'glm-5.3-flash-l4',
+          provider: 'vllm',
+          processor: 'unknown-processor',
+          base_url: 'http://127.0.0.1:30000/v1',
+        },
+      ],
+    };
+    renderCatalog({
+      ...catalogEntry(threeModels),
+      invalid: "processor must be one of: default (model 'glm-5.3-flash-l4')",
+    });
+
+    expect(screen.queryByText('No models yet')).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      "Invalid model entries are skipped at startup until fixed or removed: processor must be one of: default (model 'glm-5.3-flash-l4')",
+    );
+    // With 3 models, healthy cards start collapsed while the refused card starts open and flagged.
+    expect(card('chat-a').queryByLabelText(/Model id/)).not.toBeInTheDocument();
+    const broken = card('glm-5.3-flash-l4');
+    expect(broken.getByText('refused')).toBeInTheDocument();
+    expect(broken.getByLabelText(/Model id/)).toHaveValue('glm-5.3-flash-l4');
+
+    fireEvent.click(broken.getByRole('button', { name: 'Remove model' }));
+    fireEvent.click(broken.getByRole('button', { name: 'Remove' }));
+    expect(draftDocument().models.map((m: { id: string }) => m.id)).toEqual(['chat-a', 'embed-b']);
+    expect(latest).not.toHaveProperty('error');
+  });
+
+  it('warns instead of showing No models yet when a refused catalog was withheld', () => {
+    renderCatalog({
+      ...catalogEntry(''),
+      is_set: false,
+      source: 'default',
+      invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
+    });
+
+    expect(screen.queryByText('No models yet')).not.toBeInTheDocument();
+    expect(screen.getByText('Stored catalog could not be loaded')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('warns when a refused database row falls back to the environment catalog', () => {
+    renderCatalog({
+      ...catalogEntry(CATALOG),
+      source: 'environment',
+      updated_at: '2026-12-22T00:00:00Z',
+      invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'The stored database catalog was refused and is hidden here; the environment fallback is shown below.',
+    );
+    expect(
+      screen.getByText(
+        'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('opens in JSON view instead of dropping non-object route entries', () => {
+    renderCatalog(
+      catalogEntry({
+        models: [{ id: 'mixed', provider: 'vllm', route: ['legacy', { kind: 'vllm' }] }],
+      }),
+    );
+
+    expect(screen.getByRole('button', { name: 'JSON' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Models' })).toBeDisabled();
+  });
 });

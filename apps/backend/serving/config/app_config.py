@@ -329,6 +329,18 @@ def _cookie_problem(key: str, raw: str | None) -> str | None:
     return inline_cookie_problem(key, raw)
 
 
+def _catalog_entry_problem(key: str, raw: str | None) -> str | None:
+    """Why a write cannot store *raw* as *key*: invalid model entries in ``MODEL_CATALOG``.
+
+    An already-stored catalog with an invalid entry stays in force so its valid
+    models keep serving and Admin still shows the full catalog for repair, while
+    reporting the invalid entry and refusing any write that leaves one behind.
+    """
+    from serving.config.documents import catalog_entry_problem
+
+    return catalog_entry_problem(key, raw)
+
+
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
 # module (everything imports logging), so hand it the resolver instead.
 logging_utils.use_setting_resolver(config_value)
@@ -1251,6 +1263,14 @@ def _apply(
                 key,
                 ", ".join(cookies),
             )
+        entry_problem = None if key in refused else _catalog_entry_problem(key, row.value)
+        if entry_problem is not None:
+            logger.warning(
+                "Stored %s has invalid model entries (%s): valid models remain in force, and "
+                "invalid entries are skipped until corrected in Admin.",
+                key,
+                entry_problem,
+            )
     logging_utils.setup_logging()
     _notify()
     refresh_health()
@@ -1368,13 +1388,22 @@ async def _import_environment(
             if problem is not None:
                 logger.warning("Not importing invalid %s from the environment: %s", key, problem)
                 continue
-            # Nor one that holds a cookie inline, which still applies from the
-            # environment, as a stored one does.
+            # Nor one that holds a cookie inline or an invalid catalog entry,
+            # which still applies its valid models from the environment.
             problem = _cookie_problem(key, value)
             if problem is not None:
                 logger.warning(
                     "Not importing %s from the environment: %s. It applies from the environment "
                     "until the cookie moves to a secret setting.",
+                    key,
+                    problem,
+                )
+                continue
+            problem = _catalog_entry_problem(key, value)
+            if problem is not None:
+                logger.warning(
+                    "Not importing %s from the environment: %s. Valid models still apply from "
+                    "the environment until the catalog is corrected.",
                     key,
                     problem,
                 )
@@ -1863,7 +1892,9 @@ def _stored_form(entry: ConfigEntry, value: Any) -> str:
         raw = value
     else:
         raise ConfigUpdateError(400, f"{key}: must be a string.")
-    problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
+    problem = (
+        _value_problem(entry, raw) or _cookie_problem(key, raw) or _catalog_entry_problem(key, raw)
+    )
     if problem:
         raise ConfigUpdateError(400, f"{key}: {problem}.")
     return raw
@@ -2285,20 +2316,19 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
     pending = set(health.pending_restart)
     entries: list[dict[str, Any]] = []
     for key, entry in state.entries.items():
-        invalid = _refusal(key, entry)
+        row = state.rows.get(key)
+        raw, source = _in_force_raw(key, entry)
+        invalid = _refusal(key, entry) or (
+            _catalog_entry_problem(key, raw) if source != "default" else None
+        )
         if offered_only and not (
             registry.is_offered(entry) or invalid or key in missing or key in pending
         ):
             continue
-        row = state.rows.get(key)
         # A reset row stores no value but still records who reset the setting
         # and when; the console offers "Mark as secret" on it by that stamp.
         stamped = row if row is not None else state.resets.get(key)
         environ_value = _environ_value(key, entry)
-        # What is in force: a refused row reports the environment or default
-        # that applies in its place, and an environment value a stored value
-        # wins over reports its default.
-        raw, source = _in_force_raw(key, entry)
         secret = entry.secret or (row is not None and row.secret)
         # A cookie a document holds inline is a credential the page never gets.
         shown = withhold_inline_cookies(key, raw) if raw and key in KEY_KINDS else raw
@@ -2469,10 +2499,13 @@ def _is_secret_row(key: str, row: ConfigRow, entries: Mapping[str, ConfigEntry])
 def _invalid_document(entry: ConfigEntry, raw: str | None) -> bool:
     """Whether *raw* is a document no write would store, which may carry a credential inline.
 
-    One its validator refuses, or one that holds a cookie inline (:func:`_inline_cookies`).
+    One its validator refuses, one that holds a cookie inline
+    (:func:`_inline_cookies`), or a catalog with an invalid model entry.
     """
     return entry.validator is not None and (
-        _value_problem(entry, raw) is not None or bool(_inline_cookies(entry.key, raw))
+        _value_problem(entry, raw) is not None
+        or bool(_inline_cookies(entry.key, raw))
+        or _catalog_entry_problem(entry.key, raw) is not None
     )
 
 
@@ -2654,7 +2687,11 @@ def _plan_restore(
             parsed = parse_text_value(key, raw)
             raw = _stored_form(entry, parsed)
         else:
-            problem = _value_problem(entry, raw) or _cookie_problem(key, raw)
+            problem = (
+                _value_problem(entry, raw)
+                or _cookie_problem(key, raw)
+                or _catalog_entry_problem(key, raw)
+            )
             if problem:
                 raise ConfigUpdateError(400, f"{key}: {problem}.")
 

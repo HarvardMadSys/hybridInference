@@ -451,7 +451,12 @@ export function ConfigEntryField({
               The environment also sets this variable; the database value wins. Remove it from .env.
             </p>
           ) : null}
-          {entry.invalid ? (
+          {entry.invalid &&
+          !(
+            entry.key === 'MODEL_CATALOG' &&
+            (entry.source === 'database' ||
+              (entry.source === 'environment' && entry.updated_at === null))
+          ) ? (
             <p className="text-red-600">The stored value could not be applied: {entry.invalid}</p>
           ) : null}
           {entry.updated_at && !compact ? (

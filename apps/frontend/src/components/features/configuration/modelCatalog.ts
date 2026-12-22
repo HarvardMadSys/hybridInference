@@ -132,6 +132,15 @@ export function parseCatalog(text: string): Catalog | null {
   if (document === null || !keepsItsValues(text)) return null;
   const models = document.models ?? [];
   if (!Array.isArray(models) || !models.every(isJsonObject)) return null;
+  for (const model of models) {
+    if (
+      model.route !== undefined &&
+      model.route !== null &&
+      (!Array.isArray(model.route) || !model.route.every(isJsonObject))
+    ) {
+      return null;
+    }
+  }
   return { document, models: models as JsonObject[] };
 }
 

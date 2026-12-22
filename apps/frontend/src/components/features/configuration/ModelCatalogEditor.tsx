@@ -134,6 +134,11 @@ export function ModelCatalogEditor({
   const catalog = useMemo(() => parseCatalog(text), [text]);
   const [view, setView] = useState<View>(() => (catalog !== null ? 'models' : 'json'));
   const shown: View = view === 'models' && catalog !== null ? 'models' : 'json';
+  const storedRowRefused =
+    Boolean(entry.invalid) &&
+    entry.source !== 'database' &&
+    (entry.source === 'default' || entry.updated_at !== null);
+  const shownCatalogHasSkippedEntries = Boolean(entry.invalid) && !storedRowRefused;
 
   let note = 'The whole catalog as JSON.';
   if (shown === 'models') note = 'Each model is a card. Changes apply after Save and a restart.';
@@ -146,6 +151,23 @@ export function ModelCatalogEditor({
 
   return (
     <div>
+      {shownCatalogHasSkippedEntries ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+        >
+          Invalid model entries are skipped at startup until fixed or removed: {entry.invalid}
+        </div>
+      ) : null}
+      {storedRowRefused && entry.source === 'environment' ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800"
+        >
+          The stored database catalog was refused and is hidden here; the environment fallback is
+          shown below. Saving here will overwrite the stored database catalog.
+        </div>
+      ) : null}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <p className="text-[11px] text-gray-500">{note}</p>
         <div
@@ -243,11 +265,14 @@ function CatalogForm({
     setSession(current);
   }
 
+  const refusalReason = serverError ?? entry.invalid ?? undefined;
+  const withheldRefusedCatalog =
+    Boolean(entry.invalid) && entry.source === 'default' && draft === undefined;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const open = new Set<string>();
     current.uids.forEach((uid, index) => {
       const id = stringAt(models[index], 'id');
-      if (models.length <= 2 || namedInRefusal(serverError, id)) open.add(uid);
+      if (models.length <= 2 || namedInRefusal(refusalReason, id)) open.add(uid);
     });
     return open;
   });
@@ -411,15 +436,28 @@ function CatalogForm({
       </div>
 
       {models.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-gray-300 px-4 py-8 text-center">
-          <p className="text-[13px] font-medium text-gray-800">No models yet</p>
-          <p className="mt-1 text-[12px] text-gray-500">
-            Add a model, name the provider that serves it, and point a route at its endpoint.
-          </p>
-          <button type="button" className={`${BUTTON_SECONDARY} mt-3`} onClick={addModel}>
-            + Add the first model
-          </button>
-        </div>
+        withheldRefusedCatalog ? (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-6 text-center">
+            <p className="text-[13px] font-medium text-red-800">
+              Stored catalog could not be loaded
+            </p>
+            <p className="mt-1 text-[12px] text-red-700">
+              The stored MODEL_CATALOG was withheld because it failed document validation. Export a
+              backup with secrets from Admin → Settings to inspect it before saving a replacement
+              here.
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-lg border border-dashed border-gray-300 px-4 py-8 text-center">
+            <p className="text-[13px] font-medium text-gray-800">No models yet</p>
+            <p className="mt-1 text-[12px] text-gray-500">
+              Add a model, name the provider that serves it, and point a route at its endpoint.
+            </p>
+            <button type="button" className={`${BUTTON_SECONDARY} mt-3`} onClick={addModel}>
+              + Add the first model
+            </button>
+          </div>
+        )
       ) : null}
 
       <ul className="space-y-2">
@@ -440,7 +478,7 @@ function CatalogForm({
               fieldErrors={Object.entries(current.errors)
                 .filter(([key]) => key.startsWith(`${uid}:`))
                 .map(([, message]) => message)}
-              refused={namedInRefusal(serverError, id)}
+              refused={namedInRefusal(refusalReason, id)}
               kindsListId={`${listId}-kinds`}
               defaultRouter={defaultRouter}
               linkToRoutes={linkToRoutes}
