@@ -11,7 +11,6 @@ import pytest_asyncio
 
 from serving.admin.geo_demand_rollup import run_rollup
 from serving.analytics.geo_demand import aggregate_geo_demand_rollup
-from serving.storage.database import DatabaseLogger
 from serving.utils.geo_resolver import GeoResolver
 from tests.fixtures import postgres
 
@@ -35,28 +34,22 @@ def resolver() -> GeoResolver:
     return GeoResolver(country_reader=FakeReader(), country_provider="dbip-lite")
 
 
-@pytest.fixture(scope="session")
-def pg_dsn() -> str:
-    return postgres.worker_dsn()
-
-
 async def _truncate(pool) -> None:
     async with pool.acquire() as connection:
         await connection.execute("TRUNCATE TABLE geo_hourly_demand, geo_hourly_coverage, api_logs")
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str):
-    logger = DatabaseLogger({"dsn": pg_dsn}, store_full_prompts=False)
-    await logger.initialize()
-    assert logger.pool is not None
-    await _truncate(logger.pool)
+async def pool():
+    pool = await postgres.create_pool(min_size=1, max_size=10)
     try:
-        yield logger
+        await _truncate(pool)
+        yield pool
     finally:
-        assert logger.pool is not None
-        await _truncate(logger.pool)
-        await logger.cleanup()
+        try:
+            await _truncate(pool)
+        finally:
+            await pool.close()
 
 
 async def _insert_log(
@@ -87,9 +80,7 @@ async def _insert_log(
 
 
 @pytest.mark.asyncio
-async def test_rollup_schema_sql_and_atomic_replacement(db_logger: DatabaseLogger) -> None:
-    assert db_logger.pool is not None
-    pool = db_logger.pool
+async def test_rollup_schema_sql_and_atomic_replacement(pool) -> None:
     hour = datetime(2026, 7, 19, 10, tzinfo=UTC)
 
     await _insert_log(

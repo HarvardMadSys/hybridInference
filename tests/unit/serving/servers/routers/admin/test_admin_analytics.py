@@ -16,17 +16,17 @@ from serving.servers.routers import admin as admin_router
 
 class TestAdminAnalyticsRoute:
     @pytest.fixture
-    def admin_app(self, mock_db_logger):
+    def admin_app(self, mock_db_pools):
         """Build a minimal FastAPI app with the admin router mounted.
 
-        Wires the shared ``mock_db_logger`` fixture from conftest so the
+        Wires the shared ``mock_db_pools`` fixture from conftest so the
         endpoint sees a usable mock connection pool. Tests that need
         specific row data attach AsyncMocks to the underlying mock conn.
         """
         # Configure the mock connection's fetchrow / fetch as awaitables so
         # the production code (which uses one connection sequentially) works.
         # The active-users count and turn averages are a single fetchrow.
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.fetchrow = AsyncMock(
             return_value={"active_users": 7, "avg_turns": 12.5, "avg_user_turns": 6.0}
         )
@@ -35,7 +35,7 @@ class TestAdminAnalyticsRoute:
         app = FastAPI(title="Admin Analytics Test")
         services = AppServices(
             router=MagicMock(),
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             routing_manager=None,
         )
         app.state.services = services  # type: ignore[attr-defined]
@@ -50,9 +50,9 @@ class TestAdminAnalyticsRoute:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_route_builds_by_model_top_users(self, admin_app, mock_db_logger):
+    async def test_route_builds_by_model_top_users(self, admin_app, mock_db_pools):
         """Flat per-(model, user) rows are grouped into models with nested users."""
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         by_model_top_users_rows = [
             {
                 "model_id": "claude-sonnet-4-6",
@@ -141,11 +141,11 @@ class TestAdminAnalyticsCache:
     """Nine api_logs range scans per view, run once per period, window and generation."""
 
     @pytest.fixture
-    def cached_app(self, mock_db_logger):
+    def cached_app(self, mock_db_pools):
         from serving.servers.routers.admin import analytics
 
         analytics._ANALYTICS_CACHE.clear()
-        conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         conn.fetchrow = AsyncMock(
             return_value={"active_users": 7, "avg_turns": None, "avg_user_turns": None}
         )
@@ -155,7 +155,7 @@ class TestAdminAnalyticsCache:
         conn.fetchval = AsyncMock(side_effect=lambda *_a, **_k: self.generation)
         app = FastAPI(title="Admin Analytics Cache Test")
         app.state.services = AppServices(  # type: ignore[attr-defined]
-            router=MagicMock(), db_logger=mock_db_logger, routing_manager=None
+            router=MagicMock(), db_pools=mock_db_pools, routing_manager=None
         )
         app.include_router(admin_router.router)
 
@@ -207,11 +207,11 @@ class TestAdminGrowthRoute:
         return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
     @pytest.fixture
-    def growth_app(self, mock_db_logger):
+    def growth_app(self, mock_db_pools):
         app = FastAPI(title="Admin Growth Test")
         services = AppServices(
             router=MagicMock(),
-            db_logger=mock_db_logger,
+            db_pools=mock_db_pools,
             routing_manager=None,
         )
         app.state.services = services  # type: ignore[attr-defined]
@@ -233,7 +233,7 @@ class TestAdminGrowthRoute:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_todays_partial_day_is_returned_but_not_fitted(self, growth_app, mock_db_logger):
+    async def test_todays_partial_day_is_returned_but_not_fitted(self, growth_app, mock_db_pools):
         """The still-filling day is charted, yet kept out of every trend number.
 
         The 29 complete days climb by a clean +10 DAU/day. Today has only one
@@ -253,7 +253,7 @@ class TestAdminGrowthRoute:
             for i in range(29)
         ]
         rows.append({"day": today, "user_ids": ["user-0-0"], "tokens": 1000, "requests": 3})
-        mock_conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+        mock_conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
         mock_conn.execute = AsyncMock()
         mock_conn.fetch = AsyncMock(return_value=rows)
 

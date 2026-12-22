@@ -397,7 +397,7 @@ def test_counts_of_one_source():
 def _metrics_app(db: _FakeDb) -> FastAPI:
     app = FastAPI(title="Admin request volume endpoint test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
-        router=FixedRouter(), db_logger=SimpleNamespace(pool=db)
+        router=FixedRouter(), db_pools=SimpleNamespace(pool=db)
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)

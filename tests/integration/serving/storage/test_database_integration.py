@@ -14,9 +14,10 @@ import pytest_asyncio
 from fastapi import Request
 
 from serving.servers.auth import hash_api_key, verify_api_key
-from serving.storage.database import DatabaseLogger, calculate_cost
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
+from serving.storage.utils import calculate_cost
 from tests.fixtures import postgres
 
 if TYPE_CHECKING:
@@ -40,23 +41,23 @@ async def _truncate_tables(pool: asyncpg.pool.Pool) -> None:
 
 
 @pytest_asyncio.fixture
-async def db_logger(pg_dsn: str):
-    logger = DatabaseLogger({"dsn": pg_dsn}, store_full_prompts=False)
-    await logger.initialize()
-    assert logger.pool is not None
-    await _truncate_tables(logger.pool)
+async def log_store(pg_dsn: str):
+    db_pools = DatabasePools({"dsn": pg_dsn})
+    await db_pools.initialize()
     try:
-        yield logger
+        assert db_pools.pool is not None
+        await _truncate_tables(db_pools.pool)
+        try:
+            yield PostgresLogStore(db_pools.pool, store_full_prompts=False)
+        finally:
+            await _truncate_tables(db_pools.pool)
     finally:
-        assert logger.pool is not None
-        await _truncate_tables(logger.pool)
-        await logger.cleanup()
+        await db_pools.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_api_logs_schema_contains_cost_columns(db_logger: DatabaseLogger):
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+async def test_api_logs_schema_contains_cost_columns(log_store: PostgresLogStore):
+    async with log_store.pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT column_name
@@ -75,17 +76,13 @@ async def test_api_logs_schema_contains_cost_columns(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_both_log_writers_attribute_a_row_to_its_batch(db_logger: DatabaseLogger):
-    """``metadata["batch_job_id"]`` lands in the ``batch_job_id`` column."""
-    assert db_logger.pool is not None
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
+async def test_log_request_attributes_a_row_to_its_batch_and_project(log_store: PostgresLogStore):
     rows = {
-        "req-batch-attr-logger": (db_logger, {"batch_job_id": "batch_abc"}),
-        "req-batch-attr-store": (log_store, {"batch_job_id": "batch_abc"}),
-        "req-batch-attr-none": (log_store, {}),
+        "req-batch-attr-store": {"batch_job_id": "batch_abc", "api_key_id": 42, "project_id": "p1"},
+        "req-batch-attr-none": {},
     }
-    for request_id, (writer, extra) in rows.items():
-        await writer.log_request(
+    for request_id, extra in rows.items():
+        await log_store.log_request(
             request_id=request_id,
             model_id="integration-model",
             provider="openai",
@@ -98,58 +95,48 @@ async def test_both_log_writers_attribute_a_row_to_its_batch(db_logger: Database
             metadata={"user_id": "integration-user", **extra},
         )
 
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         stored = await conn.fetch(
-            "SELECT request_id, batch_job_id FROM api_logs WHERE request_id = ANY($1::text[])",
+            "SELECT request_id, batch_job_id, key_id, project_id FROM api_logs "
+            "WHERE request_id = ANY($1::text[])",
             list(rows),
         )
 
-    assert {row["request_id"]: row["batch_job_id"] for row in stored} == {
-        "req-batch-attr-logger": "batch_abc",
-        "req-batch-attr-store": "batch_abc",
-        "req-batch-attr-none": None,
+    assert {row["request_id"]: tuple(row)[1:] for row in stored} == {
+        "req-batch-attr-store": ("batch_abc", 42, "p1"),
+        "req-batch-attr-none": (None, None, None),
     }
 
 
 @pytest.mark.asyncio
-async def test_both_log_writers_store_a_model_name_without_its_nul(db_logger: DatabaseLogger):
-    """The model a client named is cleaned of NUL as the rest of the row is.
+async def test_log_request_stores_a_model_name_without_its_nul(log_store: PostgresLogStore):
+    """A client-supplied NUL in the model name must not prevent logging the rejection."""
+    await log_store.log_request(
+        request_id="req-nul-model",
+        model_id="integration\x00-model",
+        provider="unknown",
+        prompt=[{"role": "user", "content": "hi"}],
+        response=None,
+        usage=None,
+        latency_ms=1,
+        status_code=404,
+        error="Model not found",
+        params={},
+        metadata={"user_id": "integration-user"},
+    )
 
-    PostgreSQL cannot store a NUL in text: the row of a request that named such
-    a model -- refused, as no model has that name -- failed to be written.
-    """
-    assert db_logger.pool is not None
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
-    writers = {"req-nul-model-logger": db_logger, "req-nul-model-store": log_store}
-    for request_id, writer in writers.items():
-        await writer.log_request(
-            request_id=request_id,
-            model_id="integration\x00-model",
-            provider="unknown",
-            prompt=[{"role": "user", "content": "hi"}],
-            response=None,
-            usage=None,
-            latency_ms=1,
-            status_code=404,
-            error="Model not found",
-            params={},
-            metadata={"user_id": "integration-user"},
+    async with log_store.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT model_id, served_model_id FROM api_logs WHERE request_id = $1",
+            "req-nul-model",
         )
 
-    async with db_logger.pool.acquire() as conn:
-        stored = await conn.fetch(
-            "SELECT request_id, model_id, served_model_id FROM api_logs "
-            "WHERE request_id = ANY($1::text[])",
-            list(writers),
-        )
-
-    assert {
-        row["request_id"]: (row["model_id"], row["served_model_id"]) for row in stored
-    } == dict.fromkeys(writers, ("integration-model", "integration-model"))
+    assert row is not None
+    assert tuple(row) == ("integration-model", "integration-model")
 
 
 @pytest.mark.asyncio
-async def test_log_request_persists_cost_and_usage(db_logger: DatabaseLogger):
+async def test_log_request_persists_cost_and_usage(log_store: PostgresLogStore):
     usage: dict[str, Any] = {
         "prompt_tokens": 1000,
         "completion_tokens": 400,
@@ -165,7 +152,7 @@ async def test_log_request_persists_cost_and_usage(db_logger: DatabaseLogger):
     }
     expected_cost = calculate_cost(usage, pricing)
 
-    await db_logger.log_request(
+    await log_store.log_request(
         request_id="req-integration-1",
         model_id="integration-model",
         provider="gemini",
@@ -179,8 +166,7 @@ async def test_log_request_persists_cost_and_usage(db_logger: DatabaseLogger):
         pricing=pricing,
     )
 
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             SELECT prompt_tokens, cache_read_tokens, cache_write_tokens, cost_usd
@@ -197,7 +183,7 @@ async def test_log_request_persists_cost_and_usage(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_user_turn_averages(db_logger: DatabaseLogger):
+async def test_user_turn_averages(log_store: PostgresLogStore):
     """Per-user avg turns: detail + bulk average num_turns / num_user_turns.
 
     AVG ignores the NULL turn counts of non-chat (string-prompt) requests, so a
@@ -208,7 +194,7 @@ async def test_user_turn_averages(db_logger: DatabaseLogger):
     pricing = {"prompt": "0", "completion": "0"}
 
     async def _log(rid: str, user_id: str, prompt: Any) -> None:
-        await db_logger.log_request(
+        await log_store.log_request(
             request_id=rid,
             model_id="m",
             provider="p",
@@ -236,8 +222,6 @@ async def test_user_turn_averages(db_logger: DatabaseLogger):
     # user B: a single non-chat (raw string) request -> NULL turn counts
     await _log("b1", "u-B", "raw completion prompt")
 
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
-
     # Turn averages are gated behind include_activity_stats; omitting it (the
     # default) skips the full-history scan and returns None.
     default_a = await log_store.get_user_detail_usage("u-A")
@@ -262,7 +246,7 @@ async def test_user_turn_averages(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_user_ask_question_fractions(db_logger: DatabaseLogger):
+async def test_user_ask_question_fractions(log_store: PostgresLogStore):
     """Per-user share of early-conversation requests whose ``tools`` offer an ask tool.
 
     Only requests within the first few turns (``num_turns <= ASK_QUESTION_TURN_CAP``)
@@ -277,7 +261,7 @@ async def test_user_ask_question_fractions(db_logger: DatabaseLogger):
     deep = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(7)]
 
     async def _log(rid: str, user_id: str, tools: Any, prompt: Any = None) -> None:
-        await db_logger.log_request(
+        await log_store.log_request(
             request_id=rid,
             model_id="m",
             provider="p",
@@ -309,8 +293,6 @@ async def test_user_ask_question_fractions(db_logger: DatabaseLogger):
     #         rows, so C is omitted from the bulk map and its detail fraction is None.
     await _log("c1", "u-C", [{"type": "function", "function": {"name": "question"}}], deep)
 
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
-
     # Gated behind include_activity_stats: the default skips the scan.
     assert (await log_store.get_user_detail_usage("u-A"))["ask_question_fraction"] is None
     detail_a = await log_store.get_user_detail_usage("u-A", include_activity_stats=True)
@@ -332,7 +314,7 @@ async def test_user_ask_question_fractions(db_logger: DatabaseLogger):
 
 
 @pytest.mark.asyncio
-async def test_log_request_normalizes_nested_cached_tokens(db_logger: DatabaseLogger):
+async def test_postgres_log_store_normalizes_nested_cached_tokens(log_store: PostgresLogStore):
     usage: dict[str, Any] = {
         "prompt_tokens": 13528,
         "completion_tokens": 98,
@@ -340,49 +322,6 @@ async def test_log_request_normalizes_nested_cached_tokens(db_logger: DatabaseLo
         "prompt_tokens_details": {"cached_tokens": 13520},
         "completion_tokens_details": {"reasoning_tokens": 17},
     }
-
-    await db_logger.log_request(
-        request_id="req-integration-minimax-cache",
-        model_id="minimax-m2.1",
-        provider="minimax",
-        prompt=[{"role": "user", "content": "hi"}],
-        response={"message": "ok"},
-        usage=usage,
-        latency_ms=123,
-        status_code=200,
-        params={},
-        metadata={"user_id": "integration-user"},
-        pricing={"prompt": "0.15", "completion": "1.25", "input_cache_reads": "0.05"},
-    )
-
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens
-            FROM api_logs WHERE request_id=$1
-            """,
-            "req-integration-minimax-cache",
-        )
-
-    assert row is not None
-    assert row["prompt_tokens"] == 13528
-    assert row["completion_tokens"] == 98
-    assert row["reasoning_tokens"] == 17
-    assert row["cache_read_tokens"] == 13520
-
-
-@pytest.mark.asyncio
-async def test_postgres_log_store_normalizes_nested_cached_tokens(db_logger: DatabaseLogger):
-    usage: dict[str, Any] = {
-        "prompt_tokens": 13528,
-        "completion_tokens": 98,
-        "total_tokens": 13626,
-        "prompt_tokens_details": {"cached_tokens": 13520},
-        "completion_tokens_details": {"reasoning_tokens": 17},
-    }
-
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
 
     await log_store.log_request(
         request_id="req-postgres-log-store-minimax-cache",
@@ -398,8 +337,7 @@ async def test_postgres_log_store_normalizes_nested_cached_tokens(db_logger: Dat
         pricing={"prompt": "0.15", "completion": "1.25", "input_cache_reads": "0.05"},
     )
 
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             SELECT prompt_tokens, completion_tokens, reasoning_tokens, cache_read_tokens
@@ -417,11 +355,10 @@ async def test_postgres_log_store_normalizes_nested_cached_tokens(db_logger: Dat
 
 @pytest.mark.asyncio
 async def test_postgres_log_store_routewise_bootstrap_rows_are_normalized(
-    db_logger: DatabaseLogger,
+    log_store: PostgresLogStore,
 ):
-    assert db_logger.pool is not None
     now = dt.datetime.now(dt.UTC)
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO api_logs (
@@ -466,7 +403,6 @@ async def test_postgres_log_store_routewise_bootstrap_rows_are_normalized(
             json.dumps({"endpoint_id": "m:provider-synthetic", "synthetic_probe": True}),
         )
 
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
     rows = await log_store.get_routewise_bootstrap_rows(
         model_ids=["m"],
         since=now - dt.timedelta(minutes=1),
@@ -516,59 +452,13 @@ async def test_postgres_log_store_routewise_bootstrap_rows_are_normalized(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("store_full_content", [False, True])
 async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_values(
-    db_logger: DatabaseLogger,
+    log_store: PostgresLogStore,
+    store_full_content: bool,
 ):
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
-
     await log_store.log_request(
-        request_id="req-postgres-log-store-routewise-inf",
-        model_id="minimax-fast",
-        provider="minimax",
-        prompt=[{"role": "user", "content": "hi"}],
-        response={"message": "ok"},
-        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-        latency_ms=123,
-        status_code=200,
-        params={},
-        metadata={
-            "user_id": "integration-user",
-            "routewise": {
-                "selected_provider_type": "on_demand",
-                "v_t": 0.01,
-                "gain_c": float("-inf"),
-                "gain_q": float("-inf"),
-                "gain_a": 0.0,
-                "theta_q": None,
-            },
-        },
-        pricing={"prompt": "0.15", "completion": "1.25"},
-    )
-
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT user_id, metadata
-            FROM api_logs WHERE request_id=$1
-            """,
-            "req-postgres-log-store-routewise-inf",
-        )
-
-    assert row is not None
-    assert row["user_id"] == "integration-user"
-    metadata = json.loads(row["metadata"])
-    assert metadata["routewise"]["selected_provider_type"] == "on_demand"
-    assert metadata["routewise"]["gain_c"] is None
-    assert metadata["routewise"]["gain_q"] is None
-
-
-@pytest.mark.asyncio
-async def test_db_logger_accepts_routewise_metadata_with_nonfinite_values(
-    db_logger: DatabaseLogger,
-):
-    await db_logger.log_request(
-        request_id="req-db-logger-routewise-inf",
+        request_id="req-routewise-inf",
         model_id="minimax-fast",
         provider="minimax",
         prompt=[{"role": "user", "content": "hi"}],
@@ -590,17 +480,16 @@ async def test_db_logger_accepts_routewise_metadata_with_nonfinite_values(
         },
         pricing={"prompt": "0.15", "completion": "1.25"},
         request_payload={"threshold": float("inf")},
-        store_full_content=True,
+        store_full_content=store_full_content,
     )
 
-    assert db_logger.pool is not None
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             SELECT user_id, metadata, response, request_payload, tools
             FROM api_logs_full WHERE request_id=$1
             """,
-            "req-db-logger-routewise-inf",
+            "req-routewise-inf",
         )
 
     assert row is not None
@@ -609,14 +498,17 @@ async def test_db_logger_accepts_routewise_metadata_with_nonfinite_values(
     assert metadata["routewise"]["selected_provider_type"] == "on_demand"
     assert metadata["routewise"]["gain_c"] is None
     assert metadata["routewise"]["gain_q"] is None
-    assert row["response"] is not None
-    assert '"score": null' in row["response"]
-    assert json.loads(row["request_payload"])["threshold"] is None
     assert json.loads(row["tools"])[0]["score"] is None
+    if store_full_content:
+        assert json.loads(row["response"])["score"] is None
+        assert json.loads(row["request_payload"])["threshold"] is None
+    else:
+        assert row["response"] is None
+        assert row["request_payload"] is None
 
 
 @pytest.mark.asyncio
-async def test_verify_api_key_against_real_database(db_logger: DatabaseLogger, monkeypatch):
+async def test_verify_api_key_against_real_database(log_store: PostgresLogStore, monkeypatch):
     # CI exports both for its database job; supply them when it has not, so
     # `make test-db` runs this too. Values CI sets are left as they are.
     from serving.config.settings import get_settings
@@ -625,14 +517,13 @@ async def test_verify_api_key_against_real_database(db_logger: DatabaseLogger, m
         if not os.environ.get(name):
             monkeypatch.setenv(name, value)
     get_settings.cache_clear()
-    assert db_logger.pool is not None
 
     plaintext_key = "hyi-integration-key"
     key_hash = hash_api_key(plaintext_key)
     key_prefix = plaintext_key[:12]
     user_id = "integration-user"
 
-    async with db_logger.pool.acquire() as conn:
+    async with log_store.pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO users (id, email, password_hash, status, email_verified)
@@ -658,7 +549,7 @@ async def test_verify_api_key_against_real_database(db_logger: DatabaseLogger, m
 
     pricing = {"prompt": "0.15", "completion": "1.25"}
     usage = {"prompt_tokens": 400, "completion_tokens": 200}
-    await db_logger.log_request(
+    await log_store.log_request(
         request_id="req-integration-2",
         model_id="integration-model",
         provider="gemini",
@@ -672,10 +563,8 @@ async def test_verify_api_key_against_real_database(db_logger: DatabaseLogger, m
         pricing=pricing,
     )
 
-    # Build store abstractions from the pool
-    op_store = PostgresOperationalStore(db_logger.pool)
+    op_store = PostgresOperationalStore(log_store.pool)
     await op_store.initialize()
-    log_store = PostgresLogStore(db_logger.pool, store_full_prompts=False)
 
     # Increment the daily cost counter (verify_api_key reads from user_daily_cost,
     # not api_logs)

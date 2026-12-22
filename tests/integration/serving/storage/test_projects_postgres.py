@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -13,7 +13,6 @@ from httpx import ASGITransport, AsyncClient
 from serving.exceptions import AccountKeysSuspendedError, ProjectNotFoundError
 from serving.servers.deps import (
     get_current_user,
-    get_db_logger,
     get_embedding_adapters,
     get_model_visibility_resolver,
     get_operational_store,
@@ -426,7 +425,6 @@ async def console(store):
     signed_in = {"user_id": _USER}
     app.dependency_overrides[get_current_user] = lambda: dict(signed_in)
     app.dependency_overrides[get_operational_store] = lambda: store
-    app.dependency_overrides[get_db_logger] = lambda: MagicMock()
     app.dependency_overrides[get_router] = lambda: None
     app.dependency_overrides[get_embedding_adapters] = lambda: {}
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None

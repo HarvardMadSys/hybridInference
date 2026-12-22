@@ -33,8 +33,8 @@ pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
 
 async def _login_events(auth_backend) -> list[dict[str, Any]]:
-    _store, _log_store, db_logger, _backend = auth_backend
-    async with db_logger.pool.acquire() as conn:
+    _store, _log_store, db_pools, _backend = auth_backend
+    async with db_pools.pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT email, outcome, failure_reason, user_id FROM login_events ORDER BY id"
         )
@@ -748,8 +748,8 @@ async def test_a_sign_in_hands_nothing_to_whoever_rotated_the_cookie_meanwhile(
         if header.startswith("refresh_token=")
     ]
     alice = await store.get_user_by_email(EMAIL)
-    _store, _log_store, db_logger, _backend = auth_backend
-    async with db_logger.pool.acquire() as conn:
+    _store, _log_store, db_pools, _backend = auth_backend
+    async with db_pools.pool.acquire() as conn:
         sessions = await conn.fetch(
             "SELECT revoked FROM auth_sessions WHERE user_id = $1", alice["id"]
         )

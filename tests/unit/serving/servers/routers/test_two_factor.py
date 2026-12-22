@@ -157,7 +157,7 @@ async def gateway(env):
     app.state.services = AppServices(
         router=router,
         operational_store=store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)

@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings, settings
 from serving.openinfra import config, dashboard
-from serving.servers.deps import get_db_logger, get_operational_store, verify_admin_access
+from serving.servers.deps import get_db_pool, get_operational_store, verify_admin_access
 from serving.servers.routers import openinfra, site_config
 from serving.servers.routers.admin import openinfra as admin_openinfra
 from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
@@ -91,7 +91,7 @@ def _db(conn: FakeConn | None = None):
         yield conn
 
     db = MagicMock()
-    db.pool.acquire = acquire
+    db.acquire = acquire
     return db
 
 
@@ -100,7 +100,7 @@ def _app(db) -> FastAPI:
     app.include_router(openinfra.router)
     app.include_router(site_config.router)
     app.include_router(admin_openinfra.router)
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pool] = lambda: db
     app.dependency_overrides[get_operational_store] = lambda: None
     return app
 
@@ -128,6 +128,10 @@ def builds(monkeypatch):
 
 
 # --- public reads ------------------------------------------------------------
+
+
+async def test_missing_engine_is_validated_before_checking_publication():
+    assert (await _call(None, "GET", "/public-openinfra/requests")).status_code == 422
 
 
 @pytest.mark.asyncio
@@ -516,8 +520,7 @@ async def test_a_very_long_node_is_refused(monkeypatch, tmp_path, builds):
 @pytest.mark.asyncio
 async def test_no_database_is_a_503(monkeypatch, tmp_path, builds):
     _publish(monkeypatch, tmp_path)
-    db = MagicMock()
-    db.pool = None
+    db = None
     assert (await _call(db, "GET", "/public-openinfra")).status_code == 503
 
 
@@ -639,8 +642,7 @@ async def test_ingest_refuses_an_oversized_body(monkeypatch):
 @pytest.mark.asyncio
 async def test_ingest_without_a_database_is_a_503(monkeypatch):
     _settings(monkeypatch, OPENINFRA_INGEST_TOKEN=TOKEN)
-    db = MagicMock()
-    db.pool = None
+    db = None
     resp = await _call(
         db,
         "POST",

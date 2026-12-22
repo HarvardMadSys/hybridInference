@@ -69,12 +69,12 @@ async def _records(pool, *, research_consent: bool) -> list[dict]:
     filters = export.ExportFilters(
         start_time=DAY[0], end_time=DAY[1], research_consent=research_consent
     )
-    db_logger = SimpleNamespace(pool=pool, log_admin_action=AsyncMock())
+    db = SimpleNamespace(pool=pool, log_admin_action=AsyncMock())
     response = await export._export_response(
         Request({"type": "http", "method": "GET", "path": "/admin/export/requests"}),
         filters,
         actor=ADMIN_ACTOR,
-        db_logger=db_logger,
+        db=db,
         via="direct",
     )
     body = "".join([chunk async for chunk in response.body_iterator])

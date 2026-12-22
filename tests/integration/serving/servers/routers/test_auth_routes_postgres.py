@@ -99,7 +99,7 @@ class TestSignup:
 
     @pytest.mark.asyncio
     async def test_signup_success(
-        self, auth_app_client: AsyncClient, mock_email_service, auth_db_logger
+        self, auth_app_client: AsyncClient, mock_email_service, auth_db_pools
     ):
         """Test successful user signup."""
         signup_data = create_signup_request()
@@ -111,7 +111,7 @@ class TestSignup:
         assert data["email"] == signup_data["email"].lower()
         assert "password" not in data
 
-        async with auth_db_logger.pool.acquire() as conn:
+        async with auth_db_pools.pool.acquire() as conn:
             audit_row = await conn.fetchrow(
                 """
                 SELECT action, target_user_id, details, success,

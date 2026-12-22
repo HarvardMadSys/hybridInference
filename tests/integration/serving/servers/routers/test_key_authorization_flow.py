@@ -86,7 +86,7 @@ async def _approve(client: AsyncClient, headers: dict[str, str]) -> str:
 
 @pytest.mark.asyncio
 async def test_an_approved_application_gets_a_working_key_on_the_users_account(
-    flow_client: AsyncClient, signed_in, auth_backend, auth_db_logger
+    flow_client: AsyncClient, signed_in, auth_backend, auth_db_pools
 ):
     user, headers = signed_in
     operational_store, _, _, _ = auth_backend
@@ -121,7 +121,7 @@ async def test_an_approved_application_gets_a_working_key_on_the_users_account(
     assert revealed.status_code == 200, revealed.text
     assert revealed.json()["api_key"] == key
 
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         stored = await conn.fetchrow(
             "SELECT notes, metadata FROM api_keys WHERE key_prefix = $1", key[:12]
         )
@@ -156,7 +156,7 @@ async def test_an_approved_application_gets_a_working_key_on_the_users_account(
 
 @pytest.mark.asyncio
 async def test_concurrent_exchanges_of_one_code_create_one_key(
-    flow_client: AsyncClient, signed_in, auth_db_logger
+    flow_client: AsyncClient, signed_in, auth_db_pools
 ):
     user, headers = signed_in
     code = await _approve(flow_client, headers)
@@ -169,7 +169,7 @@ async def test_concurrent_exchanges_of_one_code_create_one_key(
     )
 
     assert sorted(response.status_code for response in responses) == [200] + [400] * 9
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         keys = await conn.fetchval(
             "SELECT COUNT(*) FROM api_keys WHERE user_id = $1 AND name = 'app.example.org'",
             user["id"],
@@ -229,7 +229,7 @@ async def test_a_suspension_after_approval_stops_the_exchange(
 
 @pytest.mark.asyncio
 async def test_a_key_suspension_after_approval_stops_the_exchange(
-    flow_client: AsyncClient, signed_in, auth_backend, auth_db_logger
+    flow_client: AsyncClient, signed_in, auth_backend, auth_db_pools
 ):
     """An administrator suspended the account's keys, not the account: no key either."""
     user, headers = signed_in
@@ -245,14 +245,14 @@ async def test_a_key_suspension_after_approval_stops_the_exchange(
 
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         statuses = await conn.fetch("SELECT status FROM api_keys WHERE user_id = $1", user["id"])
     assert [row["status"] for row in statuses] == ["suspended"]
 
 
 @pytest.mark.asyncio
 async def test_a_key_expiry_that_passes_after_approval_stops_the_exchange(
-    flow_client: AsyncClient, signed_in, auth_backend, auth_db_logger
+    flow_client: AsyncClient, signed_in, auth_backend, auth_db_pools
 ):
     """The key would be expired from the start: none, and the account's key stays as it was."""
     user, headers = signed_in
@@ -270,6 +270,6 @@ async def test_a_key_expiry_that_passes_after_approval_stops_the_exchange(
 
     assert response.status_code == 403
     assert response.json()["error"] == "access_denied"
-    async with auth_db_logger.pool.acquire() as conn:
+    async with auth_db_pools.pool.acquire() as conn:
         statuses = await conn.fetch("SELECT status FROM api_keys WHERE user_id = $1", user["id"])
     assert [row["status"] for row in statuses] == ["active"]

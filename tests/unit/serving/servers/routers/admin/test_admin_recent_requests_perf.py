@@ -27,8 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 
-def _make_db_logger_with_capture() -> tuple[Any, dict[str, list[Any]]]:
-    """Mock db_logger whose conn captures every fetch/fetchrow call.
+def _make_db_pools_with_capture() -> tuple[Any, dict[str, list[Any]]]:
+    """Mock db_pools whose conn captures every fetch/fetchrow call.
 
     Returns a (logger, calls) pair where ``calls`` is a dict with keys
     ``"fetchrow"`` and ``"fetch"``. Each value is a list of the arg-tuples
@@ -85,10 +85,10 @@ def _isolate_perf_breakdown_cache():
 
 @pytest.fixture
 def admin_app_with_capture() -> tuple[FastAPI, dict[str, list[Any]], Any]:
-    logger, calls = _make_db_logger_with_capture()
+    logger, calls = _make_db_pools_with_capture()
     router = FixedRouter()
     app = FastAPI(title="Admin Recent Requests Perf Test")
-    app.state.services = AppServices(router=router, db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=router, db_pools=logger)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
     return app, calls, logger
@@ -369,9 +369,9 @@ async def test_content_returns_404_when_missing(admin_client_capture):
 )
 async def test_recent_request_views_require_admin_auth(path):
     """Without an admin token the endpoint must reject the caller."""
-    logger, _calls = _make_db_logger_with_capture()
+    logger, _calls = _make_db_pools_with_capture()
     app = FastAPI(title="Admin Recent Requests Auth Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     # Note: NO override of verify_admin_access here, so the real dependency runs.
     app.include_router(admin.router)
     transport = ASGITransport(app=app)

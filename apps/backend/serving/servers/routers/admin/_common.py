@@ -9,12 +9,22 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
 from routing.endpoints import endpoint_id_for_adapter
 from serving.schemas_admin import AdminHistogramBucket
+
+if TYPE_CHECKING:
+    import asyncpg
+
+
+def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
+    """Enforce the admin analytics routes' existing missing-database response."""
+    if pool is None:
+        raise HTTPException(500, "Database not configured")
+    return pool
 
 
 def _to_json_safe(value: Any) -> Any:

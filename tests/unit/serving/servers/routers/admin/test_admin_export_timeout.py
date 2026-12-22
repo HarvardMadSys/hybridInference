@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import get_admin_audit_actor, get_db_logger
+from serving.servers.deps import get_admin_audit_actor, get_db_pools
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
 from tests.fixtures.audit import ADMIN_ACTOR
@@ -83,7 +83,7 @@ def app() -> TimeoutMiddleware:
     application = FastAPI()
     db = _slow_db()
     application.dependency_overrides[get_admin_audit_actor] = lambda: ADMIN_ACTOR
-    application.dependency_overrides[get_db_logger] = lambda: db
+    application.dependency_overrides[get_db_pools] = lambda: db
     application.include_router(export.router)
     return TimeoutMiddleware(application, timeout_s=REQUEST_TIMEOUT, stream_timeout_s=30)
 

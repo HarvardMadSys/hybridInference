@@ -46,7 +46,7 @@ def _classify(query: str) -> str:
     return "unknown"
 
 
-def _make_db_logger(
+def _make_db_pools(
     *,
     counts: dict[str, Any] | None = None,
     lp_status: list[dict[str, Any]] | None = None,
@@ -54,7 +54,7 @@ def _make_db_logger(
     buckets: list[dict[str, Any]] | None = None,
     hedge_buckets: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, dict[str, list[Any]]]:
-    """Build a mock db_logger returning canned aggregation rows per query.
+    """Build a mock db_pools returning canned aggregation rows per query.
 
     Returns a ``(logger, calls)`` pair; ``calls`` records every ``(query, args)``
     keyed by ``"fetchrow"`` / ``"fetch"`` so tests can assert the emitted SQL.
@@ -108,7 +108,7 @@ def _make_db_logger(
 
 def _build_client(logger: Any) -> AsyncClient:
     app = FastAPI(title="Admin RouteWise Decisions Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
     app.include_router(admin.router)
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
@@ -132,7 +132,7 @@ async def populated_client() -> AsyncGenerator[tuple[AsyncClient, dict[str, list
         optimal, not hedged
       * 13:00 -> 1 row with no served endpoint (error path), lp cheapest_fallback
     """
-    logger, calls = _make_db_logger(
+    logger, calls = _make_db_pools(
         counts={
             "total_requests": 6,
             "unattributed_requests": 1,
@@ -264,7 +264,7 @@ async def test_decisions_issues_expected_sql(populated_client):
 async def test_decisions_range_maps_to_window_and_bucket(
     range_value, window_seconds, bucket_seconds
 ):
-    logger, calls = _make_db_logger()
+    logger, calls = _make_db_pools()
     async with _build_client(logger) as client:
         resp = await client.get(f"/admin/routewise/decisions?model_id=m&range={range_value}")
     assert resp.status_code == 200, resp.text
@@ -288,7 +288,7 @@ async def test_decisions_range_maps_to_window_and_bucket(
     ],
 )
 async def test_decisions_bad_query_is_422(query_string):
-    logger, _calls = _make_db_logger()
+    logger, _calls = _make_db_pools()
     async with _build_client(logger) as client:
         resp = await client.get(f"/admin/routewise/decisions{query_string}")
     assert resp.status_code == 422, resp.text
@@ -297,9 +297,9 @@ async def test_decisions_bad_query_is_422(query_string):
 @pytest.mark.asyncio
 async def test_decisions_requires_admin_auth():
     """Without an admin token the endpoint must reject the caller."""
-    logger, _calls = _make_db_logger()
+    logger, _calls = _make_db_pools()
     app = FastAPI(title="Admin RouteWise Decisions Auth Test")
-    app.state.services = AppServices(router=FixedRouter(), db_logger=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(router=FixedRouter(), db_pools=logger)  # type: ignore[attr-defined]
     # No verify_admin_access override: the real dependency runs.
     app.include_router(admin.router)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

@@ -193,14 +193,14 @@ async def responses_store() -> _FakeResponseStore:
 
 
 @pytest_asyncio.fixture
-async def responses_app(responses_store, mock_db_logger, mock_operational_store, mock_log_store):
+async def responses_app(responses_store, mock_db_pools, mock_operational_store, mock_log_store):
     router = FixedRouter()
     router.register_route(TEXT_MODEL, [(TextAdapter(_cfg(TEXT_MODEL)), 1.0)])
     router.register_route(TOOL_MODEL, [(ToolAdapter(_cfg(TOOL_MODEL)), 1.0)])
 
     services = AppServices(
         router=router,
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=mock_operational_store,
         log_store=mock_log_store,
         responses_store=responses_store,

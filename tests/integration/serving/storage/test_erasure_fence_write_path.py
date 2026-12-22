@@ -20,7 +20,6 @@ import pytest
 import pytest_asyncio
 
 from serving.storage import log_content
-from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import (
     establish_erasure_fence,
     fence_account_advisory_key,
@@ -130,7 +129,6 @@ async def _logged(pool: Any, request_id: str) -> bool:
         )
 
 
-@pytest.mark.parametrize("writer", ["store", "logger"])
 @pytest.mark.parametrize(
     "metadata",
     [
@@ -140,14 +138,9 @@ async def _logged(pool: Any, request_id: str) -> bool:
     ],
     ids=["user", "credential-owner", "both"],
 )
-async def test_a_write_naming_accounts_is_begin_locks_insert_commit(pool, writer, metadata):
+async def test_a_write_naming_accounts_is_begin_locks_insert_commit(pool, metadata):
     async with pool.acquire() as conn:
-        one = _OneConnection(conn)
-        if writer == "store":
-            log = PostgresLogStore(one, fence_secret=_SECRET)
-        else:
-            log = DatabaseLogger({}, fence_secret=_SECRET)
-            log.pool = one
+        log = PostgresLogStore(_OneConnection(conn), fence_secret=_SECRET)
         # The first write of each statement also prepares it; count a later one.
         await _log(log, "req-fwp-warm", metadata)
 
@@ -157,15 +150,9 @@ async def test_a_write_naming_accounts_is_begin_locks_insert_commit(pool, writer
     assert await _logged(pool, "req-fwp-counted")
 
 
-@pytest.mark.parametrize("writer", ["store", "logger"])
-async def test_a_write_naming_no_account_is_one_insert(pool, writer):
+async def test_a_write_naming_no_account_is_one_insert(pool):
     async with pool.acquire() as conn:
-        one = _OneConnection(conn)
-        if writer == "store":
-            log = PostgresLogStore(one, fence_secret=_SECRET)
-        else:
-            log = DatabaseLogger({}, fence_secret=_SECRET)
-            log.pool = one
+        log = PostgresLogStore(_OneConnection(conn), fence_secret=_SECRET)
         await _log(log, "req-fwp-anon-warm", {"route": "/v1/chat/completions"})
 
         sent = await _statements_of(
@@ -234,18 +221,13 @@ async def _hard_delete_in_progress(pool: Any, account: str) -> Any:
         await pool.release(conn)
 
 
-@pytest.mark.parametrize("writer", ["store", "logger"])
-async def test_a_write_that_waited_for_a_hard_delete_reads_its_tombstone(pool, writer):
+async def test_a_write_that_waited_for_a_hard_delete_reads_its_tombstone(pool):
     """The write blocks on the hard delete's lock, which commits the tombstone and lets go.
 
     The fenced INSERT starts after the lock was granted, so it reads the
     tombstone committed while the write waited, and writes nothing.
     """
-    if writer == "store":
-        log = PostgresLogStore(pool, fence_secret=_SECRET)
-    else:
-        log = DatabaseLogger({}, fence_secret=_SECRET)
-        log.pool = pool
+    log = PostgresLogStore(pool, fence_secret=_SECRET)
     async with _hard_delete_in_progress(pool, _DELETED) as commit:
         write = asyncio.ensure_future(_log(log, "req-fwp-waited", {"user_id": _DELETED}))
         await _until_waiting(pool, fence_account_digest(_DELETED, _SECRET))

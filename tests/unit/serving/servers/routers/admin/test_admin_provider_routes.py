@@ -1823,7 +1823,7 @@ async def test_runtime_candidate_pricing_schedule_survives_restart(admin_client,
         router=route_executor,
         model_router_registry=MagicMock(),
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     # Drop the live route so restore rebuilds it from the persisted row. Without
@@ -6105,7 +6105,7 @@ async def test_apply_persisted_provider_route_candidates_skips_mismatched_route_
         router=route_executor,
         model_router_registry=registry,
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
@@ -6172,7 +6172,7 @@ async def test_apply_persisted_provider_route_candidates_restores_runtime_model(
         model_router_registry=registry,
         managed_routers=[],
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
@@ -6248,7 +6248,7 @@ async def _restore_runtime_rows(admin_client, rows: list[dict]) -> dict[str, Any
         model_router_registry=MagicMock(),
         managed_routers=[],
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
@@ -6358,7 +6358,7 @@ async def test_apply_persisted_provider_route_candidates_skips_orphan_without_ma
         model_router_registry=MagicMock(),
         managed_routers=[],
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
@@ -6396,7 +6396,7 @@ async def test_apply_persisted_provider_route_config_skips_and_keeps_an_unknown_
         router=route_executor,
         model_router_registry=MagicMock(),
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
@@ -7937,7 +7937,7 @@ async def test_delete_and_restore_a_config_route_across_a_restart(admin_client):
         router=restarted,
         model_router_registry=MagicMock(),
         operational_store=op_store,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
         route_state_resolver=reloaded,
     )

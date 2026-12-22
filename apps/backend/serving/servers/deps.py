@@ -53,7 +53,7 @@ def database_enabled() -> bool:
     """Whether the deployment asked for a database at all.
 
     One definition, because two would drift: bootstrap decides whether to build
-    the logger on this, and the messages below decide what to tell an operator
+    the pools on this, and the messages below decide what to tell an operator
     on the same answer.
     """
     return os.getenv("DB_ENABLED", "true").lower() not in ("false", "0", "no")
@@ -66,6 +66,8 @@ def auth_database_detail() -> str:
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    import asyncpg
 
     from routing.manager import RoutingManager
     from routing.model_router_registry import ModelRouterRegistry
@@ -92,8 +94,8 @@ if TYPE_CHECKING:
     from serving.storage.batch_file_store import BatchFileStore
     from serving.storage.batch_store import BatchStore
     from serving.storage.batch_webhook_store import BatchWebhookStore
-    from serving.storage.database import DatabaseLogger
     from serving.storage.experiment_store import ExperimentStore
+    from serving.storage.pools import DatabasePools
     from serving.storage.responses_store import ResponseStore
 
     from .concurrency import UserConcurrencyLimiter
@@ -109,7 +111,7 @@ class AppServices:
 
     router: FixedRouter
     embedding_adapters: dict[str, Any] | None = None
-    db_logger: DatabaseLogger | None = None
+    db_pools: DatabasePools | None = None
     operational_store: OperationalStore | None = None
     log_store: LogStore | None = None
     routing_manager: RoutingManager | None = None
@@ -195,11 +197,18 @@ async def get_embedding_adapters(
     return services.embedding_adapters or {}
 
 
-async def get_db_logger(
+async def get_db_pools(
     services: AppServices = Depends(get_services),
-) -> DatabaseLogger | None:
-    """Dependency to obtain the database logger (if configured)."""
-    return services.db_logger
+) -> DatabasePools | None:
+    """Return the pool owner for operations that also audit through it."""
+    return services.db_pools
+
+
+async def get_db_pool(
+    db: DatabasePools | None = Depends(get_db_pools),
+) -> asyncpg.Pool | None:
+    """Return the general pool, leaving each route's no-database response intact."""
+    return db.pool if db is not None else None
 
 
 async def get_operational_store(

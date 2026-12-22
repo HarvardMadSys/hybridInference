@@ -263,7 +263,7 @@ async def _stored(app: Any, streams: list[str]) -> int:
         for event in stream.splitlines()
         if event.startswith("data: ") and '"response.completed"' in event[:100]
     ]
-    async with app.state.services.db_logger.pool.acquire() as conn:
+    async with app.state.services.db_pools.pool.acquire() as conn:
         return await conn.fetchval(
             "SELECT count(*) FROM openai_responses WHERE id = ANY($1::text[])", ids
         )

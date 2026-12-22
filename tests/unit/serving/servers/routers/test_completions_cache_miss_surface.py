@@ -104,7 +104,7 @@ def _install_stream(adapter: OpenAICompatAdapter) -> None:
 
 
 @pytest.fixture
-async def client_for(monkeypatch, mock_db_logger, mock_log_store):
+async def client_for(monkeypatch, mock_db_pools, mock_log_store):
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     monkeypatch.setattr("serving.servers.auth.is_user_auth_enabled", lambda: False)
 
@@ -118,7 +118,7 @@ async def client_for(monkeypatch, mock_db_logger, mock_log_store):
 
         app = FastAPI()
         app.state.services = AppServices(
-            router=router, db_logger=mock_db_logger, log_store=mock_log_store
+            router=router, db_pools=mock_db_pools, log_store=mock_log_store
         )
         install_error_handlers(app)
         app.include_router(completions.router)

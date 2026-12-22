@@ -55,7 +55,6 @@ async def test_anthropic_model_listing_respects_runtime_visibility_override():
     app = FastAPI()
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=router,
-        db_logger=None,
         model_visibility_resolver=_VisibilityResolver({"runtime-hidden-model": "admin"}),
     )
     app.dependency_overrides[optional_verify_api_key] = lambda: {

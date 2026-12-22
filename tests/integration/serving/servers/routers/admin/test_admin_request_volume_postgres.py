@@ -188,7 +188,7 @@ async def client(pool: asyncpg.Pool) -> AsyncGenerator[AsyncClient, None]:
     app = FastAPI(title="Admin Request Volume Postgres Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
         router=FixedRouter(),
-        db_logger=SimpleNamespace(pool=pool),
+        db_pools=SimpleNamespace(pool=pool),
         log_store=PostgresLogStore(pool, fence_secret=postgres.FENCE_SECRET),
     )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"

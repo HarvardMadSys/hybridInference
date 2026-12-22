@@ -38,7 +38,7 @@ from serving.exceptions import (
 )
 from serving.schemas_auth import API_KEY_NAME_MAX_LENGTH
 from serving.servers.auth import log_admin_action
-from serving.servers.deps import get_current_user, get_db_logger, get_operational_store
+from serving.servers.deps import get_current_user, get_operational_store
 from serving.servers.routers import user_routes
 from serving.utils.identity_tokens import expires_at, hash_code, new_code, verify_pkce
 from serving.utils.key_authorization import (
@@ -268,7 +268,6 @@ async def exchange_key_authorization_code(
     request: Request,
     response: Response,
     store=Depends(get_operational_store),
-    db_logger=Depends(get_db_logger),
 ) -> dict[str, str]:
     """Exchange a one-time code and its PKCE verifier for an API key.
 
@@ -287,7 +286,6 @@ async def exchange_key_authorization_code(
         request: The incoming request, for the client address.
         response: The outgoing response, for its cache headers.
         store: Operational store.
-        db_logger: Audit log writer.
 
     Returns:
         ``key``, the full API key, and ``user_id``, the account it belongs to.
@@ -377,7 +375,7 @@ async def exchange_key_authorization_code(
         extra={"user_id": user["id"], "key_prefix": issued.key_prefix},
     )
     await log_admin_action(
-        db_logger,
+        store,
         action="create_key",
         details={
             "actor": "api_key_authorization",

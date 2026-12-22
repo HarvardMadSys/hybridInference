@@ -9,7 +9,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.servers.routers import site_updates
 
 pytestmark = pytest.mark.asyncio
@@ -37,14 +37,14 @@ def _db(*, fail: bool = False):
     acquire.__aenter__ = AsyncMock(return_value=conn)
     acquire.__aexit__ = AsyncMock(return_value=False)
     db = MagicMock()
-    db.pool.acquire = MagicMock(return_value=acquire)
+    db.acquire = MagicMock(return_value=acquire)
     return db, conn
 
 
 async def _get_many(db, count: int):
     app = FastAPI()
     app.include_router(site_updates.router)
-    app.dependency_overrides[get_db_logger] = lambda: db
+    app.dependency_overrides[get_db_pool] = lambda: db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         return [await client.get("/site-updates") for _ in range(count)]
 

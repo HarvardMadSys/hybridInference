@@ -1,11 +1,11 @@
-"""The content ring against PostgreSQL: what the writers store, what ``api_logs_full`` gives back.
+"""The content ring against PostgreSQL: what the writer stores, what ``api_logs_full`` gives back.
 
 Each request's content goes to ``api_log_content``, its messages and tool list
 once per account and day to ``api_log_messages`` and ``api_log_tool_sets``
-(:mod:`serving.storage.log_content`). These tests write through both writers,
-read through the view, expire days with ``api_log_content_expire`` and erase an
-account. They empty the three tables around each test: nothing else relies on
-what another test file left there.
+(:mod:`serving.storage.log_content`). These tests write through
+``PostgresLogStore``, read through the view, expire days with
+``api_log_content_expire`` and erase an account. They empty the three tables
+around each test: nothing else relies on what another test file left there.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from serving.admin import user_portraits
 from serving.schemas_admin import UsageInsightsRequest
 from serving.servers.routers.admin import usage_insights
 from serving.storage import user_usage_rollup
-from serving.storage.database import DatabaseLogger
 from serving.storage.erasure_fence import establish_erasure_fence, fence_account_digest
 from serving.storage.log_content import content_hash
 from serving.storage.postgres_log import PostgresLogStore
@@ -95,12 +94,9 @@ async def pool():
         await pool.close()
 
 
-def _writer(pool: Any, kind: str) -> Any:
-    if kind == "store":
-        return PostgresLogStore(pool, store_full_prompts=True, fence_secret=_SECRET)
-    logger = DatabaseLogger({}, store_full_prompts=True, fence_secret=_SECRET)
-    logger.pool = pool
-    return logger
+def _writer(pool: Any, kind: str = "store") -> PostgresLogStore:
+    assert kind == "store"
+    return PostgresLogStore(pool, store_full_prompts=True, fence_secret=_SECRET)
 
 
 async def _write(
@@ -151,11 +147,10 @@ async def _counts(pool: Any, user_key: str) -> dict[str, int]:
         }
 
 
-@pytest.mark.parametrize("kind", ["store", "logger"])
 @pytest.mark.parametrize("shape", list(SHAPES))
-async def test_the_view_gives_back_what_the_row_itself_held(pool, kind, shape):
+async def test_the_view_gives_back_what_the_row_itself_held(pool, shape):
     """The same request read back from the ring and from a row that kept its content."""
-    writer = _writer(pool, kind)
+    writer = _writer(pool)
     prompt = SHAPES[shape]
     await _write(writer, "ring", prompt, {"user_id": "u-ring-a"})
     # A row naming two accounts keeps its content in its columns, as every row once did.

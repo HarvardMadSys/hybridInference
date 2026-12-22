@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from serving.analytics.public_stats import LATEST_SNAPSHOT_SQL
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
-from serving.servers.deps import get_db_logger
+from serving.servers.deps import get_db_pool
 from serving.utils.single_flight import SingleFlightCache
 
 logger = logging.getLogger(__name__)
@@ -48,13 +48,12 @@ def public_stats_enabled() -> bool:
 
 
 @router.get("/public-stats")
-async def get_public_stats(db=Depends(get_db_logger)) -> Response:
+async def get_public_stats(pool=Depends(get_db_pool)) -> Response:
     """Return the newest public usage snapshot, as read at most :data:`SNAPSHOT_TTL_SEC` ago."""
     if not public_stats_enabled():
         raise HTTPException(status_code=404, detail="Not Found")
-    if not db or not db.pool:
+    if pool is None:
         raise HTTPException(status_code=503, detail="Usage stats are temporarily unavailable.")
-    pool = db.pool
     try:
         body = await _SNAPSHOTS.get(pool, lambda: _read_snapshot(pool))
     except Exception:

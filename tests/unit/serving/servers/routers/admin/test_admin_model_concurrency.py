@@ -62,7 +62,7 @@ async def admin_client(monkeypatch):
         embedding_adapters={"bge-m3": _make_adapter("bge-m3", "BGE M3")},
         operational_store=op_store,
         model_concurrency_resolver=ModelConcurrencyResolver(op_store),
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         log_store=MagicMock(),
     )
     app.include_router(admin_router.router)

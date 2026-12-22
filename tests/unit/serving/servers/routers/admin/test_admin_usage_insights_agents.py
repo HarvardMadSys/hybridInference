@@ -69,10 +69,10 @@ def bridge(no_bridge, monkeypatch):
 
 
 @pytest.fixture
-def make_app(mock_db_logger):
+def make_app(mock_db_pools):
     def _build(values: dict[str, str], *, admin: bool = True):
         app = FastAPI()
-        services = AppServices(router=MagicMock(), db_logger=mock_db_logger, routing_manager=None)
+        services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
         services.operational_store = _store(values)
         app.state.services = services  # type: ignore[attr-defined]
         app.include_router(admin_router.router)
@@ -212,9 +212,9 @@ async def test_the_agent_test_uses_the_configured_model_of_the_chosen_agent(
 
 @pytest.mark.asyncio
 async def test_the_analysis_runs_through_the_chosen_agent(
-    make_app, bridge, mock_db_logger, monkeypatch
+    make_app, bridge, mock_db_pools, monkeypatch
 ):
-    conn = mock_db_logger.pool.acquire.return_value.__aenter__.return_value
+    conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(
         return_value=[
             {

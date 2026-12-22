@@ -407,10 +407,6 @@ async def test_an_accounts_labels_are_its_latest_portraits(pool, model):
     """The Users list shows the labels of each account's latest portrait."""
     from serving.servers.routers.admin.user_portraits import list_user_labels
 
-    class _Logger:
-        def __init__(self, pool_):
-            self.pool = pool_
-
     user = await _user(pool, "labelled")
     never = await _user(pool, "neverportrayed")
     async with pool.acquire() as conn:
@@ -425,9 +421,7 @@ async def test_an_accounts_labels_are_its_latest_portraits(pool, model):
             DAY,
         )
 
-    response = await list_user_labels(
-        user_ids=[user, never], _admin_id="a", db_logger=_Logger(pool)
-    )
+    response = await list_user_labels(user_ids=[user, never], _admin_id="a", pool=pool)
 
     assert set(response.labels) == {user}
     assert response.labels[user].labels == ["researcher", "rust"]

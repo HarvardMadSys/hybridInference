@@ -162,7 +162,7 @@ async def test_a_request_for_an_auto_model_shows_the_auto_model_only():
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-1"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
 
@@ -188,7 +188,7 @@ async def _one_row_page(row):
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-1"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
     return conn, page
@@ -256,7 +256,7 @@ async def test_a_model_queued_answer_is_marked_though_its_error_is_scrubbed():
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-1"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
 
@@ -302,7 +302,7 @@ async def test_a_page_of_long_errors_is_scrubbed_in_a_few_seconds():
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-1"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
     elapsed = time.process_time() - started
@@ -337,7 +337,7 @@ async def test_a_page_is_scrubbed_off_the_event_loop(monkeypatch):
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-1"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
 
@@ -346,8 +346,8 @@ async def test_a_page_is_scrubbed_off_the_event_loop(monkeypatch):
     assert threading.get_ident() not in scrubbed_on
 
 
-def _db_logger(conn):
-    """A logger whose pool hands out *conn*, with the transaction the reads run in."""
+def _pool(conn):
+    """A pool that hands out *conn*, with the transaction the reads run in."""
     transaction = MagicMock()
     transaction.__aenter__ = AsyncMock(return_value=None)
     transaction.__aexit__ = AsyncMock(return_value=None)
@@ -355,7 +355,7 @@ def _db_logger(conn):
     acquire = MagicMock()
     acquire.__aenter__ = AsyncMock(return_value=conn)
     acquire.__aexit__ = AsyncMock(return_value=None)
-    return SimpleNamespace(pool=SimpleNamespace(acquire=lambda: acquire))
+    return SimpleNamespace(acquire=lambda: acquire)
 
 
 def _keys_store(*keys: tuple[int, str]):
@@ -384,7 +384,7 @@ async def test_requests_name_the_key_they_were_made_with():
         model_id=None,
         key_prefix=None,
         current_user={"user_id": "user-keys"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=_keys_store((7, "hyi-laptop00")),
     )
 
@@ -403,7 +403,7 @@ async def test_filtering_by_key_reads_that_keys_rows_of_the_account():
         model_id=None,
         key_prefix="hyi-ci000000",
         current_user={"user_id": "user-filter"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=_keys_store((7, "hyi-laptop00"), (8, "hyi-ci000000")),
     )
 
@@ -424,7 +424,7 @@ async def test_filtering_by_a_key_the_account_does_not_hold_is_404():
             model_id=None,
             key_prefix="hyi-someone00",
             current_user={"user_id": "user-404"},
-            db_logger=_db_logger(conn),
+            pool=_pool(conn),
             op_store=_keys_store((7, "hyi-laptop00")),
         )
 
@@ -439,7 +439,7 @@ async def _page(conn, *, offset=0, limit=50, model_id=None):
         model_id=model_id,
         key_prefix=None,
         current_user={"user_id": "user-bounds"},
-        db_logger=_db_logger(conn),
+        pool=_pool(conn),
         op_store=None,
     )
 

@@ -241,7 +241,7 @@ def connecting(what: str) -> Iterator[None]:
     """Turn a connection failure inside the block into :func:`database_unavailable`.
 
     Wrap only the call that connects (``asyncpg.connect``, ``create_pool``,
-    ``DatabaseLogger.initialize``); every other exception propagates unchanged.
+    ``DatabasePools.initialize``); every other exception propagates unchanged.
     """
     try:
         yield
@@ -273,7 +273,7 @@ async def _ensure_ready(db: DatabaseTarget, database: str | None) -> None:
 async def worker_connect_kwargs() -> dict[str, Any]:
     """:meth:`DatabaseTarget.connect_kwargs` for code that opens its own pool.
 
-    For handing to gateway code such as ``DatabaseLogger``: the worker's
+    For handing to gateway code such as ``DatabasePools``: the worker's
     database is created and prepared first, as :func:`connect` and
     :func:`create_pool` do. Wrap the gateway's own connect in
     :func:`connecting`.
@@ -289,7 +289,7 @@ _reachable_databases: set[str] = set()
 def worker_dsn() -> str:
     """:meth:`DatabaseTarget.dsn` for synchronous fixtures, checked reachable.
 
-    For fixtures that hand a DSN to gateway code (``DatabaseLogger({"dsn": …})``)
+    For fixtures that hand a DSN to gateway code (``DatabasePools({"dsn": …})``)
     and so cannot route its connection errors through :func:`database_unavailable`
     themselves: the worker's database is created and prepared, connected to once
     and checked to be a test database, or the test is skipped (failed under

@@ -65,7 +65,6 @@ def client(committed) -> TestClient:
     settings.get_bool = AsyncMock(return_value=False)
     app.state.services = AppServices(
         router=FixedRouter(),
-        db_logger=None,
         log_store=None,
         runtime_settings=settings,
         operational_store=MagicMock(),

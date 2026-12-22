@@ -18,14 +18,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.servers.deps import AppServices, get_db_logger, verify_admin_access
-from serving.servers.routers import admin as admin_router
 from serving.servers.routers.anthropic_messages import _schedule_log_store_task
 from serving.storage.postgres_log import PostgresLogStore
-from tests.fixtures import postgres
+from tests.fixtures import postgres, provider_stats
 from tests.fixtures.migrations import prepare_current_schema
 
 if TYPE_CHECKING:
@@ -36,13 +33,6 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 _PROVIDER = "sglang"
 _MODEL = "deepseek-v4.1-flash"
 _BASE = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
-
-
-class _Pool:
-    """Minimal db_logger stand-in: the route only reads ``.pool``."""
-
-    def __init__(self, pool: asyncpg.Pool) -> None:
-        self.pool = pool
 
 
 @pytest_asyncio.fixture
@@ -99,11 +89,7 @@ async def _seed(pool: asyncpg.Pool, prefix: str, cache_read_tokens: list[int | N
 
 
 async def _observability(pool: asyncpg.Pool) -> dict:
-    app = FastAPI()
-    app.state.services = AppServices(router=None, db_logger=_Pool(pool))  # type: ignore[arg-type]
-    app.include_router(admin_router.router)
-    app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
-    app.dependency_overrides[get_db_logger] = lambda: _Pool(pool)
+    app = provider_stats.app(pool)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get(
             "/admin/api/provider-observability",
@@ -123,11 +109,7 @@ async def _totals(pool: asyncpg.Pool) -> dict:
 
 
 async def _ttft_scatter(pool: asyncpg.Pool) -> dict:
-    app = FastAPI()
-    app.state.services = AppServices(router=None, db_logger=_Pool(pool))  # type: ignore[arg-type]
-    app.include_router(admin_router.router)
-    app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
-    app.dependency_overrides[get_db_logger] = lambda: _Pool(pool)
+    app = provider_stats.app(pool)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.get("/admin/ttft-scatter")
     assert resp.status_code == 200, resp.text

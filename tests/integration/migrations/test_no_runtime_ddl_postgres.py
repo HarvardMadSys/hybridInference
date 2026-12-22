@@ -18,7 +18,7 @@ from serving.config.app_config_registry import static_entries
 from serving.config.app_config_store import AppConfigStore
 from serving.config.settings import get_settings
 from serving.servers import bootstrap
-from serving.storage.database import DatabaseLogger
+from serving.storage.pools import DatabasePools
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
@@ -65,26 +65,25 @@ async def test_the_tripwire_trips(ddl_forbidden):
 async def test_startup_and_the_paths_that_used_to_build_tables_issue_no_ddl(
     ddl_forbidden, config_env
 ):
-    logger = DatabaseLogger(
+    db_pools = DatabasePools(
         postgres.target().connect_kwargs(ddl_forbidden),
-        store_full_prompts=False,
         fence_secret=postgres.FENCE_SECRET,
     )
-    await logger.initialize()
+    await db_pools.initialize()
     try:
-        await require_schema(logger.pool)
-        await PostgresOperationalStore(logger.pool).initialize()
-        await PostgresLogStore(logger.pool, fence_secret=postgres.FENCE_SECRET).initialize()
-        async with logger.pool.acquire() as conn:
+        await require_schema(db_pools.pool)
+        await PostgresOperationalStore(db_pools.pool).initialize()
+        await PostgresLogStore(db_pools.pool, fence_secret=postgres.FENCE_SECRET).initialize()
+        async with db_pools.pool.acquire() as conn:
             await app_config.load(AppConfigStore(conn))
-        app_config.attach(AppConfigStore(logger.pool))
+        app_config.attach(AppConfigStore(db_pools.pool))
         await app_config.refresh()
         await app_config.update({"SITE_NAME": "Tripwire"}, updated_by="test")
-        async with logger.pool.acquire() as conn:
+        async with db_pools.pool.acquire() as conn:
             snapshot = await public_stats.compute_snapshot(conn, models_config={})
             await public_stats.store_snapshot(conn, snapshot)
     finally:
-        await logger.cleanup()
+        await db_pools.cleanup()
 
 
 async def test_the_content_ring_paths_issue_no_ddl(ddl_forbidden):

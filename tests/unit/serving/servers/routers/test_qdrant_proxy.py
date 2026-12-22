@@ -107,13 +107,13 @@ def mock_upstream(monkeypatch) -> FakeQdrant:
 
 
 @pytest.fixture
-def qdrant_app(mock_db_logger, mock_upstream) -> FastAPI:
+def qdrant_app(mock_db_pools, mock_upstream) -> FastAPI:
     """Create a FastAPI app with the qdrant_proxy router and fake auth."""
 
     app = FastAPI(title="Test Qdrant Proxy")
     app.state.services = AppServices(
         router=AsyncMock(),  # not used by qdrant proxy
-        db_logger=mock_db_logger,
+        db_pools=mock_db_pools,
         operational_store=None,
         log_store=None,
     )

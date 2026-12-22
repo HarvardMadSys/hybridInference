@@ -115,7 +115,7 @@ async def admin_client(monkeypatch, mock_stores):
 
     services = AppServices(
         router=router,
-        db_logger=MagicMock(),
+        db_pools=MagicMock(),
         operational_store=op_store,
         log_store=log_store,
         responses_store=response_store,

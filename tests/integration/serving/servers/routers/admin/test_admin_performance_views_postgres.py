@@ -19,7 +19,6 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -221,13 +220,12 @@ async def test_the_statements_filter_lets_the_planner_use_the_index(db):
 @pytest.mark.asyncio
 async def test_the_numbers_are_the_same_with_and_without_the_index(db):
     await _seed(db)
-    db_logger = MagicMock(pool=db)
-    without = await metrics._load_performance_metrics(db_logger)
+    without = await metrics._load_performance_metrics(db)
 
     await perf_metrics_index.ensure_index(db)
     async with db.acquire() as conn:
         await conn.execute("VACUUM api_logs")
-    with_index = await metrics._load_performance_metrics(db_logger)
+    with_index = await metrics._load_performance_metrics(db)
 
     assert _numbers(with_index) == _numbers(without)
     # The seed reaches every window, and none of the filtered-out rows counts.
@@ -269,7 +267,7 @@ async def test_a_windows_count_and_histogram_read_one_snapshot(db):
                 yield _CommitsAfterEachCount(conn)
 
     try:
-        response = await metrics._load_performance_metrics(MagicMock(pool=_Pool()))
+        response = await metrics._load_performance_metrics(_Pool())
     finally:
         await db.release(writer)
 
@@ -474,18 +472,17 @@ async def test_a_scatter_that_read_a_deleted_users_rows_is_never_published(db, m
     read_rows, resume = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def _paused_load(db_logger):
+    async def _paused_load(pool):
         nonlocal calls
         calls += 1
-        result = await real_load(db_logger)
+        result = await real_load(pool)
         if calls == 1:
             read_rows.set()
             await resume.wait()
         return result
 
     monkeypatch.setattr(metrics, "_load_ttft_scatter", _paused_load)
-    db_logger = MagicMock(pool=db)
-    first = asyncio.create_task(metrics.admin_get_ttft_scatter(db_logger=db_logger))
+    first = asyncio.create_task(metrics.admin_get_ttft_scatter(pool=db))
     await read_rows.wait()
 
     await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
@@ -528,12 +525,11 @@ async def test_a_request_after_a_delete_never_gets_a_scatter_stored_just_before_
         return result
 
     monkeypatch.setattr(store, "write", _write_then_pause)
-    db_logger = MagicMock(pool=db)
-    before = asyncio.create_task(metrics.admin_get_ttft_scatter(db_logger=db_logger))
+    before = asyncio.create_task(metrics.admin_get_ttft_scatter(pool=db))
     await stored.wait()
 
     await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
-    after = asyncio.create_task(metrics.admin_get_ttft_scatter(db_logger=db_logger))
+    after = asyncio.create_task(metrics.admin_get_ttft_scatter(pool=db))
     await asyncio.sleep(0.2)
     resume.set()
 
@@ -542,7 +538,7 @@ async def test_a_request_after_a_delete_never_gets_a_scatter_stored_just_before_
 
     assert _prompts(await after) == {17}
     await before
-    assert _prompts(await metrics.admin_get_ttft_scatter(db_logger=db_logger)) == {17}
+    assert _prompts(await metrics.admin_get_ttft_scatter(pool=db)) == {17}
 
 
 @pytest.mark.asyncio
@@ -556,8 +552,7 @@ async def test_a_request_after_a_delete_never_gets_a_refresh_stored_just_before_
     async with db.acquire() as conn:
         await _log(conn, ago=timedelta(minutes=1), user_id="alice", prompt=4242)
         await _log(conn, ago=timedelta(minutes=2), user_id="bob", prompt=17)
-    db_logger = MagicMock(pool=db)
-    await metrics.admin_get_ttft_scatter(db_logger=db_logger)
+    await metrics.admin_get_ttft_scatter(pool=db)
     (state,) = metrics.TTFT_SCATTER._states.values()
     state.computed_at -= metrics.TTFT_SCATTER.fresh_seconds + 1
 
@@ -581,11 +576,11 @@ async def test_a_request_after_a_delete_never_gets_a_refresh_stored_just_before_
 
     monkeypatch.setattr(store, "write", _write_then_pause)
     monkeypatch.setattr(store, "read", _paused_read)
-    await metrics.admin_get_ttft_scatter(db_logger=db_logger)  # starts the refresh
+    await metrics.admin_get_ttft_scatter(pool=db)  # starts the refresh
     await stored.wait()
 
     await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
-    after = asyncio.create_task(metrics.admin_get_ttft_scatter(db_logger=db_logger))
+    after = asyncio.create_task(metrics.admin_get_ttft_scatter(pool=db))
     await reading.wait()
     resume_write.set()
     await asyncio.sleep(0.2)  # the refresh finishes while the request reads
@@ -595,7 +590,7 @@ async def test_a_request_after_a_delete_never_gets_a_refresh_stored_just_before_
         return {p.prompt_tokens for m in scatter.models for p in m.points}
 
     assert _prompts(await after) == {17}
-    assert _prompts(await metrics.admin_get_ttft_scatter(db_logger=db_logger)) == {17}
+    assert _prompts(await metrics.admin_get_ttft_scatter(pool=db)) == {17}
 
 
 @pytest.mark.asyncio
@@ -603,47 +598,42 @@ async def test_a_result_held_in_memory_is_not_served_after_a_delete(db):
     async with db.acquire() as conn:
         await _log(conn, ago=timedelta(minutes=1), user_id="alice", prompt=4242)
         await _log(conn, ago=timedelta(minutes=2), user_id="bob", prompt=17)
-    db_logger = MagicMock(pool=db)
-    before = await metrics.admin_get_ttft_scatter(db_logger=db_logger)
+    before = await metrics.admin_get_ttft_scatter(pool=db)
     assert {p.prompt_tokens for m in before.models for p in m.points} == {4242, 17}
 
     await PostgresLogStore(db, fence_secret=_FENCE_SECRET).hard_delete_user_data("alice")
 
-    after = await metrics.admin_get_ttft_scatter(db_logger=db_logger)
+    after = await metrics.admin_get_ttft_scatter(pool=db)
     assert {p.prompt_tokens for m in after.models for p in m.points} == {17}
 
 
 @pytest.mark.asyncio
 async def test_a_restarted_process_serves_the_stored_views_without_computing(db, monkeypatch):
     await _seed(db)
-    db_logger = MagicMock(pool=db)
-    first = await metrics._get_cached_performance_metrics(db_logger)
-    scatter = await metrics.admin_get_ttft_scatter(db_logger=db_logger)
+    first = await metrics._get_cached_performance_metrics(db)
+    scatter = await metrics.admin_get_ttft_scatter(pool=db)
     assert first.generated_at is not None and scatter.models
 
     # A new process: nothing in memory, and computing would fail.
     metrics.PERFORMANCE_METRICS.clear()
     metrics.TTFT_SCATTER.clear()
 
-    async def _fail(_db_logger):
+    async def _fail(_pool):
         raise AssertionError("served from the stored result, not recomputed")
 
     monkeypatch.setattr(metrics, "_load_performance_metrics", _fail)
     monkeypatch.setattr(metrics, "_load_ttft_scatter", _fail)
 
-    again = await metrics._get_cached_performance_metrics(db_logger)
+    again = await metrics._get_cached_performance_metrics(db)
     assert again.model_dump() == first.model_dump()
-    assert (await metrics.admin_get_ttft_scatter(db_logger=db_logger)).model_dump() == (
-        scatter.model_dump()
-    )
+    assert (await metrics.admin_get_ttft_scatter(pool=db)).model_dump() == (scatter.model_dump())
 
 
 @pytest.mark.asyncio
 async def test_a_hard_delete_drops_the_stored_views(db):
     await _seed(db)
-    db_logger = MagicMock(pool=db)
-    await metrics._get_cached_performance_metrics(db_logger)
-    await metrics.admin_get_ttft_scatter(db_logger=db_logger)
+    await metrics._get_cached_performance_metrics(db)
+    await metrics.admin_get_ttft_scatter(pool=db)
     async with db.acquire() as conn:
         assert await conn.fetchval("SELECT count(*) FROM admin_view_results") == 2
 

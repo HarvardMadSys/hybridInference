@@ -173,7 +173,6 @@ async def test_a_sign_in_is_recorded_once_the_account_is_signed_in(monkeypatch, 
         request=_callback(),
         background_tasks=BackgroundTasks(),
         op_store=store,
-        db_logger=None,
         provider=_provider(),
         flow={"return_to": "/dashboard"},
         identity=oidc.ExternalIdentity(
