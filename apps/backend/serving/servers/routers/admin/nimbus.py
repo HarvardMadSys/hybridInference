@@ -70,6 +70,23 @@ async def _settings(store, op_store, strategy_key: str | None) -> dict[str, str]
     return {row["key"]: row["value"] for row in rows}
 
 
+def _committed_strategy(
+    services: AppServices,
+    model_id: str,
+    entries: dict,
+    stored_strategy: str | None,
+) -> str | None:
+    """Resolve the model's committed strategy from PostgreSQL settings before worker memory."""
+    entry = entries.get(model_id)
+    if entry is not None and entry["active"]:
+        return "nimbus"
+    if stored_strategy in ("fixed", "routewise"):
+        return stored_strategy
+    if getattr(services, "router", None) is None:
+        return None
+    return provider_routes._strategy_for_model(services, model_id)
+
+
 @router.get("/instances")
 async def list_instances(
     model_id: str | None = None,
@@ -80,7 +97,7 @@ async def list_instances(
     """List configured instances, process status for the same version, and external sockets."""
     strategy_key = provider_routes._model_strategy_setting_key(model_id) if model_id else None
     settings = await _settings(app_config.attached_store(), op_store, strategy_key)
-    strategy = settings.get(strategy_key) if strategy_key else None
+    stored_strategy = settings.get(strategy_key) if strategy_key else None
     doc = decode_document(settings.get(SETTING_KEY))
     entries = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
     models = nimbus_catalog.socket_models()
@@ -88,12 +105,13 @@ async def list_instances(
         for engine in entry["engines"]:
             models.setdefault(engine["admission_lease_socket"], []).append(owner)
     model = None
+    strategy = stored_strategy
     if model_id is not None:
-        model = entries.get(model_id) or provider_routes.nimbus_model_defaults(services, model_id)
-        if model["active"]:
-            strategy = "nimbus"
-        elif strategy not in ("fixed", "routewise"):
-            strategy = provider_routes._strategy_for_model(services, model_id)
+        entry = entries.get(model_id)
+        model = entry or provider_routes.nimbus_model_defaults(services, model_id)
+        strategy = _committed_strategy(services, model_id, entries, stored_strategy)
+        if entry is None and strategy != "nimbus":
+            model = {**model, "active": False}
         models = {path: names for path, names in models.items() if model_id in names}
     state = await manager_state()
     current = _current(doc, state)
@@ -420,19 +438,32 @@ async def save_model(
         payload.expected_epoch, payload.expected_revision, key
     )
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
+    current_strategy = _committed_strategy(services, model_id, models, settings.get(key))
+    if (
+        payload.expected_strategy is not None
+        and current_strategy is not None
+        and payload.expected_strategy != current_strategy
+    ):
+        raise HTTPException(409, _CONFLICT)
+    old_model = models.get(model_id, {})
     try:
         model, doc = _model_change(model_id, payload, models, before)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     await require_stopped(before, before["instances"].keys() - doc["instances"].keys())
-    if await _check_destinations(model, models.get(model_id, {}), doc, before):
+    if await _check_destinations(model, old_model, doc, before):
         await ask_then_confirm_administrator(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
 
     async with model_router_transition_lock(services, model_id):
         await provider_routes.validate_nimbus_model(
-            services, writer.store, model_id, model, payload.strategy
+            services,
+            writer.store,
+            model_id,
+            model,
+            payload.strategy,
+            previous_engines=old_model.get("engines", ()),
         )
         async with store.transaction() as tx, tx.connection() as conn:
             bound = await writer.publish(conn, settings.get(SETTING_KEY), doc)

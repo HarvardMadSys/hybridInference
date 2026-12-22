@@ -83,6 +83,7 @@ export interface NimbusModel {
 
 export interface NimbusModelInput extends Omit<NimbusModel, 'engines' | 'active'> {
   strategy: RemoteStrategy | 'nimbus';
+  expected_strategy?: RemoteStrategy | 'nimbus';
   engines: NimbusEngineInput[];
 }
 
@@ -132,7 +133,7 @@ async function putNimbus(
 }
 
 export function saveNimbusModel(
-  version: NimbusVersion,
+  version: NimbusVersion & { strategy?: RemoteStrategy | 'nimbus' },
   modelId: string,
   model: NimbusModelInput,
   password?: string,
@@ -140,7 +141,7 @@ export function saveNimbusModel(
   return putNimbus(
     `/admin/nimbus/model?model_id=${encodeURIComponent(modelId)}`,
     version,
-    model,
+    version.strategy ? { ...model, expected_strategy: version.strategy } : model,
     password,
   );
 }

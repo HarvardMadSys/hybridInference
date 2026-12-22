@@ -445,6 +445,14 @@ def _nimbus_uses_routewise(services: AppServices, model_id: str) -> bool:
     return registry is not None and registry.nimbus_uses_routewise(model_id)
 
 
+def _currently_uses_routewise(services: AppServices, model_id: str) -> bool:
+    """Return whether the model's active live router already dispatches via RouteWise."""
+    current = _strategy_for_model(services, model_id)
+    if current == "routewise":
+        return True
+    return current == "nimbus" and _nimbus_uses_routewise(services, model_id)
+
+
 def _remote_strategy_for_model(
     services: AppServices, model_id: str, strategy: str
 ) -> Literal["fixed", "routewise"] | None:
@@ -6020,6 +6028,21 @@ async def update_provider_route_strategy(
     )
     if payload.strategy == "routewise":
         _refuse_routewise_over_weighted_routes(services, canonical_model_id)
+    elif (
+        payload.strategy == "nimbus"
+        and _nimbus_uses_routewise(services, canonical_model_id)
+        and not _currently_uses_routewise(services, canonical_model_id)
+    ):
+        _with_route_entries(
+            services,
+            route,
+            [
+                row
+                for row in _raw_route_entries(route)
+                if not _nimbus_engine(row[0]) and row[0].config.admission != "nimbus"
+            ],
+            lambda: _refuse_routewise_over_weighted_routes(services, canonical_model_id),
+        )
     strategy_key = _model_strategy_setting_key(canonical_model_id)
     previous_setting: Any = None
     previous_setting_loaded = False
@@ -9679,7 +9702,16 @@ def _nimbus_params(services, model_id: str, model: dict) -> dict:
 
 
 async def _append_nimbus_engines(
-    services, op_store, model_id, route, model, entries, prepared, *, restoring: bool
+    services,
+    op_store,
+    model_id,
+    route,
+    model,
+    entries,
+    prepared,
+    *,
+    restoring: bool,
+    previous_engines: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Add only active lease-gated engines. Inactive engines never enter any probe pool."""
     current = {
@@ -9687,9 +9719,16 @@ async def _append_nimbus_engines(
         for adapter, weight, endpoint in _raw_route_entries(route)
         if _nimbus_engine(adapter)
     }
+    previous = {engine["route_id"]: engine for engine in previous_engines}
     for engine in model["engines"]:
         enabled = model["active"] and not engine["disabled"] and engine["weight"] > 0
-        if restoring and not enabled:
+        if not enabled and (
+            restoring
+            or (
+                (prior := previous.get(engine["route_id"])) is not None
+                and prior["base_url"] == engine["base_url"]
+            )
+        ):
             continue
         existing = current.get(engine["route_id"])
         if existing and engine == _nimbus_engine(existing[0]):
@@ -9722,7 +9761,13 @@ async def _append_nimbus_engines(
 
 
 async def validate_nimbus_model(
-    services, op_store, model_id: str, model: dict, strategy: str
+    services,
+    op_store,
+    model_id: str,
+    model: dict,
+    strategy: str,
+    *,
+    previous_engines: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Check the complete proposed table before committing either settings document."""
     from routing.nimbus import NimbusRoutingError
@@ -9766,15 +9811,28 @@ async def validate_nimbus_model(
         )
     params = _nimbus_params(services, model_id, model) if strategy == "nimbus" else None
     remote_rw = params is not None and params["routewise"] is not None
-    if (strategy == "routewise" or remote_rw) and not _nimbus_uses_routewise(services, model_id):
+    if (strategy == "routewise" or remote_rw) and not _currently_uses_routewise(services, model_id):
+        routewise_entries = (
+            [row for row in entries if row[0].config.admission != "nimbus"]
+            if strategy == "nimbus"
+            else entries
+        )
         _with_route_entries(
             services,
             route,
-            entries,
+            routewise_entries,
             lambda: _refuse_routewise_over_weighted_routes(services, model_id),
         )
     await _append_nimbus_engines(
-        services, op_store, model_id, route, model, entries, [], restoring=False
+        services,
+        op_store,
+        model_id,
+        route,
+        model,
+        entries,
+        [],
+        restoring=False,
+        previous_engines=previous_engines,
     )
 
     def validate() -> None:

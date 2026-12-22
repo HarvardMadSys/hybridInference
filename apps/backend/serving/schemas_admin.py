@@ -2750,6 +2750,7 @@ class SaveNimbusModelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_epoch: str
     expected_revision: StrictInt
+    expected_strategy: Literal["fixed", "routewise", "nimbus"] | None = None
     strategy: Literal["fixed", "routewise", "nimbus"]
     remote_strategy: Literal["fixed", "routewise"]
     cloud_ttft: dict[str, Any] | None = None

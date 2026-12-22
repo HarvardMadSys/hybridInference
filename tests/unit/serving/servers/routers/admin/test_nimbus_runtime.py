@@ -203,3 +203,79 @@ async def test_clearing_runtime_override_restores_catalog_nimbus_params(worker):
     stored = routes.StoredModelRoutes([], {}, [], strategy=None, nimbus=None)
     await routes.reconcile_model_from_store(worker, worker.operational_store, "chat", stored)
     assert worker.model_router_registry.get_nimbus_params("chat")["cloud_ttft"]["fixed_ms"] == 120.0
+
+
+async def test_reenabling_catalog_nimbus_routewise_from_fixed_enforces_canary_weight_guard(worker):
+    prod = worker.router.routes["chat"].adapters[0][0]
+    staging = _compat_adapter(
+        model_id="chat",
+        provider="openrouter",
+        endpoint_id="staging-canary",
+        base_url="https://staging.example/v1",
+        provider_model_id="cloud-model",
+    )
+    static_local = _compat_adapter(
+        model_id="chat",
+        provider="sglang",
+        endpoint_id="static-local",
+        base_url="http://127.0.0.1:30099/v1",
+        provider_model_id="local-model",
+    )
+    static_local.config.deployment_type = "self_hosted"
+    static_local.config.admission = "nimbus"
+    static_local.config.admission_lease_socket = "/tmp/static.sock"
+    worker.router.register_route("chat", [(prod, 99.0), (staging, 1.0), (static_local, 1.0)])
+    worker.model_router_registry._configs["chat"] = {
+        "router": "nimbus",
+        "router_params": {
+            "cloud_ttft": {"fixed_ms": 120.0, "per_input_token_ms": 0.02},
+            "routewise": {},
+        },
+    }
+    await routes._apply_stored_strategy(worker, "chat", "fixed")
+    assert worker.model_router_registry.get_router_name("chat") == "fixed"
+
+    reenable = {
+        "active": True,
+        "remote_strategy": "routewise",
+        "cloud_ttft": {"fixed_ms": 120.0, "per_input_token_ms": 0.02},
+        "cloud_max_input_tokens": None,
+        "engines": [],
+    }
+    with pytest.raises(HTTPException, match="staging-canary") as exc_info:
+        await routes.validate_nimbus_model(
+            worker, worker.operational_store, "chat", reenable, "nimbus"
+        )
+    assert exc_info.value.status_code == 422
+
+    # Equal cloud weights pass even if the local Nimbus route carries a different YAML weight.
+    worker.router.register_route("chat", [(prod, 10.0), (staging, 10.0), (static_local, 1.0)])
+    await routes.validate_nimbus_model(worker, worker.operational_store, "chat", reenable, "nimbus")
+
+
+async def test_exit_to_fixed_skips_dns_on_uncached_worker_with_dead_local_engine(
+    worker, monkeypatch
+):
+    async def fail_dns(url: str) -> None:
+        raise HTTPException(422, f"base_url host could not be resolved: {url}")
+
+    monkeypatch.setattr(routes, "_validate_base_url", fail_dns)
+    dead = _model()
+    dead["engines"][0]["base_url"] = "http://dead-gpu.internal:30000/v1"
+    inactive = dead | {"active": False}
+
+    # New inactive engine still validates DNS so typos are caught on Add engine.
+    with pytest.raises(HTTPException, match="could not be resolved"):
+        await routes.validate_nimbus_model(
+            worker, worker.operational_store, "chat", inactive, "fixed", previous_engines=()
+        )
+
+    # Exiting Nimbus with an already-saved dead engine skips DNS even on an uncached worker.
+    await routes.validate_nimbus_model(
+        worker,
+        worker.operational_store,
+        "chat",
+        inactive,
+        "fixed",
+        previous_engines=dead["engines"],
+    )

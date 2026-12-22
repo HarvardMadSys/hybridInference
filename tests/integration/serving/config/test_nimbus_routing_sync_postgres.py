@@ -136,9 +136,33 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
                 "/admin/nimbus/model",
                 params={"model_id": MODEL},
                 json=body
-                | {"expected_epoch": data["epoch"], "expected_revision": data["revision"]},
+                | {
+                    "expected_epoch": data["epoch"],
+                    "expected_revision": data["revision"],
+                    "expected_strategy": data["strategy"],
+                },
             )
             assert response.status_code == 200, response.text
+
+        # Concurrent strategy change by another administrator must not be silently overwritten.
+        stale = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
+        assert stale["strategy"] == "fixed"
+        await store.set_setting(f"model_router_strategy:{MODEL}", "routewise", "str", None)
+        conflict = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                **body,
+                "strategy": "fixed",
+                "cloud_ttft": None,
+                "expected_epoch": stale["epoch"],
+                "expected_revision": stale["revision"],
+                "expected_strategy": stale["strategy"],
+            },
+        )
+        assert conflict.status_code == 409
+        assert (await store.get_setting(f"model_router_strategy:{MODEL}"))["value"] == "routewise"
+        await store.set_setting(f"model_router_strategy:{MODEL}", "fixed", "str", None)
 
         await save()
         assert writer.model_router_registry.get_router_name(MODEL) == "nimbus"

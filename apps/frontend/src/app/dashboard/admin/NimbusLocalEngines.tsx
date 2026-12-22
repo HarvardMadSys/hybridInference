@@ -363,12 +363,22 @@ export function NimbusLocalEngines({
 
   function row(engine: NimbusEngine | undefined, instance?: NimbusInstance) {
     const address = instance?.engine_url ?? engine?.base_url;
-    const removable =
+    const requiredByActivePolicy = Boolean(data?.model.active) && !staticCount;
+    const processStopped =
       !engine?.instance_id ||
       (!instance?.enabled &&
         instance?.state === 'stopped' &&
         data?.manager_reachable &&
         data.manager_applied);
+    const removable = processStopped && !requiredByActivePolicy;
+    const removeHint = !processStopped
+      ? 'Stop the process and wait for the manager to confirm it has stopped.'
+      : requiredByActivePolicy
+        ? 'Switch Routing policy to Fixed or RouteWise before removing the local engine.'
+        : undefined;
+    const lockExternalEnabled = Boolean(
+      engine && !engine.instance_id && !engine.disabled && requiredByActivePolicy,
+    );
     return (
       <article
         key={engine?.route_id ?? instance?.instance_id}
@@ -410,10 +420,17 @@ export function NimbusLocalEngines({
                   Enabled
                 </label>
               ) : engine && !engine.instance_id ? (
-                <label className="inline-flex items-center gap-2 whitespace-nowrap text-[12px] text-gray-700">
+                <label
+                  className="inline-flex items-center gap-2 whitespace-nowrap text-[12px] text-gray-700"
+                  title={
+                    lockExternalEnabled
+                      ? 'Switch Routing policy to Fixed or RouteWise before disabling the local engine.'
+                      : undefined
+                  }
+                >
                   <Switch
                     checked={!engine.disabled}
-                    disabled={disabled}
+                    disabled={disabled || lockExternalEnabled}
                     onCheckedChange={() => toggleRoute(engine)}
                   />{' '}
                   Enabled
@@ -445,11 +462,7 @@ export function NimbusLocalEngines({
                   type="button"
                   className={`${BUTTON_DANGER} w-[76px] justify-center`}
                   disabled={disabled || !removable}
-                  title={
-                    removable
-                      ? undefined
-                      : 'Stop the process and wait for the manager to confirm it has stopped.'
-                  }
+                  title={removeHint}
                   onClick={() => remove(engine)}
                 >
                   Remove

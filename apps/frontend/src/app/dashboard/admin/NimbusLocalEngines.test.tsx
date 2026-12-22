@@ -289,6 +289,7 @@ describe('Nimbus management', () => {
   it('adds an external engine without creating a managed process or changing policy', async () => {
     snapshot.instances = [];
     snapshot.model.engines = [];
+    snapshot.strategy = 'fixed';
     show();
     await screen.findByText('No local routes configured.');
     fireEvent.click(button('Add local engine'));
@@ -409,6 +410,7 @@ describe('Nimbus management', () => {
   it('validates the profile, previews a file and sends only explicit SLO overrides after reauthentication', async () => {
     snapshot.instances = [];
     snapshot.model.engines = [];
+    snapshot.strategy = 'fixed';
     show();
     await screen.findByText('No local routes configured.');
     fireEvent.click(button('Add local engine'));
@@ -471,8 +473,39 @@ describe('Nimbus management', () => {
       ],
       expected_epoch: '10',
       expected_revision: 3,
+      expected_strategy: 'fixed',
       password: 'test-only',
     });
+  });
+
+  it('locks engine removal and external disable while Nimbus is active, but keeps managed stop enabled', async () => {
+    snapshot.strategy = 'nimbus';
+    snapshot.model.active = true;
+    snapshot.instances = [stopped];
+    show();
+    const removeBtn = await screen.findByRole('button', { name: 'Remove' });
+    expect(removeBtn).toBeDisabled();
+    expect(removeBtn).toHaveAttribute(
+      'title',
+      expect.stringContaining('Switch Routing policy to Fixed or RouteWise before removing'),
+    );
+
+    cleanup();
+    client.clear();
+    snapshot.instances = [instance];
+    show();
+    expect(await screen.findByRole('switch', { name: 'Enabled' })).toBeEnabled();
+
+    cleanup();
+    client.clear();
+    snapshot.instances = [];
+    snapshot.model.engines = [
+      { ...engine, instance_id: null, admission_lease_socket: '/external.sock' },
+    ];
+    show();
+    const extSwitch = await screen.findByRole('switch', { name: 'Enabled' });
+    expect(extSwitch).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled();
   });
 
   it('keeps engine URLs immutable and requires an explicit TCP endpoint in strict mode', async () => {
