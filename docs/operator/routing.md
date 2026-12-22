@@ -547,6 +547,10 @@ on its cloud input limit.
 
 #### Start the manager
 
+On a standard source checkout, `make up` starts the manager and waits for its control socket. It starts no engine until you enable one in Admin. Use `make up NIMBUS_MANAGER=0` to skip startup. This leaves a running manager alone. `make down` stops it with the stack.
+
+Example, distribution and pinned-image deployments manage this service separately. For a prebuilt image, pin `ghcr.io/harvardmadsys/hybridinference-nimbus-manager` to the digest in the manager release job summary. Keep that pin across gateway upgrades. Drain active leases before replacing the manager to avoid interrupting streams.
+
 With Docker Compose, recreate existing backend containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single

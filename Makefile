@@ -379,9 +379,22 @@ up:  ## Start all services
 	$(COMPOSE) up -d --wait example-provider
 	$(COMPOSE) up -d --no-deps backend
 else
+# Keep the profile out of broad Compose build/restart operations. Targeting a
+# profiled service explicitly starts it without enabling the profile elsewhere.
+# Image-pinned deployments and distributions own their manager lifecycle.
+NIMBUS_MANAGER ?= 1
+ifeq ($(strip $(DISTRIBUTION_PATH)$(ARTIFACT_ENV_FILE)),)
+# Include both the manager and pgAdmin even when the shell that ran up has
+# gone away. A single --profile would override COMPOSE_PROFILES=admin.
+_DOWN_PROFILES := --profile '*'
+ifeq ($(NIMBUS_MANAGER),1)
+_START_MANAGER = $(COMPOSE) up -d --no-deps --no-recreate --wait --wait-timeout 60 nimbus-manager
+endif
+endif
 up: docker-volumes  ## Start all services, after applying the schema migrations
 	$(MIGRATE_DB)
 	$(MIGRATE)
+	$(_START_MANAGER)
 ifeq ($(_STANDALONE),yes)
 	$(COMPOSE) up -d --wait
 	@printf '\nHybridInference is ready!\nConsole: http://localhost:%s\nAPI: http://localhost:%s/v1\n' "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
@@ -486,7 +499,7 @@ demo-reset: _require-demo  ## Stop the full demo and delete its local database
 	$(DEMO_COMPOSE) down --volumes --remove-orphans
 
 down:  ## Stop all services
-	$(COMPOSE) down
+	$(COMPOSE) $(_DOWN_PROFILES) down
 
 restart:  ## Restart all services (or: make restart s=backend)
 ifdef s

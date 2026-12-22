@@ -116,6 +116,18 @@ def test_standalone_uses_docker_login_without_writing_env(tmp_path, fresh_clone,
     assert not (tmp_path / ".env").exists()
 
 
+def test_source_up_starts_one_independent_manager(tmp_path, fresh_clone):
+    start = "up -d --no-deps --no-recreate --wait --wait-timeout 60 nimbus-manager"
+    assert fresh_clone("-n", "up").count(start) == 1
+    assert "nimbus-manager" not in fresh_clone("-n", "up", "NIMBUS_MANAGER=0")
+    assert "nimbus-manager" not in fresh_clone("-n", "build")
+    assert "--profile '*' down" in fresh_clone("-n", "down")
+    pin = tmp_path / ".ops/none/images.env"
+    pin.parent.mkdir(parents=True)
+    pin.touch()
+    assert "nimbus-manager" not in fresh_clone("-n", "up")
+
+
 def test_standalone_waits_and_uses_published_ports_without_piping_the_code(tmp_path, fresh_clone):
     output = fresh_clone("up", FRONTEND_PORT="13001", BACKEND_PORT="18080")
     assert "up -d --wait" in output
@@ -141,7 +153,7 @@ def test_setup_code_is_only_requested_on_an_interactive_terminal(tmp_path, fresh
 
 def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
     fresh_clone("up", DB_NAME="mydb", DB_USER="myuser", DB_PASSWORD="test-only")
-    assert (tmp_path / "defaults").read_text() == "/dev/null mydb myuser test-only " * 3
+    assert (tmp_path / "defaults").read_text() == "/dev/null mydb myuser test-only " * 4
     assert not (tmp_path / ".env").exists()
 
 
@@ -162,6 +174,7 @@ def test_existing_login_and_overlays_do_not_switch_to_the_managed_volume(tmp_pat
             (overlay / "EXAMPLE_OVERLAY").touch()
         dry = fresh_clone("-n", "up", f"DISTRIBUTION={name}")
         assert "--env-file .env" not in dry and STANDALONE not in dry
+        assert "nimbus-manager" not in dry
     assert not dotenv.exists()
 
 

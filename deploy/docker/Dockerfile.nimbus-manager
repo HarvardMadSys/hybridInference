@@ -15,4 +15,8 @@ COPY --from=builder /app/.venv .venv
 ENV PATH="/app/.venv/bin:$PATH" \
     HF_HOME=/app/var/data/huggingface
 COPY apps/backend/serving/nimbus_manager/ serving/nimbus_manager/
+# A stale socket can survive a crash. Read the control API without assuming
+# any engine is configured or requiring a TCP port.
+HEALTHCHECK --interval=30s --start-period=10s --timeout=5s --retries=3 \
+    CMD ["python", "-c", "import http.client, socket; c = http.client.HTTPConnection('localhost'); c.sock = socket.socket(socket.AF_UNIX); c.sock.settimeout(3); c.sock.connect('/run/nimbus/manager.sock'); c.request('GET', '/v1/state'); raise SystemExit(c.getresponse().status != 200)"]
 CMD ["python", "-m", "serving.nimbus_manager", "--runtime-dir", "/run/nimbus"]
