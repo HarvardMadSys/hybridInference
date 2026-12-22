@@ -40,6 +40,7 @@ EXPECTED_SUCCESS_LOG_KEYS = frozenset(
         "provider",
         "prompt",
         "response",
+        "unfiltered_response",
         "usage",
         "latency_ms",
         "status_code",

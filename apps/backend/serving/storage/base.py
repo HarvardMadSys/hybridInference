@@ -3134,6 +3134,7 @@ class LogStore(ABC):
         upstream_cost_usd: float | None = None,
         request_payload: dict[str, Any] | None = None,
         served_model_id: str | None = None,
+        unfiltered_response: dict[str, Any] | None = None,
     ) -> None:
         """Insert a single request log row. Idempotent (ON CONFLICT DO NOTHING)."""
 

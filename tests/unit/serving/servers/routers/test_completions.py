@@ -1222,6 +1222,44 @@ async def test_true_empty_terminal_stream_logs_warning_and_db_empty_response(
 
 
 @pytest.mark.asyncio
+async def test_a_buffered_reply_is_logged_with_the_reasoning_its_client_declined(mock_log_store):
+    """The row's output flags are read from it: a reply cut off while reasoning isn't empty."""
+
+    class ReasoningOnlyAdapter(DummyAdapter):
+        async def chat_completion(self, messages, **params):
+            message = {"role": "assistant", "content": None, "reasoning_content": "Let me see."}
+            return {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": self.config.id,
+                "choices": [{"index": 0, "message": message, "finish_reason": "length"}],
+            }
+
+    router = FixedRouter()
+    router.register_route("m", [(ReasoningOnlyAdapter(_mk_cfg("m")), 1.0)])
+    app = FastAPI(title="Declined Reasoning App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        reply = await client.post(
+            "/v1/chat/completions",
+            json={"model": "m", "messages": [{"role": "user", "content": "Hi"}]},
+            headers={"X-Reasoning-Passthrough": "false"},
+        )
+
+    assert "reasoning_content" not in reply.json()["choices"][0]["message"]
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert "reasoning_content" not in db_kwargs["response"]["choices"][0]["message"]
+    unfiltered = db_kwargs["unfiltered_response"]["choices"][0]["message"]
+    assert unfiltered["reasoning_content"] == "Let me see."
+
+
+@pytest.mark.asyncio
 async def test_streaming_upstream_error_body_logged_to_db(monkeypatch, mock_log_store):
     """Streaming upstream HTTP errors should persist the upstream body for operators."""
     upstream_body = (

@@ -39,6 +39,7 @@ from serving.storage.erasure_fence import (
 )
 from serving.storage.payload_dedup import strip_duplicated_payload_keys
 from serving.storage.pools import history_read_connection
+from serving.storage.response_flags import output_metadata
 from serving.storage.utils import (
     agent_name_from_prompt,
     calculate_cost,
@@ -331,6 +332,7 @@ class PostgresLogStore(LogStore):
         upstream_cost_usd: float | None = None,
         request_payload: dict[str, Any] | None = None,
         served_model_id: str | None = None,
+        unfiltered_response: dict[str, Any] | None = None,
     ) -> None:
         """Insert a single request log row.
 
@@ -341,6 +343,10 @@ class PostgresLogStore(LogStore):
         diverges from the client-requested ``model_id`` (aliasing / rerouting).
         Defaults to ``model_id``. The served endpoint is recovered from the
         routing ``metadata`` and stored alongside it.
+
+        unfiltered_response: the response before reasoning the client asked not
+        to get was removed, when ``response`` is without it. Only its flags are
+        kept (``response_flags``): a reply cut off while reasoning isn't empty.
 
         Nothing is written under an experiment's shadow, which keeps its row
         (:mod:`serving.experiments.isolation`).
@@ -445,6 +451,20 @@ class PostgresLogStore(LogStore):
         agent = agent_name_from_prompt(prompt, system=system_field)
         if agent is not None:
             sanitized_metadata = {**(sanitized_metadata or {}), "agent": agent}
+        # What is wrong with a response that came back as a success (a loop, no
+        # output, a missing tool call): derived here, so every surface has it,
+        # and recorded independent of full-content storage. The Anthropic
+        # surface keeps ``tool_choice`` in its body, the others in ``params``.
+        tool_choice = (params or {}).get("tool_choice")
+        if tool_choice is None and isinstance(request_payload, dict):
+            tool_choice = request_payload.get("tool_choice")
+        output_md = output_metadata(
+            response if unfiltered_response is None else unfiltered_response,
+            status_code=status_code,
+            tool_choice=tool_choice,
+        )
+        if output_md:
+            sanitized_metadata = {**(sanitized_metadata or {}), **output_md}
 
         # Promote the served model/endpoint into queryable columns. served_model
         # defaults to model_id (already the resolved model on the Anthropic

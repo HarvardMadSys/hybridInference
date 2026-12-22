@@ -763,6 +763,75 @@ msgstr ""
 "可以按会话筛选。会话 id 是客户端提供的标签，从不用于授权、计费或限流；超过 128 个字符或含控制字符的值会被丢弃。无论 "
 "`DB_STORE_FULL_CONTENT` 如何设置，都会记录会话 id。"
 
+#: ../operator/database.md
+msgid "Broken responses logged as successes"
+msgstr "记录为成功但实际损坏的响应"
+
+#: ../operator/database.md
+msgid ""
+"A model can answer 200 with output nobody can use. The gateway flags the "
+"clear cases in the row's metadata, whatever `DB_STORE_FULL_CONTENT` says. "
+"The flags in `output_flags` only inform: they change no response, charge "
+"or route."
+msgstr ""
+"模型可能返回 200，输出却无法使用。无论 `DB_STORE_FULL_CONTENT` 如何设置，网关都会在该行的 metadata 中标记明确的情况。`output_flags` 中的标记仅供参考：不会改变响应、计费或路由。"
+
+#: ../operator/database.md
+msgid "Metadata"
+msgstr "元数据"
+
+#: ../operator/database.md
+msgid "Meaning"
+msgstr "含义"
+
+#: ../operator/database.md
+msgid "`empty_completion` = `true`"
+msgstr "`empty_completion` = `true`"
+
+#: ../operator/database.md
+msgid ""
+"A 200 with no text, reasoning or tool call. Admin's Nimbus local and "
+"remote counts leave these rows out"
+msgstr "状态为 200，但没有文本、推理内容或工具调用。Admin 中 Nimbus 的本地和远程计数不包含这些行"
+
+#: ../operator/database.md
+msgid "`output_flags` has `repetitive_output`"
+msgstr "`output_flags` 包含 `repetitive_output`"
+
+#: ../operator/database.md
+msgid ""
+"A text ends in one unit of up to 2,000 characters repeated at least 8 "
+"times in a row, over at least 1,000 characters. Partial responses count, "
+"since clients often give up on a loop"
+msgstr ""
+"某段文本的结尾是同一个片段（最长 2,000 个字符）连续重复至少 8 次，且总长至少 1,000 个字符。不完整的响应也计入，因为客户端常常会中途放弃陷入循环的输出"
+
+#: ../operator/database.md
+msgid "`output_flags` has `garbled_output`"
+msgstr "`output_flags` 包含 `garbled_output`"
+
+#: ../operator/database.md
+msgid ""
+"At least a tenth of the end of a text is control or replacement "
+"characters"
+msgstr "某段文本的结尾部分至少有十分之一是控制字符或替换字符"
+
+#: ../operator/database.md
+msgid "`output_flags` has `missing_tool_call`"
+msgstr "`output_flags` 包含 `missing_tool_call`"
+
+#: ../operator/database.md
+msgid ""
+"The request demanded a tool call (`tool_choice` of `required`, `any` or a"
+" named tool) and the model finished without one. Tools offered and left "
+"unused aren't flagged"
+msgstr ""
+"请求要求调用工具（`tool_choice` 为 `required`、`any` 或指定的工具），但模型结束时没有调用。提供了工具而未使用不会标记"
+
+#: ../operator/database.md
+msgid "To count them by model and endpoint over the last day:"
+msgstr "按模型和端点统计最近一天的数量："
+
 #: ../operator/database.md:177
 msgid "Secrets for deleting accounts"
 msgstr "删除账号相关的密钥"

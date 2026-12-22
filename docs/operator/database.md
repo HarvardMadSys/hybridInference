@@ -191,6 +191,30 @@ labels, never used for authorization, billing or rate limits; values over 128
 characters or with control characters are dropped. They're recorded
 regardless of `DB_STORE_FULL_CONTENT`.
 
+### Broken responses logged as successes
+
+A model can answer 200 with output nobody can use. The gateway flags the clear
+cases in the row's metadata, whatever `DB_STORE_FULL_CONTENT` says. The flags
+in `output_flags` only inform: they change no response, charge or route.
+
+| Metadata | Meaning |
+|---|---|
+| `empty_completion` = `true` | A 200 with no text, reasoning or tool call. Admin's Nimbus local and remote counts leave these rows out |
+| `output_flags` has `repetitive_output` | A text ends in one unit of up to 2,000 characters repeated at least 8 times in a row, over at least 1,000 characters. Partial responses count, since clients often give up on a loop |
+| `output_flags` has `garbled_output` | At least a tenth of the end of a text is control or replacement characters |
+| `output_flags` has `missing_tool_call` | The request demanded a tool call (`tool_choice` of `required`, `any` or a named tool) and the model finished without one. Tools offered and left unused aren't flagged |
+
+To count them by model and endpoint over the last day:
+
+```sql
+SELECT served_model_id, served_endpoint_id, flag, COUNT(*) AS requests
+FROM api_logs
+CROSS JOIN LATERAL jsonb_array_elements_text(metadata->'output_flags') AS flag
+WHERE timestamp >= NOW() - INTERVAL '1 day'
+GROUP BY 1, 2, 3
+ORDER BY requests DESC;
+```
+
 ## Secrets for deleting accounts
 
 Permanently deleting a user writes a fingerprint of the account, keyed by

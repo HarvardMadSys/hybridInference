@@ -1743,6 +1743,7 @@ async def execute_chat(
         # policy (strict / passthrough), mirroring the streaming path contract.
         provider = "router"
         base_url = None
+        unfiltered_response = response if isinstance(response, dict) else None
         if isinstance(response, dict):
             sanitize_result = sanitize_response(response, serializer_mode)
             response = sanitize_result.response_json
@@ -1819,6 +1820,7 @@ async def execute_chat(
                     "provider": provider,
                     "prompt": messages,
                     "response": response,
+                    "unfiltered_response": unfiltered_response,
                     "usage": billed_usage,
                     "latency_ms": int((time.time() - start_time) * 1000),
                     "status_code": 200,
