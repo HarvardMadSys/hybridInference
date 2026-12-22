@@ -1780,16 +1780,16 @@ msgid "`GET /admin/nimbus/instances?model_id={id}`"
 msgstr ""
 
 #: ../operator/routing.md:0
-msgid "Read a model's Nimbus settings, managed process status, epoch and revision."
-msgstr "读取模型的 Nimbus 设置、托管进程状态、配置时期（epoch）和修订号（revision）。"
+msgid "Read a model's Nimbus settings, current strategy, managed process status, epoch and revision."
+msgstr "读取模型的 Nimbus 设置、当前策略、托管进程状态、配置时期（epoch）和修订号（revision）。"
 
 #: ../operator/routing.md:0
 msgid "`PUT /admin/nimbus/model?model_id={id}`"
 msgstr ""
 
 #: ../operator/routing.md:0
-msgid "Save local engines and the remote policy together. Supply the epoch and revision you read as `expected_epoch` and `expected_revision`."
-msgstr "同时保存本地引擎和云端策略。将读取的 epoch 和 revision 分别填入 `expected_epoch` 和 `expected_revision`。"
+msgid "Save local engines and the remote policy together. Supply the epoch, revision and strategy you read as `expected_epoch`, `expected_revision` and `expected_strategy`."
+msgstr "同时保存本地引擎和云端策略。将读取的 epoch、revision 和当前策略分别填入 `expected_epoch`、`expected_revision` 和 `expected_strategy`。"
 
 #: ../operator/routing.md:0
 msgid "`POST /admin/nimbus/instances/{id}/start`"

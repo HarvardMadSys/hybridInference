@@ -643,7 +643,9 @@ def _routes_routewise_would_take_in_full(
     ]
 
 
-def _refuse_routewise_over_weighted_routes(services: AppServices, model_id: str) -> None:
+def _refuse_routewise_over_weighted_routes(
+    services: AppServices, model_id: str, *, check_current_router: bool = True
+) -> None:
     """Refuse switching a model to RouteWise while its route weights mean something.
 
     RouteWise does not split traffic by weight. It chooses each request's route
@@ -661,7 +663,11 @@ def _refuse_routewise_over_weighted_routes(services: AppServices, model_id: str)
     RouteWise is not switched, so it is not refused either.
     """
     registry = services.model_router_registry
-    if registry is not None and registry.get_router_name(model_id) == "routewise":
+    if (
+        check_current_router
+        and registry is not None
+        and registry.get_router_name(model_id) == "routewise"
+    ):
         return
     lighter = _routes_routewise_would_take_in_full(services, model_id)
     if not lighter:
@@ -6041,7 +6047,9 @@ async def update_provider_route_strategy(
                 for row in _raw_route_entries(route)
                 if not _nimbus_engine(row[0]) and row[0].config.admission != "nimbus"
             ],
-            lambda: _refuse_routewise_over_weighted_routes(services, canonical_model_id),
+            lambda: _refuse_routewise_over_weighted_routes(
+                services, canonical_model_id, check_current_router=False
+            ),
         )
     strategy_key = _model_strategy_setting_key(canonical_model_id)
     previous_setting: Any = None
@@ -9821,7 +9829,9 @@ async def validate_nimbus_model(
             services,
             route,
             routewise_entries,
-            lambda: _refuse_routewise_over_weighted_routes(services, model_id),
+            lambda: _refuse_routewise_over_weighted_routes(
+                services, model_id, check_current_router=False
+            ),
         )
     await _append_nimbus_engines(
         services,

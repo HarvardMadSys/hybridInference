@@ -149,6 +149,7 @@ def _request(engines, **changes):
         {
             "expected_epoch": "0",
             "expected_revision": 7,
+            "expected_strategy": "nimbus",
             "strategy": "nimbus",
             "remote_strategy": "fixed",
             "cloud_ttft": {"fixed_ms": 150, "per_input_token_ms": 0.01},
@@ -212,6 +213,17 @@ def test_managed_edits_preserve_restart_generation_and_cloud_only_keeps_process(
 def test_reject_multiple_local_engines_per_model():
     with pytest.raises(ValueError):
         _request([MANAGED, EXTERNAL])
+    with pytest.raises(ValueError):
+        SaveNimbusModelRequest.model_validate(
+            {
+                "expected_epoch": "0",
+                "expected_revision": 7,
+                "strategy": "nimbus",
+                "remote_strategy": "fixed",
+                "cloud_ttft": {"fixed_ms": 150, "per_input_token_ms": 0.01},
+                "engines": [MANAGED],
+            }
+        )
 
 
 @pytest.mark.parametrize(

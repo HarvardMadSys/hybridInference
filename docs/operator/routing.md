@@ -780,8 +780,8 @@ Admin routing endpoints, all requiring admin authentication:
 | `POST` / `DELETE /admin/routing/provider-route-removals/{model_id}/{route_id}` | Delete or restore a registry route in this deployment, leaving the catalog unchanged. |
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
-| `GET /admin/nimbus/instances?model_id={id}` | Read a model's Nimbus settings, managed process status, epoch and revision. |
-| `PUT /admin/nimbus/model?model_id={id}` | Save local engines and the remote policy together. Supply the epoch and revision you read as `expected_epoch` and `expected_revision`. |
+| `GET /admin/nimbus/instances?model_id={id}` | Read a model's Nimbus settings, current strategy, managed process status, epoch and revision. |
+| `PUT /admin/nimbus/model?model_id={id}` | Save local engines and the remote policy together. Supply the epoch, revision and strategy you read as `expected_epoch`, `expected_revision` and `expected_strategy`. |
 | `POST /admin/nimbus/instances/{id}/start` | Start a managed process. Use `/stop` or `/restart` for the other actions. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one. See [Queue-wait offload](#queue-wait-offload). |
 | `/admin/provider-definitions` | The provider registry: `GET`, `POST` (custom, key optional), `PATCH` / `DELETE .../{provider}`. `POST .../verify` and `POST .../discover` probe a server or list its models without saving. |

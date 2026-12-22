@@ -87,6 +87,44 @@ def _committed_strategy(
     return provider_routes._strategy_for_model(services, model_id)
 
 
+async def _sync_worker_for_validation(
+    services: AppServices,
+    op_store,
+    model_id: str,
+    current_strategy: str | None,
+    target_strategy: str,
+    remote_strategy: str,
+) -> None:
+    """Bring a lagging worker to the committed routing and weight state before validation."""
+    if getattr(services, "router", None) is None:
+        return
+    if (sync := getattr(services, "routing_sync", None)) is not None:
+        await sync.refresh()
+        if model_id in sync.failed:
+            raise HTTPException(409, _CONFLICT)
+    if target_strategy == "routewise" or (
+        target_strategy == "nimbus" and remote_strategy == "routewise"
+    ):
+        weight_resolver = getattr(services, "weight_override_resolver", None)
+        load_all = getattr(weight_resolver, "load_all", None)
+        if callable(load_all):
+            await load_all()
+    if (
+        current_strategy is not None
+        and op_store is not None
+        and model_id in services.router.routes
+        and provider_routes._strategy_for_model(services, model_id) != current_strategy
+    ):
+        async with model_router_transition_lock(services, model_id):
+            if provider_routes._strategy_for_model(services, model_id) != current_strategy:
+                stored = await provider_routes.read_stored_model_routes(op_store)
+                await provider_routes.reconcile_model_from_store(
+                    services, op_store, model_id, stored.get(model_id)
+                )
+        if provider_routes._strategy_for_model(services, model_id) != current_strategy:
+            raise HTTPException(409, _CONFLICT)
+
+
 @router.get("/instances")
 async def list_instances(
     model_id: str | None = None,
@@ -439,11 +477,7 @@ async def save_model(
     )
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
     current_strategy = _committed_strategy(services, model_id, models, settings.get(key))
-    if (
-        payload.expected_strategy is not None
-        and current_strategy is not None
-        and payload.expected_strategy != current_strategy
-    ):
+    if current_strategy is not None and payload.expected_strategy != current_strategy:
         raise HTTPException(409, _CONFLICT)
     old_model = models.get(model_id, {})
     try:
@@ -455,8 +489,22 @@ async def save_model(
         await ask_then_confirm_administrator(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
+    await _sync_worker_for_validation(
+        services,
+        writer.store,
+        model_id,
+        current_strategy,
+        payload.strategy,
+        payload.remote_strategy,
+    )
 
     async with model_router_transition_lock(services, model_id):
+        if (
+            current_strategy is not None
+            and getattr(services, "router", None) is not None
+            and provider_routes._strategy_for_model(services, model_id) != current_strategy
+        ):
+            raise HTTPException(409, _CONFLICT)
         await provider_routes.validate_nimbus_model(
             services,
             writer.store,

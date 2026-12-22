@@ -74,6 +74,7 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
             client.headers["Authorization"] = "Bearer test-admin"
             engine = {"base_url": SPEC["engine_url"], "provider_model_id": "served", "spec": SPEC}
             body = version(0) | {
+                "expected_strategy": "fixed",
                 "strategy": "nimbus",
                 "remote_strategy": "fixed",
                 "cloud_ttft": {"fixed_ms": 200, "per_input_token_ms": 0.04},
@@ -104,7 +105,13 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
             assert detail["instances"][0]["pid"] is None
             assert (
                 await client.put(
-                    MODEL, json=body | version(1) | {"engines": [engine | {"instance_id": "other"}]}
+                    MODEL,
+                    json=body
+                    | version(1)
+                    | {
+                        "expected_strategy": "nimbus",
+                        "engines": [engine | {"instance_id": "other"}],
+                    },
                 )
             ).status_code == 422
 
@@ -132,6 +139,7 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
                 assert saved["enabled"] is (action != "stop")
             assert saved["restart_generation"] == 1
             remove = version(5) | {
+                "expected_strategy": "nimbus",
                 "strategy": "routewise",
                 "remote_strategy": "fixed",
                 "engines": [],
@@ -188,12 +196,20 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path):
                     "admission_lease_socket": "/tmp/static-nimbus.sock",
                 }
             )
-            static = body | version(6) | {"engines": [], "remote_strategy": "routewise"}
+            static = (
+                body
+                | version(6)
+                | {
+                    "expected_strategy": "routewise",
+                    "engines": [],
+                    "remote_strategy": "routewise",
+                }
+            )
             response = await client.put(MODEL, json=static)
             assert response.status_code == 200, response.text
             assert (await nimbus_routes.load(store))[MODEL_ID]["active"]
             assert (await store.get_setting(STRATEGY_KEY))["value"] == "routewise"
-            fixed = static | version(7) | {"strategy": "fixed"}
+            fixed = static | version(7) | {"expected_strategy": "nimbus", "strategy": "fixed"}
             assert (await client.put(MODEL, json=static)).status_code == 409
             response = await client.put(MODEL, json=fixed)
             assert response.status_code == 200, response.text

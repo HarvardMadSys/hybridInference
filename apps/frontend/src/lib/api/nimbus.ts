@@ -133,15 +133,20 @@ async function putNimbus(
 }
 
 export function saveNimbusModel(
-  version: NimbusVersion & { strategy?: RemoteStrategy | 'nimbus' },
+  version: NimbusVersion & {
+    strategy?: RemoteStrategy | 'nimbus';
+    model?: Pick<NimbusModel, 'active'>;
+  },
   modelId: string,
   model: NimbusModelInput,
   password?: string,
 ) {
+  const expected_strategy =
+    model.expected_strategy ?? version.strategy ?? (version.model?.active ? 'nimbus' : 'fixed');
   return putNimbus(
     `/admin/nimbus/model?model_id=${encodeURIComponent(modelId)}`,
     version,
-    version.strategy ? { ...model, expected_strategy: version.strategy } : model,
+    { ...model, expected_strategy },
     password,
   );
 }

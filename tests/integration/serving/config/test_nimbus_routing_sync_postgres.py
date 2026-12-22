@@ -148,6 +148,18 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         stale = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
         assert stale["strategy"] == "fixed"
         await store.set_setting(f"model_router_strategy:{MODEL}", "routewise", "str", None)
+        missing_expected = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                **body,
+                "strategy": "fixed",
+                "cloud_ttft": None,
+                "expected_epoch": stale["epoch"],
+                "expected_revision": stale["revision"],
+            },
+        )
+        assert missing_expected.status_code == 422
         conflict = await client.put(
             "/admin/nimbus/model",
             params={"model_id": MODEL},
@@ -162,7 +174,56 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
         )
         assert conflict.status_code == 409
         assert (await store.get_setting(f"model_router_strategy:{MODEL}"))["value"] == "routewise"
+
+        # A lagging worker still running RouteWise in memory must sync before validating
+        # Nimbus + RouteWise after another worker switched the model to Fixed with 99:1 weights.
+        await nimbus_routes.bump(pool, {MODEL})
+        await writer.routing_sync.refresh()
+        await reader.routing_sync.refresh()
+        assert writer.model_router_registry.get_router_name(MODEL) == "routewise"
+        assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
+        canary_route = f"{MODEL}:canary-9002"
+        await store.upsert_provider_route_candidate(
+            MODEL,
+            canary_route,
+            "on_demand",
+            PROVIDER,
+            None,
+            "http://127.0.0.1:9002/v1",
+            None,
+            MODEL,
+            None,
+            None,
+            0.01,
+            {"prompt": "0", "completion": "0"},
+            None,
+            None,
+            deployment_type="provider_api",
+        )
         await store.set_setting(f"model_router_strategy:{MODEL}", "fixed", "str", None)
+        await nimbus_routes.bump(pool, {MODEL})
+        await reader.routing_sync.refresh()
+        assert reader.model_router_registry.get_router_name(MODEL) == "fixed"
+        # writer has NOT refreshed yet and still holds RouteWise in memory.
+        assert writer.model_router_registry.get_router_name(MODEL) == "routewise"
+        lagging_attempt = await client.put(
+            "/admin/nimbus/model",
+            params={"model_id": MODEL},
+            json={
+                **body,
+                "remote_strategy": "routewise",
+                "expected_epoch": stale["epoch"],
+                "expected_revision": stale["revision"],
+                "expected_strategy": "fixed",
+            },
+        )
+        assert lagging_attempt.status_code == 422, lagging_attempt.text
+        assert "routewise does not split traffic by route weight" in lagging_attempt.text
+        assert await nimbus_routes.load(store) == {}
+        await store.delete_provider_route_candidate(MODEL, canary_route)
+        await nimbus_routes.bump(pool, {MODEL})
+        await writer.routing_sync.refresh()
+        await reader.routing_sync.refresh()
 
         await save()
         assert writer.model_router_registry.get_router_name(MODEL) == "nimbus"
