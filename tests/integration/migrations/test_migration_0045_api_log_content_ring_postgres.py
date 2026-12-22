@@ -244,6 +244,76 @@ async def test_erasure_gate_blocks_older_releases_once_ring_holds_data(scratch):
         )
 
 
+async def test_rollup_coverage_backfills_pre_ring_days_without_hiding_rollback_days(scratch):
+    """Pre-ring coverage days become TRUE on upgrade; rollback days with ring tools stay FALSE."""
+    pre_ring_day = dt.date(2026, 12, 1)
+    no_ring_day = dt.date(2026, 12, 2)
+    rollback_day = dt.date(2026, 12, 7)
+
+    await mig.upgrade(scratch, PREVIOUS)
+    async with mig.connected(scratch) as conn:
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage (day, definition, usage_definition) "
+            "VALUES ($1, 'def', 'udef')",
+            pre_ring_day,
+        )
+
+    await mig.upgrade(scratch, REVISION)
+
+    async with mig.connected(scratch) as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT content_ring_aware FROM user_usage_daily_coverage WHERE day = $1",
+                pre_ring_day,
+            )
+            is True
+        )
+        # Simulate a rollback: an older worker omits content_ring_aware (defaults to FALSE)
+        # on a day whose ring slot holds tool sets, and on another day without ring tool sets.
+        rollback_slot = await conn.fetchval(
+            "SELECT api_log_content_slot(($1::timestamp AT TIME ZONE 'UTC'))", rollback_day
+        )
+        await conn.execute(
+            "INSERT INTO api_log_content (slot, day, log_id, user_key, tool_set_hash) "
+            "VALUES ($1, $2, -100, 'u1', '\\x01'::bytea)",
+            rollback_slot,
+            rollback_day,
+        )
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage (day, definition, usage_definition) "
+            "VALUES ($1, 'def', 'udef'), ($2, 'def', 'udef')",
+            no_ring_day,
+            rollback_day,
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT content_ring_aware FROM user_usage_daily_coverage WHERE day = $1",
+                rollback_day,
+            )
+            is False
+        )
+        rewound = await conn.execute(
+            f"UPDATE {VERSION_TABLE} SET version_num = '{PREVIOUS}' "
+            f"WHERE version_num = '{REVISION}'"
+        )
+    assert rewound == "UPDATE 1"
+
+    await mig.upgrade(scratch, REVISION)
+
+    async with mig.connected(scratch) as conn:
+        flags = {
+            r["day"]: r["content_ring_aware"]
+            for r in await conn.fetch(
+                "SELECT day, content_ring_aware FROM user_usage_daily_coverage"
+            )
+        }
+    assert flags == {
+        pre_ring_day: True,
+        no_ring_day: True,
+        rollback_day: False,
+    }
+
+
 async def test_the_revision_can_run_twice(scratch):
     """A downgrade keeps everything; the next upgrade finds it and goes on."""
     await mig.upgrade(scratch, REVISION)

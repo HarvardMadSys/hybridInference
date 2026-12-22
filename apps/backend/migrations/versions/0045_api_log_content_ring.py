@@ -175,13 +175,26 @@ INVALID_INDEX_SQL = "SELECT NOT indisvalid FROM pg_index WHERE indexrelid = to_r
 #: Mark whether a completed ``user_usage_daily`` day was counted with access to
 #: the content ring. Older releases omit this column on insert, leaving it
 #: ``FALSE``; when a ring-aware release resumes, any such day that still has
-#: ring-stored tool sets is automatically recounted.
-ROLLUP_COVERAGE_COLUMN = """
+#: ring-stored tool sets is automatically recounted. Pre-existing days that have
+#: no ring-stored tool sets are marked ``TRUE`` right away so live Users queries
+#: do not keep probing the ring for historical pre-ring days, while a rollback
+#: day with ring-stored tool sets remains ``FALSE`` even if this revision runs
+#: again after a downgrade.
+ROLLUP_COVERAGE_COLUMN = f"""
 DO $$
 BEGIN
     IF to_regclass('user_usage_daily_coverage') IS NOT NULL THEN
         ALTER TABLE user_usage_daily_coverage
             ADD COLUMN IF NOT EXISTS content_ring_aware BOOLEAN NOT NULL DEFAULT FALSE;
+        UPDATE user_usage_daily_coverage c
+        SET content_ring_aware = TRUE
+        WHERE NOT c.content_ring_aware
+          AND NOT EXISTS (
+              SELECT 1 FROM {CONTENT} r
+              WHERE r.slot = api_log_content_slot((c.day::timestamp AT TIME ZONE 'UTC'))
+                AND r.day = c.day
+                AND r.tool_set_hash IS NOT NULL
+          );
     END IF;
 END
 $$
@@ -478,10 +491,14 @@ BEGIN
         END IF;
     END IF;
 
-    -- Phase 3: Lock and TRUNCATE all remaining clean candidates together with
-    -- NOWAIT (never sleeping or deleting while any exclusive lock is held). If
-    -- a transient reader or new day races this step, the subtransaction rolls
-    -- back every exclusive lock first before retrying briefly or deleting.
+    -- Phase 3: Lock all remaining clean candidates together with NOWAIT (never
+    -- sleeping or deleting while any exclusive lock is held). The subtransaction
+    -- wraps ONLY locking and the wrapped-slot recheck (never mutating rows or
+    -- states), so lock contention or a newly wrapped slot rolls back every
+    -- exclusive lock cleanly without ever catching errors during TRUNCATE.
+    -- TRUNCATE runs only after all locks are secured, outside the EXCEPTION
+    -- block, so any unexpected failure propagates and rolls back the entire call
+    -- instead of misreporting rolled-back slots as truncated.
     grace_deadline := clock_timestamp() + interval '0.25 seconds';
     LOOP
         EXIT WHEN NOT ('cand' = ANY(states));
@@ -505,10 +522,18 @@ BEGIN
                         OR EXISTS (SELECT 1 FROM {TOOL_SETS} t WHERE t.slot = s AND t.day >= cutoff);
                 IF has_new THEN
                     failed_wrapped := true;
-                    RAISE EXCEPTION 'slot_wrapped';
+                    RAISE EXCEPTION 'slot_wrapped' USING ERRCODE = 'HY001';
                 END IF;
             END LOOP;
+            all_locked := true;
+        EXCEPTION
+            WHEN lock_not_available THEN
+                NULL;
+            WHEN SQLSTATE 'HY001' THEN
+                NULL;
+        END;
 
+        IF all_locked THEN
             FOR i IN 0..{SLOTS - 1} LOOP
                 CONTINUE WHEN states[i + 1] <> 'cand';
                 s := i;
@@ -519,15 +544,8 @@ BEGIN
                 EXECUTE 'TRUNCATE ' || parts;
                 states[i + 1] := 'done_truncate';
             END LOOP;
-            all_locked := true;
-        EXCEPTION
-            WHEN lock_not_available THEN
-                NULL;
-            WHEN raise_exception THEN
-                NULL;
-        END;
-
-        EXIT WHEN all_locked;
+            EXIT;
+        END IF;
 
         IF NOT failed_wrapped AND clock_timestamp() < grace_deadline THEN
             PERFORM pg_sleep(0.02);

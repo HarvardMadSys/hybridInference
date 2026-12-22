@@ -660,6 +660,157 @@ async def test_multi_slot_expire_does_not_hold_exclusive_locks_across_reader_wai
     )
 
 
+@pytest.mark.parametrize("errcode", ["P0001", "55P03"])
+async def test_expire_propagates_truncate_errors_and_never_misreports_rolled_back_slots(
+    pool, errcode
+):
+    """A failure during TRUNCATE propagates and rolls back earlier slots instead of reporting success."""
+    async with pool.acquire() as conn:
+        today = await _today(conn)
+        d1, d2 = today - dt.timedelta(days=10), today - dt.timedelta(days=9)
+        day_a, day_b = (d1, d2) if _slot(d1) < _slot(d2) else (d2, d1)
+        slot_a, slot_b = _slot(day_a), _slot(day_b)
+        await _place(conn, day_a, -21)
+        await _place(conn, day_b, -22)
+
+        part_b = f"api_log_content_s{slot_b:02d}"
+        fn_name = f"test_inject_truncate_err_{errcode.lower()}"
+        trig_name = f"trg_{fn_name}"
+        await conn.execute(
+            f"""
+            CREATE OR REPLACE FUNCTION {fn_name}() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                RAISE EXCEPTION 'injected truncate error' USING ERRCODE = '{errcode}';
+            END
+            $$
+            """
+        )
+        await conn.execute(
+            f"CREATE TRIGGER {trig_name} BEFORE TRUNCATE ON {part_b} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION {fn_name}()"
+        )
+        try:
+            with pytest.raises(asyncpg.PostgresError, match="injected truncate error"):
+                await conn.fetch(
+                    "SELECT * FROM api_log_content_expire($1)",
+                    today - dt.timedelta(days=8),
+                )
+            # Slot A's earlier TRUNCATE rolled back with the statement; no data is lost or misreported.
+            for table in _RING:
+                assert await _days(conn, table) == sorted([day_a, day_b])
+        finally:
+            await conn.execute(f"DROP TRIGGER IF EXISTS {trig_name} ON {part_b}")
+            await conn.execute(f"DROP FUNCTION IF EXISTS {fn_name}()")
+
+        # Once the failure condition is gone, a normal retry truncates both slots cleanly.
+        expired = await conn.fetch(
+            "SELECT * FROM api_log_content_expire($1) ORDER BY slot",
+            today - dt.timedelta(days=8),
+        )
+        assert sorted(tuple(r) for r in expired) == sorted(
+            [(slot_a, "truncate", 1), (slot_b, "truncate", 1)]
+        )
+        for table in _RING:
+            assert await _days(conn, table) == []
+
+
+async def test_expire_phase3_wrapped_race_rolls_back_locks_and_truncates_clean_slot(pool):
+    """A retained day appearing before Phase 3 locks falls back via HY001 without breaking other slots."""
+    warnings: list[str] = []
+
+    def _on_log(_conn: Any, msg: Any) -> None:
+        warnings.append(str(msg))
+
+    async with (
+        pool.acquire() as holder_conn,
+        pool.acquire() as writer_conn,
+        pool.acquire() as expire_conn,
+    ):
+        expire_conn.add_log_listener(_on_log)
+        try:
+            today = await _today(expire_conn)
+            day_wrap = today - dt.timedelta(days=18)
+            day_keep = today - dt.timedelta(days=2)
+            day_clean = today - dt.timedelta(days=10)
+            assert _slot(day_wrap) == _slot(day_keep)
+            assert _slot(day_clean) != _slot(day_wrap)
+
+            await _place(expire_conn, day_wrap, -31)
+            await _place(expire_conn, day_clean, -32)
+
+            expire_pid = await expire_conn.fetchval("SELECT pg_backend_pid()")
+            wrap_content_part = f"api_log_content_s{_slot(day_wrap):02d}"
+            h_tx = holder_conn.transaction()
+            await h_tx.start()
+            try:
+                # Hold a brief read lock on the wrap slot so expire pauses in Phase 2.
+                await holder_conn.fetchval(
+                    f"SELECT count(*) FROM api_log_messages_s{_slot(day_wrap):02d}"
+                )
+                expire_task = asyncio.create_task(
+                    expire_conn.fetch(
+                        "SELECT * FROM api_log_content_expire($1) ORDER BY slot",
+                        today - dt.timedelta(days=8),
+                    )
+                )
+                # Synchronize deterministically on Postgres state: wait until
+                # expire has finished Phase 1 (holds AccessShareLock on the wrap
+                # partition, with no DELETE/TRUNCATE lock taken yet) and is
+                # actively sleeping in Phase 2's wait loop (PgSleep).
+                loop = asyncio.get_running_loop()
+                wait_deadline = loop.time() + 10.0
+                in_phase2 = False
+                while loop.time() < wait_deadline:
+                    in_phase2 = bool(
+                        await writer_conn.fetchval(
+                            """
+                            SELECT EXISTS (
+                                SELECT 1 FROM pg_stat_activity
+                                WHERE pid = $1
+                                  AND state = 'active'
+                                  AND wait_event = 'PgSleep'
+                            )
+                            AND EXISTS (
+                                SELECT 1 FROM pg_locks
+                                WHERE pid = $1
+                                  AND relation = $2::regclass
+                                  AND mode = 'AccessShareLock'
+                                  AND granted
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM pg_locks
+                                WHERE pid = $1
+                                  AND relation = $2::regclass
+                                  AND mode IN ('RowExclusiveLock', 'AccessExclusiveLock')
+                            )
+                            """,
+                            expire_pid,
+                            wrap_content_part,
+                        )
+                    )
+                    if in_phase2:
+                        break
+                    assert not expire_task.done(), "expire finished before entering Phase 2 wait"
+                    await asyncio.sleep(0.01)
+                assert in_phase2, "timed out waiting for expire to enter Phase 2 wait loop"
+                # Insert a retained day into the same slot while expire waits lock-free in Phase 2.
+                await _place(writer_conn, day_keep, -33)
+            finally:
+                await h_tx.rollback()
+
+            expired = await asyncio.wait_for(expire_task, timeout=15)
+            remaining = {table: await _days(expire_conn, table) for table in _RING}
+        finally:
+            expire_conn.remove_log_listener(_on_log)
+
+    assert sorted(tuple(r) for r in expired) == sorted(
+        [(_slot(day_clean), "truncate", 1), (_slot(day_wrap), "delete", 1)]
+    )
+    assert remaining == {table: [day_keep] for table in _RING}
+    assert any("ring wrapped" in w for w in warnings)
+
+
 async def test_concurrent_writers_with_overlapping_messages_do_not_deadlock(pool):
     """Two writers inserting overlapping new messages in opposite orders never deadlock."""
     store = _writer(pool, "store")
