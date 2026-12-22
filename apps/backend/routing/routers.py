@@ -8,10 +8,12 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import random
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
@@ -292,7 +294,7 @@ class RoutingObservation:
             self.outcome = CompletionOutcome.UNKNOWN
 
 
-@dataclass
+@dataclass(slots=True)
 class _Affinity:
     """Per-user provider pin for one model. Times are monotonic.
 
@@ -322,6 +324,8 @@ def current_affinity_key() -> str | None:
 
 AFFINITY_TTL_SECONDS: float = 300.0
 AFFINITY_SWEEP_THRESHOLD: int = 1000
+AFFINITY_SWEEP_INTERVAL_SECONDS: float = 60.0
+AFFINITY_MAX_ENTRIES: int = 50_000
 AFFINITY_ENABLED: bool = True
 
 # Longest a pin may live, however busy its caller. The sliding TTL alone lets a
@@ -1147,7 +1151,13 @@ class FixedRouter:
             health_registry if health_registry is not None else EndpointHealthRegistry()
         )
         self._lock = threading.RLock()
-        self._affinity: dict[tuple[str, str], _Affinity] = {}
+        self._affinity: OrderedDict[tuple[str, str], _Affinity] = OrderedDict()
+        # Renewed pins capped by AFFINITY_MAX_AGE_SECONDS expire ahead of
+        # younger entries in LRU order; track them in a min-heap so they are
+        # reclaimed in O(log K) before capacity eviction touches any live pin.
+        self._early_affinity_expiries: list[tuple[float, tuple[str, str]]] = []
+        self._early_affinity_tracked: dict[tuple[str, str], float] = {}
+        self._last_affinity_sweep: float | None = None
         self.routes: dict[str, RouteConfig] = {}
         # Embedding models never enter ``routes`` (the weighted selection
         # table): /v1/embeddings dispatches to their adapter directly. This
@@ -1259,15 +1269,47 @@ class FixedRouter:
         if not affinity_key:
             return
         with self._lock:
-            self._affinity.pop((affinity_key, model_id), None)
+            key = (affinity_key, model_id)
+            self._affinity.pop(key, None)
+            self._early_affinity_tracked.pop(key, None)
 
     def _maybe_sweep_affinity_locked(self, now: float) -> None:
-        """Drop expired affinity entries. Caller must hold self._lock."""
+        """Drop expired affinity entries. Caller must hold self._lock.
+
+        Normal sliding-TTL pins expire in LRU order because every hit renews
+        ``expires_at`` and moves the pin to the tail, so peeling expired
+        entries from the head is O(1) amortized. Renewed pins capped by
+        ``AFFINITY_MAX_AGE_SECONDS`` can expire earlier than younger pins
+        ahead of them; those are indexed in ``_early_affinity_expiries`` so
+        they are reclaimed before capacity eviction ever drops a live pin. A
+        periodic full scan (at most once per ``AFFINITY_SWEEP_INTERVAL_SECONDS``
+        above ``AFFINITY_SWEEP_THRESHOLD``) handles any direct table mutations.
+        """
+        while self._affinity:
+            head_key, oldest = next(iter(self._affinity.items()))
+            if oldest.expires_at > now:
+                break
+            self._affinity.popitem(last=False)
+            self._early_affinity_tracked.pop(head_key, None)
+        while self._early_affinity_expiries and self._early_affinity_expiries[0][0] <= now:
+            exp_at, exp_key = heapq.heappop(self._early_affinity_expiries)
+            if self._early_affinity_tracked.get(exp_key) == exp_at:
+                self._early_affinity_tracked.pop(exp_key, None)
+            current = self._affinity.get(exp_key)
+            if current is not None and current.expires_at <= now:
+                del self._affinity[exp_key]
         if len(self._affinity) <= AFFINITY_SWEEP_THRESHOLD:
             return
-        expired = [k for k, a in self._affinity.items() if a.expires_at < now]
+        if (
+            self._last_affinity_sweep is not None
+            and 0.0 <= now - self._last_affinity_sweep < AFFINITY_SWEEP_INTERVAL_SECONDS
+        ):
+            return
+        self._last_affinity_sweep = now
+        expired = [k for k, a in self._affinity.items() if a.expires_at <= now]
         for k in expired:
             del self._affinity[k]
+            self._early_affinity_tracked.pop(k, None)
 
     # -- queue-wait offload (see routing.offload) ---------------------------
 
@@ -2564,9 +2606,10 @@ class FixedRouter:
         # already left behind. The entry is left alone rather than dropped: it is
         # still the right answer for the next ordinary selection.
         if pin_key and not require_target:
-            now = time.monotonic()
+            key = (pin_key, model_id)
             with self._lock:
-                entry = self._affinity.get((pin_key, model_id))
+                now = time.monotonic()
+                entry = self._affinity.get(key)
                 if entry is not None and entry.expires_at > now:
                     for adapter, _w in allowed:
                         if endpoint_id_for_adapter(adapter) == entry.endpoint_id:
@@ -2579,14 +2622,26 @@ class FixedRouter:
                             if self._prefill_load.should_keep_affinity(
                                 entry.endpoint_id, affinity_key=pin_key
                             ):
-                                entry.expires_at = _affinity_expiry(entry.created_at, now)
+                                new_expires = _affinity_expiry(entry.created_at, now)
+                                entry.expires_at = new_expires
+                                self._affinity.move_to_end(key)
+                                if new_expires < _affinity_expiry(now, now):
+                                    if self._early_affinity_tracked.get(key) != new_expires:
+                                        self._early_affinity_tracked[key] = new_expires
+                                        heapq.heappush(
+                                            self._early_affinity_expiries, (new_expires, key)
+                                        )
+                                else:
+                                    self._early_affinity_tracked.pop(key, None)
                                 return adapter
                             avoid_endpoint_id = entry.endpoint_id
                             break
                     else:
-                        del self._affinity[(pin_key, model_id)]
+                        del self._affinity[key]
+                        self._early_affinity_tracked.pop(key, None)
                 elif entry is not None:
-                    del self._affinity[(pin_key, model_id)]
+                    del self._affinity[key]
+                    self._early_affinity_tracked.pop(key, None)
         # The pin a backlog passed over is kept, not overwritten by this
         # request's pick: the caller goes back to the endpoint holding its prefix
         # once the queue there drains, which is what ``should_keep_affinity``
@@ -2645,14 +2700,20 @@ class FixedRouter:
     ) -> BaseAdapter:
         """Remember ``chosen`` for this conversation and return it."""
         if affinity_key:
-            now = time.monotonic()
+            key = (affinity_key, model_id)
             with self._lock:
-                self._affinity[(affinity_key, model_id)] = _Affinity(
+                now = time.monotonic()
+                self._affinity[key] = _Affinity(
                     endpoint_id=endpoint_id_for_adapter(chosen),
                     expires_at=_affinity_expiry(now, now),
                     created_at=now,
                 )
+                self._affinity.move_to_end(key)
+                self._early_affinity_tracked.pop(key, None)
                 self._maybe_sweep_affinity_locked(now)
+                while len(self._affinity) > AFFINITY_MAX_ENTRIES:
+                    evicted_key, _ = self._affinity.popitem(last=False)
+                    self._early_affinity_tracked.pop(evicted_key, None)
         return chosen
 
     def _weighted_draw(

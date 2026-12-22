@@ -173,3 +173,83 @@ def test_concurrent_acquires_yield_one_entry():
     # Exactly one entry survives; all picks are valid adapters.
     assert ("u_race", "m") in r._affinity
     assert all(c in {a, b} for c in chosen)
+
+
+@pytest.mark.unit
+def test_affinity_cap_evicts_least_recently_used_entry(monkeypatch):
+    import routing.routers as rr
+
+    monkeypatch.setattr(rr, "AFFINITY_MAX_ENTRIES", 3)
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    r.register_route("m", [(a, 1.0)])
+
+    r._record_affinity_and_return("m", a, "u1")
+    r._record_affinity_and_return("m", a, "u2")
+    r._record_affinity_and_return("m", a, "u3")
+
+    # Touch u1 via _select_adapter so it moves to the MRU tail; u2 is now LRU.
+    req_ctx.set({"affinity_key": "u1"})
+    assert r._select_adapter("m") is a
+
+    r._record_affinity_and_return("m", a, "u4")
+    assert set(r._affinity) == {("u1", "m"), ("u3", "m"), ("u4", "m")}
+
+
+@pytest.mark.unit
+def test_max_age_capped_expired_pin_is_reclaimed_before_evicting_live_pin(monkeypatch):
+    """An expired max-age pin near the LRU tail must be reclaimed before evicting any live pin."""
+    import routing.routers as rr
+
+    fake_now = [100_000.0]
+    monkeypatch.setattr(rr.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(rr, "AFFINITY_MAX_ENTRIES", 4)
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    r.register_route("m", [(a, 1.0)])
+
+    for uid in ("u1", "u2", "u3", "u4"):
+        r._record_affinity_and_return("m", a, uid)
+
+    # Age u1 to 10 seconds before AFFINITY_MAX_AGE_SECONDS and renew it so it moves to the tail.
+    r._affinity[("u1", "m")].created_at = fake_now[0] - (rr.AFFINITY_MAX_AGE_SECONDS - 10.0)
+    req_ctx.set({"affinity_key": "u1"})
+    assert r._select_adapter("m") is a
+    assert list(r._affinity)[-1] == ("u1", "m")
+
+    # Advance past u1's capped expiry (15s < 60s sweep interval and < 300s TTL for u2..u4).
+    fake_now[0] += 15.0
+    r._record_affinity_and_return("m", a, "u5")
+
+    # Expired u1 was reclaimed; live u2..u4 were NOT evicted.
+    assert set(r._affinity) == {("u2", "m"), ("u3", "m"), ("u4", "m"), ("u5", "m")}
+
+
+@pytest.mark.unit
+def test_affinity_writes_above_threshold_avoid_per_request_full_scan(monkeypatch):
+    import routing.routers as rr
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(rr.time, "monotonic", lambda: fake_now[0])
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+
+    for i in range(rr.AFFINITY_SWEEP_THRESHOLD + 1):
+        r._record_affinity_and_return("m", a, f"u{i}")
+    first_sweep = r._last_affinity_sweep
+    assert first_sweep == 1000.0
+
+    # Subsequent writes within the sweep interval must not trigger another full scan.
+    fake_now[0] += 1.0
+    for i in range(rr.AFFINITY_SWEEP_THRESHOLD + 1, 5000):
+        r._record_affinity_and_return("m", a, f"u{i}")
+    assert len(r._affinity) == 5000
+    assert r._last_affinity_sweep == first_sweep
+
+    # An out-of-order entry is reclaimed once the sweep interval passes.
+    r._affinity[("u4999", "m")].expires_at = fake_now[0] - 1.0
+    fake_now[0] += rr.AFFINITY_SWEEP_INTERVAL_SECONDS + 1.0
+    r._record_affinity_and_return("m", a, "u_trigger")
+    assert ("u4999", "m") not in r._affinity
+    assert ("u_trigger", "m") in r._affinity
+    assert r._last_affinity_sweep == fake_now[0]

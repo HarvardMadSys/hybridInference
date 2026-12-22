@@ -109,8 +109,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from collections import deque
-from contextlib import asynccontextmanager, suppress
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -129,7 +129,7 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
     from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
@@ -327,6 +327,60 @@ class EngineHold:
             admission.release()
 
 
+class _WaiterQueue:
+    """FIFO queue of unique ``asyncio.Future`` waiters with O(1) removal.
+
+    ``collections.deque.remove`` scans linearly from the head, so a wave of
+    client disconnects or queue-wait timeouts becomes O(W^2) on the event loop.
+    Backing the line with an ``OrderedDict`` keeps true O(1) FIFO dequeue via
+    ``popitem(last=False)`` and O(1) arbitrary removal on cancellation.
+    """
+
+    __slots__ = ("_items",)
+
+    def __init__(self) -> None:
+        self._items: OrderedDict[asyncio.Future[None], None] = OrderedDict()
+
+    def append(self, waiter: asyncio.Future[None]) -> None:
+        """Enqueue *waiter* at the tail of the FIFO line."""
+        self._items[waiter] = None
+
+    def popleft(self) -> asyncio.Future[None]:
+        """Remove and return the oldest queued waiter."""
+        try:
+            waiter, _ = self._items.popitem(last=False)
+        except KeyError:
+            raise IndexError("pop from an empty waiter queue") from None
+        return waiter
+
+    def discard(self, waiter: asyncio.Future[None]) -> None:
+        """Remove *waiter* if queued; no-op when already popped or absent."""
+        self._items.pop(waiter, None)
+
+    def remove(self, waiter: asyncio.Future[None]) -> None:
+        """Remove *waiter* if queued, raising ``ValueError`` if absent."""
+        try:
+            del self._items[waiter]
+        except KeyError:
+            raise ValueError("waiter not in queue") from None
+
+    def clear(self) -> None:
+        """Drop every queued waiter."""
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    def __contains__(self, waiter: object) -> bool:
+        return waiter in self._items
+
+    def __iter__(self) -> Iterator[asyncio.Future[None]]:
+        return iter(self._items)
+
+
 @dataclass
 class _EngineGate:
     """The held dispatches one local engine was sent that have no first token yet.
@@ -342,7 +396,7 @@ class _EngineGate:
     address: str
     limit: int = 1
     pending: int = 0
-    waiters: deque[asyncio.Future[None]] = field(default_factory=deque)
+    waiters: _WaiterQueue = field(default_factory=_WaiterQueue)
     loop: asyncio.AbstractEventLoop | None = None
     # Bumped when the gate drops its state for a new loop, so a place granted on
     # the old loop is not given back into the new count.
@@ -397,10 +451,7 @@ class _EngineGate:
 
     def abandon(self, waiter: asyncio.Future[None]) -> None:
         """Drop a waiter that gave up, giving back a place granted in the same tick."""
-        # ValueError: not queued any more -- granted (handled just below) or
-        # already dropped by a wake.
-        with suppress(ValueError):
-            self.waiters.remove(waiter)
+        self.waiters.discard(waiter)
         if waiter.done() and not waiter.cancelled():
             self.give_back(self.epoch)
 
@@ -454,7 +505,7 @@ class _Bucket:
     # a 429 takes back, reset by one that holds.
     last_change: float = field(default_factory=time.monotonic)
     probe_backoff: int = 1
-    waiters: deque[asyncio.Future[None]] = field(default_factory=deque)
+    waiters: _WaiterQueue = field(default_factory=_WaiterQueue)
     # The loop the queued futures belong to. Futures are bound to the loop that
     # created them, so a bucket that outlives its loop (tests build a fresh loop
     # per case; a process could rebuild its loop on restart-in-place) must drop
@@ -598,10 +649,7 @@ class _Bucket:
         in a name that will never use it, so it has to go back, which in turn may
         wake the next waiter.
         """
-        # ValueError: not queued any more — either already granted (handled
-        # just below) or already dropped by a previous wake.
-        with suppress(ValueError):
-            self.waiters.remove(waiter)
+        self.waiters.discard(waiter)
         if waiter.done() and not waiter.cancelled():
             self.complete(None)
 
