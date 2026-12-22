@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator
     from contextlib import AbstractAsyncContextManager
 
+from .anthropic_translator import extract_anthropic_usage_from_event
 from .base import BaseAdapter
 from .claude_format import (
     ToolCallAccumulator,
@@ -111,7 +112,7 @@ def _carries_output(message: SSEMessage) -> bool:
     for payload in _data_lines(message):
         try:
             event = json.loads(payload)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         if isinstance(event, dict) and _is_generated_output(event):
             return True
@@ -155,7 +156,7 @@ def _opens_reasoning(message: SSEMessage) -> bool:
             continue
         try:
             event = json.loads(payload)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
         if not isinstance(event, dict) or event.get("type") != "content_block_start":
             continue
@@ -165,13 +166,74 @@ def _opens_reasoning(message: SSEMessage) -> bool:
     return False
 
 
-def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
-    """Fold the usage counts in one passthrough event into *usage*."""
-    from serving.adapters.anthropic_translator import extract_anthropic_usage_from_sse
+#: Anthropic SSE event types that never carry token usage counts.
+#: Any other ``event:`` label -- including ``message_start``, ``message_delta``,
+#: missing/default ``message``, or a compatible upstream's custom label such as
+#: ``completion`` -- still runs through payload inspection so usage is never
+#: silently dropped.
+_NON_USAGE_EVENTS = frozenset(
+    {
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_stop",
+        "ping",
+        "error",
+    }
+)
 
-    frame = "".join(f"data: {line}\n" for line in _data_lines(message))
-    if frame:
-        extract_anthropic_usage_from_sse(f"{frame}\n".encode(), usage)
+
+def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
+    """Fold the usage counts in one passthrough event into *usage*.
+
+    Skips known non-usage Anthropic event types (``content_block_delta``,
+    ``ping``, etc.) immediately, and skips payloads that cannot name
+    ``message_start`` or ``message_delta``, avoiding re-encoding and per-delta
+    JSON decoding while remaining compatible with custom ``event:`` labels.
+    Best-effort: never raises.
+    """
+    try:
+        if not message.data:
+            return
+        event_name = message.event.strip() if message.event is not None else ""
+        if event_name in _NON_USAGE_EVENTS:
+            return
+        if (
+            "\\u" not in message.data
+            and "message_start" not in message.data
+            and "message_delta" not in message.data
+        ):
+            return
+        if "\n" not in message.data:
+            payload = message.data.strip()
+            if not payload or payload == "[DONE]":
+                return
+            obj = json.loads(payload)
+            if isinstance(obj, dict):
+                extract_anthropic_usage_from_event(obj, usage)
+            return
+        # Per SSE, consecutive ``data:`` lines join with LF into one payload;
+        # fall back to per-line JSON objects if the joined text is not a single
+        # JSON document.
+        try:
+            obj = json.loads(message.data)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            for payload in _data_lines(message):
+                if payload == "[DONE]":
+                    continue
+                try:
+                    item = json.loads(payload)
+                    if isinstance(item, dict):
+                        extract_anthropic_usage_from_event(item, usage)
+                except Exception:
+                    continue
+        else:
+            if isinstance(obj, dict):
+                extract_anthropic_usage_from_event(obj, usage)
+    except Exception:
+        # Best-effort: never disturb the streaming pass-through. Failures
+        # here only affect DB-logged usage counts.
+        pass
 
 
 # -- What the native passthrough refuses ---------------------------------------

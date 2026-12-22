@@ -1572,6 +1572,31 @@ class OpenAIToAnthropicStreamTranslator:
 # ---------------------------------------------------------------------------
 
 
+def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int]) -> None:
+    """Fold usage counters from one parsed Anthropic SSE event object into *usage*."""
+    event_type = obj.get("type", "")
+    if event_type == "message_start":
+        msg = obj.get("message")
+        msg_usage = msg.get("usage") if isinstance(msg, dict) else None
+        if not isinstance(msg_usage, dict):
+            return
+        if "input_tokens" in msg_usage:
+            usage["input_tokens"] = int(msg_usage["input_tokens"])
+        if "cache_creation_input_tokens" in msg_usage:
+            usage["cache_creation_input_tokens"] = int(msg_usage["cache_creation_input_tokens"])
+        if "cache_read_input_tokens" in msg_usage:
+            usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
+    elif event_type == "message_delta":
+        delta_usage = obj.get("usage")
+        if not isinstance(delta_usage, dict):
+            return
+        if "output_tokens" in delta_usage:
+            usage["output_tokens"] = int(delta_usage["output_tokens"])
+        for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if k in delta_usage:
+                usage[k] = int(delta_usage[k])
+
+
 def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
     """Best-effort parse of Anthropic SSE frames to extract usage counters.
 
@@ -1594,24 +1619,8 @@ def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
                 obj = json.loads(payload)
             except json.JSONDecodeError:
                 continue
-            event_type = obj.get("type", "")
-            if event_type == "message_start":
-                msg_usage = (obj.get("message") or {}).get("usage") or {}
-                if "input_tokens" in msg_usage:
-                    usage["input_tokens"] = int(msg_usage["input_tokens"])
-                if "cache_creation_input_tokens" in msg_usage:
-                    usage["cache_creation_input_tokens"] = int(
-                        msg_usage["cache_creation_input_tokens"]
-                    )
-                if "cache_read_input_tokens" in msg_usage:
-                    usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
-            elif event_type == "message_delta":
-                delta_usage = obj.get("usage") or {}
-                if "output_tokens" in delta_usage:
-                    usage["output_tokens"] = int(delta_usage["output_tokens"])
-                for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-                    if k in delta_usage:
-                        usage[k] = int(delta_usage[k])
+            if isinstance(obj, dict):
+                extract_anthropic_usage_from_event(obj, usage)
     except Exception:
         # Best-effort: never disturb the streaming pass-through. Failures
         # here only affect DB-logged usage counts.
