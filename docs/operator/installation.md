@@ -50,7 +50,12 @@ Data lives in the volume `hybridinference_postgres_data`, which
 
 On first start against an empty database, the backend generates
 `JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects API
-keys), stores them in the database, and logs a one-time setup code:
+keys), stores them in the database, and logs a one-time setup code.
+
+On a fresh standalone install, `make up` waits for the services to be ready
+and shows the code in your terminal until you create the first administrator.
+It omits the code in CI and when output is redirected. If you need the code
+during setup, check the backend logs.
 
 ```bash
 docker logs hybridinference-backend 2>&1 | grep 'setup code'

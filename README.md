@@ -60,12 +60,15 @@ cd hybridInference
 make up
 ```
 
-Get the one-time setup code from `docker logs hybridinference-backend 2>&1 | grep 'setup code'`,
-then open `http://localhost:3001` to create your admin account, connect your
-GPUs or cloud API keys, and route requests through `http://localhost:8080/v1`.
+Open [localhost:3001](http://localhost:3001) and enter the one-time setup code
+shown in your terminal to create your administrator account.
 
-To enable Nimbus and RouteWise on your hardware, follow the
-[deployment tutorial](https://www.hybridinference.org/tutorial/).
+In **Admin → Routing**, connect a local model server or a cloud provider.
+Create a gateway API key under **API Keys** and point your OpenAI-compatible
+client to `http://localhost:8080/v1`.
+
+To combine local GPUs and cloud APIs with Nimbus and RouteWise, follow the
+[hybrid inference tutorial](https://www.hybridinference.org/tutorial/#local).
 
 ## Features
 

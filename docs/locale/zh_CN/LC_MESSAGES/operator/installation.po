@@ -109,10 +109,14 @@ msgstr "首次运行设置"
 msgid ""
 "On first start against an empty database, the backend generates "
 "`JWT_SECRET_KEY` (signs sign-in tokens) and `API_KEY_SECRET` (protects "
-"API keys), stores them in the database, and logs a one-time setup code:"
+"API keys), stores them in the database, and logs a one-time setup code."
 msgstr ""
 "后端第一次连上空数据库启动时，会生成 `JWT_SECRET_KEY`（签发登录令牌）和 `API_KEY_SECRET`（保护 API "
-"key），存入数据库，并在日志中打印一次性设置码："
+"key），存入数据库，并在日志中打印一次性设置码。"
+
+#: ../operator/installation.md
+msgid "On a fresh standalone install, `make up` waits for the services to be ready and shows the code in your terminal until you create the first administrator. It omits the code in CI and when output is redirected. If you need the code during setup, check the backend logs."
+msgstr "全新独立部署时，`make up` 会等待服务就绪，并在终端显示设置码，直到首个管理员账号创建完成。在 CI 中或重定向输出时，命令不会显示设置码。初始化期间也可以从后端日志中查看设置码。"
 
 #: ../operator/installation.md:54
 msgid "Open `http://localhost:3001`, which redirects to the setup page."

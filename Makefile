@@ -303,6 +303,7 @@ else ifeq ($(strip $(LOCAL_ENV_ARGS)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV
 # Compose targets so tests and source checkouts retain their own environment.
 COMPOSE_FILE_ARGS += -f deploy/docker/docker-compose.standalone.yml
 DB_LOGIN_VOLUME := hybridinference_postgres_login
+_STANDALONE := yes
 _STACK_TARGETS := up build migrate down restart ps logs doctor deploy rollback backup restore-check smoke
 $(_STACK_TARGETS): export BACKEND_ENV_FILE := /dev/null
 $(_STACK_TARGETS): export DB_NAME ?= hybridinference
@@ -377,7 +378,17 @@ else
 up: docker-volumes  ## Start all services, after applying the schema migrations
 	$(MIGRATE_DB)
 	$(MIGRATE)
+ifeq ($(_STANDALONE),yes)
+	$(COMPOSE) up -d --wait
+	@printf '\nHybridInference is ready!\nConsole: http://localhost:%s\nAPI: http://localhost:%s/v1\n' "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
+	@# Never copy the admin setup code into a pipeline or CI log.
+	@if [ -t 1 ] && [ -z "$$CI" ]; then \
+		$(COMPOSE) exec -T backend python - < ops/admin/show_setup_code.py || \
+			echo "Could not read the setup code. Check the backend logs." >&2; \
+	fi
+else
 	$(COMPOSE) up -d
+endif
 endif
 
 migrate: docker-volumes  ## Apply the schema migrations with the backend image (a deploy runs this first)

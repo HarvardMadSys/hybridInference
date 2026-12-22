@@ -86,13 +86,14 @@ def fresh_clone(tmp_path):
     )
     docker.chmod(0o700)
 
-    def run(*args, **env):
+    def run(*args, stdout=subprocess.PIPE, **env):
         return subprocess.run(
             ["make", "--no-print-directory", *args],
             cwd=tmp_path,
             env={"PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=30,
             check=True,
@@ -113,6 +114,29 @@ def test_standalone_uses_docker_login_without_writing_env(tmp_path, fresh_clone,
         tmp_path / "defaults"
     ).read_text() == "/dev/null hybridinference hybridinference  " * len(compose)
     assert not (tmp_path / ".env").exists()
+
+
+def test_standalone_waits_and_uses_published_ports_without_piping_the_code(tmp_path, fresh_clone):
+    output = fresh_clone("up", FRONTEND_PORT="13001", BACKEND_PORT="18080")
+    assert "up -d --wait" in output
+    assert "http://localhost:13001" in output
+    assert "http://localhost:18080/v1" in output
+    assert "exec -T backend" not in (tmp_path / "commands").read_text()
+
+
+@pytest.mark.parametrize("ci", ["", "true"])
+def test_setup_code_is_only_requested_on_an_interactive_terminal(tmp_path, fresh_clone, ci):
+    script = tmp_path / "ops/admin/show_setup_code.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    master, slave = os.openpty()
+    try:
+        fresh_clone("up", stdout=slave, CI=ci)
+    finally:
+        os.close(slave)
+        os.close(master)
+    commands = (tmp_path / "commands").read_text()
+    assert ("exec -T backend python -" in commands) == (not ci)
 
 
 def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
