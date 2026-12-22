@@ -166,30 +166,40 @@ def _opens_reasoning(message: SSEMessage) -> bool:
     return False
 
 
-#: Anthropic SSE event types that carry token usage counts.
-_USAGE_EVENTS = frozenset({"message_start", "message_delta"})
-#: SSE event labels that do not identify a non-usage Anthropic event (missing,
-#: blank, or the WHATWG SSE default ``message``).
-_UNLABELED_EVENTS = frozenset({"", "message"})
+#: Anthropic SSE event types that never carry token usage counts.
+#: Any other ``event:`` label -- including ``message_start``, ``message_delta``,
+#: missing/default ``message``, or a compatible upstream's custom label such as
+#: ``completion`` -- still runs through payload inspection so usage is never
+#: silently dropped.
+_NON_USAGE_EVENTS = frozenset(
+    {
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_stop",
+        "ping",
+        "error",
+    }
+)
 
 
 def _count_usage(message: SSEMessage, usage: dict[str, int]) -> None:
     """Fold the usage counts in one passthrough event into *usage*.
 
-    Only ``message_start`` and ``message_delta`` carry Anthropic usage, so
-    events explicitly labeled with another ``event:`` type (nearly all of a
-    stream: ``content_block_delta``, ``ping``, etc.) are skipped without
-    re-encoding or JSON decoding. Best-effort: never raises.
+    Skips known non-usage Anthropic event types (``content_block_delta``,
+    ``ping``, etc.) immediately, and skips payloads that cannot name
+    ``message_start`` or ``message_delta``, avoiding re-encoding and per-delta
+    JSON decoding while remaining compatible with custom ``event:`` labels.
+    Best-effort: never raises.
     """
     try:
         if not message.data:
             return
         event_name = message.event.strip() if message.event is not None else ""
-        if event_name not in _UNLABELED_EVENTS and event_name not in _USAGE_EVENTS:
+        if event_name in _NON_USAGE_EVENTS:
             return
         if (
-            event_name in _UNLABELED_EVENTS
-            and "\\u" not in message.data
+            "\\u" not in message.data
             and "message_start" not in message.data
             and "message_delta" not in message.data
         ):

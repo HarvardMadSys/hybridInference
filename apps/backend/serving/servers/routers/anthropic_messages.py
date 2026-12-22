@@ -2445,7 +2445,10 @@ def _finalize_cancelled_message(
 
 
 _SSE_MAX_FRAME_CHARS = MAX_FRAME_CHARS
-_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\r|\n)(?:\r\n|\r|\n)")
+# Two consecutive SSE line endings (CRLF, lone CR, or LF). ``\r(?!\n)`` keeps
+# a single CRLF indivisible so the regex cannot backtrack and split ``\r\n``
+# into ``\r`` + ``\n``.
+_SSE_BLANK_LINE_RE = re.compile(rb"(?:\r\n|\r(?!\n)|\n)(?:\r\n|\r(?!\n)|\n)")
 
 
 class _MessagesSSEParser:

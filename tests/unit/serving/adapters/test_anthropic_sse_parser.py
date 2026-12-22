@@ -235,14 +235,16 @@ def test_count_usage_handles_unlabeled_and_malformed_events(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_count_usage_handles_default_message_event_unicode_escape_and_multiline_json(
+async def test_count_usage_handles_custom_default_unicode_escape_and_multiline_json(
     monkeypatch,
 ):
-    """WHATWG default ``event: message``, unicode-escaped types, and multiline ``data:`` work."""
+    """Custom ``event:`` labels, default ``message``, unicode escapes, and multiline JSON work."""
     body = (
         b"event: message\n"
         b'data: {"type":"message_start","message":{"usage":{"input_tokens":11}}}\n\n'
-        b'data: {"type":"message\\u005fdelta","usage":{"output_tokens":7}}\n\n'
+        b"event: completion\n"
+        b'data: {"type":"message_delta","usage":{"output_tokens":7}}\n\n'
+        b'data: {"type":"message\\u005fdelta","usage":{"output_tokens":13}}\n\n'
         b"event: message_delta\n"
         b'data: {"type":"message_delta",\n'
         b'data: "usage":{"output_tokens":19,"cache_read_input_tokens":5}}\n\n'
@@ -253,6 +255,18 @@ async def test_count_usage_handles_default_message_event_unicode_escape_and_mult
 
     assert relayed == body
     assert usage == {"input_tokens": 11, "output_tokens": 19, "cache_read_input_tokens": 5}
+
+    # Custom event labels on message_delta alone (without later message_delta) still bill output.
+    custom_only = (
+        b"event: message_start\n"
+        b'data: {"type":"message_start","message":{"usage":{"input_tokens":4}}}\n\n'
+        b"event: completion\n"
+        b'data: {"type":"message_delta","usage":{"output_tokens":7}}\n\n'
+    )
+    _serve(monkeypatch, custom_only, read=4096)
+    usage_custom: dict[str, int] = {}
+    await _passthrough(AnthropicAdapter(_cfg()), usage_custom)
+    assert usage_custom == {"input_tokens": 4, "output_tokens": 7}
 
 
 @pytest.mark.asyncio

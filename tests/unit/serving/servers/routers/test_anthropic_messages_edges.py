@@ -205,6 +205,33 @@ def test_a_stream_that_never_separates_its_events_is_not_buffered_forever():
     ]
 
 
+def test_oversized_recovery_does_not_treat_single_crlf_as_blank_line():
+    """Single CRLF line endings inside an oversized frame must not end discard mode early."""
+    parser = amod._MessagesSSEParser(max_frame_chars=128)
+
+    assert parser.feed(b"event: big\r\ndata: " + b"x" * 200 + b"\r\n") == []
+    # Single CRLF (inline and split across reads) stays inside the discarded frame.
+    assert parser.feed(b'event: fake\r\ndata: {"decoy": 1}\r') == []
+    assert parser.feed(b'\nevent: fake2\r\ndata: {"decoy": 2}\r\n') == []
+    # Only a real blank line (\r\n\r\n) ends the discarded frame and resumes parsing.
+    assert parser.feed(
+        b'\r\nevent: message_delta\r\ndata: {"usage":{"output_tokens":7}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":7}}')]
+
+    # Single-chunk CRLF continuation followed by CRLF blank line discards the decoy too.
+    parser_inline = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_inline.feed(b"data: " + b"x" * 200) == []
+    assert parser_inline.feed(
+        b'\r\nevent: fake\r\ndata: {"decoy": 3}\r\n\r\n'
+        b'event: message_delta\r\ndata: {"usage":{"output_tokens":9}}\r\n\r\n'
+    ) == [("message_delta", '{"usage":{"output_tokens":9}}')]
+
+    # Bare CR blank line (\r\r) still resynchronizes.
+    parser_cr = amod._MessagesSSEParser(max_frame_chars=128)
+    assert parser_cr.feed(b"data: " + b"x" * 200 + b"\r") == []
+    assert parser_cr.feed(b'\revent: ping\ndata: {"ok":true}\n\n') == [("ping", '{"ok":true}')]
+
+
 def test_finalize_block_handles_deeply_nested_tool_json_without_recursion_error():
     """Deeply nested tool arguments retained past 64 KiB must not crash block finalization."""
     raw = ("[" * 15000) + ("]" * 15000)
