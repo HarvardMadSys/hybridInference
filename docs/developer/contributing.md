@@ -281,7 +281,10 @@ push, run what CI runs:
 make docs-verify
 ```
 
-It builds the English and Chinese sites with warnings as errors and checks
+The docs targets use `uv` to run the `docs` dependency group in an isolated
+Python 3.13 environment. This leaves the gateway’s `.venv` unchanged.
+
+`make docs-verify` builds the English and Chinese sites with warnings as errors and checks
 local links and that no translation has fallen back to English. `make docs`
 builds only the site, into `docs/build/html`. Its
 [sphinx-llm](https://pypi.org/project/sphinx-llm/) extension also publishes an
