@@ -181,6 +181,42 @@ class TestBootstrapInitialization:
         assert refresh_state.rebuild_pending is False
         assert rebuild.call_count == 2
 
+    @pytest.mark.parametrize(
+        ("attr", "refresh"),
+        [
+            ("weight_override_resolver", bootstrap._refresh_weight_override_snapshots),
+            ("route_state_resolver", bootstrap._refresh_route_state_snapshots),
+            ("disabled_provider_resolver", bootstrap._refresh_disabled_provider_snapshots),
+        ],
+    )
+    async def test_admin_reload_waits_for_background_rebuild(self, monkeypatch, attr, refresh):
+        """Validation must read after an in-flight poll has published its snapshot."""
+        started, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def load_all():
+            events.append("read")
+            started.set()
+            await release.wait()
+            return True
+
+        resolver = SimpleNamespace(load_all=load_all)
+        services = SimpleNamespace(**{attr: resolver})
+        monkeypatch.setattr(
+            bootstrap, "rebuild_cached_routewise_routers", lambda _: events.append("rebuild")
+        )
+        poll = asyncio.create_task(refresh(resolver, interval_seconds=0))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            # Release the poll only after the admin path has attempted to reload.
+            asyncio.get_running_loop().call_soon(release.set)
+            await bootstrap.reload_effective_route_resolvers(services)
+            assert events == ["read", "rebuild", "read", "rebuild"]
+        finally:
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+
     @pytest.mark.asyncio
     async def test_initialize_with_database(self, mock_env, monkeypatch):
         """Test initialization with PostgreSQL database enabled."""

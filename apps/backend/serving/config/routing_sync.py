@@ -41,7 +41,7 @@ class RoutingSynchronizer:
     checked: revisions.SourceVersion | None = None
     # Models (and PROVIDERS) the last refresh could not apply: retried by the next.
     failed: set[str] = field(default_factory=set)
-    # Subset of ``failed`` whose resolved routes WERE published; only unresolved DNS remains.
+    # Only local Nimbus DNS is pending. The entire cloud pool was reconciled.
     unresolved: set[str] = field(default_factory=set)
     # Providers whose definitions a refresh removed while a route here still
     # used them: each refresh that applies a change unregisters those no route
@@ -108,8 +108,15 @@ class RoutingSynchronizer:
             scope |= observed.keys()
         return scope
 
-    async def refresh(self) -> None:
-        """Apply a coherent database snapshot, one model at a time."""
+    async def refresh(
+        self, *, model_id: str | None = None, allow_pending_nimbus: bool = False
+    ) -> bool:
+        """Apply a snapshot and report whether this pass synchronized the requested model.
+
+        A previous version says nothing about a failed read or an edit deferred
+        during this pass. A Nimbus edit can repair or drop a missing local engine
+        if the cloud routes used for validation were all reconciled.
+        """
         from serving.adapters import dynamic_keys
 
         async with self._lock:
@@ -140,7 +147,7 @@ class RoutingSynchronizer:
                     if not scope:
                         self.version = checked
                         self._report("applied")
-                        return
+                        return True
                     self._report("applying")
                     store = self.services.operational_store.on_connection(conn)
                     failed, deferred, unresolved = await self._apply(
@@ -149,7 +156,7 @@ class RoutingSynchronizer:
             except Exception:
                 self._report("failed", error="routing_apply_failed")
                 logger.warning("Routing configuration refresh failed; retrying", exc_info=True)
-                return
+                return False
             for key in scope - failed - deferred:
                 if key in observed:
                     self.applied[key] = observed[key]
@@ -163,6 +170,11 @@ class RoutingSynchronizer:
                 self._report("failed", error="routing_apply_failed")
             else:
                 self._report("applying" if deferred else "applied")
+            if model_id is None:
+                return not failed and not deferred
+            if PROVIDERS in failed or model_id in deferred:
+                return False
+            return model_id not in failed or (allow_pending_nimbus and model_id in unresolved)
 
     async def _apply(
         self,
@@ -182,7 +194,7 @@ class RoutingSynchronizer:
 
         Returns the keys that failed, to retry, the models left to the next
         refresh because they changed after this snapshot was taken, and the
-        subset of failed models whose resolved routes were published.
+        subset of failed models waiting only on local Nimbus DNS.
         """
         from serving.adapters import dynamic_keys, provider_registry
         from serving.servers.routers.admin.provider_definitions import (
@@ -240,7 +252,7 @@ class RoutingSynchronizer:
                     )
             except Exception as exc:
                 failed.add(model_id)
-                if isinstance(exc, _RoutesNotResolved):
+                if isinstance(exc, _RoutesNotResolved) and exc.nimbus_only:
                     unresolved.add(model_id)
                 if model_id in self._reported:
                     logger.warning(

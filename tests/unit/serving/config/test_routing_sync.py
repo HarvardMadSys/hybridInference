@@ -172,7 +172,7 @@ async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     conn.transaction = lambda **kw: Context(conn)
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     sync = RoutingSynchronizer(SimpleNamespace(), SimpleNamespace(acquire=lambda: Context(conn)))
-    await sync.refresh()
+    assert not await sync.refresh(model_id="one")
     assert sync.state == "failed" and sync.version is None
 
 
@@ -833,7 +833,8 @@ async def test_an_edit_committed_after_the_snapshot_is_left_to_the_next_refresh(
     # installed, which committed after the snapshot was taken.
     db.put_candidate("rt-model", 8001, provider_model_id="upstream/older")
     db.ahead["rt-model"] = db.revision + 1
-    await sync.refresh()
+    assert not await sync.refresh(model_id="rt-model")
+    assert await sync.refresh(model_id="cfg-model")
 
     assert _adapters(world, "rt-model") == serving
     assert sync.state == "applying" and "rt-model" not in sync.failed

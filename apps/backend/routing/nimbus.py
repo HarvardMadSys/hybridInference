@@ -525,7 +525,8 @@ class NimbusRouter:
         declared = self._declared_adapters()
         others = [adapter for adapter in self._adapters() if not self._declares(adapter)]
         problems: list[str] = []
-        if not declared:
+        route = self._fixed.routes.get(model_id) if self._fixed is not None else None
+        if not declared and not getattr(route, "nimbus_local_pending", False):
             problems.append(f'no route of model {model_id!r} declares admission: "nimbus"')
         if not others:
             problems.append(f"model {model_id!r} needs a cloud route beside its declared ones")

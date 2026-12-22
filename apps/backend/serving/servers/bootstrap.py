@@ -13,7 +13,7 @@ import contextlib
 import datetime as dt
 import functools
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
@@ -122,9 +122,19 @@ class _RouteWiseRouterTypeError(TypeError):
 
 @dataclass(slots=True)
 class _EffectiveRouteRefreshState:
-    """Remember a failed rebuild so a later unchanged reload retries it."""
+    """Serialize snapshot publication and remember a failed RouteWise rebuild."""
 
     rebuild_pending: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _effective_refresh_state(resolver: Any) -> _EffectiveRouteRefreshState:
+    """Share one lock and rebuild flag across periodic and admin reloads."""
+    state = getattr(resolver, "_effective_refresh_state", None)
+    if state is None:
+        state = _EffectiveRouteRefreshState()
+        resolver._effective_refresh_state = state
+    return state
 
 
 async def _reload_effective_route_state(
@@ -134,23 +144,23 @@ async def _reload_effective_route_state(
 ) -> bool:
     """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
     if refresh_state is None:
-        refresh_state = getattr(resolver, "_effective_refresh_state", None)
-        if refresh_state is None:
-            refresh_state = _EffectiveRouteRefreshState()
-            with contextlib.suppress(AttributeError):
-                resolver._effective_refresh_state = refresh_state
-    refresh_state.rebuild_pending = bool(await resolver.load_all()) or refresh_state.rebuild_pending
-    if refresh_state.rebuild_pending:
+        refresh_state = _effective_refresh_state(resolver)
+    # Concurrent reads can publish an older snapshot over a newer one or make
+    # the weight resolver discard the newer read as a concurrent admin write.
+    async with refresh_state.lock:
+        if await resolver.load_all():
+            refresh_state.rebuild_pending = True
+        if not refresh_state.rebuild_pending:
+            return False
         rebuild_cached_routewise_routers(model_router_registry)
         refresh_state.rebuild_pending = False
         return True
-    return False
 
 
 async def reload_effective_route_resolvers(services: Any) -> None:
-    """Reload weight and route-state resolvers using their shared RouteWise rebuild state."""
+    """Refresh all the weights and exclusions used to validate a routing change."""
     registry = getattr(services, "model_router_registry", None)
-    for attr in ("weight_override_resolver", "route_state_resolver"):
+    for attr in ("weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"):
         resolver = getattr(services, attr, None)
         if callable(getattr(resolver, "load_all", None)):
             await _reload_effective_route_state(resolver, registry)
@@ -289,12 +299,8 @@ async def _run_effective_route_refresh(
     failure_message: str,
 ) -> None:
     """Periodically reload an effective-route resolver and report weight divergence."""
-    refresh_state = getattr(resolver, "_effective_refresh_state", None)
-    if refresh_state is None:
-        refresh_state = _EffectiveRouteRefreshState(rebuild_pending=rebuild_pending)
-        with contextlib.suppress(AttributeError):
-            resolver._effective_refresh_state = refresh_state
-    elif rebuild_pending:
+    refresh_state = _effective_refresh_state(resolver)
+    if rebuild_pending:
         refresh_state.rebuild_pending = True
 
     async def _step() -> None:
@@ -371,11 +377,7 @@ async def _refresh_route_state_snapshots(
     same pass drop a config model the stored catalog no longer lists, which
     is how a model removed on another process leaves this one.
     """
-    refresh_state = getattr(resolver, "_effective_refresh_state", None)
-    if refresh_state is None:
-        refresh_state = _EffectiveRouteRefreshState()
-        with contextlib.suppress(AttributeError):
-            resolver._effective_refresh_state = refresh_state
+    refresh_state = _effective_refresh_state(resolver)
     while True:
         await asyncio.sleep(interval_seconds)
         try:

@@ -1,5 +1,6 @@
 """Publish a runtime model to two independent routing synchronizers through PostgreSQL."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,13 +8,14 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
-from serving.config import app_config, live, nimbus_routes
+from serving.config import app_config, live, nimbus_routes, revisions
 from serving.config.app_config_store import AppConfigStore
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
+from serving.servers import bootstrap
 from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import nimbus, provider_definitions, provider_routes
@@ -506,3 +508,216 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
         )
         assert exit_rw.status_code == 200, exit_rw.text
         assert worker_d.model_router_registry.get_router_name(MODEL) == "routewise"
+
+
+@pytest.fixture
+def missing_hosts(monkeypatch):
+    """DNS failures for one worker at a time, without network calls or retry delays."""
+    missing = set()
+
+    async def resolve(host, port, *, rebuilt):
+        if host in missing:
+            raise provider_routes._BaseUrlNotResolved(422, "DNS unavailable")
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(provider_routes, "_resolve_base_url_host", resolve)
+    return missing
+
+
+def _client(worker):
+    app = FastAPI()
+    app.include_router(nimbus.router)
+    app.state.services = worker
+    return AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"Authorization": "Bearer test-admin"},
+    )
+
+
+async def _snapshot(client):
+    response = await client.get("/admin/nimbus/instances", params={"model_id": MODEL})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    return {key: data[key] for key in ("epoch", "revision", "strategy", "model")}
+
+
+async def _save(client, *, remote="fixed", strategy="nimbus", host=None, cap=None):
+    snapshot = await _snapshot(client)
+    engines = snapshot["model"]["engines"]
+    if not engines or host:
+        engines = [
+            {
+                "base_url": f"http://{host}:30000/v1" if host else ENGINE,
+                "provider_model_id": MODEL,
+                "admission_lease_socket": f"/tmp/{host or 'initial'}.sock",
+            }
+        ]
+    return await client.put(
+        "/admin/nimbus/model",
+        params={"model_id": MODEL},
+        json={
+            "expected_epoch": snapshot["epoch"],
+            "expected_revision": snapshot["revision"],
+            "expected_strategy": snapshot["strategy"],
+            "strategy": strategy,
+            "remote_strategy": remote,
+            "cloud_max_input_tokens": cap,
+            "cloud_ttft": {"fixed_ms": 10, "per_input_token_ms": 0.01},
+            "engines": engines,
+        },
+    )
+
+
+CANARY = f"{MODEL}:canary"
+
+
+async def _add_canary(store, weight=1 / 99):
+    await store.upsert_provider_route_candidate(
+        MODEL,
+        CANARY,
+        "on_demand",
+        PROVIDER,
+        None,
+        "https://canary.example/v1",
+        None,
+        MODEL,
+        None,
+        None,
+        weight,
+        {"prompt": "0", "completion": "0"},
+        None,
+        None,
+        deployment_type="provider_api",
+    )
+
+
+@pytest.mark.parametrize("target", ["routewise", "nimbus"])
+@pytest.mark.parametrize("also_local", [False, True])
+async def test_partial_cloud_pool_cannot_authorize_routewise(
+    workers, missing_hosts, target, also_local
+):
+    (reader, writer), store, _ = workers
+    async with _client(reader) as a, _client(writer) as b:
+        assert (await _save(b, host="gpu.example")).status_code == 200
+        await _add_canary(store)
+        await writer.routing_sync.refresh()
+        before = await _snapshot(b)
+        control = await _save(b, strategy=target, remote="routewise")
+        assert control.status_code == 422 and "weight" in control.text
+
+        missing_hosts.add("canary.example")
+        if also_local:
+            missing_hosts.add("gpu.example")
+        res = await _save(a, strategy=target, remote="routewise")
+        assert res.status_code == 503
+        assert MODEL in reader.routing_sync.failed
+        assert MODEL not in reader.routing_sync.unresolved
+        assert await _snapshot(a) == before
+        await writer.routing_sync.refresh()
+        assert routewise_router_for(writer.model_router_registry.get_router(MODEL)) is None
+        missing_hosts.clear()
+        assert (await _save(a, strategy=target, remote="routewise")).status_code == 422
+
+
+@pytest.mark.parametrize("remote", ["fixed", "routewise"])
+@pytest.mark.parametrize("cold", [False, True])
+async def test_pending_local_dns_keeps_nimbus_policy_until_recovery(
+    workers, missing_hosts, monkeypatch, remote, cold
+):
+    (reader, writer), _, _ = workers
+    async with _client(writer) as b:
+        if cold:
+            # This worker has not yet seen the runtime model at all.
+            await provider_routes._retire_runtime_model(reader, MODEL, reader.router.routes[MODEL])
+        else:
+            assert (await _save(b, remote=remote, cap=64)).status_code == 200
+            assert await reader.routing_sync.refresh()
+        assert (await _save(b, remote=remote, host="new-gpu.example", cap=64)).status_code == 200
+
+    missing_hosts.add("new-gpu.example")
+    assert not await reader.routing_sync.refresh(model_id=MODEL)
+    assert MODEL in reader.routing_sync.unresolved
+    registry = reader.model_router_registry
+    assert registry.get_router_name(MODEL) == "nimbus"
+    owner = registry.get_router(MODEL)
+    assert not owner.route_problems()
+    assert owner.uses_cloud_routewise == (remote == "routewise")
+    plan = owner.surface_plan(MODEL, 16)
+    assert not plan.local and plan.cloud
+    cloud = reader.router.routes[MODEL].adapters[0][0]
+    completion = AsyncMock(return_value=cloud.format_response(content="cloud", model=MODEL))
+    monkeypatch.setattr(cloud, "chat_completion", completion)
+    with pytest.raises(AllCircuitsOpenError, match="cloud_max_input_tokens"):
+        await owner.chat_completion(MODEL, [{"role": "user", "content": "Long input. " * 100}])
+    completion.assert_not_awaited()
+
+    missing_hosts.clear()
+    assert await reader.routing_sync.refresh(model_id=MODEL)
+    assert registry.get_router(MODEL) is owner
+    assert owner.surface_plan(MODEL, 16).local
+    assert not reader.router.routes[MODEL].nimbus_local_pending
+
+
+async def test_validation_weights_follow_inflight_poll(workers, monkeypatch, missing_hosts):
+    (reader, writer), store, _ = workers
+    await _add_canary(store, weight=1.0)
+    await store.upsert_weight_override(MODEL, CANARY, 1.0, None)
+    assert await reader.routing_sync.refresh()
+    resolver = reader.weight_override_resolver
+    await _reload_effective_route_state(resolver, reader.model_router_registry)
+    ready, release = asyncio.Event(), asyncio.Event()
+    original = store.list_all_weight_overrides
+
+    async def load():
+        rows = await original()
+        if not ready.is_set():
+            ready.set()
+            await release.wait()
+        return rows
+
+    async def reload_for_save(*args, **kwargs):
+        # Complete the old read only after the save has entered the reload path.
+        asyncio.get_running_loop().call_soon(release.set)
+        return await _reload_effective_route_state(*args, **kwargs)
+
+    monkeypatch.setattr(store, "list_all_weight_overrides", load)
+    monkeypatch.setattr(bootstrap, "_reload_effective_route_state", reload_for_save)
+    async with _client(reader) as a, _client(writer) as b:
+        before = await _snapshot(a)
+        poll = asyncio.create_task(
+            _reload_effective_route_state(resolver, reader.model_router_registry)
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+            await store.upsert_weight_override(MODEL, CANARY, 1 / 99, None)
+            res = await _save(a, remote="routewise")
+        finally:
+            release.set()
+            await poll
+        assert res.status_code == 422 and "weight" in res.text
+        assert resolver.get_snapshot_for_model(MODEL)[CANARY] == pytest.approx(1 / 99)
+        assert await _snapshot(b) == before
+
+
+@pytest.mark.parametrize("failure", ["version", "weights"])
+async def test_failed_refresh_cannot_reuse_old_routing_snapshot(
+    workers, monkeypatch, missing_hosts, failure
+):
+    (reader, writer), store, _ = workers
+    await _add_canary(store)
+    assert await writer.routing_sync.refresh()
+    async with _client(reader) as a, _client(writer) as b:
+        before = await _snapshot(a)
+        assert (await _save(b, remote="routewise")).status_code == 422
+        target, method = (
+            (revisions, "read_version")
+            if failure == "version"
+            else (store, "list_all_weight_overrides")
+        )
+        with monkeypatch.context() as m:
+            m.setattr(target, method, AsyncMock(side_effect=TimeoutError()))
+            res = await _save(a, remote="routewise")
+        assert res.status_code == 503
+        assert await _snapshot(b) == before
+        assert (await _save(a, remote="routewise")).status_code == 422

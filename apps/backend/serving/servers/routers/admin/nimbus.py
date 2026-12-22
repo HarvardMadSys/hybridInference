@@ -454,7 +454,6 @@ async def save_model(
     store, settings, before = await writer.snapshot(
         payload.expected_epoch, payload.expected_revision, key
     )
-    from serving.config.routing_sync import PROVIDERS
     from serving.servers.bootstrap import reload_effective_route_resolvers
 
     models = nimbus_routes.decode(settings.get(nimbus_routes.SETTING_KEY))
@@ -474,13 +473,17 @@ async def save_model(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
     if getattr(services, "router", None) is not None:
-        await reload_effective_route_resolvers(services)
-        if (sync := getattr(services, "routing_sync", None)) is not None:
-            await sync.refresh()
-            if PROVIDERS in sync.failed or sync.version is None:
-                raise HTTPException(503, "Routing synchronization failed; retry.")
-            if model_id in (sync.failed - sync.unresolved):
-                raise HTTPException(409, _CONFLICT)
+        try:
+            await reload_effective_route_resolvers(services)
+        except Exception as exc:
+            raise HTTPException(
+                503, "Could not refresh route weights and exclusions. Retry."
+            ) from exc
+        sync = getattr(services, "routing_sync", None)
+        if sync is not None and not await sync.refresh(
+            model_id=model_id, allow_pending_nimbus=current_strategy == "nimbus"
+        ):
+            raise HTTPException(503, "Could not synchronize cloud routes. Retry.")
 
     async with model_router_transition_lock(services, model_id):
         await provider_routes.validate_nimbus_model(

@@ -200,6 +200,8 @@ class RouteConfig:
     admin_only: bool = False
     required_role: str = "free"
     published: bool = True
+    # The stored local engine is waiting on DNS. Keep Nimbus cloud policy active.
+    nimbus_local_pending: bool = False
 
 
 @dataclass(kw_only=True)
