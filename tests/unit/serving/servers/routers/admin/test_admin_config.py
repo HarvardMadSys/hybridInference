@@ -1740,8 +1740,9 @@ async def test_with_private_networks_off_a_restore_may_change_a_private_route_it
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("applied", [True, False])
 async def test_with_private_networks_off_a_restore_may_edit_a_route_on_its_catalog_target(
-    console_admin, monkeypatch
+    console_admin, monkeypatch, applied
 ) -> None:
     """The catalog's targets are not the switch's to refuse, in Admin or in a restore.
 
@@ -1756,6 +1757,7 @@ async def test_with_private_networks_off_a_restore_may_edit_a_route_on_its_catal
     op_store.upsert_provider_route_config = AsyncMock()
     # The catalog serves the route from the lab's network; it has no edit, and is deleted.
     services.router = FixedRouter()
+    services.routing_sync = SimpleNamespace(refresh=AsyncMock(return_value=applied))
     services.router.register_route(
         "chat",
         [
@@ -1816,7 +1818,11 @@ async def test_with_private_networks_off_a_restore_may_edit_a_route_on_its_catal
             "password": ADMIN_PASSWORD,
         },
     )
-    assert restored.status_code == 200, restored.text
+    services.routing_sync.refresh.assert_awaited_once()
+    # A committed restore must warn the operator if the worker could not load it.
+    assert restored.status_code == (200 if applied else 503), restored.text
+    if not applied:
+        assert "has not loaded it yet" in restored.json()["detail"]
     [call] = op_store.upsert_provider_route_config.await_args_list
     assert "http://10.0.0.7:8000/v1" in call.args
     audit.assert_awaited()
