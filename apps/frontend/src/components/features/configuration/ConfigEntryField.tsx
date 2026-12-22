@@ -10,6 +10,7 @@ import { relTime } from '@/lib/utils/formatTime';
 
 import {
   canMarkSecret,
+  catalogWithheld,
   currentInput,
   draftError,
   hasStoredValue,
@@ -160,7 +161,12 @@ export function ConfigEntryField({
       .join(' ') || undefined;
   // Also for a stored value the backend refused: that entry reports what
   // applies in its place, and the row is still there to remove.
-  const canReset = Boolean(onReset) && hasStoredValue(entry) && !entry.immutable && !locked;
+  const canReset =
+    Boolean(onReset) &&
+    hasStoredValue(entry) &&
+    !entry.immutable &&
+    !locked &&
+    (!catalogWithheld(entry) || draft !== undefined || resetPending);
   const offerMarkSecret = !resetPending && Boolean(onMarkSecret) && canMarkSecret(entry);
   // A JSON document edited as fields, or as JSON (see the text editor below).
   const documentEditor =
@@ -451,12 +457,7 @@ export function ConfigEntryField({
               The environment also sets this variable; the database value wins. Remove it from .env.
             </p>
           ) : null}
-          {entry.invalid &&
-          !(
-            entry.key === 'MODEL_CATALOG' &&
-            (entry.source === 'database' ||
-              (entry.source === 'environment' && entry.updated_at === null))
-          ) ? (
+          {entry.invalid && (entry.key !== 'MODEL_CATALOG' || catalogWithheld(entry)) ? (
             <p className="text-red-600">The stored value could not be applied: {entry.invalid}</p>
           ) : null}
           {entry.updated_at && !compact ? (

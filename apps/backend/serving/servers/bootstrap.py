@@ -1567,17 +1567,28 @@ async def initialize() -> AppServices:
                 info.model_id,
                 reason,
             )
-            router.routes.pop(info.model_id, None)
+            # Embeddings dispatch outside the chat route table. Remove both
+            # the adapter and its gate, respecting aliases owned by a sibling.
+            for name in (info.model_id, *info.aliases):
+                if (chat := router.routes.get(name)) and chat.canonical_model_id == info.model_id:
+                    router.routes.pop(name)
+                if (
+                    gate := router.embedding_routes.get(name)
+                ) and gate.canonical_model_id == info.model_id:
+                    router.embedding_routes.pop(name)
+                    embedding_adapters.pop(name, None)
             models_config.pop(info.model_id, None)
             for alias in info.aliases:
                 if alias_to_model.get(alias) == info.model_id:
-                    router.routes.pop(alias, None)
                     models_config.pop(alias, None)
                     alias_to_model.pop(alias, None)
             unregister = getattr(model_router_registry, "unregister_model", None)
             if callable(unregister):
                 unregister(info.model_id)
             record_skipped_model(info.model_id, info.aliases)
+            app_config.record_router_failure(
+                info.model_id, nimbus=isinstance(exc, NimbusRoutingError)
+            )
             continue
         except Exception as exc:
             logger.error(

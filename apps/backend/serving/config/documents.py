@@ -353,7 +353,9 @@ def withhold_inline_cookies(key: str, text: str) -> str:
     return encode(value) if (found or duplicates) else text
 
 
-def catalog_entry_problem(key: str, text: str | None) -> str | None:
+def catalog_entry_problem(
+    key: str, text: str | None, *, default_router: str | None = None
+) -> str | None:
     """Return why individual entries in a stored ``MODEL_CATALOG`` cannot be saved or served.
 
     Empty for any other setting, for a blank or unreadable document (which
@@ -369,7 +371,7 @@ def catalog_entry_problem(key: str, text: str | None) -> str | None:
         return None
     from serving.servers.registry import catalog_entry_problems
 
-    problems = catalog_entry_problems(value)
+    problems = catalog_entry_problems(value, default_router=default_router)
     if not problems:
         return None
     shown = list(problems[:_REASONS_SHOWN])

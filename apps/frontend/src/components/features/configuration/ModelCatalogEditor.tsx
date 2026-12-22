@@ -17,7 +17,7 @@ import { Select } from '@/components/ui/Select';
 import type { ConfigEntry } from '@/lib/api/config';
 import { STANDARD_EFFORT_LEVELS } from '@/lib/utils/reasoningEffort';
 
-import { currentInput, type ConfigDraft } from './configDrafts';
+import { catalogWithheld, currentInput, type ConfigDraft } from './configDrafts';
 import {
   isJsonObject,
   parseDocument,
@@ -134,11 +134,33 @@ export function ModelCatalogEditor({
   const catalog = useMemo(() => parseCatalog(text), [text]);
   const [view, setView] = useState<View>(() => (catalog !== null ? 'models' : 'json'));
   const shown: View = view === 'models' && catalog !== null ? 'models' : 'json';
-  const storedRowRefused =
-    Boolean(entry.invalid) &&
-    entry.source !== 'database' &&
-    (entry.source === 'default' || entry.updated_at !== null);
+  const storedRowRefused = catalogWithheld(entry);
   const shownCatalogHasSkippedEntries = Boolean(entry.invalid) && !storedRowRefused;
+
+  if (storedRowRefused && draft === undefined) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[12px] text-red-800"
+      >
+        <p className="font-medium">Stored catalog could not be loaded</p>
+        <p className="mt-1">
+          {entry.source === 'environment'
+            ? 'The gateway is using the environment catalog. Replacing the hidden catalog starts from that fallback.'
+            : 'The stored catalog is hidden. Replacing it starts with an empty catalog.'}{' '}
+          Back up the stored configuration before replacing it.
+        </p>
+        <button
+          type="button"
+          className={`${BUTTON_SECONDARY} mt-3`}
+          disabled={disabled}
+          onClick={() => onChange(entry.key, { kind: 'value', value: text })}
+        >
+          Replace stored catalog
+        </button>
+      </div>
+    );
+  }
 
   let note = 'The whole catalog as JSON.';
   if (shown === 'models') note = 'Each model is a card. Changes apply after Save and a restart.';
@@ -159,13 +181,20 @@ export function ModelCatalogEditor({
           Invalid model entries are skipped at startup until fixed or removed: {entry.invalid}
         </div>
       ) : null}
-      {storedRowRefused && entry.source === 'environment' ? (
+      {storedRowRefused ? (
         <div
           role="alert"
           className="mb-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800"
         >
-          The stored database catalog was refused and is hidden here; the environment fallback is
-          shown below. Saving here will overwrite the stored database catalog.
+          Saving this replacement will overwrite the hidden catalog.
+          <button
+            type="button"
+            className={BUTTON_GHOST}
+            disabled={disabled}
+            onClick={() => onChange(entry.key, undefined)}
+          >
+            Cancel replacement
+          </button>
         </div>
       ) : null}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -266,8 +295,6 @@ function CatalogForm({
   }
 
   const refusalReason = serverError ?? entry.invalid ?? undefined;
-  const withheldRefusedCatalog =
-    Boolean(entry.invalid) && entry.source === 'default' && draft === undefined;
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const open = new Set<string>();
     current.uids.forEach((uid, index) => {
@@ -436,28 +463,15 @@ function CatalogForm({
       </div>
 
       {models.length === 0 ? (
-        withheldRefusedCatalog ? (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-6 text-center">
-            <p className="text-[13px] font-medium text-red-800">
-              Stored catalog could not be loaded
-            </p>
-            <p className="mt-1 text-[12px] text-red-700">
-              The stored MODEL_CATALOG was withheld because it failed document validation. Export a
-              backup with secrets from Admin → Settings to inspect it before saving a replacement
-              here.
-            </p>
-          </div>
-        ) : (
-          <div className="rounded-lg border border-dashed border-gray-300 px-4 py-8 text-center">
-            <p className="text-[13px] font-medium text-gray-800">No models yet</p>
-            <p className="mt-1 text-[12px] text-gray-500">
-              Add a model, name the provider that serves it, and point a route at its endpoint.
-            </p>
-            <button type="button" className={`${BUTTON_SECONDARY} mt-3`} onClick={addModel}>
-              + Add the first model
-            </button>
-          </div>
-        )
+        <div className="rounded-lg border border-dashed border-gray-300 px-4 py-8 text-center">
+          <p className="text-[13px] font-medium text-gray-800">No models yet</p>
+          <p className="mt-1 text-[12px] text-gray-500">
+            Add a model, name the provider that serves it, and point a route at its endpoint.
+          </p>
+          <button type="button" className={`${BUTTON_SECONDARY} mt-3`} onClick={addModel}>
+            + Add the first model
+          </button>
+        </div>
       ) : null}
 
       <ul className="space-y-2">

@@ -419,6 +419,57 @@ async def test_a_stored_catalog_with_an_invalid_model_entry_stays_visible_for_re
     assert (after["invalid"], after["value"]) == (None, repaired)
 
 
+@pytest.mark.parametrize(("keep", "reason"), [(0, "cloud route"), (1, "admission")])
+async def test_nimbus_requires_both_pools_on_save_and_restore(keep, reason):
+    document = json.loads(LEGACY_NIMBUS_CATALOG)
+    model = document["models"][1]
+    model["route"][0]["admission_lease_socket"] = "/tmp/test.sock"
+    model["route"] = [model["route"][keep]]
+    raw = json.dumps(document)
+    store = await load([row("MODEL_CATALOG", VALID_CATALOG)])
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    with pytest.raises(app_config.ConfigUpdateError, match=reason):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    assert store.rows["MODEL_CATALOG"].value == VALID_CATALOG
+    await load([row("MODEL_CATALOG", raw)])
+    assert reason in _described("MODEL_CATALOG")["invalid"]
+
+
+async def test_implicit_router_validates_against_the_proposed_policy():
+    store = await load()
+    model = {"id": "implicit", "provider": "vllm", "router_params": {"local_fraction": 2}}
+    raw = json.dumps({"models": [model]})
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    assert "MODEL_CATALOG" not in store.rows
+    with pytest.raises(app_config.ConfigUpdateError, match="local_fraction"):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": raw, "source": "admin"}], updated_by="restore"
+        )
+    model["router_params"] = {"latency_slo_sec": 2.5}
+    valid = json.dumps({"models": [model]})
+    await app_config.update(
+        {"MODEL_CATALOG": valid, "ROUTING_POLICY": '{"default_router":"routewise"}'},
+        updated_by="admin",
+    )
+    assert _described("MODEL_CATALOG")["invalid"] is None
+    with pytest.raises(app_config.ConfigUpdateError, match="latency_slo_sec"):
+        await app_config.update({"ROUTING_POLICY": "{}"}, updated_by="admin")
+    await app_config.update({"ROUTING_POLICY": "{}", "ENABLE_ROUTEWISE": True}, updated_by="admin")
+    assert _described("MODEL_CATALOG")["invalid"] is None
+
+
+async def test_invalid_implicit_params_are_not_imported(monkeypatch):
+    raw = '{"models":[{"id":"bad","provider":"vllm","router_params":{"local_fraction":2}}]}'
+    monkeypatch.setenv("MODEL_CATALOG", raw)
+    store = await load(bootstrap=True)
+    assert "MODEL_CATALOG" not in store.rows
+    assert "local_fraction" in _described("MODEL_CATALOG")["invalid"]
+
+
 async def test_duplicate_json_keys_cannot_smuggle_inline_credentials_or_cookies():
     shadowed_key = (
         '{"models": [{"id": "one", "provider": "vllm", '

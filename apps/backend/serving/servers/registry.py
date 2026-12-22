@@ -499,7 +499,7 @@ def check_models_document(data: Any, *, in_force: bool = False) -> list[Any]:
     return models
 
 
-def catalog_entry_problems(data: Any) -> list[str]:
+def catalog_entry_problems(data: Any, *, default_router: str | None = None) -> list[str]:
     """Return every per-model validation problem in *data*, in declaration order."""
     if not isinstance(data, dict):
         return ["the model catalog must be an object"]
@@ -511,6 +511,9 @@ def catalog_entry_problems(data: Any) -> list[str]:
     problems: list[str] = []
     for index, model in enumerate(models):
         try:
+            # Resolve inherited params only with the policy from the same snapshot.
+            if default_router and isinstance(model, dict) and model.get("router") is None:
+                model = {**model, "router": default_router}
             check_model_entry(model, index=index)
         except RegistryConfigError as exc:
             problems.append(str(exc))
@@ -582,11 +585,23 @@ def check_model_entry(model: Any, *, index: int = 0) -> None:
         # Registration gives a model without a route list one route of the
         # kind its provider names.
         _check_route(model, {}, where)
-        return
-    if not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
+        routes = []
+    elif not isinstance(routes, list) or not all(isinstance(route, dict) for route in routes):
         raise RegistryConfigError(f"route must be a list of objects ({where})")
     for number, route in enumerate(routes, start=1):
         _check_route(model, route, f"{where}, route {number}")
+    if model.get("router") == "nimbus":
+        # Static Nimbus is built before runtime bindings are replayed. Check
+        # both pools here and let attach_route_table recheck after expansion.
+        if not any(route.get("admission") == "nimbus" for route in routes):
+            raise RegistryConfigError(
+                f'router: nimbus needs a route with admission: "nimbus" ({where})'
+            )
+        if not any(
+            route.get("admission") is None and route.get("deployment_type") != "self_hosted"
+            for route in routes
+        ):
+            raise RegistryConfigError(f"router: nimbus needs a cloud route ({where})")
 
 
 def _check_router(name: Any, params: Any, where: str) -> None:

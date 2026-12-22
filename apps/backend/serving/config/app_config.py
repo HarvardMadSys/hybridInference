@@ -173,6 +173,8 @@ class _State:
     discovered: dict[str, DiscoveredReference] = field(default_factory=dict)
     #: Stored values that could not be applied, with the reason.
     invalid: dict[str, str] = field(default_factory=dict)
+    #: Safe diagnostics from constructing routers against the boot catalog.
+    router_failures: dict[str, str] = field(default_factory=dict)
     #: Environment values that break a rule with a stored value, with the rule.
     #: The stored value wins, so their default applies instead.
     environment_aside: dict[str, str] = field(default_factory=dict)
@@ -329,7 +331,26 @@ def _cookie_problem(key: str, raw: str | None) -> str | None:
     return inline_cookie_problem(key, raw)
 
 
-def _catalog_entry_problem(key: str, raw: str | None) -> str | None:
+def _catalog_default_router(rows: Mapping[str, ConfigRow]) -> str:
+    """Mirror bootstrap using the proposed settings, including pending restarts."""
+    from routing.config import routing_config_from_data
+    from serving.config.documents import parse
+
+    raw = _resolve(rows, "ROUTING_POLICY", _document_entry("ROUTING_POLICY"))
+    try:
+        name = routing_config_from_data(parse(raw or "")).default_router
+    except ValueError:
+        # An invalid policy has its own diagnostic and falls back at boot.
+        name = "fixed"
+    flag = registry.static_entry("ENABLE_ROUTEWISE")
+    if name == "fixed" and flag and _typed(flag, _resolve(rows, flag.key, flag)) is True:
+        return "routewise"
+    return name
+
+
+def _catalog_entry_problem(
+    key: str, raw: str | None, rows: Mapping[str, ConfigRow] | None = None
+) -> str | None:
     """Why a write cannot store *raw* as *key*: invalid model entries in ``MODEL_CATALOG``.
 
     An already-stored catalog with an invalid entry stays in force so its valid
@@ -338,7 +359,20 @@ def _catalog_entry_problem(key: str, raw: str | None) -> str | None:
     """
     from serving.config.documents import catalog_entry_problem
 
-    return catalog_entry_problem(key, raw)
+    if key != "MODEL_CATALOG" or not raw:
+        return None
+    default = _catalog_default_router(rows) if rows is not None else None
+    return catalog_entry_problem(key, raw, default_router=default)
+
+
+def record_router_failure(model_id: str, *, nimbus: bool) -> None:
+    """Keep boot-only problems visible without exposing expanded values or exceptions."""
+    reason = (
+        "Nimbus could not initialize. Check the admission and cloud routes after key resolution"
+        if nimbus
+        else "Router initialization failed. Check router parameters and backend logs"
+    )
+    _STATE.router_failures[model_id] = f"{reason} (model {model_id!r})"
 
 
 # LOG_LEVEL and LOG_FORMAT are database-backed too. Logging cannot import this
@@ -1226,6 +1260,7 @@ def _apply(
     state.generation += 1
     if boot:
         state.boot_rows = dict(rows)
+        state.router_failures.clear()
     state.rows = rows
     state.discovered = _discover(rows)
     state.resets = dict(resets or {})
@@ -1263,7 +1298,7 @@ def _apply(
                 key,
                 ", ".join(cookies),
             )
-        entry_problem = None if key in refused else _catalog_entry_problem(key, row.value)
+        entry_problem = None if key in refused else _catalog_entry_problem(key, row.value, rows)
         if entry_problem is not None:
             logger.warning(
                 "Stored %s has invalid model entries (%s): valid models remain in force, and "
@@ -1399,7 +1434,7 @@ async def _import_environment(
                     problem,
                 )
                 continue
-            problem = _catalog_entry_problem(key, value)
+            problem = _catalog_entry_problem(key, value, rows)
             if problem is not None:
                 logger.warning(
                     "Not importing %s from the environment: %s. Valid models still apply from "
@@ -1968,6 +2003,17 @@ def _damage(
                     "variable first"
                 )
             return _Damage(key, (problem,))
+    # Only the complete proposed snapshot can decide which strategy owns
+    # inherited router_params. This covers saves, resets and backup restores.
+    if {"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"}.intersection(written):
+        catalog = _document_entry("MODEL_CATALOG")
+        raw = _resolve(after, "MODEL_CATALOG", catalog)
+        problem = _catalog_entry_problem("MODEL_CATALOG", raw, after)
+        if problem and (
+            "MODEL_CATALOG" in written
+            or problem != _catalog_entry_problem("MODEL_CATALOG", raw, rows)
+        ):
+            return _Damage("MODEL_CATALOG", (problem,))
     if not any(
         (entry := registry.static_entry(key)) is not None and entry.field is not None
         for key in written
@@ -2319,8 +2365,20 @@ def describe(*, offered_only: bool = False) -> dict[str, Any]:
         row = state.rows.get(key)
         raw, source = _in_force_raw(key, entry)
         invalid = _refusal(key, entry) or (
-            _catalog_entry_problem(key, raw) if source != "default" else None
+            _catalog_entry_problem(key, raw, state.rows) if source != "default" else None
         )
+        if (
+            key == "MODEL_CATALOG"
+            and source != "default"
+            and state.router_failures
+            and not pending.intersection({"MODEL_CATALOG", "ROUTING_POLICY", "ENABLE_ROUTEWISE"})
+        ):
+            failures = [
+                message
+                for model_id, message in state.router_failures.items()
+                if f"model {model_id!r}" not in (invalid or "")
+            ]
+            invalid = "; ".join(filter(None, [invalid, *failures[:_REASONS_SHOWN]]))
         if offered_only and not (
             registry.is_offered(entry) or invalid or key in missing or key in pending
         ):

@@ -85,6 +85,7 @@ function Harness({
         entry={entry}
         draft={draft}
         onChange={(_key, next) => setDraft(next)}
+        onReset={() => {}}
         serverError={serverError}
         defaultRouter={defaultRouter}
         linkToRoutes={linkToRoutes}
@@ -504,16 +505,29 @@ describe('the model catalog editor', () => {
     expect(latest).not.toHaveProperty('error');
   });
 
-  it('warns instead of showing No models yet when a refused catalog was withheld', () => {
-    renderCatalog({
+  it('locks a withheld catalog until replacement is explicitly requested', () => {
+    const entry = {
       ...catalogEntry(''),
       is_set: false,
-      source: 'default',
+      source: 'default' as const,
+      updated_at: '2026-12-22T00:00:00Z',
       invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
-    });
+    };
+    renderCatalog(entry);
 
     expect(screen.queryByText('No models yet')).not.toBeInTheDocument();
     expect(screen.getByText('Stored catalog could not be loaded')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '+ Add model' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'JSON' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset MODEL_CATALOG' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Replace stored catalog' }));
+    expect(buildPatch([entry], { MODEL_CATALOG: latest! }).values).toEqual({});
+    expect(screen.getByRole('button', { name: '+ Add model' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: JSON.stringify(CATALOG) } });
+    expect(draftDocument()).toEqual(CATALOG);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(screen.queryByRole('button', { name: 'JSON' })).not.toBeInTheDocument();
     expect(
       screen.getByText(
         'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
@@ -529,9 +543,11 @@ describe('the model catalog editor', () => {
       invalid: '/models/0/api_key must reference a separate secret setting as ${NAME}',
     });
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'The stored database catalog was refused and is hidden here; the environment fallback is shown below.',
-    );
+    expect(screen.getByRole('alert')).toHaveTextContent('environment');
+    expect(screen.queryByRole('button', { name: '+ Add model' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Replace stored catalog' }));
+    expect(card('chat-a')).toBeDefined();
+    expect(screen.getByRole('alert')).toHaveTextContent('overwrite');
     expect(
       screen.getByText(
         'The stored value could not be applied: /models/0/api_key must reference a separate secret setting as ${NAME}',
