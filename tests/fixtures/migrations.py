@@ -130,7 +130,7 @@ async def ensure_content_ring(conn: Any) -> None:
     or deletes request content: after every ``api_logs`` column it adds, since
     the view lists the columns the table has.
     """
-    ring = importlib.import_module("migrations.versions.0044_api_log_content_ring")
+    ring = importlib.import_module("migrations.versions.0045_api_log_content_ring")
     for statement in (*ring.STATEMENTS, *ring.CONCURRENT_INDEXES.values()):
         await conn.execute(statement)
 

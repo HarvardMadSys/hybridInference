@@ -1400,7 +1400,7 @@ class PostgresLogStore(LogStore):
 
             # Declare to the database's content-ring erasure guard that this
             # transaction purges api_log_content, api_log_messages and
-            # api_log_tool_sets alongside api_logs (0044_api_log_content_ring).
+            # api_log_tool_sets alongside api_logs (0045_api_log_content_ring).
             await conn.execute("SELECT set_config('hybridinference.ring_erasure', 'on', true)")
             purged = await conn.fetchrow(
                 f"""

@@ -1,7 +1,7 @@
 """Request content beside ``api_logs``: the content ring the log writers fill.
 
 ``api_logs`` keeps one row of metadata per request. What the request said and
-got back goes to three tables the ``0044_api_log_content_ring`` migration
+got back goes to three tables the ``0045_api_log_content_ring`` migration
 creates, list-partitioned into a ring of :data:`RING_SLOTS` day slots:
 
 - ``api_log_content``: one row per request, keyed by its slot and its
@@ -43,7 +43,7 @@ from serving.storage.utils import json_safe
 if TYPE_CHECKING:
     import asyncpg
 
-#: The ring's slots, as the migration created them (``0044_api_log_content_ring``).
+#: The ring's slots, as the migration created them (``0045_api_log_content_ring``).
 RING_SLOTS = 16
 
 #: Bytes of a body's SHA-256 kept as its key.

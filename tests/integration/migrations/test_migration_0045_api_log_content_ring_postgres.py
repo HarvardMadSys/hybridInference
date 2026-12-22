@@ -1,4 +1,4 @@
-"""``0044_api_log_content_ring``: the content ring, ``api_logs_full`` and the two functions."""
+"""``0045_api_log_content_ring``: the content ring, ``api_logs_full`` and the two functions."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ from tests.fixtures import migrations as mig, postgres
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 VERSION_TABLE = "hybridinference_alembic_version"
-REVISION = "0044_api_log_content_ring"
-PREVIOUS = "0043_keyless_providers"
+REVISION = "0045_api_log_content_ring"
+PREVIOUS = "0044_route_override_revisions"
 TABLES = ("api_log_content", "api_log_messages", "api_log_tool_sets")
 
 #: The columns of a relation, in order, with their types.

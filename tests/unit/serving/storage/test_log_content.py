@@ -83,7 +83,7 @@ def content_of(prompt: object, **overrides) -> LogContent:
 
 def test_the_service_knows_the_slots_the_migration_made():
     """The hard delete walks every slot; a ring of another size is a new revision."""
-    ring = importlib.import_module("migrations.versions.0044_api_log_content_ring")
+    ring = importlib.import_module("migrations.versions.0045_api_log_content_ring")
 
     assert RING_SLOTS == ring.SLOTS == 16
 

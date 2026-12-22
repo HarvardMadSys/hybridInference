@@ -55,8 +55,8 @@ success while leaving ring content behind. ``user_usage_daily_coverage`` gains
 release filled during a rollback is automatically recounted once a ring-aware
 release returns while the day's content is still in the ring.
 
-Revision ID: 0044_api_log_content_ring
-Revises: 0043_keyless_providers
+Revision ID: 0045_api_log_content_ring
+Revises: 0044_route_override_revisions
 Create Date: 2026-12-12
 """
 
@@ -65,8 +65,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0044_api_log_content_ring"
-down_revision = "0043_keyless_providers"
+revision = "0045_api_log_content_ring"
+down_revision = "0044_route_override_revisions"
 branch_labels = None
 depends_on = None
 compatibility = "expand"
