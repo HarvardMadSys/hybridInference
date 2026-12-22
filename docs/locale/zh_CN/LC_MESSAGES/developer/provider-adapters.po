@@ -383,6 +383,18 @@ msgstr ""
 
 #: ../developer/provider-adapters.md:423
 msgid ""
+"If the upstream names the stop string it matched, as vLLM and SGLang do, "
+"put it in the reply and in a stream's final chunk under "
+"`MATCHED_STOP_KEY` (`serving/protocols/openai_chat_serializer.py`). "
+"`/v1/messages` then reports `stop_reason: \"stop_sequence\"`; the chat "
+"surface strips the key."
+msgstr ""
+"如果上游给出了它匹配到的停止字符串（vLLM 和 SGLang 会给出），就把它放进回复和流的最后一个数据块，键为 "
+"`MATCHED_STOP_KEY`（`serving/protocols/openai_chat_serializer.py`）。`/v1/messages` 随后返回 "
+"`stop_reason: \"stop_sequence\"`；chat 接口会去掉这个键。"
+
+#: ../developer/provider-adapters.md:427
+msgid ""
 "Usage is provider-reported when possible, else `estimate_prompt_tokens()`"
 " and `estimate_text_tokens()`."
 msgstr ""

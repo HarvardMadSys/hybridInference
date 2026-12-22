@@ -420,6 +420,10 @@ items under a 20-way `anyOf` when each matches one of its last branches.
 
 - `format_response()` returns the OpenAI shape: integer `UsageInfo` fields and
   a `finish_reason` of `stop`, `length`, `content_filter` or `tool_calls`.
+- If the upstream names the stop string it matched, as vLLM and SGLang do, put
+  it in the reply and in a stream's final chunk under `MATCHED_STOP_KEY`
+  (`serving/protocols/openai_chat_serializer.py`). `/v1/messages` then reports
+  `stop_reason: "stop_sequence"`; the chat surface strips the key.
 - Usage is provider-reported when possible, else `estimate_prompt_tokens()` and
   `estimate_text_tokens()`.
 - Streams emit SSE lines (`data: {json}\n\n`) via `format_stream_chunk()`,

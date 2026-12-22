@@ -16,6 +16,7 @@ from serving.config.app_config import config_value, on_change
 from serving.config.settings import get_settings
 from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
+from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
 from serving.stream import StreamText, done_sentinel, new_completion_id
 from serving.utils.logging import get_logger
@@ -590,6 +591,23 @@ def unpack_first_choice(
             return choice, {"content": text}
         raise ValueError(f"{provider} returned a choice with no message object")
     return choice, message
+
+
+def _matched_stop(choice: Any) -> str | None:
+    """Return the stop string a local engine says ended this choice, if any.
+
+    OpenAI's ``finish_reason: "stop"`` covers both a finished turn and a matched
+    stop string. vLLM tells them apart with ``stop_reason`` on the choice, SGLang
+    with ``matched_stop``. Either may instead hold the id of a stop token, which
+    is an ordinary end of turn.
+    """
+    if not isinstance(choice, dict):
+        return None
+    for key in ("stop_reason", "matched_stop"):
+        value = choice.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def extract_reasoning_text(message_or_delta: Mapping[str, Any]) -> str | None:
@@ -1747,6 +1765,7 @@ class OpenAICompatAdapter(BaseAdapter):
         saw_tool_calls = False
         saw_done = False
         saw_terminal_finish_reason = False
+        matched_stop: str | None = None
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
         # Whether reasoning text came before the answer, and whether the answer
@@ -1961,6 +1980,9 @@ class OpenAICompatAdapter(BaseAdapter):
                             for choice in raw_choices
                         ):
                             saw_terminal_finish_reason = True
+                            # Read off the engine's own frame: a processor may
+                            # rebuild the choice without it.
+                            matched_stop = _matched_stop(raw_choices[0]) or matched_stop
 
                         # The engine has started answering, even if the processor
                         # below holds this output back: a router waiting on a
@@ -2137,6 +2159,7 @@ class OpenAICompatAdapter(BaseAdapter):
             finish_reason=finish_reason,
             usage_info=usage_info,
             upstream_provider=upstream_provider_name,
+            matched_stop=matched_stop,
         )
         yield final_chunk_str
         yield done_sentinel()
@@ -2189,6 +2212,7 @@ class OpenAICompatAdapter(BaseAdapter):
         finish_reason = "stop"
         usage: dict[str, Any] | None = None
         stream_routing: dict[str, Any] | None = None
+        matched_stop: str | None = None
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
@@ -2199,6 +2223,7 @@ class OpenAICompatAdapter(BaseAdapter):
                     usage = payload["usage"]
                 if isinstance(payload.get("_routing"), dict):
                     stream_routing = {**(stream_routing or {}), **payload["_routing"]}
+                matched_stop = payload.get(MATCHED_STOP_KEY) or matched_stop
                 for choice in payload.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
@@ -2229,6 +2254,8 @@ class OpenAICompatAdapter(BaseAdapter):
             response["usage"] = usage
         if stream_routing and (set(stream_routing) - {"provider", "base_url", "endpoint_id"}):
             response["_routing"] = stream_routing
+        if matched_stop:
+            response[MATCHED_STOP_KEY] = matched_stop
         return response
 
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
@@ -2250,6 +2277,8 @@ class OpenAICompatAdapter(BaseAdapter):
         )
         if choice.get("logprobs") is not None:
             formatted["choices"][0]["logprobs"] = choice["logprobs"]
+        if matched_stop := _matched_stop(choice):
+            formatted[MATCHED_STOP_KEY] = matched_stop
         return formatted
 
     def _parse_usage(self, usage_data: dict[str, Any]) -> UsageInfo:
@@ -2299,6 +2328,7 @@ class OpenAICompatAdapter(BaseAdapter):
         finish_reason: str,
         usage_info: UsageInfo | None = None,
         upstream_provider: str | None = None,
+        matched_stop: str | None = None,
     ) -> str:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
@@ -2318,4 +2348,6 @@ class OpenAICompatAdapter(BaseAdapter):
             "usage": usage,
             "_routing": routing,
         }
+        if matched_stop:
+            chunk[MATCHED_STOP_KEY] = matched_stop
         return f"data: {json.dumps(chunk)}\n\n"

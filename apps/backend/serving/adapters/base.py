@@ -534,7 +534,9 @@ class BaseAdapter(ABC):
 
         oai_messages, oai_params = self._anthropic_to_openai(body)
         oai_resp = await self.chat_completion(oai_messages, **oai_params)
-        resp = openai_response_to_anthropic(oai_resp, model=body.get("model", ""))
+        resp = openai_response_to_anthropic(
+            oai_resp, model=body.get("model", ""), stop_sequences=body.get("stop_sequences")
+        )
         if usage_sink is not None and isinstance(oai_resp, dict):
             upstream_usage = oai_resp.get("usage")
             if isinstance(upstream_usage, dict) and upstream_usage:
@@ -593,7 +595,9 @@ class BaseAdapter(ABC):
             # request rather than from this number.
             usage_sink[INPUT_SEED_SINK_KEY] = input_estimate
         translator = OpenAIToAnthropicStreamTranslator(
-            model=body.get("model", ""), input_tokens_estimate=input_estimate
+            model=body.get("model", ""),
+            input_tokens_estimate=input_estimate,
+            stop_sequences=body.get("stop_sequences"),
         )
         upstream = self.stream_chat_completion(oai_messages, **oai_params)
         # ``async for`` alone does not close the owned upstream generator when
