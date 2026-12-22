@@ -1,0 +1,47 @@
+# No operator-provided env file. Both the gateway and one-off migrations
+# read the same login. The frontend never mounts it.
+services:
+  backend:
+    environment:
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_PASSWORD_FILE: /run/pg-login/password
+    volumes:
+      - postgres_login:/run/pg-login:ro
+
+  postgres:
+    volumes:
+      - postgres_login:/run/pg-login
+    # Run before the official entrypoint initializes PGDATA. Use the original
+    # postgres command and tuning from the base file. Only this container can
+    # write the login, and it cannot replace a previous installation's key.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -z "$$POSTGRES_PASSWORD" ]; then
+          export POSTGRES_PASSWORD_FILE=/run/pg-login/password
+          if [ ! -e "$$POSTGRES_PASSWORD_FILE" ]; then
+            contents=$$(ls -A "$$PGDATA")
+            if [ -n "$$contents" ]; then
+              echo "Existing PostgreSQL data has no managed password. Restore the original login volume or supply the original database credentials." >&2
+              exit 1
+            fi
+            umask 077
+            tmp=$$(mktemp /run/pg-login/.new.XXXXXXXX)
+            trap 'rm -f "$$tmp"' EXIT
+            openssl rand -hex 32 > "$$tmp"
+            ln "$$tmp" "$$POSTGRES_PASSWORD_FILE"
+            rm -f "$$tmp"
+            trap - EXIT
+          fi
+          test -s "$$POSTGRES_PASSWORD_FILE" || { echo "Empty PostgreSQL password file" >&2; exit 1; }
+        fi
+        exec docker-entrypoint.sh "$$@"
+      - postgres-init
+
+volumes:
+  postgres_login:
+    external: true
+    name: hybridinference_postgres_login

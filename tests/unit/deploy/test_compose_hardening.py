@@ -45,8 +45,12 @@ def test_the_overlays_keep_the_base_log_rotation() -> None:
     assert OVERLAYS, "the overlay scan went blind"
     base = _services()
     for overlay in OVERLAYS:
+        # The login mount extends the restore drill, which owns its logging.
+        parent = base
+        if overlay.name == "docker-compose.restore-standalone.yml":
+            parent = _services(COMPOSE.with_name("docker-compose.restore-check.yml"))
         for name, service in _services(overlay).items():
-            if name in base:
+            if name in parent:
                 assert "logging" not in service, f"{overlay.name} overrides {name}'s logging"
             else:
                 assert service.get("logging") == ROTATED, f"{overlay.name} adds {name} unrotated"

@@ -474,6 +474,24 @@ def test_restore_check_never_restores_into_the_deployment_database_server(tmp_pa
     assert restored[1]["stdin"].name == str(args.backup)
 
 
+@pytest.mark.parametrize("password", ["", "operator-supplied"])
+def test_restore_check_uses_the_login_volume_only_for_a_managed_password(
+    tmp_path, monkeypatch, password
+):
+    args = arguments(tmp_path)
+    args.backup.write_bytes(b"private dump")
+    docker = FakeDocker()
+    monkeypatch.setattr(ops, "command", docker)
+    postgres = {"image": "pg:x", "environment": {"POSTGRES_PASSWORD": password}}
+    config = {"services": {"postgres": postgres}, "volumes": {"postgres_login": {}}}
+    monkeypatch.setattr(ops, "_compose_config", lambda _: config)
+
+    ops.restore_check(args)
+
+    (start,) = [argv for argv, _ in docker.calls if "up" in argv]
+    assert ("deploy/docker/docker-compose.restore-standalone.yml" in start) == (not password)
+
+
 @pytest.mark.parametrize("failing", ["pg_restore", "upgrade", "df"])
 def test_restore_check_removes_its_server_volume_and_network_even_on_failure(
     tmp_path, monkeypatch, failing

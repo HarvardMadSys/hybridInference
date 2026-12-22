@@ -8,16 +8,16 @@ tells this apart from a database outage
 
 ## Connection settings
 
-Set these in `.env` or the process environment:
+These are the application defaults. The standalone Docker stack supplies its own login automatically.
 
 | Variable | Default | Notes |
 |---|---|---|
 | `DB_ENABLED` | `true` | `false`, `0` or `no` disables the database entirely |
 | `DB_HOST` | `localhost` | Compose sets `postgres` inside the backend container |
 | `DB_PORT` | `5432` | Under Compose, the host side of the port mapping; the container always uses 5432 |
-| `DB_NAME` | `hybridinference` | Required by Compose (`DB_NAME must be set in .env file`) |
-| `DB_USER` | `postgres` | Required by Compose |
-| `DB_PASSWORD` | *(empty)* | Required by Compose |
+| `DB_NAME` | `hybridinference` | Defaults to `hybridinference` in the standalone stack |
+| `DB_USER` | `postgres` | Supplied by the standalone stack |
+| `DB_PASSWORD` | *(empty)* | Supplied by the standalone stack |
 
 These three live in the database, under **Admin → Settings → Logging &
 privacy** (**Privacy**, or **Advanced** for `ERASURE_FENCE_*`):
@@ -43,6 +43,27 @@ raw bytes). Surrogate pairs, such as JSON emoji, are fine. The batch routes and
 the alert-history ingest check their own bodies
 ([middleware list](../developer/architecture.md#1-middleware)).
 
+## Changing database credentials
+
+The standalone stack uses `hybridinference` for the database and user by
+default. PostgreSQL creates that user as a superuser on first initialization.
+Only the database container can write the password volume. The gateway and
+migrations read the password through `DB_PASSWORD_FILE`. A nonempty
+`DB_PASSWORD` takes precedence.
+
+Back up the database and protect the login volume before changing credentials.
+Stop the gateway and disconnect other clients. To rename the database, connect
+to another database and run `ALTER DATABASE old_db RENAME TO new_db`. To
+rename the user, connect as a different superuser and run `ALTER ROLE old_user
+RENAME TO new_user`. Substitute your actual names. Use `\password new_user` in
+psql to change the password.
+
+Verify the new login and run `make up` with the updated settings. Supply them
+on every subsequent run. Changing environment variables alone cannot rename a database
+or reset its password. If the login volume goes missing, restore it or supply
+the original credentials. The stack refuses to generate a new password for
+existing data.
+
 ## How the schema is created
 
 The migrations in `apps/backend/migrations/` create and change every table. A
@@ -52,10 +73,6 @@ run them yourself:
 
 ```bash
 make migrate                    # the bundled Compose stack
-
-# The same by hand, from the repository root:
-docker compose -f deploy/docker/docker-compose.yml --env-file .env up -d --no-recreate --wait postgres
-docker compose -f deploy/docker/docker-compose.yml --env-file .env run --rm --no-deps backend python -m migrations upgrade
 
 uv run python -m migrations upgrade   # a source checkout, from the repository root
 ```
@@ -209,7 +226,7 @@ By hand, use `pg_dump` in custom format, and never add `-t` to `docker exec`
 
 ```bash
 docker exec hybridinference-postgres \
-  pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > hybridinference-$(date +%F).dump
+  sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hybridinference-$(date +%F).dump
 ```
 
 To restore over a running database, stop only the backend first,
@@ -217,7 +234,7 @@ To restore over a running database, stop only the backend first,
 
 ```bash
 docker exec -i hybridinference-postgres \
-  pg_restore -U "$DB_USER" -d "$DB_NAME" --clean --if-exists < hybridinference-2026-01-01.dump
+  sh -c 'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < hybridinference-2026-01-01.dump
 ```
 
 ```{warning}
@@ -236,7 +253,8 @@ volume and can't delete `hybridinference_postgres_data`.
 ## Inspecting the database
 
 ```bash
-docker exec -it hybridinference-postgres psql -U "$DB_USER" -d "$DB_NAME"
+docker exec -it hybridinference-postgres \
+  sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 ```
 
 `\d api_logs` shows the request log's columns. If `make ps` shows Postgres on

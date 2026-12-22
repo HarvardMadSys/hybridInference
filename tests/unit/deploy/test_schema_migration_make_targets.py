@@ -8,6 +8,7 @@ restoring the previous image must not run that image's migrations.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -68,3 +69,138 @@ def test_no_service_runs_or_waits_for_the_migrations():
     for name, service in services.items():
         assert "migrations" not in str(service.get("command", "")), name
         assert "migrat" not in str(service.get("depends_on", {})), name
+
+
+STANDALONE = "deploy/docker/docker-compose.standalone.yml"
+
+
+@pytest.fixture
+def fresh_clone(tmp_path):
+    """Exercise Make without connecting to the host's Docker daemon."""
+    shutil.copy2(REPO / "Makefile", tmp_path)
+    docker = tmp_path / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        'echo "$*" >> commands\n'
+        'if [ "$1" = compose ]; then printf "%s " "$BACKEND_ENV_FILE" "$DB_NAME" "$DB_USER" "${DB_PASSWORD-missing}" >> defaults; fi\n'
+    )
+    docker.chmod(0o700)
+
+    def run(*args, stdout=subprocess.PIPE, **env):
+        return subprocess.run(
+            ["make", "--no-print-directory", *args],
+            cwd=tmp_path,
+            env={"PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=True,
+        ).stdout
+
+    return run
+
+
+@pytest.mark.parametrize("target", ["up", "migrate", "build"])
+def test_standalone_uses_docker_login_without_writing_env(tmp_path, fresh_clone, target):
+    fresh_clone("-j2", target)
+    commands = (tmp_path / "commands").read_text()
+    assert "volume inspect hybridinference_postgres_login" in commands
+    assert "--env-file .env" not in commands
+    compose = [line for line in commands.splitlines() if line.startswith("compose ")]
+    assert compose and all(STANDALONE in line for line in compose)
+    assert (
+        tmp_path / "defaults"
+    ).read_text() == "/dev/null hybridinference hybridinference  " * len(compose)
+    assert not (tmp_path / ".env").exists()
+
+
+def test_standalone_waits_and_uses_published_ports_without_piping_the_code(tmp_path, fresh_clone):
+    output = fresh_clone("up", FRONTEND_PORT="13001", BACKEND_PORT="18080")
+    assert "up -d --wait" in output
+    assert "http://localhost:13001" in output
+    assert "http://localhost:18080/v1" in output
+    assert "exec -T backend" not in (tmp_path / "commands").read_text()
+
+
+@pytest.mark.parametrize("ci", ["", "true"])
+def test_setup_code_is_only_requested_on_an_interactive_terminal(tmp_path, fresh_clone, ci):
+    script = tmp_path / "ops/admin/show_setup_code.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    master, slave = os.openpty()
+    try:
+        fresh_clone("up", stdout=slave, CI=ci)
+    finally:
+        os.close(slave)
+        os.close(master)
+    commands = (tmp_path / "commands").read_text()
+    assert ("exec -T backend python -" in commands) == (not ci)
+
+
+def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
+    fresh_clone("up", DB_NAME="mydb", DB_USER="myuser", DB_PASSWORD="test-only")
+    assert (tmp_path / "defaults").read_text() == "/dev/null mydb myuser test-only " * 3
+    assert not (tmp_path / ".env").exists()
+
+
+def test_existing_login_and_overlays_do_not_switch_to_the_managed_volume(tmp_path, fresh_clone):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DB_NAME=mydb\nDB_USER=myuser\nDB_PASSWORD=test-only\n")
+    previous = dotenv.read_bytes()
+    output = fresh_clone("up")
+    assert "--env-file .env" in output and STANDALONE not in output
+    assert dotenv.read_bytes() == previous
+    dotenv.unlink()
+    assert STANDALONE not in fresh_clone("-n", "up", BACKEND_ENV_FILE="custom.env")
+    for name in ("acme", "example"):
+        overlay = tmp_path / "distributions" / name
+        (overlay / "deploy").mkdir(parents=True)
+        (overlay / "deploy/backend.env").write_text("SITE_NAME=Example\n")
+        if name == "example":
+            (overlay / "EXAMPLE_OVERLAY").touch()
+        dry = fresh_clone("-n", "up", f"DISTRIBUTION={name}")
+        assert "--env-file .env" not in dry and STANDALONE not in dry
+    assert not dotenv.exists()
+
+
+@pytest.mark.skipif(
+    not shutil.which("openssl"), reason="requires the PostgreSQL image's password generator"
+)
+def test_postgres_only_mints_a_login_for_empty_data(tmp_path):
+    """Run the actual entrypoint against temporary volumes with a stub server."""
+    service = yaml.safe_load((REPO / STANDALONE).read_text())["services"]["postgres"]
+    login = tmp_path / "login"
+    data = tmp_path / "data"
+    data.mkdir()
+    login.mkdir()
+    stub = tmp_path / "docker-entrypoint.sh"
+    stub.write_text('#!/bin/sh\ntest "$1" = postgres && test -s "$POSTGRES_PASSWORD_FILE"\n')
+    stub.chmod(0o700)
+    entrypoint = [
+        part.replace("$$", "$").replace("/run/pg-login", str(login))
+        for part in service["entrypoint"]
+    ]
+
+    def run():
+        return subprocess.run(
+            [*entrypoint, "postgres"],
+            env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "PGDATA": str(data)},
+            capture_output=True,
+            timeout=15,
+        )
+
+    path = login / "password"
+    first = run()
+    assert first.returncode == 0, first.stderr
+    password = path.read_bytes().strip()
+    assert len(password) == 64 and password not in first.stdout + first.stderr
+    assert path.stat().st_mode & 0o777 == 0o600
+    (data / "PG_VERSION").write_text("16")
+    assert run().returncode == 0
+    assert path.read_bytes().strip() == password
+    path.unlink()
+    missing = run()
+    assert missing.returncode != 0 and b"Restore" in missing.stderr
+    assert not path.exists()

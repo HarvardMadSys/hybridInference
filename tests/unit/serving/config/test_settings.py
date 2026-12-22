@@ -434,3 +434,21 @@ def test_the_module_global_is_created_once() -> None:
     assert settings is shared
     with pytest.raises(AttributeError):
         settings_module.no_such_attribute  # noqa: B018
+
+
+@pytest.mark.parametrize("settings_type", [Settings, settings_module.DatabaseSettings])
+def test_docker_password_file_is_shared_by_runtime_and_migrations(
+    settings_type, tmp_path, monkeypatch
+):
+    path = tmp_path / "password"
+    monkeypatch.setenv("DB_PASSWORD_FILE", str(path))
+    monkeypatch.setenv("DB_PASSWORD", "")
+    with pytest.raises(FileNotFoundError):
+        settings_type(_env_file=None)
+    path.write_text("")
+    with pytest.raises(ValueError, match="Empty DB_PASSWORD_FILE"):
+        settings_type(_env_file=None)
+    path.write_text("test-only\n")
+    assert settings_type(_env_file=None).db_password == "test-only"
+    monkeypatch.setenv("DB_PASSWORD", "explicit-login")
+    assert settings_type(_env_file=None).db_password == "explicit-login"

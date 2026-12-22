@@ -1087,19 +1087,8 @@ msgid "Configuration"
 msgstr "配置"
 
 #: ../operator/deployment.md:352
-msgid ""
-"`.env` holds the database connection and container settings; everything "
-"else, including models, routing, alert rules and branding, lives in the "
-"database ([Settings stored in the database](configuration.md#settings-"
-"stored-in-the-database)). Remove the retired `*_CONFIG_PATH`, "
-"`DISTRIBUTION_CONFIG_PATH` and `DISTRIBUTION_CONFIG_MODE` variables and "
-"their files; the backend ignores them and warns at startup."
-msgstr ""
-"`.env` "
-"保存数据库连接和容器设置；其他一切，包括模型、路由、告警规则和品牌，都在数据库中（[存储在数据库中的设置项](configuration.md"
-"#settings-stored-in-the-database)）。删除已停用的 "
-"`*_CONFIG_PATH`、`DISTRIBUTION_CONFIG_PATH` 和 `DISTRIBUTION_CONFIG_MODE` "
-"变量及其文件；后端会忽略它们，并在启动时发出警告。"
+msgid "The standalone stack manages its database login in Docker. Existing deployments can keep their connection and container settings in `.env`. Manage models, routing, alert rules and branding in Admin ([Settings stored in the database](configuration.md#settings-stored-in-the-database)). Remove the retired `*_CONFIG_PATH`, `DISTRIBUTION_CONFIG_PATH` and `DISTRIBUTION_CONFIG_MODE` variables and their files. The backend ignores them and warns at startup."
+msgstr "独立部署时，Docker 管理数据库凭证。现有部署可以保留 `.env` 中的连接和容器配置。请在管理后台管理模型、路由、告警规则和品牌（[存储在数据库中的设置项](configuration.md#settings-stored-in-the-database)）。请删除已停用的 `*_CONFIG_PATH`、`DISTRIBUTION_CONFIG_PATH`、`DISTRIBUTION_CONFIG_MODE` 变量及其文件。后端会忽略它们并在启动时发出警告。"
 
 #: ../operator/deployment.md:359
 msgid "Upgrading a deployment that kept its settings in `.env`"
@@ -2350,13 +2339,8 @@ msgid "Resetting the stack"
 msgstr "重置这套服务栈"
 
 #: ../operator/deployment.md:938
-msgid ""
-"`make down && make up` keeps the data. The volume is `external: true`, so"
-" `docker compose down -v` doesn't remove it either. To start empty, "
-"remove it by name:"
-msgstr ""
-"`make down && make up` 会保留数据。卷是 `external: true`，所以 `docker compose down "
-"-v` 也不会删除它。要从空数据库开始，按名字删除它："
+msgid "The database and its managed login survive `make down` and `docker compose down -v`. Both volumes are external. Removing only the data volume starts an empty database with the same login. Keep `hybridinference_postgres_login` for as long as you need access to the data."
+msgstr "数据库和托管凭证均存放在外部卷中，`make down` 和 `docker compose down -v` 都会保留它们。仅删除数据卷会用原凭证初始化空数据库。只要还需要访问原数据，就要保留 `hybridinference_postgres_login`。"
 
 #: ../operator/deployment.md:948
 msgid ""

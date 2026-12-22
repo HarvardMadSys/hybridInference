@@ -302,6 +302,17 @@ LOCAL_ENV_ARGS := $(if $(wildcard .env),--env-file .env,)
 # which is the explicit escape hatch documented for a real upstream.
 ifeq ($(_IS_EXAMPLE),yes)
 LOCAL_ENV_ARGS :=
+else ifeq ($(strip $(LOCAL_ENV_ARGS)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_FILES)$(BACKEND_ENV_FILE)),)
+# A standalone install has no backend env file. Keep the defaults scoped to
+# Compose targets so tests and source checkouts retain their own environment.
+COMPOSE_FILE_ARGS += -f deploy/docker/docker-compose.standalone.yml
+DB_LOGIN_VOLUME := hybridinference_postgres_login
+_STANDALONE := yes
+_STACK_TARGETS := up build migrate down restart ps logs doctor deploy rollback backup restore-check smoke
+$(_STACK_TARGETS): export BACKEND_ENV_FILE := /dev/null
+$(_STACK_TARGETS): export DB_NAME ?= hybridinference
+$(_STACK_TARGETS): export DB_USER ?= hybridinference
+$(_STACK_TARGETS): export DB_PASSWORD ?=
 endif
 # Each deployment's lifecycle record: the images `make deploy` or `make
 # rollback` last started (images.env), the releases a rollback chooses between
@@ -335,7 +346,7 @@ DEMO_COMPOSE_FILE_ARG := $(if $(DEMO_COMPOSE_FILE),-f $(DEMO_COMPOSE_FILE),)
 # caller's shell. `env` also keeps this usable as full_smoke's argv-based
 # recreate command, where a bare `NAME=value` token would not be executable.
 DEMO_COMPOSE := env COMPOSE_PROFILES= docker compose $(COMPOSE_FILE_ARGS) $(DEMO_COMPOSE_FILE_ARG) $(DISTRIBUTION_ENV_FILES) $(COMPOSE_EXTRA_ENV_ARGS) $(LOCAL_ENV_ARGS)$(if $(ARTIFACT_ENV_ARGS), $(ARTIFACT_ENV_ARGS),)
-DOCKER_VOLUMES := hybridinference_postgres_data
+DOCKER_VOLUMES := hybridinference_postgres_data $(DB_LOGIN_VOLUME)
 # The schema migrations, run with the backend's own service definition so they
 # use the very image (and DB_* settings) the backend is about to start with.
 # A one-off container, never a dependency of `backend`: restoring the previous
@@ -352,7 +363,7 @@ MIGRATE := $(COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 DEMO_MIGRATE := $(DEMO_COMPOSE) run --rm --no-deps backend python -m migrations upgrade
 
 docker-volumes:  ## Create external Docker volumes required by production compose
-	@for volume in $(DOCKER_VOLUMES); do \
+	@set -e; for volume in $(DOCKER_VOLUMES); do \
 		if ! docker volume inspect "$$volume" >/dev/null 2>&1; then \
 			echo "$(YELLOW)Creating Docker volume $$volume...$(RESET)"; \
 			docker volume create "$$volume" >/dev/null; \
@@ -371,7 +382,17 @@ else
 up: docker-volumes  ## Start all services, after applying the schema migrations
 	$(MIGRATE_DB)
 	$(MIGRATE)
+ifeq ($(_STANDALONE),yes)
+	$(COMPOSE) up -d --wait
+	@printf '\nHybridInference is ready!\nConsole: http://localhost:%s\nAPI: http://localhost:%s/v1\n' "$(FRONTEND_PORT)" "$(BACKEND_PORT)"
+	@# Never copy the admin setup code into a pipeline or CI log.
+	@if [ -t 1 ] && [ -z "$$CI" ]; then \
+		$(COMPOSE) exec -T backend python - < ops/admin/show_setup_code.py || \
+			echo "Could not read the setup code. Check the backend logs." >&2; \
+	fi
+else
 	$(COMPOSE) up -d
+endif
 endif
 
 migrate: docker-volumes  ## Apply the schema migrations with the backend image (a deploy runs this first)
