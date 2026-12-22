@@ -12,7 +12,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from serving.adapters.anthropic_translator import anthropic_request_to_openai
+from serving.adapters.base import ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
 
 TOOLS = [
     {
@@ -108,3 +112,28 @@ def test_request_thinking_blocks_of_one_turn_are_joined():
     )
 
     assert _reasoning(messages[1]) == f"{THOUGHT}\n\nThen report what it says."
+
+
+@pytest.mark.parametrize(
+    ("upstream_model", "roles"),
+    [
+        ("Qwen/Qwen3-0.6B", ["user", "assistant", "user"]),
+        ("CohereLabs/c4ai-command-a-03-2025", ["user", "user"]),
+    ],
+)
+def test_request_thinking_only_turn_is_sent_unless_the_model_is_coheres(
+    upstream_model: str, roles: list[str]
+):
+    """Cohere was reported to answer 400 to an assistant turn with empty content."""
+    adapter = OpenAICompatAdapter(
+        ModelConfig(
+            id="public-model",
+            name="Public Model",
+            provider="openai_compat",
+            base_url="http://mock.local/v1",
+            provider_model_id=upstream_model,
+        )
+    )
+    messages = _translate({"type": "thinking", "thinking": THOUGHT, "signature": ""}, then="Go on.")
+
+    assert [m["role"] for m in adapter._prepare_messages(messages)] == roles
