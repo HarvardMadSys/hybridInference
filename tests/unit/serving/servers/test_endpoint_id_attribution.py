@@ -105,10 +105,15 @@ def _build_embeddings_app(adapter, logger: _CapturingLogger) -> FastAPI:
     app.dependency_overrides[enforce_user_concurrency] = lambda: None
     # Register the access gate the surface now requires (fail-closed).
     router_exec = FixedRouter()
-    router_exec.register_embedding_route("emb-model", [(adapter, 1.0)], required_role="free")
+    router_exec.register_embedding_route(
+        "emb-model", [(adapter, 1.0)], aliases=["emb-alias"], required_role="free"
+    )
     app.dependency_overrides[get_router] = lambda: router_exec
     app.dependency_overrides[get_model_visibility_resolver] = lambda: None
-    app.dependency_overrides[get_embedding_adapters] = lambda: {"emb-model": adapter}
+    app.dependency_overrides[get_embedding_adapters] = lambda: {
+        "emb-model": adapter,
+        "emb-alias": adapter,
+    }
     app.dependency_overrides[get_log_store] = lambda: object()  # truthy → logging enabled
     app.dependency_overrides[get_completions_logger] = lambda: logger
     app.dependency_overrides[get_operational_store] = lambda: None
@@ -162,6 +167,21 @@ async def test_embeddings_without_a_configured_endpoint_id_omits_the_key():
 
     _, log_data = logger.calls[0]
     assert "endpoint_id" not in log_data["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raises", "status_code"), [(None, 200), (RuntimeError("down"), 500)], ids=["served", "failed"]
+)
+async def test_an_embedding_alias_logs_the_model_behind_it(raises, status_code):
+    logger = _CapturingLogger()
+    app = _build_embeddings_app(_FakeEmbeddingAdapter(raises=raises), logger)
+
+    resp = await _post_embeddings(app, model="emb-alias")
+    assert resp.status_code == status_code
+
+    _, log_data = logger.calls[0]
+    assert (log_data["model_id"], log_data["served_model_id"]) == ("emb-alias", "emb-model")
 
 
 # --- helper contract -------------------------------------------------------

@@ -374,6 +374,7 @@ class StreamSession:
         timeout_fired_probe: Callable[[], bool] | None = None,
         response_model: str | None = None,
         spend_check: SpendCheck | None = None,
+        served_model_id: str | None = None,
     ) -> None:
         """Capture per-request state and dependencies.
 
@@ -427,6 +428,8 @@ class StreamSession:
                 (:func:`serving.spend_ledger.spend_check_of`), for the quota a
                 usage chunk reports (:mod:`serving.servers.usage_billing`).
                 ``None`` when the request passed no quota gate.
+            served_model_id: The model behind ``model`` when that is an alias,
+                for ``api_logs.served_model_id``. ``None`` logs ``model``.
         """
         self._routing: RoutingInfo = routing
         self._model = model
@@ -449,6 +452,7 @@ class StreamSession:
         self._request_payload = request_payload
         self._timeout_fired_probe = timeout_fired_probe
         self._spend_check = spend_check
+        self._served_model_id = served_model_id
         # spent_now of the gate's reading, taken at the first usage chunk and
         # kept: nothing of this stream is charged before it ends, and a usage
         # block repeated on every chunk must not walk the ledger every time.
@@ -1237,6 +1241,7 @@ class StreamSession:
                 {
                     "request_id": self._request_id,
                     "model_id": self._model,
+                    "served_model_id": self._served_model_id,
                     "provider": provider,
                     "prompt": self._messages,
                     "response": response_for_db,
@@ -1354,6 +1359,7 @@ class StreamSession:
                 {
                     "request_id": self._request_id,
                     "model_id": self._model,
+                    "served_model_id": self._served_model_id,
                     "provider": provider_for_error,
                     "prompt": self._messages,
                     "response": None,
@@ -1586,6 +1592,7 @@ class StreamSession:
             {
                 "request_id": self._request_id,
                 "model_id": self._model,
+                "served_model_id": self._served_model_id,
                 "provider": provider,
                 "prompt": self._messages,
                 "response": response_for_db,

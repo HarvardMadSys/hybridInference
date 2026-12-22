@@ -12,9 +12,11 @@ from __future__ import annotations
 import pytest
 import pytest_asyncio
 
+from tests.fixtures.completions import _wait_for_db_log_kwargs
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 REASONING_MODEL = "test-reasoner"
+REASONING_ALIAS = "test-reasoner-latest"
 FAST_MODEL = "qwen3.6-35b"
 
 # A user turn carrying Claude Code's tool-permission/safety-classifier signature.
@@ -76,7 +78,11 @@ async def reroute_client(mock_db_pools, mock_operational_store, mock_log_store):
     )
 
     re = FixedRouter()
-    re.register_route(REASONING_MODEL, [(OpenAICompatAdapter(reasoner_cfg), 1.0)])
+    re.register_route(
+        REASONING_MODEL,
+        [(OpenAICompatAdapter(reasoner_cfg), 1.0)],
+        aliases=[REASONING_ALIAS],
+    )
     re.register_route(FAST_MODEL, [(OpenAICompatAdapter(fast_cfg), 1.0)])
 
     services = AppServices(
@@ -165,6 +171,47 @@ async def test_small_budget_reasoning_call_is_rerouted(reroute_client, monkeypat
     assert "example-qwen.test" in captured["url"]
     sent_max = captured["json"].get("max_tokens") or captured["json"].get("max_completion_tokens")
     assert sent_max >= 512
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asked", [REASONING_MODEL, REASONING_ALIAS])
+async def test_a_rerouted_call_logs_what_was_asked_for_beside_what_served_it(
+    reroute_client, mock_log_store, monkeypatch, asked
+):
+    _patch_upstream(monkeypatch)
+    _enable_reroute(monkeypatch)
+    body = {"model": asked, "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert r.status_code == 200
+
+    row = await _wait_for_db_log_kwargs(mock_log_store)
+    assert row is not None
+    assert row["served_model_id"] == FAST_MODEL
+    assert row["provider"] == "sglang"
+    # The row is billed under the model that served it; the metadata keeps the
+    # name the client sent (docs/developer/architecture.md, Storage).
+    assert row["model_id"] == FAST_MODEL
+    assert row["metadata"]["alias_input"] == asked
+    assert row["metadata"]["reroute"]["from"] == asked
+    assert row["metadata"]["reroute"]["to"] == FAST_MODEL
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_alias_logs_the_model_behind_it(
+    reroute_client, mock_log_store, monkeypatch
+):
+    _patch_upstream(monkeypatch)
+    body = {
+        "model": REASONING_ALIAS,
+        "max_tokens": 4000,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    r = await reroute_client.post("/v1/messages", json=body, headers=_auth())
+    assert r.status_code == 200
+
+    row = await _wait_for_db_log_kwargs(mock_log_store)
+    assert row is not None
+    assert (row["model_id"], row["served_model_id"]) == (REASONING_ALIAS, REASONING_MODEL)
 
 
 @pytest.mark.asyncio

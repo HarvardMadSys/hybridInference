@@ -37,6 +37,7 @@ EXPECTED_SUCCESS_LOG_KEYS = frozenset(
     {
         "request_id",
         "model_id",
+        "served_model_id",
         "provider",
         "prompt",
         "response",
@@ -60,6 +61,7 @@ EXPECTED_ERROR_LOG_KEYS = frozenset(
     {
         "request_id",
         "model_id",
+        "served_model_id",
         "provider",
         "prompt",
         "response",

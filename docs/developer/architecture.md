@@ -451,6 +451,12 @@ Useful `api_logs` columns: `request_id`, `model_id`, `provider`,
 `served_model_id`, `served_endpoint_id`, `ttft_ms`, `latency_ms`, token
 counts, `cost_usd` (billed) and `upstream_cost_usd` (upstream-reported).
 
+`served_model_id` and `served_endpoint_id` name what answered. `model_id` is
+the model the row is billed under, not always the name the client sent: auto
+models, the Anthropic names `/v1/messages` resolves and its small-call reroute
+replace it. The name sent is
+`COALESCE(metadata->'auto'->>'requested', metadata->>'alias_input', model_id)`.
+
 With `DB_ENABLED=false` the gateway reads documents from environment values and
 routes without request logging or accounts, as in stage 1 of the
 [Quickstart](../operator/router-tutorial.md).
