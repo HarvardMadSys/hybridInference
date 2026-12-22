@@ -526,6 +526,14 @@ optional `nimbus-manager` service runs one Nimbus process per SGLang engine
 and keeps it running across gateway rollouts. If you run Nimbus yourself,
 skip to **Connect an engine** and use an external socket.
 
+Expand **Nimbus decisions** under **Local** to see how many requests the
+local engines and the remote pool served over the last 24 hours, 7 days or
+30 days. Each successful request counts once, even after a retry or a hedge.
+The chart excludes probes, cancellations, failures and older logs without a
+recorded Nimbus destination. Both Fixed and RouteWise cloud pools count as
+**Remote**. For the provider breakdown with RouteWise, expand
+**RouteWise decisions** under **Remote**.
+
 **Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR`
 (default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances.
 Move any external socket using that layout and update its catalog entry first.
@@ -795,6 +803,7 @@ Admin routing endpoints, all requiring admin authentication:
 | `PUT` / `DELETE /admin/routing/weights/{model_id}/{endpoint_id}` | Set or clear a weight override. |
 | `PATCH /admin/routing/provider-route-strategies/{model_id}` | Switch a model's router. |
 | `GET /admin/nimbus/instances?model_id={id}` | Read a model's Nimbus settings, current strategy, managed process status, epoch and revision. |
+| `GET /admin/nimbus/decisions?model_id={id}&range=24h` | Read local and remote request counts by time bucket. The range defaults to `24h` and also accepts `7d` and `30d`. |
 | `PUT /admin/nimbus/model?model_id={id}` | Save local engines and the remote policy together. Supply the epoch, revision and strategy you read as `expected_epoch`, `expected_revision` and `expected_strategy`. |
 | `POST /admin/nimbus/instances/{id}/start` | Start a managed process. Use `/stop` or `/restart` for the other actions. |
 | `GET /admin/routing/offload-routes` | Every model's offload route and whether routing applies it; `PUT` / `DELETE .../{model_id}` sets or clears one. See [Queue-wait offload](#queue-wait-offload). |

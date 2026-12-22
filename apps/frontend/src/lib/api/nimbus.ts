@@ -1,4 +1,5 @@
 import { config } from '@/config/env';
+import type { DecisionsRange } from './admin';
 import { fetchWithAuth, jsonOrThrow } from './client';
 
 export type NimbusPolicy = 'certified_commit' | 'eager' | 'lazy';
@@ -96,6 +97,22 @@ export interface NimbusInstances extends NimbusVersion {
   kv_endpoint_required: boolean;
   instances: NimbusInstance[];
   external_sockets: { path: string; models: string[] }[];
+}
+
+export interface NimbusDecisions {
+  model_id: string;
+  range: DecisionsRange;
+  bucket_seconds: number;
+  local: number;
+  remote: number;
+  buckets: { bucket_start: string; local: number; remote: number }[];
+}
+
+export async function getNimbusDecisions(modelId: string, range: DecisionsRange) {
+  const params = new URLSearchParams({ model_id: modelId, range });
+  return jsonOrThrow<NimbusDecisions>(
+    await fetchWithAuth(config.apiBase, `/admin/nimbus/decisions?${params}`),
+  );
 }
 
 const INSTANCES = '/admin/nimbus/instances';

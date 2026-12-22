@@ -4114,7 +4114,8 @@ export async function runRoutewiseProbe(
 // RouteWise Decisions (aggregate selection distribution per model)
 // ========================================
 
-export type RoutewiseDecisionsRange = '24h' | '7d' | '30d';
+export type DecisionsRange = '24h' | '7d' | '30d';
+export type RoutewiseDecisionsRange = DecisionsRange;
 
 export interface RoutewiseSelectionShareItem {
   endpoint: string;

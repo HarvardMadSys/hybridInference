@@ -231,6 +231,7 @@ async def test_a_declined_request_is_served_once_more_by_the_cloud(
     assert [(row["provider"], row["metadata"].get("offload")) for row in logged] == [
         ("cloud", "declined_at_cutoff")
     ]
+    assert logged[0]["metadata"]["nimbus"] == {"destination": "remote"}
     assert cloud.told == [None]
     # The line, as each formatter writes it, says which router and surface sent it.
     (record,) = [r for r in caplog.records if r.getMessage() == "route_offload"]
@@ -301,17 +302,31 @@ async def test_a_call_the_request_forces_never_reaches_the_process(
     assert (status, text) == (200, "cloud")
     assert (process.reached, cloud.reached) == (0, 1)
     assert [row["metadata"].get("offload") for row in logged] == ["unsupported_local"]
+    assert logged[0]["metadata"]["nimbus"] == {"destination": "remote"}
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_tools_the_model_may_choose_to_call_go_to_the_process(
-    anthropic_test_client, nimbus, process, cloud
+    anthropic_test_client, nimbus, process, cloud, logged, stream
 ):
     status, text = await _post(
-        anthropic_test_client, stream=False, tools=[TOOL], tool_choice={"type": "auto"}
+        anthropic_test_client, stream=stream, tools=[TOOL], tool_choice={"type": "auto"}
     )
 
     assert (status, text) == (200, "engine")
     assert (process.reached, cloud.reached) == (1, 0)
+    assert [row["metadata"]["nimbus"] for row in logged] == [{"destination": "local"}]
+
+
+async def test_a_trusted_probe_is_not_counted_as_a_nimbus_decision(
+    anthropic_test_client, nimbus, logged
+):
+    resp = await anthropic_test_client.post(
+        "/v1/messages", json=_body(), headers={**_auth(), "x-probe": "synthetic"}
+    )
+    assert resp.status_code == 200
+    assert len(logged) == 1
+    assert "nimbus" not in logged[0]["metadata"]
 
 
 async def test_a_request_with_an_image_goes_to_a_cloud_route_that_reads_one(
@@ -360,7 +375,13 @@ async def test_a_decline_nothing_carries_to_the_cloud_is_answered_overloaded(
 
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_a_declined_request_with_no_usable_cloud_route_is_answered_503(
-    anthropic_test_client, anthropic_app_services, anthropic_compat_router, process, cloud, stream
+    anthropic_test_client,
+    anthropic_app_services,
+    anthropic_compat_router,
+    process,
+    cloud,
+    logged,
+    stream,
 ):
     # Over cloud_max_input_tokens: the process is told inf, and when it still
     # declines at its latest local start, the second pass has no cloud route and
@@ -394,6 +415,8 @@ async def test_a_declined_request_with_no_usable_cloud_route_is_answered_503(
         assert status == 503
         assert "overloaded_error" in body
     assert (process.reached, cloud.reached) == (1, 0)
+    assert len(logged) == 1
+    assert "nimbus" not in logged[0]["metadata"]
     [terms] = process.told
     assert isinstance(terms, AdmissionTerms)
     assert math.isinf(terms.remote_ttft_ms)

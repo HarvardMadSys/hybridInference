@@ -1296,6 +1296,10 @@ msgstr "在管理台托管 Nimbus"
 msgid "Use **Admin → Routing → Routes** to configure Nimbus for a model. The optional `nimbus-manager` service runs one Nimbus process per SGLang engine and keeps it running across gateway rollouts. If you run Nimbus yourself, skip to **Connect an engine** and use an external socket."
 msgstr "在 **Admin → Routing → Routes** 中为模型配置 Nimbus。可选的 `nimbus-manager` 服务为每台 SGLang 引擎托管一个 Nimbus 进程，网关滚动升级期间进程会继续运行。若自行运行 Nimbus，可直接跳至**接入引擎**，使用外部套接字。"
 
+#: ../operator/routing.md:528
+msgid "Expand **Nimbus decisions** under **Local** to see how many requests the local engines and the remote pool served over the last 24 hours, 7 days or 30 days. Each successful request counts once, even after a retry or a hedge. The chart excludes probes, cancellations, failures and older logs without a recorded Nimbus destination. Both Fixed and RouteWise cloud pools count as **Remote**. For the provider breakdown with RouteWise, expand **RouteWise decisions** under **Remote**."
+msgstr "在 **Local** 下展开 **Nimbus decisions**，即可查看过去 24 小时、7 天或 30 天内本地引擎和云端分别处理了多少请求。每个成功请求只计一次，即使发生重试或并行对冲也一样。图表会排除探测请求、取消或失败的请求，以及未记录 Nimbus 最终去向的旧日志。Fixed 和 RouteWise 云端池处理的请求都计入 **Remote**。使用 RouteWise 时，可在 **Remote** 下展开 **RouteWise decisions**，查看各服务商的请求分布。"
+
 #: ../operator/routing.md:519
 msgid "**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR` (default `/run/nimbus`), `<id>/lease.sock` is reserved for managed instances. Move any external socket using that layout and update its catalog entry first."
 msgstr "**升级前**请检查套接字路径。`NIMBUS_RUNTIME_DIR`（默认为 `/run/nimbus`）下的 `<id>/lease.sock` 专供托管实例使用。若已有外部套接字使用这种路径，请先迁移套接字并更新对应的模型目录条目。"
@@ -1793,6 +1797,14 @@ msgstr ""
 #: ../operator/routing.md:0
 msgid "Read a model's Nimbus settings, current strategy, managed process status, epoch and revision."
 msgstr "读取模型的 Nimbus 设置、当前策略、托管进程状态、配置时期（epoch）和修订号（revision）。"
+
+#: ../operator/routing.md:0
+msgid "`GET /admin/nimbus/decisions?model_id={id}&range=24h`"
+msgstr ""
+
+#: ../operator/routing.md:0
+msgid "Read local and remote request counts by time bucket. The range defaults to `24h` and also accepts `7d` and `30d`."
+msgstr "按时间段读取本地和云端的请求数。时间范围默认为 `24h`，也可指定 `7d` 或 `30d`。"
 
 #: ../operator/routing.md:0
 msgid "`PUT /admin/nimbus/model?model_id={id}`"

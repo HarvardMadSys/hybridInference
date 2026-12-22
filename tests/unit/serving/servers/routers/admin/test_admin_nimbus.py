@@ -19,6 +19,7 @@ from serving.schemas_config import ConfigBackupPayload, ConfigBackupSiteSetting
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import config_backup, nimbus
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+from tests.fixtures.provider_stats import app as admin_app
 
 KEY = nimbus_instances.SETTING_KEY
 BASE = "/admin/nimbus/instances"
@@ -283,3 +284,27 @@ async def test_switching_away_from_nimbus_skips_dns_on_unchanged_dead_engine(mon
     }
     with pytest.raises(HTTPException, match="DNS failed"):
         await nimbus._check_destinations(model, model, moved_kv, doc)
+
+
+async def test_nimbus_decisions_require_admin_and_validate_window():
+    path = "/admin/nimbus/decisions"
+    transport = ASGITransport(app=admin_app(authenticated=False))
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        assert (await client.get(path, params={"model_id": "model"})).status_code == 401
+    pool = AsyncMock()
+    pool.fetch.return_value = []
+    async with AsyncClient(
+        transport=ASGITransport(app=admin_app(pool)), base_url="http://test"
+    ) as client:
+        for params in ({}, {"model_id": ""}, {"model_id": "model", "range": "1y"}):
+            assert (await client.get(path, params=params)).status_code == 422
+        pool.fetch.assert_not_awaited()
+        response = await client.get(path, params={"model_id": "org/model"})
+        assert response.json() == {
+            "model_id": "org/model",
+            "range": "24h",
+            "bucket_seconds": 3600,
+            "local": 0,
+            "remote": 0,
+            "buckets": [],
+        }

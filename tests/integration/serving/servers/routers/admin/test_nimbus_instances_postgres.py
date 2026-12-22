@@ -1,6 +1,8 @@
 """The Nimbus admin API commits each instance with its audit entry and checks route bindings."""
 
 import asyncio
+import json
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,6 +20,7 @@ from serving.storage.cache_backend import InMemoryCache
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+from tests.fixtures.provider_stats import app as admin_app
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 BASE = "/admin/nimbus/instances"
@@ -217,3 +220,76 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path, d
     finally:
         await pool.close()
         get_settings.cache_clear()
+
+
+async def test_nimbus_decisions_count_only_successful_final_destinations(database):
+    """One answer per request, independent of route edits, retries, and pool policy."""
+    pool = await postgres.create_pool(database=database, min_size=1, max_size=2)
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    local = {"nimbus": {"destination": "local"}}
+    remote = {"nimbus": {"destination": "remote"}}
+    cases = [
+        (1, 200, local),
+        (1, 200, {**remote, "offload": "declined_at_cutoff", "routewise": {"hedged": True}}),
+        (3, 200, {**remote, "failed_attempts": [{"backend": "local"}]}),
+        (25, 200, local),
+        (8 * 24, 200, remote),
+        (31 * 24, 200, local),
+        (1, 200, {"backend": "local"}),
+        (1, 200, {"offload": "last_resort"}),
+        (1, 200, {"nimbus": {"destination": "unknown"}}),
+        (1, 200, {**local, "synthetic_probe": True}),
+        (1, 200, {**remote, "empty_completion": True}),
+        (1, 499, local),
+        (1, 503, remote),
+    ]
+    try:
+        await pool.executemany(
+            """INSERT INTO api_logs (request_id, model_id, provider, timestamp, status_code, metadata)
+               VALUES ($1, $2, 'test', $3, $4, $5::jsonb)""",
+            [
+                (str(i), MODEL_ID, now - timedelta(hours=hours), status, json.dumps(metadata))
+                for i, (hours, status, metadata) in enumerate(cases)
+            ]
+            + [
+                ("other", "another-model", now, 200, json.dumps(local)),
+                (
+                    "alias",
+                    "old-name",
+                    now - timedelta(hours=1),
+                    200,
+                    json.dumps({"nimbus": {"model_id": MODEL_ID, "destination": "local"}}),
+                ),
+                (
+                    "rebound",
+                    MODEL_ID,
+                    now,
+                    200,
+                    json.dumps({"nimbus": {"model_id": "another-model", "destination": "remote"}}),
+                ),
+            ],
+        )
+        path = "/admin/nimbus/decisions"
+        async with AsyncClient(
+            transport=ASGITransport(app=admin_app(pool)), base_url="http://test"
+        ) as client:
+            response = await client.get(path, params={"model_id": MODEL_ID})
+            assert response.status_code == 200
+            data = response.json()
+            assert (data["model_id"], data["range"], data["bucket_seconds"]) == (
+                MODEL_ID,
+                "24h",
+                3600,
+            )
+            assert (data["local"], data["remote"]) == (2, 2)
+            assert [
+                (datetime.fromisoformat(b["bucket_start"]), b["local"], b["remote"])
+                for b in data["buckets"]
+            ] == [(now - timedelta(hours=3), 0, 1), (now - timedelta(hours=1), 2, 1)]
+            for window, width, counts in [("7d", 21600, (3, 2)), ("30d", 86400, (3, 3))]:
+                response = await client.get(path, params={"model_id": MODEL_ID, "range": window})
+                data = response.json()
+                assert data["bucket_seconds"] == width
+                assert (data["local"], data["remote"]) == counts
+    finally:
+        await pool.close()

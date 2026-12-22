@@ -3490,7 +3490,11 @@ async def execute_messages(
                 status_code=outcome.status,
                 pricing={},
                 metadata={
-                    **{key: value for key, value in metadata.items() if key != "endpoint_id"},
+                    **{
+                        key: value
+                        for key, value in metadata.items()
+                        if key not in {"endpoint_id", "nimbus"}
+                    },
                     "offload": spill.offload,
                 },
                 params=params_for_log,
@@ -3703,6 +3707,10 @@ async def execute_messages(
         # other rung of its fallback chain is reachable.
         "endpoint_id": dispatch_endpoint_id,
     }
+    if nimbus is not None and not is_synthetic_probe and ctx.shadow is None:
+        # Messages selects the pool itself. A decline re-enters here on the
+        # cloud pass, which writes the single request log for both passes.
+        metadata["nimbus"] = nimbus.decision_metadata(canonical, local=admission_spill is not None)
     if offload_reason is not None:
         metadata["offload"] = offload_reason
     # The session resolved from the client's request, back where the body was
