@@ -1980,11 +1980,14 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
     if experiment_resolver is not None:
         await _call_store(experiment_resolver, "load_all")
 
+    route_error = None
     if op_store is not None and getattr(services, "router", None) is not None:
         try:
             await reconcile_live_routes_from_store(services, op_store)
-        except Exception:
-            logger.warning("Failed to reconcile live routes after restore", exc_info=True)
+        except Exception as exc:
+            # Finish refreshing keys and invalidating caches before reporting
+            # the committed but incompletely applied restore to the operator.
+            route_error = exc
         if _has_async_method(op_store, "list_provider_key_min_roles"):
             try:
                 await dynamic_keys.load_min_role_declarations(op_store)
@@ -2007,6 +2010,8 @@ async def _refresh_live_caches(services: Any, op_store: Any) -> None:
         batch_limits.invalidate()
 
     app_config.refresh_health()
+    if route_error is not None:
+        raise route_error
 
 
 @dataclass(frozen=True)

@@ -12,7 +12,7 @@ from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
 from serving.nimbus_manager.contract import lease_path
 from tests.fixtures import migrations as mig
-from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
+from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON, nimbus_backup_setting
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -138,3 +138,27 @@ async def test_nimbus_revision_and_legacy_unlink_are_transactional(monkeypatch):
                 "revision": 2,
                 "epoch": "0",
             }
+
+
+async def test_restoring_runtime_binding_onto_an_embedding_model_rolls_back_catalog():
+    model = {
+        "id": "demo",
+        "provider": "openai_compat",
+        "base_url": "https://api.example.org/v1",
+    }
+    chat = json.dumps({"models": [model]})
+    embedding = json.dumps({"models": [model | {"type": "embedding"}]})
+    runtime = json.loads(nimbus_backup_setting("demo")["value"])
+    async with mig.scratch_database() as database:
+        await mig.upgrade(database)
+        async with mig.connected(database) as conn:
+            store = AppConfigStore(conn)
+            await store.write([ConfigRow("MODEL_CATALOG", chat)])
+            with pytest.raises(HTTPException, match="chat") as exc:
+                async with store.transaction() as tx:
+                    await tx.write([ConfigRow("MODEL_CATALOG", embedding)])
+                    await nimbus_catalog.validate_runtime_write(
+                        tx, runtime, {"instances": {}}, require_bound=True
+                    )
+            assert exc.value.status_code == 422
+            assert (await store.fetch_all())["MODEL_CATALOG"].value == chat

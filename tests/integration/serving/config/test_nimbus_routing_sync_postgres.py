@@ -14,6 +14,7 @@ from routing.routers import AllCircuitsOpenError, FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config import app_config, live, nimbus_routes, revisions
 from serving.config.app_config_store import AppConfigStore
+from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.offload_routes import OffloadRouteResolver, offload_route_setting_key
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
@@ -26,6 +27,7 @@ from serving.servers.routers.admin import (
     offload_routes,
     provider_definitions,
     provider_routes,
+    providers,
     routing_weights,
 )
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
@@ -85,6 +87,9 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     )
     await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
     await provider_routes.apply_persisted_provider_route_candidates(services, store)
+    disabled = DisabledProviderResolver(store)
+    await disabled.load_all()
+    services.disabled_provider_resolver = router.disabled_provider_resolver = disabled
     services.routing_sync = RoutingSynchronizer(services, pool)
     await services.routing_sync.refresh()
     if expect_applied:
@@ -604,6 +609,152 @@ async def _add_canary(store, weight=1 / 99):
     )
 
 
+async def _assert_cloud_cap(worker, monkeypatch, *, blocked=False):
+    owner = worker.model_router_registry.get_router(MODEL)
+    if not blocked:
+        assert owner.params.cloud_max_input_tokens == 1
+    completion = AsyncMock()
+    with monkeypatch.context() as patch:
+        for adapter, _ in worker.router.routes[MODEL].adapters:
+            patch.setattr(adapter, "chat_completion", completion)
+        reason = "Nimbus policy" if blocked else "cloud_max_input_tokens"
+        with pytest.raises(AllCircuitsOpenError, match=reason):
+            await owner.chat_completion(
+                MODEL,
+                [{"role": "user", "content": "Long input. " * 100}],
+                parallel_tool_calls=False,
+            )
+    completion.assert_not_awaited()
+
+
+@pytest.mark.parametrize("remote", ["fixed", "routewise"])
+@pytest.mark.parametrize("cold", [False, True])
+async def test_disabled_sglang_keeps_committed_cloud_policy(workers, monkeypatch, remote, cold):
+    processes, store, pool = workers
+    writer, reader = processes
+    path = "/admin/providers/sglang/disabled"
+    async with _client(writer, providers.router) as client:
+        assert (await _save(client, remote=remote, cap=1)).status_code == 200
+        assert (await client.patch(path, json={"disabled": True})).status_code == 200
+        if cold:
+            reader = await _worker(pool, store)
+            processes.append(reader)
+        assert await reader.routing_sync.refresh()
+        owner = reader.model_router_registry.get_router(MODEL)
+        assert owner.uses_cloud_routewise == (remote == "routewise")
+        plan = owner.surface_plan(MODEL, 1)
+        # The declared local endpoint stays in the topology. The shared router
+        # must exclude it from dispatch for as long as SGLang is disabled.
+        assert plan.cloud and plan.local
+        assert not reader.router.eligible_adapters(MODEL, endpoint_scope=plan.local)
+        await _assert_cloud_cap(reader, monkeypatch)
+        assert (await client.patch(path, json={"disabled": False})).status_code == 200
+        assert await reader.routing_sync.refresh()
+        assert reader.router.eligible_adapters(MODEL, endpoint_scope=plan.local)
+
+
+@pytest.mark.parametrize("sync", [True, False])
+async def test_backup_restore_never_publishes_intermediate_cloud_router(workers, monkeypatch, sync):
+    (worker, _), store, _pool = workers
+    async with _client(worker) as client:
+        assert (await _save(client, cap=1)).status_code == 200
+    if not sync:
+        worker.routing_sync = None
+    read = provider_routes.read_stored_model_routes
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(store):
+        started.set()
+        await resume.wait()
+        return await read(store)
+
+    monkeypatch.setattr(provider_routes, "read_stored_model_routes", pause)
+    task = asyncio.create_task(provider_routes.reconcile_live_routes_from_store(worker, store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await _assert_cloud_cap(worker, monkeypatch)
+    finally:
+        resume.set()
+        await asyncio.wait_for(task, timeout=5)
+    await _assert_cloud_cap(worker, monkeypatch)
+
+
+@pytest.mark.parametrize("previous", ["fixed", "routewise"])
+async def test_failed_nimbus_build_blocks_stale_cloud_dispatch_until_retry(
+    workers, monkeypatch, previous
+):
+    (writer, reader), _, _pool = workers
+    async with _client(writer, provider_routes.router) as client:
+        if previous == "routewise":
+            assert (await _switch_to_routewise(client, previous)).status_code == 200
+            assert await reader.routing_sync.refresh()
+        assert reader.model_router_registry.get_router_name(MODEL) == previous
+        assert (await _save(client, cap=1)).status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            provider_routes, "_append_nimbus_engines", AsyncMock(side_effect=RuntimeError)
+        )
+        assert not await reader.routing_sync.refresh()
+        assert MODEL in reader.routing_sync.failed
+        assert not reader.router.eligible_adapters(MODEL)
+        await _assert_cloud_cap(reader, monkeypatch, blocked=True)
+    assert await reader.routing_sync.refresh()
+    await _assert_cloud_cap(reader, monkeypatch)
+    assert reader.router.eligible_adapters(MODEL)
+
+
+@pytest.mark.parametrize("disable_first", [True, False])
+@pytest.mark.parametrize("concurrent", [True, False])
+async def test_cannot_disable_and_zero_last_nimbus_cloud_routes(
+    workers, missing_hosts, monkeypatch, disable_first, concurrent
+):
+    processes, store, _ = workers
+    await _add_canary(store, weight=1)
+    for worker in processes:
+        worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+        assert await worker.routing_sync.refresh()
+    writer, reader = processes
+    routers = provider_routes.router, routing_weights.router
+    async with _client(writer, *routers) as a, _client(reader, *routers) as b:
+        assert (await _save(a, cap=1)).status_code == 200
+        assert await reader.routing_sync.refresh()
+
+        async def disable(client):
+            return await client.patch(
+                f"/admin/routing/provider-route-states/{MODEL}/{CANARY}", json={"disabled": True}
+            )
+
+        async def zero(client):
+            return await client.put(
+                f"/admin/routing/weights/{MODEL}/{MODEL}:local-9001", json={"weight": 0}
+            )
+
+        first, second = (disable, zero) if disable_first else (zero, disable)
+        if concurrent:
+            transaction = AppConfigStore.transaction
+
+            @asynccontextmanager
+            async def interleave(self, **kwargs):
+                monkeypatch.setattr(AppConfigStore, "transaction", transaction)
+                assert (await first(a)).status_code == 200
+                async with transaction(self, **kwargs) as tx:
+                    yield tx
+
+            monkeypatch.setattr(AppConfigStore, "transaction", interleave)
+        else:
+            assert (await first(a)).status_code == 200
+        response = await second(b)
+        assert response.status_code == (409 if concurrent or not disable_first else 400), (
+            response.text
+        )
+
+    for worker in processes:
+        assert await worker.routing_sync.refresh()
+        owner = worker.model_router_registry.get_router(MODEL)
+        expected = f"{MODEL}:local-9001" if disable_first else CANARY
+        assert set(owner.surface_plan(MODEL, 1).cloud) == {expected}
+
+
 async def _switch_to_routewise(client, target):
     if target == "nimbus":
         return await _save(client, remote="routewise")
@@ -677,19 +828,7 @@ async def test_offload_cannot_overwrite_a_strategy_switch(
         assert reader.model_router_registry.get_router_name(MODEL) == "routewise"
     else:
         for worker in (reader, writer):
-            owner = worker.model_router_registry.get_router(MODEL)
-            assert owner.params.cloud_max_input_tokens == 1
-            # Force a cloud-only request and verify the committed cap before dispatch.
-            completion = AsyncMock()
-            for adapter, _ in worker.router.routes[MODEL].adapters:
-                monkeypatch.setattr(adapter, "chat_completion", completion)
-            with pytest.raises(AllCircuitsOpenError, match="cloud_max_input_tokens"):
-                await owner.chat_completion(
-                    MODEL,
-                    [{"role": "user", "content": "Long input. " * 100}],
-                    parallel_tool_calls=False,
-                )
-            completion.assert_not_awaited()
+            await _assert_cloud_cap(worker, monkeypatch)
 
 
 async def test_offload_checks_committed_routes_and_allows_inactive_nimbus(

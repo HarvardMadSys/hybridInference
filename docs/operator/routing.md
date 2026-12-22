@@ -527,7 +527,8 @@ Run the manager and workers on one host with the same UID and local runtime
 directory. During a rolling upgrade, workers that predate the live Nimbus
 settings use the model's cloud pool only for routes added here. Workers with
 the new settings check leases and share the file locks used for draining.
-Wait for the rollout to finish before assessing local traffic.
+Wait until all workers have upgraded and applied the policy before relying
+on its cloud input limit.
 
 #### Start the manager
 
@@ -618,7 +619,11 @@ policy to **Fixed** or **RouteWise**. Turn off **Enabled** and wait for
 configuration. Removing an external socket leaves its process running.
 
 A backup must include a model binding for each managed instance. A restore
-that removes an instance requires the same stop confirmation.
+that removes an instance requires the same stop confirmation. Each worker
+applies the model's routes and Nimbus policy together. If SGLang is disabled
+or its hostname cannot be resolved, the cloud input limit still applies.
+If the worker cannot enforce that limit, new requests for the model receive
+a 503 until the worker can apply the policy.
 
 ## Reserving upstream keys for a tier
 

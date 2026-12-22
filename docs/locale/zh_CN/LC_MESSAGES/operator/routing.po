@@ -1285,8 +1285,8 @@ msgid "**Before upgrading**, check the socket paths. Under `NIMBUS_RUNTIME_DIR` 
 msgstr "**升级前**请检查套接字路径。`NIMBUS_RUNTIME_DIR`（默认为 `/run/nimbus`）下的 `<id>/lease.sock` 专供托管实例使用。若已有外部套接字使用这种路径，请先迁移套接字并更新对应的模型目录条目。"
 
 #: ../operator/routing.md:524
-msgid "Run the manager and workers on one host with the same UID and local runtime directory. During a rolling upgrade, workers that predate the live Nimbus settings use the model's cloud pool only for routes added here. Workers with the new settings check leases and share the file locks used for draining. Wait for the rollout to finish before assessing local traffic."
-msgstr "请将管理服务和所有工作进程部署在同一台主机上，使用相同的 UID 和本地运行目录。滚动升级期间，对于在此添加的路由，尚不支持实时 Nimbus 配置的旧工作进程只会使用模型的云端池。新工作进程会检查租约，并共享排空请求所用的文件锁。请在升级完成后再评估本地流量。"
+msgid "Run the manager and workers on one host with the same UID and local runtime directory. During a rolling upgrade, workers that predate the live Nimbus settings use the model's cloud pool only for routes added here. Workers with the new settings check leases and share the file locks used for draining. Wait until all workers have upgraded and applied the policy before relying on its cloud input limit."
+msgstr "请将管理服务和所有工作进程部署在同一台主机上，使用相同的 UID 和本地运行目录。滚动升级期间，对于在此添加的路由，尚不支持实时 Nimbus 配置的旧工作进程只会使用模型的云端池。新工作进程会检查租约，并共享排空请求所用的文件锁。只有所有工作进程均完成升级并应用该策略后，才能确保云端输入上限在所有进程上生效。"
 
 #: ../operator/routing.md:527
 msgid "Start the manager"
@@ -1361,8 +1361,8 @@ msgid "Before removing a local engine from an active Nimbus model, switch the ro
 msgstr "从启用中的 Nimbus 模型移除本地引擎前，请先将路由策略切换到 **Fixed** 或 **RouteWise**。移除托管引擎时，先关闭 **Enabled**，等到状态变为 **Stopped** 后再移除。对应的托管配置也会一并删除。移除外部套接字不会停止对应进程。"
 
 #: ../operator/routing.md:616
-msgid "A backup must include a model binding for each managed instance. A restore that removes an instance requires the same stop confirmation."
-msgstr "备份中每个托管实例都必须有绑定的模型。恢复备份时若需移除实例，也要先确认该实例已停止。"
+msgid "A backup must include a model binding for each managed instance. A restore that removes an instance requires the same stop confirmation. Each worker applies the model's routes and Nimbus policy together. If SGLang is disabled or its hostname cannot be resolved, the cloud input limit still applies. If the worker cannot enforce that limit, new requests for the model receive a 503 until the worker can apply the policy."
+msgstr "备份中每个托管实例都必须有绑定的模型。恢复备份时若需移除实例，也要先确认该实例已停止。每个工作进程会同时应用模型的路由和 Nimbus 策略。即使 SGLang 被禁用或其主机名无法解析，云端输入上限仍然有效。如果工作进程无法执行此限制，该模型的新请求将收到 503，直到策略成功应用。"
 
 #: ../operator/routing.md:468
 msgid "Reserving upstream keys for a tier"

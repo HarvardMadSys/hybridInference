@@ -108,11 +108,8 @@ async def validate_catalog_write(
     old = await _catalog(tx)
     if runtime:
         old_ids = {model["id"] for model in old.get("models") or []}
-        new_models = {model["id"]: model for model in catalog.get("models") or []}
-        if (old_ids ^ new_models.keys()) & runtime.keys() or any(
-            (new_models[mid].get("model_type") or "chat") != "chat"
-            for mid in new_models.keys() & runtime.keys()
-        ):
+        new_ids = {model["id"] for model in catalog.get("models") or []}
+        if (old_ids ^ new_ids) & runtime.keys():
             raise ValueError("Remove the Nimbus bindings before deleting or renaming the model")
     document = decode_document(value)
     await _validate_destinations(tx, catalog, runtime, document, target)
@@ -262,7 +259,7 @@ async def _validate_destinations(
     """Check both old-worker route sources on the same snapshot as the write."""
     from serving.config.app_config_registry import static_entry
     from serving.config.settings import VALID_ROLES
-    from serving.servers.registry import _template_var
+    from serving.servers.registry import _template_var, catalog_model_type
 
     engines = [e for data in models.values() for e in data["engines"]]
     routes = {e["route_id"] for e in engines}
@@ -283,6 +280,11 @@ async def _validate_destinations(
             raise ValueError("A runtime Nimbus engine conflicts with an existing route or override")
 
     for model_id, model in static.items():
+        # Registration prefers type, but the adapter inherits model_type directly.
+        if model_id in models and (
+            catalog_model_type(model) != "chat" or model.get("model_type", "chat") != "chat"
+        ):
+            raise ValueError("Nimbus bindings require a chat model")
         if any(alias in models for alias in model.get("aliases") or []):
             raise ValueError("Nimbus bindings require the canonical model ID")
         for route in model.get("route") or [{}]:

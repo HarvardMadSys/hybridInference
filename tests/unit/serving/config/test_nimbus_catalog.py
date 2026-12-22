@@ -217,6 +217,39 @@ async def test_worker_with_stale_catalog_never_follows_a_reused_instance():
     assert original.config.base_url == "http://127.0.0.1:8001/v1"
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"type": "embedding"},
+        {"model_type": "embedding"},
+        {"type": "embedding", "model_type": "chat"},
+        {"type": "chat", "model_type": "embedding"},
+    ],
+)
+async def test_runtime_binding_requires_chat_on_catalog_save(fields):
+    from serving.config import nimbus_routes
+    from tests.fixtures.nimbus import nimbus_backup_setting
+
+    store = Store()
+    await app_config.load(store, bootstrap=False)
+    app_config.attach(store)
+    model = {
+        "id": "demo",
+        "name": "Demo",
+        "provider": "openai_compat",
+        "base_url": "https://api.example.org/v1",
+    }
+    raw = json.dumps({"models": [model]})
+    await app_config.update({"MODEL_CATALOG": raw}, updated_by="admin")
+    store.site_settings[nimbus_routes.SETTING_KEY] = nimbus_backup_setting("demo")["value"]
+    with pytest.raises(app_config.ConfigUpdateError, match="chat") as exc:
+        await app_config.update(
+            {"MODEL_CATALOG": json.dumps({"models": [model | fields]})}, updated_by="admin"
+        )
+    assert exc.value.status_code == 422
+    assert store.rows["MODEL_CATALOG"].value == raw
+
+
 async def test_runtime_reference_blocks_catalog_rename_reset_and_direct_route():
     from serving.config import nimbus_routes
     from tests.fixtures.nimbus import nimbus_backup_setting

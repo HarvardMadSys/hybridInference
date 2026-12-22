@@ -542,6 +542,7 @@ def _validate_model_router_strategy(
     strategy: str,
     *,
     nimbus_params: dict | None = None,
+    restoring_nimbus: bool = False,
 ) -> tuple[str, Any]:
     if strategy not in MODEL_ROUTER_STRATEGIES and strategy != "nimbus":
         raise HTTPException(status_code=422, detail="strategy must be fixed or routewise")
@@ -549,19 +550,22 @@ def _validate_model_router_strategy(
     route = _validate_canonical_route(services, model_id)
     canonical_model_id = route.adapters[0][0].config.id
     configured_strategy = _configured_strategy_for_model(services, canonical_model_id)
-    if strategy == "nimbus":
-        if configured_strategy != "nimbus" and nimbus_params is None:
-            raise HTTPException(
-                status_code=422,
-                detail="nimbus strategy requires router: nimbus in the model catalog",
-            )
+    if strategy == "nimbus" and configured_strategy != "nimbus" and nimbus_params is None:
+        raise HTTPException(
+            status_code=422,
+            detail="nimbus strategy requires router: nimbus in the model catalog",
+        )
+    # Require both pools when enabling Nimbus. A worker applying an already
+    # committed policy must keep its limits even if a provider was disabled
+    # afterwards. NimbusRouter still validates the declared route topology.
+    if strategy == "nimbus" and not restoring_nimbus:
         usable = _usable_route_ids(services, canonical_model_id, route)
         usable_entries = [
             adapter
             for adapter, _weight, endpoint_id in _raw_route_entries(route)
             if _route_id_for_entry(adapter, endpoint_id) in usable
         ]
-        if not getattr(route, "nimbus_local_pending", False) and not any(
+        if not any(
             getattr(adapter.config, "admission", None) == "nimbus" for adapter in usable_entries
         ):
             raise HTTPException(
@@ -917,7 +921,11 @@ async def _apply_model_router_strategy_locked(
 
     def prepare():
         canonical, _ = _validate_model_router_strategy(
-            validation_view or services, model_id, strategy, nimbus_params=nimbus_params
+            validation_view or services,
+            model_id,
+            strategy,
+            nimbus_params=nimbus_params,
+            restoring_nimbus=nimbus_params is not None,
         )
         if nimbus_params is None:
             return registry.prepare_router_strategy_change(canonical, strategy)
@@ -1003,6 +1011,7 @@ async def _apply_model_router_strategy_locked(
                 if staged_entries is not None:
                     # A failed table swap must keep the old router as well.
                     registry.commit_router_strategy_change(change, before_publish=on_commit)
+                    route.nimbus_policy_blocked = False
                     committed = True
                 else:
                     registry.commit_router_strategy_change(change)
@@ -1255,7 +1264,9 @@ def _usable_route_ids(services, model_id: str, route) -> set[str]:
     }
 
 
-def _ensure_not_last_usable_route(services, model_id: str, route, route_id: str, action: str):
+def _ensure_not_last_usable_route(
+    services, model_id: str, route, route_id: str, action: str, *, strategy: str | None = None
+):
     """Refuse to leave a served model with no route selection can pick."""
     usable = _usable_route_ids(services, model_id, route)
     if route_id in usable and not usable - {route_id}:
@@ -1266,7 +1277,7 @@ def _ensure_not_last_usable_route(services, model_id: str, route, route_id: str,
                 f"another route before you {action} it"
             ),
         )
-    if _strategy_for_model(services, model_id) == "nimbus":
+    if (strategy or _strategy_for_model(services, model_id)) == "nimbus":
         admitted_usable = {
             _route_id_for_entry(adapter, endpoint_id)
             for adapter, _weight, endpoint_id in _raw_route_entries(route)
@@ -8183,8 +8194,28 @@ async def update_provider_route_state(
                 status_code=409,
                 detail=f"route {route_id!r} is deleted from this deployment; restore it first",
             )
+        store = app_config.attached_store() if payload.disabled else None
+        snapshot = None
         if payload.disabled:
-            _ensure_not_last_usable_route(services, model_id, route, route_id, "disable")
+            # Another worker may already have zeroed the only other cloud route.
+            # Keep the target's original CAS as well as fencing the whole pool.
+            view = services
+            strategy = None
+            if store is None and services.routing_sync is not None:
+                raise HTTPException(503, "Could not verify the current routing policy. Retry.")
+            if store is not None:
+                snapshot = await StrategySnapshot.read(store, op_store, model_id)
+                view, _ = await _strategy_view(services, op_store, snapshot)
+                _route_index_for_id(_raw_route_entries(view.router.routes[model_id]), route_id)
+                strategy = committed_model_strategy(
+                    services,
+                    model_id,
+                    nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+                    snapshot.settings.get(_model_strategy_setting_key(model_id)),
+                )
+            _ensure_not_last_usable_route(
+                view, model_id, view.router.routes[model_id], route_id, "disable", strategy=strategy
+            )
         state = RouteState(disabled=payload.disabled)
         weight_overrides = getattr(services, "weight_override_resolver", None)
         get_snapshot = getattr(weight_overrides, "get_snapshot_for_model", None)
@@ -8194,10 +8225,18 @@ async def update_provider_route_state(
             and get_snapshot(model_id).get(endpoint_id) == 0
         )
 
-        async def persist_and_apply() -> None:
+        async def persist(bound) -> None:
             await _store_route_state(
-                op_store, model_id, route_id, state, expected=previous, updated_by=admin_id
+                bound, model_id, route_id, state, expected=previous, updated_by=admin_id
             )
+
+        async def persist_and_apply() -> None:
+            if snapshot is None:
+                await persist(op_store)
+            else:
+                async with store.transaction() as tx, tx.connection() as conn:
+                    await snapshot.lock_for_write(conn)
+                    await persist(op_store.on_connection(conn))
             zero_cleared = False
             try:
                 if legacy_zero:
@@ -9386,79 +9425,46 @@ async def apply_persisted_model_router_strategy_overrides(services, op_store) ->
 
 
 async def reconcile_live_routes_from_store(services, op_store) -> None:
-    """Reconcile the in-memory route table and router strategies with persisted state."""
-    router = getattr(services, "router", None)
-    routes = getattr(router, "routes", None)
+    """Publish complete model policies after a restore without exposing a cloud-only interim."""
+    routes = getattr(getattr(services, "router", None), "routes", None)
     if not isinstance(routes, dict):
         return
 
-    for model_id, route in list(routes.items()):
-        if not _is_canonical_model(model_id, route):
-            continue
-        if _is_runtime_created_route(route):
-            entries = _raw_route_entries(route)
-            previous_router = _detach_model_router_strategy_override(services, model_id)
-            _mutate_router_routes(services, lambda mid=model_id: routes.pop(mid, None))
-            for removed_adapter, _weight, _removed_endpoint_id in entries:
-                _unregister_dynamic_adapter(removed_adapter)
-            if previous_router is not None:
-                await _retire_previous_managed_router(
-                    services,
-                    model_id=model_id,
-                    previous_router=previous_router,
-                    active_router=None,
-                    stop_managed=True,
-                )
+    # Unlike startup, a restore runs with requests in flight. Never detach
+    # Nimbus to replay the cloud strategy before reading the lease settings.
+    local = {mid for mid, route in routes.items() if _is_canonical_model(mid, route)}
+    sync = getattr(services, "routing_sync", None)
+    if sync is not None:
+        # Recheck even models without counters and models removed by the backup.
+        # The synchronizer serializes restores with polling and fences newer edits.
+        services.routing_retry_models.update(local)
+        applied = await sync.refresh()
+    else:
+        store = app_config.attached_store()
+        if store is None:
+            stored = await read_stored_model_routes(op_store)
         else:
-            baseline = _baseline_route_entries(route)
-            current_entries = _raw_route_entries(route)
-            setattr(route, REMOVED_ENTRIES_ATTR, {})
-            setattr(route, CAPABILITY_OVERRIDES_ATTR, {})
-            _set_route_entries(services, route, list(baseline))
-            for current_adapter, _weight, _endpoint_id in current_entries:
-                _unregister_replaced_dynamic_adapter(route, current_adapter)
-            if not _has_runtime_strategy_override(services, model_id):
-                # Already on its configured router: keep that instance. A
-                # RouteWise router keeps its learned state, its background
-                # tasks and its place in managed_routers; detaching it would
-                # stop it and leave a cold replacement built on first use.
-                continue
-            previous_router = _detach_model_router_strategy_override(services, model_id)
-            if previous_router is not None:
-                active_router = None
-                if services.model_router_registry is not None:
-                    try:
-                        active_router = services.model_router_registry.get_router(model_id)
-                    except Exception:
-                        active_router = None
-                await _retire_previous_managed_router(
-                    services,
-                    model_id=model_id,
-                    previous_router=previous_router,
-                    active_router=active_router,
-                    stop_managed=True,
-                )
+            async with (
+                store.connection() as conn,
+                conn.transaction(isolation="repeatable_read", readonly=True),
+            ):
+                stored = await read_stored_model_routes(op_store.on_connection(conn))
+        applied = True
+        for model_id in sorted(local | stored.keys()):
+            try:
+                async with model_router_transition_lock(services, model_id):
+                    await reconcile_model_from_store(
+                        services, op_store, model_id, stored.get(model_id)
+                    )
+            except Exception:
+                applied = False
+                _retry_in_routing_refresh(services, model_id)
+                logger.warning("Could not restore routes for model=%s", model_id, exc_info=True)
 
-    await apply_persisted_model_router_strategy_overrides(services, op_store)
-    await apply_persisted_provider_route_candidates(services, op_store)
-    await apply_persisted_provider_route_configs(services, op_store)
-    await sync_route_capability_overrides(services, op_store)
-    apply_persisted_provider_route_removals(services)
     _rebuild_routewise_routers(services)
     await _start_restored_routewise_routers(services)
-    # The legacy replay above restores only cloud candidates. Reattach
-    # active lease routes even when this process has no periodic synchronizer.
-    store = app_config.attached_store()
-    if store is not None:
-        models = nimbus_routes.decode(await store.fetch_setting(nimbus_routes.SETTING_KEY))
-        if models:
-            stored = await read_stored_model_routes(op_store)
-            for model_id, model in models.items():
-                if model["active"]:
-                    async with model_router_transition_lock(services, model_id):
-                        await reconcile_model_from_store(
-                            services, op_store, model_id, stored.get(model_id)
-                        )
+    if not applied:
+        raise RuntimeError("Some restored routes could not be applied")
 
 
 @dataclass
@@ -10320,6 +10326,18 @@ async def _reconcile_live_model(
     # The ordinary strategy key remains a valid cloud-only commit marker for
     # older workers. Never store a local candidate in their route tables.
     active = stored.nimbus if stored.nimbus and stored.nimbus["active"] else None
+    if active:
+        # Stop a stale cloud-only router (or one with a looser cap) from
+        # accepting new work while we build its replacement. A failed build
+        # stays closed until a subsequent reconciliation publishes safely.
+        owner = _require_model_router_registry(services)
+        current = owner.get_nimbus_params(model_id) or {}
+        old_cap = current.get("cloud_max_input_tokens")
+        cap = active["cloud_max_input_tokens"]
+        if owner.get_router_name(model_id) != "nimbus" or (
+            cap is not None and (old_cap is None or cap < old_cap)
+        ):
+            route.nimbus_policy_blocked = True
     strategy_change = _stored_strategy_change(services, model_id, stored.strategy)
     if (
         not active
@@ -10435,6 +10453,7 @@ async def _reconcile_live_model(
         publish()
         if strategy_change is not None and strategy_change != "routewise":
             await _apply_stored_strategy(services, model_id, strategy_change)
+        route.nimbus_policy_blocked = False
     if not runtime:
         apply_persisted_provider_route_removals(services, {model_id})
     if on_install is not None:
@@ -10490,33 +10509,11 @@ async def reconcile_model_from_store(
     await _reconcile_live_model(services, op_store, model_id, route, stored, runtime=True)
 
 
-def _has_runtime_strategy_override(services, model_id: str) -> bool:
-    """Return whether ``model_id`` is served by a runtime strategy override.
-
-    True when the registry cannot say, so the caller falls back to resetting it.
-    """
-    registry = services.model_router_registry
-    if registry is None:
-        return False
-    try:
-        current = registry.get_cached_router(model_id)
-        if current is None:
-            return True
-        return registry.runtime_override_for_router(current) is not None
-    except Exception:
-        return True
-
-
 async def _start_restored_routewise_routers(services) -> None:
     """Start restored RouteWise and Nimbus owners with their boot settings.
 
-    A reconcile resets each model to its configured router and re-applies the
-    persisted strategy overrides and runtime routes from the store. That can leave
-    a model on a RouteWise router built lazily by ``get_router`` or with
-    ``start_managed=False`` -- the way boot builds them, which starts them only
-    later. After a live restore nothing did: the router had no operational store
-    and was not tracked for shutdown, and with no quota refresh loop its quota
-    legs never became ready, so traffic went to paid legs until a restart.
+    A configured router may have been created lazily by ``get_router``.
+    Attach and track it so quota refreshes run after a live restore.
 
     Only RouteWise needs the operational store and model settings. Each owner
     is tracked and started. ``start`` is idempotent, so a router that was

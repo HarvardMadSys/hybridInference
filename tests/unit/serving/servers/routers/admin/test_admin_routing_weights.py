@@ -10,6 +10,8 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
+from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
@@ -329,3 +331,48 @@ async def test_a_lab_route_does_not_count_toward_a_models_interactive_weight(adm
     op_store.upsert_weight_override.assert_awaited_once_with(
         "lab-model", "lab-model:lab", 0.0, "admin-token"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+@pytest.mark.parametrize("exclusion", ["disabled", "removed", "provider"])
+async def test_zeroing_ignores_excluded_cloud_routes(admin_client, method, exclusion):
+    """The local engine and lab route cannot replace the last available cloud route."""
+    client, op_store, _, registry = admin_client
+    router = registry.get_router("zero-model")
+    model = "hybrid"
+    local = _adapter(model, "sglang", "local")
+    local.config.admission = "nimbus"
+    peer = _adapter(model, "remote", "peer")
+    peer.config.route_metadata = {"route_id": "stable-peer"}
+    primary = _adapter(model, "other", "primary")
+    router.register_route(
+        model, [(primary, 0.0), (peer, 1.0), (local, 1.0), (_lab_adapter(model, "lab"), 1.0)]
+    )
+    registry.get_router_name = MagicMock(return_value="nimbus")
+    router.disabled_provider_resolver = DisabledProviderResolver(op_store)
+    router.route_state_resolver = RouteStateResolver(op_store)
+    if exclusion == "provider":
+        router.disabled_provider_resolver.set_disabled("remote")
+    else:
+        router.route_state_resolver.set_state(
+            model,
+            "stable-peer",
+            RouteState(disabled=exclusion == "disabled", removed=exclusion == "removed"),
+        )
+    op_store.list_weight_overrides_for_model.return_value = [
+        {"model_id": model, "endpoint_id": "primary", "weight": 1.0}
+    ]
+    path = f"/admin/routing/weights/{model}/primary"
+    headers = {"Authorization": "Bearer test-admin"}
+    body = {"weight": 0} if method == "PUT" else None
+    refused = await client.request(method, path, json=body, headers=headers)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["detail"] == "cannot zero all cloud routes for Nimbus model"
+    op_store.upsert_weight_override.assert_not_awaited()
+    op_store.delete_weight_override.assert_not_awaited()
+
+    router.disabled_provider_resolver.clear_disabled("remote")
+    router.route_state_resolver.set_state(model, "stable-peer", RouteState())
+    allowed = await client.request(method, path, json=body, headers=headers)
+    assert allowed.status_code == 200, allowed.text

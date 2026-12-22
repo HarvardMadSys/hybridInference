@@ -602,6 +602,11 @@ def _check_admission_json_formats(model: dict[str, Any], route: dict[str, Any], 
         )
 
 
+def catalog_model_type(model: dict[str, Any]) -> str:
+    """Resolve the model type used to choose the chat or embedding registry."""
+    return model.get("type") or model.get("model_type") or "chat"
+
+
 def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> None:
     """Refuse one route the way registration would; ``{}`` stands for a synthesized one."""
     # A route without a kind is served by the adapter its model's provider names.
@@ -648,7 +653,7 @@ def _check_route(model: dict[str, Any], route: dict[str, Any], where: str) -> No
         route.get("deployment_type") != "self_hosted"
         or base_kind not in ("sglang", "openai_compat")
         or base_kind in ADAPTER_FACTORIES
-        or (model.get("type") or model.get("model_type") or "chat") != "chat"
+        or catalog_model_type(model) != "chat"
     ):
         raise RegistryConfigError(
             "admission_lease_socket requires a self_hosted SGLang chat route "
@@ -753,7 +758,7 @@ def _check_lab_machine(model: dict[str, Any], metadata: Any, where: str) -> None
             f"route_metadata.{LAB_MACHINE_METADATA_KEY} must be a machine id matching "
             f"{LAB_MACHINE_ID_PATTERN} ({where})"
         )
-    if (model.get("type") or model.get("model_type") or "chat") == "embedding":
+    if catalog_model_type(model) == "embedding":
         raise RegistryConfigError(
             f"route_metadata.{LAB_MACHINE_METADATA_KEY} is for chat routes: an embedding "
             f"model's routes serve interactive requests directly ({where})"
@@ -1769,7 +1774,7 @@ def register_from_models_document(
                 )
 
             # Determine model type: "embedding" models bypass FixedRouter
-            model_type = top_cfg.get("type") or top_cfg.get("model_type") or "chat"
+            model_type = catalog_model_type(top_cfg)
 
             model_id = str(top_cfg["id"])  # type: ignore
             aliases = (top_cfg.get("aliases") or []) or []
