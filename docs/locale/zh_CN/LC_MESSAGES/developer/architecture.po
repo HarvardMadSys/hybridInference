@@ -1204,6 +1204,21 @@ msgstr ""
 "列：`request_id`、`model_id`、`provider`、`served_model_id`、`served_endpoint_id`、`ttft_ms`、`latency_ms`、各项"
 " token 数、`cost_usd`（向调用方收取的费用）和 `upstream_cost_usd`（上游报告的费用）。"
 
+#: ../developer/architecture.md:454
+msgid ""
+"`served_model_id` and `served_endpoint_id` name what answered. "
+"`model_id` is the model the row is billed under, not always the name the"
+" client sent: auto models, the Anthropic names `/v1/messages` resolves "
+"and its small-call reroute replace it. The name sent is "
+"`COALESCE(metadata->'auto'->>'requested', metadata->>'alias_input', "
+"model_id)`."
+msgstr ""
+"`served_model_id` 和 `served_endpoint_id` 记录实际作答的模型和端点。`model_id` "
+"是该行计费所用的模型，不一定是客户端发送的名称：auto 模型、`/v1/messages` 解析的 Anthropic "
+"名称及其小请求改派都会替换它。客户端发送的名称是 "
+"`COALESCE(metadata->'auto'->>'requested', metadata->>'alias_input', "
+"model_id)`。"
+
 #: ../developer/architecture.md:448
 msgid ""
 "With `DB_ENABLED=false` the gateway reads documents from environment "

@@ -440,6 +440,7 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
     store.log_request.assert_awaited_once_with(
         request_id="amsg-1",
         model_id="claude",
+        served_model_id=None,
         provider="anthropic",
         prompt=[],
         response=None,

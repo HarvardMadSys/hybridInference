@@ -563,6 +563,7 @@ def _finalize_cancelled_reply(
     start_time: float,
     services: ChatServices,
     log: bool,
+    served_model_id: str | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -650,6 +651,7 @@ def _finalize_cancelled_reply(
             {
                 "request_id": request_id,
                 "model_id": model,
+                "served_model_id": served_model_id,
                 "provider": billed_routing.provider or "router",
                 "prompt": messages,
                 "response": None,
@@ -1378,7 +1380,12 @@ async def execute_chat(
     # The concurrency dependency saw the caller's virtual auto model before
     # selection. Move its full-lifetime load count to the concrete canonical
     # model now that dispatch has resolved it (nothing to move for a batch item).
-    ctx.admission.retarget(route_canonical_model_id(route, model))
+    route_model = route_canonical_model_id(route, model)
+    ctx.admission.retarget(route_model)
+    # ``api_logs.served_model_id``: the model behind an alias. A shadow goes
+    # where its experiment sends it, which only the experiment's runner knows,
+    # so its row leaves this unset.
+    served_model_id = route_model if ctx.shadow is None else None
 
     require_route_pricing(route)
 
@@ -1517,6 +1524,7 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": "router",
                     "prompt": messages,
                     "response": None,
@@ -1614,6 +1622,7 @@ async def execute_chat(
                     {
                         "request_id": request_id,
                         "model_id": model,
+                        "served_model_id": served_model_id,
                         "provider": "router",
                         "prompt": messages,
                         "response": None,
@@ -1699,6 +1708,7 @@ async def execute_chat(
             timeout_fired_probe=ctx.timeout_probe,
             response_model=response_model,
             spend_check=spend_check_of(user_ctx),
+            served_model_id=served_model_id,
         )
 
         logger.debug(f"Creating StreamingResponse for model: {model}")
@@ -1816,6 +1826,7 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": provider,
                     "prompt": messages,
                     "response": response,
@@ -1932,6 +1943,7 @@ async def execute_chat(
                 start_time=start_time,
                 services=services,
                 log=bool(log_store) and not suppress_synthetic_logging,
+                served_model_id=served_model_id,
             )
         raise
 
@@ -2026,6 +2038,7 @@ async def execute_chat(
                 {
                     "request_id": request_id,
                     "model_id": model,
+                    "served_model_id": served_model_id,
                     "provider": provider_for_error,
                     "prompt": messages,
                     "response": None,

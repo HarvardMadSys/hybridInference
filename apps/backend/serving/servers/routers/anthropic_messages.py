@@ -1625,8 +1625,12 @@ def _schedule_log_store_task(
     user_id: str | None = None,
     completions_logger=None,
     charge: bool | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     """Schedule a background log store task (fire-and-forget).
+
+    ``served_model_id`` is the model that served the request where ``model_id``
+    is another name for it (a catalog alias).
 
     ``error`` is the user-facing, scrubbed message (also returned to the
     client). ``operator_error`` is the richer operator-facing cause (secrets and
@@ -1701,6 +1705,7 @@ def _schedule_log_store_task(
     log_payload: dict[str, Any] = {
         "request_id": request_id,
         "model_id": model_id,
+        "served_model_id": served_model_id,
         "provider": provider,
         "prompt": prompt_for_log,
         "response": response,
@@ -2335,6 +2340,7 @@ def _log_failure(
     completions_logger=None,
     provider: str | None = None,
     pricing: dict[str, str] | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
@@ -2342,6 +2348,7 @@ def _log_failure(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider if provider is not None else adapter.config.provider,
             usage={},
             latency_ms=latency_ms,
@@ -2376,6 +2383,7 @@ def _finalize_cancelled_message(
     completions_logger=None,
     provider_override: str | None = None,
     pricing_override: dict[str, str] | None = None,
+    served_model_id: str | None = None,
 ) -> None:
     """Bill and log a non-streaming request a cancellation cut off before it answered.
 
@@ -2430,6 +2438,7 @@ def _finalize_cancelled_message(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider_override
             if provider_override is not None
             else adapter.config.provider,
@@ -3261,7 +3270,11 @@ async def execute_messages(
     # Auto selection (and the small-budget reroute above) happen after the
     # concurrency dependency admitted the virtual model. Count the request on
     # the final concrete canonical model for the remainder of its lifetime.
-    ctx.admission.retarget(route_canonical_model_id(_route, canonical))
+    route_model = route_canonical_model_id(_route, canonical)
+    ctx.admission.retarget(route_model)
+    # ``api_logs.served_model_id``. A shadow goes where its experiment sends it,
+    # which only the experiment's runner knows, so its row leaves this unset.
+    served_model_id = route_model if ctx.shadow is None else None
 
     forwarded_headers = _extract_forwarded_headers(ctx.origin.headers)
 
@@ -3488,6 +3501,7 @@ async def execute_messages(
                 log_store,
                 request_id=request_id,
                 model_id=canonical,
+                served_model_id=served_model_id,
                 # No upstream was asked for anything.
                 provider="router",
                 usage={"input_tokens": 0, "output_tokens": 0},
@@ -4269,6 +4283,7 @@ async def execute_messages(
                             log_store,
                             request_id=request_id,
                             model_id=canonical,
+                            served_model_id=served_model_id,
                             provider=served_provider,
                             usage=resolved_usage,
                             latency_ms=latency_ms,
@@ -4404,6 +4419,7 @@ async def execute_messages(
             completions_logger=completions_logger,
             provider=err_provider,
             pricing=err_pricing,
+            served_model_id=served_model_id,
         )
 
     try:
@@ -4602,6 +4618,7 @@ async def execute_messages(
                 completions_logger=completions_logger,
                 provider_override=cancel_provider,
                 pricing_override=cancel_pricing,
+                served_model_id=served_model_id,
             )
         raise
 
@@ -4654,6 +4671,7 @@ async def execute_messages(
             log_store,
             request_id=request_id,
             model_id=canonical,
+            served_model_id=served_model_id,
             provider=provider,
             usage=usage_for_log,
             latency_ms=latency_ms,

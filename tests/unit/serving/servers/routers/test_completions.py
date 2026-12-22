@@ -1790,3 +1790,56 @@ async def test_upstream_model_queued_is_relayed_and_left_out_of_the_failure_rate
             "client_error_kind": record.client_error_kind,
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+@pytest.mark.parametrize("adapter_class", [DummyAdapter, FailingAdapter], ids=["served", "failed"])
+async def test_an_alias_request_logs_both_the_name_asked_for_and_the_model_behind_it(
+    mock_log_store, adapter_class, stream
+):
+    router = FixedRouter()
+    router.register_route("gpt-4", [(adapter_class(_mk_cfg("gpt-4")), 1.0)], aliases=["latest"])
+    app = FastAPI(title="Alias Attribution App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "latest",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "stream": stream,
+            },
+        )
+
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert db_kwargs["status_code"] == (200 if adapter_class is DummyAdapter else 500)
+    assert (db_kwargs["model_id"], db_kwargs["served_model_id"]) == ("latest", "gpt-4")
+
+
+@pytest.mark.asyncio
+async def test_a_request_refused_for_its_media_also_logs_the_model_behind_an_alias(mock_log_store):
+    router = FixedRouter()
+    router.register_route("gpt-4", [(DummyAdapter(_mk_cfg("gpt-4")), 1.0)], aliases=["latest"])
+    app = FastAPI(title="Alias Refusal App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={"model": "latest", "messages": [{"role": "user", "content": [image]}]},
+        )
+
+    assert response.status_code == 400
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert (db_kwargs["model_id"], db_kwargs["served_model_id"]) == ("latest", "gpt-4")

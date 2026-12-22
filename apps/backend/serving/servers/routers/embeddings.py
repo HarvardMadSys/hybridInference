@@ -19,7 +19,7 @@ from serving.config.batch_routes import batch_embedding_adapter, batch_route_ref
 from serving.config.runtime_settings import get_runtime_settings
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user, user_safe_upstream_error
 from serving.grant_auth import ledger_attribution
-from serving.model_access import ModelAccessDenial, model_access_denial
+from serving.model_access import ModelAccessDenial, model_access_denial, route_canonical_model_id
 from serving.pricing import effective_pricing, require_embedding_pricing
 from serving.schemas import EmbeddingRequest, EmbeddingResponse, ErrorResponse
 from serving.servers.auth import verify_api_key
@@ -332,6 +332,7 @@ async def execute_embeddings(
         pricing: dict[str, str] | None,
         error: str | None,
         endpoint_id: str | None = None,
+        served_model_id: str | None = None,
     ) -> None:
         if log_store is None or completions_logger is None or suppress_synthetic_logging:
             return
@@ -348,6 +349,7 @@ async def execute_embeddings(
             {
                 "request_id": request_id,
                 "model_id": model,
+                "served_model_id": served_model_id,
                 "provider": provider,
                 "prompt": request.input,
                 "response": response,
@@ -458,6 +460,8 @@ async def execute_embeddings(
     provider = getattr(adapter_config, "provider", None) or "unknown"
     endpoint_id = endpoint_id_for_config(adapter_config)
     pricing = effective_pricing(adapter_config)
+    # The model behind an alias, for the log rows from here on.
+    served_model_id = route_canonical_model_id(route, model)
 
     params: dict[str, Any] = {}
     if request.encoding_format is not None:
@@ -500,6 +504,7 @@ async def execute_embeddings(
             _schedule_log(
                 provider=provider,
                 endpoint_id=endpoint_id,
+                served_model_id=served_model_id,
                 status_code=500,
                 response=None,
                 usage=None,
@@ -520,6 +525,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=200,
             response=_response_summary(response, model),
             usage=usage,
@@ -565,6 +571,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=exc.status,
             response=None,
             usage=None,
@@ -588,6 +595,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=exc.status,
             response=None,
             usage=None,
@@ -628,6 +636,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=key_pool_status,
             response=None,
             usage=None,
@@ -644,6 +653,7 @@ async def execute_embeddings(
         _schedule_log(
             provider=provider,
             endpoint_id=endpoint_id,
+            served_model_id=served_model_id,
             status_code=500,
             response=None,
             usage=None,

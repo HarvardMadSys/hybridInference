@@ -446,10 +446,9 @@ class PostgresLogStore(LogStore):
         if agent is not None:
             sanitized_metadata = {**(sanitized_metadata or {}), "agent": agent}
 
-        # Promote the served model/endpoint into queryable columns. served_model
-        # defaults to model_id (already the resolved model on the Anthropic
-        # surface; requested == served on completions); callers pass it
-        # explicitly when the served model diverges. served_endpoint is recovered
+        # Promote the served model/endpoint into queryable columns. The surfaces
+        # pass served_model, the model behind an alias, once a request has a
+        # route; a row without it names model_id. served_endpoint is recovered
         # from the routing metadata using the same fallback chain as the admin
         # routing view (endpoint_id -> routewise primary -> base_url -> provider).
         served_model = served_model_id or model_id
