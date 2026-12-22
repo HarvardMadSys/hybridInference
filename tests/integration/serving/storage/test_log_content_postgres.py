@@ -1005,6 +1005,157 @@ async def test_rollup_protects_partially_pruned_rollback_day_from_data_loss(pool
             await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", partial_day)
 
 
+async def test_rollup_repair_and_completeness_check_share_one_snapshot_under_concurrent_prune(pool):
+    """A prune racing between _DAY_DUE_SQL and repair can never produce torn early_ask_requests."""
+    ask_tools = json.dumps(TOOLS)
+    th = content_hash(ask_tools)
+
+    async def _seed_day(conn: Any, day: dt.date, user_id: str, prefix: str) -> int:
+        slot = _slot(day)
+        morning = dt.datetime.combine(day, dt.time(8), dt.UTC)
+        evening = dt.datetime.combine(day, dt.time(18), dt.UTC)
+        morning_id = await conn.fetchval(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+            "total_tokens, num_turns, num_user_turns) "
+            "VALUES ($1, 'm', 'p', $2, $3, 500, 1, 1) RETURNING id",
+            f"req-ring-{prefix}-morn",
+            user_id,
+            morning,
+        )
+        evening_id = await conn.fetchval(
+            "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+            "total_tokens, num_turns, num_user_turns) "
+            "VALUES ($1, 'm', 'p', $2, $3, 500, 1, 1) RETURNING id",
+            f"req-ring-{prefix}-eve",
+            user_id,
+            evening,
+        )
+        await conn.execute(
+            "INSERT INTO api_log_tool_sets (slot, day, user_key, hash, tools) "
+            "VALUES ($1, $2, $3, $4, $5::jsonb) ON CONFLICT DO NOTHING",
+            slot,
+            day,
+            user_id,
+            th,
+            ask_tools,
+        )
+        for log_id, logged_at in ((morning_id, morning), (evening_id, evening)):
+            await conn.execute(
+                "INSERT INTO api_log_content (slot, day, log_id, logged_at, user_key, tool_set_hash) "
+                "VALUES ($1, $2, $3, $4, $5, $6)",
+                slot,
+                day,
+                log_id,
+                logged_at,
+                user_id,
+                th,
+            )
+        await conn.execute(
+            "INSERT INTO user_usage_daily "
+            "(user_id, day, request_count, total_tokens, turns_sum, turns_count, "
+            "user_turns_sum, user_turns_count, early_requests, early_ask_requests) "
+            "VALUES ($1, $2, 2, 1000, 2, 2, 2, 2, 2, 0)",
+            user_id,
+            day,
+        )
+        await conn.execute(
+            "INSERT INTO user_usage_daily_coverage "
+            "(day, definition, usage_definition, content_ring_aware) "
+            "VALUES ($1, $2, $3, FALSE) "
+            "ON CONFLICT (day) DO UPDATE SET "
+            "definition = EXCLUDED.definition, usage_definition = EXCLUDED.usage_definition, "
+            "content_ring_aware = FALSE",
+            day,
+            user_usage_rollup.DEFINITION,
+            user_usage_rollup.USAGE_DEFINITION,
+        )
+        return morning_id
+
+    async with pool.acquire() as conn, pool.acquire() as pruner:
+        settled = await conn.fetchval(f"SELECT {user_usage_rollup.SETTLED_DAY_SQL}")
+        race_day = settled - dt.timedelta(days=4)
+        morning_id = await _seed_day(conn, race_day, "u-ring-race", "race")
+
+        # 1) Deterministic inter-statement interleaving: prune commits right
+        # after _DAY_DUE_SQL returns True and right before _REPAIR_RING_ASK_SQL.
+        class _PruneBeforeRepair:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self._pruned = False
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            async def fetchval(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                if sql is user_usage_rollup._REPAIR_RING_ASK_SQL and not self._pruned:
+                    self._pruned = True
+                    await pruner.execute("DELETE FROM api_logs WHERE id = $1", morning_id)
+                return await self._inner.fetchval(sql, *args, **kwargs)
+
+        try:
+            written = await user_usage_rollup.fill_days(_PruneBeforeRepair(conn), [race_day])
+            row = await conn.fetchrow(
+                "SELECT d.request_count, d.total_tokens, d.early_ask_requests, c.content_ring_aware "
+                "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
+                "WHERE d.user_id = 'u-ring-race' AND d.day = $1",
+                race_day,
+            )
+            assert written == 0
+            assert dict(row) == {
+                "request_count": 2,
+                "total_tokens": 1000,
+                "early_ask_requests": 0,
+                "content_ring_aware": False,
+            }
+        finally:
+            await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", race_day)
+
+        # 2) True two-connection concurrent race: outcome must be all-or-nothing
+        # (either complete repair early_ask_requests=2 & True, or clean skip 0 & False).
+        for i in range(4):
+            conc_day = settled - dt.timedelta(days=5 + i)
+            uid = f"u-ring-crace-{i}"
+            morn_id = await _seed_day(conn, conc_day, uid, f"crace-{i}")
+            barrier = asyncio.Barrier(2)
+
+            async def _run_repair(day: dt.date = conc_day, b: asyncio.Barrier = barrier) -> int:
+                await b.wait()
+                return await user_usage_rollup.fill_days(conn, [day])
+
+            async def _run_prune(row_id: int = morn_id, b: asyncio.Barrier = barrier) -> None:
+                await b.wait()
+                await pruner.execute("DELETE FROM api_logs WHERE id = $1", row_id)
+
+            try:
+                written, _ = await asyncio.gather(_run_repair(), _run_prune())
+                row = await conn.fetchrow(
+                    "SELECT d.request_count, d.total_tokens, d.early_ask_requests, "
+                    "c.content_ring_aware "
+                    "FROM user_usage_daily d JOIN user_usage_daily_coverage c ON c.day = d.day "
+                    "WHERE d.user_id = $1 AND d.day = $2",
+                    uid,
+                    conc_day,
+                )
+                state = dict(row)
+                assert state in (
+                    {
+                        "request_count": 2,
+                        "total_tokens": 1000,
+                        "early_ask_requests": 2,
+                        "content_ring_aware": True,
+                    },
+                    {
+                        "request_count": 2,
+                        "total_tokens": 1000,
+                        "early_ask_requests": 0,
+                        "content_ring_aware": False,
+                    },
+                ), f"torn repair state observed: {state} (written={written})"
+                assert written == (1 if state["content_ring_aware"] else 0)
+            finally:
+                await conn.execute("DELETE FROM user_usage_daily_coverage WHERE day = $1", conc_day)
+
+
 async def test_usage_insights_and_portraits_sample_ring_and_inline_rows(pool):
     """Set-oriented candidate queries find ring and inline payloads and skip privacy rows."""
     store = _writer(pool, "store")

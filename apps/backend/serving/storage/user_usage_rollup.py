@@ -554,12 +554,26 @@ SELECT NOT EXISTS (
 )
 """
 
-# Incremental repair for a day an older release filled during a rollback: adds
-# only the ring-stored ask-question count (rows where ``api_logs.tools IS NULL``)
-# onto ``early_ask_requests``, never deleting or overwriting ``request_count``,
-# ``total_tokens``, ``cost_usd`` or any other column.
+# Incremental repair for a day an older release filled during a rollback:
+# verifies raw ``api_logs`` completeness, computes the ring-stored ask-question
+# delta (rows where ``api_logs.tools IS NULL``), updates ``early_ask_requests``
+# in place, and marks ``content_ring_aware = TRUE`` all within ONE statement so
+# every step reads the exact same MVCC snapshot. A concurrent timestamp-based
+# prune either commits before the snapshot (completeness fails -> no rows
+# updated, ``content_ring_aware`` stays FALSE) or after it (both the check and
+# the delta see the complete day). Never deletes or overwrites
+# ``request_count``, ``total_tokens``, ``cost_usd`` or any other column.
 _REPAIR_RING_ASK_SQL = f"""
-WITH day_tools AS (
+WITH raw_complete AS (
+    SELECT EXISTS (
+               SELECT 1 FROM api_log_content r
+               WHERE r.slot = api_log_content_slot({_day_start("$1::date")})
+                 AND r.day = $1::date
+                 AND r.tool_set_hash IS NOT NULL
+           )
+           AND {_day_raw_complete_sql("$1::date")} AS ok
+),
+day_tools AS (
     SELECT t.user_key,
            t.hash,
            (jsonb_typeof(t.tools) = 'array'
@@ -569,7 +583,8 @@ WITH day_tools AS (
                       = ANY({_ASK_TOOLS_ARRAY})
             )) AS is_ask
     FROM api_log_tool_sets t
-    WHERE t.slot = api_log_content_slot({_day_start("$1::date")})
+    WHERE (SELECT ok FROM raw_complete)
+      AND t.slot = api_log_content_slot({_day_start("$1::date")})
       AND t.day = $1::date
 ),
 ring_deltas AS (
@@ -582,31 +597,39 @@ ring_deltas AS (
     JOIN day_tools dt
       ON dt.user_key = c.user_key
      AND dt.hash = c.tool_set_hash
-    WHERE l.timestamp >= {_day_start("$1::date")}
+    WHERE (SELECT ok FROM raw_complete)
+      AND l.timestamp >= {_day_start("$1::date")}
       AND l.timestamp < {_day_start("$1::date + 1")}
       AND l.user_id IS NOT NULL
       AND l.tools IS NULL
       AND l.num_turns <= {ASK_QUESTION_TURN_CAP}
       AND dt.is_ask
     GROUP BY l.user_id
+),
+updated_daily AS (
+    UPDATE user_usage_daily d
+    SET early_ask_requests = LEAST(
+            d.early_requests,
+            d.early_ask_requests + ring_deltas.ring_ask_requests
+        )
+    FROM ring_deltas
+    WHERE (SELECT ok FROM raw_complete)
+      AND d.day = $1::date
+      AND d.user_id = ring_deltas.user_id
+    RETURNING d.user_id
+),
+marked AS (
+    UPDATE user_usage_daily_coverage
+    SET content_ring_aware = TRUE,
+        completed_at = NOW()
+    WHERE (SELECT ok FROM raw_complete)
+      AND day = $1::date
+      AND definition = {_CURRENT}
+      AND usage_definition = {_CURRENT_USAGE}
+      AND NOT content_ring_aware
+    RETURNING day
 )
-UPDATE user_usage_daily d
-SET early_ask_requests = LEAST(
-        d.early_requests,
-        d.early_ask_requests + ring_deltas.ring_ask_requests
-    )
-FROM ring_deltas
-WHERE d.day = $1::date
-  AND d.user_id = ring_deltas.user_id
-"""
-
-_MARK_RING_AWARE_SQL = f"""
-UPDATE user_usage_daily_coverage
-SET content_ring_aware = TRUE,
-    completed_at = NOW()
-WHERE day = $1::date
-  AND definition = {_CURRENT}
-  AND usage_definition = {_CURRENT_USAGE}
+SELECT EXISTS (SELECT 1 FROM marked) AND (SELECT COUNT(*) FROM updated_daily) >= 0 AS repaired
 """
 
 # Whether *day* still needs filling, decided under the lock: not counted, under
@@ -1214,11 +1237,11 @@ async def _fill_day(conn: asyncpg.Connection, day: date) -> int:
             await conn.execute(_FILL_DAY_SQL, day, timeout=timeout)
             await conn.execute(_MARK_FILLED_SQL, day)
         else:
-            # Already covered under current definitions during a rollback, with
-            # verified complete raw api_logs rows: update early_ask_requests in
-            # place without touching request_count, total_tokens or cost.
-            await conn.execute(_REPAIR_RING_ASK_SQL, day, timeout=timeout)
-            await conn.execute(_MARK_RING_AWARE_SQL, day)
+            # Already covered under current definitions during a rollback:
+            # verify completeness, update early_ask_requests in place, and mark
+            # content_ring_aware in one statement (one MVCC snapshot).
+            repaired = await conn.fetchval(_REPAIR_RING_ASK_SQL, day, timeout=timeout)
+            return 1 if repaired else 0
     return 1
 
 
