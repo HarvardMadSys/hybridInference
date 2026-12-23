@@ -60,14 +60,14 @@ class TestResults:
     """Row mapping and truncation."""
 
     async def test_maps_rows_to_user_role_spend_quota(self, store, pg_conn):
-        pg_conn.fetch.return_value = [_row("u1", "pro", 80.05, 80.0)]
+        pg_conn.fetch.side_effect = [[], [_row("u1", "pro", 80.05, 80.0)]]
 
         rows = await store.query_users_at_daily_quota()
 
         assert rows == [("u1", "pro", 80.05, 80.0)]
 
     async def test_truncates_to_limit_and_warns(self, store, pg_conn, caplog):
-        pg_conn.fetch.return_value = [_row(f"u{i}", "free", 20.0, 20.0) for i in range(4)]
+        pg_conn.fetch.side_effect = [[], [_row(f"u{i}", "free", 20.0, 20.0) for i in range(4)]]
 
         with caplog.at_level("WARNING"):
             rows = await store.query_users_at_daily_quota(limit=3)
@@ -78,7 +78,7 @@ class TestResults:
         assert any("truncated" in record.getMessage() for record in caplog.records)
 
     async def test_full_page_without_overflow_does_not_warn(self, store, pg_conn, caplog):
-        pg_conn.fetch.return_value = [_row(f"u{i}", "free", 20.0, 20.0) for i in range(3)]
+        pg_conn.fetch.side_effect = [[], [_row(f"u{i}", "free", 20.0, 20.0) for i in range(3)]]
 
         with caplog.at_level("WARNING"):
             rows = await store.query_users_at_daily_quota(limit=3)

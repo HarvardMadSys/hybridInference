@@ -76,7 +76,12 @@ from serving.storage.phone_auth import PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
-from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
+from serving.storage.user_tags import (
+    PostgresUserTagsMixin,
+    tag_daily_cap_sql,
+    tag_daily_caps,
+    user_tags_join,
+)
 from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import mask_provider_key
@@ -2225,7 +2230,8 @@ class PostgresOperationalStore(
           today/month spend in api_logs meets the threshold (USD).
         - ``quota_state``: ``"default"`` / ``"custom"`` filter via EXISTS on
           api_keys; ``"near"`` (>=80% of daily quota) / ``"over"`` (>=100%)
-          compare today's api_logs spend against the active key's quota.
+          compare today's api_logs spend against the active key's quota, or
+          a lower one of the account's tags.
         - ``provider``: keep only users who hit ``provider`` in api_logs in
           the last 30 days. Uses the ``provider`` column on api_logs.
         - ``active_within_hours``: ``users.last_login_at`` must be within the
@@ -2367,21 +2373,34 @@ class PostgresOperationalStore(
             )
             filter_params.append(policy.from_usd(min_cost_today))
         if quota_state in ("near", "over"):
-            # threshold: 0.80 for near, 1.00 for over.
+            # The quota is the one the gate holds the account to: a tag's when
+            # it is lower than the account's, or than the default that an unset
+            # one stands for.
             threshold = "0.80" if quota_state == "near" else "1.00"
+            async with self._pool.acquire() as conn:
+                tag_names, tag_caps = await tag_daily_caps(conn)
+            tags_idx = len(filter_params) + 1
             where_clauses.append(
                 f"EXISTS ("
-                f"  SELECT 1 FROM api_keys kq "
-                f"  WHERE kq.account_id = u.id "
-                f"    AND kq.status = 'active' "
-                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) IS NOT NULL "
-                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) > 0 "
+                f"  SELECT 1 FROM ("
+                f"    SELECT CASE WHEN kt.tag_cap < COALESCE(kt.key_quota, ${tags_idx + 2}::numeric) "
+                f"                THEN kt.tag_cap ELSE kt.key_quota END AS daily "
+                f"    FROM (SELECT COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) "
+                f"                   AS key_quota, "
+                f"                 {tag_daily_cap_sql('u.id', tags_idx, tags_idx + 1)} AS tag_cap "
+                f"          FROM api_keys kq "
+                f"          WHERE kq.account_id = u.id AND kq.status = 'active') kt"
+                f"  ) held "
+                f"  WHERE held.daily > 0 "
                 f"    AND COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
                 f"                  WHERE l.user_id = u.id "
                 f"                    AND l.timestamp >= (date_trunc('day', "
                 f"                        NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
-                f"                 ), 0) >= {threshold} * COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd)"
+                f"                 ), 0) >= {threshold} * held.daily"
                 f")"
+            )
+            filter_params.extend(
+                [tag_names, tag_caps, policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD)]
             )
         if anomaly:
             # Anomaly applies only to active users (status='active').
@@ -6050,7 +6069,7 @@ class PostgresOperationalStore(
         *,
         limit: int = 500,
     ) -> list[tuple[str, str, float, float]]:
-        """Return users whose today's spend has consumed their own key's quota.
+        """Return users whose today's spend has consumed the quota they are held to.
 
         Asks the question the gate asks, with the gate's own numbers: would
         this account's next request be refused? See
@@ -6065,7 +6084,9 @@ class PostgresOperationalStore(
         unexpired, user ``active``. A different join here would alert on a
         limit no request is ever measured against. An account may hold several
         such keys, each carrying the account's quota, so the join is a LATERAL
-        taking one of them: a user is never fanned out into several rows.
+        taking one of them: a user is never fanned out into several rows. A
+        tag's daily quota applies when it is the lower one, as
+        :func:`serving.user_tags.tighten_identity` applies it at the gate.
 
         **The predicate is the enforcer's** — ``spend +
         ESTIMATED_REQUEST_COST_USD > quota`` — but read carefully *whose*
@@ -6126,8 +6147,10 @@ class PostgresOperationalStore(
         # one whose behaviour actually changed — would be the row that fell
         # off. Overage is what a truncated list must keep.
         policy = get_accounting_policy()
-        comparison = "udc.cost_usd + $3::float8 > COALESCE(k.quota_daily_cost_usd, $2::float8)"
-        overage = "udc.cost_usd - COALESCE(k.quota_daily_cost_usd, $2::float8)"
+        # LEAST passes over the NULL cap of an account whose tags set none.
+        quota_usd = "LEAST(COALESCE(k.quota_daily_cost_usd, $2::float8), k.tag_cap)"
+        comparison = f"udc.cost_usd + $3::float8 > {quota_usd}"
+        overage = f"udc.cost_usd - {quota_usd}"
         capped = max(1, limit)
         params: list[Any] = [
             capped + 1,
@@ -6136,16 +6159,23 @@ class PostgresOperationalStore(
         ]
         if policy.native:
             spend = "COALESCE(udc.cost_amount, udc.cost_usd * $4::numeric)"
-            cap = "COALESCE(k.quota_daily_cost_amount, k.quota_daily_cost_usd * $4::numeric, $2::numeric * $4::numeric)"
+            cap = (
+                "LEAST(COALESCE(k.quota_daily_cost_amount, k.quota_daily_cost_usd * $4::numeric, "
+                "$2::numeric * $4::numeric), k.tag_cap)"
+            )
+            quota_usd = (
+                "LEAST(COALESCE(k.quota_daily_cost_usd, $2::float8), k.tag_cap / $4::numeric)"
+            )
             comparison = f"{spend} + $3::numeric * $4::numeric > {cap}"
             overage = f"{spend} - {cap}"
             params[2] = money_decimal(quota.ESTIMATED_REQUEST_COST_USD)
             params.append(policy.usd_to_currency_rate)
+        tag_cap = tag_daily_cap_sql("u.id", len(params) + 1, len(params) + 2)
         sql = f"""
             SELECT u.id AS user_id,
                    u.role AS role,
                    udc.cost_usd::float8 AS spend_usd,
-                   COALESCE(k.quota_daily_cost_usd, $2::float8)::float8 AS quota_usd
+                   ({quota_usd})::float8 AS quota_usd
             FROM user_daily_cost udc
             JOIN users u
               ON u.id = udc.user_id
@@ -6153,7 +6183,8 @@ class PostgresOperationalStore(
             -- One row per account: its keys all carry the account's quota,
             -- and an account may hold several.
             JOIN LATERAL (
-                SELECT k.quota_daily_cost_usd, k.quota_daily_cost_amount
+                SELECT k.quota_daily_cost_usd, k.quota_daily_cost_amount,
+                       {tag_cap} AS tag_cap
                 FROM api_keys k
                 WHERE k.user_id = u.id
                   AND k.status = 'active'
@@ -6169,7 +6200,7 @@ class PostgresOperationalStore(
         # Fetch one more row than asked for, so truncation is a fact rather
         # than an inference from "len == limit".
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(sql, *params)
+            rows = await conn.fetch(sql, *params, *await tag_daily_caps(conn))
         if len(rows) > capped:
             logger.warning(
                 "query_users_at_daily_quota truncated at %d rows; more users are at "
@@ -6288,8 +6319,8 @@ class PostgresOperationalStore(
             AND today_cost >= floor AND today_cost >= multiplier*avg_prior_7d.
 
         Near quota: any active user whose today_cost >= near_quota_pct
-        of their key's quota_daily_cost_usd. Users without quota set are
-        excluded.
+        of the daily quota they are held to: their key's, or a lower one of
+        their tags. Users without quota set are excluded.
         """
         from datetime import datetime, timedelta
         from decimal import Decimal as _Decimal
@@ -6344,14 +6375,16 @@ class PostgresOperationalStore(
                        COALESCE(p.total_amount, 0) AS prior_7d_total_amount,
                        COALESCE(p.total, 0) AS prior_7d_total,
                        COALESCE(p.days_with_history, 0) AS days_with_history,
-                       k.quota_daily_cost_usd, k.quota_daily_cost_amount
+                       k.quota_daily_cost_usd, k.quota_daily_cost_amount, k.tag_policies
                 FROM users u
                 LEFT JOIN today_costs t ON t.user_id = u.id
                 LEFT JOIN prior_7d p ON p.user_id = u.id
                 -- One row per user, however many active keys it holds; each
-                -- carries the account's quota.
+                -- carries the account's quota. Its tags come with the key: an
+                -- account without one has nothing to spend on.
                 LEFT JOIN LATERAL (
-                    SELECT quota_daily_cost_usd, quota_daily_cost_amount FROM api_keys
+                    SELECT quota_daily_cost_usd, quota_daily_cost_amount, ut.tag_policies
+                    FROM api_keys {user_tags_join("u.id")}
                     WHERE account_id = u.id AND status = 'active'
                     ORDER BY created_at, id LIMIT 1
                 ) k ON TRUE
@@ -6366,7 +6399,9 @@ class PostgresOperationalStore(
             anomalies: list[Row] = []
             near_quota: list[Row] = []
 
-            for r in usage_rows:
+            for usage_row in usage_rows:
+                r = dict(usage_row)
+                tighten_identity(r)
                 today = _Decimal(str(r["today_cost"] or 0))
                 prior = _Decimal(str(r["prior_7d_total"] or 0))
                 days = int(r["days_with_history"] or 0)

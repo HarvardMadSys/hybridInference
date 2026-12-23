@@ -2286,7 +2286,8 @@ class OperationalStore(ABC):
         overage (``spend - quota``) first. Reads today's row from the
         ``user_daily_cost`` counter table and the limit from the account's
         active API keys, which all carry the same account quota (one row per
-        user, however many keys it holds).
+        user, however many keys it holds), or from a tag of the account that
+        sets a lower one.
 
         This replaced a per-*role* threshold query, which could not work: the
         enforced cap is ``api_keys.quota_daily_cost_usd``, the account's own
