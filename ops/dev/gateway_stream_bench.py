@@ -167,8 +167,13 @@ def prepare_benchmark_database(db_name: str) -> None:
     """Ensure local test Postgres is up and migrate the isolated benchmark DB."""
     _validate_db_name(db_name)
     subprocess.run(["bash", str(TEST_DB_LOCAL_SH), "up"], check=True, cwd=str(REPO_ROOT))
+    _migrate_db(db_name)
+
+
+def _migrate_db(db_name: str) -> None:
     from tests.fixtures.postgres import FENCE_SECRET
 
+    _validate_db_name(db_name)
     env = {
         **os.environ,
         "TEST_DB_HOST": BENCH_DB_HOST,
@@ -195,6 +200,10 @@ async def _seed_db(
     api_key_secret: str,
     jwt_secret: str,
     keys_path: Path,
+    price_per_million: str = "0.000001",
+    fault_models: bool = False,
+    stream_usage: bool = False,
+    single_project: bool = False,
 ) -> None:
     import asyncpg
 
@@ -250,8 +259,8 @@ async def _seed_db(
                     "input_modalities": ["text"],
                     "output_modalities": ["text"],
                     "pricing": {
-                        "prompt": "0.000001",
-                        "completion": "0.000001",
+                        "prompt": price_per_million,
+                        "completion": price_per_million,
                         "image": "0",
                         "request": "0",
                     },
@@ -268,6 +277,27 @@ async def _seed_db(
                 }
             ]
         }
+        if stream_usage:
+            catalog["models"][0]["route"][0]["include_usage_in_stream"] = True
+        if fault_models:
+            model = catalog["models"][0]
+            model["supported_params"].append("response_format")
+            route = model["route"][0]
+            catalog["models"].append(
+                {
+                    **model,
+                    "id": "bench-fallback",
+                    "route": [
+                        {**route, "provider_model_id": "bench-primary", "weight": 0.999999},
+                        {
+                            **route,
+                            "base_url": mock_url + "/secondary",
+                            "provider_model_id": "bench-secondary",
+                            "weight": 0.000001,
+                        },
+                    ],
+                }
+            )
         policy = {
             "default_router": "fixed",
             "timeout": 120,
@@ -290,19 +320,24 @@ async def _seed_db(
             ]
         )
 
+        if fault_models:
+            await AppConfigStore(pool).write(
+                [ConfigRow(key="UPSTREAM_COMPLETION_TIMEOUT_S", value="1", source="admin")]
+            )
         op_store = PostgresOperationalStore(pool, fence_secret=FENCE_SECRET)
         dummy_pw = "$2b$04$benchmarkplaceholderhashvalue000000000000000000000000"
         keys: list[str] = []
         for idx in range(num_accounts):
-            uid = generate_ulid()
-            await op_store.create_user(
-                user_id=uid,
-                email=f"bench-user-{idx:04d}@bench.local",
-                password_hash=dummy_pw,
-                user_name=f"bench-{idx:04d}",
-                email_verified=True,
-                status="active",
-            )
+            if not single_project or idx == 0:
+                uid = generate_ulid()
+                await op_store.create_user(
+                    user_id=uid,
+                    email=f"bench-user-{idx:04d}@bench.local",
+                    password_hash=dummy_pw,
+                    user_name=f"bench-{idx:04d}",
+                    email_verified=True,
+                    status="active",
+                )
             raw_key = generate_api_key()
             await op_store.create_key(
                 key_hash=hash_api_key(raw_key),
@@ -824,6 +859,10 @@ def _start_gateway(
         args.http,
         *(["--disable-gc"] if args.disable_gc else []),
     ]
+    if getattr(args, "request_probe", None):
+        cmd.extend(
+            ["--request-probe", args.request_probe, "--request-pool", str(args.request_pool)]
+        )
     log_path = tmpdir / "gateway.log"
     with log_path.open("w", encoding="utf-8") as fh:
         proc = subprocess.Popen(
