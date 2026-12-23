@@ -840,6 +840,21 @@ class OpenAICompatAdapter(BaseAdapter):
         before its first await; resolved here when not given.
         """
         contract, upstream_value = effort if effort is not None else self._resolve_effort(params)
+        # A switch-off can arrive as a thinking control even when this leaf
+        # expresses it as an effort. Use this attempt's frozen contract only.
+        off_as_effort = (
+            params.get("thinking") == {"type": "disabled"}
+            and EFFORT_PARAM not in params
+            and "none" in (contract.levels or ())
+        )
+        if off_as_effort:
+            payload[EFFORT_PARAM] = translate_effort(contract, "none")
+        elif (
+            params.get(EFFORT_PARAM) == "none"
+            and not contract.forwards
+            and "thinking" in self.config.supported_params
+        ):
+            payload["thinking"] = {"type": "disabled"}
         passthrough_params = (
             "top_k",
             "min_p",
@@ -873,6 +888,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     payload[name] = upstream_value
                 continue
             if name in params and name in self.config.supported_params:
+                if name == "thinking" and off_as_effort:
+                    continue
                 if name == "parallel_tool_calls" and not payload.get("tools"):
                     continue
                 payload[name] = params[name]

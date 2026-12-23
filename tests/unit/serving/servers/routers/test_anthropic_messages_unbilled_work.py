@@ -202,3 +202,22 @@ async def test_a_refusal_and_its_log_line_show_the_callers_text_escaped(
     assert logged.endswith(message)
     assert logged.isprintable()
     assert upstream == []
+
+
+@STREAMS
+@pytest.mark.parametrize("native", [True, False], ids=["output-effort", "gateway-alias"])
+async def test_disabled_thinking_with_effort_is_only_native_for_output_config(
+    anthropic_test_client, upstream, stream, native
+):
+    extra = {"output_config": {"effort": "high"}} if native else {"reasoning_effort": "high"}
+    body = _body(thinking={"type": "disabled"}, **extra)
+    status, raw = await _post(anthropic_test_client, stream, body, {})
+    if not native:
+        assert status == 400
+        assert "invalid_reasoning" in json.loads(raw)["error"]["message"]
+        assert not upstream
+        return
+    assert status == 200, raw[:300]
+    (sent,) = upstream
+    assert sent["json"]["thinking"] == body["thinking"]
+    assert sent["json"]["output_config"] == body["output_config"]

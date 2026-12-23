@@ -1575,6 +1575,10 @@ msgid ""
 " when the request sets none)."
 msgstr "该模型不接受候选的 `reasoning_effort`（只在请求自己没有设置时才应用）。"
 
+#: ../operator/routing.md:764
+msgid "**Reasoning defaults.** Auto applies a candidate's effort only when the caller leaves reasoning unspecified. For example, setting `chat_template_kwargs.enable_thinking` to `false` in Chat or `reasoning.effort` to `none` in Responses prevents Auto from adding an effort. Messages requests with explicit reasoning controls also skip the small-budget reroute. Conflicting controls return HTTP 400. A Messages route with only native Anthropic endpoints can pass through disabled thinking alongside `output_config.effort`."
+msgstr "**推理默认值**。只有调用方未指定推理行为时，Auto 才会应用候选模型的默认推理档位。例如，在 Chat 中将 `chat_template_kwargs.enable_thinking` 设为 `false`，或在 Responses 中将 `reasoning.effort` 设为 `none`，Auto 就不会再添加推理档位。显式指定推理行为的 Messages 请求也会跳过小预算重路由。相互冲突的推理参数会返回 HTTP 400。如果 Messages 路由只包含原生 Anthropic 端点，则可以同时透传关闭思考的指令和 `output_config.effort`。"
+
 #: ../operator/routing.md:581
 msgid ""
 "**Sessions.** A conversation in a tool loop (last message is a tool "

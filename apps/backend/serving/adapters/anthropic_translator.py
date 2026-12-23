@@ -658,7 +658,9 @@ def _translate_params(body: dict[str, Any]) -> dict[str, Any]:
         # the policy lives at the call site that knows which model was picked,
         # and the adapter still gates on `supported_params` on the way out.
         params["reasoning_effort"] = body["reasoning_effort"]
-    # thinking and other Anthropic-only top-level fields are silently dropped.
+    elif body.get("thinking") == {"type": "disabled"}:
+        # An explicit switch-off can be represented on compatible routes.
+        params["thinking"] = {"type": "disabled"}
     return params
 
 

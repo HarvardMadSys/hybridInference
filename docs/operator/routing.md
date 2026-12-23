@@ -761,6 +761,15 @@ when:
 - the model doesn't accept the candidate's `reasoning_effort` (applied only
   when the request sets none).
 
+**Reasoning defaults.** Auto applies a candidate's effort only when the
+caller leaves reasoning unspecified. For example, setting
+`chat_template_kwargs.enable_thinking` to `false` in Chat or
+`reasoning.effort` to `none` in Responses prevents Auto from adding an
+effort. Messages requests with explicit reasoning controls also skip the
+small-budget reroute. Conflicting controls return HTTP 400. A Messages route
+with only native Anthropic endpoints can pass through disabled thinking
+alongside `output_config.effort`.
+
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations
 are identified by caller, declared session and opening messages, and kept in

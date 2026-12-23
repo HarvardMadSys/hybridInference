@@ -29,6 +29,7 @@ from fastapi.responses import JSONResponse
 from serving.experiments.edge import capture_for
 from serving.experiments.filters import requested_stream
 from serving.observability import detached_tasks
+from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import responses_limit_problem
 from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
@@ -65,6 +66,7 @@ from serving.servers.routers.completions import (
     execute_chat,
     release_unstarted_chat_streams,
 )
+from serving.servers.routers.routing_refusal import RoutingRefusal
 from serving.servers.streaming_response import ClosingStreamingResponse, close_body
 from serving.servers.surface_http import (
     ClientDisconnectedError,
@@ -300,7 +302,7 @@ async def execute_responses(
     """Serve one Responses request, online or as a batch item.
 
     Validates and translates it, then delegates once to the chat execution with
-    ``ChatOptions.delegated()`` -- answered as requested, never force-streamed
+    ``ChatOptions.delegated(intent)`` -- answered as requested, never force-streamed
     -- under this request's own context: its admission (so the chat retarget
     moves this request's count, and no second slot is taken), and its origin
     without ``X-Reasoning-Passthrough``. Routing, billing, logging and the
@@ -325,6 +327,13 @@ async def execute_responses(
     echo_refusal = echo_problem(body)
     if echo_refusal is not None:
         raise HTTPException(400, echo_refusal)
+
+    try:
+        intent = parse_reasoning(body, "responses")
+    except InvalidReasoning as exc:
+        raise RoutingRefusal(
+            400, str(exc), "invalid_request_error", "invalid_reasoning"
+        ).http_exception() from exc
 
     # Normalise the owner key so anonymous/auth-disabled callers share a stable,
     # non-None identity — never let a None user_id bypass ownership scoping.
@@ -401,7 +410,7 @@ async def execute_responses(
     # conversation a stored turn keeps and the chat request it became, which
     # chat lets go of once it has built what it serves the request from
     # (execute_chat).
-    chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated())
+    chatting = execute_chat(chat_body, chat_ctx, services.chat, ChatOptions.delegated(intent))
     del body, chat_body, turn, instructions, prior_messages, input_messages, params, dropped_tools
     outcome = await chatting
 
