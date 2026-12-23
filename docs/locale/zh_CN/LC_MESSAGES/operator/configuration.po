@@ -460,6 +460,16 @@ msgid ""
 msgstr "启动时会警告。只要 `BATCH_ENABLED` 开启，所有类型的批处理都可用"
 
 #: ../operator/configuration.md
+msgid "`SIGNUP_DEFAULT_DAILY_QUOTA_USD`"
+msgstr ""
+
+#: ../operator/configuration.md
+msgid ""
+"Warned at startup. A new key takes its role's daily quota, "
+"`user_daily_quota_<role>`"
+msgstr "启动时会警告。新密钥采用其角色的每日配额，即 `user_daily_quota_<role>`"
+
+#: ../operator/configuration.md
 msgid ""
 "Applies once at startup, and only without a database; otherwise weights "
 "come from Admin Routing"

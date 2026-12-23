@@ -140,6 +140,7 @@ empty for the default), and changes apply after a restart:
 |---|---|
 | `DISTRIBUTION_CONFIG_PATH`, `DISTRIBUTION_CONFIG_MODE`, `MODELS_CONFIG_PATH`, `MODELS_CONFIG`, `ROUTING_CONFIG_PATH`, `ROUTING_CONFIG`, `ALERTS_CONFIG_PATH` | Left from the YAML releases; warned at startup. Remove them and their files |
 | `BATCH_EXPANSION_ENABLED` | Warned at startup. Every batch kind is available while `BATCH_ENABLED` is on |
+| `SIGNUP_DEFAULT_DAILY_QUOTA_USD` | Warned at startup. A new key takes its role's daily quota, `user_daily_quota_<role>` |
 | `routing_parameter.local_fraction` | Applies once at startup, and only without a database; otherwise weights come from Admin Routing |
 | `health_check` | Logged and shown on `GET /routing`; never changes routing |
 | `site.terms_document`, `site.privacy_document` | Legal text comes from the console or a [Site UI module](../developer/site-ui-modules.md) |
