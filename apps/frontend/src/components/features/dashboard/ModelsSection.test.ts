@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { createElement } from 'react';
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import toast from 'react-hot-toast';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useModels } from '@/lib/hooks';
 import { isDashboardModelVisible, ModelsSection } from './ModelsSection';
 
 vi.mock('@/lib/hooks', () => ({ useModels: vi.fn() }));
+vi.mock('react-hot-toast', () => ({
+  default: { success: vi.fn(), error: vi.fn() },
+}));
 
 function makeModel(overrides: Partial<ModelCatalogItem> = {}): ModelCatalogItem {
   return {
@@ -78,6 +82,34 @@ describe('ModelsSection pricing', () => {
 
   it('shows a dash for an empty price table', () => {
     expect(renderPricing({})).toHaveTextContent(/^—$/);
+  });
+});
+
+describe('ModelsSection copy', () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ['success', () => Promise.resolve()],
+    ['error', () => Promise.reject(new Error('denied'))],
+  ] as const)('reports %s once the clipboard has answered', async (outcome, answer) => {
+    const writeText = vi.fn().mockImplementation(answer);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    vi.mocked(useModels).mockReturnValue({
+      data: { data: [makeModel()] },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useModels>);
+    render(createElement(ModelsSection));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy model ID' }));
+
+    await waitFor(() => expect(toast[outcome]).toHaveBeenCalledTimes(1));
+    expect(toast[outcome === 'success' ? 'error' : 'success']).not.toHaveBeenCalled();
+    expect(writeText).toHaveBeenCalledWith('test-model');
   });
 });
 
