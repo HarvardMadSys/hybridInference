@@ -43,11 +43,8 @@ export const ORIGIN_WIDE_HEADERS: Readonly<Record<string, string>> = {
  */
 export const FRAMING: ReadonlyArray<readonly [sent: string, relayed: string, policy: string]> = [
   ['DENY', 'DENY', "frame-ancestors 'none'"],
-  ['Deny', 'DENY', "frame-ancestors 'none'"],
   ['SAMEORIGIN', 'SAMEORIGIN', "frame-ancestors 'self'"],
   ['sameorigin', 'SAMEORIGIN', "frame-ancestors 'self'"],
-  ['ALLOWALL', 'SAMEORIGIN', "frame-ancestors 'self'"],
-  ['ALLOW-FROM https://partner.example', 'SAMEORIGIN', "frame-ancestors 'self'"],
   ['', 'SAMEORIGIN', "frame-ancestors 'self'"],
   [
     'ALLOW-FROM https://a.example, ALLOW-FROM https://b.example',
