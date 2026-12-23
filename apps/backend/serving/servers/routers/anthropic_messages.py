@@ -58,6 +58,7 @@ from serving.adapters.anthropic_translator import (
     OPENAI_USAGE_SINK_KEY,
     ROUTING_SINK_KEY,
     OpenAIToAnthropicStreamTranslator,
+    UntranslatableRequest,
     merge_stream_routing_chunk,
     normalize_inline_system,
     openai_response_to_anthropic,
@@ -334,15 +335,18 @@ def _map_upstream_status(status: int) -> tuple[int, str]:
 def _log_upstream_status_error(
     request_id: str, what: str, exc: aiohttp.ClientResponseError
 ) -> None:
-    """Log an upstream's error status: INFO when it refused the request itself, else ERROR.
+    """Log a dispatch's error status: INFO when the request itself was refused, else ERROR.
 
-    A 400, 413 or 422 is the caller's request being refused (a prompt over the
-    context length, say) and it is answered with that status, so it gets no
-    traceback, as on the chat stream (#2107). Everything else is the operator's
-    to see. Call it from the ``except`` block: the ERROR carries the traceback.
+    A 400, 413 or 422 is the caller's request being refused, by the upstream (a
+    prompt over the context length, say) or by the gateway before sending it (an
+    effort level the model lacks), and it is answered with that status, so it
+    gets no traceback, as on the chat stream (#2107). Everything else is the
+    operator's to see. So is an ``UntranslatableRequest``: a bug in the
+    translation raises the same 400, and only the traceback says where.
+    Call it from the ``except`` block: the ERROR carries the traceback.
     """
-    if is_caller_error_status(exc.status):
-        logger.info(f"[{request_id}] {what} refused: upstream status {exc.status}")
+    if is_caller_error_status(exc.status) and not isinstance(exc, UntranslatableRequest):
+        logger.info(f"[{request_id}] {what} refused: {type(exc).__name__}, status {exc.status}")
     else:
         logger.exception(f"[{request_id}] {what} failed")
 

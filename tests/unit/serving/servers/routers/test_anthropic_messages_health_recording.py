@@ -373,11 +373,30 @@ async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_tracebac
     if callers:
         assert records[0].levelno == logging.INFO
         assert records[0].exc_info is None
-        assert records[0].getMessage().endswith(f"refused: upstream status {status}")
+        assert records[0].getMessage().endswith(f"refused: ClientResponseError, status {status}")
     else:
         assert records[0].levelno == logging.ERROR
         assert records[0].exc_info is not None
     await asyncio.sleep(0)
+
+
+def test_a_request_the_gateway_could_not_translate_keeps_its_traceback(caplog):
+    """A translation bug on a valid body is the same 400; its frame is only here."""
+    from serving.adapters.anthropic_translator import UntranslatableRequest
+    from serving.servers.routers import anthropic_messages as amod
+
+    with caplog.at_level(logging.INFO, logger=amod.logger.name):
+        try:
+            try:
+                {}["role"]
+            except KeyError as cause:
+                raise UntranslatableRequest() from cause
+        except UntranslatableRequest as exc:
+            amod._log_upstream_status_error("rid", "Adapter messages()", exc)
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+    assert isinstance(record.exc_info[1].__cause__, KeyError)
 
 
 # --- client disconnect must never be charged to the upstream ---------------
