@@ -234,7 +234,10 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
       value: f.pct(k.avg_utilization_pct),
       hint: fill(t('openinfra.kpi.sm_hint', '{range} · tensor {tensor}'), {
         range,
-        tensor: f.pct((k.tensor_active || 0) * 100),
+        tensor:
+          k.tensor_active === null || k.tensor_active === undefined
+            ? NONE
+            : f.pct(k.tensor_active * 100),
       }),
     },
     {
