@@ -5119,6 +5119,10 @@
     "source": "Go",
     "text": "前往"
   },
+  "dashboard.requests.hide_details": {
+    "source": "Hide details of {model}, {time}",
+    "text": "收起 {model}（{time}）的详情"
+  },
   "dashboard.requests.hours_ago": {
     "source": "{n}h ago",
     "text": "{n} 小时前"
@@ -5178,6 +5182,10 @@
   "dashboard.requests.reasoning_tokens": {
     "source": "{count} reasoning tokens",
     "text": "推理 token：{count}"
+  },
+  "dashboard.requests.show_details": {
+    "source": "Show details of {model}, {time}",
+    "text": "展开 {model}（{time}）的详情"
   },
   "dashboard.requests.status": {
     "source": "Status",
