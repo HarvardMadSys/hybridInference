@@ -78,6 +78,9 @@ async def lifespan(app: FastAPI):
     # Before the first request body: a large buffer is unmapped when freed
     # instead of growing the heap for good (serving/servers/allocator.py).
     allocator.pin_mmap_threshold()
+    # Before bootstrap starts the latency probes, whose first timings would
+    # otherwise include this work.
+    _compile_routes(app)
     # Before anything that estimates tokens on the event loop, RouteWise's
     # probes among them; nothing waits for it, readiness included.
     start_encoding_loader()
@@ -107,6 +110,8 @@ async def lifespan(app: FastAPI):
 
     try:
         async with rag.docs_mcp_transport(app):
+            # Again for any route added during startup; costs nothing without one.
+            _compile_routes(app)
             yield
     finally:
         try:
@@ -117,6 +122,24 @@ async def lifespan(app: FastAPI):
                 # An administrator asked for this shutdown; exit non-zero so the
                 # supervisor starts the process again.
                 restart.exit_for_restart()
+
+
+def _compile_routes(app: FastAPI) -> None:
+    """Compile every included route now, not while the first request waits.
+
+    FastAPI compiles a router's routes when a request is first matched against
+    it, on the event loop: about a second for the whole table, during which no
+    other request or stream of a freshly deployed process moves.
+    """
+    scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/.no-such-route",
+        "root_path": "",
+        "headers": [],
+    }
+    for route in app.router.routes:
+        route.matches(scope)
 
 
 #: CORS options besides the origins. ``ETag`` is exposed because a console
