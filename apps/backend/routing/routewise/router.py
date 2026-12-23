@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
-import json
 import os
 import random
 import threading
@@ -3483,11 +3482,10 @@ class RouteWiseRouter:
                         routing["fallback_policy"] = "routewise_resolve"
                         routing["failed_attempts"] = trace.failed_attempts
                     self._attach_decision_info(routing, decision.metadata)
-                    decision_routing_chunk = {
+                    yield {
                         "choices": [],
                         "_routing": routing,
                     }
-                    yield f"data: {json.dumps(decision_routing_chunk)}\n\n"
 
                     if done_chunk:
                         yield done_chunk

@@ -783,7 +783,7 @@ class _FakeAdapter:
     async def stream_chat_completion(self, messages, **params):
         if self.error is not None:
             raise self.error
-        yield 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        yield {"choices": [{"delta": {"content": "ok"}}]}
 
 
 async def test_streaming_401_through_fixed_router_escalates(monkeypatch, caplog):
@@ -841,7 +841,9 @@ async def test_401_on_primary_still_falls_over_to_a_healthy_backup(monkeypatch):
         chunks = [
             chunk
             async for chunk in router.stream_chat_completion("diffusiongemma", [])
-            if '"content"' in chunk
+            if isinstance(chunk, dict)
+            and chunk.get("choices")
+            and "content" in chunk["choices"][0].get("delta", {})
         ]
         await asyncio.sleep(0)
 

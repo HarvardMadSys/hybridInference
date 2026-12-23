@@ -110,7 +110,7 @@ class _Process(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "engine"})
         yield _chunk({}, finish_reason="stop")
@@ -151,7 +151,7 @@ class _Cloud(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "cloud"})
         yield _chunk({}, finish_reason="stop")
@@ -167,12 +167,11 @@ def _declined(decision: str = "declined_at_cutoff") -> EngineDeclined:
     return EngineDeclined(decision, ttft_left_ms=420.0, engine_request_id="r7")
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 def _fixed(*adapters: BaseAdapter) -> FixedRouter:
@@ -198,24 +197,27 @@ def _limiter():
     reset_upstream_limiter()
 
 
-async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[str]:
+async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[Any]:
     return [chunk async for chunk in router.stream_chat_completion(MODEL, messages, **params)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     text = ""
     for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
             text += (choice.get("delta") or {}).get("content") or ""
     return text
 
 
-def _routing(chunks: list[str]) -> dict[str, Any]:
+def _routing(chunks: list[Any]) -> dict[str, Any]:
     """Merge a stream's routing frames as the serving layer does."""
     merged: dict[str, Any] = {}
     for chunk in chunks:
-        routing = json.loads(chunk.removeprefix("data: ").strip()).get("_routing")
+        if not isinstance(chunk, dict):
+            continue
+        routing = chunk.get("_routing")
         if not isinstance(routing, dict):
             continue
         merged = dict(routing) if routing.get("fallback") else {**merged, **routing}

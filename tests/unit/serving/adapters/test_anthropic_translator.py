@@ -284,7 +284,7 @@ def _events(byte_iter):
 
 
 def _openai_chunk(delta_obj, finish_reason=None, usage=None):
-    """Build one OpenAI SSE chunk byte-string."""
+    """Build one OpenAI stream chunk dict."""
     obj = {
         "id": "chatcmpl-x",
         "object": "chat.completion.chunk",
@@ -293,7 +293,7 @@ def _openai_chunk(delta_obj, finish_reason=None, usage=None):
     }
     if usage is not None:
         obj["usage"] = usage
-    return ("data: " + _json.dumps(obj) + "\n\n").encode("utf-8")
+    return obj
 
 
 # ---------------------------------------------------------------------------
@@ -1692,7 +1692,7 @@ def test_stream_translator_survives_an_unreadable_usage_chunk():
             )
         )
     )
-    out += b"".join(t.feed(b"data: [DONE]\n\n"))
+    out += b"".join(t.feed("data: [DONE]\n\n"))
     out += b"".join(t.finalize())
 
     assert t.usage["input_tokens"] == 0
@@ -1749,7 +1749,7 @@ def test_stream_stop_sequence_hit(finish_reason, stop_sequences, expected):
         "_matched_stop": "END",
     }
     raw = list(t.feed(_openai_chunk({"content": "y"})))
-    raw += t.feed(f"data: {_json.dumps(final)}\n\n".encode())
+    raw += t.feed(final)
     raw += t.finalize()
 
     [delta] = [data["delta"] for name, data in _events(raw) if name == "message_delta"]

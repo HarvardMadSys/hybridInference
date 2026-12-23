@@ -203,8 +203,8 @@ def test_tool_choice_function_not_a_dict_does_not_raise():
 
 def test_stream_length_finish_emits_incomplete_terminal():
     chunks = [
-        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n',
-        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n',
+        {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
     ]
     t, joined = _collect(chunks)
     assert "event: response.incomplete" in joined
@@ -247,8 +247,8 @@ def test_stream_length_finish_emits_incomplete_terminal():
 def test_a_stream_echoes_the_same_from_its_request_echo_as_from_the_request(body):
     """A stream holds its request for as long as it runs, and echoes only these fields."""
     events = [
-        'data: {"id":"c","choices":[{"delta":{"content":"Hi"}}]}\n\n',
-        'data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        {"id": "c", "choices": [{"delta": {"content": "Hi"}}]},
+        {"id": "c", "choices": [{"delta": {}, "finish_reason": "stop"}]},
         "data: [DONE]\n\n",
     ]
 

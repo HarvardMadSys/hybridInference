@@ -30,7 +30,7 @@ from serving.http import (
     upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
-from serving.stream import done_sentinel, new_completion_id
+from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
@@ -1031,13 +1031,13 @@ class AnthropicAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
         Translates OpenAI-format input to Anthropic SSE upstream format and
         converts Anthropic SSE events to OpenAI-compatible delta chunks.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
@@ -1169,7 +1169,7 @@ class AnthropicAdapter(BaseAdapter):
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             "usage": usage_obj,
         }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
+        yield final_chunk
         yield done_sentinel()
 
     # ------------------------------------------------------------------

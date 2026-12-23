@@ -91,7 +91,7 @@ class RecordingAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls.append(params)
         script = self._stream_script or [
             self.format_stream_chunk(model=_MODEL, content=f"from {self.config.provider}"),
@@ -461,7 +461,7 @@ def _stream_with_usage(usage: dict[str, Any]) -> list[Any]:
     }
     return [
         RecordingAdapter("alpha").format_stream_chunk(model=_MODEL, content="streamed"),
-        f"data: {json.dumps(usage_chunk)}\n\n",
+        usage_chunk,
         done_sentinel(),
     ]
 
@@ -562,7 +562,7 @@ async def test_a_malformed_usage_chunk_does_not_break_a_stream(monkeypatch, usag
         "alpha",
         stream_script=[
             RecordingAdapter("alpha").format_stream_chunk(model=_MODEL, content="streamed"),
-            f"data: {json.dumps(usage_chunk)}\n\n",
+            usage_chunk,
             done_sentinel(),
         ],
     )
@@ -651,7 +651,7 @@ async def test_the_buffer_raises_a_failure_before_any_byte(quick_keepalive):
 async def test_an_upstream_error_event_after_a_keepalive_ends_in_an_error_body(
     monkeypatch, quick_keepalive
 ):
-    error_event = 'data: {"error": {"message": "rate limited upstream", "code": 429}}\n\n'
+    error_event = {"error": {"message": "rate limited upstream", "code": 429}}
     adapter = RecordingAdapter("alpha", stream_script=[0.2, error_event])
     app = _app(monkeypatch, [adapter], force_streaming=True)
 

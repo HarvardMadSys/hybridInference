@@ -40,7 +40,7 @@ class _FailBeforeChunk(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         raise RuntimeError("primary down")
         yield  # pragma: no cover - make this an async generator
 
@@ -53,7 +53,7 @@ class _YieldThenFail(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         yield self.format_stream_chunk(model=self.config.id, content="hello")
         raise RuntimeError("mid-stream down")
 
@@ -71,7 +71,7 @@ class _RecordingEcho(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.invoked = True
         yield self.format_stream_chunk(model=self.config.id, content="spliced")
 
@@ -88,8 +88,8 @@ def test_fallback_does_not_splice_after_content_committed():
     # over [fb1, fb2] deterministically (selection is otherwise weighted-random).
     router._select_adapter = lambda *a, **k: primary  # type: ignore[assignment]
 
-    async def _run() -> list[str]:
-        collected: list[str] = []
+    async def _run() -> list[Any]:
+        collected: list[Any] = []
         with pytest.raises(RuntimeError):
             async for chunk in router.stream_chat_completion("m", []):
                 collected.append(chunk)
@@ -99,6 +99,12 @@ def test_fallback_does_not_splice_after_content_committed():
 
     # fb1's content chunk committed the stream; fb2 must never be reached.
     assert fb2.invoked is False
-    assert not any("spliced" in c for c in collected)
+    contents = [
+        (choice.get("delta") or {}).get("content") or ""
+        for chunk in collected
+        if isinstance(chunk, dict)
+        for choice in chunk.get("choices") or []
+    ]
+    assert not any("spliced" in text for text in contents)
     # fb1's real content should have been delivered before the stream aborted.
-    assert any("hello" in c for c in collected)
+    assert any("hello" in text for text in contents)

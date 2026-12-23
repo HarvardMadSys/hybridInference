@@ -10,8 +10,6 @@ an error.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
 from serving.adapters.anthropic import AnthropicAdapter
@@ -76,17 +74,13 @@ async def test_openai_translation_counts_an_unterminated_final_event(monkeypatch
     _serve(monkeypatch, _HEAD + _UNTERMINATED_TAIL)
 
     chunks = [
-        c if isinstance(c, str) else c.decode()
+        c
         async for c in AnthropicAdapter(_cfg()).stream_chat_completion(
             messages=[{"role": "user", "content": "hi"}], max_tokens=64, stream=True
         )
     ]
 
-    payloads = [
-        json.loads(c[len("data: ") :])
-        for c in "".join(chunks).split("\n\n")
-        if c.startswith("data: ") and c[len("data: ") :].strip() not in ("", "[DONE]")
-    ]
+    payloads = [c for c in chunks if isinstance(c, dict)]
     final = payloads[-1]
     assert final["usage"]["completion_tokens"] == 9
     assert final["choices"][0]["finish_reason"] == "stop"

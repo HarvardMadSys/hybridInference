@@ -67,10 +67,12 @@ def _adapter(*supported: str) -> OpenAICompatAdapter:
     return adapter
 
 
+def _chunk_dict(content: str, **choice: Any) -> dict[str, Any]:
+    return {"id": "c1", "choices": [{"index": 0, "delta": {"content": content}, **choice}]}
+
+
 def _chunk(content: str, **choice: Any) -> str:
-    return "data: " + json.dumps(
-        {"id": "c1", "choices": [{"index": 0, "delta": {"content": content}, **choice}]}
-    )
+    return "data: " + json.dumps(_chunk_dict(content, **choice))
 
 
 @pytest.mark.unit
@@ -183,8 +185,8 @@ async def test_a_streamed_answer_keeps_the_upstream_logprobs():
     choices = [
         choice
         for frame in frames
-        if frame.startswith("data: {")
-        for choice in json.loads(frame[6:]).get("choices") or []
+        if isinstance(frame, dict)
+        for choice in frame.get("choices") or []
     ]
     assert any(choice.get("logprobs") == _LOGPROBS for choice in choices)
 
@@ -204,11 +206,11 @@ async def test_a_stream_keeps_the_logprobs_of_tokens_without_text():
 
     adapter.http.stream_post = _stream_post
     frames = [
-        json.loads(frame[6:])["choices"][0]
+        frame["choices"][0]
         async for frame in adapter.stream_chat_completion(
             [{"role": "user", "content": "hi"}], stream=True, logprobs=True
         )
-        if frame.startswith("data: {")
+        if isinstance(frame, dict)
     ]
 
     relayed = [t["token"] for c in frames if c.get("logprobs") for t in c["logprobs"]["content"]]
@@ -222,9 +224,9 @@ async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
     second = {**_TOKEN, "token": "!"}
 
     async def _chunks():
-        yield _chunk("Yes", logprobs={"content": [_TOKEN]})
-        yield _chunk("!", logprobs={"content": [second]}, finish_reason="stop")
-        yield "data: [DONE]"
+        yield _chunk_dict("Yes", logprobs={"content": [_TOKEN]})
+        yield _chunk_dict("!", logprobs={"content": [second]}, finish_reason="stop")
+        yield "data: [DONE]\n\n"
 
     body = b"".join(
         [

@@ -57,9 +57,9 @@ class _CountingAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls += 1
-        yield 'data: {"choices": [{"delta": {"content": "ok"}}]}\n\n'
+        yield {"choices": [{"delta": {"content": "ok"}}]}
 
 
 def _concurrency_adapter() -> _CountingAdapter:

@@ -96,7 +96,7 @@ from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
 from serving.storage.bounded_log import served_chat_body
 from serving.storage.utils import json_safe
-from serving.stream import StreamQueue, pump_stream
+from serving.stream import StreamChunk, StreamQueue, format_sse_frame, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db, summarize_validation_error
@@ -230,23 +230,19 @@ async def _close_stream_quietly(stream: Any) -> None:
     await close_body(stream, quiet=True)
 
 
-def _pre_commit_error(chunk: str | None) -> tuple[int, str | None] | None:
-    """Return ``(status, message)`` when ``chunk`` is an SSE error frame.
+def _pre_commit_error(chunk: StreamChunk | None) -> tuple[int, str | None] | None:
+    """Return ``(status, message)`` when ``chunk`` is an error chunk.
 
     Applied only to a stream's first item, and only while ``StreamSession`` has
-    not committed: there an error frame is a failure that happened before a byte
+    not committed: there an error chunk is a failure that happened before a byte
     was sent (see ``StreamSession.stream``). ``code`` is the status the session
     extracted from the upstream exception; anything that is not an HTTP error
     status becomes a 500, the status that frame would otherwise have carried.
     ``message`` is already scrubbed for the user by the session.
     """
-    if not chunk or not chunk.startswith("data: ") or chunk.startswith("data: [DONE]"):
+    if not isinstance(chunk, dict):
         return None
-    try:
-        payload = json.loads(chunk[6:])
-    except json.JSONDecodeError:
-        return None
-    error = payload.get("error") if isinstance(payload, dict) else None
+    error = chunk.get("error")
     if not isinstance(error, dict):
         return None
     code = error.get("code")
@@ -318,20 +314,15 @@ async def _streaming_response_with_keepalive(
                     return
                 raise chunk
 
-            chunk_json = None
-            if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
-                try:
-                    chunk_json = json.loads(chunk[6:])
-                except json.JSONDecodeError:
-                    chunk_json = None
+            chunk_json = chunk if isinstance(chunk, dict) else None
 
             # StreamSession.stream converts adapter exceptions into in-band
-            # error frames, so like the Exception guard above they must be
+            # error chunks, so like the Exception guard above they must be
             # handled BEFORE the idle-keepalive emission below -- a keepalive
             # byte would commit a 200 and downgrade the clean HTTPException
             # (real status code) into a 200-with-error-body.
-            error = chunk_json.get("error") if isinstance(chunk_json, dict) else None
-            frame_error = _pre_commit_error(chunk) if isinstance(error, dict) else None
+            error = chunk_json.get("error") if chunk_json is not None else None
+            frame_error = _pre_commit_error(chunk_json) if isinstance(error, dict) else None
             if frame_error is not None:
                 status_code, message = frame_error
                 logger.error(f"Upstream error in stream: {error}", extra={"request_id": request_id})
@@ -768,8 +759,8 @@ class ChatStream:
         self._tail: Any = None
         self._frames_started = False
 
-    async def prime(self) -> str | None:
-        """Read the first SSE item; refuse with its status if it is an uncommitted failure.
+    async def prime(self) -> StreamChunk | None:
+        """Read the first item; refuse with its status if it is an uncommitted failure.
 
         A 200 is committed with the first byte, and everything the stream could
         say after it arrives in-band: a failure becomes an error frame and a
@@ -782,7 +773,7 @@ class ChatStream:
         real status instead.
         """
         self._sse = self.session.stream(self.adapter_chunks)
-        first_sse: str | None
+        first_sse: StreamChunk | None
         try:
             first_sse = await self._sse.__anext__()
         except StopAsyncIteration:
@@ -818,23 +809,31 @@ class ChatStream:
         self._head, self._tail = first, rest
 
     def frames(self) -> AsyncIterator[Any]:
-        """The first item already read, then the rest of the stream; closed when done."""
-        return self._frames()
+        """The first item already read, then the rest serialized as SSE; closed when done."""
+        return self._frames(serialize=True)
 
-    async def _frames(self) -> AsyncIterator[Any]:
+    def chunks(self) -> AsyncIterator[Any]:
+        """The first structured item already read, then the rest unserialized; closed when done."""
+        return self._frames(serialize=False)
+
+    async def _frames(self, *, serialize: bool = True) -> AsyncIterator[Any]:
         if self._tail is None:
             raise RuntimeError("ChatStream must be primed or adopted before reading frames")
         self._frames_started = True
         try:
             if self._head is not None:
-                yield self._head
-            async for data in self._tail:
-                yield data
+                yield format_sse_frame(self._head) if serialize else self._head
+            if serialize:
+                async for data in self._tail:
+                    yield format_sse_frame(data)
+            else:
+                async for data in self._tail:
+                    yield data
         finally:
             await _close_stream_quietly(self._tail)
 
-    def session_stream(self) -> AsyncIterator[str]:
-        """The session's SSE items from the start, for a forced (buffered) stream."""
+    def session_stream(self) -> AsyncIterator[StreamChunk]:
+        """The session's structured items from the start, for a forced (buffered) stream."""
         return self.session.stream(self.adapter_chunks)
 
     async def close_if_unstarted(self) -> None:

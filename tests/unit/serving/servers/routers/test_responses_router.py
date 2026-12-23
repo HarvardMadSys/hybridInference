@@ -119,20 +119,50 @@ class ToolAdapter(BaseAdapter):
 
     async def stream_chat_completion(self, messages: list[dict[str, Any]], **params):
         mid = self.config.id
-        yield (
-            'data: {"id":"t","object":"chat.completion.chunk","created":1,"model":"'
-            + mid
-            + '","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
-            '"type":"function","function":{"name":"get_weather","arguments":""}}]},'
-            '"finish_reason":null}]}\n\n'
-        )
-        yield (
-            'data: {"id":"t","object":"chat.completion.chunk","created":1,"model":"'
-            + mid
-            + '","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"id":null,"type":null,"function":{"name":null,"arguments":"{}"}}]},'
-            '"finish_reason":"tool_calls"}]}\n\n'
-        )
+        yield {
+            "id": "t",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": mid,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": ""},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "t",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": mid,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": None,
+                                "type": None,
+                                "function": {"name": None, "arguments": "{}"},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
         yield make_final_usage_chunk(model=mid, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -572,20 +602,24 @@ async def test_a_non_dict_chat_result_is_a_502(responses_client, monkeypatch, re
 # --- a stream the client walks away from ----------------------------------------------
 
 
-def _chunk(content: str | None = None, finish: str | None = None) -> bytes:
+def _chunk(content: str | None = None, finish: str | None = None) -> dict[str, Any]:
     delta = {"content": content} if content is not None else {}
-    payload = {
+    return {
         "id": "c",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": TEXT_MODEL,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
-    return f"data: {json.dumps(payload)}\n\n".encode()
 
 
 async def _open_stream(
-    monkeypatch, store, chunks: list[bytes], *, keep: bool = True, hang: bool = True
+    monkeypatch,
+    store,
+    chunks: list[dict[str, Any] | str],
+    *,
+    keep: bool = True,
+    hang: bool = True,
 ):
     """Re-frame a chat stream that yields ``chunks``, then hangs unless ``hang`` is false."""
     import asyncio
@@ -662,7 +696,7 @@ async def test_a_finished_stream_cut_off_while_it_is_stored_stays_completed(
     events = await _open_stream(
         monkeypatch,
         responses_store,
-        [_chunk("Hello"), _chunk(finish="stop"), b"data: [DONE]\n\n"],
+        [_chunk("Hello"), _chunk(finish="stop"), "data: [DONE]\n\n"],
         hang=False,
     )
 
@@ -697,9 +731,9 @@ async def test_a_stream_left_with_store_false_keeps_nothing(monkeypatch, respons
 @pytest.mark.asyncio
 async def test_a_stream_the_upstream_failed_keeps_nothing(monkeypatch, responses_store):
     """An upstream error mid-stream is a failed turn, whether or not the client stays."""
-    error = b'data: {"error": {"code": "overloaded", "message": "try later"}}\n\n'
+    error = {"error": {"code": "overloaded", "message": "try later"}}
     # The keepalive after the error tells the test the error has been read.
-    events = await _open_stream(monkeypatch, responses_store, [_chunk("Hel"), error, b": ping\n\n"])
+    events = await _open_stream(monkeypatch, responses_store, [_chunk("Hel"), error, ": ping\n\n"])
 
     await _read_until(events, "keepalive")
     await events.aclose()
@@ -714,7 +748,7 @@ async def test_a_failed_stream_ends_with_response_failed_and_keeps_nothing(
 ):
     async def upstream():
         yield _chunk("Hel")
-        yield b'data: {"error": {"code": "overloaded", "message": "try later"}}\n\n'
+        yield {"error": {"code": "overloaded", "message": "try later"}}
 
     events = responses._response_events(
         upstream(),

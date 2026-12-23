@@ -127,7 +127,7 @@ class _BilledUpstream(BaseAdapter):
                 "endpoint_id": f"{MODEL}:upstream",
             },
         }
-        yield f"data: {json.dumps(final)}\n\n"
+        yield final
         yield "data: [DONE]\n\n"
 
 

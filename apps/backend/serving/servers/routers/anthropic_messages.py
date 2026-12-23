@@ -894,12 +894,7 @@ class _RoutedMessagesDispatcher:
         async with contextlib.aclosing(upstream) as upstream_iter:
             try:
                 async for openai_chunk in upstream_iter:
-                    data = (
-                        openai_chunk.encode("utf-8")
-                        if isinstance(openai_chunk, str)
-                        else openai_chunk
-                    )
-                    frames = list(translator.feed(data))
+                    frames = list(translator.feed(openai_chunk))
                     if usage_sink is not None:
                         if translator.routing is not None:
                             usage_sink[ROUTING_SINK_KEY] = translator.routing

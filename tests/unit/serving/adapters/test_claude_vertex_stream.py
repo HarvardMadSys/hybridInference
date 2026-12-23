@@ -191,7 +191,8 @@ class TestClaudeAdapterStream:
         async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "test"}]):
             chunks.append(chunk)
 
-        final = json.loads(chunks[-2][6:])
+        final = chunks[-2]
+        assert isinstance(final, dict)
         usage = final["usage"]
         # Cache-inclusive prompt_tokens: 500 + 200 + 50
         assert usage["prompt_tokens"] == 750
@@ -231,7 +232,8 @@ class TestClaudeAdapterVertexMessage:
             chunks.append(chunk)
 
         # Final usage chunk (before [DONE])
-        final = json.loads(chunks[-2][6:])
+        final = chunks[-2]
+        assert isinstance(final, dict)
         usage = final["usage"]
         # Cache-inclusive prompt_tokens: 1000 + 500 + 100
         assert usage["prompt_tokens"] == 1600
@@ -274,9 +276,8 @@ class TestClaudeAdapterVertexMessage:
         # Should have tool calls
         tool_found = False
         for c in chunks:
-            if c.startswith("data: ") and c.strip() != "data: [DONE]":
-                data = json.loads(c[6:])
-                tc = data.get("choices", [{}])[0].get("delta", {}).get("tool_calls")
+            if isinstance(c, dict):
+                tc = c.get("choices", [{}])[0].get("delta", {}).get("tool_calls")
                 if tc:
                     tool_found = True
                     assert tc[0]["function"]["name"] == "search"
@@ -284,7 +285,8 @@ class TestClaudeAdapterVertexMessage:
         assert tool_found
 
         # Final chunk has finish_reason=tool_calls
-        final = json.loads(chunks[-2][6:])
+        final = chunks[-2]
+        assert isinstance(final, dict)
         assert final["choices"][0]["finish_reason"] == "tool_calls"
 
     @pytest.mark.asyncio
@@ -366,12 +368,11 @@ class TestClaudeAdapterEdgeCases:
             chunks.append(chunk)
 
         # Should complete successfully with the text that came after the bad line
-        assert chunks[-1].strip() == "data: [DONE]"
+        assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
         text_content = ""
         for c in chunks:
-            if c.startswith("data: ") and c.strip() != "data: [DONE]":
-                data = json.loads(c[6:])
-                delta = data.get("choices", [{}])[0].get("delta", {})
+            if isinstance(c, dict):
+                delta = c.get("choices", [{}])[0].get("delta", {})
                 text_content += delta.get("content", "")
         assert "Hello" in text_content
 
@@ -430,12 +431,11 @@ class TestClaudeAdapterEdgeCases:
         async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "test"}]):
             chunks.append(chunk)
 
-        assert chunks[-1].strip() == "data: [DONE]"
+        assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
         text_content = ""
         for c in chunks:
-            if c.startswith("data: ") and c.strip() != "data: [DONE]":
-                data = json.loads(c[6:])
-                delta = data.get("choices", [{}])[0].get("delta", {})
+            if isinstance(c, dict):
+                delta = c.get("choices", [{}])[0].get("delta", {})
                 text_content += delta.get("content", "")
         assert "OK" in text_content
 
@@ -463,8 +463,12 @@ async def test_an_error_event_mid_stream_fails_the_vertex_stream():
             chunks.append(chunk)
 
     assert raised.value.status == 529
-    assert "Partial" in "".join(chunks)
-    assert all("[DONE]" not in chunk for chunk in chunks)
+    assert any(
+        isinstance(c, dict)
+        and "Partial" in ((c.get("choices", [{}])[0].get("delta") or {}).get("content") or "")
+        for c in chunks
+    )
+    assert all(not (isinstance(c, str) and "[DONE]" in c) for c in chunks)
 
 
 @pytest.mark.asyncio
@@ -497,8 +501,9 @@ async def test_an_event_stream_answer_is_read_like_json_lines(terminator, caplog
         await adapter.http.close()
         await runner.cleanup()
 
-    assert chunks[-1].strip() == "data: [DONE]"
-    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
+    payloads = [chunk for chunk in chunks[:-1] if isinstance(chunk, dict)]
+    assert len(payloads) == len(chunks) - 1
     text = "".join(p["choices"][0]["delta"].get("content", "") for p in payloads)
     assert text == "Hello world "
     assert payloads[-1]["usage"]["prompt_tokens"] == 7

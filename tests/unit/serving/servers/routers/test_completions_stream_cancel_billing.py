@@ -53,7 +53,7 @@ MESSAGES = [
 TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
 
 
-def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
+def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> dict[str, Any]:
     routing = {
         "provider": provider,
         "base_url": f"https://api.{provider}.example/v1",
@@ -62,27 +62,31 @@ def _routing_chunk(provider: str = "openai", *, fallback: bool = False) -> str:
     }
     if fallback:
         routing["fallback"] = True
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+    return {"choices": [], "_routing": routing}
 
 
-def _delta_chunk(delta: dict[str, Any]) -> str:
-    payload = {
+def _delta_chunk(delta: dict[str, Any]) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "m",
         "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
-def _usage_chunk(usage: dict[str, int]) -> str:
-    payload = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1}
-    payload.update({"model": "m", "choices": [], "usage": usage})
-    return f"data: {json.dumps(payload)}\n\n"
+def _usage_chunk(usage: dict[str, int]) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "choices": [],
+        "usage": usage,
+    }
 
 
-async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
+async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[Any]:
     """Yield *chunks*, reporting the request sent after the router's routing chunk.
 
     As the adapter does through the outbound limiter, which reports each request
@@ -95,7 +99,7 @@ async def _sent_after_routing(chunks: list[Any]) -> AsyncIterator[str]:
             chunk()
             continue
         yield chunk
-        if '"_routing"' in chunk:
+        if isinstance(chunk, dict) and "_routing" in chunk:
             report_sent()
 
 
@@ -157,7 +161,7 @@ class _Harness:
         """Feed *chunks*, then cancel the response task while the stream waits for more."""
         arrived = asyncio.Event()
 
-        async def _upstream() -> AsyncIterator[str]:
+        async def _upstream() -> AsyncIterator[Any]:
             async for chunk in _sent_after_routing(chunks):
                 yield chunk
             arrived.set()
@@ -176,17 +180,20 @@ class _Harness:
         with pytest.raises(asyncio.CancelledError):
             await response_task
 
-    async def run_then_close(self, chunks: list[str], last_text: str) -> None:
+    async def run_then_close(self, chunks: list[Any], last_text: str) -> None:
         """Feed *chunks*, then close the stream once *last_text* reached the client."""
 
-        async def _upstream() -> AsyncIterator[str]:
+        async def _upstream() -> AsyncIterator[Any]:
             async for chunk in _sent_after_routing(chunks):
                 yield chunk
             await asyncio.sleep(30)
 
         gen = self.session.stream(_upstream())
-        while last_text not in await gen.__anext__():
-            pass
+        while True:
+            frame = await gen.__anext__()
+            rendered = json.dumps(frame) if isinstance(frame, dict) else frame
+            if last_text in rendered:
+                break
         await gen.aclose()
 
     async def charged(self) -> list[tuple[str, float, dict[str, Any]]]:
@@ -357,7 +364,7 @@ async def _take_slot():
     return await acquire_upstream_slot(ZAI["provider"], ZAI["api_key"], base_url=ZAI["base_url"])
 
 
-async def _leave_once(harness: _Harness, upstream: AsyncIterator[str], cue: asyncio.Event) -> None:
+async def _leave_once(harness: _Harness, upstream: AsyncIterator[Any], cue: asyncio.Event) -> None:
     """Stream *upstream* until *cue*, then cancel the response task, as a client leaving."""
 
     async def _respond() -> None:
@@ -379,7 +386,7 @@ async def test_a_client_that_leaves_while_the_request_waits_for_a_slot_is_not_bi
     busy = await _take_slot()  # another request holds the provider's one slot
     queued = asyncio.Event()
 
-    async def _router() -> AsyncIterator[str]:
+    async def _router() -> AsyncIterator[Any]:
         yield _routing_chunk()
         queued.set()
         slot = await _take_slot()  # waits behind the other request
@@ -403,7 +410,7 @@ async def test_a_client_that_leaves_after_the_request_was_sent_is_billed(one_slo
     harness = _Harness()
     sent = asyncio.Event()
 
-    async def _router() -> AsyncIterator[str]:
+    async def _router() -> AsyncIterator[Any]:
         yield _routing_chunk()
         slot = await _take_slot()  # free: the request goes at once
         sent.set()

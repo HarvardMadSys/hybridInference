@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from serving.stream import stream_chunk_size
+
 #: Most a router holds of one stream before that stream's first content.
 #:
 #: A router that has not yet decided whether a stream is the one it will serve
@@ -18,51 +20,38 @@ PRE_CONTENT_BUFFER_MAX_BYTES = 1_000_000
 
 
 def chunk_buffer_size(chunk: Any) -> int:
-    """Return how much one held stream chunk counts against the pre-content bound.
-
-    The length of a text or bytes chunk; anything else counts as nothing.
-    """
-    if isinstance(chunk, (bytes, str)):
-        return len(chunk)
-    return 0
+    """Return how much one held stream chunk counts against the pre-content bound."""
+    return stream_chunk_size(chunk)
 
 
 def has_non_empty_content(chunk: Any) -> bool:
-    r"""Return True if the SSE ``chunk`` carries a non-empty delta.
+    """Return True if the stream ``chunk`` carries a non-empty delta.
 
-    The streaming protocol emits lines like ``"data: {json}\n\n"`` and a
-    terminal ``"data: [DONE]\n\n"``. We consider a chunk as having started
-    output when delta.content, delta.reasoning_content, delta.reasoning, or
+    Structured chunks arrive as dicts (and the terminal sentinel as a string).
+    We consider a chunk as having started output
+    when delta.content, delta.reasoning_content, delta.reasoning, or
     delta.thinking is a non-empty string **or** delta.tool_calls is a non-empty
     list.
     """
-    try:
-        if not isinstance(chunk, str | bytes):
-            return True  # Unknown type; assume it carries content
-        s = chunk.decode() if isinstance(chunk, bytes) else chunk
-        if "[DONE]" in s:
-            return False
-        prefix = "data: "
-        if not s.startswith(prefix):
-            return True  # Non-standard; assume content
-        import json as _json
-
-        payload = s[len(prefix) :].strip()
-        obj = _json.loads(payload)
-        choices = obj.get("choices") or []
-        if not choices:
-            return False
-        delta = choices[0].get("delta") or {}
-        content = delta.get("content")
-        if isinstance(content, str) and len(content) > 0:
+    if isinstance(chunk, dict):
+        try:
+            choices = chunk.get("choices") or []
+            if not choices:
+                return False
+            delta = choices[0].get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                return True
+            reasoning = (
+                delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+            )
+            if isinstance(reasoning, str) and reasoning:
+                return True
+            tool_calls = delta.get("tool_calls")
+            return isinstance(tool_calls, list) and len(tool_calls) > 0
+        except Exception:
+            # Be conservative and treat as content to avoid missing TTFT altogether
             return True
-        reasoning = (
-            delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
-        )
-        if isinstance(reasoning, str) and len(reasoning) > 0:
-            return True
-        tool_calls = delta.get("tool_calls")
-        return isinstance(tool_calls, list) and len(tool_calls) > 0
-    except Exception:
-        # Be conservative and treat as content to avoid missing TTFT altogether
-        return True
+    if isinstance(chunk, str) and "[DONE]" in chunk:
+        return False
+    return not (isinstance(chunk, bytes) and b"[DONE]" in chunk)

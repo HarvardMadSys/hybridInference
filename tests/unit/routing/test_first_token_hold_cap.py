@@ -12,7 +12,6 @@ which commits the stream to that attempt, and the wait ends.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -37,16 +36,21 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 _CAP = 4096
 
 
-def _chunk(delta: dict[str, Any], **extra: Any) -> str:
-    payload = {"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta}]}
+def _chunk(delta: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta}],
+    }
     payload.update(extra)
-    return f"data: {json.dumps(payload)}\n\n"
+    return payload
 
 
 class _ChattyEngine(BaseAdapter):
     """Streams ``prelude`` frames with no content, then content once ``gate`` is set."""
 
-    def __init__(self, provider: str, *, prelude: list[str], route_id: str | None = None):
+    def __init__(
+        self, provider: str, *, prelude: list[dict[str, Any]], route_id: str | None = None
+    ):
         super().__init__(
             ModelConfig(
                 id=MODEL,
@@ -67,7 +71,7 @@ class _ChattyEngine(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls += 1
         async with upstream_slot(self.config.provider, "k", base_url=self.config.base_url):
             for frame in self.prelude:
@@ -106,17 +110,18 @@ def _router(engine: BaseAdapter, reserved: BaseAdapter, *, wait_seconds: float) 
     return router
 
 
-def _padded_prelude(frames: int) -> list[str]:
+def _padded_prelude(frames: int) -> list[dict[str, Any]]:
     # Role deltas carrying ~1 KiB each and no content: what a chatty engine
     # might send before it starts answering.
     return [_chunk({"role": "assistant"}, padding="x" * 1024) for _ in range(frames)]
 
 
-def _text(chunks: list[str]) -> str:
+def _text(chunks: list[Any]) -> str:
     out = ""
     for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
             out += (choice.get("delta") or {}).get("content") or ""
     return out
 
@@ -133,7 +138,7 @@ async def test_holding_stops_at_the_cap_and_commits_the_stream(caplog):
     reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
     reserved.gate.set()
     router = _router(engine, reserved, wait_seconds=0.05)
-    received: list[str] = []
+    received: list[Any] = []
 
     async def consume() -> None:
         async for chunk in router.stream_chat_completion(MODEL, MESSAGES):
@@ -144,7 +149,7 @@ async def test_holding_stops_at_the_cap_and_commits_the_stream(caplog):
         await asyncio.wait_for(engine.sent_prelude.wait(), timeout=5)
         await asyncio.sleep(0)
         # Released before any content: the routing frame, then what was held.
-        held_out = [chunk for chunk in received if '"padding"' in chunk]
+        held_out = [chunk for chunk in received if isinstance(chunk, dict) and "padding" in chunk]
         assert len(held_out) >= _CAP // 1024
         # Well past the 50 ms wait: had it still been running, the request would
         # have gone to the offload route by now.
@@ -161,3 +166,107 @@ async def test_holding_stops_at_the_cap_and_commits_the_stream(caplog):
     assert record.held_bytes >= _CAP
     # The first token, when it came, was still recorded: the lease is back.
     assert router.prefill_load.backlog("m:engine-api") == 0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("char", "chars_per_frame"),
+    [
+        # 200 CJK chars/frame -> >1,200 serialized bytes/frame (~200 chars * 6),
+        # whereas 4 frames have only 800 code points (far below _CAP=4096).
+        ("中", 200),
+        # 100 Emoji/frame -> >1,200 serialized bytes/frame (~100 chars * 12),
+        # whereas 4 frames have only 400 code points (10x below _CAP=4096).
+        ("🚀", 100),
+    ],
+)
+async def test_holding_cap_accounts_for_cjk_and_emoji_wire_bytes(
+    caplog, char: str, chars_per_frame: int
+):
+    prelude = [_chunk({"role": "assistant"}, padding=char * chars_per_frame) for _ in range(5)]
+    engine = _ChattyEngine("engine", prelude=prelude)
+    reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
+    reserved.gate.set()
+    router = _router(engine, reserved, wait_seconds=0.05)
+    received: list[Any] = []
+
+    async def consume() -> None:
+        async for chunk in router.stream_chat_completion(MODEL, MESSAGES):
+            received.append(chunk)
+
+    with caplog.at_level(logging.WARNING, logger="routing.routers"):
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(engine.sent_prelude.wait(), timeout=5)
+        await asyncio.sleep(0.1)
+        engine.gate.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert _text(received) == "engine"
+    assert reserved.calls == 0
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", None) == "first_token_hold_cap_reached"
+    ]
+    assert record.held_bytes >= _CAP
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_1mb_cap_cjk_below_cap_still_offloads(monkeypatch, caplog):
+    """100 role-only chunks padded with 1200 CJK chars serialize to 731,700 B (< 1 MB) and offload."""
+    monkeypatch.setattr(
+        routers_module, "PRE_CONTENT_BUFFER_MAX_BYTES", streaming.PRE_CONTENT_BUFFER_MAX_BYTES
+    )
+    prelude = [_chunk({"role": "assistant"}, padding="中" * 1200) for _ in range(100)]
+    expected_bytes = sum(streaming.chunk_buffer_size(c) for c in prelude)
+    assert expected_bytes == 731_700 < streaming.PRE_CONTENT_BUFFER_MAX_BYTES
+
+    engine = _ChattyEngine("engine", prelude=prelude)
+    reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
+    reserved.gate.set()
+    router = _router(engine, reserved, wait_seconds=0.05)
+
+    with caplog.at_level(logging.WARNING, logger="routing.routers"):
+        received = [chunk async for chunk in router.stream_chat_completion(MODEL, MESSAGES)]
+
+    assert _text(received) == "reserved"
+    assert reserved.calls == 1
+    assert not [
+        r for r in caplog.records if getattr(r, "event", None) == "first_token_hold_cap_reached"
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_1mb_cap_ascii_quotes_above_cap_commits_locally(monkeypatch, caplog):
+    """100 role-only chunks padded with 6000 ASCII quotes serialize to 1,211,700 B (>= 1 MB) and commit."""
+    monkeypatch.setattr(
+        routers_module, "PRE_CONTENT_BUFFER_MAX_BYTES", streaming.PRE_CONTENT_BUFFER_MAX_BYTES
+    )
+    prelude = [_chunk({"role": "assistant"}, padding='"' * 6000) for _ in range(100)]
+    expected_bytes = sum(streaming.chunk_buffer_size(c) for c in prelude)
+    assert expected_bytes == 1_211_700 >= streaming.PRE_CONTENT_BUFFER_MAX_BYTES
+
+    engine = _ChattyEngine("engine", prelude=prelude)
+    reserved = _ChattyEngine("reserved", prelude=[], route_id="offload")
+    reserved.gate.set()
+    router = _router(engine, reserved, wait_seconds=0.05)
+    received: list[Any] = []
+
+    async def consume() -> None:
+        async for chunk in router.stream_chat_completion(MODEL, MESSAGES):
+            received.append(chunk)
+
+    with caplog.at_level(logging.WARNING, logger="routing.routers"):
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(engine.sent_prelude.wait(), timeout=5)
+        await asyncio.sleep(0.1)
+        engine.gate.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert _text(received) == "engine"
+    assert reserved.calls == 0
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", None) == "first_token_hold_cap_reached"
+    ]
+    assert record.held_bytes >= streaming.PRE_CONTENT_BUFFER_MAX_BYTES
