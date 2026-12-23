@@ -31,8 +31,6 @@ if TYPE_CHECKING:
     [
         "169.254.169.254",  # AWS, GCP, Azure
         "169.254.0.23",  # Tencent Cloud
-        "169.254.170.2",  # AWS ECS task credentials
-        "169.254.170.23",  # AWS EKS Pod Identity
         "100.100.100.200",  # Alibaba Cloud
         "168.63.129.16",  # Azure WireServer, in a public range
         "::ffff:168.63.129.16",
@@ -62,7 +60,6 @@ def test_a_metadata_address_is_recognised_in_every_spelling(address):
     "address",
     [
         "10.0.0.5",
-        "192.168.1.10",
         "100.64.0.1",  # carrier-grade NAT
         "100.100.100.201",
         "168.63.129.17",

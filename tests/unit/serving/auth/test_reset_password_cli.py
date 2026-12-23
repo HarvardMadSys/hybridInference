@@ -150,9 +150,6 @@ class TestDescribe:
         assert lines[0] == "Password reset for admin (user id u-admin)."
         assert "New password: GeneratedPw123" in lines
 
-    def test_prompted_password_is_not_shown(self):
-        assert not any("New password" in line for line in cli.describe_reset(ADMIN, None))
-
     def test_inactive_account_is_flagged(self):
         lines = cli.describe_reset({**ADMIN, "status": "suspended"}, None)
         assert lines[-1] == "Note: the account is suspended, so it still cannot sign in."

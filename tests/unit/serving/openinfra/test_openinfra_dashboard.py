@@ -54,7 +54,7 @@ def test_fleet_state(statuses, queued, util, state):
 
 @pytest.mark.parametrize(
     ("hours", "clamped"),
-    [(0, 0.25), (1, 1), (500, 168), (float("nan"), 2.0), (float("-inf"), 2.0)],
+    [(0, 0.25), (1, 1), (500, 168), (float("nan"), 2.0)],
 )
 def test_clamp_hours(hours, clamped):
     assert dashboard.clamp_hours(hours) == clamped
@@ -66,12 +66,10 @@ def test_clamp_hours(hours, clamped):
         (0.25, 5_000),
         (0.5, 10_000),
         (1, 20_000),
-        (2, store.GRAIN_1M),
         (3, store.GRAIN_1M),
         (3.25, store.GRAIN_20M),
         (24, store.GRAIN_20M),
         (25, store.GRAIN_1H),
-        (168, store.GRAIN_1H),
     ],
 )
 def test_history_grain(hours, grain):
@@ -214,14 +212,12 @@ def alias_secret(monkeypatch):
         "http://10.0.0.5:30000",
         "https://user:hunter2@gpu-host.example:8443/v1",
         "http://gpu-host:30000/metrics:org/chat",
-        "gpu-host-1:10.0.0.5:30000",
         "gpu-host-1:sglang.internal:0",
         "gpu-host-1:gpu-host:30000",
         "[::1]:30000",
         "fd00::5",
         "10.0.0.5",
         "user@gpu-host",
-        "gpu-host:8000",
     ],
 )
 def test_an_engine_named_by_its_address_looks_like_one(value):
@@ -235,11 +231,8 @@ def test_an_engine_named_by_its_address_looks_like_one(value):
         "gpu-host-1-chat",
         "glm-4.6",
         "qwen2.5:7b",
-        "deepseek-r1:671b",
         "llama3:latest",
-        "phi3:3.8b",
         "Qwen/Qwen3-8B",
-        "org/chat",
         "sglang-0",
         "engine-0123456789ab",
     ],

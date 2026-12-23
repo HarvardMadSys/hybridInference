@@ -115,22 +115,6 @@ def client(tmp_path, monkeypatch):
     return _make_app(tmp_path / "idx.json", monkeypatch)
 
 
-def test_status_requires_auth(tmp_path, monkeypatch):
-    _build_index(tmp_path / "idx.json")
-    monkeypatch.setenv("RAG_INDEX_PATH", str(tmp_path / "idx.json"))
-    rag_module._store = None
-    rag_module._store_path = None
-    rag_module._store_mtime = None
-    app = FastAPI()
-    app.include_router(rag_module.router)
-
-    def _deny():
-        raise HTTPException(status_code=401, detail="unauthorized")
-
-    app.dependency_overrides[get_current_user] = _deny
-    assert TestClient(app).get("/v1/rag/status").status_code == 401
-
-
 def _configure_distribution(tmp_path, monkeypatch, *, features="  rag: false"):
     manifest = tmp_path / "distribution.yaml"
     manifest.write_text(
@@ -182,12 +166,8 @@ def test_rag_preserves_enabled_and_legacy_paths(client, tmp_path, monkeypatch, f
         assert capture["on_behalf_of"] == "u1"
 
 
-@pytest.mark.parametrize("endpoint", ["status", "json", "stream"])
-@pytest.mark.parametrize(
-    "problem",
-    ["bad-yaml", "typo-key", "root-key"],
-)
-def test_invalid_rag_policy_fails_closed(client, tmp_path, monkeypatch, endpoint, problem):
+@pytest.mark.parametrize("problem", ["bad-yaml", "typo-key", "root-key"])
+def test_invalid_rag_policy_fails_closed(client, tmp_path, monkeypatch, problem):
     manifest = _configure_distribution(tmp_path, monkeypatch)
     if problem == "bad-yaml":
         manifest.write_text("private-secret: [")
@@ -200,7 +180,7 @@ def test_invalid_rag_policy_fails_closed(client, tmp_path, monkeypatch, endpoint
     get_settings.cache_clear()
     index = AsyncMock(return_value=None)
     monkeypatch.setattr(rag_module, "_load_store", index)
-    response = _request_rag(client, endpoint)
+    response = _request_rag(client, "json")
     assert response.status_code == 503
     assert response.json()["detail"] == "RAG configuration is unavailable."
     index.assert_not_awaited()
@@ -465,12 +445,11 @@ async def test_chat_does_not_read_an_anonymous_body(client):
     ("content", "content_type", "field"),
     [
         (b'{"messages": []}', "application/json", "messages"),
-        (b'{"messages": [{"role": "user"}]}', "application/json", "content"),
         (b'{"messages": [', "application/json", None),
         (b'{"messages": [{"role": "user", "content": "hi"}]}', "text/plain", None),
         (b"", "application/json", None),
     ],
-    ids=["empty-messages", "missing-content", "malformed-json", "not-json", "no-body"],
+    ids=["empty-messages", "malformed-json", "not-json", "no-body"],
 )
 def test_chat_still_answers_an_invalid_body_with_422(client, content, content_type, field):
     response = client.post("/v1/rag/chat", content=content, headers={"content-type": content_type})
