@@ -23,7 +23,6 @@ import {
   type RequestWindow,
   clearErrorRequests,
   exportRequests,
-  getRecentRequestContent,
   getRequestMetrics,
   listRecentRequests,
 } from '@/lib/api/admin';
@@ -38,8 +37,8 @@ import { RequestVolumeCard } from '@/components/features/console-shared/RequestV
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useConfirmAction } from './confirm/useConfirmAction';
 import { AdminNotice } from './AdminPrimitives';
-import { FoldedText } from './requestContent';
 import { NOTICE_ACTION } from './adminStyles';
+import { RequestContent, useRequestContent } from './requestContent';
 import {
   BATCHES_PATH,
   BATCH_MODELS_PATH,
@@ -705,19 +704,7 @@ export function RequestsTab({
   const [reqWindow, setReqWindow] = useState<(RequestWindow & { batchCount?: number }) | null>(() =>
     windowFrom(initialWindowStart, initialWindowEnd),
   );
-  const [reqExpandedId, setReqExpandedId] = useState<string | null>(null);
-  const [reqContentCache, setReqContentCache] = useState<
-    Map<
-      string,
-      {
-        prompt: string | null;
-        response: string | null;
-        reasoning_content: string | null;
-        loading: boolean;
-        error?: string;
-      }
-    >
-  >(() => new Map());
+  const { expandedId, toggle: toggleRow, contentOf } = useRequestContent();
   const [reqJumpPage, setReqJumpPage] = useState('');
   const [reqMetrics, setReqMetrics] = useState<AdminRequestMetricsWindow[]>([]);
   const [reqMetricsLoading, setReqMetricsLoading] = useState(false);
@@ -942,57 +929,6 @@ export function RequestsTab({
     flushFilterSearch();
     if (!isBatch) setPerfRefreshKey((key) => key + 1);
   };
-
-  const handleToggleRequestRow = useCallback(
-    (requestId: string) => {
-      // Compute the next expanded id and decide whether to fetch *outside*
-      // the state updater so React strict-mode's double-invoke of updaters
-      // can't kick off duplicate fetches or race the cache.
-      const next = reqExpandedId === requestId ? null : requestId;
-      setReqExpandedId(next);
-      if (next === null) return;
-      // Opening the row again retries a load that failed, and only that.
-      const cached = reqContentCache.get(next);
-      if (cached && !cached.error) return;
-      setReqContentCache((prev) => {
-        const updated = new Map(prev);
-        updated.set(next, {
-          prompt: null,
-          response: null,
-          reasoning_content: null,
-          loading: true,
-        });
-        return updated;
-      });
-      getRecentRequestContent(next)
-        .then((content) => {
-          setReqContentCache((prev) => {
-            const updated = new Map(prev);
-            updated.set(next, {
-              prompt: content.prompt,
-              response: content.response,
-              reasoning_content: content.reasoning_content,
-              loading: false,
-            });
-            return updated;
-          });
-        })
-        .catch((e) => {
-          setReqContentCache((prev) => {
-            const updated = new Map(prev);
-            updated.set(next, {
-              prompt: null,
-              response: null,
-              reasoning_content: null,
-              loading: false,
-              error: getErrorMessage(e),
-            });
-            return updated;
-          });
-        });
-    },
-    [reqExpandedId, reqContentCache],
-  );
 
   const refreshButton = (
     <div className="flex items-center gap-2">
@@ -1531,7 +1467,7 @@ export function RequestsTab({
                     req.terminal_state === CLIENT_DISCONNECT_TERMINAL_STATE;
                   // Not a failure either: the model was waiting for capacity.
                   const isModelQueued = isModelQueuedRequest(req);
-                  const isExpanded = reqExpandedId === req.request_id;
+                  const isExpanded = expandedId === req.request_id;
                   const cachedTokens = req.cache_read_tokens ?? null;
                   const routewiseDecision = formatRouteWiseDecision(req);
                   const batchId = req.batch_job_id;
@@ -1561,7 +1497,7 @@ export function RequestsTab({
                     <Fragment key={req.request_id}>
                       <tr
                         className="border-b border-gray-100 hover:bg-gray-50/60 cursor-pointer transition-colors"
-                        onClick={() => handleToggleRequestRow(req.request_id)}
+                        onClick={() => toggleRow(req.request_id)}
                       >
                         {isBatch && (
                           <td className="whitespace-nowrap py-2.5 pl-4 pr-3 text-[12px] text-gray-500">
@@ -1967,35 +1903,7 @@ export function RequestsTab({
                                   </span>
                                 </div>
                               )}
-                              {(() => {
-                                const content = reqContentCache.get(req.request_id);
-                                if (!content || content.loading) {
-                                  return (
-                                    <div className="col-span-full text-gray-500">
-                                      Loading prompt and response…
-                                    </div>
-                                  );
-                                }
-                                if (content.error) {
-                                  return (
-                                    <div className="col-span-full text-red-600">
-                                      Failed to load content: {content.error}
-                                    </div>
-                                  );
-                                }
-                                return (
-                                  <>
-                                    {content.reasoning_content && (
-                                      <FoldedText
-                                        label="Reasoning"
-                                        value={content.reasoning_content}
-                                      />
-                                    )}
-                                    <FoldedText label="Prompt" value={content.prompt} />
-                                    <FoldedText label="Response" value={content.response} />
-                                  </>
-                                );
-                              })()}
+                              <RequestContent content={contentOf(req.request_id)} />
                               {req.error && (
                                 <div className="col-span-full mt-1">
                                   {isModelQueued ? (
