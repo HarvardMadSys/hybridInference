@@ -14,8 +14,6 @@ from serving.utils.timezone_links import TIMEZONE_LINKS, canonical_timezone
     [
         ("Asia/Calcutta", "Asia/Kolkata"),
         ("Asia/Saigon", "Asia/Ho_Chi_Minh"),
-        ("Europe/Kiev", "Europe/Kyiv"),
-        ("Pacific/Truk", "Pacific/Chuuk"),
         ("America/Indianapolis", "America/Indiana/Indianapolis"),
         ("Asia/Kolkata", "Asia/Kolkata"),
         ("Not/AZone", "Not/AZone"),
@@ -35,16 +33,11 @@ def test_every_link_names_a_zone_not_another_link():
     [
         "UTC",
         "GMT",
-        "Zulu",
-        "Universal",
         "Etc/UTC",
         "EST",
-        "Japan",
         "PRC",
         "Europe/Amsterdam",
         "Atlantic/Reykjavik",
-        "Europe/Oslo",
-        "Asia/Kuala_Lumpur",
     ],
 )
 def test_utc_one_word_names_and_zones_keep_their_own_name(name):

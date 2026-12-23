@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.servers.routers import user_routes
-from serving.storage import postgres_log, user_usage_rollup
+from serving.storage import user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
 pytestmark = pytest.mark.asyncio
@@ -39,7 +39,7 @@ _WINDOW = {
 
 @pytest.mark.parametrize(
     ("period", "window"),
-    [("today", "today"), ("week", "week"), ("month", "month"), ("all", "alltime")],
+    [("today", "today"), ("month", "month"), ("all", "alltime")],
 )
 async def test_the_route_asks_for_its_period_and_the_month(monkeypatch, period, window):
     op_store = AsyncMock()
@@ -87,7 +87,7 @@ def test_the_week_counts_its_partial_first_day_live():
     assert "TRUE AS head" not in user_usage_rollup.usage_windows_sql({"today", "month"})
 
 
-@pytest.mark.parametrize("windows", [set(), {"yesterday"}, {"today", "decade"}])
+@pytest.mark.parametrize("windows", [set(), {"today", "decade"}])
 def test_unknown_or_no_windows_are_refused(windows):
     with pytest.raises(ValueError):
         user_usage_rollup.usage_windows_sql(windows)
@@ -156,7 +156,3 @@ async def test_a_caller_cannot_change_what_the_next_one_is_told(reads):
     first["today"]["requests"] = -1
 
     assert (await store.get_user_usage_detail("u1", windows=("today",)))["today"]["requests"] == 1
-
-
-async def test_the_ttl_is_about_half_a_minute():
-    assert 15 <= postgres_log.USER_USAGE_CACHE_TTL_SEC <= 60

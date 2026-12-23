@@ -52,23 +52,18 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin import provider_routes
-from serving.servers.routers.admin._common import raw_route_entries as _raw_route_entries
+from serving.servers.routers.admin._common import (
+    is_canonical_model,
+    raw_route_entries as _raw_route_entries,
+)
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 
 router = APIRouter(prefix="/admin")
 
 
-def _is_canonical_model(model_id: str, route: Any) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
-
-
 def _canonical_route(services: Any, model_id: str) -> Any | None:
     route = services.router.routes.get(model_id)
-    if route is None or not _is_canonical_model(model_id, route):
+    if route is None or not is_canonical_model(model_id, route):
         return None
     return route
 

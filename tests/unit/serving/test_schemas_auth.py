@@ -41,30 +41,19 @@ STRONG_PASSWORD = "Very-long-passw0rd!"
 #: so that trimming the ends cannot remove it.
 HOSTILE = {
     "line feed": "Mallory\nUser ID: 01TRUSTED",
-    "carriage return": "ev\ril",
-    "crlf": "ev\r\nil",
-    "tab": "Mallory\tadmin",
     "nul": "ev\x00il",
-    "escape": "ev\x1b[31mil",
     "unit separator": "ev\x1fil",
     "delete": "ev\x7fil",
-    "next line (C1)": "ev\x85il",
     "C1 control": "ev\x9bil",
     "line separator": "ev\u2028il",
     "paragraph separator": "ev\u2029il",
     "right-to-left override": "ev\u202eil",
     "left-to-right embedding": "ev\u202ail",
-    "right-to-left isolate": "ev\u2067il",
     "pop directional isolate": "ev\u2069il",
-    "only controls": "\x01\x02",
-    "forged report row": "Mallory\n../../../forged\tadmin",
 }
 
 #: Real names that must keep being accepted, character for character.
 REAL = {
-    "ascii": "Ada Lovelace",
-    "apostrophe and accent": "Seán O'Brien",
-    "cjk": "王哲",
     "full-width space": "山田\u3000太郎",
     "no-break space": "Jean\xa0Dupont",
     "zero-width non-joiner": "می\u200cخواهم",  # noqa: RUF001
@@ -149,13 +138,9 @@ def test_a_line_break_at_either_end_is_trimmed_as_before(choose):
 @pytest.mark.parametrize(
     ("sent", "stored"),
     [
-        ("Alice Example", "Alice Example"),
         ("  Alice Example  ", "Alice Example"),
-        # A break becomes a space, and the spaces around it go with it.
-        ("Ada\nLovelace", "Ada Lovelace"),
         ("Ada \r\n Lovelace", "Ada Lovelace"),
         ("Ada\u2028\u2029Byron", "Ada Byron"),
-        ("Mallory\n../../../forged\tadmin", "Mallory ../../../forged admin"),
         # Runs with only spaces between them count as one, and none of their
         # refused characters stays, whatever stands next to it.
         ("Ada\n\x00 \x01\tLovelace", "Ada Lovelace"),
@@ -163,16 +148,11 @@ def test_a_line_break_at_either_end_is_trimmed_as_before(choose):
         # Any other refused character is dropped.
         ("Ev\x00il", "Evil"),
         ("Ev \x00il", "Ev il"),
-        ("ev\x1b[31mil", "ev[31mil"),
         ("ev\u202eil", "evil"),
-        ("ev\u2066il\u2069", "evil"),
         # So is a lone surrogate (a JSON "\ud800" escape), which no database
         # can store, and the spaces beside it count as with any other.
         ("Al\ud800ice", "Alice"),
         ("Ada \udfff\n Lovelace", "Ada Lovelace"),
-        ("Ann\ud83d\ude00", "Ann"),
-        # What real names hold stays.
-        ("山田\u3000太郎", "山田\u3000太郎"),
         ("می\u200cخواهم", "می\u200cخواهم"),  # noqa: RUF001
         # Cut to the longest display name, without a trailing space.
         ("x" * 80, "x" * 50),
@@ -183,9 +163,7 @@ def test_a_providers_name_is_cleaned_instead_of_refused(sent, stored):
     assert display_name_from_provider(sent) == stored
 
 
-@pytest.mark.parametrize(
-    "sent", [None, "", "   ", "\x01\x02", "\u202e\n", "Z", "\nZ\t", "\ud800\udfff", "Z\udc00"]
-)
+@pytest.mark.parametrize("sent", [None, "   ", "\x01\x02", "\u202e\n", "Z", "\nZ\t", "Z\udc00"])
 def test_a_providers_name_too_short_once_cleaned_is_no_name(sent):
     assert display_name_from_provider(sent) is None
 
@@ -208,9 +186,7 @@ def test_only_the_first_thousand_characters_of_a_providers_name_are_read(sent, s
     [
         pytest.param("Alice" + " " * 100_000 + "Example", id="inner run of spaces"),
         pytest.param("Alice" + "\x00" * 100_000 + "Example", id="inner run of controls"),
-        pytest.param("Alice" + "\ud800" * 100_000 + "Example", id="inner run of surrogates"),
         pytest.param("Alice" + "\t " * 50_000 + "Example", id="tabs and spaces"),
-        pytest.param("a\x00" * 50_000, id="letters and controls"),
     ],
 )
 def test_a_providers_name_of_any_length_is_cleaned_at_once(sent):

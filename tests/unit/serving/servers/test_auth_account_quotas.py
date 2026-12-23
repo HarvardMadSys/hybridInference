@@ -21,7 +21,8 @@ import pytest
 
 from serving import accounting
 from serving.accounting import AccountingPolicy
-from serving.servers.auth import _account_quotas, _daily_quota_usd
+from serving.quota import resolve_quota
+from serving.servers.auth import _account_quotas
 from serving.servers.routers import user_routes
 from serving.user_tags import TAG_QUOTA_DAILY_KEY, TAG_QUOTA_MONTHLY_KEY
 
@@ -102,7 +103,7 @@ async def test_a_null_daily_quota_its_keys_carry_stays_the_keys_default(role_def
     daily, monthly, daily_amount, *_ = await _account_quotas(_store(record), USER)
 
     assert (daily, daily_amount) == (None, None)
-    assert _daily_quota_usd({"quota_daily_cost_usd": daily}) == 1000.0
+    assert resolve_quota(daily) == 1000.0
     assert monthly == Decimal("5.0000")
     assert role_default == []
 

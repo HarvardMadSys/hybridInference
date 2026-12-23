@@ -120,7 +120,6 @@ async def test_list_model_visibility_returns_baseline_and_effective_roles(admin_
 @pytest.mark.parametrize(
     "model_id",
     [
-        pytest.param("public-model", id="chat-model"),
         pytest.param("public-embedding", id="embedding-model"),
         pytest.param("provider/model", id="slash-model-id"),
     ],

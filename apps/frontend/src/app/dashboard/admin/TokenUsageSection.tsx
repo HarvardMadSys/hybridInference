@@ -2,15 +2,13 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import {
-  AdminMetricDistribution,
-  AdminPerformanceMetricsWindow,
   ProviderTokenUsageResponse,
   ProviderTokenUsageRow,
   TokenUsageRange,
   getProviderTokenUsage,
   getPerformanceMetrics,
 } from '@/lib/api/admin';
-import { formatWindowMinutes } from '@/components/features/admin/PerformanceTab';
+import { PerformanceMetricsCards } from '@/components/features/admin/PerformanceMetricsCards';
 import { ComputedAt } from '@/components/features/admin/ComputedAt';
 import { ModelTokenTable } from '@/components/features/console-shared/ModelTokenTable';
 import { useRefreshedAdminView } from '@/components/features/admin/useRefreshedAdminView';
@@ -39,8 +37,10 @@ function fmtUtcRange(fromIso: string, toIso: string): string {
   return `${fmt(from)}–${fmt(to)} UTC`;
 }
 
+// For ordering only, and approximate: cached tokens are part of the input, but
+// providers differ on whether the output includes the reasoning tokens.
 function rowTotal(r: ProviderTokenUsageRow): number {
-  return r.input_tokens + r.output_tokens + r.cached_tokens + r.reasoning_tokens;
+  return r.input_tokens + Math.max(r.output_tokens, r.reasoning_tokens);
 }
 
 function groupByProvider(
@@ -56,7 +56,7 @@ function groupByProvider(
     [];
   for (const [provider, providerRows] of buckets) {
     const total = providerRows.reduce((acc, r) => acc + rowTotal(r), 0);
-    // A relabelled route (models.yaml `provider_display_name:`) shows its name
+    // A relabelled route (the catalog's `provider_display_name`) shows its name
     // with the raw label kept alongside, since that label is what api_logs and
     // the other provider tabs are keyed on.
     const displayName = providerRows.find((r) => r.provider_display_name)?.provider_display_name;
@@ -191,83 +191,17 @@ function ProviderTable({ provider, rows }: { provider: string; rows: ProviderTok
   );
 }
 
-const FORMAT_FUNCTIONS: Record<string, (v: number) => string> = {
-  tokens: (v: number) =>
-    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : Math.round(v).toLocaleString(),
-  ms: (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}s` : `${v}ms`),
-  tps: (v: number) =>
-    v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k tok/s` : `${v.toFixed(1)} tok/s`,
-};
-
-function formatValue(v: number | null | undefined, kind: string): string {
-  if (v == null) return '—';
-  const fn = FORMAT_FUNCTIONS[kind] ?? FORMAT_FUNCTIONS.ms;
-  return fn(v);
-}
-
-function PerformanceMetricsCard({ metric }: { metric: AdminPerformanceMetricsWindow }) {
-  const rows: Array<{ title: string; dist: AdminMetricDistribution; kind: string }> = [
-    { title: 'Input tokens', dist: metric.prompt_tokens, kind: 'tokens' },
-    { title: 'Output tokens', dist: metric.completion_tokens, kind: 'tokens' },
-    { title: 'TTFT', dist: metric.ttft_ms, kind: 'ms' },
-    { title: 'Throughput', dist: metric.throughput_tps, kind: 'tps' },
-  ];
-  return (
-    <div className="rounded-xl border border-gray-200 bg-white px-3 py-2.5 shadow-sm">
-      <div className="flex items-center justify-between">
-        <div className="text-[12px] font-semibold text-gray-900">{metric.label}</div>
-        <div className="text-[10px] text-gray-500">
-          {formatWindowMinutes(metric.window_minutes)} window
-        </div>
-      </div>
-      <table className="mt-2 w-full">
-        <thead>
-          <tr className="text-[10px] uppercase tracking-wider text-gray-500 font-medium">
-            <th className="py-1 text-left">Metric</th>
-            <th className="py-1 text-right">n</th>
-            <th className="py-1 text-right">p50</th>
-            <th className="py-1 text-right">p95</th>
-            <th className="py-1 text-right">p99</th>
-          </tr>
-        </thead>
-        <tbody className="[&>tr+tr>td]:border-t [&>tr+tr>td]:border-gray-100">
-          {rows.map((row) => (
-            <tr key={row.title}>
-              <td className="py-1.5 text-[11px] text-gray-600">{row.title}</td>
-              <td className="py-1.5 text-right text-[11px] tabular-nums text-gray-900 font-medium">
-                {row.dist.count.toLocaleString()}
-              </td>
-              <td className="py-1.5 text-right text-[11px] tabular-nums text-gray-900 font-medium">
-                {formatValue(row.dist.p50, row.kind)}
-              </td>
-              <td className="py-1.5 text-right text-[11px] tabular-nums text-gray-900 font-medium">
-                {formatValue(row.dist.p95, row.kind)}
-              </td>
-              <td className="py-1.5 text-right text-[11px] tabular-nums text-gray-900 font-medium">
-                {formatValue(row.dist.p99, row.kind)}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number }) {
+export function PerformanceMetricsSection() {
   const {
     data,
     busy: perfMetricsLoading,
+    error,
     load: loadPerformanceMetrics,
   } = useRefreshedAdminView(getPerformanceMetrics);
-  const perfMetrics = data?.windows ?? [];
 
-  // The server keeps these for a few minutes; an explicit refresh of the page
-  // (refreshKey > 0) asks it to recompute, and the section shows the new ones
-  // once computed.
   useEffect(() => {
-    void loadPerformanceMetrics((refreshKey ?? 0) > 0);
-  }, [loadPerformanceMetrics, refreshKey]);
+    void loadPerformanceMetrics();
+  }, [loadPerformanceMetrics]);
 
   return (
     <div>
@@ -285,17 +219,11 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
           )}
         </div>
       </div>
-      {perfMetrics.length > 0 ? (
-        <div className="grid gap-3 md:grid-cols-2">
-          {perfMetrics.map((metric) => (
-            <PerformanceMetricsCard key={metric.key} metric={metric} />
-          ))}
-        </div>
-      ) : !perfMetricsLoading ? (
-        <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
-          <p className="text-[13px] text-gray-500">No performance metrics available.</p>
-        </div>
-      ) : null}
+      <PerformanceMetricsCards
+        windows={data?.windows ?? []}
+        busy={perfMetricsLoading}
+        error={error}
+      />
     </div>
   );
 }

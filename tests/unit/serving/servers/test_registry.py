@@ -624,3 +624,60 @@ def test_a_scheduled_price_makes_the_model_paid(tmp_path):
     register_models_file(exe, Path(p))
 
     assert exe.routes["scheduled"].required_role == "pro"
+
+
+def _chat_model(model_id: str, *, weight: float = 1.0, **fields) -> dict:
+    route = {"kind": "vllm", "base_url": f"http://{model_id}.example/v1", "weight": weight}
+    return {"id": model_id, "provider": "vllm", "route": [route], **fields}
+
+
+@pytest.mark.parametrize(
+    ("models", "name"),
+    [
+        ([_chat_model("a"), _chat_model("b", aliases=["a"])], "a"),
+        ([_chat_model("b", aliases=["a"]), _chat_model("a")], "a"),
+        ([_chat_model("a"), _chat_model("a")], "a"),
+        ([_chat_model("a", aliases=["x"]), _chat_model("b", aliases=["x"])], "x"),
+    ],
+    ids=["alias-of-an-id", "id-of-an-alias", "repeated-id", "shared-alias"],
+)
+def test_a_name_two_entries_claim_is_warned_about(caplog, models, name):
+    """The entry that loads last serves it, so the log must say another wanted it."""
+    router = FixedRouter()
+    with caplog.at_level("WARNING"):
+        registry.register_from_models_document(router, {"models": models})
+
+    warnings = [r.getMessage() for r in caplog.records if "is claimed by both" in r.getMessage()]
+    assert len(warnings) == 1
+    assert f"model name {name!r}" in warnings[0]
+    assert router.routes[name].canonical_model_id == models[1]["id"]
+
+
+def test_a_model_repeating_its_own_names_is_not_warned_about(caplog):
+    with caplog.at_level("WARNING"):
+        registry.register_from_models_document(
+            FixedRouter(), {"models": [_chat_model("a", aliases=["a", "x", "x"])]}
+        )
+    assert "is claimed by both" not in caplog.text
+
+
+def test_a_chat_model_without_a_usable_route_is_reported(monkeypatch, caplog):
+    """Its requests are answered 404, so the log and the administrator are told why."""
+    monkeypatch.delenv("REPRO_BASE_URL", raising=False)
+    skipped = _chat_model("only-optional")
+    skipped["route"][0] |= {"optional": True, "base_url": "${REPRO_BASE_URL}"}
+    models = [_chat_model("served"), _chat_model("parked", weight=0, aliases=["p"]), skipped]
+    router = FixedRouter()
+    report = registry.ModelLoadReport()
+
+    with caplog.at_level("WARNING"):
+        count, infos = registry.register_from_models_document(
+            router, {"models": models}, report=report
+        )
+
+    assert (count, set(router.routes)) == (1, {"served"})
+    assert report.skipped_models == {"parked": ["p"], "only-optional": []}
+    for model_id in ("parked", "only-optional"):
+        assert f"Model {model_id!r} is not served" in caplog.text
+    # A route added in Admin can still serve them, under their own router settings.
+    assert [info.model_id for info in infos] == ["served", "parked", "only-optional"]

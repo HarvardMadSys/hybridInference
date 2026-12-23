@@ -8,11 +8,9 @@ Covers:
 - Request-scoped client errors (e.g. 400) propagate without rotating or muting.
 - All keys erroring in one call propagates the last error, and mutes the last
   key tried — the one with nowhere left to rotate to.
-- Single-`api_key` routes do NOT create a key pool (legacy path).
 
 The pool integration routes through ``OpenAICompatAdapter._post_with_pool``,
-which calls ``self.http.json_post`` (NOT ``json_post_with_retry``) when a pool
-is configured. The legacy single-key path uses ``json_post_with_retry``.
+which calls ``self.http.json_post`` with or without a pool.
 """
 
 from __future__ import annotations
@@ -96,40 +94,6 @@ async def test_multi_key_rotates_on_429():
     # The caller's affinity followed the rotation onto the key that worked, so
     # its next request goes straight to k2 instead of paying for k1 again.
     assert adapter._key_pool._affinity["_anon"].key_index == 1
-
-
-async def test_single_api_key_legacy_path_unchanged():
-    """Routes with `api_key` (no `api_keys`) do not create a pool."""
-    config = ModelConfig(
-        id="test-model",
-        name="test-model",
-        provider="zai",
-        base_url="https://api.example.com",
-        api_key="single-key",
-        provider_model_id="test-model",
-    )
-    adapter = OpenAICompatAdapter(config)
-    assert adapter._key_pool is None
-
-    success_payload = {
-        "id": "x",
-        "choices": [{"message": {"role": "assistant", "content": "hi"}}],
-        "usage": {},
-    }
-
-    captured: dict[str, dict[str, str]] = {}
-
-    async def ok(url, json, headers, timeout, retries=2):
-        captured["headers"] = headers
-        return success_payload
-
-    # Legacy single-key path uses json_post_with_retry.
-    with patch.object(adapter.http, "json_post_with_retry", side_effect=ok) as mock_legacy:
-        result = await adapter.chat_completion([{"role": "user", "content": "hi"}])
-
-    assert "choices" in result
-    assert mock_legacy.await_count == 1
-    assert captured["headers"]["Authorization"] == "Bearer single-key"
 
 
 async def test_add_runtime_key_promotes_single_key_adapter():

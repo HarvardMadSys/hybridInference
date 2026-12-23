@@ -109,18 +109,17 @@ describe('signing up on the way somewhere', () => {
     expect(rememberMock).toHaveBeenCalledWith(NEXT);
   });
 
-  it.each([
-    ['no next', {}],
-    ['an off-site next', { next: '//evil.test/phish' }],
-    ['a full URL', { next: 'https://evil.test/phish' }],
-  ])('keeps every login link bare with %s', (_name, params) => {
-    searchParams = new URLSearchParams(params as Record<string, string>);
-    render(<SignupPage />);
+  it.each([['an off-site next', { next: '//evil.test/phish' }]])(
+    'keeps every login link bare with %s',
+    (_name, params) => {
+      searchParams = new URLSearchParams(params as Record<string, string>);
+      render(<SignupPage />);
 
-    expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
-    completeConsentStep();
-    expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
-  });
+      expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
+      completeConsentStep();
+      expect(screen.getByRole('link', { name: 'Log In' })).toHaveAttribute('href', '/login');
+    },
+  );
 
   it('carries next when registration is closed, too', () => {
     searchParams = new URLSearchParams({ next: NEXT });

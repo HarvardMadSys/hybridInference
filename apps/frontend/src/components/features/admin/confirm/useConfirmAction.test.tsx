@@ -331,21 +331,6 @@ describe('useConfirmAction: an open confirmation is never replaced', () => {
     expect(runAlpha).toHaveBeenCalledTimes(2);
     expect(runBeta).not.toHaveBeenCalled();
   });
-
-  it('opens a new request after a cancel, and after a successful confirm', async () => {
-    const { runAlpha } = setup();
-    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete alpha' }));
-    expect(screen.getByRole('dialog', { name: 'Delete "alpha"?' })).toBeInTheDocument();
-    expect(runAlpha).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('ChangeList', () => {

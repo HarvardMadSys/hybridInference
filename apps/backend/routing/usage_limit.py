@@ -96,17 +96,28 @@ _RESET_AT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# A named window ("5 hour", "5-hours", "hourly", "weekly", "per day", ...). The
-# leading count is optional; ``\b`` around the unit keeps "day" out of "today".
+# A named window ("5 hour", "5-hours", "5hour", "hourly", "daily", "per day", ...).
+# The leading count is optional; without one, ``\b`` keeps "day" out of "today".
 # ``unit`` drives the window length; ``suffix`` is kept only to render the label.
+# The short "5h" / "5 hr" needs its count, and one that is not the tail of an
+# identifier.
 _WINDOW_RE = re.compile(
-    r"(?:(?P<num>\d+(?:\.\d+)?)[\s-]*)?\b(?P<unit>hour|day|week|month)(?P<suffix>ly|s)?\b",
+    r"(?:(?P<num>\d+(?:\.\d+)?)[\s-]*|\b)"
+    r"(?P<unit>hour|day|dai(?=ly)|week|month)(?P<suffix>ly|s)?\b"
+    r"|(?<![\w.])(?P<short_num>\d+(?:\.\d+)?)[\s-]?(?:hrs?|h)\b",
     re.IGNORECASE,
+)
+
+# A plan's price ("$20/month", "$20 per month"): its unit is a billing period,
+# not the window of the limit that was reached.
+_PRICE_RE = re.compile(
+    r"\$\s?\d+(?:[.,]\d+)*\s*(?:/|per\b)\s*(?:hour|day|week|month)\b", re.IGNORECASE
 )
 
 _UNIT_LENGTH = {
     "hour": timedelta(hours=1),
     "day": timedelta(days=1),
+    "dai": timedelta(days=1),
     "week": timedelta(weeks=1),
     "month": timedelta(days=31),
 }
@@ -159,11 +170,11 @@ def _parse_reset_timestamp(raw: str) -> datetime | None:
 
 def _estimate_window(detail: str) -> tuple[timedelta, str] | None:
     """Return ``(length, label)`` for the first named usage window, or None."""
-    match = _WINDOW_RE.search(detail)
+    match = _WINDOW_RE.search(_PRICE_RE.sub(" ", detail))
     if match is None:
         return None
-    unit = match.group("unit").lower()
-    num_raw = match.group("num")
+    unit = (match.group("unit") or "hour").lower()
+    num_raw = match.group("num") or match.group("short_num")
     if num_raw is not None:
         try:
             count = float(num_raw)

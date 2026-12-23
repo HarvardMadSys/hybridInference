@@ -232,6 +232,12 @@ line, which outranks every env file: `make up COMPOSE_PROFILES=admin`
 `PGADMIN_PUBLISH`, copy `.ops.env.example` to `.ops.env` and uncomment what you
 need.
 
+The backend image includes the tokenizer file (tiktoken's `cl100k_base`) that
+token estimates use. A build that can't reach
+`openaipublic.blob.core.windows.net` only warns. The gateway then downloads the
+file in the background while it runs and, until it has it, estimates a token
+per 4 bytes of UTF-8 and sends no default output limit upstream.
+
 ### Diagnostics, deployment and recovery
 
 ```bash
@@ -430,8 +436,8 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8080/health
 | Endpoint | Returns 503 when |
 |---|---|
 | `/health` | Every configured store is down, or the database was unreachable at startup (`database_unavailable_at_startup`). One store down gives `"status": "degraded"` with 200, so the container `HEALTHCHECK` won't kill a backend that still serves |
-| `/health/ready` | Any configured store is down, the process is draining, or Kubernetes proxy discovery has no fresh proxy set. Use it for readiness |
-| `/health/deep` | Every configured store is down. It also reports each endpoint's health |
+| `/health/ready` | Any configured store is down, the database was unreachable at startup, the process is draining, or Kubernetes proxy discovery has no fresh proxy set. Use it for readiness |
+| `/health/deep` | Every configured store is down, or the database was unreachable at startup. It also reports each endpoint's health |
 
 With `DB_ENABLED=false`, `database_configured` is `false` and the status is
 `healthy`.

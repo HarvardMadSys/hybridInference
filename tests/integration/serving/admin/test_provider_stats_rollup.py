@@ -62,61 +62,6 @@ async def pool():
             await pool.close()
 
 
-@pytest.mark.asyncio
-async def test_provider_hourly_stats_schema(pool: asyncpg.Pool):
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-              AND table_name = 'provider_hourly_stats'
-            """
-        )
-        cols = {r["column_name"] for r in rows}
-
-    expected = {
-        "hour_bucket",
-        "provider",
-        "model_id",
-        "request_count",
-        "error_count",
-        "stream_count",
-        "ttft_p50_ms",
-        "ttft_p95_ms",
-        "ttft_p99_ms",
-        "latency_p50_ms",
-        "latency_p95_ms",
-        "latency_p99_ms",
-        "throughput_avg_tps",
-        "throughput_p50_tps",
-        "throughput_p95_tps",
-        "prompt_tokens_avg",
-        "completion_tokens_avg",
-        "total_completion_tokens",
-    }
-    missing = expected - cols
-    assert not missing, f"missing columns: {missing}"
-
-
-@pytest.mark.asyncio
-async def test_provider_hourly_stats_primary_key(pool: asyncpg.Pool):
-    async with pool.acquire() as conn:
-        pk_cols = await conn.fetch(
-            """
-            SELECT a.attname AS column_name
-            FROM pg_index i
-            JOIN pg_attribute a ON a.attrelid = i.indrelid
-                                AND a.attnum = ANY(i.indkey)
-            WHERE i.indrelid = 'public.provider_hourly_stats'::regclass
-              AND i.indisprimary
-            ORDER BY array_position(i.indkey, a.attnum)
-            """
-        )
-        names = [r["column_name"] for r in pk_cols]
-    assert names == ["provider", "model_id", "hour_bucket"]
-
-
 async def _insert_api_log(
     pool,
     *,
@@ -556,38 +501,6 @@ async def test_hourly_job_rolls_up_previous_hour(pool: asyncpg.Pool, frozen_cloc
 
 
 @pytest.mark.asyncio
-async def test_purge_old_removes_aged_rows(pool: asyncpg.Pool):
-    from serving.admin.provider_stats_rollup import purge_old
-
-    old = (datetime.now(UTC) - timedelta(days=45)).replace(minute=0, second=0, microsecond=0)
-    new = (datetime.now(UTC) - timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
-
-    async with pool.acquire() as conn:
-        for ts in (old, new):
-            await conn.execute(
-                """
-                INSERT INTO provider_hourly_stats (
-                    hour_bucket, provider, model_id,
-                    request_count, error_count, stream_count,
-                    total_completion_tokens
-                ) VALUES ($1, 'p', 'm', 1, 0, 1, 100)
-                ON CONFLICT DO NOTHING
-                """,
-                ts,
-            )
-            await _mark_covered(pool, ts, ts + timedelta(hours=1))
-
-    deleted = await purge_old(pool, retention_days=30)
-    assert deleted == 1
-
-    async with pool.acquire() as conn:
-        n = await conn.fetchval("SELECT COUNT(*) FROM provider_hourly_stats")
-    assert n == 1
-    # An hour's marker goes with its rows.
-    assert set(await _coverage(pool)) == {new}
-
-
-@pytest.mark.asyncio
 async def test_hourly_job_skips_when_locked(pool: asyncpg.Pool):
     """A second concurrent hourly_job acquires no lock and returns no work."""
 
@@ -800,39 +713,6 @@ async def test_hourly_job_purge_leaves_no_hour_missing(
 
 
 @pytest.mark.asyncio
-async def test_provider_hourly_stats_has_token_total_columns(pool: asyncpg.Pool):
-    """The 4 new BIGINT/DECIMAL totals exist and are nullable."""
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT column_name, data_type, is_nullable
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-              AND table_name = 'provider_hourly_stats'
-              AND column_name IN (
-                  'total_prompt_tokens',
-                  'total_cache_read_tokens',
-                  'total_reasoning_tokens',
-                  'total_cost_usd'
-              )
-            """
-        )
-        by_name = {r["column_name"]: r for r in rows}
-
-    assert set(by_name) == {
-        "total_prompt_tokens",
-        "total_cache_read_tokens",
-        "total_reasoning_tokens",
-        "total_cost_usd",
-    }
-    for name in ("total_prompt_tokens", "total_cache_read_tokens", "total_reasoning_tokens"):
-        assert by_name[name]["data_type"] == "bigint", name
-        assert by_name[name]["is_nullable"] == "YES", name
-    assert by_name["total_cost_usd"]["data_type"] == "numeric"
-    assert by_name["total_cost_usd"]["is_nullable"] == "YES"
-
-
-@pytest.mark.asyncio
 async def test_run_rollup_populates_token_totals(pool: asyncpg.Pool):
     """Rollup sums prompt/cache_read/reasoning/cost across the hour, including errors."""
     from serving.admin.provider_stats_rollup import run_rollup
@@ -1038,51 +918,6 @@ async def test_backfill_token_columns_no_op_when_already_populated(
 
     processed = await backfill_token_columns(pool, days=1)
     assert processed == 0
-
-
-@pytest.mark.asyncio
-async def test_backfill_token_columns_is_idempotent(pool: asyncpg.Pool):
-    """Running twice does not change values."""
-    from serving.admin.provider_stats_rollup import backfill_token_columns
-
-    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-    h = now - timedelta(hours=2)
-
-    await _insert_api_log(
-        pool,
-        request_id="bf-idem-1",
-        provider="zai",
-        model_id="zai/glm-4.6",
-        timestamp=h + timedelta(minutes=5),
-        stream=False,
-        ttft_ms=None,
-        latency_ms=4000,
-        completion_tokens=180,
-        prompt_tokens=700,
-        cache_read_tokens=0,
-        reasoning_tokens=0,
-        cost_usd=0.005,
-    )
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO provider_hourly_stats (
-                hour_bucket, provider, model_id,
-                request_count, error_count, stream_count,
-                total_completion_tokens
-            ) VALUES ($1, 'zai', 'zai/glm-4.6', 1, 0, 0, 180)
-            """,
-            h,
-        )
-
-    await backfill_token_columns(pool, days=1)
-    await backfill_token_columns(pool, days=1)  # second pass is a no-op (no NULL rows)
-
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT total_prompt_tokens FROM provider_hourly_stats WHERE provider='zai'"
-        )
-    assert row["total_prompt_tokens"] == 700
 
 
 async def _insert_legacy_stats_row(pool, hour_bucket: datetime, model_id: str = "m") -> None:

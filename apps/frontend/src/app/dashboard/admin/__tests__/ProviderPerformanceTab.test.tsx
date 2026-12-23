@@ -7,6 +7,7 @@ import { getProviderObservability, getProviderStats, getTtftScatter } from '@/li
 import { ProviderPerformanceTab } from '../ProviderPerformanceTab';
 import { chooseOption } from '@/test-utils/select';
 
+const yAxes = vi.hoisted(() => [] as Array<{ domain?: unknown; allowDataOverflow?: boolean }>);
 vi.mock('recharts', () => ({
   CartesianGrid: () => null,
   Legend: () => null,
@@ -18,7 +19,10 @@ vi.mock('recharts', () => ({
   ScatterChart: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
   Tooltip: () => null,
   XAxis: () => null,
-  YAxis: () => null,
+  YAxis: (props: { domain?: unknown; allowDataOverflow?: boolean }) => {
+    yAxes.push(props);
+    return null;
+  },
   ZAxis: () => null,
 }));
 
@@ -112,6 +116,20 @@ afterEach(() => {
 });
 
 describe('ProviderPerformanceTab', () => {
+  it('stretches the throughput axis for a provider faster than its usual span', async () => {
+    yAxes.length = 0;
+    render(<ProviderPerformanceTab />);
+    await screen.findByRole('heading', { name: 'gpt-4o-mini', level: 3 });
+
+    const throughput = yAxes.find(
+      (axis) => Array.isArray(axis.domain) && typeof axis.domain[1] === 'function',
+    );
+    const top = (throughput!.domain as [number, (max: number) => number])[1];
+    expect(top(42)).toBe(280);
+    expect(top(410)).toBe(410);
+    expect(throughput!.allowDataOverflow).toBeFalsy();
+  });
+
   it('renders compact TTFT and throughput charts in one responsive row without p99', async () => {
     render(<ProviderPerformanceTab />);
 

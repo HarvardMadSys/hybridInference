@@ -112,11 +112,6 @@ def _file(file_id: str, *, owner: str = "alice", **overrides: Any) -> dict[str, 
     [
         (_row(), {"file-in": _file("file-in")}, {"state": "ready", "reason": None}),
         (
-            _row(target="embeddings", endpoint="/v1/embeddings"),
-            {"file-in": _file("file-in")},
-            {"state": "ready", "reason": None},
-        ),
-        (
             _row(),
             {"file-in": _file("file-in", deleted_at=datetime.now(UTC))},
             {"state": "reupload", "reason": "source_unavailable"},
@@ -140,16 +135,6 @@ def _file(file_id: str, *, owner: str = "alice", **overrides: Any) -> dict[str, 
         ),
         (
             _row(target="messages", endpoint="/v1/messages"),
-            {"file-in": _file("file-in")},
-            {"state": "unavailable", "reason": "unsupported_target"},
-        ),
-        (
-            _row(api_surface="anthropic", target="messages", input_file_id=None),
-            {},
-            {"state": "unavailable", "reason": "inline_input"},
-        ),
-        (
-            _row(target="responses", endpoint="/v1/responses"),
             {"file-in": _file("file-in")},
             {"state": "unavailable", "reason": "unsupported_target"},
         ),

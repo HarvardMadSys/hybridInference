@@ -82,29 +82,6 @@ async def _version(pool) -> revisions.SourceVersion:
 
 
 @pytest.mark.asyncio
-async def test_schema_starts_at_revision_zero_with_nothing_active(pool, store) -> None:
-    version = await _version(pool)
-    assert version.revision == 0
-    assert len(version.epoch) == 16
-    snapshot = await store.fetch_snapshot()
-    # An empty table still has a version, read with it.
-    assert snapshot.rows == {}
-    assert snapshot.version == version
-    assert snapshot.contracts.groups == {}
-    # Idempotent: running the baseline again neither resets the history nor
-    # activates anything.
-    await store.write([ConfigRow("SITE_NAME", "x")])
-    async with pool.acquire() as connection:
-        await _build(connection)
-    again = await _version(pool)
-    assert again.epoch == version.epoch
-    # An upsert fires both the INSERT and the UPDATE statement triggers: the
-    # revision may skip, never stand still.
-    assert again.revision >= 1
-    assert (await store.fetch_snapshot()).contracts.groups == {}
-
-
-@pytest.mark.asyncio
 async def test_every_write_path_advances_the_revision(pool, store) -> None:
     seen = [await _version(pool)]
 
@@ -358,7 +335,7 @@ async def test_status_counts_only_live_reconciled_instances(pool, store) -> None
             "UPDATE config_instances SET heartbeat_at = NOW() - interval '120 seconds' "
             "WHERE instance_id = 'stale'"
         )
-    status = await live_control.fetch_status(store, this_instance="a")
+    status = await live_control.fetch_status(store)
     group = status["groups"][0]
     coverage = group["coverage"]
     assert coverage["registered"] == 5
@@ -368,9 +345,6 @@ async def test_status_counts_only_live_reconciled_instances(pool, store) -> None
     # A lost heartbeat is unknown, never success.
     assert coverage["unknown"] == 1
     assert coverage["verified"] is False
-    assert [row["this_process"] for row in group["instances"] if row["instance_id"] == "a"] == [
-        True
-    ]
 
 
 @pytest.mark.asyncio

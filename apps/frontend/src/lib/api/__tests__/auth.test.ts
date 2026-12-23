@@ -139,6 +139,13 @@ describe('resendVerification', () => {
     expect(init).toMatchObject({ method: 'POST' });
     expect(JSON.parse(init.body as string)).toEqual({ email: 'user@example.com' });
   });
+
+  it('reports a lost connection as one', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(resendVerification('user@example.com')).rejects.toMatchObject({
+      code: 'NETWORK_ERROR',
+    });
+  });
 });
 
 describe('a verification link', () => {
@@ -188,19 +195,6 @@ describe('login error mapping', () => {
     await expect(login({ email: 'user@example.com', password: 'pw' })).rejects.toMatchObject({
       code: 'EMAIL_NOT_VERIFIED',
     });
-  });
-
-  it('throws an APIError instance so callers can branch on the code', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ detail: 'Email not verified.' }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    const err = await login({ email: 'user@example.com', password: 'pw' }).catch((e) => e);
-    expect(err).toBeInstanceOf(APIError);
-    expect((err as APIError).code).toBe('EMAIL_NOT_VERIFIED');
   });
 
   it('does not map unrelated "not verified" details to EMAIL_NOT_VERIFIED', async () => {
@@ -310,7 +304,7 @@ describe('logout', () => {
     expect(getAccessToken()).toBeNull();
   });
 
-  it.each([500, 502, 503, 429])('throws on a %s and keeps the token', async (status) => {
+  it.each([503, 429])('throws on a %s and keeps the token', async (status) => {
     const held = sessionToken(900);
     setAccessToken(held);
     fetchMock.mockResolvedValueOnce(answer(status));

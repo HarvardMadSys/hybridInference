@@ -31,8 +31,7 @@ async def policy(conn):
 
 
 async def test_two_native_instances_admit_and_settle_exactly_once():
-    async with migrations.scratch_database() as name:
-        await migrations.upgrade(name)
+    async with migrations.migrated_database() as name:
         async with migrations.connected(name) as conn:
             await policy(conn)
         pool = await postgres.create_pool(database=name, min_size=1, max_size=8)
@@ -102,8 +101,7 @@ async def test_nonzero_crash_reconciliation_keeps_native_and_usd_units(currency)
     )
     from serving.spend_ledger import utc_day
 
-    async with migrations.scratch_database() as name:
-        await migrations.upgrade(name)
+    async with migrations.migrated_database() as name:
         async with migrations.connected(name) as conn:
             if currency == "CNY":
                 await policy(conn)
@@ -157,8 +155,7 @@ async def test_nonzero_crash_reconciliation_keeps_native_and_usd_units(currency)
 
 
 async def test_cny_role_quota_update_preserves_unrounded_monthly_authority():
-    async with migrations.scratch_database() as name:
-        await migrations.upgrade(name)
+    async with migrations.migrated_database() as name:
         async with migrations.connected(name) as conn:
             await policy(conn)
             await conn.execute(
@@ -188,17 +185,13 @@ async def test_cny_role_quota_update_preserves_unrounded_monthly_authority():
 async def test_currency_activation_refuses_existing_shared_liabilities_without_relabeling():
     from ops.accounting_currency import migrate_currency
 
-    async with migrations.scratch_database() as name:
-        await migrations.upgrade(name)
-        async with migrations.connected(name) as conn:
-            await conn.execute(
-                "INSERT INTO spend_reservations (reservation_id,instance_id,user_id,amount_usd,check_day,operation,digest) "
-                "VALUES ('USD-left','gone','synthetic',0.3,'2026-11-17','request','synthetic-digest')"
-            )
-            with pytest.raises(ValueError, match="existing shared accounting evidence"):
-                await migrate_currency(conn, POLICY, apply=True)
-            assert await conn.fetchval("SELECT amount FROM spend_reservations") == Decimal("0.3")
-            assert (
-                await conn.fetchval("SELECT accounting_currency FROM spend_reservations") == "USD"
-            )
-            assert await conn.fetchval("SELECT count(*) FROM accounting_currency_migrations") == 0
+    async with migrations.migrated_database() as name, migrations.connected(name) as conn:
+        await conn.execute(
+            "INSERT INTO spend_reservations (reservation_id,instance_id,user_id,amount_usd,check_day,operation,digest) "
+            "VALUES ('USD-left','gone','synthetic',0.3,'2026-11-17','request','synthetic-digest')"
+        )
+        with pytest.raises(ValueError, match="existing shared accounting evidence"):
+            await migrate_currency(conn, POLICY, apply=True)
+        assert await conn.fetchval("SELECT amount FROM spend_reservations") == Decimal("0.3")
+        assert await conn.fetchval("SELECT accounting_currency FROM spend_reservations") == "USD"
+        assert await conn.fetchval("SELECT count(*) FROM accounting_currency_migrations") == 0

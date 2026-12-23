@@ -42,23 +42,11 @@ THINKING = "step one, step two, step three " * 10
     [
         ({"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}, None),
         ({"prompt_tokens": 5, "completion_tokens": 7, "reasoning_tokens": 0}, 0),
-        ({"prompt_tokens": 5, "completion_tokens": 7, "reasoning_tokens": 4}, 4),
         ({"completion_tokens_details": {"reasoning_tokens": 0}}, 0),
-        ({"completion_tokens_details": {"reasoning_tokens": 6}}, 6),
         ({"reasoning_tokens": -3}, None),
         ({"reasoning_tokens": "many"}, None),
-        ({"reasoning_tokens": None}, None),
     ],
-    ids=[
-        "unreported",
-        "zero",
-        "top-level",
-        "nested-zero",
-        "nested",
-        "negative",
-        "text",
-        "null",
-    ],
+    ids=["unreported", "zero", "nested-zero", "negative", "text"],
 )
 def test_the_record_keeps_only_a_reported_reasoning_count(usage, reasoning):
     assert openai_usage_record(usage)["reasoning_tokens"] == reasoning

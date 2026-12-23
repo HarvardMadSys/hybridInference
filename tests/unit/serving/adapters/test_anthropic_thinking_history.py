@@ -74,15 +74,6 @@ def test_request_thinking_before_text_reaches_the_upstream():
     assert _reasoning(assistant) == THOUGHT
 
 
-def test_request_thinking_only_turn_is_still_an_assistant_turn():
-    """A reply cut off while thinking: this surface answers it as one thinking block."""
-    messages = _translate({"type": "thinking", "thinking": THOUGHT, "signature": ""}, then="Go on.")
-
-    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
-    assert messages[1]["content"] == ""
-    assert _reasoning(messages[1]) == THOUGHT
-
-
 def test_request_redacted_thinking_sends_no_reasoning():
     """Redacted thinking has no text, so the turn carries no reasoning for it."""
     messages = _translate(

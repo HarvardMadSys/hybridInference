@@ -8,13 +8,6 @@ handler.
 RouteWise reports its decision under a top-level ``routewise`` key of the
 adapter's ``_routing`` block; :func:`merge_adapter_routing` files it under
 ``strategy_metadata["routewise"]``.
-
-PR A introduces the type and the centralized exception-status-code helper.
-PR B will introduce ``PricingLookup`` / ``CostTracker`` and start using the
-typed ``Pricing`` dataclass at runtime; for now ``RoutingInfo.pricing`` is
-typed as ``dict[str, Any] | None`` to preserve the production wire format
-that ``serving.storage.utils.calculate_cost`` and downstream log consumers
-depend on byte-for-byte.
 """
 
 from __future__ import annotations
@@ -22,7 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from routing.routers import (
+    AllCircuitsOpenError,
+    TargetUnavailableError,
+    UnsupportedInputModalityError,
+)
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
+from serving.adapters.upstream_limiter import EngineDeclined
 from serving.utils import context as req_ctx
 
 if TYPE_CHECKING:
@@ -241,9 +240,8 @@ def publish_served_route(routing: RoutingInfo) -> None:
 def _status_code_from_exception(exc: BaseException) -> int:
     """Extract an HTTP status code from common upstream exception shapes.
 
-    Centralizes the 6-attribute fallback chain previously duplicated in
-    ``stream_generator`` and the non-streaming exception handler.
-    Falls back through:
+    A refusal of the gateway's own, which carries no status, is answered by
+    its class. Any other exception falls back through:
 
     1. ``exc.status_code`` (OpenAI / Anthropic SDKs)
     2. ``exc.response.status_code`` (httpx, requests)
@@ -253,6 +251,16 @@ def _status_code_from_exception(exc: BaseException) -> int:
 
     Returns ``500`` when none of the above yield an integer.
     """
+    # No enabled route takes the request's media: the request's to change, and
+    # never a 503 a client retries.
+    if isinstance(exc, UnsupportedInputModalityError):
+        return 400
+
+    # Every circuit is open, or an engine's admission process declined and
+    # nothing carried the request to the cloud: it reached no engine.
+    if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
+        return 503
+
     # A route whose key pool holds no key at all: it has nothing to send, and
     # no wait fixes that, so the route is unavailable until it holds a key
     # again, not rate-limited. Asked before the 429 below, which it subclasses.
@@ -268,26 +276,19 @@ def _status_code_from_exception(exc: BaseException) -> int:
     if isinstance(exc, KeyPoolExhausted):
         return 429
 
-    direct = getattr(exc, "status_code", None)
-    if isinstance(direct, int):
-        return direct
-
     response = getattr(exc, "response", None)
-    if response is not None:
-        resp_status_code = getattr(response, "status_code", None)
-        if isinstance(resp_status_code, int):
-            return resp_status_code
-        resp_status = getattr(response, "status", None)
-        if isinstance(resp_status, int):
-            return resp_status
-
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        return status
-
-    code = getattr(exc, "code", None)
-    if isinstance(code, int):
-        return code
+    for holder, name in (
+        (exc, "status_code"),
+        (response, "status_code"),
+        (response, "status"),
+        (exc, "status"),
+        (exc, "code"),
+    ):
+        value = getattr(holder, name, None)
+        if isinstance(value, str) and value.isdecimal() and len(value) == 3:
+            value = int(value)
+        if isinstance(value, int):
+            return value
 
     return 500
 

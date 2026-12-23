@@ -133,11 +133,11 @@ def anthropic_captures(anthropic_test_app, monkeypatch):
 
     captured: list[dict[str, Any]] = []
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured.append(dict(req_ctx.get()))
         return _ANTHROPIC_RESPONSE
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     return captured
 
 
