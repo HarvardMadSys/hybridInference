@@ -2889,7 +2889,11 @@ class OperationalStore(ABC):
 
     @abstractmethod
     async def delete_provider_keys_for_provider(self, provider: str) -> int:
-        """Delete DB/env-key records for a custom provider and return row count."""
+        """Delete a provider's DB/env-key records and return the row count.
+
+        Raises ``NimbusRouteConflict``, deleting nothing, while a Nimbus engine
+        is bound to one of the keys.
+        """
 
     # -- provider api keys ---------------------------------------------------
 

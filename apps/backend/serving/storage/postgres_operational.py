@@ -6739,7 +6739,20 @@ class PostgresOperationalStore(
         with the rest so re-adding the provider later starts clean rather than
         silently re-reserving keys nobody remembers reserving.
         """
+        from serving.config import nimbus_routes
+
         async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(CONFIG_WRITE_LOCK_SQL)
+            pinned = nimbus_routes.pinned_keys(await nimbus_routes.load(self.on_connection(conn)))
+            if pinned and await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM provider_api_keys "
+                "WHERE provider = $1 AND id = ANY($2::text[]))",
+                provider,
+                list(pinned),
+            ):
+                raise nimbus_routes.NimbusRouteConflict(
+                    "Unbind the provider's API keys from their Nimbus engines first"
+                )
             key_tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE provider = $1",
                 provider,

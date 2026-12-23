@@ -571,10 +571,12 @@ async def _snapshot(client):
     return {key: data[key] for key in ("epoch", "revision", "strategy", "model")}
 
 
-async def _save(client, *, remote="fixed", strategy="nimbus", host=None, cap=None):
+async def _save(client, *, remote="fixed", strategy="nimbus", host=None, cap=None, engines=None):
     snapshot = await _snapshot(client)
-    engines = snapshot["model"]["engines"]
-    if not engines or host:
+    given = engines is not None
+    if not given:
+        engines = snapshot["model"]["engines"]
+    if not given and (not engines or host):
         engines = [
             {
                 "base_url": f"http://{host}:30000/v1" if host else ENGINE,
@@ -1264,3 +1266,45 @@ async def test_a_stored_route_that_cannot_be_built_does_not_lock_its_model(worke
         assert (await _switch_to_routewise(client, "routewise")).status_code == 200
     for owner in list(worker.managed_routers):
         await owner.stop()
+
+
+async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, monkeypatch):
+    (worker, _), store, _ = workers
+    key = await store.add_provider_key(
+        provider="sglang", api_key="nimbus-local-fixture-key", label=None, created_by=None
+    )
+    async with _client(worker, provider_definitions.router) as client:
+        assert (await _save(client)).status_code == 200
+        snapshot = await _snapshot(client)
+        engine = snapshot["model"]["engines"][0] | {"api_key_id": key}
+        bound = await _save(client, engines=[engine])
+        assert bound.status_code == 200, bound.text
+
+        # A catalog route of kind sglang makes it a built-in provider.
+        spec = provider_definitions.ConfigProviderSpec(
+            provider="sglang",
+            adapter_kind="sglang",
+            default_base_url="",
+            model_ids=frozenset(["catalog-model"]),
+        )
+        remove = AsyncMock(return_value=(1, 1))
+        monkeypatch.setattr(
+            provider_definitions, "_configured_provider_specs", lambda: {"sglang": spec}
+        )
+        monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
+        monkeypatch.setattr(provider_definitions, "_remove_provider_from_catalog", remove)
+        refused = await client.delete("/admin/provider-definitions/sglang")
+        assert refused.status_code == 409, refused.text
+        remove.assert_not_awaited()
+        assert await store.list_disabled_providers() == []
+
+        # An engine bound after that check still keeps its key.
+        with pytest.raises(nimbus_routes.NimbusRouteConflict):
+            await store.delete_provider_keys_for_provider("sglang")
+        assert await store.get_provider_key_full(key) is not None
+        assert await store.delete_provider_keys_for_provider("other") == 0
+
+        assert (await _save(client, strategy="fixed", engines=[])).status_code == 200
+        gone = await client.delete("/admin/provider-definitions/sglang")
+        assert gone.status_code == 200, gone.text
+        assert gone.json()["deleted_keys"] == 1
