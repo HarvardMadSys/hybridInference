@@ -515,7 +515,7 @@ async def test_openai_compat_reports_the_output_cap_it_sent(monkeypatch, params,
     assert "max_output_tokens" not in payload
     # Only the route's extra_body sends the alias under its own name.
     assert payload.get("max_completion_tokens") == extra_body.get("max_completion_tokens")
-    assert record.hidden_reasoning_cap == cap
+    assert record.output_floor(0).tokens == cap
 
 
 @pytest.mark.parametrize(
@@ -808,7 +808,7 @@ async def test_claude_reports_the_max_tokens_it_sent_with_the_thinking(
     assert adapter.config.max_output_length == 4096
     (body,) = sent
     assert body["max_tokens"] == cap
-    assert record.hidden_reasoning_cap == cap
+    assert record.output_floor(0).tokens == cap
 
 
 @_CLAUDE_ADAPTERS
@@ -855,12 +855,12 @@ async def test_the_passthrough_reports_the_max_tokens_it_forwarded(monkeypatch, 
             _messages_request(**fields), request_id="req-1", usage_sink={}
         ):
             if cap_at_thinking is None and b'"content_block_start"' in frame:
-                cap_at_thinking = record.hidden_reasoning_cap
+                cap_at_thinking = record.output_floor(0).tokens
 
     (body,) = sent
     assert body.get("max_tokens") == fields.get("max_tokens")
     assert cap_at_thinking == cap
-    assert record.hidden_reasoning_cap == cap
+    assert record.output_floor(0).tokens == cap
 
 
 def _sse(data: str, event: str | None = None) -> SSEMessage:

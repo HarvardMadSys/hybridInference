@@ -14,29 +14,12 @@ import base64
 
 import pytest
 
-from serving.adapters.base import ModelConfig
-from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.claude_format import (
     convert_content_block,
     convert_content_blocks,
+    convert_messages,
     parse_data_url,
 )
-
-
-@pytest.fixture
-def claude_adapter():
-    """Create a Claude adapter instance for testing."""
-    config = ModelConfig(
-        id="claude-test",
-        name="Claude Test",
-        provider="claude",
-        base_url="https://test.example.com",
-        api_key="test-key",
-        context_length=200000,
-        max_output_length=4096,
-        supports_tools=True,
-    )
-    return ClaudeAdapter(config)
 
 
 class TestConvertContentBlock:
@@ -149,7 +132,7 @@ class TestConvertContentBlocks:
 class TestConvertMessagesWithImages:
     """Tests for _convert_messages with image content."""
 
-    def test_tool_result_with_image(self, claude_adapter):
+    def test_tool_result_with_image(self):
         """Test tool result containing image is converted."""
         data = base64.b64encode(b"screenshot").decode("ascii")
         messages = [
@@ -175,7 +158,7 @@ class TestConvertMessagesWithImages:
             },
         ]
 
-        result = claude_adapter._convert_messages(messages)
+        result = convert_messages(messages)
 
         # Find the tool_result block
         tool_result = None
@@ -193,7 +176,7 @@ class TestConvertMessagesWithImages:
         assert content[1]["type"] == "image"
         assert content[1]["source"]["type"] == "base64"
 
-    def test_assistant_message_with_http_image(self, claude_adapter):
+    def test_assistant_message_with_http_image(self):
         """Test assistant message with HTTP URL image."""
         messages = [
             {"role": "user", "content": "Find an image"},
@@ -206,7 +189,7 @@ class TestConvertMessagesWithImages:
             },
         ]
 
-        result = claude_adapter._convert_messages(messages)
+        result = convert_messages(messages)
 
         assistant_msgs = [m for m in result if m["role"] == "assistant"]
         content = assistant_msgs[0]["content"]

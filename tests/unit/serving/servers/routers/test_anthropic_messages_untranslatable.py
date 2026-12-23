@@ -85,7 +85,7 @@ def upstream(monkeypatch) -> list[str]:
         yield "data: [DONE]"
 
     monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_json_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
     monkeypatch.setattr(AsyncHTTPClient, "stream_post", fake_stream_post)
     return sent
 

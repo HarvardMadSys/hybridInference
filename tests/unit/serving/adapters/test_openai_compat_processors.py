@@ -562,7 +562,7 @@ async def test_deepseek_profile_non_streaming_usage_normalizes_cache_fields():
     )
     adapter = OpenAICompatAdapter(config)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = AsyncMock(return_value=response)
+    adapter.http.json_post = AsyncMock(return_value=response)
 
     result = await adapter.chat_completion([{"role": "user", "content": "hi"}])
 
@@ -688,7 +688,7 @@ async def test_default_profile_preserves_standard_usage():
         },
     }
     adapter = _make_adapter(processor=None, provider_profile=None)
-    adapter.http.json_post_with_retry = AsyncMock(return_value=response)
+    adapter.http.json_post = AsyncMock(return_value=response)
 
     result = await adapter.chat_completion([{"role": "user", "content": "hi"}])
 
@@ -722,7 +722,7 @@ async def test_deepseek_profile_response_format_only_json_object_no_guided_json(
     adapter = OpenAICompatAdapter(config)
     mock_post = AsyncMock(return_value=response)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = mock_post
+    adapter.http.json_post = mock_post
 
     await adapter.chat_completion(
         [{"role": "user", "content": "hi"}],
@@ -763,7 +763,7 @@ async def test_deepseek_profile_omits_non_json_object_response_format():
     adapter = OpenAICompatAdapter(config)
     mock_post = AsyncMock(return_value=response)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = mock_post
+    adapter.http.json_post = mock_post
 
     await adapter.chat_completion(
         [{"role": "user", "content": "hi"}],
@@ -805,7 +805,7 @@ async def test_zai_profile_uses_chat_path_and_forwards_supported_extra_params():
     adapter = OpenAICompatAdapter(config)
     mock_post = AsyncMock(return_value=response)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = mock_post
+    adapter.http.json_post = mock_post
 
     await adapter.chat_completion(
         [{"role": "user", "content": "hi"}],
@@ -845,7 +845,7 @@ async def test_reasoning_effort_forwarded_when_supported():
     adapter = OpenAICompatAdapter(config)
     mock_post = AsyncMock(return_value=response)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = mock_post
+    adapter.http.json_post = mock_post
 
     await adapter.chat_completion(
         [{"role": "user", "content": "hi"}],
@@ -1040,24 +1040,14 @@ async def test_streaming_tool_call_finish_reason(arguments, finish_reason, expec
 
 @pytest.mark.asyncio
 async def test_single_key_completion_does_not_retry():
-    """P2: the no-pool completion POST uses retries=1 (one attempt), never re-sending a generation."""
+    """The no-pool completion POST is sent once: re-sending can bill a generation twice."""
     from unittest.mock import AsyncMock
 
     adapter = _make_adapter(processor="default")  # no api_keys -> single-key path
-    response = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "model": "glm-4.7-flash",
-        "choices": [
-            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-        ],
-        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
-    }
-    mock = AsyncMock(return_value=response)
-    adapter.http.json_post_with_retry = mock
-    await adapter.chat_completion([{"role": "user", "content": "hi"}])
-    assert mock.await_count == 1
-    assert mock.call_args.kwargs["retries"] == 1
+    adapter.http.json_post = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        await adapter.chat_completion([{"role": "user", "content": "hi"}])
+    assert adapter.http.json_post.await_count == 1
 
 
 @pytest.mark.asyncio

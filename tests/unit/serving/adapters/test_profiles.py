@@ -30,7 +30,7 @@ def test_stream_idle_timeout_blank_or_invalid_env_keeps_the_default(
 ) -> None:
     """A typo must not silently disable it -- silent-off is the bug being fixed."""
     monkeypatch.setenv("STREAM_IDLE_TIMEOUT_SECONDS", raw)
-    assert get_stream_idle_timeout_seconds(ProviderProfile.OPENROUTER) == 180.0
+    assert get_stream_idle_timeout_seconds() == 180.0
 
 
 # ---------------------------------------------------------------------------

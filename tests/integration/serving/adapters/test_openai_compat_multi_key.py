@@ -11,8 +11,7 @@ Covers:
 - Single-`api_key` routes do NOT create a key pool (legacy path).
 
 The pool integration routes through ``OpenAICompatAdapter._post_with_pool``,
-which calls ``self.http.json_post`` (NOT ``json_post_with_retry``) when a pool
-is configured. The legacy single-key path uses ``json_post_with_retry``.
+which calls ``self.http.json_post`` with or without a pool.
 """
 
 from __future__ import annotations
@@ -119,12 +118,11 @@ async def test_single_api_key_legacy_path_unchanged():
 
     captured: dict[str, dict[str, str]] = {}
 
-    async def ok(url, json, headers, timeout, retries=2):
+    async def ok(url, json, headers, timeout):
         captured["headers"] = headers
         return success_payload
 
-    # Legacy single-key path uses json_post_with_retry.
-    with patch.object(adapter.http, "json_post_with_retry", side_effect=ok) as mock_legacy:
+    with patch.object(adapter.http, "json_post", side_effect=ok) as mock_legacy:
         result = await adapter.chat_completion([{"role": "user", "content": "hi"}])
 
     assert "choices" in result

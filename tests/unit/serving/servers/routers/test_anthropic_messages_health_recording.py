@@ -143,12 +143,12 @@ async def test_non_streaming_success_closes_an_open_circuit(
         "usage": {"input_tokens": 5, "output_tokens": 1},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
     assert r.status_code == 200
@@ -177,12 +177,12 @@ async def test_non_streaming_key_pool_exhausted_leaves_the_circuit_closed(
 
     from serving.adapters.key_pool import KeyPoolExhausted
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise KeyPoolExhausted("all keys muted")
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     for _ in range(2):
         r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
@@ -210,14 +210,14 @@ async def test_non_streaming_client_error_leaves_the_circuit_closed(
     registry = anthropic_compat_router.endpoint_health_registry
     endpoint_id = _endpoint_id(anthropic_compat_router)
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise aiohttp.ClientResponseError(
             request_info=None, history=None, status=400, message="bad request"
         )
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     for _ in range(4):
         r = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
@@ -347,7 +347,7 @@ async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_tracebac
             request_info=None, history=None, status=status, message="refused"
         )
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise refusal()
 
     async def _iter():
@@ -357,7 +357,7 @@ async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_tracebac
     from serving.http import AsyncHTTPClient
     from serving.servers.routers import anthropic_messages as amod
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     with caplog.at_level(logging.INFO, logger=amod.logger.name):
@@ -794,10 +794,10 @@ async def test_a_client_error_probe_leaves_the_endpoint_probeable(
 
     from serving.http import AsyncHTTPClient
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise HTTPException(400, "bad request")
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     first = await anthropic_test_client.post("/v1/messages", json=_body(), headers=_auth())
     assert first.status_code == 400

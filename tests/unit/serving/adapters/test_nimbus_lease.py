@@ -488,7 +488,7 @@ async def test_http_409_with_nimbus_body_remains_an_upstream_error(mode):
                 "nimbus": {"request_id": "r17", "decision": "declined_at_cutoff"},
             }
         )
-        adapter.http = MagicMock(json_post_with_retry=AsyncMock(side_effect=error))
+        adapter.http = MagicMock(json_post=AsyncMock(side_effect=error))
         adapter.http.stream_post.return_value.__anext__.side_effect = error
         with pytest.raises(aiohttp.ClientResponseError) as caught:
             if mode == "chat":

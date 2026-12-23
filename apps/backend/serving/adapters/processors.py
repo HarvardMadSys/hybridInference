@@ -207,15 +207,7 @@ class GLMProcessor(BaseProcessor):
             xml_text = self._tool_text.take()
             tool_calls = self._parse_glm_tool_xml(xml_text)
             if tool_calls:
-                # Emit a chunk with tool_calls.
-                # IMPORTANT: Set finish_reason to "tool_calls" to override
-                # upstream "stop" -- but never mask a truncation: a tool call
-                # cut off at max_tokens must stay "length" so the client sees
-                # truncated arguments rather than a spuriously complete call.
-                if self.upstream_finish_reason in (None, "", "stop"):
-                    finish_reason = "tool_calls"
-                else:
-                    finish_reason = self.upstream_finish_reason
+                finish_reason = _tool_finish_reason(self.upstream_finish_reason)
                 chunk = {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion.chunk",
@@ -479,14 +471,7 @@ class QwenCoderProcessor(BaseProcessor):
             xml_text = self._tool_text.take()
             tool_calls = self._parse_qwen_tool_xml(xml_text)
             if tool_calls:
-                # Report "tool_calls" over an upstream "stop", but never mask a
-                # truncation: a tool call cut off at max_tokens must stay
-                # "length" so the client sees truncated arguments rather than a
-                # spuriously complete call.
-                if self.upstream_finish_reason in (None, "", "stop"):
-                    finish_reason = "tool_calls"
-                else:
-                    finish_reason = self.upstream_finish_reason
+                finish_reason = _tool_finish_reason(self.upstream_finish_reason)
                 chunk = {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion.chunk",

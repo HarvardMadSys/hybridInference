@@ -500,9 +500,6 @@ class _RecordingHTTP:
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         }
 
-    async def json_post_with_retry(self, url: str, *, json: dict[str, Any], **kw: Any):
-        return await self.json_post(url, json=json, **kw)
-
     async def stream_post(self, url: str, *, json: dict[str, Any], **_kw: Any):
         self.sent.append(json)
         chunk = {"choices": [{"index": 0, "delta": {"content": "a cat"}, "finish_reason": "stop"}]}
@@ -860,7 +857,7 @@ def _anthropic_adapter(base_url: str, monkeypatch) -> tuple[AnthropicAdapter, li
 
     sent: list[dict[str, Any]] = []
 
-    async def json_post_with_retry(self, url, json=None, **_kw):
+    async def json_post(self, url, json=None, **_kw):
         sent.append(json)
         return {
             "id": "msg_1",
@@ -872,7 +869,7 @@ def _anthropic_adapter(base_url: str, monkeypatch) -> tuple[AnthropicAdapter, li
             "usage": {"input_tokens": 3, "output_tokens": 2},
         }
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", json_post_with_retry)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", json_post)
     adapter = AnthropicAdapter(
         ModelConfig(
             id="vision",

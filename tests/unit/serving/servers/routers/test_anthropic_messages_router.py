@@ -41,12 +41,12 @@ async def test_v1_messages_native_identity_passthrough(anthropic_test_client, mo
         "usage": {"input_tokens": 5, "output_tokens": 1},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": NATIVE_MODEL,
@@ -125,12 +125,12 @@ async def test_cache_control_dropped_for_openai_backend(anthropic_test_client, m
         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return openai_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -171,13 +171,13 @@ async def test_openai_backend_repairs_non_object_tool_input(
         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured["payload"] = json
         return openai_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -263,13 +263,13 @@ async def test_cache_control_preserved_for_native_backend(anthropic_test_client,
     }
     captured: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured["json"] = json
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": NATIVE_MODEL,
@@ -303,13 +303,13 @@ async def test_anthropic_beta_header_forwarded_on_native_passthrough(
     }
     captured: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured["headers"] = headers
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": NATIVE_MODEL,
@@ -340,12 +340,12 @@ async def test_sanitize_openai_backend_drops_top_k_container_extra_metadata(
         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return openai_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -493,12 +493,12 @@ async def test_non_streaming_upstream_error_logs_the_status_returned(
 ):
     """Non-streaming adapter.messages() raising must log the status the client gets."""
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise error
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     captured: dict = {}
 
@@ -747,12 +747,12 @@ async def test_referer_header_captured_in_logged_metadata(anthropic_test_client,
         "usage": {"input_tokens": 5, "output_tokens": 1},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     captured: dict = {}
 
@@ -1082,12 +1082,12 @@ def _client_response_error(status: int, message: str = "err"):
 async def test_upstream_401_remapped_to_502_not_401(anthropic_test_client, monkeypatch):
     """C6: an upstream 401 (operator key bad) must not become a client 401."""
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise _client_response_error(401, "Incorrect API key provided")
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -1107,12 +1107,12 @@ async def test_key_pool_exhausted_returns_429_rate_limit(anthropic_test_client, 
     """C7: all keys muted -> 429 rate_limit_error, not a generic 502."""
     from serving.adapters.key_pool import KeyPool, KeyPoolExhausted
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise KeyPoolExhausted("No active API keys")
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -1156,7 +1156,7 @@ def _refuse_every_send(monkeypatch) -> list[str]:
         raise AssertionError("nothing may be sent without a key")
 
     monkeypatch.setattr(AsyncHTTPClient, "json_post", refuse_post)
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", refuse_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", refuse_post)
     monkeypatch.setattr(AsyncHTTPClient, "stream_post", refuse_stream)
     return sent
 
@@ -1308,12 +1308,12 @@ async def test_failed_request_does_not_increment_quota_counter(
 ):
     """A failed (non-200) request is logged but never billed against quota."""
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         raise RuntimeError("upstream boom")
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     body = {
         "model": OPENAI_MODEL,
@@ -1406,12 +1406,12 @@ async def _capture_log_for_body(
         "usage": {"input_tokens": 5, "output_tokens": 1},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     captured: dict = {}
     captured_event = asyncio.Event()
@@ -1471,13 +1471,13 @@ async def test_declared_session_is_not_forwarded_to_a_native_upstream(
     }
     captured_upstream: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured_upstream.update(json or {})
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     captured: dict = {}
     captured_event = asyncio.Event()
@@ -1532,13 +1532,13 @@ async def test_client_metadata_container_is_not_forwarded_to_a_native_upstream(
     }
     captured_upstream: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured_upstream.update(json or {})
         return upstream_resp
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
 
     captured: dict = {}
     captured_event = asyncio.Event()

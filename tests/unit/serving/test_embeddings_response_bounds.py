@@ -108,11 +108,10 @@ async def test_the_adapter_reads_no_more_than_its_inputs_allow(pooled):
     adapter = OpenAICompatAdapter(config)
     adapter.http = MagicMock()
     adapter.http.json_post = AsyncMock(return_value={"data": []})
-    adapter.http.json_post_with_retry = AsyncMock(return_value={"data": []})
 
     await adapter.embeddings(["a", "b"])
 
-    post = adapter.http.json_post if pooled else adapter.http.json_post_with_retry
+    post = adapter.http.json_post
     assert post.await_args.kwargs["max_body_bytes"] == embeddings_response_limit(["a", "b"])
 
 

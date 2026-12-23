@@ -13,23 +13,6 @@ from tests.fixtures.upstream_errors import (
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_json_post_with_retry_exhausts_all_attempts(monkeypatch):
-    """Verify retry stops and raises after max attempts are exhausted."""
-    client = AsyncHTTPClient.shared()
-
-    async def always_fail(self, url: str, *, json=None, headers=None, timeout=None):
-        import aiohttp
-
-        raise aiohttp.ClientError("transient")
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post", always_fail)
-
-    with pytest.raises(aiohttp.ClientError):
-        await client.json_post_with_retry("http://example/api", json={}, retries=3)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_post_sse_wraps_lines(monkeypatch):
     client = AsyncHTTPClient.shared()
 

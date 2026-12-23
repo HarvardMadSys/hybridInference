@@ -4,8 +4,6 @@ Talks api.anthropic.com using x-api-key auth (no Vertex, no OAuth subscription).
 
 Provides:
   - messages() / stream_messages()        Anthropic-format identity passthrough
-                                          (Task 8 fills these in; placeholders
-                                          raise NotImplementedError until then).
   - chat_completion() / stream_chat_completion()
                                           OpenAI-format northbound -> translates
                                           OpenAI -> Anthropic upstream using the
@@ -1010,17 +1008,12 @@ class AnthropicAdapter(BaseAdapter):
                     convert_tool_choice(params["tool_choice"], payload)
 
         http = AsyncHTTPClient.shared()
-        # retries=1 => exactly one attempt, NO retry: a messages POST is
-        # non-idempotent (re-sending after a post-generation timeout or on a
-        # deterministic 4xx double-bills / hammers a 429'd provider). Resilience
-        # comes from the router's fallback chain (same policy as openai_compat).
         async with self._upstream_slot():
-            upstream = await http.json_post_with_retry(
+            upstream = await http.json_post(
                 self._upstream_url(),
                 json=payload,
                 headers=self._upstream_headers(streaming=False),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
         # Translate Anthropic response -> OpenAI Chat Completion shape.
@@ -1208,14 +1201,12 @@ class AnthropicAdapter(BaseAdapter):
             forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
 
         http = AsyncHTTPClient.shared()
-        # retries=1: non-idempotent POST, see chat_completion.
         async with self._upstream_slot():
-            return await http.json_post_with_retry(
+            return await http.json_post(
                 self._upstream_url(),
                 json=forward,
                 headers=self._upstream_headers(streaming=False, extra_headers=extra_headers),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
     async def stream_messages(

@@ -572,7 +572,7 @@ async def test_non_streaming_post_releases_on_success_and_on_429(installed_limit
         limiter_state.append(_state(installed_limiter)["in_flight"])
         return {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}
 
-    monkeypatch.setattr(adapter.http, "json_post_with_retry", ok)
+    monkeypatch.setattr(adapter.http, "json_post", ok)
     await adapter.chat_completion([{"role": "user", "content": "x"}])
     assert limiter_state == [1]
     assert _state(installed_limiter)["in_flight"] == 0
@@ -582,7 +582,7 @@ async def test_non_streaming_post_releases_on_success_and_on_429(installed_limit
             request_info=None, history=(), status=429, message="rate limited"
         )
 
-    monkeypatch.setattr(adapter.http, "json_post_with_retry", rate_limited)
+    monkeypatch.setattr(adapter.http, "json_post", rate_limited)
     with pytest.raises(aiohttp.ClientResponseError):
         await adapter.chat_completion([{"role": "user", "content": "x"}])
     assert _state(installed_limiter)["in_flight"] == 0
