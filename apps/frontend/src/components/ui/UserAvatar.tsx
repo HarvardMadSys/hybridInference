@@ -2,6 +2,7 @@
 
 import React from 'react';
 import clsx from 'clsx';
+import { initialsOf } from '@/lib/utils/initials';
 import { userDisplayName, type UserIdentity } from '@/lib/utils/userLabel';
 import { translate, type Translate } from '@/lib/i18n/translate';
 
@@ -14,16 +15,6 @@ const SIZE_CLASSES: Record<AvatarSize, string> = {
   lg: 'h-14 w-14 text-lg',
   xl: 'h-16 w-16 text-xl',
 };
-
-function getUserInitials(name: string): string {
-  const cleaned = name.trim();
-  if (!cleaned) return 'U';
-  const parts = cleaned.split(/[\s._-]+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-  }
-  return cleaned.slice(0, 2).toUpperCase();
-}
 
 export function UserAvatar({
   user,
@@ -38,7 +29,7 @@ export function UserAvatar({
 }): JSX.Element {
   const resolvedUrl = avatarUrl !== undefined ? avatarUrl : user?.avatar_url;
   const displayName = userDisplayName(user);
-  const initials = getUserInitials(displayName);
+  const initials = initialsOf(displayName) || 'U';
 
   if (resolvedUrl && resolvedUrl.startsWith('data:image/')) {
     return (
