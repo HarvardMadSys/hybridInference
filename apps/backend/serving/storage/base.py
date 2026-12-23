@@ -954,8 +954,12 @@ class OperationalStore(ABC):
         *,
         admin_id: str,
         note: str | None = None,
-    ) -> None:
-        """Set status='active', record reviewer and note."""
+    ) -> bool:
+        """Set status='active', record reviewer and note.
+
+        Only a user whose status is ``pending_approval`` when the update runs
+        is changed. False when there was none: someone else decided first.
+        """
 
     @abstractmethod
     async def approve_users(
@@ -987,8 +991,12 @@ class OperationalStore(ABC):
         *,
         admin_id: str,
         reason: str,
-    ) -> None:
-        """Set status='rejected', record reviewer and reason."""
+    ) -> bool:
+        """Set status='rejected', record reviewer and reason.
+
+        Only a user whose status is ``pending_approval`` when the update runs
+        is changed. False when there was none: someone else decided first.
+        """
 
     # -- api keys ------------------------------------------------------------
 

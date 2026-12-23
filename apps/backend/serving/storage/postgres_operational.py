@@ -2630,16 +2630,18 @@ class PostgresOperationalStore(
         *,
         admin_id: str,
         note: str | None = None,
-    ) -> None:
-        """Set status='active', record reviewer and note."""
+    ) -> bool:
+        """Set status='active', record reviewer and note; False when no longer pending."""
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            status = await conn.execute(
                 "UPDATE users SET status = 'active', approval_note = $1, "
-                "reviewed_at = NOW(), reviewed_by = $2 WHERE id = $3",
+                "reviewed_at = NOW(), reviewed_by = $2 "
+                "WHERE id = $3 AND status = 'pending_approval'",
                 note,
                 admin_id,
                 user_id,
             )
+        return status == "UPDATE 1"
 
     async def approve_users(
         self,
@@ -2678,16 +2680,18 @@ class PostgresOperationalStore(
         *,
         admin_id: str,
         reason: str,
-    ) -> None:
-        """Set status='rejected', record reviewer and reason."""
+    ) -> bool:
+        """Set status='rejected', record reviewer and reason; False when no longer pending."""
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            status = await conn.execute(
                 "UPDATE users SET status = 'rejected', approval_note = $1, "
-                "reviewed_at = NOW(), reviewed_by = $2 WHERE id = $3",
+                "reviewed_at = NOW(), reviewed_by = $2 "
+                "WHERE id = $3 AND status = 'pending_approval'",
                 reason,
                 admin_id,
                 user_id,
             )
+        return status == "UPDATE 1"
 
     # -- api keys ------------------------------------------------------------
 

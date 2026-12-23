@@ -490,9 +490,9 @@ class CachedOperationalStore(OperationalStore):
         await self.invalidate_user_auth_caches(user_id)
         return counts
 
-    async def approve_user(self, user_id: str, *, admin_id: str, note: str | None = None) -> None:
+    async def approve_user(self, user_id: str, *, admin_id: str, note: str | None = None) -> bool:
         """Delegate then invalidate user + auth caches."""
-        await self._store.approve_user(user_id, admin_id=admin_id, note=note)
+        approved = await self._store.approve_user(user_id, admin_id=admin_id, note=note)
         await self._cache.delete(self._user_key(user_id))
         # These two move ``users.status``, so they invalidate the auth
         # namespace like every other status write. It used to be enough to drop
@@ -502,6 +502,7 @@ class CachedOperationalStore(OperationalStore):
         # state the account is in -- so without this a decision leaves rejection
         # rows labelled ``user_pending_approval`` for the rest of the TTL.
         await self.invalidate_user_auth_caches(user_id)
+        return approved
 
     async def approve_users(
         self, user_ids: list[str], *, admin_id: str, note: str | None = None
@@ -515,12 +516,13 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(row["id"])
         return approved
 
-    async def reject_user(self, user_id: str, *, admin_id: str, reason: str) -> None:
+    async def reject_user(self, user_id: str, *, admin_id: str, reason: str) -> bool:
         """Delegate then invalidate user + auth caches."""
-        await self._store.reject_user(user_id, admin_id=admin_id, reason=reason)
+        rejected = await self._store.reject_user(user_id, admin_id=admin_id, reason=reason)
         await self._cache.delete(self._user_key(user_id))
         # Same reason as approve_user above.
         await self.invalidate_user_auth_caches(user_id)
+        return rejected
 
     async def invalidate_auth_caches(self) -> None:
         """Evict all cached auth-context entries (cache-only, no DB write).
