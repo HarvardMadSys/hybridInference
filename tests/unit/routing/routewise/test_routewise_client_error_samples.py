@@ -73,7 +73,7 @@ def test_other_statuses_do_not(status):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", _ENDPOINT_FAULTS)
+@pytest.mark.parametrize("status", [None, 401, 429, 503])
 def test_an_endpoint_fault_is_still_a_penalty_sample(status):
     router, _a, _b = _make_router_with_two_api()
 

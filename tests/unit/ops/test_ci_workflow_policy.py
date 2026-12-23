@@ -577,13 +577,46 @@ def test_compose_jobs_cannot_strand_docker_volumes() -> None:
 def test_the_test_database_leaves_no_volume_on_a_self_hosted_runner() -> None:
     """The runner removes service containers without `-v`.
 
-    postgres:15 declares its data directory a volume, so each shard of a dev
-    push stranded an anonymous volume on the self-hosted runner. Mounting
+    postgres:15 declares its data directory a volume, so each dev push
+    stranded anonymous volumes on the self-hosted runner. Mounting
     tmpfs at that path means Docker never creates one.
     """
     service = _workflow("ci.yml")["jobs"]["test"]["services"]["postgres"]
 
     assert "--tmpfs /var/lib/postgresql/data:" in service["options"]
+
+
+def test_a_superseded_run_stops_its_jobs() -> None:
+    """``always()`` on a job outlives cancellation, and the newer run waits for it.
+
+    CI Gate alone keeps it: a cancelled run must not read as a passed gate.
+    """
+    jobs = _workflow("ci.yml")["jobs"]
+    assert [name for name, job in jobs.items() if "always()" in str(job.get("if", ""))] == [
+        "ci-gate"
+    ]
+
+
+def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() -> None:
+    """The unit shards start no PostgreSQL, and a test there that wants one fails, not skips."""
+    job = _workflow("ci.yml")["jobs"]["test"]
+    assert job["services"]["postgres"]["image"] == (
+        "${{ matrix.shard == 'db' && 'postgres:15' || '' }}"
+    )
+
+    runs = {step["if"]: step for step in job["steps"] if "uv run pytest" in step.get("run", "")}
+    assert len(runs) == 2
+    database = runs["matrix.shard == 'db'"]
+    units = runs["matrix.shard != 'db' && steps.pytest-shard.outputs.has_tests == 'true'"]
+    # Between them the two selections leave out only the external tier.
+    assert '-m "not external and dbtest"' in database["run"]
+    assert '-m "not external and not dbtest"' in units["run"]
+    for step in (database, units):
+        assert step["env"]["TEST_DB_REQUIRED"] == "1"
+    assert units["env"]["TEST_DB_PORT"] == "1"
+    # CI Observability and the shard balance read these.
+    assert "-p ops.ci.pytest_file_durations" in units["run"]
+    assert "PYTEST_FILE_DURATIONS_OUTPUT" in units["env"]
 
 
 def test_tutorial_e2e_is_isolated_cleans_up_and_reaches_the_gate() -> None:

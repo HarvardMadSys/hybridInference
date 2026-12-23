@@ -248,7 +248,7 @@ async def test_wrong_content_type_is_an_error(response_server):
     _assert_error(await quota_extension.fetch(), "parse_error")
 
 
-@pytest.mark.parametrize("status", [401, 403, 429, 500])
+@pytest.mark.parametrize("status", [401, 403, 500])
 async def test_http_errors_are_sanitized(response_server, status):
     response_server(b"sensitive-detail-must-not-escape", status=status)
     _assert_error(

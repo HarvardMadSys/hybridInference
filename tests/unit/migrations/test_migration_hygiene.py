@@ -109,23 +109,21 @@ def test_every_revision_id_fits_the_version_table():
     assert [r for r in code_chain() if len(r) > 32] == []
 
 
-@pytest.mark.parametrize(
-    "path",
-    [*_revision_files(), *sorted(BASELINE.glob("*.py"))],
-    ids=lambda p: p.relative_to(MIGRATIONS_DIR).as_posix(),
-)
-def test_history_does_not_import_the_service(path):
+def test_history_does_not_import_the_service():
     """A revision runs the same way forever, however ``serving`` changes."""
-    for node in ast.walk(ast.parse(path.read_text())):
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names = [node.module or ""]
-        else:
-            continue
-        assert not [n for n in names if n == "serving" or n.startswith("serving.")], (
-            f"{path.name} imports {names}"
-        )
+    files = [*_revision_files(), *sorted(BASELINE.glob("*.py"))]
+    assert files
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            assert not [n for n in names if n == "serving" or n.startswith("serving.")], (
+                f"{path.name} imports {names}"
+            )
 
 
 def test_the_baseline_is_frozen():

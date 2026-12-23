@@ -191,23 +191,28 @@ async def test_a_messages_stream_with_every_provider_down_is_a_503_not_a_stream(
 # -- header lookups: case-insensitive, first value of a repeated header -------------
 
 
-_SESSION_VARIANTS = [
-    pytest.param([("x-session-id", "s-1")], id="lower"),
-    pytest.param([("x-SeSsIoN-iD", "s-1"), ("X-Session-Id", "s-2")], id="repeated"),
-]
+_SESSION_VARIANTS = {
+    "lower": [("x-session-id", "s-1")],
+    "repeated": [("x-SeSsIoN-iD", "s-1"), ("X-Session-Id", "s-2")],
+}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", _SESSION_VARIANTS)
 @pytest.mark.parametrize(
-    ("path", "body"),
+    ("path", "body", "headers"),
     [
-        pytest.param("/v1/chat/completions", _chat(MID), id="chat"),
-        pytest.param("/v1/messages", _anthropic(MID), id="messages"),
-        pytest.param(
-            "/v1/responses", {"model": MID, "input": "hi", "store": False}, id="responses"
+        *(
+            pytest.param("/v1/chat/completions", _chat(MID), headers, id=f"chat-{name}")
+            for name, headers in _SESSION_VARIANTS.items()
         ),
-        pytest.param("/completion", _chat(MID), id="compat"),
+        pytest.param("/v1/messages", _anthropic(MID), _SESSION_VARIANTS["repeated"], id="messages"),
+        pytest.param(
+            "/v1/responses",
+            {"model": MID, "input": "hi", "store": False},
+            _SESSION_VARIANTS["repeated"],
+            id="responses",
+        ),
+        pytest.param("/completion", _chat(MID), _SESSION_VARIANTS["repeated"], id="compat"),
     ],
 )
 async def test_the_session_header_is_read_in_any_case_and_first_value_wins(
@@ -475,10 +480,8 @@ class _Embedder:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headers", _SESSION_VARIANTS)
-async def test_the_embeddings_session_header_is_read_in_any_case(
-    mock_db_pools, mock_log_store, headers
-):
+async def test_the_embeddings_session_header_is_read_in_any_case(mock_db_pools, mock_log_store):
+    headers = _SESSION_VARIANTS["repeated"]
     embedder = _Embedder()
     router = FixedRouter()
     router.register_embedding_route("emb", [(embedder, 1.0)], aliases=[], required_role="free")

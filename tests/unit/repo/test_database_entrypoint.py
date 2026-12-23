@@ -23,6 +23,7 @@ point's own tests drive it. Code that hands connection settings to gateway code
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -115,17 +116,36 @@ def _direct_connects(tree: ast.AST) -> list[tuple[int, str]]:
     return found
 
 
-def _violations() -> list[str]:
-    problems: list[str] = []
+#: What the scans below find in one file: its database uses, and its literal fence secrets.
+Findings = tuple[list[tuple[int, str]], list[tuple[int, str]]]
+
+
+@functools.cache
+def _scanned_files() -> dict[str, Findings]:
+    """What each scanned file holds, by path; every file is parsed once for all the tests."""
+    found: dict[str, Findings] = {}
     for root in SCANNED:
         for path in sorted(root.rglob("*.py")):
             relative = path.relative_to(REPO).as_posix()
-            if relative in ALLOWED:
+            source = path.read_text(encoding="utf-8")
+            if not any(name in source for name in ("environ", "getenv", "asyncpg", "fence_secret")):
+                found[relative] = ([], [])  # every finding below names one of them
                 continue
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
-            for line, what in _env_reads(tree) + _direct_connects(tree):
-                problems.append(f"{relative}:{line}: {what}")
-    return problems
+            tree = ast.parse(source, filename=relative)
+            found[relative] = (
+                _env_reads(tree) + _direct_connects(tree),
+                _fence_secret_literals(tree),
+            )
+    return found
+
+
+def _violations() -> list[str]:
+    return [
+        f"{relative}:{line}: {what}"
+        for relative, (uses, _) in _scanned_files().items()
+        if relative not in ALLOWED
+        for line, what in uses
+    ]
 
 
 def test_database_is_reached_only_through_the_entrypoint() -> None:
@@ -222,22 +242,20 @@ def test_every_test_uses_the_one_fence_secret() -> None:
     """The fence pins the first secret it sees into a database, and test
     databases are shared and reused; a second literal fails whichever suite runs
     second. Use ``postgres.FENCE_SECRET``."""
-    problems = []
-    for root in SCANNED:
-        for path in sorted(root.rglob("*.py")):
-            relative = path.relative_to(REPO).as_posix()
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=relative)
-            for line, value in _fence_secret_literals(tree):
-                if (relative, value) not in FENCE_SECRET_LITERALS:
-                    problems.append(f"{relative}:{line}: fence_secret={value!r}")
+    problems = [
+        f"{relative}:{line}: fence_secret={value!r}"
+        for relative, (_, literals) in _scanned_files().items()
+        for line, value in literals
+        if (relative, value) not in FENCE_SECRET_LITERALS
+    ]
     assert not problems, "Use tests.fixtures.postgres.FENCE_SECRET:\n  " + "\n  ".join(problems)
 
 
 def test_fence_secret_exemptions_are_still_used() -> None:
     stale = []
-    for (relative, value), _why in FENCE_SECRET_LITERALS.items():
-        tree = ast.parse((REPO / relative).read_text(encoding="utf-8"))
-        if value not in {found for _line, found in _fence_secret_literals(tree)}:
+    for relative, value in FENCE_SECRET_LITERALS:
+        _, literals = _scanned_files().get(relative, ([], []))
+        if value not in {found for _line, found in literals}:
             stale.append((relative, value))
     assert not stale, stale
 

@@ -28,6 +28,8 @@ _EXPECTED_EXPORTS = {
 @pytest.mark.unit
 def test_the_public_module_exports_exactly_the_backend_contract() -> None:
     assert set(backends.__all__) == _EXPECTED_EXPORTS
+    for name in backends.__all__:
+        assert getattr(backends, name) is not None
 
 
 @pytest.mark.unit

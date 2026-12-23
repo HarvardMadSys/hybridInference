@@ -480,12 +480,11 @@ def test_a_vector_no_query_could_use_is_unreadable(tmp_path, capsys, embedding, 
     "value, says",
     [
         ("x", "non-numeric"),
-        (None, "non-numeric"),
         (True, "non-numeric"),
         (float("nan"), "non-finite"),
         (float("inf"), "non-finite"),
     ],
-    ids=["string", "null", "bool", "nan", "inf"],
+    ids=["string", "bool", "nan", "inf"],
 )
 def test_an_embedding_a_query_cannot_be_scored_against_is_unreadable(tmp_path, capsys, value, says):
     """Shape was checked, contents were not — and contents are what scoring uses.

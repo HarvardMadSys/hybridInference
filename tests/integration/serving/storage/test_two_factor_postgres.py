@@ -27,18 +27,18 @@ async def scratch():
 
 
 @pytest.fixture
-async def store(scratch):
-    await mig.upgrade(scratch, "0019_two_factor")
-    pool = await postgres.create_pool(database=scratch, min_size=1, max_size=8)
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO users (id, email, password_hash, user_name) VALUES "
-                "('u-ann', 'ann@x.test', 'h', 'ann'), ('u-bob', 'bob@x.test', 'h', 'bob')"
-            )
-        yield PostgresOperationalStore(pool)
-    finally:
-        await pool.close()
+async def store():
+    async with mig.migrated_database("0019_two_factor") as database:
+        pool = await postgres.create_pool(database=database, min_size=1, max_size=8)
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO users (id, email, password_hash, user_name) VALUES "
+                    "('u-ann', 'ann@x.test', 'h', 'ann'), ('u-bob', 'bob@x.test', 'h', 'bob')"
+                )
+            yield PostgresOperationalStore(pool)
+        finally:
+            await pool.close()
 
 
 async def _session(store, user_id: str, sid: str, *, days: int = 1) -> None:

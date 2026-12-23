@@ -430,8 +430,10 @@ ROUTES = [
 ]
 
 
-@pytest.mark.parametrize("unavailable", ["disabled", "missing-store"])
-@pytest.mark.parametrize(("method", "path"), ROUTES)
+@pytest.mark.parametrize(
+    ("method", "path", "unavailable"),
+    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+)
 async def test_unavailable_surface_is_404_before_authentication(
     client, settings, services, unavailable, method, path
 ):

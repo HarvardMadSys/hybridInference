@@ -119,19 +119,32 @@ async def test_unbilled_work_is_refused_with_a_400_before_dispatch(
     assert row["reason"] == error["message"]
 
 
-@pytest.mark.parametrize(
-    "recorded",
-    [
-        # One session with a refused request; the adapter's test replays them all.
-        pytest.param(request, id=name)
-        for name, request in claude_code_session_requests()
-        if "auto-interactive-claude-opus-5-5-sonnet-" in name
-    ],
-)
+def _distinct_requests() -> list[Any]:
+    """The recorded requests, one of each kind the route tells apart.
+
+    The adapter's own test replays every one of them.
+    """
+    kinds: dict[Any, Any] = {}
+    for name, request in claude_code_session_requests():
+        body = request["body"]
+        kind = (
+            request["answered"]["status"],
+            request["path"],
+            request["anthropic-beta"],
+            body.get("stream"),
+            tuple(sorted(body)),
+            tuple(sorted({str(tool.get("type")) for tool in body.get("tools", [])})),
+            "system" in {message["role"] for message in body["messages"]},
+        )
+        kinds.setdefault(kind, pytest.param(request, id=name))
+    return list(kinds.values())
+
+
+@pytest.mark.parametrize("recorded", _distinct_requests())
 async def test_each_request_of_a_claude_code_session_is_answered_as_it_was(
     anthropic_test_client, upstream, rejections, recorded
 ):
-    """Every request of the session, replayed to its path with its headers, in its mode.
+    """Each kind of request of the recorded sessions, replayed to its path with its headers, in its mode.
 
     Its model is replaced by the Anthropic name of the test app's native route. The
     request Claude Code saw refused is refused with the same 400, body and message,

@@ -20,8 +20,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
 
 @pytest.fixture
 async def pool():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=4)
         try:
             yield pool

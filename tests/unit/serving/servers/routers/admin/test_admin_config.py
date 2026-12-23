@@ -1456,9 +1456,9 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
 # --- the security classification (review L8) --------------------------------
 
 
-@pytest.mark.parametrize("key", ["SITE_NAME", "FAILED_REQUEST_ALERT_THRESHOLD"])
-async def test_routine_settings_are_not_security_relevant(config_client, key) -> None:
-    assert not app_config.security_relevant(key)
+async def test_routine_settings_are_not_security_relevant(config_client) -> None:
+    for key in ("SITE_NAME", "FAILED_REQUEST_ALERT_THRESHOLD"):
+        assert not app_config.security_relevant(key), key
 
 
 def _route(**overrides: Any) -> dict[str, Any]:
@@ -2132,7 +2132,11 @@ async def test_the_admin_token_cannot_lift_a_sign_up_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS[1:3])
+@pytest.mark.parametrize(
+    ("key", "lifted", "stored", "held"),
+    # A rate and the switch; the admin token's test holds the rule to every limit.
+    [SIGN_UP_LIMITS[0], SIGN_UP_LIMITS[2]],
+)
 async def test_a_sign_up_limit_needs_the_administrators_password(
     console_admin, key, lifted, stored, held
 ) -> None:
@@ -2166,7 +2170,7 @@ async def test_a_sign_up_limit_needs_the_administrators_password(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS[1:3])
+@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS[:1])
 async def test_a_restore_lists_a_sign_up_limit_and_the_admin_token_cannot_make_it(
     config_client, key, _lifted, stored, _held
 ) -> None:

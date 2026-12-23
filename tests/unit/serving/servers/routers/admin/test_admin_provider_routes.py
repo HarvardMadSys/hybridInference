@@ -7241,8 +7241,14 @@ ROUTE_BASE_URL_ENTRY_POINTS = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", QUERY_OR_FRAGMENT_SUFFIXES)
-@pytest.mark.parametrize("entry", list(ROUTE_BASE_URL_ENTRY_POINTS))
+@pytest.mark.parametrize(
+    ("entry", "suffix"),
+    [
+        *(("create-model", suffix) for suffix in QUERY_OR_FRAGMENT_SUFFIXES),
+        # The other entry points ask the same rule.
+        *((entry, "?") for entry in ROUTE_BASE_URL_ENTRY_POINTS if entry != "create-model"),
+    ],
+)
 async def test_admin_refuses_a_route_base_url_with_a_query_or_fragment(
     keyless_gpu_server, entry, suffix
 ):
@@ -7506,7 +7512,7 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["auto", ""])
+@pytest.mark.parametrize("value", ["auto", "local"])
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(

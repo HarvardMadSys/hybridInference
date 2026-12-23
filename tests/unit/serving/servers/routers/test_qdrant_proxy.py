@@ -887,12 +887,12 @@ class TestTenantLimits:
         }
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("key", ["m", "payload_m"])
     @pytest.mark.parametrize(
-        "value",
+        ("key", "value"),
         [
-            pytest.param(64.0, id="float"),
-            pytest.param(True, id="boolean"),
+            pytest.param("m", 64.0, id="float"),
+            pytest.param("m", True, id="boolean"),
+            pytest.param("payload_m", True, id="payload_m"),
         ],
     )
     async def test_an_hnsw_size_that_is_not_a_whole_number_is_refused(
@@ -1234,7 +1234,6 @@ class TestOptionsThatAreNotObjects:
         [
             # An m and an ef_construct of 100,000.
             pytest.param([100000, 100000], id="sizes"),
-            # An m of 0, which builds no graph, kept in memory.
             pytest.param("m=100000", id="text"),
         ],
     )
@@ -2957,26 +2956,28 @@ class TestPayloadUpdates:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "body",
+        ("method", "body"),
         [
             # One small request would write the payload to every point.
-            pytest.param({"payload": {"tag": "x"}, "filter": {"must": []}}, id="filter"),
+            pytest.param("POST", {"payload": {"tag": "x"}, "filter": {"must": []}}, id="filter"),
             pytest.param(
+                "POST",
                 {"payload": {"tag": "x"}, "points": [1], "filter": {"must": []}},
                 id="points-and-filter",
             ),
-            pytest.param({"payload": {"tag": "x"}}, id="no-points"),
-            pytest.param({"payload": "x", "points": [1]}, id="payload-not-an-object"),
+            pytest.param("POST", {"payload": {"tag": "x"}}, id="no-points"),
+            pytest.param("POST", {"payload": "x", "points": [1]}, id="payload-not-an-object"),
             # Qdrant writes the payload wherever in each point a key (a JSON
             # path) leads: a[] is every element of the array a, so one small
             # request could write it thousands of times into one point.
-            pytest.param({"payload": {"tag": "x"}, "points": [1], "key": "meta"}, id="key"),
+            pytest.param("POST", {"payload": {"tag": "x"}, "points": [1], "key": "meta"}, id="key"),
+            pytest.param("PUT", {"payload": {"tag": "x"}, "filter": {"must": []}}, id="put"),
         ],
     )
     async def test_a_payload_update_names_its_points(
-        self, client: AsyncClient, mock_upstream, body: dict
+        self, client: AsyncClient, mock_upstream, method: str, body: dict
     ):
-        resp = await client.request("POST", "/v1/qdrant/collections/mine/points/payload", json=body)
+        resp = await client.request(method, "/v1/qdrant/collections/mine/points/payload", json=body)
 
         assert resp.status_code == status.HTTP_403_FORBIDDEN
         assert mock_upstream.requests == []
