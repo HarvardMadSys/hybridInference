@@ -667,10 +667,11 @@ async def test_p2_9_update_provider_route_state_tx_compensation_owned_revision(
             db.bump(MODEL_ID)
         raise RuntimeError("injected post-commit reconcile failure")
 
-    monkeypatch.setattr(provider_routes, "_reconcile_model_via_runtime", failing_reconcile)
-    monkeypatch.setattr(provider_routes, "_reconcile_after_rollback_locked", AsyncMock())
+    from fastapi import HTTPException
 
-    with pytest.raises(RuntimeError, match="injected post-commit reconcile failure"):
+    monkeypatch.setattr(provider_routes, "_reconcile_model_via_runtime", failing_reconcile)
+
+    with pytest.raises(HTTPException) as exc_info:
         await provider_routes.update_provider_route_state(
             f"{MODEL_ID}/{r1}",
             UpdateProviderRouteStateRequest(disabled=False),
@@ -680,12 +681,29 @@ async def test_p2_9_update_provider_route_state_tx_compensation_owned_revision(
             op_store=store,
         )
 
+    assert exc_info.value.status_code == 503
+    assert "Configuration was saved" in exc_info.value.detail
+    assert "injected post-commit reconcile failure" in exc_info.value.detail
+    provider_routes.log_admin_action.assert_awaited_once()
+    assert provider_routes.log_admin_action.await_args.kwargs["action"] == (
+        "routing.provider_routes.enable"
+    )
+    assert provider_routes.log_admin_action.await_args.kwargs["details"]["refresh_pending"] is True
+    assert MODEL_ID in services.routing_retry_models
     if concurrent_bump:
-        # Compensation detected the newer owned revision and did NOT clobber concurrent DB state.
+        # Post-commit refresh failure never rolls back or clobbers a newer concurrent DB commit.
         assert db.route_states[(MODEL_ID, r1)] == (False, True)
     else:
-        # Owned revision still matched -> compensation rolled DB back to previous disabled=True.
-        assert db.route_states[(MODEL_ID, r1)] == (True, False)
+        # Committed DB state (enabled -> default absent row) is durable and converges on retry.
+        assert (MODEL_ID, r1) not in db.route_states
+
+    monkeypatch.undo()
+    sync = RoutingSynchronizer(services, FakeSyncPool(db))
+    assert await sync.refresh() is True
+    assert MODEL_ID not in services.routing_retry_models
+    expected_removed = concurrent_bump
+    assert services.route_state_resolver.get(MODEL_ID, r1).disabled is False
+    assert services.route_state_resolver.get(MODEL_ID, r1).removed is expected_removed
 
 
 @pytest.mark.asyncio
@@ -748,3 +766,193 @@ async def test_p2_10_draining_bundle_unregisters_removed_provider_from_dynamic_k
     assert v1.drained is True
     assert custom_provider not in dynamic_keys.get_known_providers()
     assert custom_provider not in sync.undefined_providers
+
+
+@pytest.mark.asyncio
+async def test_pr3_preflight_failure_performs_zero_db_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3 invariant: preflight refusal fails before any DB write and leaves live state intact."""
+    from fastapi import HTTPException
+
+    from routing.routewise.envelope import EnvelopeNotCalibratedError
+
+    services, db, store, rec = make_default_world()
+    seed_cloud_candidate(db, route_id=f"{MODEL_ID}:r1", port=9101)
+    await rec.reconcile_model(MODEL_ID)
+    before_bundle = rec.live_table.resolve(MODEL_ID)
+    before_rev = db.revisions.get(MODEL_ID, 0)
+    monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+
+    def fail_calibration(_self: Any) -> None:
+        raise EnvelopeNotCalibratedError("envelope not calibrated")
+
+    monkeypatch.setattr(RouteWiseRouter, "_validate_envelope_calibration", fail_calibration)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await provider_routes.update_provider_route_strategy(
+            MODEL_ID,
+            SimpleNamespace(strategy="routewise"),
+            admin_id="admin-1",
+            actor=AuditActor(type="admin", id="admin-1"),
+            services=services,
+            op_store=store,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert db.settings[f"model_router_strategy:{MODEL_ID}"] == "fixed"
+    assert db.revisions.get(MODEL_ID, 0) == before_rev
+    assert rec.live_table.resolve(MODEL_ID) is before_bundle
+
+
+@pytest.mark.asyncio
+async def test_pr3_stale_write_rejected_with_409_and_zero_db_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3 invariant: stale optimistic lock fails with HTTP 409 and performs zero DB writes."""
+    from fastapi import HTTPException
+
+    from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
+
+    services, db, store, rec = make_default_world()
+    seed_cloud_candidate(db, route_id=f"{MODEL_ID}:r1", port=9101)
+    await rec.reconcile_model(MODEL_ID)
+    before_bundle = rec.live_table.resolve(MODEL_ID)
+    monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+    monkeypatch.setattr(RouteWiseRouter, "_validate_envelope_calibration", lambda _self: None)
+
+    class _TxConn:
+        @asynccontextmanager
+        async def transaction(self, **_kwargs: Any):
+            yield
+
+        async def fetchrow(self, _sql: str, _src: str) -> dict[str, Any]:
+            return {"epoch": db.epoch, "revision": db.revision, "contracts": {}}
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "FROM site_settings" in sql:
+                wanted = set(args[0]) if args else set()
+                return [
+                    {"key": k, "value": v, "updated_by": "test", "updated_at": None}
+                    for k, v in db.settings.items()
+                    if k in wanted
+                ]
+            return [{"model_id": k, "revision": v} for k, v in db.revisions.items()]
+
+        async def fetchval(self, _sql: str, mid: str) -> int | None:
+            return db.revisions.get(mid)
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _FakeTx:
+        @asynccontextmanager
+        async def connection(self):
+            yield _TxConn()
+
+        async def fetch_setting(self, key: str) -> str | None:
+            return db.settings.get(key)
+
+    class _FakeConfigStore:
+        @asynccontextmanager
+        async def transaction(self):
+            yield _FakeTx()
+
+        @asynccontextmanager
+        async def connection(self):
+            yield _TxConn()
+
+    store.on_connection = lambda _conn: store
+    config_store = _FakeConfigStore()
+    monkeypatch.setattr(app_config, "attached_store", lambda: config_store)
+
+    orig_read = StrategySnapshot.read
+
+    @classmethod  # type: ignore[misc]
+    async def read_then_concurrent_bump(cls, cfg_store: Any, op_st: Any, mid: str) -> Any:
+        snap = await orig_read.__func__(cls, cfg_store, op_st, mid)
+        # Concurrent admin commits after our snapshot read, advancing the model revision.
+        db.settings[f"model_router_strategy:{MODEL_ID}"] = "fixed"
+        db.bump(MODEL_ID)
+        return snap
+
+    monkeypatch.setattr(StrategySnapshot, "read", read_then_concurrent_bump)
+    set_setting_spy = AsyncMock()
+    monkeypatch.setattr(store, "set_setting", set_setting_spy, raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await provider_routes.update_provider_route_strategy(
+            MODEL_ID,
+            SimpleNamespace(strategy="routewise"),
+            admin_id="admin-1",
+            actor=AuditActor(type="admin", id="admin-1"),
+            services=services,
+            op_store=store,
+        )
+
+    assert exc_info.value.status_code == 409
+    set_setting_spy.assert_not_awaited()
+    assert db.settings[f"model_router_strategy:{MODEL_ID}"] == "fixed"
+    assert rec.live_table.resolve(MODEL_ID) is before_bundle
+
+
+@pytest.mark.asyncio
+async def test_pr3_post_commit_refresh_failure_queues_retry_and_converges_without_clobbering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3 invariant: post-commit refresh failure preserves DB & live state and converges cleanly."""
+    services, db, store, rec = make_default_world()
+    seed_cloud_candidate(db, route_id=f"{MODEL_ID}:r1", port=9101)
+    await rec.reconcile_model(MODEL_ID)
+    before_bundle = rec.live_table.resolve(MODEL_ID)
+    assert before_bundle is not None
+    assert before_bundle.strategy == "fixed"
+    monkeypatch.setattr(provider_routes, "log_admin_action", AsyncMock())
+    monkeypatch.setattr(RouteWiseRouter, "_validate_envelope_calibration", lambda _self: None)
+
+    async def fake_set_setting(key: str, value: str, _vtype: str, _updated_by: str) -> None:
+        db.settings[key] = value
+        db.bump(MODEL_ID)
+
+    monkeypatch.setattr(store, "set_setting", fake_set_setting, raising=False)
+
+    async def fail_reconcile(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("transient post-commit refresh failure")
+
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(rec, "reconcile_model_locked", fail_reconcile)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await provider_routes.update_provider_route_strategy(
+            MODEL_ID,
+            SimpleNamespace(strategy="routewise"),
+            admin_id="admin-1",
+            actor=AuditActor(type="admin", id="admin-1"),
+            services=services,
+            op_store=store,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert "Configuration was saved" in exc_info.value.detail
+    assert "transient post-commit refresh failure" in exc_info.value.detail
+    provider_routes.log_admin_action.assert_awaited_once()
+    assert provider_routes.log_admin_action.await_args.kwargs["action"] == (
+        "routing.provider_routes.strategy.update"
+    )
+    assert provider_routes.log_admin_action.await_args.kwargs["details"]["refresh_pending"] is True
+
+    # DB retains committed strategy; live table stays on prior bundle; model queued for retry.
+    assert db.settings[f"model_router_strategy:{MODEL_ID}"] == "routewise"
+    assert rec.live_table.resolve(MODEL_ID) is before_bundle
+    assert MODEL_ID in services.routing_retry_models
+
+    # Restore reconciler and run RoutingSynchronizer: live state converges to committed DB state.
+    monkeypatch.undo()
+    monkeypatch.setattr(RouteWiseRouter, "_validate_envelope_calibration", lambda _self: None)
+    sync = RoutingSynchronizer(services, FakeSyncPool(db))
+    assert await sync.refresh() is True
+    assert MODEL_ID not in services.routing_retry_models
+    converged = rec.live_table.resolve(MODEL_ID)
+    assert converged is not None
+    assert converged.strategy == "routewise"

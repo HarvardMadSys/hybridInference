@@ -21,6 +21,9 @@ ROUTING_RUNTIME_SUBMODULES = (
     "fence",
     "specs",
     "bundle",
+    "seeding",
+    "credentials",
+    "compiler",
     "reconciler",
 )
 

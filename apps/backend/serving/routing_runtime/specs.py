@@ -63,18 +63,14 @@ logger = get_logger(__name__)
 __all__ = [
     "CompiledEndpoint",
     "EndpointSpec",
-    "OpenRouterEndpointPricing",
     "adapter_route_type",
     "allowed_route_types",
     "canonical_base_url",
-    "capability_config_fields",
     "committed_model_strategy",
     "compile_endpoint",
-    "config_to_dict",
     "fetch_openrouter_endpoint_payload",
     "normalize_base_url",
     "origin_text",
-    "parse_openrouter_endpoint_pricing",
     "preserved_catalog_route_metadata",
     "refuse_openrouter_pin_elsewhere",
     "refuse_query_or_fragment",
@@ -213,7 +209,7 @@ def _validate_non_negative_weight(weight: float) -> float:
     return value
 
 
-def capability_config_fields(
+def _capability_config_fields(
     capabilities: Mapping[str, Any], *, declared: bool = True
 ) -> dict[str, Any]:
     """Return the ``ModelConfig`` fields a route declared with *capabilities* uses."""
@@ -257,7 +253,7 @@ def preserved_catalog_route_metadata(config: Any) -> dict[str, Any] | None:
     return kept or None
 
 
-def config_to_dict(
+def _config_to_dict(
     config: Any,
     *,
     strip_route_capabilities: bool = False,
@@ -354,7 +350,7 @@ def _template_fingerprint(template_config: Any | None) -> dict[str, Any] | None:
     if template_config is None:
         return None
     tpl_meta = getattr(template_config, "route_metadata", None) or {}
-    cloned = config_to_dict(template_config, strip_route_capabilities=False)
+    cloned = _config_to_dict(template_config, strip_route_capabilities=False)
     for transient in ("api_key", "api_keys", "route_metadata"):
         cloned.pop(transient, None)
     if cloned.get(EFFORT_MAP_FIELD):
@@ -697,7 +693,7 @@ class CompiledEndpoint:
 
 
 @dataclass(frozen=True)
-class OpenRouterEndpointPricing:
+class _OpenRouterEndpointPricing:
     """OpenRouter endpoint pricing normalized to USD per million tokens."""
 
     provider: str
@@ -762,10 +758,10 @@ def _openrouter_provider_matches(slug: str, provider: str) -> bool:
     return "/" not in provider and slug.split("/", 1)[0] == provider
 
 
-def parse_openrouter_endpoint_pricing(
+def _parse_openrouter_endpoint_pricing(
     payload: Mapping[str, Any],
     provider: str,
-) -> OpenRouterEndpointPricing | None:
+) -> _OpenRouterEndpointPricing | None:
     """Select the lowest-priced matching endpoint pricing from an OpenRouter discovery payload."""
     pin = provider.strip().lower()
     if not pin:
@@ -775,8 +771,8 @@ def parse_openrouter_endpoint_pricing(
     if not isinstance(endpoints, list):
         return None
 
-    exact_matches: list[OpenRouterEndpointPricing] = []
-    base_matches: list[OpenRouterEndpointPricing] = []
+    exact_matches: list[_OpenRouterEndpointPricing] = []
+    base_matches: list[_OpenRouterEndpointPricing] = []
     for endpoint in endpoints:
         if not isinstance(endpoint, Mapping):
             continue
@@ -786,7 +782,7 @@ def parse_openrouter_endpoint_pricing(
         pricing = _openrouter_endpoint_pricing(endpoint)
         if pricing is None:
             continue
-        option = OpenRouterEndpointPricing(provider=slug, pricing=pricing)
+        option = _OpenRouterEndpointPricing(provider=slug, pricing=pricing)
         if slug == pin:
             exact_matches.append(option)
         elif _openrouter_provider_matches(slug, pin):
@@ -882,7 +878,7 @@ async def resolve_openrouter_endpoint_pricing_with_status(
             pinned_provider,
             RoutingBadGatewayError(f"OpenRouter provider discovery failed: {detail}"),
         )
-    resolved = parse_openrouter_endpoint_pricing(payload, pinned_provider)
+    resolved = _parse_openrouter_endpoint_pricing(payload, pinned_provider)
     if resolved is None:
         logger.warning(
             "OpenRouter endpoint pricing unavailable for model=%s provider=%s",
@@ -1192,7 +1188,17 @@ def _validate_endpoint_target_and_admission(spec: EndpointSpec, target: Provider
                 f"runtime candidate key_provider {spec.key_provider!r} does not match "
                 f"provider target key_provider {target.key_provider!r}"
             )
-    elif base_kind != target_base_kind and base_kind != "openai_compat":
+    elif (
+        base_kind != target_base_kind
+        and base_kind != "openai_compat"
+        and not (
+            spec.origin == "catalog_override"
+            and base_kind not in ADAPTER_FACTORIES
+            and base_kind != "openrouter"
+            and target_base_kind not in ADAPTER_FACTORIES
+            and target_base_kind != "openrouter"
+        )
+    ):
         raise RoutingValidationError(
             f"adapter_kind {spec.adapter_kind!r} is incompatible with target {target.kind!r}"
         )
@@ -1286,7 +1292,7 @@ def compile_endpoint(
             and same_upstream_target(target, tpl_provider)
         )
         same_endpoint = bool(same_prov and spec_url is not None and spec_url == tpl_url)
-        cfg = config_to_dict(
+        cfg = _config_to_dict(
             template_config,
             strip_route_capabilities=not same_endpoint,
             same_provider=same_prov,
@@ -1386,13 +1392,13 @@ def compile_endpoint(
     if spec.origin in ("runtime_candidate", "catalog_override") and spec.pricing is None:
         _apply_openrouter_endpoint_pricing_to_cfg(cfg, spec=spec)
     if spec.capabilities is not None:
-        cfg.update(capability_config_fields(spec.capabilities, declared=True))
+        cfg.update(_capability_config_fields(spec.capabilities, declared=True))
         route_metadata["declared_capabilities"] = True
     elif spec.origin == "runtime_candidate":
         route_metadata.pop("declared_capabilities", None)
         if template_config is not None:
             cfg.update(
-                capability_config_fields(
+                _capability_config_fields(
                     {
                         **_baseline_capabilities_from_config(template_config),
                         EFFORT_MAP_FIELD: None,
@@ -1407,7 +1413,7 @@ def compile_endpoint(
             base_declared = bool(
                 tpl_meta_caps.get("capability_baseline_token_limits_declared", False)
             )
-            cfg.update(capability_config_fields(true_baseline, declared=base_declared))
+            cfg.update(_capability_config_fields(true_baseline, declared=base_declared))
             cfg[EFFORT_MAP_FIELD] = dict(true_baseline.get(EFFORT_MAP_FIELD) or {})
     baseline_effort = cfg.get(EFFORT_MAP_FIELD)
     if spec.capability_override is not None:
@@ -1423,7 +1429,7 @@ def compile_endpoint(
         route_metadata["capability_baseline_token_limits_declared"] = bool(
             cfg.get("token_limits_declared", False)
         )
-        override_fields = capability_config_fields(spec.capability_override, declared=True)
+        override_fields = _capability_config_fields(spec.capability_override, declared=True)
         if spec.capability_override.get(EFFORT_MAP_FIELD) is None and baseline_effort:
             override_fields[EFFORT_MAP_FIELD] = dict(baseline_effort)
         cfg.update(override_fields)
