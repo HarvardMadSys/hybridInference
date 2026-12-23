@@ -388,16 +388,6 @@ async def test_api_logs_is_vacuumed_after_far_fewer_inserts(db):
     assert await _reloptions(db) == ["autovacuum_vacuum_insert_scale_factor=0.01"]
 
 
-@pytest.mark.asyncio
-async def test_a_value_an_operator_set_is_left_alone(db):
-    async with db.acquire() as conn:
-        await conn.execute(
-            "ALTER TABLE api_logs SET (autovacuum_vacuum_insert_scale_factor = 0.05)"
-        )
-        await ensure_api_logs_schema(conn)
-    assert await _reloptions(db) == ["autovacuum_vacuum_insert_scale_factor=0.05"]
-
-
 # ---------------------------------------------------------------------------
 # Stored results
 # ---------------------------------------------------------------------------

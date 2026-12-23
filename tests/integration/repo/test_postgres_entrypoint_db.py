@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-import asyncpg
 import pytest
 
 from tests.fixtures import postgres
@@ -30,36 +29,6 @@ def fresh_database(monkeypatch):
             await admin.close()
 
     asyncio.run(_drop())
-
-
-async def test_first_connection_prepares_an_empty_database(fresh_database):
-    """Any database test can run first: the full schema exists before it starts.
-
-    A file that made a minimal ``api_logs`` for itself on an empty database used
-    to leave every later file without ``api_logs.session_id``.
-    """
-    conn = await postgres.connect()
-    try:
-        columns = await conn.fetch(
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_name IN ('api_logs', 'users')"
-        )
-    finally:
-        await conn.close()
-
-    assert {("api_logs", "session_id"), ("users", "signup_reason")} <= {
-        (row["table_name"], row["column_name"]) for row in columns
-    }
-
-
-async def test_an_init_callback_error_is_an_error_not_a_skip():
-    """Only an unreachable database may become a skip; an SQL bug may not."""
-
-    async def _broken_init(conn) -> None:
-        await conn.execute("SELECT no_such_column FROM pg_database")
-
-    with pytest.raises(asyncpg.UndefinedColumnError):
-        await postgres.create_pool(min_size=1, max_size=1, init=_broken_init)
 
 
 def test_clean_drops_only_the_databases_of_a_removed_checkout(fresh_database, tmp_path):

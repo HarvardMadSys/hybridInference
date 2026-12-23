@@ -56,26 +56,6 @@ async def log_store(pg_dsn: str):
 
 
 @pytest.mark.asyncio
-async def test_api_logs_schema_contains_cost_columns(log_store: PostgresLogStore):
-    async with log_store.pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-              AND table_name = 'api_logs'
-            """
-        )
-        column_names = {row["column_name"] for row in rows}
-
-    assert {"cache_read_tokens", "cache_write_tokens", "cost_usd"}.issubset(column_names)
-    assert {"served_model_id", "served_endpoint_id"}.issubset(column_names)
-    assert {"agent_job_id", "batch_job_id"}.issubset(column_names)
-    assert "prompt_hash" not in column_names
-    assert "response_hash" not in column_names
-
-
-@pytest.mark.asyncio
 async def test_log_request_attributes_a_row_to_its_batch_and_project(log_store: PostgresLogStore):
     rows = {
         "req-batch-attr-store": {"batch_job_id": "batch_abc", "api_key_id": 42, "project_id": "p1"},

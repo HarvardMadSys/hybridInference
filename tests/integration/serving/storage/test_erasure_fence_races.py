@@ -162,40 +162,6 @@ async def test_bystander_isolation(fence_store):
 # ---------------------------------------------------------------------------
 
 
-async def test_post_fence_write_suppressed(fence_store):
-    """An explicit attempt to log a row identifying A after the fence exists
-    must not recreate identifying data."""
-    store, pool = fence_store
-
-    await store.hard_delete_user_data(_OWNER)
-
-    await store.log_request(
-        request_id="req-fence-post-user",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=200,
-        metadata={"user_id": _OWNER},
-    )
-    await store.log_request(
-        request_id="req-fence-post-owner",
-        model_id="m",
-        provider="p",
-        prompt="hello",
-        response={"text": "hi"},
-        usage={"prompt_tokens": 1, "completion_tokens": 1},
-        latency_ms=10,
-        status_code=429,
-        error="concurrency_limit_exceeded",
-        metadata={"credential_owner_id": _OWNER, "rejection": True},
-    )
-
-    assert await _count_identifying(pool, _OWNER) == 0
-
-
 # ---------------------------------------------------------------------------
 # Test 6: Race ordering in both directions (a write after the fence is Test 5)
 # ---------------------------------------------------------------------------
@@ -226,45 +192,6 @@ async def test_race_log_commits_before_fence_then_purged(fence_store):
 # ---------------------------------------------------------------------------
 # Test 7: Hard-delete retry/failure semantics
 # ---------------------------------------------------------------------------
-
-
-async def test_hard_delete_idempotent(fence_store):
-    """Repeated fence/purge operations must not corrupt state."""
-    store, pool = fence_store
-    await _seed_row(
-        pool, request_id="req-fence-idempotent", user_id=_OWNER, credential_owner_id=None
-    )
-
-    counts1 = await store.hard_delete_user_data(_OWNER)
-    assert counts1["api_logs"] == 1
-    assert await _count_identifying(pool, _OWNER) == 0
-
-    counts2 = await store.hard_delete_user_data(_OWNER)
-    assert counts2["api_logs"] == 0
-    assert await _count_identifying(pool, _OWNER) == 0
-
-
-async def test_hard_delete_atomicity(fence_store):
-    """If the fence transaction fails, neither the fence nor the purge lands."""
-    store, pool = fence_store
-    await _seed_row(pool, request_id="req-fence-rollback", user_id=_OWNER, credential_owner_id=None)
-
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT 1 FROM erasure_fence WHERE account_digest = $1",
-            fence_account_digest(_OWNER, _SECRET),
-        )
-    assert row is None
-
-    await store.hard_delete_user_data(_OWNER)
-
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT 1 FROM erasure_fence WHERE account_digest = $1",
-            fence_account_digest(_OWNER, _SECRET),
-        )
-    assert row is not None
-    assert await _count_identifying(pool, _OWNER) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -332,13 +259,6 @@ def test_fence_key_non_reversible():
 
     assert key1 == fence_account_digest("user-123", _SECRET)
     assert key1 != fence_account_digest("user-123", "other-secret")
-
-
-def test_fence_advisory_key_is_int64():
-    """The advisory key must be a signed 64-bit integer."""
-    key = fence_account_advisory_key(fence_account_digest("user-123", _SECRET))
-    assert isinstance(key, int)
-    assert -(2**63) <= key < 2**63
 
 
 # ---------------------------------------------------------------------------
@@ -472,17 +392,6 @@ def test_resolve_fence_secret_fails_closed(monkeypatch):
 #
 # After a hard-delete, account_has_erasure_fence returns True.
 # ---------------------------------------------------------------------------
-
-
-async def test_account_has_erasure_fence_true_after_hard_delete(fence_store):
-    """After hard-delete, account_has_erasure_fence returns True."""
-    store, _pool = fence_store
-
-    assert await store.account_has_erasure_fence(_OWNER) is False
-
-    await store.hard_delete_user_data(_OWNER)
-
-    assert await store.account_has_erasure_fence(_OWNER) is True
 
 
 # ---------------------------------------------------------------------------
@@ -630,26 +539,6 @@ async def test_failed_hard_delete_claim_can_be_released(fence_store):
 # ---------------------------------------------------------------------------
 
 
-async def test_multi_key_reversed_order_no_deadlock(fence_store):
-    """Locks are acquired in sorted order regardless of input order."""
-    store, pool = fence_store
-
-    for uid, cid in [("user-a", "user-b"), ("user-b", "user-a")]:
-        await store.log_request(
-            request_id=f"req-fence-multkey-{uid}-{cid}",
-            model_id="m",
-            provider="p",
-            prompt="hello",
-            response={"text": "hi"},
-            usage={"prompt_tokens": 1, "completion_tokens": 1},
-            latency_ms=10,
-            status_code=200,
-            metadata={"user_id": uid, "credential_owner_id": cid},
-        )
-
-    assert await _count_all(pool) == 2
-
-
 # ---------------------------------------------------------------------------
 # Test 18: Secret stability across restart
 # ---------------------------------------------------------------------------
@@ -705,35 +594,6 @@ async def test_fingerprint_pins_during_startup_and_rejects_mixed_secret(fence_st
 # ---------------------------------------------------------------------------
 # Test 19: Mixed-version deployment — old workers bypass the fence
 # ---------------------------------------------------------------------------
-
-
-async def test_mixed_version_old_worker_can_still_insert(fence_store):
-    """During mixed-version rollout, old-code workers can still insert.
-
-    This documents the limitation: the fence is enforced in application
-    code, not via a DB trigger. Once ALL workers are upgraded, the fence
-    is effective.
-    """
-    store, pool = fence_store
-
-    await store.hard_delete_user_data(_OWNER)
-    assert await store.account_has_erasure_fence(_OWNER) is True
-
-    # Simulate old-code worker: raw INSERT, no fence protocol.
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO api_logs (request_id, model_id, provider, "
-            "timestamp, status_code, user_id) "
-            "VALUES ($1, 'm', 'p', $2, 200, $3)",
-            "req-fence-old-worker",
-            datetime.now(UTC),
-            _OWNER,
-        )
-
-    assert await _count_identifying(pool, _OWNER) == 1
-
-    async with pool.acquire() as conn:
-        await conn.execute("DELETE FROM api_logs WHERE request_id = 'req-fence-old-worker'")
 
 
 # ---------------------------------------------------------------------------

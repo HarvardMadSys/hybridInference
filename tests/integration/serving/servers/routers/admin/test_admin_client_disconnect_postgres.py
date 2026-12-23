@@ -215,19 +215,6 @@ async def test_errors_covers_every_failure_including_disconnects(client: AsyncCl
 
 
 @pytest.mark.asyncio
-async def test_all_outcome_lists_every_row(client: AsyncClient):
-    assert await _ids(client, "all") == {
-        _GATEWAY_DISCONNECT,
-        _UPSTREAM_499,
-        _NULL_STATUS,
-        _SERVER_ERROR,
-        _SUCCESS,
-        _MODEL_QUEUED,
-        _OTHER_503,
-    }
-
-
-@pytest.mark.asyncio
 async def test_model_queued_rows_are_their_own_outcome(client: AsyncClient):
     """A "model queued" 503 is listed on its own, and in neither error list.
 

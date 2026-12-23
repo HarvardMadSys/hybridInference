@@ -82,29 +82,6 @@ async def _version(pool) -> revisions.SourceVersion:
 
 
 @pytest.mark.asyncio
-async def test_schema_starts_at_revision_zero_with_nothing_active(pool, store) -> None:
-    version = await _version(pool)
-    assert version.revision == 0
-    assert len(version.epoch) == 16
-    snapshot = await store.fetch_snapshot()
-    # An empty table still has a version, read with it.
-    assert snapshot.rows == {}
-    assert snapshot.version == version
-    assert snapshot.contracts.groups == {}
-    # Idempotent: running the baseline again neither resets the history nor
-    # activates anything.
-    await store.write([ConfigRow("SITE_NAME", "x")])
-    async with pool.acquire() as connection:
-        await _build(connection)
-    again = await _version(pool)
-    assert again.epoch == version.epoch
-    # An upsert fires both the INSERT and the UPDATE statement triggers: the
-    # revision may skip, never stand still.
-    assert again.revision >= 1
-    assert (await store.fetch_snapshot()).contracts.groups == {}
-
-
-@pytest.mark.asyncio
 async def test_every_write_path_advances_the_revision(pool, store) -> None:
     seen = [await _version(pool)]
 

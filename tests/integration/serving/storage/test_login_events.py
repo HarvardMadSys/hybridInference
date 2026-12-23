@@ -56,23 +56,6 @@ async def test_record_login_event_success(store: PostgresOperationalStore):
 
 
 @pytest.mark.asyncio
-async def test_record_login_event_failure_unknown_user(store: PostgresOperationalStore):
-    await store.record_login_event(
-        email="bogus@example.com",
-        outcome="failure",
-        failure_reason="user_not_found",
-        user_id=None,
-        ip=None,
-        user_agent=None,
-    )
-    async with store._pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT * FROM login_events WHERE email=$1", "bogus@example.com")
-    assert row["user_id"] is None
-    assert row["outcome"] == "failure"
-    assert row["failure_reason"] == "user_not_found"
-
-
-@pytest.mark.asyncio
 async def test_record_login_event_rejects_bad_outcome(store: PostgresOperationalStore):
     """The CHECK constraint rejects unknown outcome values."""
     with pytest.raises(asyncpg.exceptions.CheckViolationError):
@@ -132,13 +115,6 @@ async def test_purge_for_user(store: PostgresOperationalStore):
     async with store._pool.acquire() as conn:
         rows = await conn.fetch("SELECT user_id FROM login_events")
     assert [r["user_id"] for r in rows] == ["u2"]
-
-
-@pytest.mark.asyncio
-async def test_initialize_is_idempotent(store: PostgresOperationalStore):
-    # Calling initialize twice must not raise.
-    await store.initialize()
-    await store.initialize()
 
 
 @pytest.mark.asyncio

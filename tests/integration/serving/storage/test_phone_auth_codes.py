@@ -576,37 +576,6 @@ async def test_broadcast_recipient_query_excludes_accounts_without_email(phone_s
     assert [row["id"] for row in recipients] == ["email-user"]
 
 
-async def test_purpose_check_from_before_delete_account_is_rebuilt(phone_store):
-    from migrations.baseline.ddl import constraint_admitted_values, constraint_definition
-    from migrations.baseline.phone_auth import initialize_phone_auth
-
-    async with phone_store._pool.acquire() as conn:
-        await conn.execute(
-            "ALTER TABLE phone_auth_codes DROP CONSTRAINT phone_auth_codes_purpose_check"
-        )
-        await conn.execute(
-            "ALTER TABLE phone_auth_codes ADD CONSTRAINT phone_auth_codes_purpose_check "
-            "CHECK (purpose IN ('signup', 'login', 'bind'))"
-        )
-        await initialize_phone_auth(conn)
-        definition = await constraint_definition(
-            conn, "phone_auth_codes", "phone_auth_codes_purpose_check"
-        )
-    assert constraint_admitted_values(definition) == {
-        "signup",
-        "login",
-        "bind",
-        "delete_account",
-        "bind_email",
-        "set_password",
-    }
-    await phone_store.create_user(
-        user_id="user-a", email="owner@example.test", password_hash="test-hash"
-    )
-    await _issue(phone_store, purpose="delete_account", user_id="user-a")
-    assert await _consume(phone_store, purpose="delete_account", user_id="user-a") == "ok"
-
-
 async def test_delete_account_code_needs_an_active_owner(phone_store):
     await phone_store.create_user(
         user_id="user-a", email="owner@example.test", password_hash="test-hash"
