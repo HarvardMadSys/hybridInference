@@ -977,13 +977,16 @@ async def test_restore_replaces_the_signup_domain_allowlist_and_refreshes_resolv
 
 
 @pytest.mark.asyncio
-async def test_restore_accepts_a_paused_batch_model_its_backup_exported(config_client) -> None:
+async def test_restore_sets_the_batch_caps_its_backup_holds_and_drops_the_rest(
+    config_client,
+) -> None:
     """A cap of 0 pauses a model's batch work; a backup taken meanwhile holds it."""
     client, _store, _audit = config_client
     services = client._transport.app.state.services
     services.batch_store = MagicMock()
-    services.batch_store.list_model_limits = AsyncMock(return_value={})
+    services.batch_store.list_model_limits = AsyncMock(return_value={"set-since": 3})
     services.batch_store.set_model_limit = AsyncMock()
+    services.batch_store.delete_model_limit = AsyncMock()
     bundle = await _exported(client)
     bundle["batch_model_limits"] = {"glm-4.6": 0}
 
@@ -993,6 +996,7 @@ async def test_restore_accepts_a_paused_batch_model_its_backup_exported(config_c
     services.batch_store.set_model_limit.assert_awaited_once_with(
         "glm-4.6", 0, updated_by="admin-token"
     )
+    services.batch_store.delete_model_limit.assert_awaited_once_with("set-since")
 
 
 def _security_bundle() -> dict[str, Any]:
