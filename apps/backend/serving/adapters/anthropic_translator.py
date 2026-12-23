@@ -31,6 +31,8 @@ from serving.utils.tool_json import loads_tool_json
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from serving.stream import StreamChunk
+
 # ---------------------------------------------------------------------------
 # Request translation: Anthropic -> OpenAI
 # ---------------------------------------------------------------------------
@@ -1155,7 +1157,6 @@ class OpenAIToAnthropicStreamTranslator:
         self._upstream_usage: dict[str, Any] | None = None
         self._upstream_routing: dict[str, Any] | None = None
         self._attempt_started_at: float | None = None
-        self._buffer = b""
 
     @property
     def routing(self) -> dict[str, Any] | None:
@@ -1183,18 +1184,16 @@ class OpenAIToAnthropicStreamTranslator:
             return None
         return openai_usage_record(self._upstream_usage)
 
-    def feed(self, chunk: bytes) -> Iterator[bytes]:
-        """Consume one OpenAI SSE chunk and yield zero or more Anthropic SSE frames.
+    def feed(self, chunk: StreamChunk) -> Iterator[bytes]:
+        """Consume one OpenAI stream chunk and yield zero or more Anthropic SSE frames.
 
         A finalized or aborted translator is terminal: further input is dropped
         rather than emitted after the terminal/error boundary.
         """
         if self._closed or self._aborted:
             return
-        self._buffer += chunk
-        while b"\n\n" in self._buffer:
-            frame, self._buffer = self._buffer.split(b"\n\n", 1)
-            yield from self._handle_frame(frame)
+        if isinstance(chunk, dict):
+            yield from self._handle_chunk(chunk)
 
     def finalize(self) -> Iterator[bytes]:
         """Flush any buffered state and emit the terminal message_delta / message_stop events."""
@@ -1265,19 +1264,6 @@ class OpenAIToAnthropicStreamTranslator:
         yield from self._close_visible_blocks()
 
     # -- internals --
-
-    def _handle_frame(self, frame: bytes) -> Iterator[bytes]:
-        for line in frame.split(b"\n"):
-            if not line.startswith(b"data: "):
-                continue
-            payload = line[len(b"data: ") :].strip()
-            if not payload or payload == b"[DONE]":
-                continue
-            try:
-                obj = json.loads(payload)
-            except (json.JSONDecodeError, RecursionError):
-                continue
-            yield from self._handle_chunk(obj)
 
     def _handle_chunk(self, obj: dict[str, Any]) -> Iterator[bytes]:
         raw_routing = obj.get("_routing")

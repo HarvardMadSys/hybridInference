@@ -8,7 +8,6 @@ copy of it; from here there is one.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -56,14 +55,14 @@ class _Adapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.roles.append(req_ctx.get().get(req_ctx.USER_ROLE))
         self.params.append(dict(params))
         if self.gate is not None:
             await self.gate.wait()
         yield self.format_stream_chunk(model=self.config.id, content="ok")
         if self.usage is not None:
-            yield f"data: {json.dumps({'choices': [], 'usage': self.usage})}\n\n"
+            yield {"choices": [], "usage": self.usage}
         yield done_sentinel()
 
 

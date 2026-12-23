@@ -24,7 +24,6 @@ chosen.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -260,14 +259,8 @@ class StreamOutcome:
 
 
 def _chunk_routing(chunk: Any) -> Any:
-    """Return the ``_routing`` block a chunk carries, parsing only a frame that can."""
-    payload = chunk if isinstance(chunk, dict) else {}
-    if isinstance(chunk, str) and chunk.startswith("data: ") and carries_routing(chunk):
-        try:
-            payload = json.loads(chunk[6:].strip())
-        except ValueError:
-            payload = {}
-    return payload.get("_routing") if isinstance(payload, dict) else None
+    """Return the ``_routing`` block a structured chunk carries, or None."""
+    return chunk.get("_routing") if isinstance(chunk, dict) else None
 
 
 async def stream_attempt(
@@ -278,7 +271,7 @@ async def stream_attempt(
     params: dict[str, Any],
     ledger: AttemptLedger,
     outcome: StreamOutcome,
-    lead_frame: Callable[[], str | None] | None = None,
+    lead_frame: Callable[[], dict[str, Any] | str | None] | None = None,
     stamp: Callable[[dict[str, Any]], None] | None = None,
     remember: Remember | None = None,
     left_unsent: LeftUnsent | None = None,

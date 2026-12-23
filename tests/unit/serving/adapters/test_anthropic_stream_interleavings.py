@@ -9,9 +9,7 @@ from serving.adapters.anthropic_translator import OpenAIToAnthropicStreamTransla
 
 
 def _frame(delta, finish=None):
-    return (
-        "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}) + "\n\n"
-    ).encode()
+    return {"choices": [{"delta": delta, "finish_reason": finish}]}
 
 
 @pytest.mark.parametrize("seed", range(10))

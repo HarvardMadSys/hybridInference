@@ -56,7 +56,8 @@ async def _openai_stream_usage(messages: list[dict[str, Any]]) -> dict[str, Any]
     )
     adapter.http = _StreamHTTP()
     frames = [frame async for frame in adapter.stream_chat_completion(messages)]
-    return json.loads(frames[-2].removeprefix("data: "))["usage"]
+    assert isinstance(frames[-2], dict)
+    return frames[-2]["usage"]
 
 
 @pytest.mark.asyncio
@@ -112,6 +113,7 @@ async def test_gemini_does_not_tokenize_a_long_prompt_whole_at_stream_end(tokeni
     adapter.http.stream_post = stream_post
     frames = [frame async for frame in adapter.stream_chat_completion(LARGE)]
 
-    usage = json.loads(frames[-2].removeprefix("data: "))["usage"]
+    assert isinstance(frames[-2], dict)
+    usage = frames[-2]["usage"]
     assert usage["prompt_tokens"] > 0
     assert sum(tokenized) <= INLINE_ESTIMATE_MAX_CHARS + 4096

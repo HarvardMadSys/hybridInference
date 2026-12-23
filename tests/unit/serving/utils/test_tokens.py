@@ -224,7 +224,7 @@ class TestLoadingTheEncoding:
         messages = [{"role": "user", "content": "abcdefgh"}]
 
         chunk = make_final_usage_chunk(model="m", messages=messages, total_content="abcdefgh" * 5)
-        usage = json.loads(chunk.removeprefix("data: "))["usage"]
+        usage = chunk["usage"]
         assert usage == {
             "prompt_tokens": 1 + 2 + 4 + 3,
             "completion_tokens": 10,

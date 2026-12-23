@@ -37,6 +37,8 @@ from serving.utils.token_utils import BILLING_USAGE_FIELDS, normalize_usage
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from serving.stream import StreamChunk
+
 __all__ = [
     "ResponsesStreamTranslator",
     "SharedText",
@@ -1038,28 +1040,16 @@ class ResponsesStreamTranslator:
 
     # -- feed / finalize -----------------------------------------------------
 
-    def feed(self, chunk: str) -> Iterator[str]:
-        """Process one upstream SSE chunk; yield Responses SSE events."""
-        for line in chunk.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            if line.startswith(":"):
-                # Forward the delegate's keepalive comments so idle Responses
-                # streams aren't dropped by proxies/clients, matching the chat
-                # surface's behavior.
-                yield ": keepalive\n\n"
-                continue
-            if not line.startswith("data:"):
-                continue
-            data = line[len("data:") :].strip()
-            if not data or data == "[DONE]":
-                continue
-            try:
-                obj = json.loads(data)
-            except (json.JSONDecodeError, ValueError, RecursionError):
-                continue
-            yield from self._process_obj(obj)
+    def feed(self, chunk: StreamChunk) -> Iterator[str]:
+        """Process one chat stream chunk; yield Responses SSE events."""
+        if isinstance(chunk, dict):
+            yield from self._process_obj(chunk)
+            return
+        if isinstance(chunk, str) and chunk.lstrip().startswith(":"):
+            # Forward the delegate's keepalive comments so idle Responses
+            # streams aren't dropped by proxies/clients, matching the chat
+            # surface's behavior.
+            yield ": keepalive\n\n"
 
     def _process_obj(self, obj: dict[str, Any]) -> Iterator[str]:
         if not isinstance(obj, dict):

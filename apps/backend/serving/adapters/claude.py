@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
@@ -173,10 +173,10 @@ class ClaudeAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated_params = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
@@ -481,5 +481,5 @@ class ClaudeAdapter(BaseAdapter):
                 "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
             },
         }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
+        yield final_chunk
         yield done_sentinel()

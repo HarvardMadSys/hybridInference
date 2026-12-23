@@ -209,7 +209,8 @@ async def test_streaming_default_processor_preserves_content_after_reasoning_onl
 
     assert chunks[-1] == "data: [DONE]\n\n"
 
-    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    payloads = [chunk for chunk in chunks[:-1] if isinstance(chunk, dict)]
+    assert len(payloads) == len(chunks) - 1
     content = "".join(
         payload["choices"][0]["delta"].get("content", "")
         for payload in payloads
@@ -238,14 +239,14 @@ async def test_streaming_clean_eof_without_terminal_signal_is_incomplete():
     adapter = _make_adapter(processor="default", api_keys=["sk-one", "sk-two"])
     adapter.http.stream_post = fake_stream_post
 
-    chunks: list[str] = []
+    chunks: list[dict | str] = []
     with pytest.raises(aiohttp.ClientError, match=r"ended without.*finish_reason.*\[DONE\]"):
         async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
             chunks.append(chunk)
 
     assert chunks
-    assert all(chunk.strip() != "data: [DONE]" for chunk in chunks)
-    payloads = [json.loads(chunk[6:]) for chunk in chunks]
+    assert all(not (isinstance(chunk, str) and chunk.strip() == "data: [DONE]") for chunk in chunks)
+    payloads = [chunk for chunk in chunks if isinstance(chunk, dict)]
     assert not any(payload.get("usage") for payload in payloads)
     assert not any(
         choice.get("finish_reason")
@@ -291,7 +292,8 @@ async def test_streaming_terminal_signal_remains_compatible(upstream):
     ]
 
     assert chunks[-1] == "data: [DONE]\n\n"
-    final = json.loads(chunks[-2][6:])
+    final = chunks[-2]
+    assert isinstance(final, dict)
     assert final["choices"][0]["finish_reason"] == "stop"
 
 
@@ -333,7 +335,7 @@ async def test_streaming_default_processor_preserves_openrouter_reasoning_delta(
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
 
-    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    payloads = [chunk for chunk in chunks[:-1] if isinstance(chunk, dict)]
     assert any(
         payload["choices"][0].get("delta", {}).get("reasoning") == "Thinking..."
         for payload in payloads
@@ -359,7 +361,7 @@ async def test_streaming_think_block_processor_preserves_openrouter_reasoning_de
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
 
-    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    payloads = [chunk for chunk in chunks[:-1] if isinstance(chunk, dict)]
     deltas = [
         payload["choices"][0].get("delta", {}) for payload in payloads if payload.get("choices")
     ]
@@ -413,11 +415,9 @@ async def test_default_profile_streaming_includes_stream_options_when_opted_in()
 # --- fallback usage for tool-call-only streams (no upstream usage chunk) ---
 
 
-def _final_usage_from_chunks(chunks: list[str]) -> dict:
+def _final_usage_from_chunks(chunks: list[dict | str]) -> dict:
     """Extract the usage dict from the streamed final chunk."""
-    payloads = [
-        json.loads(c[6:]) for c in chunks if c.startswith("data: ") and c.strip() != "data: [DONE]"
-    ]
+    payloads = [c for c in chunks if isinstance(c, dict)]
     usage_chunks = [p for p in payloads if p.get("usage")]
     assert usage_chunks, "expected a final chunk carrying usage"
     return usage_chunks[-1]["usage"]
@@ -607,9 +607,7 @@ async def test_deepseek_profile_streaming_usage_normalizes_cache_fields():
 
     chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])]
 
-    final_payloads = [
-        json.loads(c[6:]) for c in chunks[:-1] if c.startswith("data: ") and c != "data: [DONE]\n\n"
-    ]
+    final_payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
     usage_chunks = [p for p in final_payloads if "usage" in p]
     assert len(usage_chunks) >= 1
     usage = usage_chunks[-1]["usage"]
@@ -658,9 +656,7 @@ async def test_minimax_streaming_usage_survives_think_block_processor():
 
     chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])]
 
-    payloads = [
-        json.loads(c[6:]) for c in chunks[:-1] if c.startswith("data: ") and c != "data: [DONE]\n\n"
-    ]
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
     usage_chunks = [p for p in payloads if "usage" in p]
     assert len(usage_chunks) >= 1
 
@@ -1032,7 +1028,7 @@ async def test_streaming_tool_call_finish_reason(arguments, finish_reason, expec
     chunks = [
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
-    payloads = [json.loads(chunk[6:]) for chunk in chunks if chunk.strip() != "data: [DONE]"]
+    payloads = [chunk for chunk in chunks if isinstance(chunk, dict)]
     final = payloads[-1]
     assert final["choices"][0]["finish_reason"] == expected
 
@@ -1075,9 +1071,7 @@ async def test_streaming_reasoning_extract_lifts_mm_think_into_reasoning_channel
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
 
-    payloads = [
-        json.loads(c[6:]) for c in chunks if c.startswith("data: ") and c.strip() != "data: [DONE]"
-    ]
+    payloads = [c for c in chunks if isinstance(c, dict)]
     deltas = [p["choices"][0].get("delta", {}) for p in payloads if p.get("choices")]
     reasoning = "".join(d.get("reasoning_content", "") or "" for d in deltas)
     content = "".join(d.get("content", "") or "" for d in deltas)

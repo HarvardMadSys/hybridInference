@@ -353,7 +353,11 @@ async def test_an_engines_first_output_gives_the_place_up_mid_stream(
     async def consume() -> None:
         with _held(hold):
             async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
-                if '"hel"' in chunk:
+                if (
+                    isinstance(chunk, dict)
+                    and chunk.get("choices")
+                    and (chunk["choices"][0].get("delta") or {}).get("content") == "hel"
+                ):
                     seen.append(dict(_line(installed_limiter, address)))
                     rest.set()
 

@@ -89,19 +89,18 @@ def _frame(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
 _DONE = b"data: [DONE]\n\n"
 
 
-async def _collect(adapter) -> list[str]:
+async def _collect(adapter) -> list[dict[str, Any] | str]:
     return [
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
 
 
-def _text(chunks: list[str]) -> str:
+def _text(chunks: list[dict[str, Any] | str]) -> str:
     out = ""
     for chunk in chunks:
-        if not chunk.startswith("data: ") or chunk.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        payload = json.loads(chunk[6:])
-        for choice in payload.get("choices") or []:
+        for choice in chunk.get("choices") or []:
             out += (choice.get("delta") or {}).get("content", "") or ""
     return out
 
@@ -134,7 +133,7 @@ async def test_slow_first_token_is_not_killed(monkeypatch):
     chunks = await _collect(_adapter())
 
     assert _text(chunks) == "hello"
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 # --- what must NOT fire it -------------------------------------------------
@@ -164,7 +163,10 @@ async def test_client_disconnect_is_not_an_idle_timeout(monkeypatch):
             async for chunk in _adapter().stream_chat_completion(
                 [{"role": "user", "content": "hi"}]
             ):
-                if "hi" in chunk:
+                if isinstance(chunk, dict) and any(
+                    "hi" in ((choice.get("delta") or {}).get("content") or "")
+                    for choice in chunk.get("choices") or ()
+                ):
                     seen.set()
         except BaseException as exc:
             raised.append(exc)

@@ -192,11 +192,11 @@ async def test_the_adapter_accumulates_in_linear_time(monkeypatch):
     start = time.thread_time()
     last = None
     async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
-        if chunk.startswith("data: {"):
+        if isinstance(chunk, dict):
             last = chunk
     elapsed = time.thread_time() - start
 
-    assert json.loads(last[6:])["usage"]["completion_tokens"] == len(piece) * chunks
+    assert last["usage"]["completion_tokens"] == len(piece) * chunks
     assert elapsed < 8.0, f"{chunks} chunks took {elapsed:.2f}s through the adapter"
 
 

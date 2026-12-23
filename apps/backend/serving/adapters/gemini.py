@@ -9,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from serving.stream import new_completion_id
+from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
 from serving.utils.tool_json import loads_tool_json
@@ -619,7 +619,7 @@ class GeminiAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion with thinking and cache token extraction."""
         # One id for every chunk this stream builds, not a uuid4 per frame.
         completion_id = new_completion_id()
@@ -801,7 +801,7 @@ class GeminiAdapter(BaseAdapter):
                                     ],
                                 }
                                 tool_call_count += 1
-                                yield f"data: {json.dumps(chunk)}\n\n"
+                                yield chunk
                                 emitted_any = True
 
                     # Fallbacks: some frames surface incremental text at top-level
@@ -895,5 +895,5 @@ class GeminiAdapter(BaseAdapter):
         if cache_read_reported or cached_tokens > 0:
             usage_chunk["usage"]["cache_read_tokens"] = int(cached_tokens)
 
-        yield f"data: {json.dumps(usage_chunk)}\n\n"
-        yield "data: [DONE]\n\n"
+        yield usage_chunk
+        yield done_sentinel()

@@ -19,7 +19,6 @@ real adapters do: that is what tells the router the request was sent.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -86,7 +85,7 @@ class _Engine(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         await self._serve()
         yield self.format_stream_chunk(model=MODEL, content="ok")
 
@@ -123,9 +122,10 @@ async def _call(router: FixedRouter, caller: str, prompt: str, *, stream: bool) 
             return response["_routing"]["endpoint_id"]
         served = None
         async for chunk in router.stream_chat_completion(MODEL, messages):
-            payload = json.loads(chunk.removeprefix("data: "))
-            routing = payload.get("_routing")
-            if routing is not None and not payload.get("choices"):
+            if not isinstance(chunk, dict):
+                continue
+            routing = chunk.get("_routing")
+            if routing is not None and not chunk.get("choices"):
                 served = routing["endpoint_id"]
         assert served is not None
         return served

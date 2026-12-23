@@ -10,7 +10,6 @@ instead of after a cooldown.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -51,7 +50,7 @@ class _Backup(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.calls += 1
         yield self.format_stream_chunk(content="backup", model=MODEL)
 
@@ -101,9 +100,10 @@ async def _run(router: FixedRouter, *, stream: bool) -> tuple[str, dict[str, Any
         return response["choices"][0]["message"]["content"], response["_routing"]
     content, routing = "", {}
     async for chunk in router.stream_chat_completion(MODEL, _MESSAGES):
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        routing = payload.get("_routing", routing)
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        routing = chunk.get("_routing", routing)
+        for choice in chunk.get("choices") or []:
             content += (choice.get("delta") or {}).get("content") or ""
     return content, routing
 

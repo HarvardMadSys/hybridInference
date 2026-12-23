@@ -43,7 +43,9 @@ class _EchoAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:  # pragma: no cover - streaming covered elsewhere
+    ) -> AsyncGenerator[
+        dict[str, Any] | str, None
+    ]:  # pragma: no cover - streaming covered elsewhere
         yield self.format_stream_chunk(model=self.config.id, content="ok")
 
 
@@ -53,7 +55,7 @@ class _FailAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         raise RuntimeError("fail")
         yield  # make this an async generator  # pragma: no cover
 
@@ -145,8 +147,6 @@ async def test_stream_emits_routing_chunk_with_provider_and_base_url():
     invisible to the parent coroutine. api_logs would record cost_usd=NULL
     for every streaming request (notably Claude / Anthropic models).
     """
-    import json as _json
-
     exe = FixedRouter()
     primary = _EchoAdapter(_cfg("m", provider="anthropic"))
     primary.config.base_url = "https://api.anthropic.com"
@@ -163,10 +163,9 @@ async def test_stream_emits_routing_chunk_with_provider_and_base_url():
     # First chunk is the synthetic routing metadata.
     assert chunks, "stream produced no chunks"
     first = chunks[0]
-    assert isinstance(first, str) and first.startswith("data: ")
-    payload = _json.loads(first[len("data: ") :].strip())
-    assert payload["choices"] == []
-    routing = payload["_routing"]
+    assert isinstance(first, dict)
+    assert first["choices"] == []
+    routing = first["_routing"]
     assert routing["provider"] == "anthropic"
     assert routing["base_url"] == "https://api.anthropic.com"
     assert routing["endpoint_id"] == "m:anthropic-api"

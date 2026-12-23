@@ -53,7 +53,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -780,7 +779,7 @@ class EngineDispatch:
         with req_ctx.push(**self._dispatch_context(messages, params, leaf_params)):
             # First, as a router's stream does, so the replay's row names the
             # target and its price whatever the stream carries.
-            yield f"data: {json.dumps({'choices': [], '_routing': routing}, default=str)}\n\n"
+            yield {"choices": [], "_routing": routing}
             stream = self._leaf.stream_chat_completion(messages, **leaf_params)
             try:
                 async for chunk in stream:

@@ -18,7 +18,7 @@ from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
-from serving.stream import StreamText, done_sentinel, new_completion_id
+from serving.stream import StreamChunk, StreamText, done_sentinel, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,
@@ -87,21 +87,6 @@ _INCOMPLETE_STREAM_ERROR = (
 
 #: The body fields an OpenAI-compatible upstream reads as the output limit.
 _OUTPUT_LIMIT_FIELDS = ("max_tokens", "max_completion_tokens")
-
-
-def _stream_payload(chunk: Any) -> dict[str, Any] | None:
-    """Return the JSON object one chunk of this adapter's stream carries, or None."""
-    line = chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else chunk
-    if not isinstance(line, str) or not line.startswith("data:"):
-        return None
-    data = line[5:].strip()
-    if not data or data == "[DONE]":
-        return None
-    try:
-        payload = json.loads(data)
-    except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
 
 
 def _merge_tool_call(calls: dict[int, dict[str, Any]], delta: Any) -> None:
@@ -961,7 +946,7 @@ class OpenAICompatAdapter(BaseAdapter):
             return None
         return aiohttp.ClientTimeout(total=None, sock_read=first_byte_timeout)
 
-    def _format_passthrough_chunk(self, processed_chunk: dict[str, Any]) -> str:
+    def _format_passthrough_chunk(self, processed_chunk: dict[str, Any]) -> dict[str, Any]:
         """Forward an upstream delta while normalizing model/role fields.
 
         Its ``finish_reason`` and ``usage`` are left to the final chunk, which
@@ -983,7 +968,7 @@ class OpenAICompatAdapter(BaseAdapter):
             choices[0] = choice
             chunk_copy["choices"] = choices
 
-        return f"data: {json.dumps(chunk_copy)}\n\n"
+        return chunk_copy
 
     def _clean_message(self, message: dict[str, Any]) -> dict[str, Any]:
         """Remove None values and normalize text content for API compatibility.
@@ -1693,7 +1678,7 @@ class OpenAICompatAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion.
 
         Args:
@@ -1701,7 +1686,7 @@ class OpenAICompatAdapter(BaseAdapter):
             **params: Optional parameters
 
         Yields:
-            SSE-formatted chunks
+            Structured chunk dicts and the terminal ``[DONE]`` sentinel
         """
         # Before anything else this request would fetch or send, and once: the
         # route's map as it is now, whatever an admin edit does meanwhile.
@@ -1772,7 +1757,7 @@ class OpenAICompatAdapter(BaseAdapter):
         reasoning_asked: bool,
         grant: ClientLease | None,
         stream_timeout: aiohttp.ClientTimeout | None,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         counted = 0
         # What reasoning out of sight may cost: the output limit as sent, read
         # from the payload that goes upstream, never from the client's body.
@@ -1811,7 +1796,7 @@ class OpenAICompatAdapter(BaseAdapter):
         hidden_reported = False
 
         # Helper to yield formatted chunks from processed data
-        def format_and_yield(processed_chunk: dict[str, Any]) -> str | None:
+        def format_and_yield(processed_chunk: dict[str, Any]) -> dict[str, Any] | None:
             nonlocal finish_reason, upstream_usage, prompt_tokens_override, saw_tool_calls
             nonlocal saw_reasoning, hidden_reported
 
@@ -2193,14 +2178,14 @@ class OpenAICompatAdapter(BaseAdapter):
                 prompt_tokens_override=prompt_tokens_override,
                 tool_text=tool_text.text,
             )
-        final_chunk_str = self._build_final_chunk(
+        final_chunk = self._build_final_chunk(
             usage=final_usage,
             finish_reason=finish_reason,
             usage_info=usage_info,
             upstream_provider=upstream_provider_name,
             matched_stop=matched_stop,
         )
-        yield final_chunk_str
+        yield final_chunk
         yield done_sentinel()
 
     def _build_embeddings_url(self) -> str:
@@ -2255,15 +2240,14 @@ class OpenAICompatAdapter(BaseAdapter):
         stream = self.stream_chat_completion(messages, **{**params, "stream": True})
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
-                payload = _stream_payload(chunk)
-                if payload is None:
+                if not isinstance(chunk, dict):
                     continue
-                if isinstance(payload.get("usage"), dict) and payload["usage"]:
-                    usage = payload["usage"]
-                if isinstance(payload.get("_routing"), dict):
-                    stream_routing = {**(stream_routing or {}), **payload["_routing"]}
-                matched_stop = payload.get(MATCHED_STOP_KEY) or matched_stop
-                for choice in payload.get("choices") or ():
+                if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                    usage = chunk["usage"]
+                if isinstance(chunk.get("_routing"), dict):
+                    stream_routing = {**(stream_routing or {}), **chunk["_routing"]}
+                matched_stop = chunk.get(MATCHED_STOP_KEY) or matched_stop
+                for choice in chunk.get("choices") or ():
                     if not isinstance(choice, dict):
                         continue
                     delta = choice.get("delta") or {}
@@ -2390,7 +2374,7 @@ class OpenAICompatAdapter(BaseAdapter):
         usage_info: UsageInfo | None = None,
         upstream_provider: str | None = None,
         matched_stop: str | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
             "base_url": self.config.base_url,
@@ -2400,7 +2384,7 @@ class OpenAICompatAdapter(BaseAdapter):
             routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
         self._augment_routing(routing, upstream_provider=upstream_provider)
 
-        chunk = {
+        chunk: dict[str, Any] = {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
@@ -2411,4 +2395,4 @@ class OpenAICompatAdapter(BaseAdapter):
         }
         if matched_stop:
             chunk[MATCHED_STOP_KEY] = matched_stop
-        return f"data: {json.dumps(chunk)}\n\n"
+        return chunk

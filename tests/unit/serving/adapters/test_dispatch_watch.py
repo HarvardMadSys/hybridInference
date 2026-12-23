@@ -629,13 +629,12 @@ _TOOL_CALL_EVENTS: list[dict[str, Any]] = [
 _FIRST_OUTPUT_EVENT = 3
 
 
-def _tool_calls(chunks: list[str]) -> list[dict[str, Any]]:
+def _tool_calls(chunks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     for chunk in chunks:
-        text = chunk if isinstance(chunk, str) else chunk.decode()
-        if not text.startswith("data: ") or text.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        for choice in json.loads(text[len("data: ") :]).get("choices") or []:
+        for choice in chunk.get("choices") or []:
             calls.extend((choice.get("delta") or {}).get("tool_calls") or [])
     return calls
 

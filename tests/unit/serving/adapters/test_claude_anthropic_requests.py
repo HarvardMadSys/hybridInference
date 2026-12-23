@@ -442,15 +442,20 @@ async def test_an_error_event_mid_stream_fails_the_stream(upstream):
         delta,
         {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
     ]
-    chunks: list[str] = []
+    chunks: list[dict[str, Any] | str] = []
 
     with pytest.raises(UpstreamStreamError, match="Overloaded") as raised:
         async for chunk in _adapter("anthropic", upstream).stream_chat_completion(USER):
             chunks.append(chunk)
 
     assert raised.value.status == 529
-    assert "Partial ans" in "".join(chunks)
-    assert "finish_reason" not in "".join(chunks).replace('"finish_reason": null', "")
+    data = _data_chunks(chunks)
+    assert any(
+        "Partial ans" in ((c["choices"][0].get("delta") or {}).get("content") or "")
+        for c in data
+        if c.get("choices")
+    )
+    assert all(c["choices"][0].get("finish_reason") is None for c in data if c.get("choices"))
 
 
 async def test_a_vertex_error_body_is_raised_not_returned_as_text(upstream):
@@ -491,12 +496,8 @@ async def test_an_anthropic_stream_refused_upfront_is_classified_like_a_reply(up
     assert "cannot identify image file" in caught.value.error_body
 
 
-def _data_chunks(chunks: list[str]) -> list[dict[str, Any]]:
-    return [
-        json.loads(chunk[len("data: ") :])
-        for chunk in chunks
-        if chunk.startswith("data: ") and "[DONE]" not in chunk
-    ]
+def _data_chunks(chunks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
+    return [chunk for chunk in chunks if isinstance(chunk, dict)]
 
 
 async def test_an_anthropic_tool_stream_ends_with_tool_calls_and_cache_usage(upstream):
@@ -557,7 +558,7 @@ async def test_an_anthropic_tool_stream_ends_with_tool_calls_and_cache_usage(ups
         "cache_read_tokens": 100,
         "cache_write_tokens": 20,
     }
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 def _tool_events(stop_reason: str | None, partial_json: str = "{}") -> list[dict[str, Any]]:

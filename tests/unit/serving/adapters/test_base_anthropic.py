@@ -36,13 +36,31 @@ class _FakeOpenAIAdapter(BaseAdapter):
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         }
 
-    async def stream_chat_completion(self, messages, **params) -> AsyncGenerator[str, None]:
+    async def stream_chat_completion(
+        self, messages, **params
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.last_messages = messages
         self.last_params = params
-        # Three OpenAI SSE chunks.
-        yield 'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
-        yield 'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n'
-        yield 'data: {"id":"x","object":"chat.completion.chunk","model":"fake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
+        # Three OpenAI stream chunks.
+        yield {
+            "id": "x",
+            "object": "chat.completion.chunk",
+            "model": "fake",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}}],
+        }
+        yield {
+            "id": "x",
+            "object": "chat.completion.chunk",
+            "model": "fake",
+            "choices": [{"index": 0, "delta": {"content": "Hi"}}],
+        }
+        yield {
+            "id": "x",
+            "object": "chat.completion.chunk",
+            "model": "fake",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
 
 
 def _cfg() -> ModelConfig:
@@ -50,7 +68,7 @@ def _cfg() -> ModelConfig:
 
 
 class _ScriptedOpenAIAdapter(_FakeOpenAIAdapter):
-    """Yields a fixed OpenAI SSE script, then errors or blocks forever."""
+    """Yields a fixed OpenAI stream script, then errors or blocks forever."""
 
     def __init__(self, config, chunks, *, error=None, block_after=False):
         super().__init__(config)
@@ -59,7 +77,9 @@ class _ScriptedOpenAIAdapter(_FakeOpenAIAdapter):
         self.block_after = block_after
         self.upstream_closed = False
 
-    async def stream_chat_completion(self, messages, **params) -> AsyncGenerator[str, None]:
+    async def stream_chat_completion(
+        self, messages, **params
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.last_messages = messages
         self.last_params = params
         try:
@@ -84,8 +104,8 @@ def _stream_body() -> dict[str, Any]:
 
 def _openai_tool_chunk(
     arguments: str, *, index: int = 0, call_id: str = "call_1", name: str = "lookup"
-) -> str:
-    payload = {
+) -> dict[str, Any]:
+    return {
         "id": "x",
         "object": "chat.completion.chunk",
         "model": "fake",
@@ -105,17 +125,15 @@ def _openai_tool_chunk(
             }
         ],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
-def _openai_text_chunk(content: str) -> str:
-    payload = {
+def _openai_text_chunk(content: str) -> dict[str, Any]:
+    return {
         "id": "x",
         "object": "chat.completion.chunk",
         "model": "fake",
         "choices": [{"index": 0, "delta": {"content": content}}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 def _sse_events(raw: bytes):
@@ -243,7 +261,7 @@ async def test_stream_messages_aclose_closes_owned_upstream_immediately():
             async def _produce():
                 try:
                     yield _openai_text_chunk("hello")
-                    yield 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+                    yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
                 finally:
                     self.closed = True
 

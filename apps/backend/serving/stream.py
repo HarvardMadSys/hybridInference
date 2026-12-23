@@ -16,6 +16,7 @@ import io
 import json
 import time
 import uuid
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 from serving.utils.logging import get_logger
@@ -25,6 +26,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
 logger = get_logger(__name__)
+
+#: One item on an internal OpenAI-shaped stream: a structured chunk dict, or a
+#: non-JSON SSE control line such as :func:`done_sentinel` or a keepalive comment.
+StreamChunk = dict[str, Any] | str
+
+_RAW_BYTES_TYPES = (bytes, bytearray)
+_CONTAINER_TYPES = (dict, list, tuple)
 
 
 class StreamText:
@@ -75,10 +83,17 @@ STREAM_QUEUE_MAX_BYTES = 1 << 20
 class StreamQueue(asyncio.Queue):
     """A queue of stream chunks, full at so many chunks or so many bytes of them.
 
-    A chunk's size is its length; anything else (an exception, an end marker)
-    counts toward the item bound only. A chunk larger than the byte bound
-    still goes in once the queue holds less than that, so a put never waits on
-    a chunk that could not fit.
+    A chunk's size is its serialized wire length; anything else (an exception,
+    an end marker) counts toward the item bound only. A chunk larger than the
+    byte bound still goes in once the queue holds less than that, so a put
+    never waits on a chunk that could not fit.
+
+    To avoid re-serializing every steady-state frame, trailing items remain
+    unmeasured until ``full()`` inspects a non-empty queue, where a cheap
+    guaranteed upper bound screens them first. Exact :func:`stream_chunk_size`
+    (stdlib ``json.dumps``) runs only when that upper bound reaches
+    ``max_bytes``, keeping normal streaming free of duplicate JSON work while
+    enforcing exact serialized byte limits under backpressure.
     """
 
     def __init__(
@@ -88,23 +103,133 @@ class StreamQueue(asyncio.Queue):
         super().__init__(maxsize=max_items)
         self._max_bytes = max_bytes
         self._bytes = 0
+        # Prefix aligned 1-to-1 with the front of ``self._queue``: (byte_size, is_exact).
+        self._sizes: deque[tuple[int, bool]] = deque()
+        self._approx_count = 0
 
     def full(self) -> bool:
         """Whether a put has to wait for the consumer to take something."""
-        return self._bytes >= self._max_bytes or super().full()
+        if not self._queue:
+            return False
+        if super().full():
+            return True
+        if self._max_bytes <= 0:
+            return True
+        measured = len(self._sizes)
+        if measured < len(self._queue):
+            for idx in range(measured, len(self._queue)):
+                item = self._queue[idx]
+                if isinstance(item, _RAW_BYTES_TYPES) or (isinstance(item, str) and item.isascii()):
+                    size = len(item)
+                    self._sizes.append((size, True))
+                    self._bytes += size
+                else:
+                    bound = _stream_chunk_upper_bound(item)
+                    self._sizes.append((bound, False))
+                    self._bytes += bound
+                    self._approx_count += 1
+        if self._bytes >= self._max_bytes and self._approx_count > 0:
+            refined: deque[tuple[int, bool]] = deque()
+            exact_total = 0
+            for item, (size, exact) in zip(self._queue, self._sizes, strict=True):
+                if not exact:
+                    size = stream_chunk_size(item)
+                refined.append((size, True))
+                exact_total += size
+            self._sizes = refined
+            self._bytes = exact_total
+            self._approx_count = 0
+        return self._bytes >= self._max_bytes
 
     def _put(self, item: Any) -> None:
-        self._bytes += _chunk_size(item)
         super()._put(item)
 
     def _get(self) -> Any:
         item = super()._get()
-        self._bytes -= _chunk_size(item)
+        if self._sizes:
+            size, exact = self._sizes.popleft()
+            self._bytes -= size
+            if not exact:
+                self._approx_count -= 1
         return item
 
 
-def _chunk_size(item: object) -> int:
-    return len(item) if isinstance(item, str | bytes | bytearray) else 0
+def _json_scalar_upper_bound(val: object) -> int:
+    """Return a guaranteed upper bound on ``len(json.dumps(val))`` for a scalar."""
+    if isinstance(val, str):
+        return (6 * len(val) + 2) if val.isascii() else (12 * len(val) + 2)
+    if isinstance(val, bool) or val is None:
+        return 5
+    if isinstance(val, int):
+        # log10(2) < 0.5, so (bit_length >> 1) + 2 bounds decimal digits + sign.
+        return (val.bit_length() >> 1) + 2
+    if isinstance(val, float):
+        return 25
+    if isinstance(val, _RAW_BYTES_TYPES):
+        return len(val)
+    return 12 * len(str(val)) + 2
+
+
+def _stream_chunk_upper_bound(item: object) -> int:
+    """Return a cheap, never-underestimating serialized byte upper bound for *item*.
+
+    Never invokes ``json.dumps`` or UTF-8 encoding, so lone surrogates and
+    integers beyond ``sys.get_int_max_str_digits()`` cannot raise.
+    """
+    if isinstance(item, dict):
+        # 8 bytes for the "data: " prefix and "\n\n" SSE terminator.
+        total = 8
+        stack: list[object] = [item]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                total += 2 + 4 * len(cur)
+                for key, val in cur.items():
+                    total += _json_scalar_upper_bound(key) + 2
+                    if isinstance(val, _CONTAINER_TYPES):
+                        stack.append(val)
+                    else:
+                        total += _json_scalar_upper_bound(val)
+            else:
+                total += 2 + 2 * len(cur)  # type: ignore[arg-type]
+                for val in cur:  # type: ignore[union-attr]
+                    if isinstance(val, _CONTAINER_TYPES):
+                        stack.append(val)
+                    else:
+                        total += _json_scalar_upper_bound(val)
+        return total
+    if isinstance(item, str):
+        return len(item) if item.isascii() else 4 * len(item)
+    if isinstance(item, _RAW_BYTES_TYPES):
+        return len(item)
+    return 0
+
+
+def stream_chunk_size(item: object) -> int:
+    r"""Return the exact serialized wire byte length of one stream item.
+
+    Structured ``dict`` chunks match :func:`format_sse_frame` (``"data: "`` +
+    ``json.dumps(item)`` + ``"\n\n"``), preserving exact byte accounting for
+    ASCII JSON escapes, CJK/Emoji, mixed Unicode, lone surrogates, and long
+    integers via Python's standard library JSON encoder.
+    """
+    if isinstance(item, dict):
+        try:
+            return len(json.dumps(item)) + 8
+        except (TypeError, ValueError, RecursionError):
+            return _stream_chunk_upper_bound(item)
+    if isinstance(item, str):
+        return len(item) if item.isascii() else len(item.encode("utf-8", "surrogatepass"))
+    if isinstance(item, _RAW_BYTES_TYPES):
+        return len(item)
+    return 0
+
+
+def format_sse_frame(chunk: Any) -> Any:
+    """Serialize a structured stream chunk dict to an SSE data line; pass other items through."""
+    if isinstance(chunk, dict):
+        return f"data: {json.dumps(chunk)}\n\n"
+    return chunk
 
 
 async def pump_stream(source: AsyncIterator[Any], queue: asyncio.Queue, *, end: object) -> None:
@@ -178,8 +303,8 @@ def make_stream_chunk(
     finish_reason: str | None = None,
     role: str | None = None,
     completion_id: str | None = None,
-) -> str:
-    """Create a single SSE data line for a chat.completion.chunk.
+) -> dict[str, Any]:
+    """Create a structured ``chat.completion.chunk`` payload.
 
     Args:
         model: Model identifier to emit in the chunk.
@@ -190,7 +315,8 @@ def make_stream_chunk(
             a fresh one, which is correct only for a standalone chunk.
 
     Returns:
-        A string representing one SSE line with a trailing blank line.
+        An OpenAI-compatible ``chat.completion.chunk`` dict, serialized once at
+        the HTTP wire boundary (:func:`format_sse_frame`).
     """
     delta: dict[str, Any] = {}
     if role:
@@ -202,7 +328,7 @@ def make_stream_chunk(
     if not delta and not finish_reason:
         delta = {"content": content}
 
-    chunk: dict[str, Any] = {
+    return {
         "id": completion_id or new_completion_id(),
         "object": "chat.completion.chunk",
         "created": int(time.time()),
@@ -215,7 +341,6 @@ def make_stream_chunk(
             }
         ],
     }
-    return f"data: {json.dumps(chunk)}\n\n"
 
 
 def done_sentinel() -> str:
@@ -238,11 +363,11 @@ def make_final_usage_chunk(
     cache_write_tokens: int = 0,
     cache_read_reported: bool = False,
     completion_id: str | None = None,
-) -> str:
-    """Create the final SSE chunk carrying usage metrics.
+) -> dict[str, Any]:
+    """Create the final structured chunk carrying usage metrics.
 
     Computes prompt/completion tokens if not provided by the caller and returns
-    a properly formatted OpenAI-compatible SSE data line containing the usage
+    an OpenAI-compatible ``chat.completion.chunk`` dict containing the usage
     object and a terminal choice with the finish_reason.
 
     Args:
@@ -304,11 +429,11 @@ def make_final_usage_chunk(
             "base_url": base_url,
         }
 
-    return f"data: {json.dumps(chunk)}\n\n"
+    return chunk
 
 
-def make_role_chunk(*, model: str, completion_id: str | None = None) -> str:
-    """Create the initial SSE chunk specifying assistant role.
+def make_role_chunk(*, model: str, completion_id: str | None = None) -> dict[str, Any]:
+    """Create the initial structured chunk specifying assistant role.
 
     Many OpenAI-compatible clients expect the first streaming chunk to include
     a delta with "role": "assistant" to mark the beginning of the AI message.
@@ -317,7 +442,7 @@ def make_role_chunk(*, model: str, completion_id: str | None = None) -> str:
     ``completion_id`` is the id every later chunk of this completion repeats;
     it defaults to a fresh one only so a standalone chunk stays valid.
     """
-    chunk: dict[str, Any] = {
+    return {
         "id": completion_id or new_completion_id(),
         "object": "chat.completion.chunk",
         "created": int(time.time()),
@@ -330,4 +455,3 @@ def make_role_chunk(*, model: str, completion_id: str | None = None) -> str:
             }
         ],
     }
-    return f"data: {json.dumps(chunk)}\n\n"
