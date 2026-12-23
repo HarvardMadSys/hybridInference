@@ -47,6 +47,19 @@ def boundary_of(content_type: str | None) -> bytes:
     raise MultipartError("multipart/form-data needs a boundary")
 
 
+def _header_text(line: bytes) -> str:
+    """A part's header line as text: UTF-8, as browsers and SDKs send names, else latin-1."""
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        return line.decode("latin-1")
+
+
+def _unescape(value: str) -> str:
+    """Undo the three escapes a form writes in a name (WHATWG multipart/form-data encoding)."""
+    return value.replace("%22", '"').replace("%0D", "\r").replace("%0A", "\n")
+
+
 def _disposition(headers: dict[str, str]) -> tuple[str, str | None]:
     raw = headers.get("content-disposition", "")
     kind, _, rest = raw.partition(";")
@@ -61,9 +74,9 @@ def _disposition(headers: dict[str, str]) -> tuple[str, str | None]:
         if len(value) >= 2 and value[0] == value[-1] == '"':
             value = value[1:-1].replace('\\"', '"')
         if key == "name":
-            name = value
+            name = _unescape(value)
         elif key == "filename":
-            filename = value
+            filename = _unescape(value)
     if not name:
         raise MultipartError("a part has no name")
     return name, filename
@@ -156,7 +169,7 @@ async def read_multipart(
                     raise MultipartError("part headers are too large")
                 headers: dict[str, str] = {}
                 for line in buffer[:index].split(b"\r\n"):
-                    name, _, value = line.decode("latin-1").partition(":")
+                    name, _, value = _header_text(line).partition(":")
                     headers[name.strip().lower()] = value.strip()
                 buffer = buffer[index + 4 :]
                 parts += 1
