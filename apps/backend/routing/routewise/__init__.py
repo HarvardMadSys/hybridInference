@@ -3,7 +3,7 @@
 Exports:
     RouteWiseRouter  -- Cost-budgeted provider-selection router.
     RouteWiseConfig  -- Dataclass holding per-model policy parameters, populated
-                        from each model's ``router_params`` in ``config/models.yaml``.
+                        from each model's ``router_params`` in ``MODEL_CATALOG``.
     ProviderType -- Enum for on-demand / quota / concurrency provider categories.
     QuotaPool -- Provider-snapshot-backed quota pool (a queryable usage API
                  is the quota truth source; there is no local-counting kind).

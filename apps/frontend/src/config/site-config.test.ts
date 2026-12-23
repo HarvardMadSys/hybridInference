@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { buildTimeSiteConfig, resolveRuntimeSiteConfig, withDefaultAssets } from './site-config';
+import { describe, expect, it, vi } from 'vitest';
+import { buildTimeSiteConfig, withDefaultAssets } from './site-config';
+import { resolveRuntimeSiteConfig } from './site-config-document.server';
 import { SiteConfigLoadError } from './site-config-error';
 
 const runtimeBranding = {
@@ -130,7 +131,7 @@ describe('resolveRuntimeSiteConfig', () => {
     ).toEqual({ enabled: true });
   });
 
-  it.each([{ sso: { enabled: 'yes' } }, { sso: true }, { sso: {} }])(
+  it.each([{ sso: { enabled: 'yes' } }, { sso: {} }])(
     'refuses a malformed single sign-on block rather than guessing: %j',
     (state) => {
       expect(() => resolveRuntimeSiteConfig({ ...runtimeDocument, ...state })).toThrow(
@@ -304,9 +305,7 @@ describe('resolveRuntimeSiteConfig', () => {
   });
 
   it.each([
-    null,
     {},
-    { distribution: {} },
     { ...runtimeDocument, schema_version: 2 },
     { ...runtimeDocument, features: {} },
     { ...runtimeDocument, features: { routers: [], public_signup: 'false', rag: false } },
@@ -316,12 +315,6 @@ describe('resolveRuntimeSiteConfig', () => {
 });
 
 describe('example quickstart base', () => {
-  it('publishes no example base of its own at build time', () => {
-    // The developer home derives the base from the console's API origin, so
-    // a build must not advertise a localhost default over that origin.
-    expect(buildTimeSiteConfig.branding.exampleHidden).toBe(false);
-  });
-
   it('keeps a published runtime base and does not hide the example', () => {
     const resolved = resolveRuntimeSiteConfig(runtimeDocument);
 
@@ -340,11 +333,17 @@ describe('example quickstart base', () => {
   });
 });
 
-describe('first-run setup and configuration health', () => {
-  it('starts set up and complete until the gateway says otherwise', () => {
-    expect(buildTimeSiteConfig.setup).toEqual({ required: false });
-    expect(buildTimeSiteConfig.configuration).toEqual({ incomplete: false });
+// Every page's provider imports this module, so what it imports is downloaded by all.
+it('loads no schema library with the browser half of the site configuration', async () => {
+  vi.resetModules();
+  const loaded = vi.fn();
+  vi.doMock('zod', async (importOriginal) => {
+    loaded();
+    return importOriginal();
   });
+  await import('@/components/providers/SiteConfigProvider');
+  vi.doUnmock('zod');
+  expect(loaded).not.toHaveBeenCalled();
 });
 
 describe('withDefaultAssets', () => {

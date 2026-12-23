@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AdminRequestPerfDistribution,
@@ -13,7 +14,15 @@ import {
 import { Select } from '@/components/ui/Select';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatLatency } from '@/components/features/console-shared/format';
-import { EndpointTrendCharts } from './EndpointTrendCharts';
+
+// Carries the recharts bundle, for a row the reader opens.
+const EndpointTrendCharts = dynamic(
+  () => import('./EndpointTrendCharts').then((m) => m.EndpointTrendCharts),
+  {
+    ssr: false,
+    loading: () => <p className="py-6 text-center text-[12px] text-gray-500">Loading trend…</p>,
+  },
+);
 
 type MetricKind = 'ms' | 'tps' | 'tokens';
 

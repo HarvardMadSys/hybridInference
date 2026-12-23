@@ -15,6 +15,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.openai_compat import extract_reasoning_text
 from serving.audit import AuditActor, AuditTarget
+from serving.config import nimbus_routes
 from serving.config.provider_labels import (
     BUILT_IN_DISPLAY_NAMES,
     built_in_display_name_overrides,
@@ -1244,7 +1245,7 @@ async def update_provider_definition(
         _strip_chat_completions(cleaned_base_url)
         base_url_changed = cleaned_base_url != row.default_base_url
 
-    if base_url_changed:
+    def refuse_while_routed() -> None:
         models = _merge_config_models_by_provider(
             _models_by_provider(services),
             config_specs,
@@ -1257,6 +1258,9 @@ async def update_provider_definition(
                     "Update those routes in Routing before changing the provider Base URL."
                 ),
             )
+
+    if base_url_changed:
+        refuse_while_routed()
         # The key is the one the new Base URL is probed with, and optional: a
         # server that takes no key is probed without one.
         if not payload.probe_model_id:
@@ -1277,15 +1281,24 @@ async def update_provider_definition(
             api_key=payload.api_key,
             probe_model_id=payload.probe_model_id,
         )
+        # The probe can take half a minute, in which a route may have been added.
+        refuse_while_routed()
 
-    updated = await op_store.upsert_provider_definition(
-        provider=provider_slug,
+    updated = await op_store.update_provider_definition(
+        row,
         display_name=display_name,
-        adapter_kind=row.adapter_kind,
         default_base_url=cleaned_base_url,
-        created_by=admin_id,
-        status="active",
+        updated_by=admin_id,
     )
+    if updated is None:
+        # Deleted or edited meanwhile: writing the row as it was read would
+        # bring the provider back, or undo the other edit.
+        if await op_store.get_provider_definition(provider_slug) is None:
+            raise HTTPException(status_code=404, detail="provider not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"{row.display_name} was changed meanwhile. Reload before saving.",
+        )
     provider_registry.register_provider_definition(updated)
     # Re-activating a provider makes it known again, and unregistering it earlier
     # dropped its cached declarations while its key rows (and their tiers) survived.
@@ -1318,6 +1331,14 @@ async def update_provider_definition(
         op_store=op_store,
         models_by_provider=models_by_provider,
     )
+
+
+async def _delete_provider_keys(op_store, provider: str) -> int:
+    """Delete the provider's keys; 409 while a Nimbus engine is bound to one."""
+    try:
+        return await op_store.delete_provider_keys_for_provider(provider)
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.delete(
@@ -1371,7 +1392,7 @@ async def delete_provider_definition(
                     "Remove those routes in Routing before deleting this provider."
                 ),
             )
-        deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+        deleted_keys = await _delete_provider_keys(op_store, provider_slug)
         deleted = await op_store.delete_provider_definition(provider_slug)
         if not deleted:
             raise HTTPException(status_code=404, detail="provider not found")
@@ -1390,6 +1411,14 @@ async def delete_provider_definition(
         return DeleteProviderDefinitionResponse(provider=provider_slug, deleted_keys=deleted_keys)
 
     display_name = row.display_name if row is not None else _display_name(provider_slug)
+    # Before the catalog is rewritten: the store refuses such a delete too, but
+    # by then the routes are gone and the provider is disabled.
+    pinned = nimbus_routes.pinned_keys(await nimbus_routes.load(op_store))
+    if pinned and any(key.id in pinned for key in await op_store.list_provider_keys(provider_slug)):
+        raise HTTPException(
+            status_code=409,
+            detail="Unbind the provider's API keys from their Nimbus engines first",
+        )
     # Confirmed before anything is written.
     await _confirm_recording_refusal(
         request,
@@ -1413,7 +1442,7 @@ async def delete_provider_definition(
     resolver = getattr(services, "disabled_provider_resolver", None)
     if resolver is not None:
         resolver.set_disabled(provider_slug)
-    deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+    deleted_keys = await _delete_provider_keys(op_store, provider_slug)
     await op_store.delete_setting(display_name_setting_key(provider_slug))
     if row is not None:
         await op_store.delete_provider_definition(provider_slug)

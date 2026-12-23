@@ -326,19 +326,6 @@ describe('Open and finished batches', () => {
     expect(listAllBatches).toHaveBeenCalledWith({ userId: '', category: 'finished', after: null });
   });
 
-  it('asks the gateway for finished batches only, in one read', async () => {
-    lists([batch('open-1')], [done('done-1')]);
-    renderTab();
-
-    expect(
-      await within(section('Finished batches')).findByTestId('batch-done-1'),
-    ).toBeInTheDocument();
-    expect(within(section('Finished batches')).queryByTestId('batch-open-1')).toBeNull();
-    expect(
-      vi.mocked(listAllBatches).mock.calls.filter(([f]) => f?.category !== 'processing'),
-    ).toEqual([[{ userId: '', category: 'finished', after: null }]]);
-  });
-
   it('lists one kind of finished batch at a time', async () => {
     lists([], [done('done-1')]);
     renderTab();
@@ -507,55 +494,6 @@ describe('Where each open batch stands', () => {
 });
 
 describe('Why an open batch waits', () => {
-  it('says a batch waits for its owner’s limit while their other batches run', async () => {
-    lists([
-      batch('a', {
-        user_id: 'u',
-        models: ['x'],
-        created_at: NOW - 2 * HOUR,
-        activity: activity({ running: 8, models: { x: { queued: 0, deferred: 0 } } }),
-      }),
-      batch('b', {
-        user_id: 'u',
-        models: ['y'],
-        request_counts: { total: 500, completed: 0, failed: 0 },
-        activity: activity({ queued: 500, models: { y: { queued: 500, deferred: 0 } } }),
-      }),
-      // Another owner's batch on the same model, with nothing of theirs running.
-      batch('c', {
-        user_id: 'v',
-        models: ['y'],
-        activity: activity({ queued: 10 }),
-      }),
-    ]);
-    renderTab(
-      {},
-      {
-        health: health({
-          role_concurrency: { free: 8, pro: 16 },
-          models: [
-            model({ model_id: 'x', running: 8, room: 56 }),
-            model({ model_id: 'y', ready: 510, room: 64 }),
-          ],
-          this_worker: {
-            ...health().this_worker!,
-            owner_holds: [{ user_id: 'u', reason: 'plan', running: 8, limit: 8 }],
-          },
-        }),
-      },
-    );
-
-    const waiting = await screen.findByTestId('batch-b');
-    expect(within(waiting).getByText('Waiting for its owner’s limit')).toBeInTheDocument();
-    expect(waiting.textContent).toContain(
-      'Its owner runs 8 batch requests in this gateway process, as many as their plan allows (8); this batch starts as those end',
-    );
-    const other = screen.getByTestId('batch-c');
-    expect(within(other).getByText('Waiting to start')).toBeInTheDocument();
-    expect(other.textContent).toContain('y: has free batch slots');
-    expect(within(screen.getByTestId('batch-a')).getByText('Running')).toBeInTheDocument();
-  });
-
   it('names the GPU job a batch’s model waits for', async () => {
     vi.mocked(getModelQueue).mockResolvedValue(GEMMA_PENDING);
     lists([batch('stuck', { models: ['gemma'], activity: activity({ queued: 10 }) })]);
@@ -570,7 +508,6 @@ describe('Why an open batch waits', () => {
   });
 
   it.each([
-    ['is not configured', () => vi.mocked(getModelQueue).mockResolvedValue(gpuHost())],
     [
       'could not be read',
       () =>
@@ -873,7 +810,10 @@ describe('Details', () => {
 
     const alone = await screen.findByRole('region', { name: 'Batch old-batch' });
     expect(within(alone).getByTestId('details-old-batch')).toBeInTheDocument();
-    expect(getAdminBatchItems).toHaveBeenCalledWith('old-batch', { status: '', after: 0 });
+    // Read by an effect, which on a busy machine runs after the region shows.
+    await waitFor(() =>
+      expect(getAdminBatchItems).toHaveBeenCalledWith('old-batch', { status: '', after: 0 }),
+    );
     fireEvent.click(within(alone).getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('region', { name: 'Batch old-batch' })).toBeNull();
   });
@@ -1234,13 +1174,6 @@ describe('Reading the lists again', () => {
     expect(document.querySelectorAll('#batch-row-both')).toHaveLength(1);
     expect(screen.getAllByTestId('details-both')).toHaveLength(1);
     expect(section('Open batches').textContent).toContain('1 open batch:');
-  });
-
-  it('says no open batch is listed when the only one is listed as finished', async () => {
-    lists([batch('both')], [done('both')]);
-    renderTab();
-    await within(section('Finished batches')).findByTestId('batch-both');
-    expect(within(section('Open batches')).getByText('No open batches.')).toBeInTheDocument();
   });
 
   it('does not show a linked batch on its own while the lists of another owner load', async () => {

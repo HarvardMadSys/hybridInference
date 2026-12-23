@@ -118,6 +118,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function dialog() {
   return screen.getByRole('dialog');
 }
@@ -156,6 +163,7 @@ describe('BroadcastsTab', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
       expect(screen.queryByLabelText('Subject')).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Resume draft' })).toHaveFocus();
+      expect(guarded()).toBe(true);
 
       fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));
       expect(screen.getByLabelText('Subject')).toHaveValue('Heads up');
@@ -266,6 +274,75 @@ describe('BroadcastsTab', () => {
     expectNoWrites();
   });
 
+  describe('an audience with an empty filter', () => {
+    const untick = (...names: string[]) =>
+      names.forEach((name) => fireEvent.click(screen.getByRole('checkbox', { name })));
+
+    it.each(['Preview and count', 'Send test to me', 'Send now'])(
+      'says on Roles to choose one, and sends nothing, on %s',
+      async (button) => {
+        await renderComposed();
+        untick('Free', 'Pro', 'Internal', 'Admin');
+        fireEvent.click(screen.getByRole('button', { name: button }));
+
+        const roles = screen.getByRole('group', { name: 'Roles' });
+        expect(within(roles).getByRole('alert')).toHaveTextContent('Choose at least one role.');
+        expect(roles).toHaveAccessibleDescription('Choose at least one role.');
+        expect(screen.getByRole('checkbox', { name: 'Free' })).toBeInvalid();
+        expect(screen.getByRole('checkbox', { name: 'Free' })).toHaveFocus();
+        expect(previewBroadcast).not.toHaveBeenCalled();
+        expect(toast.error).not.toHaveBeenCalled();
+        expectNoWrites();
+      },
+    );
+
+    it('marks both empty filters, and clears each as it is changed', async () => {
+      await renderComposed();
+      untick('Free', 'Pro', 'Internal', 'Admin', 'Active');
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toEqual([
+        'Choose at least one role.',
+        'Choose at least one status.',
+      ]);
+
+      const pro = screen.getByRole('checkbox', { name: 'Pro' });
+      pro.focus();
+      fireEvent.click(pro);
+      expect(screen.getByRole('alert')).toHaveTextContent('Choose at least one status.');
+      expect(screen.getByRole('group', { name: 'Statuses' })).toHaveAccessibleDescription(
+        'Choose at least one status.',
+      );
+      // The other refusal is still there, but takes no focus from the choice being made.
+      expect(pro).toHaveFocus();
+
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Active' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      await screen.findByText(/match your filters/);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('puts a filter the gateway refuses on that filter, and the rest in a notification', async () => {
+      vi.mocked(previewBroadcast).mockRejectedValueOnce(
+        new Error('Invalid request: body.target_statuses'),
+      );
+      vi.mocked(sendTestBroadcastEmail).mockRejectedValueOnce(
+        new Error('Invalid request: body.target_roles, body.template_vars'),
+      );
+      await renderComposed();
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Choose at least one status.');
+      expect(toast.error).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          'Invalid request: body.target_roles, body.template_vars',
+        ),
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent('Choose at least one role.');
+    });
+  });
+
   describe('send now', () => {
     it('confirms with the previewed count and timing; Cancel writes nothing; Confirm sends once', async () => {
       vi.mocked(createBroadcast).mockResolvedValue(CREATED);
@@ -299,8 +376,28 @@ describe('BroadcastsTab', () => {
         [{ ...BASE_REQUEST, scheduled_at: null }],
       ]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast queued');
+      // What was sent is no draft: the composer is empty and leaving asks nothing.
+      expect(screen.getByLabelText('Subject')).toHaveValue('');
+      expect(guarded()).toBe(false);
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
       expect(nativeConfirm).not.toHaveBeenCalled();
+    });
+
+    it('keeps what was typed while the recipients were being counted', async () => {
+      vi.mocked(createBroadcast).mockResolvedValue(CREATED);
+      const counted = await previewBroadcast({ ...BASE_REQUEST, currency: 'USD' });
+      let answer: (value: typeof counted) => void = () => {};
+      vi.mocked(previewBroadcast).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      await renderComposed();
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
+      fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Second mail' } });
+      answer(counted);
+      await screen.findByRole('dialog');
+
+      clickInDialog('Send to 12 recipients');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(vi.mocked(createBroadcast).mock.calls[0][0]).toMatchObject(BASE_REQUEST);
+      expect(screen.getByLabelText('Subject')).toHaveValue('Second mail');
     });
 
     it('counts the recipients first when there is no preview for the current content', async () => {
@@ -533,6 +630,26 @@ describe('BroadcastsTab', () => {
       expect(vi.mocked(cancelBroadcast).mock.calls).toEqual([['b1']]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast cancelled');
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops a broadcast that is being sent', async () => {
+      const sending = { ...SCHEDULED, status: 'sending' } as typeof SCHEDULED;
+      vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [sending] });
+      vi.mocked(cancelBroadcast).mockResolvedValue(undefined);
+      render(<BroadcastsTab />);
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Cancel sending broadcast November maintenance',
+        }),
+      );
+
+      expect(
+        screen.getByRole('dialog', { name: 'Stop sending the broadcast “November maintenance”?' }),
+      ).toHaveTextContent('Recipients it has not reached yet will not get it.');
+      expect(cancelBroadcast).not.toHaveBeenCalled();
+      clickInDialog('Cancel broadcast');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(vi.mocked(cancelBroadcast).mock.calls).toEqual([['b1']]);
     });
   });
 });

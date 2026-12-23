@@ -250,14 +250,6 @@ class DispatchRecord:
         return any(state.hidden for state in self._attempts.values())
 
     @property
-    def hidden_reasoning_cap(self) -> int:
-        """The output cap a stream that reasoned out of sight was sent with; 0 without one.
-
-        While a hedged race is undecided, the largest of its legs'.
-        """
-        return max((state.hidden_cap for state in self._attempts.values()), default=0)
-
-    @property
     def reported_usage(self) -> dict[str, Any] | None:
         """The usage a stream of the call reported last, OpenAI-shaped; None without one."""
         latest: _AttemptState | None = None

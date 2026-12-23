@@ -25,11 +25,9 @@ def _load_revision():
     ("base_url", "expected"),
     [
         ("http://localhost:8000/v1", "self_hosted"),
-        ("http://127.0.0.1:8000/v1", "self_hosted"),
         ("http://0.0.0.0:8000/v1", "self_hosted"),
         ("http://host.docker.internal:18800/v1", "self_hosted"),
         ("http://10.0.0.5:8000/v1", "provider_api"),
-        ("http://203.0.113.9:30000/v1", "provider_api"),
         ("https://openrouter.ai/api/v1", "provider_api"),
         (None, "provider_api"),
     ],

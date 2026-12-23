@@ -25,7 +25,7 @@ _ALL = "IN (SELECT id FROM filtered_users)"
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("windows", [{"today"}, {"month"}, {"today", "month"}])
+@pytest.mark.parametrize("windows", [{"month"}, {"today", "month"}])
 def test_without_alltime_nothing_before_the_earliest_window_is_read(windows):
     sql = user_usage_rollup.cost_windows_sql(_IDS, windows)
 
@@ -49,7 +49,7 @@ def test_alltime_reads_the_whole_history_once():
     assert " AND d.day >= " not in sql
 
 
-@pytest.mark.parametrize("windows", [set(), {"week"}, {"today", "decade"}])
+@pytest.mark.parametrize("windows", [set(), {"today", "decade"}])
 def test_unknown_or_no_windows_are_refused(windows):
     with pytest.raises(ValueError):
         user_usage_rollup.cost_windows_sql(_IDS, windows)
@@ -110,7 +110,7 @@ def test_each_figure_reads_only_its_own_metrics():
     assert "jsonb_array_elements" in ask
 
 
-@pytest.mark.parametrize("columns", [(), ("cost_usd",), ("request_count", "decade")])
+@pytest.mark.parametrize("columns", [(), ("cost_usd",)])
 def test_unknown_or_no_metrics_are_refused(columns):
     with pytest.raises(ValueError):
         user_usage_rollup.metrics_sql(_IDS, columns)

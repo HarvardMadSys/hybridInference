@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { UpstreamConcurrencyPanel } from './UpstreamConcurrencyPanel';
 
@@ -153,12 +153,21 @@ describe('UpstreamConcurrencyPanel', () => {
     }
   });
 
-  it('never asks the backend for a raw key', async () => {
+  it('does not poll while the page is hidden, and reads again on coming back', async () => {
+    vi.useFakeTimers();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    onTestFinished(() => {
+      spy.mockRestore();
+      vi.useRealTimers();
+    });
     render(<UpstreamConcurrencyPanel />);
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => vi.advanceTimersByTimeAsync(120_000));
+    expect(getUpstreamConcurrency).toHaveBeenCalledTimes(1);
 
-    await screen.findByText('bbbbbbbb2222');
-    // The endpoint takes no arguments at all — there is no key to pass, and the
-    // fingerprint is the only credential-derived value the panel ever renders.
-    expect(vi.mocked(getUpstreamConcurrency).mock.calls[0]).toEqual([]);
+    visibility = 'visible';
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(getUpstreamConcurrency).toHaveBeenCalledTimes(2);
   });
 });

@@ -234,7 +234,10 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
       value: f.pct(k.avg_utilization_pct),
       hint: fill(t('openinfra.kpi.sm_hint', '{range} · tensor {tensor}'), {
         range,
-        tensor: f.pct((k.tensor_active || 0) * 100),
+        tensor:
+          k.tensor_active === null || k.tensor_active === undefined
+            ? NONE
+            : f.pct(k.tensor_active * 100),
       }),
     },
     {
@@ -276,7 +279,8 @@ function tiles(k: RangeKpis, hours: number, f: InfraFormat) {
     {
       key: 'kv',
       label: t('openinfra.kpi.kv_fill', 'Context memory'),
-      value: f.pct((k.token_usage || 0) * 100),
+      value:
+        k.token_usage === null || k.token_usage === undefined ? NONE : f.pct(k.token_usage * 100),
       hint:
         k.used_tokens !== null && k.used_tokens !== undefined
           ? fill(t('openinfra.kpi.kv_fill_hint', '{range} · {tokens} tokens held'), {
@@ -321,10 +325,13 @@ export function OpenInfraContent(): JSX.Element {
   const [selected, setSelected] = useState('');
   const [dash, setDash] = useState<OpenInfraDashboard | null>(null);
   const [hist, setHist] = useState<OpenInfraHistory | null>(null);
+  // The range `hist` covers: another one than chosen while that one loads or fails.
+  const [histHours, setHistHours] = useState<number | null>(null);
   const [phase, setPhase] = useState<Phase>('loading');
   const [problem, setProblem] = useState<'history' | 'refresh' | null>(null);
   const [loading, setLoading] = useState(false);
   const loadSeq = useRef(0);
+  const inFlight = useRef(false);
   const haveDash = useRef(false);
   const loadedAt = useRef(0);
 
@@ -351,6 +358,7 @@ export function OpenInfraContent(): JSX.Element {
   // page closing, makes an older one moot.
   const load = useCallback(async (h: number, g: number | null, pw: string, admin: boolean) => {
     const id = ++loadSeq.current;
+    inFlight.current = true;
     setLoading(true);
     const [dashboard, history] = await Promise.all([
       getOpenInfraDashboard(),
@@ -361,6 +369,7 @@ export function OpenInfraContent(): JSX.Element {
           : getOpenInfraHistory(h, pw ? { grain: g, password: pw } : { grain: g }),
     ]);
     if (id !== loadSeq.current) return;
+    inFlight.current = false;
     setLoading(false);
     loadedAt.current = Date.now();
     if (dashboard.status === 'unavailable') {
@@ -378,6 +387,7 @@ export function OpenInfraContent(): JSX.Element {
     setPhase('ready');
     if (history.status === 'ok') {
       setHist(history.data);
+      setHistHours(h);
       setProblem(null);
     } else if (
       g !== null &&
@@ -420,13 +430,15 @@ export function OpenInfraContent(): JSX.Element {
     }
     void load(hours, grain, password, adminRead);
     const every = refreshMs(hours, grain);
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void load(hours, grain, password, adminRead);
-    }, every);
-    const onVisible = () => {
-      if (document.visibilityState === 'visible' && Date.now() - loadedAt.current >= every) {
+    // One read at a time: a newer one would discard an answer slower than `every`.
+    const refresh = () => {
+      if (document.visibilityState !== 'hidden' && !inFlight.current) {
         void load(hours, grain, password, adminRead);
       }
+    };
+    const timer = setInterval(refresh, every);
+    const onVisible = () => {
+      if (Date.now() - loadedAt.current >= every) refresh();
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
@@ -509,7 +521,8 @@ export function OpenInfraContent(): JSX.Element {
   );
   const shown = dash ? findDeploy(dash, deploy) : null;
   const fleet = view ? viewFleet(view) : null;
-  const kpiTiles = kpis && hours !== null ? tiles(kpis, hours, f) : null;
+  const figureHours = histHours ?? hours;
+  const kpiTiles = kpis && figureHours !== null ? tiles(kpis, figureHours, f) : null;
   const showLess = t('openinfra.more.hide', 'Show less');
 
   return (
@@ -627,7 +640,7 @@ export function OpenInfraContent(): JSX.Element {
             />
             <ModelCards
               models={models}
-              range={hours === null ? '' : rangeNote(true, hours, f)}
+              range={figureHours === null ? '' : rangeNote(true, figureHours, f)}
               live={rangeNote(false, 0, f)}
               selected={shown ? deployKey(shown) : ''}
               onSelect={chooseDeploy}
@@ -723,7 +736,7 @@ export function OpenInfraContent(): JSX.Element {
               <EngineCards
                 view={view}
                 hist={histView}
-                range={hours === null ? '' : rangeNote(true, hours, f)}
+                range={figureHours === null ? '' : rangeNote(true, figureHours, f)}
                 live={rangeNote(false, 0, f)}
                 f={f}
               />

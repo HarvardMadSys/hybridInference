@@ -7,7 +7,7 @@ import copy
 import datetime as dt
 import json
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from serving.accounting import get_accounting_policy
 from serving.analytics.automation_score import score_users_from_logs
@@ -43,6 +43,8 @@ from serving.storage.response_flags import output_metadata
 from serving.storage.utils import (
     agent_name_from_prompt,
     calculate_cost,
+    clamp_int32,
+    command_tag_count,
     conversation_shape,
     json_safe,
     strip_null_bytes,
@@ -54,7 +56,6 @@ from serving.utils.token_utils import normalize_usage
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
-    from decimal import Decimal
 
     import asyncpg
 
@@ -327,7 +328,6 @@ class PostgresLogStore(LogStore):
         params: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         ttft_ms: int | None = None,
-        store_full_content: bool | None = None,
         pricing: dict[str, str] | None = None,
         upstream_cost_usd: float | None = None,
         request_payload: dict[str, Any] | None = None,
@@ -356,9 +356,6 @@ class PostgresLogStore(LogStore):
         normalized_usage = normalize_usage(usage)
         usage = normalized_usage if normalized_usage is not None else usage
 
-        should_store_full = (
-            store_full_content if store_full_content is not None else self.store_full_prompts
-        )
         sanitized_error = strip_null_bytes(error)
         # The model a client named is its text too, kept even on a request
         # refused for naming no model the gateway serves.
@@ -378,7 +375,7 @@ class PostgresLogStore(LogStore):
             metadata["response_id"] = response_id
         sanitized_metadata = strip_null_bytes(metadata)
         sanitized_tools = strip_null_bytes((params or {}).get("tools"))
-        if should_store_full:
+        if self.store_full_prompts:
             sanitized_prompt = strip_null_bytes(prompt)
             sanitized_response = strip_null_bytes(response)
             # Drop from the stored body whatever this same row already writes to
@@ -427,6 +424,13 @@ class PostgresLogStore(LogStore):
             request_payload_str = None
 
         calculated_cost = calculate_cost(usage, pricing)
+        # A client may send any integer, and a provider report one: a value the
+        # INTEGER columns cannot hold would lose the row of a request that was
+        # served and billed. A seed cut to fit would name another seed, so it
+        # is left out; a limit or a count is held to the column's most.
+        seed = (params or {}).get("seed")
+        if clamp_int32(seed) != seed:
+            seed = None
         policy = get_accounting_policy()
         # On a USD ledger the float itself, as before; natively, both exactly.
         cost_usd, cost_amount = policy.usd_and_native(calculated_cost)
@@ -507,17 +511,17 @@ class PostgresLogStore(LogStore):
                     provider,
                     (params or {}).get("temperature"),
                     (params or {}).get("top_p"),
-                    (params or {}).get("max_tokens"),
-                    (params or {}).get("seed"),
+                    clamp_int32((params or {}).get("max_tokens")),
+                    seed,
                     (params or {}).get("stream"),
                     ttft_ms,
                     latency_ms,
-                    (usage or {}).get("prompt_tokens"),
-                    (usage or {}).get("completion_tokens"),
-                    (usage or {}).get("reasoning_tokens"),
-                    (usage or {}).get("total_tokens"),
-                    (usage or {}).get("cache_read_tokens"),
-                    (usage or {}).get("cache_write_tokens"),
+                    clamp_int32((usage or {}).get("prompt_tokens")),
+                    clamp_int32((usage or {}).get("completion_tokens")),
+                    clamp_int32((usage or {}).get("reasoning_tokens")),
+                    clamp_int32((usage or {}).get("total_tokens")),
+                    clamp_int32((usage or {}).get("cache_read_tokens")),
+                    clamp_int32((usage or {}).get("cache_write_tokens")),
                     cost_usd,
                     prompt_str,
                     response_str,
@@ -703,39 +707,6 @@ class PostgresLogStore(LogStore):
             )
         return [dict(r) for r in rows]
 
-    async def get_user_cost_today(self, user_id: str) -> float:
-        """Return total cost_usd since UTC midnight."""
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost_spent
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-        return float(row["cost_spent"]) if row else 0.0
-
-    async def get_user_cost_period(
-        self,
-        user_id: str,
-        period: Literal["today", "month"],
-    ) -> float:
-        """Return total cost_usd within the given period."""
-        trunc = "day" if period == "today" else "month"
-        async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(
-                f"""
-                SELECT COALESCE(SUM(cost_usd), 0) AS cost_spent
-                FROM api_logs
-                WHERE user_id = $1
-                  AND timestamp >= (date_trunc('{trunc}', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                """,
-                user_id,
-            )
-        return float(row["cost_spent"]) if row else 0.0
-
     async def get_user_usage_detail(
         self, user_id: str, windows: Iterable[str] | None = None
     ) -> dict[str, Any]:
@@ -807,45 +778,6 @@ class PostgresLogStore(LogStore):
         # A history read, as the usage above.
         async with history_read_connection(self.pool) as conn:
             return await user_active_hours.fetch_active_hours(conn, user_id, days, timezone)
-
-    async def get_batch_usage(
-        self,
-        user_ids: list[str],
-        period: Literal["today", "month"],
-    ) -> dict[str, float]:
-        """Return ``{user_id: cost_usd}`` for a batch of users."""
-        if not user_ids:
-            return {}
-        trunc = "day" if period == "today" else "month"
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                f"""
-                SELECT user_id, COALESCE(SUM(cost_usd), 0) AS cost
-                FROM api_logs
-                WHERE user_id = ANY($1::text[])
-                  AND timestamp >= (date_trunc('{trunc}', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                GROUP BY user_id
-                """,
-                user_ids,
-            )
-        return {row["user_id"]: float(row["cost"]) for row in rows}
-
-    async def get_batch_usage_amount(
-        self, user_ids: list[str], period: Literal["today", "month"]
-    ) -> dict[str, Decimal]:
-        """Return exact native request totals, including sub-USD-precision costs."""
-        if not user_ids:
-            return {}
-        trunc = "day" if period == "today" else "month"
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT user_id, COALESCE(SUM(COALESCE(cost_amount, cost_usd)), 0) AS cost "
-                "FROM api_logs WHERE user_id = ANY($1::text[]) "
-                f"AND timestamp >= (date_trunc('{trunc}', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') "
-                "GROUP BY user_id",
-                user_ids,
-            )
-        return {row["user_id"]: row["cost"] for row in rows}
 
     async def get_user_detail_usage(
         self, user_id: str, *, include_activity_stats: bool = False
@@ -1252,8 +1184,6 @@ class PostgresLogStore(LogStore):
         *on_deleted* gets the same guarantee for the hours the rows were in
         (see :meth:`LogStore.delete_recent_error_requests`).
         """
-        import asyncpg as _asyncpg
-
         hours = max(1, hours)
         # Constant, chosen from a bool: nothing the caller sends reaches the SQL.
         source_sql = {
@@ -1290,19 +1220,9 @@ class PostgresLogStore(LogStore):
             )
             deleted, days = int(row["n"]), list(row["days"])
             if deleted:
-                try:
-                    # Savepoint, as in the hard delete: without the table there
-                    # is nothing to invalidate.
-                    async with conn.transaction():
-                        await user_usage_rollup.invalidate_days(conn, days)
-                except _asyncpg.UndefinedTableError:
-                    pass
-                # After user usage, as in the hard delete: one lock order.
-                try:
-                    async with conn.transaction():
-                        await daily_activity_rollup.invalidate_days(conn, days)
-                except _asyncpg.UndefinedTableError:
-                    pass
+                # User usage first, as in the hard delete: one lock order.
+                await user_usage_rollup.invalidate_days(conn, days)
+                await daily_activity_rollup.invalidate_days(conn, days)
                 if on_deleted is not None:
                     await on_deleted(conn, list(row["hours"]))
         return deleted
@@ -1314,7 +1234,7 @@ class PostgresLogStore(LogStore):
 
         All DELETEs run in a single transaction.  Returns row counts parsed
         from asyncpg command tags.  Retained public-stats language and client
-        rows for the account are removed too, when those tables exist.
+        rows for the account are removed too.
         ``user_usage_daily`` is the daily rollup of
         the user's ``api_logs`` rows, so it names the user too; it is purged
         under the rollup's lock so that no fill can write back what it read
@@ -1325,9 +1245,7 @@ class PostgresLogStore(LogStore):
         stored results, computed over every row, are dropped
         (:func:`admin_view_results.clear`).  Experiment results naming the
         account as caller or credential owner are deleted too
-        (:func:`experiment_store.purge_user`).  If the
-        ``email_broadcast_recipients`` table is absent, a savepoint lets the
-        purge skip that DELETE and omit the key from the result.
+        (:func:`experiment_store.purge_user`).
 
         ``api_logs`` names an account two ways, and a purge that missed either
         would leave the deleted id readable in the admin request view.
@@ -1356,13 +1274,7 @@ class PostgresLogStore(LogStore):
         the stores may use different databases. The durable claim prevents
         resume while this fence-and-purge transaction is in progress.
         """
-        import asyncpg as _asyncpg
-
-        def _row_count(status: str) -> int:
-            try:
-                return int(status.rsplit(" ", 1)[-1])
-            except (ValueError, IndexError):
-                return 0
+        from serving.analytics.public_stats import purge_retained_account
 
         async with self.pool.acquire() as conn, conn.transaction():
             # Acquire the EXCLUSIVE advisory lock. This blocks until all
@@ -1394,92 +1306,41 @@ class PostgresLogStore(LogStore):
                 """,
                 user_id,
             )
-            usage_count: int | None
-            try:
-                # Savepoint, like the recipients below: without the table there
-                # is nothing to erase.
-                async with conn.transaction():
-                    usage_count = await user_usage_rollup.purge_user(conn, user_id)
-            except _asyncpg.UndefinedTableError:
-                usage_count = None
+            usage_count = await user_usage_rollup.purge_user(conn, user_id)
             # The growth series' stored days list the user and count their
             # requests: drop the days their rows were on, to be counted again
-            # without them (savepoint: without the table there is nothing to
-            # drop). After user usage, the order Clear errors takes the two
-            # rollups' locks in too: the reverse deadlocks with it.
-            try:
-                async with conn.transaction():
-                    await daily_activity_rollup.invalidate_days(conn, list(purged["days"]))
-            except _asyncpg.UndefinedTableError:
-                pass
+            # without them. After user usage, the order Clear errors takes the
+            # two rollups' locks in too: the reverse deadlocks with it.
+            await daily_activity_rollup.invalidate_days(conn, list(purged["days"]))
             # The admin views' stored results were computed over their rows
             # too (the scatter keeps single requests): drop them, to be
             # computed again on next view.
             if purged["n"]:
-                try:
-                    async with conn.transaction():
-                        await admin_view_results.clear(conn)
-                except _asyncpg.UndefinedTableError:
-                    pass
+                await admin_view_results.clear(conn)
             # Alert history names the account only through its fence digest;
             # the rows about it go in this transaction, after the fence, so a
             # history write still buffered anywhere finds the tombstone.
-            history_count: int | None
-            try:
-                async with conn.transaction():
-                    history_count = await alert_history_store.purge_subject(conn, _fence_key)
-            except _asyncpg.UndefinedTableError:
-                history_count = None
+            history_count = await alert_history_store.purge_subject(conn, _fence_key)
             # Experiment results name the account as the caller or the
             # credential's owner, as api_logs rows do; their writes check the
             # tombstone under its lock (experiment_store), so one still in
             # flight committed before the fence and goes here, or writes nothing.
-            experiment_count: int | None
-            try:
-                async with conn.transaction():
-                    experiment_count = await experiment_store.purge_user(conn, user_id)
-            except _asyncpg.UndefinedTableError:
-                experiment_count = None
+            experiment_count = await experiment_store.purge_user(conn, user_id)
             # Language and client checkpoints name the account only by digest.
-            # A missing table means the stats job has never run.
-            retained_count: int | None
-            try:
-                async with conn.transaction():
-                    from serving.analytics.public_stats import purge_retained_account
+            retained_count = await purge_retained_account(conn, user_id)
+            recipients_status = await conn.execute(
+                "DELETE FROM email_broadcast_recipients WHERE user_id = $1", user_id
+            )
 
-                    retained_count = await purge_retained_account(conn, user_id)
-            except _asyncpg.UndefinedTableError:
-                retained_count = None
-            recipients_count: int | None
-            try:
-                # email_broadcast_recipients is created lazily by the broadcast
-                # subsystem — savepoint so a missing table doesn't abort the
-                # outer transaction.
-                async with conn.transaction():
-                    recipients_status = await conn.execute(
-                        "DELETE FROM email_broadcast_recipients WHERE user_id = $1",
-                        user_id,
-                    )
-                recipients_count = _row_count(recipients_status)
-            except _asyncpg.UndefinedTableError as exc:
-                logger.debug(
-                    "email_broadcast_recipients delete skipped for user %s (table absent): %s",
-                    user_id,
-                    exc,
-                )
-                recipients_count = None
-
-        counts = {"api_logs": int(purged["n"])}
-        if usage_count is not None:
-            counts["user_usage_daily"] = usage_count
-        if history_count is not None:
-            counts["alert_history_events"] = history_count
-        if experiment_count is not None:
-            counts["experiment_results"] = experiment_count
+        counts = {
+            "api_logs": int(purged["n"]),
+            "user_usage_daily": usage_count,
+            "alert_history_events": history_count,
+            "experiment_results": experiment_count,
+            "email_broadcast_recipients": command_tag_count(recipients_status),
+        }
         if retained_count:
             counts["api_log_retained"] = retained_count
-        if recipients_count is not None:
-            counts["email_broadcast_recipients"] = recipients_count
         return counts
 
     async def account_has_erasure_fence(self, user_id: str) -> bool:

@@ -8,6 +8,8 @@ import math
 import re
 import socket
 import time
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -16,6 +18,7 @@ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from llm_nimbus.manager.contract import managed_id
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
@@ -62,7 +65,6 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
-from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
 from serving.routing_runtime import snapshot as _runtime_snapshot
 from serving.routing_runtime.errors import RoutesNotResolvedError, RoutingRuntimeError
@@ -1803,31 +1805,39 @@ async def _openrouter_pricing_for_target(
     return pricing
 
 
+_PRICE_FIELDS = ("pricing", "pricing_currency", "pricing_schedule", "pricing_source")
+
+
 async def _apply_openrouter_endpoint_pricing(
     cfg: dict[str, Any],
     *,
     provider_model_id: str,
     target: ProviderTarget,
     openrouter_sort: str | None,
+    catalog_config: Any,
+    keep_endpoint_price: bool = False,
 ) -> None:
+    """Price a route as OpenRouter lists its pinned endpoint, else as *catalog_config* does.
+
+    ``cfg`` is cloned from a live route, which can carry an earlier pin's
+    price, so the fallback is the catalog's: what every rebuild starts from.
+    ``keep_endpoint_price`` is for a route that stays on its pin and model: a
+    failed listing leaves the price it has.
+    """
     endpoint_pricing = await _openrouter_pricing_for_target(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
     )
+    route_metadata = dict(cfg.get("route_metadata") or {})
     if endpoint_pricing is None:
-        route_metadata = dict(cfg.get("route_metadata") or {})
-        if route_metadata.get("pricing_source") == "openrouter_endpoint":
-            cfg.pop("pricing", None)
-            # Drop the schedule alongside the price. Without ``pricing`` the
-            # route falls back to ModelConfig's all-zero default, and a schedule
-            # left behind would layer real per-token prices back on top of those
-            # zeros — billing a route whose price was deliberately withdrawn.
-            cfg.pop("pricing_schedule", None)
-            cfg.pop("pricing_source", None)
-            route_metadata.pop("pricing_source", None)
-            route_metadata.pop("pricing_provider", None)
-            cfg["route_metadata"] = route_metadata
+        if keep_endpoint_price and route_metadata.get("pricing_source") == "openrouter_endpoint":
+            return
+        catalog = _config_to_dict(catalog_config)
+        cfg.update({name: catalog[name] for name in _PRICE_FIELDS if name in catalog})
+        route_metadata.pop("pricing_source", None)
+        route_metadata.pop("pricing_provider", None)
+        cfg["route_metadata"] = route_metadata
         return
     cfg["pricing"] = endpoint_pricing.pricing
     if get_accounting_policy().native:
@@ -1838,7 +1848,6 @@ async def _apply_openrouter_endpoint_pricing(
     # model-level provider schedule must not overwrite it later.
     cfg["pricing_schedule"] = None
     cfg["pricing_source"] = None
-    route_metadata = dict(cfg.get("route_metadata") or {})
     route_metadata["pricing_source"] = "openrouter_endpoint"
     route_metadata["pricing_provider"] = endpoint_pricing.provider
     cfg["route_metadata"] = route_metadata
@@ -1902,6 +1911,79 @@ class _PrivateUpstreamRefused(HTTPException):
 
 
 _RoutesNotResolved = RoutesNotResolvedError
+
+
+class _StoredRouteUnbuildable(Exception):
+    """A stored route that will not build until an administrator changes it."""
+
+    def __init__(self, route_id: str, exc: Exception) -> None:
+        reason = exc.detail if isinstance(exc, HTTPException) else "its stored values are not valid"
+        super().__init__(
+            f"stored route {route_id!r} cannot be built ({reason}). Fix or delete that route first."
+        )
+
+
+async def _committed_view(
+    services: AppServices, op_store, model_id: str
+) -> tuple[AppServices, str | None, StrategySnapshot | None]:
+    """The model's stored routes and strategy, and the snapshot to write them under.
+
+    For an edit that takes a route out of service: another gateway process may
+    already have taken out the others. Pass the snapshot to
+    :func:`_fenced_store`, which refuses the write if the model changed since.
+    Without a configuration store there is one process: its live routes, and None.
+    """
+    store = app_config.attached_store()
+    if store is None:
+        if services.routing_sync is not None:
+            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
+        return services, None, None
+    snapshot = await StrategySnapshot.read(store, op_store, model_id)
+    view, _ = await _strategy_view(services, op_store, snapshot, strict=False)
+    strategy = committed_model_strategy(
+        services,
+        model_id,
+        nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+        snapshot.settings.get(_model_strategy_setting_key(model_id)),
+    )
+    return view, strategy, snapshot
+
+
+@asynccontextmanager
+async def _fenced_store(op_store, snapshot: StrategySnapshot | None):
+    """The store to write with; 409 when the model's routes changed since *snapshot*."""
+    store = app_config.attached_store() if snapshot is not None else None
+    if snapshot is None or store is None:
+        yield op_store
+        return
+    async with store.transaction() as tx, tx.connection() as conn:
+        await snapshot.lock_for_write(conn)
+        yield op_store.on_connection(conn)
+
+
+async def _check_route_delete(
+    services: AppServices, op_store, model_id: str, route, route_id: str
+) -> StrategySnapshot | None:
+    """Refuse a delete the stored routes do not allow; return the snapshot to write it under."""
+    # Deleting the only route removes the model, which this process must not
+    # decide from a table another process has since changed.
+    only_route = all(
+        _route_id_for_entry(adapter, endpoint_id) == route_id
+        for adapter, _weight, endpoint_id in _raw_route_entries(route)
+    )
+    view, strategy, snapshot = await _committed_view(services, op_store, model_id)
+    stored = view.router.routes[model_id]
+    if not only_route:
+        _ensure_not_last_usable_route(view, model_id, stored, route_id, "delete", strategy=strategy)
+    if snapshot is not None:
+        others = {
+            _route_id_for_entry(adapter, endpoint_id)
+            for adapter, _weight, endpoint_id in _raw_route_entries(stored)
+        } - {route_id}
+        others = {other for other in others if not snapshot.states.get(model_id, other).removed}
+        if only_route == bool(others):
+            raise HTTPException(409, "The model's routes changed. Reload before deleting one.")
+    return snapshot
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -2497,6 +2579,7 @@ async def _api_key_ref(
     key_provider: str,
     api_key_id: str | None,
     sends_no_key: bool = False,
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> ProviderRouteApiKeyRef:
     """The key a route lists: the one it is bound to, or its provider's.
 
@@ -2504,7 +2587,12 @@ async def _api_key_ref(
     (:func:`_sends_no_key`), as a route to a custom provider serving without
     one does; a route bound to no key then lists ``No key``, which is what it
     sends, rather than its provider's keys.
+
+    *key_lists* keeps the keys read for each provider through one request, so
+    a listing of many routes reads each provider's once.
     """
+    if key_lists is None:
+        key_lists = {}
     if api_key_id is None:
         if sends_no_key:
             return ProviderRouteApiKeyRef(
@@ -2522,7 +2610,11 @@ async def _api_key_ref(
             source="default",
         )
     if api_key_id.startswith("env:"):
-        for raw in await _active_env_keys_for_provider(op_store, key_provider):
+        env_keys = key_lists.get(("env", key_provider))
+        if env_keys is None:
+            env_keys = await _active_env_keys_for_provider(op_store, key_provider)
+            key_lists["env", key_provider] = env_keys
+        for raw in env_keys:
             if dynamic_keys.env_key_id(raw) == api_key_id:
                 return ProviderRouteApiKeyRef(
                     id=api_key_id,
@@ -2539,7 +2631,9 @@ async def _api_key_ref(
             source="missing",
         )
 
-    rows = await op_store.list_provider_keys(key_provider)
+    rows = key_lists.get(("db", key_provider))
+    if rows is None:
+        rows = key_lists["db", key_provider] = await op_store.list_provider_keys(key_provider)
     for row in rows:
         if row.id == api_key_id:
             return ProviderRouteApiKeyRef(
@@ -3472,6 +3566,7 @@ async def _prepare_route_candidate(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
+        catalog_config=(getattr(route, BASELINE_ENTRIES_ATTR, None) or entries)[0][0].config,
     )
     if route_type == "quota":
         quota_pool = _runtime_quota_pool(model_id, candidate_route_id)
@@ -3682,14 +3777,12 @@ async def _prepare_model_route_candidate(
     )
 
 
-def _effort_catalog_adapter(
-    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
-):
-    """The original adapter if the edit points at its catalog upstream."""
+def _catalog_adapter(route, route_id: str) -> Any | None:
+    """The adapter the catalog gives route *route_id*, or None when it lists no such route."""
     baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
     if baseline is None:
         baseline = _raw_route_entries(route)
-    catalog_adapter = next(
+    return next(
         (
             adapter
             for adapter, _weight, endpoint_id in baseline
@@ -3697,6 +3790,13 @@ def _effort_catalog_adapter(
         ),
         None,
     )
+
+
+def _effort_catalog_adapter(
+    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
+):
+    """The original adapter if the edit points at its catalog upstream."""
+    catalog_adapter = _catalog_adapter(route, route_id)
     if catalog_adapter is None or _is_runtime_candidate(catalog_adapter):
         return None
     config = catalog_adapter.config
@@ -3835,10 +3935,13 @@ async def _prepare_route_update(
                 detail="quota_limit can only be set for quota routes",
             )
         if route_provider == upstream_provider:
-            raise HTTPException(
-                status_code=400,
-                detail="quota_limit is only supported when using an override provider",
-            )
+            if not restoring:
+                raise HTTPException(
+                    status_code=400,
+                    detail="quota_limit is only supported when using an override provider",
+                )
+            # Rows saved by an earlier release hold one. The catalog owns it here.
+            quota_limit_override = None
     if concurrency_limit_override is not None and route_type != "concurrency":
         raise HTTPException(
             status_code=400,
@@ -3869,6 +3972,8 @@ async def _prepare_route_update(
         current_adapter.config,
         strip_route_capabilities=not (same_target and same_url),
     )
+    # A route the catalog no longer lists is priced as it is now.
+    catalog_config = (_catalog_adapter(route, route_id) or current_adapter).config
     # Legacy effort fields come from the catalog target. Preserve their
     # fallback behavior, but only let them outrank a preset on that target.
     # Compare against the catalog entry so moving back and replaying saved
@@ -3912,6 +4017,8 @@ async def _prepare_route_update(
     cfg["openrouter_sort"] = openrouter_sort
     # An ownership-only edit keeps route identities and their in-flight accounting.
     cfg["endpoint_id"] = _edited_endpoint_id(model_id, target, current_adapter, cleaned_base_url)
+    if route_type == "quota" and route_provider == upstream_provider:
+        cfg["quota"] = getattr(catalog_config, "quota", None)
     if quota_limit_override is not None:
         quota = dict(cfg.get("quota") or {})
         quota["limit"] = quota_limit_override
@@ -3946,6 +4053,9 @@ async def _prepare_route_update(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
+        catalog_config=catalog_config,
+        keep_endpoint_price=same_target
+        and provider_model_id == getattr(current_adapter.config, "provider_model_id", None),
     )
 
     adapter = _make_adapter(adapter_kind, cfg)
@@ -5548,6 +5658,7 @@ async def _route_row(
     endpoint_id: str,
     override_row: dict[str, Any] | None,
     removed: bool = False,
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> ProviderRouteItem:
     is_runtime = _is_runtime_candidate(adapter)
     route_metadata = getattr(adapter.config, "route_metadata", None)
@@ -5592,6 +5703,7 @@ async def _route_row(
         key_provider=target.key_provider,
         api_key_id=api_key_id,
         sends_no_key=_sends_no_key(adapter),
+        key_lists=key_lists,
     )
     base_url = (
         str(effective_override["base_url"]) if effective_override else str(adapter.config.base_url)
@@ -5687,8 +5799,10 @@ async def _build_routes_for_model(
     model_id: str,
     route,
     overrides: dict[str, dict[str, Any]],
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> list[ProviderRouteItem]:
     strategy = _strategy_for_model(services, model_id)
+    key_lists = {} if key_lists is None else key_lists
     rows: list[ProviderRouteItem] = []
     removed_entries = _removed_baseline_entries(route)
     for adapter, yaml_weight, endpoint_id in [*_raw_route_entries(route), *removed_entries]:
@@ -5709,6 +5823,7 @@ async def _build_routes_for_model(
                 override_row=overrides.get(route_id),
                 # Listed so it can be restored; it shows its models.yaml target.
                 removed=any(entry[0] is adapter for entry in removed_entries),
+                key_lists=key_lists,
             )
         )
     return rows
@@ -5861,6 +5976,7 @@ async def list_all_provider_routes(
         overrides_by_model.setdefault(model_id, {})[str(row["route_id"])] = row
 
     all_rows: list[ProviderRouteItem] = []
+    key_lists: dict[tuple[str, str], Any] = {}
     for model_id in sorted(services.router.routes):
         route = services.router.routes[model_id]
         if not _is_canonical_model(model_id, route):
@@ -5872,6 +5988,7 @@ async def list_all_provider_routes(
                 model_id=model_id,
                 route=route,
                 overrides=overrides_by_model.get(model_id, {}),
+                key_lists=key_lists,
             )
         )
     return ListAllProviderRoutesResponse(
@@ -7376,7 +7493,10 @@ async def update_provider_route(
             "base_url": update.base_url,
             "api_key_id": update.api_key_id,
             "provider_model_id": update.provider_model_id,
-            "quota_limit": update.quota_limit,
+            # On the route's own provider the catalog owns the limit.
+            "quota_limit": (
+                None if update.upstream_provider == context.route_provider else update.quota_limit
+            ),
             "concurrency_limit": update.concurrency_limit,
             "deployment_type": (
                 update.deployment_type_declaration
@@ -7633,6 +7753,85 @@ async def delete_provider_route_override(
     )
 
 
+async def _delete_unserved_candidate(
+    services, op_store, *, model_id: str, route_id: str, row: Mapping[str, Any], actor: AuditActor
+) -> None:
+    """Delete a stored runtime route this process does not serve, and what is keyed to it.
+
+    A route that cannot be built (its pinned key or provider is gone) is in no
+    live table, yet its row blocks a strategy change and holds its id.
+    """
+    if _offload_route_id(services, model_id) == route_id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"route {route_id!r} is the model's offload route; clear the offload "
+                "route before deleting it"
+            ),
+        )
+    route = services.router.routes[model_id]
+    snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
+    endpoint_id = str(row.get("endpoint_id") or route_id)
+    async with _fenced_store(op_store, snapshot) as bound:
+        deleted = await bound.delete_provider_route_candidate_with_config(model_id, route_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Provider route candidate not found")
+    await _forget_deleted_candidate(
+        services, op_store, model_id=model_id, route_id=route_id, endpoint_id=endpoint_id
+    )
+    await log_admin_action(
+        op_store,
+        action="routing.provider_routes.candidate.delete",
+        actor=actor,
+        target=AuditTarget.model(model_id),
+        details={
+            "model_id": model_id,
+            "route_id": route_id,
+            "upstream_provider": str(row["provider"]),
+            "endpoint_id": endpoint_id,
+        },
+    )
+
+
+async def _forget_deleted_candidate(
+    services, op_store, *, model_id: str, route_id: str, endpoint_id: str
+) -> None:
+    """Drop the state, batch choice, weight and capabilities of a deleted runtime route."""
+    route_states = _route_state_resolver(services)
+    if route_states is not None:
+        route_states.set_state(model_id, route_id, ENABLED)
+    batch_routes = _batch_route_resolver(services)
+    if batch_routes is not None:
+        batch_routes.clear_route(model_id, route_id)
+    await _delete_weight_override_for_route(
+        services,
+        op_store,
+        model_id=model_id,
+        endpoint_id=endpoint_id,
+    )
+    try:
+        await _clear_capability_override_for_route(
+            services,
+            op_store,
+            model_id=model_id,
+            route_id=route_id,
+        )
+    except Exception:
+        # The route is already out of the table and its
+        # candidate row deleted, so the delete stands: failing
+        # here would put that row back for a route this process
+        # no longer serves. Adding a route under this id clears
+        # the override first.
+        logger.error(
+            "Failed to delete capability override of removed runtime route "
+            "model=%s route_id=%s; a row left behind is cleared before a "
+            "route is added under this id",
+            model_id,
+            route_id,
+            exc_info=True,
+        )
+
+
 @router.delete(
     "/routing/provider-route-candidates/{model_route_path:path}",
     response_model=ListProviderRoutesResponse,
@@ -7648,6 +7847,9 @@ async def delete_provider_route_candidate(
 ) -> ListProviderRoutesResponse:
     """Delete a DB-backed runtime provider route candidate.
 
+    A stored route this process could not build is deleted too, though the
+    model's route list leaves it out (:func:`_delete_unserved_candidate`).
+
     When it is the last live route of a catalog model, the model leaves the
     model catalog with it, which the signed-in administrator confirms first
     (:func:`_remove_config_model_locked`): ``password`` in the optional body.
@@ -7660,6 +7862,24 @@ async def delete_provider_route_candidate(
     async with model_router_transition_lock(services, canonical_model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
         current_entries = _raw_route_entries(route)
+        if not any(
+            _route_id_for_entry(a, endpoint) == route_id for a, _w, endpoint in current_entries
+        ):
+            row = _rows_by_route_id(
+                await op_store.list_provider_route_candidates_for_model(model_id)
+            ).get(route_id)
+            if row is not None:
+                await _finish_router_transition_on_cancellation(
+                    _delete_unserved_candidate(
+                        services,
+                        op_store,
+                        model_id=model_id,
+                        route_id=route_id,
+                        row=row,
+                        actor=actor,
+                    )
+                )
+                return await _list_model_routes_response(services, op_store, model_id, route)
         current_adapter = current_entries[_route_index_for_id(current_entries, route_id)][0]
         if not _is_runtime_candidate(current_adapter):
             raise HTTPException(
@@ -7669,8 +7889,7 @@ async def delete_provider_route_candidate(
         # Decide last-route teardown only after acquiring the same lock used by
         # candidate creation and strategy changes.
         deleting_model = len(current_entries) == 1
-        if not deleting_model:
-            _ensure_not_last_usable_route(services, model_id, route, route_id, "delete")
+        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         if deleting_model and _is_config_model(route):
             # The last live route of a catalog model is this runtime route: the
             # catalog entry is what a restart would serve, so it has to go too.
@@ -7707,25 +7926,29 @@ async def delete_provider_route_candidate(
         ).get(route_id)
 
         async def persist_and_remove() -> tuple[object, float, str]:
-            live_removed = False
+            live_removed = refused = False
             try:
                 if deleting_model:
                     # The validated live route is authoritative here. Treat a
                     # zero-row result as an idempotent cleanup so bulk policy
                     # deletion cannot return 404 while leaving the model live.
                     try:
-                        await op_store.delete_runtime_model_state(
-                            model_id,
-                            (
-                                _model_required_role_setting_key(model_id),
-                                _model_strategy_setting_key(model_id),
-                                *model_routewise_setting_keys(model_id),
-                                offload_route_setting_key(model_id),
-                            ),
-                        )
+                        async with _fenced_store(op_store, snapshot) as bound:
+                            await bound.delete_runtime_model_state(
+                                model_id,
+                                (
+                                    _model_required_role_setting_key(model_id),
+                                    _model_strategy_setting_key(model_id),
+                                    *model_routewise_setting_keys(model_id),
+                                    offload_route_setting_key(model_id),
+                                ),
+                            )
                     except nimbus_routes.NimbusRouteConflict as exc:
                         # Definite refusal, never tombstone the still committed model.
                         raise HTTPException(409, str(exc)) from exc
+                    except HTTPException:
+                        # The model changed meanwhile, and nothing was written.
+                        raise
                     except BaseException:
                         # A transport error cannot tell us whether the database
                         # transaction committed. Tombstone the live model even
@@ -7764,10 +7987,15 @@ async def delete_provider_route_candidate(
                             )
                         raise
                 else:
-                    deleted = await op_store.delete_provider_route_candidate_with_config(
-                        model_id,
-                        route_id,
-                    )
+                    try:
+                        async with _fenced_store(op_store, snapshot) as bound:
+                            deleted = await bound.delete_provider_route_candidate_with_config(
+                                model_id,
+                                route_id,
+                            )
+                    except HTTPException:
+                        refused = True
+                        raise
                     if not deleted:
                         raise HTTPException(
                             status_code=404,
@@ -7784,43 +8012,22 @@ async def delete_provider_route_candidate(
                     )
                 else:
                     removed = _install_route_candidate_delete(services, route, route_id)
-                    route_states = _route_state_resolver(services)
-                    if route_states is not None:
-                        route_states.set_state(model_id, route_id, ENABLED)
-                    batch_routes = _batch_route_resolver(services)
-                    if batch_routes is not None:
-                        batch_routes.clear_route(model_id, route_id)
-                    await _delete_weight_override_for_route(
+                    await _forget_deleted_candidate(
                         services,
                         op_store,
                         model_id=model_id,
+                        route_id=route_id,
                         endpoint_id=removed[2],
                     )
-                    try:
-                        await _clear_capability_override_for_route(
-                            services,
-                            op_store,
-                            model_id=model_id,
-                            route_id=route_id,
-                        )
-                    except Exception:
-                        # The route is already out of the table and its
-                        # candidate row deleted, so the delete stands: failing
-                        # here would put that row back for a route this process
-                        # no longer serves. Adding a route under this id clears
-                        # the override first.
-                        logger.error(
-                            "Failed to delete capability override of removed runtime route "
-                            "model=%s route_id=%s; a row left behind is cleared before a "
-                            "route is added under this id",
-                            model_id,
-                            route_id,
-                            exc_info=True,
-                        )
                 live_removed = True
             except BaseException:
                 live_removed = live_removed or services.router.routes.get(model_id) is not route
-                if not deleting_model and not live_removed and candidate_snapshot is not None:
+                if (
+                    not deleting_model
+                    and not live_removed
+                    and not refused
+                    and candidate_snapshot is not None
+                ):
                     try:
                         await _restore_provider_route_candidate_snapshot(
                             op_store,
@@ -8015,27 +8222,15 @@ async def update_provider_route_state(
                 status_code=409,
                 detail=f"route {route_id!r} is deleted from this deployment; restore it first",
             )
-        store = app_config.attached_store() if payload.disabled else None
         snapshot = None
         if payload.disabled:
             # Another worker may already have zeroed the only other cloud route.
             # Keep the target's original CAS as well as fencing the whole pool.
-            view = services
-            strategy = None
-            if store is None and services.routing_sync is not None:
-                raise HTTPException(503, "Could not verify the current routing policy. Retry.")
-            if store is not None:
-                snapshot = await StrategySnapshot.read(store, op_store, model_id)
-                view, _ = await _strategy_view(services, op_store, snapshot)
-                _route_index_for_id(_raw_route_entries(view.router.routes[model_id]), route_id)
-                strategy = committed_model_strategy(
-                    services,
-                    model_id,
-                    nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
-                    snapshot.settings.get(_model_strategy_setting_key(model_id)),
-                )
+            view, strategy, snapshot = await _committed_view(services, op_store, model_id)
+            stored = view.router.routes[model_id]
+            _route_index_for_id(_raw_route_entries(stored), route_id)
             _ensure_not_last_usable_route(
-                view, model_id, view.router.routes[model_id], route_id, "disable", strategy=strategy
+                view, model_id, stored, route_id, "disable", strategy=strategy
             )
         state = RouteState(disabled=payload.disabled)
         weight_overrides = getattr(services, "weight_override_resolver", None)
@@ -8046,18 +8241,11 @@ async def update_provider_route_state(
             and get_snapshot(model_id).get(endpoint_id) == 0
         )
 
-        async def persist(bound) -> None:
-            await _store_route_state(
-                bound, model_id, route_id, state, expected=previous, updated_by=admin_id
-            )
-
         async def persist_and_apply() -> None:
-            if snapshot is None:
-                await persist(op_store)
-            else:
-                async with store.transaction() as tx, tx.connection() as conn:
-                    await snapshot.lock_for_write(conn)
-                    await persist(op_store.on_connection(conn))
+            async with _fenced_store(op_store, snapshot) as bound:
+                await _store_route_state(
+                    bound, model_id, route_id, state, expected=previous, updated_by=admin_id
+                )
             zero_cleared = False
             try:
                 if legacy_zero:
@@ -8548,6 +8736,7 @@ async def remove_config_provider_route(
                 detail="Runtime-added provider routes must be deleted as candidates",
             )
         if len(entries) == 1:
+            await _check_route_delete(services, op_store, model_id, route, route_id)
             await _remove_config_model_locked(
                 request,
                 services,
@@ -8568,7 +8757,7 @@ async def remove_config_provider_route(
                     "route before deleting it"
                 ),
             )
-        _ensure_not_last_usable_route(services, model_id, route, route_id, "delete")
+        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         previous = resolver.get(model_id, route_id)
         # The baseline must hold the route before it leaves the live table.
         _baseline_route_entries(route)
@@ -8576,9 +8765,10 @@ async def remove_config_provider_route(
         removed_state = RouteState(disabled=previous.disabled, removed=True)
 
         async def persist_and_remove() -> None:
-            await _store_route_state(
-                op_store, model_id, route_id, removed_state, expected=previous, updated_by=admin_id
-            )
+            async with _fenced_store(op_store, snapshot) as bound:
+                await _store_route_state(
+                    bound, model_id, route_id, removed_state, expected=previous, updated_by=admin_id
+                )
             try:
                 resolver.set_state(model_id, route_id, removed_state)
                 _install_config_route_removal(
@@ -9704,9 +9894,16 @@ async def _append_nimbus_engines(
 
 
 async def _strategy_view(
-    services: AppServices, op_store, snapshot: StrategySnapshot
+    services: AppServices, op_store, snapshot: StrategySnapshot, *, strict: bool = True
 ) -> tuple[AppServices, list[PreparedRouteCandidate | PreparedRouteUpdate]]:
-    """Prepare this model's committed routes privately, outside the database transaction."""
+    """Prepare this model's committed routes privately, outside the database transaction.
+
+    A strategy change needs every stored route to build. ``strict=False`` is
+    for an edit that only takes traffic off a route: it leaves out what the
+    reconciler would, so one dead row does not lock the model's other routes.
+    Such a row counts as no route, which only makes the last-route checks refuse
+    more.
+    """
     model_id = snapshot.model_id
     route = services.router.routes.get(model_id)
     if route is not None:
@@ -9743,15 +9940,20 @@ async def _strategy_view(
             # This worker may not have installed a newly created runtime
             # model yet. Seed only the private table, without registering keys.
             first = stored.candidates[0]
-            seed = await _prepare_model_route_candidate(
-                view,
-                op_store,
-                **_candidate_row_args(first),
-                pricing=first.get("pricing"),
-                strategy=strategy,
-                restoring=True,
-                rebuilt=True,
-            )
+            try:
+                seed = await _prepare_model_route_candidate(
+                    view,
+                    op_store,
+                    **_candidate_row_args(first),
+                    pricing=first.get("pricing"),
+                    strategy=strategy,
+                    restoring=True,
+                    rebuilt=True,
+                )
+            except Exception as exc:
+                if not _is_unbuildable_route(exc):
+                    raise
+                raise _StoredRouteUnbuildable(str(first["route_id"]), exc) from exc
             table.register_route(model_id, [(seed.adapter, seed.weight)])
             route = table.routes[model_id]
             setattr(route, BASELINE_ENTRIES_ATTR, [])
@@ -9765,14 +9967,18 @@ async def _strategy_view(
             stored,
             runtime=runtime,
             strategy=strategy or _configured_strategy_for_model(view, model_id),
-            strict=True,
+            strict=strict,
         )
-        if unresolved:
+        if unresolved and strict:
             raise RoutesNotResolvedError(model_id, unresolved)
+    except _StoredRouteUnbuildable as exc:
+        raise HTTPException(503, f"Could not verify all cloud routes: {exc}") from exc
+    except RoutesNotResolvedError as exc:
+        raise HTTPException(503, f"Could not verify all cloud routes: {exc}. Retry.") from exc
     except Exception as exc:
         logger.warning("Could not prepare stored routes for model=%s", model_id, exc_info=True)
         raise HTTPException(503, "Could not verify all cloud routes. Retry.") from exc
-    if not entries:
+    if not entries and strict:
         raise HTTPException(409, "Keep an enabled cloud route")
     # Only the route container is private. Do not change the capabilities
     # or key bindings of any adapter reused from the live table.
@@ -9902,7 +10108,8 @@ async def _prepare_stored_entries(
     """Build the catalog and database routes without publishing adapters or starting a router.
 
     Background reconciliation can skip an unbuildable row and retry DNS failures.
-    A strategy switch must validate the entire pool, including any missing canary.
+    A strategy switch must validate the entire pool, including any missing canary:
+    ``strict`` raises for an unbuildable row and names it.
     """
     live = _raw_route_entries(route)
     live_ids = [_route_id_for_entry(adapter, endpoint_id) for adapter, _w, endpoint_id in live]
@@ -10010,8 +10217,10 @@ async def _prepare_stored_entries(
                 candidate_entries[route_id] = current
             continue
         except Exception as exc:
-            if strict or not _is_unbuildable_route(exc):
+            if not _is_unbuildable_route(exc):
                 raise
+            if strict:
+                raise _StoredRouteUnbuildable(route_id, exc) from exc
             logger.warning(
                 "Failed to apply provider route candidate for model=%s route_id=%s: %s",
                 model_id,
@@ -10059,8 +10268,10 @@ async def _prepare_stored_entries(
             config_entries[route_id] = current if kept else baseline_entry
             continue
         except Exception as exc:
-            if strict or not _is_unbuildable_route(exc):
+            if not _is_unbuildable_route(exc):
                 raise
+            if strict:
+                raise _StoredRouteUnbuildable(route_id, exc) from exc
             logger.warning(
                 "Failed to apply provider route config for model=%s route_id=%s: %s",
                 model_id,

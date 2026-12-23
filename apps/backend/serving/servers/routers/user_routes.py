@@ -6,15 +6,14 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
 from serving.config.runtime_settings import get_runtime_settings_instance
-from serving.config.site_identity import get_site_identity
-from serving.quota import native_limit
+from serving.quota import native_limit, next_utc_midnight, resolve_quota
 
 if TYPE_CHECKING:
     from serving.config.runtime_settings import RuntimeSettings
@@ -24,7 +23,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from serving import organizations
 from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
-from serving.auth.browser_sessions import email_verification_required
+from serving.auth.browser_sessions import email_verification_required, identity_unverified
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
     AccountKeysExpiredError,
@@ -73,6 +72,7 @@ from serving.schemas_auth import (
 )
 from serving.schemas_organization import OrganizationRef
 from serving.servers.auth import (
+    _quota_contact,
     decrypt_api_key,
     encrypt_api_key,
     generate_api_key,
@@ -105,7 +105,6 @@ from serving.user_tags import (
 from serving.utils import password as password_utils
 from serving.utils.email import is_email_enabled, send_password_changed_email
 from serving.utils.logging import get_logger
-from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.token_utils import optional_token_count
 
 router = APIRouter(prefix="/user", tags=["User Dashboard"])
@@ -131,11 +130,6 @@ def _clean_key_name(name: str | None) -> str | None:
     if name is None:
         return None
     return name.strip() or None
-
-
-def _quota_contact() -> str:
-    """Support address surfaced with quota info; empty when unconfigured."""
-    return get_site_identity().support_email
 
 
 #: How far back ``/user/recent-requests`` reaches: the account's newest this
@@ -310,12 +304,6 @@ async def _get_cached_user_request_count(
     return counted
 
 
-def _get_daily_quota_reset_at() -> datetime:
-    """Return the next daily quota reset timestamp."""
-    now = datetime.now(UTC)
-    return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-
-
 def _coerce_preferences(value: Any) -> dict[str, Any]:
     """Return a mutable preferences mapping from a DB JSONB value.
 
@@ -397,23 +385,8 @@ def mask_key_prefix(key_prefix: str) -> str:
     return f"{key_prefix}{'*' * 20}"
 
 
-@router.get("/me", response_model=UserInfo)
-async def get_current_user_info(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> UserInfo:
-    """Get current user information.
-
-    Returns user profile including email, role, status, and account creation date.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    user_row = await op_store.get_user_by_id(current_user["user_id"])
-
-    if not user_row:
-        raise UserNotFoundError(current_user["user_id"])
-
+async def _user_info(op_store: Any, user_row: dict[str, Any]) -> UserInfo:
+    """Describe the signed-in account of *user_row* to the console."""
     membership = await organizations.membership_of(op_store, user_row["id"])
     sso_only = organizations.is_sso_only(user_row, membership)
     # An account with neither a password nor a verified phone confirms
@@ -439,7 +412,7 @@ async def get_current_user_info(
         role=user_row["role"] or "free",
         status=user_row["status"],
         email_verified=user_row["email_verified"],
-        is_admin=current_user.get("is_admin", False),
+        is_admin=user_row["role"] == "admin",
         created_at=user_row["created_at"],
         last_login_at=user_row["last_login_at"],
         locale=_extract_locale_preference(_coerce_preferences(user_row.get("preferences"))),
@@ -457,6 +430,26 @@ async def get_current_user_info(
         sso_only=sso_only,
         research_consent_required=await research_consent.consent_pending(op_store, user_row),
     )
+
+
+@router.get("/me", response_model=UserInfo)
+async def get_current_user_info(
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+) -> UserInfo:
+    """Get current user information.
+
+    Returns user profile including email, role, status, and account creation date.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    user_row = await op_store.get_user_by_id(current_user["user_id"])
+
+    if not user_row:
+        raise UserNotFoundError(current_user["user_id"])
+
+    return await _user_info(op_store, user_row)
 
 
 @router.post("/research-consent", response_model=ResearchConsentResponse)
@@ -729,12 +722,7 @@ async def create_api_key(
         raise HTTPException(status_code=500, detail="Database not available")
 
     # Check if email is verified
-    require_verification = await email_verification_required()
-    if (
-        require_verification
-        and current_user.get("email")
-        and not current_user.get("email_verified")
-    ) or phone_identity_unverified(current_user):
+    if identity_unverified(current_user, require_verification=await email_verification_required()):
         raise HTTPException(status_code=403, detail="Email is not verified.")
 
     name = _clean_key_name(payload.name if payload else None)
@@ -1195,6 +1183,8 @@ async def get_usage(
 
     Supports periods: today, week, month, all. ``today`` and ``month`` start at
     00:00 UTC, when the daily quota resets; ``week`` is the last 7 days.
+    ``usage`` is the account's, reported without an active key too; only the
+    quota's limits and spend need one.
     """
     from serving.storage.pools import DatabaseBusyError
 
@@ -1218,65 +1208,16 @@ async def get_usage(
         )
     max_concurrency = within_tag_cap(int(max_concurrency), tag_concurrency_cap(current_user))
 
-    # Get user's quota
-    key_row = await op_store.get_active_key_by_account(current_user["user_id"])
-
-    if not key_row:
-        return UsageResponse(
-            period=period,
-            quota=QuotaInfo(
-                has_key=False,
-                daily_limit_usd=None,
-                monthly_limit_usd=None,
-                spent_today_usd=None,
-                spent_month_usd=None,
-                remaining_today_usd=None,
-                max_concurrency=max_concurrency,
-                reset_at=_get_daily_quota_reset_at(),
-                reset_timezone="UTC",
-                contact_email=_quota_contact(),
-            ),
-            usage=UsageStats(
-                requests=0,
-                prompt_tokens=0,
-                completion_tokens=0,
-                cost_usd=0.0,
-            ),
-        )
-
-    # The key's copy of the account quota, held to the account's user tags'
-    # quotas, as the gate holds it (serving.user_tags): the console must not
-    # show a budget the gateway refuses.
-    held = apply_tag_quotas(
-        {
-            "quota_daily_cost_usd": key_row.get("quota_daily_cost_usd"),
-            "quota_daily_cost_amount": key_row.get("quota_daily_cost_amount"),
-            "quota_monthly_cost_usd": key_row.get("quota_monthly_cost_usd"),
-            "quota_monthly_cost_amount": key_row.get("quota_monthly_cost_amount"),
-            TAG_QUOTA_DAILY_KEY: current_user.get(TAG_QUOTA_DAILY_KEY),
-            TAG_QUOTA_MONTHLY_KEY: current_user.get(TAG_QUOTA_MONTHLY_KEY),
-        }
-    )
-    quota_daily_cost_usd = held["quota_daily_cost_usd"]
-    daily_limit = 1000.0 if quota_daily_cost_usd is None else float(quota_daily_cost_usd)
-    # The monthly limit is reported where a user tag sets one; the account's
-    # own is not shown here, as before tags.
-    monthly_limit = (
-        float(held["quota_monthly_cost_usd"])
-        if current_user.get(TAG_QUOTA_MONTHLY_KEY) is not None
-        and held["quota_monthly_cost_usd"] is not None
-        else None
-    )
-    quota_reset_at = _get_daily_quota_reset_at()
-
-    # Fetch usage from log store (for period breakdown) and op store (for today's quota counter)
+    # The usage is the account's, so it is read whether or not the account has
+    # an active key: Chat needs none, and a revoked key leaves its usage.
     _zero = {"cost_usd": 0.0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
     all_usage = {}
     try:
         if log_store:
             period_key = {"today": "today", "week": "week", "month": "month"}.get(period, "alltime")
             # The period shown, and the month, whose cost is the quota's
-            # spent_month_usd; nothing else is read.
+            # spent_month_usd; nothing else is read. Without a key the month
+            # goes unused, but the cached answer is the one a new key gets.
             all_usage = await log_store.get_user_usage_detail(
                 current_user["user_id"], windows=(period_key, "month")
             )
@@ -1297,9 +1238,56 @@ async def get_usage(
         period_data = _zero
         spent_month = 0.0
 
+    # Get user's quota
+    key_row = await op_store.get_active_key_by_account(current_user["user_id"])
+
+    if not key_row:
+        return UsageResponse(
+            period=period,
+            quota=QuotaInfo(
+                has_key=False,
+                daily_limit_usd=None,
+                monthly_limit_usd=None,
+                spent_today_usd=None,
+                spent_month_usd=None,
+                remaining_today_usd=None,
+                max_concurrency=max_concurrency,
+                reset_at=next_utc_midnight(),
+                reset_timezone="UTC",
+                contact_email=_quota_contact(),
+            ),
+            usage=UsageStats(**_usage_stats_fields(period_data)),
+        )
+
+    # The key's copy of the account quota, held to the account's user tags'
+    # quotas, as the gate holds it (serving.user_tags): the console must not
+    # show a budget the gateway refuses.
+    held = apply_tag_quotas(
+        {
+            "quota_daily_cost_usd": key_row.get("quota_daily_cost_usd"),
+            "quota_daily_cost_amount": key_row.get("quota_daily_cost_amount"),
+            "quota_monthly_cost_usd": key_row.get("quota_monthly_cost_usd"),
+            "quota_monthly_cost_amount": key_row.get("quota_monthly_cost_amount"),
+            TAG_QUOTA_DAILY_KEY: current_user.get(TAG_QUOTA_DAILY_KEY),
+            TAG_QUOTA_MONTHLY_KEY: current_user.get(TAG_QUOTA_MONTHLY_KEY),
+        }
+    )
+    daily_limit = resolve_quota(held["quota_daily_cost_usd"])
+    # The monthly limit is reported where a user tag sets one; the account's
+    # own is not shown here, as before tags.
+    monthly_limit = (
+        float(held["quota_monthly_cost_usd"])
+        if current_user.get(TAG_QUOTA_MONTHLY_KEY) is not None
+        and held["quota_monthly_cost_usd"] is not None
+        else None
+    )
+    quota_reset_at = next_utc_midnight()
+
     # Read today's spend from the op store counter — same source used by quota enforcement
     try:
         spent_today = await op_store.get_user_cost_today(current_user["user_id"])
+    except DatabaseBusyError:
+        raise
     except Exception as exc:
         logger.warning(
             "Failed to query daily cost counter for user_id=%s: %s",
@@ -1512,24 +1500,7 @@ async def update_profile(
 
     logger.info(f"Profile updated for user: {current_user['user_id']}")
 
-    return UserInfo(
-        id=user_row["id"],
-        email=user_row["email"],
-        login_name=user_row.get("login_name"),
-        phone=user_row.get("phone"),
-        phone_verified=user_row.get("phone_verified", False),
-        has_password=bool(user_row.get("password_hash")),
-        user_name=user_row["user_name"],
-        avatar_url=await op_store.get_user_avatar(user_row["id"]),
-        role=user_row["role"] or "free",
-        status=user_row["status"],
-        email_verified=user_row["email_verified"],
-        is_admin=(user_row["role"] or "free") == "admin",
-        created_at=user_row["created_at"],
-        last_login_at=user_row["last_login_at"],
-        sso_only=await organizations.signs_in_through_sso_only(op_store, user_row),
-        research_consent_required=await research_consent.consent_pending(op_store, user_row),
-    )
+    return await _user_info(op_store, user_row)
 
 
 @router.post("/change-password", response_model=ChangePasswordResponse)

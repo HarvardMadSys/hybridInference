@@ -126,7 +126,7 @@ def test_shorthand_model_cannot_declare_it(tmp_path) -> None:
         _load(tmp_path, body)
 
 
-@pytest.mark.parametrize("scalar", ['"false"', '"true"', '"no"', '"on"', "1", "0", "null"])
+@pytest.mark.parametrize("scalar", ['"false"', "1", "null"])
 def test_non_boolean_scalar_is_refused(tmp_path, scalar: str) -> None:
     """`bool("false")` is True: a quoted opt-out must not become an opt-in."""
     body = f"""

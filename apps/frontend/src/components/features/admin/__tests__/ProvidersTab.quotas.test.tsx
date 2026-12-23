@@ -284,6 +284,38 @@ describe('Routing → Providers: quotas', () => {
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
   });
 
+  it('shows percent quotas once and distinguishes nearly full from exhausted', async () => {
+    const usages = [
+      {
+        label: 'Session',
+        display_label: '5h window',
+        used: 1,
+        limit: 100,
+        unit: 'requests',
+        display_unit: '%',
+        reset_at: null,
+      },
+      { label: 'Weekly', used: 0.02, limit: 100, unit: '%', reset_at: null },
+      { label: 'Daily', used: 999, limit: 1000, unit: 'requests', reset_at: null },
+      { label: 'Monthly', used: 1, limit: 28000, unit: 'credits', reset_at: null },
+      { label: 'Missing', used: null, limit: 100, unit: '%', reset_at: null },
+    ];
+    vi.mocked(getProviderQuotas).mockResolvedValueOnce({
+      generated_at: ACTIVE_KEY.fetched_at,
+      providers: [{ ...ACTIVE_KEY, usages }],
+    });
+
+    await openQuotas();
+
+    expect(screen.getByText('5h window')).toBeInTheDocument();
+    expect(screen.getByText('1%')).toBeInTheDocument();
+    expect(screen.getByText('0.02%')).toBeInTheDocument();
+    expect(screen.getByText('(99.9%)')).toBeInTheDocument();
+    expect(screen.getByText('(<0.01%)')).toBeInTheDocument();
+    expect(screen.getByText('—')).toBeInTheDocument();
+    expect(screen.queryByText(/\/ 100 %/)).not.toBeInTheDocument();
+  });
+
   it.each(['first', 'last'])('renders every quota row when concurrency is %s', async (position) => {
     const usages =
       position === 'first'
@@ -315,7 +347,6 @@ describe('Routing → Providers: quotas', () => {
 
   it.each([
     ['slots', 'Concurrency 10 slots'],
-    ['units', 'Concurrency 10 units'],
     ['', 'Concurrency 10'],
   ])('uses the source unit %j for a single concurrency result', async (unit, message) => {
     vi.mocked(getProviderQuotas).mockResolvedValueOnce({
@@ -431,20 +462,6 @@ describe('Routing → Providers: quotas', () => {
     expect(
       screen.getByRole('switch', { name: 'Disable ZAI #1 key sk-zaiaaa...aaaa' }),
     ).toBeChecked();
-  });
-
-  it('disables a single key on the click, with no confirmation, and reloads the quotas', async () => {
-    await openQuotas();
-
-    await clickSwitch('Disable ZAI #1 key sk-zaiaaa...aaaa');
-
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderQuotaKeyDisabled).mock.calls).toEqual([
-      ['zai', 'ref-active', true],
-    ]);
-    await waitFor(() => expect(getProviderQuotas).toHaveBeenCalledTimes(2));
-    expect(toast.success).toHaveBeenCalledWith('Key disabled');
-    expect(window.confirm).not.toHaveBeenCalled();
   });
 
   it('re-enables a disabled key on the click', async () => {
@@ -572,16 +589,6 @@ describe('Routing → Providers: routing switches', () => {
     await screen.findByRole('switch', { name: 'Disable zai' });
     await screen.findByText('ZAI #1');
   }
-
-  it('disables a provider on the click, with no confirmation', async () => {
-    await openOverview();
-
-    await clickSwitch('Disable zai');
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderDisabled).mock.calls).toEqual([['zai', true]]);
-    expect(await screen.findByRole('switch', { name: 'Enable zai' })).not.toBeChecked();
-    expect(toast.success).toHaveBeenCalledWith('zai disabled — excluded from routing');
-  });
 
   it('holds the switches while a provider switch is in flight, and switches once', async () => {
     let finish!: (value: Awaited<ReturnType<typeof setProviderDisabled>>) => void;

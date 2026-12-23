@@ -10,10 +10,10 @@ import pytest
 from aiohttp import web
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from llm_nimbus.manager.contract import lease_path
+from llm_nimbus.manager.daemon import Manager
 
 from serving.config import app_config, nimbus_catalog, nimbus_instances
-from serving.nimbus_manager.contract import lease_path
-from serving.nimbus_manager.daemon import Manager
 from serving.schemas_admin import SaveNimbusModelRequest
 from serving.schemas_config import ConfigBackupPayload, ConfigBackupSiteSetting
 from serving.servers.deps import AppServices
@@ -161,6 +161,36 @@ def _request(engines, **changes):
 
 
 EMPTY = nimbus_instances.decode_document(None)
+
+
+def test_managed_models_cannot_share_an_effective_kv_publisher():
+    model, before = nimbus._model_change(
+        "a", _request([MANAGED | {"spec": SPEC | {"enabled": True}}]), {}, EMPTY
+    )
+    other = SPEC | {"engine_url": "http://127.0.0.1:30001", "enabled": True}
+    engine = MANAGED | {"base_url": other["engine_url"] + "/v1", "spec": other}
+    with pytest.raises(ValueError, match="Duplicate Nimbus KV events endpoint"):
+        nimbus._model_change("b", _request([engine]), {"a": model}, before)
+    other["kv_events_endpoint"] = "tcp://127.0.0.1:5558"
+    _, saved = nimbus._model_change("b", _request([engine]), {"a": model}, before)
+    assert len(saved["instances"]) == 2
+
+
+async def test_start_rejects_conflicting_kv_publisher_before_commit(monkeypatch):
+    store = SimpleNamespace(transaction=AsyncMock())
+    writer = nimbus._Writer(None, "admin", None, store)
+    instances = {
+        "gpu": SPEC | {"enabled": True},
+        "second": SPEC
+        | {"engine_url": "http://127.0.0.1:30001", "kv_events_endpoint": "tcp://127.0.0.1:5557"},
+    }
+    settings = {KEY: json.dumps(DOC | {"instances": instances})}
+    monkeypatch.setattr(app_config, "attached_store", lambda: store)
+    monkeypatch.setattr(nimbus, "_settings", AsyncMock(return_value=settings))
+    with pytest.raises(HTTPException, match="Duplicate Nimbus KV events endpoint") as exc:
+        await writer.change("second", "start", "0", 7)
+    assert exc.value.status_code == 422
+    store.transaction.assert_not_called()
 
 
 def test_managed_engine_identity_cannot_be_reused_or_reassigned():

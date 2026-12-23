@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
@@ -68,7 +69,6 @@ import { ROUTING_MODELS_PATH } from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
 import { DecisionDisclosure } from './DecisionTimeline';
-import { NimbusDecisionsPanel } from './NimbusDecisionsPanel';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -95,7 +95,6 @@ import {
   type DeclaredChoice,
 } from './RouteCapabilityFields';
 import type { OffloadQueueInfo } from './OffloadRoutePanel';
-import { RoutewiseDecisionsPanel } from './RoutewiseDecisionsPanel';
 import {
   OPENROUTER_PROVIDER_AUTO,
   openRouterProviderLabel,
@@ -106,6 +105,21 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+import { useLeaveGuard } from './useLeaveGuard';
+
+// The two panels carry the recharts bundle, and most models show neither.
+const NimbusDecisionsPanel = dynamic(
+  () => import('./NimbusDecisionsPanel').then((m) => m.NimbusDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+const RoutewiseDecisionsPanel = dynamic(
+  () => import('./RoutewiseDecisionsPanel').then((m) => m.RoutewiseDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+
+function DecisionsLoading() {
+  return <div className="h-[280px] animate-pulse rounded-lg bg-gray-50" />;
+}
 
 type RouteForm = {
   upstreamProvider: string;
@@ -121,8 +135,6 @@ type RouteForm = {
   quotaLimit: string;
   concurrencyLimit: string;
 };
-
-// Starts unanswered: a choice the admin never made must not be sent as "no".
 
 type CreateRouteForm = {
   routeType: ProviderRouteType;
@@ -1313,7 +1325,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   // The capability fields, saved by the same Save. Only what the admin changes
   // counts: the values the route serves are kept and not sent, even ones this
-  // form would refuse (models.yaml does not check them). Values equal to the
+  // form would refuse (the catalog does not check them). Values equal to the
   // route's defaults clear the ones set in the console, so the route goes on
   // following its defaults rather than holding a copy of them.
   const editCapabilityReading = readCapabilityDraft(editCapabilityDraft);
@@ -1590,55 +1602,49 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     ];
   }, [editingRoute, form.baseUrl, form.upstreamProvider, providerSelectBaseOptions]);
 
-  const loadKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setKeyOptions([]);
-        return;
-      }
-      setKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!editingRoute || !keyProvider) return undefined;
+    let cancelled = false;
+    setKeysLoading(true);
+    listProviderKeys(keyProvider)
+      .then((resp) => {
+        if (!cancelled) setKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setKeysLoading(false);
-      }
-    },
-    [toast],
-  );
+      })
+      .finally(() => {
+        if (!cancelled) setKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setKeysLoading(false);
+    };
+  }, [editingRoute, keyProvider, toast]);
 
-  const loadCreateKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setCreateKeyOptions([]);
-        return;
-      }
-      setCreateKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setCreateKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!createFormOpen || !createKeyProvider) return undefined;
+    let cancelled = false;
+    setCreateKeysLoading(true);
+    listProviderKeys(createKeyProvider)
+      .then((resp) => {
+        if (!cancelled) setCreateKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setCreateKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setCreateKeysLoading(false);
-      }
-    },
-    [toast],
-  );
-
-  useEffect(() => {
-    if (!editingRoute || !keyProvider) return;
-    void loadKeys(keyProvider);
-  }, [editingRoute, keyProvider, loadKeys]);
-
-  useEffect(() => {
-    if (!createFormOpen || !createKeyProvider) return;
-    void loadCreateKeys(createKeyProvider);
-  }, [createFormOpen, createKeyProvider, loadCreateKeys]);
+      })
+      .finally(() => {
+        if (!cancelled) setCreateKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setCreateKeysLoading(false);
+    };
+  }, [createFormOpen, createKeyProvider, toast]);
 
   useEffect(() => {
     if (!effortProvider || !effortModel || !effortUrl) return undefined;
@@ -2299,6 +2305,10 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     [],
   );
   const panelOpen = panelEditing.offload || editingEngine;
+  // An engine being edited guards itself (NimbusInstanceEditor).
+  useLeaveGuard(
+    inlineChanged || panelEditing.offload || editingRoute !== null || createFormOpen ? 1 : 0,
+  );
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.
@@ -2323,7 +2333,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       body: (
         <p>
           The changes made in the console are removed, and the route goes back to the values in the
-          configuration file.
+          model catalog.
         </p>
       ),
       confirmLabel: 'Reset',
@@ -2754,7 +2764,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     // before the flag): either way routing sends it nothing.
     const routeDisabled = route.disabled === true || effectiveWeight <= 0;
     const canDisableRoute = !routeRemoved && !routeDisabled;
-    // A weight of 0 from models.yaml is not something Enable can undo.
+    // A weight of 0 from the model catalog is not something Enable can undo.
     const canEnableRoute =
       !routeRemoved && (route.disabled === true || routeWeight?.override_weight === 0);
     const isToggling = togglingKey === key;

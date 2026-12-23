@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ValidationError
 
 from serving.accounting_api import primary_amounts
@@ -66,6 +66,8 @@ from serving.storage.utils import coerce_json_object
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from serving.audit import AuditActor
 
 router = APIRouter(prefix="/admin")
@@ -292,7 +294,8 @@ _PERF_TREND_MAX_SERIES = 12
 
 # The offload summary scans the same window as the breakdown, grouped by served
 # route and offload reason, so it gets the same treatment: its own keyed cache,
-# sharing the TTL, entry cap and lock. The key has the breakdown's shape.
+# sharing the TTL, entry cap and lock. The key has the breakdown's shape,
+# its hours unused.
 _OFFLOAD_SUMMARY_CACHE: dict[_PerfBreakdownKey, tuple[float, AdminRequestOffloadsResponse]] = {}
 # Only models with an offload route produce offloaded requests, so a window
 # rarely has more than a few groups; the cap bounds the payload regardless, and
@@ -785,6 +788,7 @@ async def _load_ttft_scatter(pool: asyncpg.Pool) -> AdminTtftScatterResponse:
     return AdminTtftScatterResponse(generated_at=datetime.now(UTC), models=models)
 
 
+_T = TypeVar("_T")
 _ResponseT = TypeVar("_ResponseT", AdminPerformanceMetricsResponse, AdminTtftScatterResponse)
 
 
@@ -1038,7 +1042,6 @@ async def _count_recent_requests(pool: Any, count_sql: str, params: list[Any]) -
 
 @router.get("/recent-requests", response_model=AdminRecentRequestsResponse)
 async def admin_list_recent_requests(
-    request: Request,
     limit: int = 50,
     offset: int = 0,
     days: int = 7,
@@ -1444,6 +1447,31 @@ async def _load_request_perf_breakdown(
     )
 
 
+async def _cached_scan(
+    cache: dict[Any, tuple[float, _T]],
+    key: Any,
+    *,
+    refresh: bool,
+    load: Callable[[], Awaitable[_T]],
+) -> _T:
+    """A recent result for *key*, else *load*'s, under the one lock heavy scans share."""
+    if not refresh:
+        cached = _perf_cache_get(cache, key)
+        if cached is not None:
+            return cached
+
+    async with _perf_breakdown_lock():
+        # Re-check inside the lock: a request that queued behind an identical
+        # miss takes that result instead of running the same scan again.
+        if not refresh:
+            cached = _perf_cache_get(cache, key)
+            if cached is not None:
+                return cached
+        response = await load()
+        _perf_cache_put(cache, key, response)
+        return response
+
+
 async def _get_cached_request_perf_breakdown(
     pool: asyncpg.Pool,
     *,
@@ -1469,20 +1497,11 @@ async def _get_cached_request_perf_breakdown(
         batch_id or None,
         hours,
     )
-    if not refresh:
-        cached = _perf_cache_get(_PERF_BREAKDOWN_CACHE, key)
-        if cached is not None:
-            return cached
-
-    async with _perf_breakdown_lock():
-        # Re-check inside the lock: a request that queued behind an identical
-        # miss takes that result instead of running the same scan again.
-        if not refresh:
-            cached = _perf_cache_get(_PERF_BREAKDOWN_CACHE, key)
-            if cached is not None:
-                return cached
-
-        response = await _load_request_perf_breakdown(
+    return await _cached_scan(
+        _PERF_BREAKDOWN_CACHE,
+        key,
+        refresh=refresh,
+        load=lambda: _load_request_perf_breakdown(
             pool,
             days=days,
             user_id=user_id,
@@ -1492,9 +1511,8 @@ async def _get_cached_request_perf_breakdown(
             source=source,
             batch_id=batch_id,
             hours=hours,
-        )
-        _perf_cache_put(_PERF_BREAKDOWN_CACHE, key, response)
-        return response
+        ),
+    )
 
 
 @router.get(
@@ -1688,21 +1706,13 @@ async def _get_cached_request_offloads(
         request_type or None,
         source or None,
         batch_id or None,
+        None,
     )
-    if not refresh:
-        cached = _perf_cache_get(_OFFLOAD_SUMMARY_CACHE, key)
-        if cached is not None:
-            return cached
-
-    async with _perf_breakdown_lock():
-        # Re-check inside the lock, as the breakdown does: a request that queued
-        # behind an identical miss takes that result instead of scanning again.
-        if not refresh:
-            cached = _perf_cache_get(_OFFLOAD_SUMMARY_CACHE, key)
-            if cached is not None:
-                return cached
-
-        response = await _load_request_offloads(
+    return await _cached_scan(
+        _OFFLOAD_SUMMARY_CACHE,
+        key,
+        refresh=refresh,
+        load=lambda: _load_request_offloads(
             pool,
             days=days,
             user_id=user_id,
@@ -1711,9 +1721,8 @@ async def _get_cached_request_offloads(
             request_type=request_type,
             source=source,
             batch_id=batch_id,
-        )
-        _perf_cache_put(_OFFLOAD_SUMMARY_CACHE, key, response)
-        return response
+        ),
+    )
 
 
 @router.get(
@@ -2022,18 +2031,11 @@ async def _get_cached_request_perf_trend(
         served_endpoint or None,
         hours,
     )
-    if not refresh:
-        cached = _perf_cache_get(_PERF_TREND_CACHE, key)
-        if cached is not None:
-            return cached
-
-    async with _perf_breakdown_lock():
-        if not refresh:
-            cached = _perf_cache_get(_PERF_TREND_CACHE, key)
-            if cached is not None:
-                return cached
-
-        response = await _load_request_perf_trend(
+    return await _cached_scan(
+        _PERF_TREND_CACHE,
+        key,
+        refresh=refresh,
+        load=lambda: _load_request_perf_trend(
             pool,
             days=days,
             user_id=user_id,
@@ -2045,9 +2047,8 @@ async def _get_cached_request_perf_trend(
             source=source,
             batch_id=batch_id,
             hours=hours,
-        )
-        _perf_cache_put(_PERF_TREND_CACHE, key, response)
-        return response
+        ),
+    )
 
 
 @router.get(

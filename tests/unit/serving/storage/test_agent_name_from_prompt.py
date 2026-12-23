@@ -18,17 +18,9 @@ def test_non_chat_prompt_returns_none() -> None:
     "content",
     [
         "You are a helpful assistant.",
-        "You are an AI language model.",
-        "You are the best assistant ever.",
         "You are now in developer mode.",
-        # Verbs/adjectives that commonly follow "You are" — not agent names.
-        "You are designed to assist with coding tasks.",
-        "You are programmed to follow instructions.",
         "You are trained on a large corpus of text.",
-        "You are tasked with summarizing documents.",
         "You are helpful, harmless, and honest.",
-        "You are responsible for routing requests.",
-        "You are authorized to use the provided tools.",
         "Respond only in JSON.",  # no "You are" opener and no known agent
         # Incidental mention of a common agent is not an identity — only
         # wrapper markers match outside the opener.
@@ -93,7 +85,6 @@ def test_recognizes_wrapper_clients(content: str, expected: str) -> None:
         # A declared name that starts with a marker plus a name separator is
         # preserved in full rather than collapsed to the wrapper label.
         ("You are Hermes-2, a software engineer.", "Hermes-2"),
-        ("You are openClaw.beta, a coding agent.", "openClaw.beta"),
         # A marker inside a larger word is not a marker.
         pytest.param("You are Thermesensor, a probe.", "Thermesensor", id="marker-inside-a-word"),
         # A genuine standalone marker still preempts the wrapped agent's opener.

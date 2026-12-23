@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {
+  act,
   cleanup,
   fireEvent,
   render as renderUi,
@@ -56,6 +57,13 @@ const emptyNimbus: NimbusInstances = {
 beforeEach(() => {
   vi.mocked(getNimbusModel).mockResolvedValue(emptyNimbus);
 });
+
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
 
 function render(ui: React.ReactElement) {
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
@@ -174,6 +182,9 @@ import {
 } from '@/lib/api/admin';
 import type { ListProviderApiKeysResponse, ProviderRoute } from '@/lib/api/admin';
 import { chooseValue, openOptions } from '@/test-utils/select';
+// Loaded with next/dynamic: imported here so that no test waits for the chart library.
+import './NimbusDecisionsPanel';
+import './RoutewiseDecisionsPanel';
 import toast from 'react-hot-toast';
 import { APIError } from '@/lib/utils/errors';
 
@@ -1349,10 +1360,14 @@ describe('ProviderRoutesTab', () => {
         );
 
       // Switching to routewise would hide the weights, and the draft with them.
+      expect(guarded()).toBe(false);
       fireEvent.change(weight, { target: { value: '3' } });
       expect(policy).toBeDisabled();
       expect(policy).toHaveAttribute('title', HELD);
+      // Leaving the page would drop the weight too.
+      expect(guarded()).toBe(true);
       discardWeights();
+      expect(guarded()).toBe(false);
       expect(policy).toBeEnabled();
 
       // A weight changed after the policy holds the policy's Save instead.
@@ -2024,6 +2039,43 @@ describe('ProviderRoutesTab', () => {
     });
   });
 
+  it.each([
+    ['Add provider', 'Provider'],
+    ['Edit', 'Override provider'],
+  ])(
+    '%s keeps the keys of the provider now selected when an earlier list answers last',
+    async (open, field) => {
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: [...providerOptions, labGpuOption],
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [route],
+      });
+      let answerLabGpu!: () => void;
+      const key = (provider: string) => ({
+        ...providerKeysResponse('openrouter').keys[0],
+        id: `${provider}-key`,
+        provider,
+        label: `${provider} team`,
+      });
+      vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) => {
+        if (provider === 'lab_gpu') await new Promise<void>((resolve) => (answerLabGpu = resolve));
+        return { provider: provider!, keys: [key(provider!)] };
+      });
+      render(<ProviderRoutesTab />);
+      fireEvent.click(await screen.findByRole('button', { name: open }));
+      const dialog = within(screen.getByRole('dialog'));
+      chooseValue(dialog.getByLabelText(field), 'lab_gpu');
+      await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('lab_gpu'));
+      chooseValue(dialog.getByLabelText(field), 'openrouter');
+      const keys = () => openOptions(dialog.getByLabelText('API key')).textContent;
+      await waitFor(() => expect(keys()).toContain('openrouter team'));
+
+      await act(async () => answerLabGpu());
+      expect(keys()).toContain('openrouter team');
+      expect(keys()).not.toContain('lab_gpu team');
+    },
+  );
+
   it('updates provider route target', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
@@ -2161,73 +2213,6 @@ describe('ProviderRoutesTab', () => {
     );
     await waitFor(() => {
       expect(listProviderKeys).toHaveBeenCalledWith('tencent_token_plan');
-    });
-  });
-
-  it('submits local daily quota for quota provider overrides', async () => {
-    const quotaRoute = {
-      ...route,
-      route_id: 'minimax-fast:chutes-api',
-      route_type: 'quota',
-      provider: 'chutes',
-      upstream_provider: 'chutes',
-      key_provider: 'chutes',
-      base_url: 'https://llm.chutes.ai/v1',
-      deployment_type: 'provider_api' as const,
-      provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
-      quota_limit: 5000,
-    };
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [
-        {
-          provider: 'chutes',
-          label: 'Chutes',
-          kind: 'chutes',
-          key_provider: 'chutes',
-          default_base_url: 'https://llm.chutes.ai/v1',
-        },
-        ...providerOptions,
-      ],
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [quotaRoute],
-    });
-    vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-    vi.mocked(updateProviderRoute).mockResolvedValue({
-      ...quotaRoute,
-      upstream_provider: 'openrouter',
-      openrouter_provider: 'parasail',
-      key_provider: 'openrouter',
-      base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'provider_api' as const,
-      provider_model_id: 'minimax/minimax-m2.5',
-      quota_limit: 8000,
-      source: 'override',
-    });
-
-    render(<ProviderRoutesTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    chooseValue(screen.getByLabelText('Override provider'), 'openrouter');
-    chooseValue(screen.getByLabelText('OpenRouter routing'), 'provider:parasail');
-    fireEvent.change(screen.getByLabelText('Provider model ID'), {
-      target: { value: 'minimax/minimax-m2.5' },
-    });
-    fireEvent.change(screen.getByLabelText('Local daily quota'), {
-      target: { value: '8000' },
-    });
-    saveRouteEdit();
-
-    await waitFor(() => {
-      expect(updateProviderRoute).toHaveBeenCalledWith('minimax-fast', 'minimax-fast:chutes-api', {
-        upstream_provider: 'openrouter',
-        openrouter_provider: 'parasail',
-        openrouter_sort: null,
-        base_url: 'https://openrouter.ai/api/v1',
-        api_key_id: null,
-        provider_model_id: 'minimax/minimax-m2.5',
-        quota_limit: 8000,
-        concurrency_limit: null,
-      });
     });
   });
 
@@ -2524,106 +2509,6 @@ describe('ProviderRoutesTab', () => {
     expect(await screen.findByText('Runtime added')).toBeInTheDocument();
   });
 
-  it('creates a runtime model with an initial OpenRouter concurrency route', async () => {
-    const createdRoute = {
-      ...route,
-      model_id: 'deepseek-v4-flash',
-      strategy: 'routewise',
-      route_id: 'deepseek-v4-flash:openrouter[parasail]-api',
-      route_type: 'concurrency',
-      provider: 'openrouter',
-      upstream_provider: 'openrouter',
-      openrouter_provider: 'parasail',
-      key_provider: 'openrouter',
-      base_url: 'https://openrouter.ai/api/v1',
-      deployment_type: 'provider_api' as const,
-      api_key_id: 'key-1',
-      api_key: {
-        id: 'key-1',
-        provider: 'openrouter',
-        label: 'staging',
-        key_prefix: 'sk-or...1234',
-        source: 'db' as const,
-      },
-      provider_model_id: 'deepseek/deepseek-v4-flash',
-      quota_limit: null,
-      concurrency_limit: 2,
-      endpoint_id: 'deepseek-v4-flash:openrouter[parasail]-api',
-      source: 'runtime' as const,
-    };
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: providerOptions,
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [route],
-    });
-    vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) =>
-      providerKeysResponse(provider),
-    );
-    vi.mocked(createProviderRouteModel).mockResolvedValue(createdRoute);
-
-    render(<ProviderRoutesTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Create model' }));
-    fireEvent.change(screen.getByLabelText('Model ID'), {
-      target: { value: 'deepseek-v4-flash' },
-    });
-    chooseValue(screen.getByLabelText('Initial routing policy'), 'routewise');
-    chooseValue(screen.getByLabelText('Route type'), 'concurrency');
-    chooseValue(screen.getByLabelText('Provider'), 'openrouter');
-    const routingSelect = screen.getByLabelText('OpenRouter routing');
-    expect(routingSelect).toHaveAttribute('data-value', 'provider:deepinfra');
-    expect(
-      within(openOptions(routingSelect)).queryByRole('option', { name: 'Auto' }),
-    ).not.toBeInTheDocument();
-    expect(
-      within(openOptions(routingSelect)).queryByRole('option', { name: 'Sort by price' }),
-    ).not.toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('Provider model ID'), {
-      target: { value: 'deepseek/deepseek-v4-flash' },
-    });
-    chooseValue(routingSelect, 'provider:parasail');
-    fireEvent.change(screen.getByLabelText('Concurrency limit'), {
-      target: { value: '2' },
-    });
-    fillRuntimeModelPricing();
-    fillRuntimeModelCapabilities();
-
-    await waitFor(() => {
-      expect(listProviderKeys).toHaveBeenCalledWith('openrouter');
-    });
-
-    chooseValue(screen.getByLabelText('API key'), 'key-1');
-    expect(createProviderRouteModel).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-
-    await waitFor(() => {
-      expect(createProviderRouteModel).toHaveBeenCalledWith({
-        model_id: 'deepseek-v4-flash',
-        strategy: 'routewise',
-        required_role: 'admin',
-        route_type: 'concurrency',
-        upstream_provider: 'openrouter',
-        openrouter_provider: 'parasail',
-        openrouter_sort: null,
-        base_url: 'https://openrouter.ai/api/v1',
-        deployment_type: 'provider_api' as const,
-        api_key_id: 'key-1',
-        provider_model_id: 'deepseek/deepseek-v4-flash',
-        quota_limit: null,
-        concurrency_limit: 2,
-        weight: 1,
-        currency: 'USD',
-        prices: {
-          prompt: '0.14',
-          completion: '0.28',
-        },
-        capabilities: RUNTIME_MODEL_CAPABILITIES,
-      });
-    });
-    expect(await screen.findByText('deepseek-v4-flash')).toBeInTheDocument();
-    expect(await screen.findByText('Runtime added')).toBeInTheDocument();
-  });
-
   it('offers a route type choice only under the routewise policy', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({
       provider_options: providerOptions,
@@ -2811,48 +2696,6 @@ describe('ProviderRoutesTab', () => {
       screen.getByText('Enter a whole number of tokens from 1 to 10,000,000.'),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
-  });
-
-  it('does not filter create-model providers by the selected model routes', async () => {
-    const chutesOption = {
-      provider: 'chutes',
-      label: 'Chutes',
-      kind: 'chutes',
-      key_provider: 'chutes',
-      default_base_url: 'https://llm.chutes.ai/v1',
-    };
-    const quotaRoute = {
-      ...route,
-      route_id: 'minimax-fast:chutes-api',
-      route_type: 'quota',
-      provider: 'chutes',
-      upstream_provider: 'chutes',
-      key_provider: 'chutes',
-      base_url: 'https://llm.chutes.ai/v1',
-      deployment_type: 'provider_api' as const,
-      provider_model_id: 'MiniMaxAI/MiniMax-M2.5-TEE',
-      quota_limit: 5000,
-      endpoint_id: 'minimax-fast:chutes-api',
-    };
-    vi.mocked(listProviderRoutes).mockResolvedValue({
-      provider_options: [chutesOption, ...providerOptions],
-      openrouter_provider_options: openRouterProviderOptions,
-      routes: [route, quotaRoute],
-    });
-    vi.mocked(listProviderKeys).mockResolvedValue({ provider: 'openrouter', keys: [] });
-
-    render(<ProviderRoutesTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Create model' }));
-    chooseValue(screen.getByLabelText('Initial routing policy'), 'routewise');
-    chooseValue(screen.getByLabelText('Route type'), 'quota');
-
-    const providerSelect = screen.getByLabelText('Provider');
-    expect(providerSelect).toHaveAttribute('data-value', 'chutes');
-    expect(
-      within(openOptions(providerSelect)).getByRole('option', { name: 'Chutes' }),
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText('Base URL')).toHaveValue('https://llm.chutes.ai/v1');
   });
 
   it('adds a runtime OpenRouter route with a custom provider slug', async () => {
@@ -4137,30 +3980,6 @@ describe('ProviderRoutesTab', () => {
       await waitFor(() => expect(resetProviderRouteCapabilities).toHaveBeenCalledTimes(1));
     });
 
-    it('holds the fields and a second Save while a save is in flight', async () => {
-      let finish!: (value: typeof route) => void;
-      vi.mocked(updateProviderRouteCapabilities).mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            finish = resolve as (value: typeof route) => void;
-          }),
-      );
-      const dialog = await renderWithRoute();
-      chooseValue(within(dialog).getByLabelText('Tool calling'), 'no');
-      saveRouteEdit();
-
-      const saving = within(dialog).getByRole('button', { name: /Save changes to/ });
-      expect(saving).toBeDisabled();
-      expect(within(dialog).getByLabelText('Context length (tokens)')).toBeDisabled();
-      expect(within(dialog).getByLabelText('Tool calling')).toBeDisabled();
-      fireEvent.submit(saving.closest('form') as HTMLFormElement);
-      expect(updateProviderRouteCapabilities).toHaveBeenCalledTimes(1);
-
-      finish({ ...route, capabilities: { ...ROUTE_CAPABILITIES, supports_tools: false } });
-      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-      expect(updateProviderRouteCapabilities).toHaveBeenCalledTimes(1);
-    });
-
     // As models.yaml can declare a route: inputs the form has no field for.
     const MEDIA = { ...ROUTE_CAPABILITIES, input_modalities: ['text', 'audio', 'video'] };
     const MEDIA_NOTE = 'Also accepts audio and video input, which this form leaves as declared.';
@@ -4736,19 +4555,10 @@ describe('ProviderRoutesTab', () => {
     // The gateway asks to confirm an admin-only model when its route sends the
     // keys somewhere new, or when an application has its id reserved, whose
     // users reach it whatever its role.
-    it.each([
-      [
-        'its route sends the keys somewhere new',
-        "Sending the provider's stored API keys where none of its routes sends them needs " +
-          'your confirmation: your password, or the code or single sign-on your account ' +
-          'confirms with.',
-      ],
-      [
-        'an application has its id reserved',
+    it('asks to confirm an admin-only model, naming both reasons', async () => {
+      const detail =
         'Creating a model that accounts other than administrators may use needs your ' +
-          'confirmation: your password, or the code or single sign-on your account confirms with.',
-      ],
-    ])('asks to confirm an admin-only model when %s, naming both reasons', async (_why, detail) => {
+        'confirmation: your password, or the code or single sign-on your account confirms with.';
       vi.mocked(createProviderRouteModel)
         .mockRejectedValueOnce(new APIError('ADMIN_CONFIRMATION_REQUIRED', detail, 403))
         .mockResolvedValueOnce(created);

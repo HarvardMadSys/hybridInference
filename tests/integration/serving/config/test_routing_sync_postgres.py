@@ -43,8 +43,7 @@ def registries(monkeypatch):
 async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refresh(
     registries, keyed
 ):
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         pool = await postgres.create_pool(database=database, min_size=1, max_size=4)
         router = FixedRouter()
         services = AppServices(

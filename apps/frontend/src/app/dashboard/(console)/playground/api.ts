@@ -418,7 +418,8 @@ export function buildPythonCode(
           ')',
           '',
           'for chunk in stream:',
-          '    print(chunk.choices[0].delta.content or "", end="")',
+          '    if chunk.choices:',
+          '        print(chunk.choices[0].delta.content or "", end="")',
         ];
   return [
     'import os',

@@ -4,7 +4,7 @@ Batch inference lets users submit many requests and collect the results later. T
 
 ## Settings
 
-These settings, and the [limits](../user/batches.md#limits) on the user page, are under **Settings → Batch** in the admin console. None needs a restart.
+These settings, and the [limits](../user/batches.md#limits) on the user page, are under **Settings → Batches** in the admin console. None needs a restart.
 
 | Setting | Default | Meaning |
 |---|---|---|

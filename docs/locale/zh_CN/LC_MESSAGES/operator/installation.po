@@ -254,12 +254,12 @@ msgstr ""
 
 #: ../operator/installation.md:66
 msgid ""
-"Public origin used in signup and password-reset links. Set it behind a "
-"TLS proxy: the server ignores `X-Forwarded-*`, so a blank value builds "
-"`http://…` links"
+"Public origin of this API: trusted for sign-in requests, the default "
+"issuer of identity tokens, and what alerts infer their environment from. "
+"Emails link to `FRONTEND_URL`"
 msgstr ""
-"公开源地址，用于注册和重置密码邮件中的链接。在 TLS 代理之后一定要设置：服务器不解析 `X-Forwarded-*`，留空会生成 "
-"`http://…` 链接"
+"此 API 的公开源地址：登录请求信任该来源，身份令牌默认以它为签发者，告警据此推断环境名称。邮件中的链接使用 "
+"`FRONTEND_URL`"
 
 #: ../operator/installation.md:66
 msgid "`FRONTEND_URL`"
@@ -393,6 +393,13 @@ msgstr ""
 msgid "Troubleshooting"
 msgstr "故障排查"
 
+#: ../operator/installation.md
+msgid ""
+"For a service that stops at startup, a port already in use or a database it "
+"can't reach, see [A service will not "
+"start](deployment.md#a-service-will-not-start)."
+msgstr "服务启动时退出、端口已被占用或无法连接数据库时，见[某个服务起不来](deployment.md#a-service-will-not-start)。"
+
 #: ../operator/installation.md:66
 msgid "Symptom"
 msgstr "现象"
@@ -402,37 +409,12 @@ msgid "Fix"
 msgstr "解决办法"
 
 #: ../operator/installation.md:66
-msgid ""
-"`required variable DB_USER is missing a value: DB_USER must be set in "
-".env file`"
-msgstr ""
-
-#: ../operator/installation.md:66
-msgid "Fill in `DB_USER` and `DB_PASSWORD` in `.env`"
-msgstr "在 `.env` 中填写 `DB_USER` 和 `DB_PASSWORD`"
-
-#: ../operator/installation.md:66
 msgid "`env file ... .env not found`"
 msgstr ""
 
 #: ../operator/installation.md:66
 msgid "Restore the original environment file if your deployment uses one. A fresh standalone `make up` needs no file."
 msgstr "如果部署依赖环境文件，请恢复原文件。全新独立部署直接运行 `make up` 即可。"
-
-#: ../operator/installation.md:66
-msgid ""
-"`Authentication configuration incomplete: set JWT_SECRET_KEY, "
-"API_KEY_SECRET`"
-msgstr ""
-
-#: ../operator/installation.md:66
-msgid ""
-"The backend couldn't read its settings from the database; an earlier "
-"`Configuration load failed after 3 attempts` line says why. Fix the "
-"connection, don't add the secrets to `.env`"
-msgstr ""
-"后端无法从数据库读取设置项；前面一行 `Configuration load failed after 3 attempts` "
-"说明了原因。修好数据库连接，不要把密钥写进 `.env`"
 
 #: ../operator/installation.md:66
 msgid "The setup page rejects the code"
@@ -492,10 +474,3 @@ msgstr ""
 "还没有任何模型：在 **Admin → Routing** 中创建一个。启动日志会显示存储的模型目录是否加载成功（`Registered N "
 "routes from the database route catalog`），或者哪里出了问题"
 
-#: ../operator/installation.md:66
-msgid "Port already in use"
-msgstr "端口已被占用"
-
-#: ../operator/installation.md:66
-msgid "Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env`"
-msgstr "在 `.env` 中改用其他 `BACKEND_PORT`、`FRONTEND_PORT` 或 `DB_PORT`"

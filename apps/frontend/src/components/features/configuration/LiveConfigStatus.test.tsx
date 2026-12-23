@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('@/lib/api/config', () => ({
   getLiveConfigStatus: vi.fn(),
@@ -151,5 +151,42 @@ describe('LiveConfigStatus', () => {
     vi.mocked(getLiveConfigStatus).mockRejectedValue(new Error('offline'));
     render(<LiveConfigStatus groupName="alerts.runtime" />);
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not read the status');
+  });
+
+  it('does not poll while the page is hidden, and reads again on coming back', async () => {
+    vi.useFakeTimers();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    onTestFinished(() => {
+      spy.mockRestore();
+      vi.useRealTimers();
+    });
+    vi.mocked(getLiveConfigStatus).mockResolvedValue(status([instance()]));
+    render(<LiveConfigStatus groupName="alerts.runtime" />);
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => vi.advanceTimersByTimeAsync(120_000));
+    expect(getLiveConfigStatus).toHaveBeenCalledTimes(1);
+
+    visibility = 'visible';
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(getLiveConfigStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the status read after a save when an earlier read answers last', async () => {
+    let answerEarlier!: (value: Status) => void;
+    const at = (revision: number) => ({
+      ...status([instance()]),
+      groups: [],
+      version: { epoch: 'e1', revision },
+    });
+    vi.mocked(getLiveConfigStatus)
+      .mockReturnValueOnce(new Promise((resolve) => (answerEarlier = resolve)))
+      .mockResolvedValueOnce(at(43));
+    const { rerender } = render(<LiveConfigStatus groupName="alerts.runtime" refreshKey={1} />);
+    rerender(<LiveConfigStatus groupName="alerts.runtime" refreshKey={2} />);
+    expect(await screen.findByText(/revision 43/)).toBeInTheDocument();
+
+    await act(async () => answerEarlier(at(42)));
+    expect(screen.getByText(/revision 43/)).toBeInTheDocument();
   });
 });

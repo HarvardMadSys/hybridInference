@@ -38,7 +38,13 @@ import { UpstreamConcurrencyPanel } from '@/app/dashboard/admin/UpstreamConcurre
 
 function pct(used: number | null, limit: number | null): number | null {
   if (used == null || limit == null || limit <= 0) return null;
-  return Math.min(100, (used / limit) * 100);
+  return (used / limit) * 100;
+}
+
+function formatPercent(value: number): string {
+  if (value > 0 && value < 0.01) return '<0.01%';
+  if (value > 99.99 && value < 100) return '>99.99%';
+  return `${Number(value.toFixed(2))}%`;
 }
 
 function formatNum(v: number | null): string {
@@ -192,15 +198,29 @@ function ProviderCard({
           ) : (
             <div className="mt-3 space-y-3">
               {provider.usages.map((u, i) => {
-                const p = pct(u.used, u.limit);
+                const unit = u.display_unit ?? u.unit;
+                const percentOnly = unit === '%' && (u.limit == null || u.limit === 100);
+                const p = pct(u.used, percentOnly ? 100 : u.limit);
                 return (
                   <div key={i}>
                     <div className="flex items-baseline justify-between text-[12px]">
-                      <span className="text-gray-600">{u.label}</span>
+                      <span className="text-gray-600">{u.display_label ?? u.label}</span>
                       <span className="tabular-nums text-gray-700">
-                        {formatNum(u.used)}
-                        {u.limit != null && ` / ${formatNum(u.limit)}`} {u.unit}
-                        {p != null && <span className="ml-1 text-gray-500">({p.toFixed(0)}%)</span>}
+                        {percentOnly ? (
+                          p == null ? (
+                            '—'
+                          ) : (
+                            formatPercent(p)
+                          )
+                        ) : (
+                          <>
+                            {formatNum(u.used)}
+                            {u.limit != null && ` / ${formatNum(u.limit)}`} {unit}
+                            {p != null && (
+                              <span className="ml-1 text-gray-500">({formatPercent(p)})</span>
+                            )}
+                          </>
+                        )}
                       </span>
                     </div>
                     {p != null && (
@@ -209,7 +229,7 @@ function ProviderCard({
                           className={`h-full ${
                             p >= 90 ? 'bg-red-400' : p >= 70 ? 'bg-amber-400' : 'bg-gray-900'
                           }`}
-                          style={{ width: `${p}%` }}
+                          style={{ width: `${Math.max(0, Math.min(100, p))}%` }}
                         />
                       </div>
                     )}

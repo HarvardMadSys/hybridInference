@@ -107,11 +107,12 @@ const CHART_MARGIN_RIGHT = 12;
 const CHART_MARGIN_TOP = 8;
 const CHART_MARGIN_BOTTOM = 24;
 const X_AXIS_HEIGHT = 30;
+// The least the throughput axis spans, so providers compare at a glance; faster ones stretch it.
 const THROUGHPUT_Y_MAX = 280;
 const SCATTER_DOT_RADIUS = 2;
 
-// Label one provider for display. Relabelled routes (models.yaml
-// `provider_display_name:`) show their name plus the raw label, because that
+// Label one provider for display. Relabelled routes (the catalog's
+// `provider_display_name`) show their name plus the raw label, because that
 // label is the key api_logs and every provider view group on.
 function providerOptionLabel(provider: string, displayName?: string | null): string {
   return displayName && displayName !== provider ? `${displayName} · ${provider}` : provider;
@@ -523,8 +524,7 @@ function ModelPerformanceSection({ modelId, rows }: { modelId: string; rows: Pro
                 <YAxis
                   tick={{ fontSize: 11 }}
                   tickFormatter={fmt0}
-                  domain={[0, THROUGHPUT_Y_MAX]}
-                  allowDataOverflow
+                  domain={[0, (max: number) => Math.max(THROUGHPUT_Y_MAX, max)]}
                 />
                 <Tooltip formatter={(v) => fmt0(v)} />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
@@ -717,8 +717,14 @@ export function ProviderPerformanceTab() {
     [providerModels, model],
   );
 
+  // Only the latest read of each may land: after a switch, a slower answer for
+  // the earlier selection is dropped.
+  const dataGeneration = useRef(0);
+  const observabilityGeneration = useRef(0);
+
   const loadData = useCallback(async (prov: string, rangeKey: RangeKey) => {
     if (!prov) return;
+    const mine = ++dataGeneration.current;
     setLoading(true);
     setError(null);
     setModelRows({});
@@ -730,6 +736,7 @@ export function ProviderPerformanceTab() {
         from: window_.from,
         to: window_.to,
       });
+      if (mine !== dataGeneration.current) return;
       setAllProviders(resp.providers);
       setProviderDisplayNames(resp.provider_display_names ?? {});
       setAllPairs(resp.pairs);
@@ -740,15 +747,16 @@ export function ProviderPerformanceTab() {
       }
       setModelRows(grouped);
     } catch (exc) {
-      setError(getErrorMessage(exc));
+      if (mine === dataGeneration.current) setError(getErrorMessage(exc));
     } finally {
-      setLoading(false);
+      if (mine === dataGeneration.current) setLoading(false);
     }
   }, []);
 
   const loadObservability = useCallback(
     async (prov: string, rangeKey: RangeKey, modelKey: string) => {
       if (!prov) return;
+      const mine = ++observabilityGeneration.current;
       setObservability(null);
       try {
         const window_ = rangeWindow(rangeKey);
@@ -758,9 +766,9 @@ export function ProviderPerformanceTab() {
           from: window_.from,
           to: window_.to,
         });
-        setObservability(resp);
+        if (mine === observabilityGeneration.current) setObservability(resp);
       } catch {
-        setObservability(null);
+        if (mine === observabilityGeneration.current) setObservability(null);
       }
     },
     [],

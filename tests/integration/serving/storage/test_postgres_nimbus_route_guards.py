@@ -7,10 +7,10 @@ import json
 
 import pytest
 import pytest_asyncio
+from llm_nimbus.manager.contract import lease_path
 
 from serving.config import nimbus_instances, nimbus_routes
 from serving.config.app_config_store import AppConfigStore, ConfigRow
-from serving.nimbus_manager.contract import lease_path
 from serving.storage.pools import SingleConnectionPool
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig
@@ -37,10 +37,12 @@ DOCUMENT = json.dumps({"instances": {"gpu": GPU}, "epoch": "0", "revision": 1})
 
 @pytest_asyncio.fixture
 async def connections():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
-        async with mig.connected(database) as owner, mig.connected(database) as writer:
-            yield owner, writer, PostgresOperationalStore(SingleConnectionPool(writer))
+    async with (
+        mig.migrated_database() as database,
+        mig.connected(database) as owner,
+        mig.connected(database) as writer,
+    ):
+        yield owner, writer, PostgresOperationalStore(SingleConnectionPool(writer))
 
 
 async def test_runtime_model_delete_waits_for_concurrent_binding(connections):

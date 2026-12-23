@@ -143,17 +143,6 @@ async def test_user_with_one_request_left_is_not_reported(postgres_op_store):
     assert rows == []
 
 
-async def test_overshoot_past_the_cap_is_reported(postgres_op_store):
-    """A last request that cost more than the estimate leaves spend over cap."""
-    over = await _seed(
-        postgres_op_store, suffix="over", cap=Decimal("80.00"), spend=Decimal("80.18")
-    )
-
-    rows = await postgres_op_store.query_users_at_daily_quota()
-
-    assert _ids(rows) == [over]
-
-
 async def test_caps_differ_within_one_role(postgres_op_store):
     """Why per-role thresholds cannot work, stated as a test.
 

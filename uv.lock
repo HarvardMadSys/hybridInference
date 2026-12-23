@@ -959,7 +959,7 @@ dependencies = [
     { name = "httpx" },
     { name = "idna" },
     { name = "jsonschema" },
-    { name = "llm-nimbus" },
+    { name = "llm-nimbus", extra = ["client"] },
     { name = "llm-routewise" },
     { name = "markdown-it-py", version = "4.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "markdown-it-py", version = "4.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
@@ -981,7 +981,7 @@ dependencies = [
 
 [package.optional-dependencies]
 nimbus-manager = [
-    { name = "llm-nimbus", extra = ["server"] },
+    { name = "llm-nimbus", extra = ["manager"] },
 ]
 
 [package.dev-dependencies]
@@ -1017,8 +1017,8 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "idna", specifier = ">=3.7" },
     { name = "jsonschema", specifier = ">=4.18" },
-    { name = "llm-nimbus", specifier = ">=0.3.0,<0.4" },
-    { name = "llm-nimbus", extras = ["server"], marker = "extra == 'nimbus-manager'", specifier = ">=0.3.0,<0.4" },
+    { name = "llm-nimbus", extras = ["client"], specifier = ">=0.4.0,<0.5" },
+    { name = "llm-nimbus", extras = ["manager"], marker = "extra == 'nimbus-manager'", specifier = ">=0.4.0,<0.5" },
     { name = "llm-routewise", specifier = ">=0.2.0" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },
     { name = "maxminddb", specifier = ">=3.1.1" },
@@ -1100,7 +1100,7 @@ name = "jinja2"
 version = "3.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "markupsafe", marker = "python_full_version >= '3.13'" },
+    { name = "markupsafe" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/df/bf/f7da0350254c0ed7c72f3e33cef02e048281fec7ecec5f032d4aac52226b/jinja2-3.1.6.tar.gz", hash = "sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d", size = 245115, upload-time = "2025-03-05T20:05:02.478Z" }
 wheels = [
@@ -1199,14 +1199,20 @@ wheels = [
 
 [[package]]
 name = "llm-nimbus"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/16/30f92a6e5877dbd632d889fd108597242ee6c6289fdeaa04cef99c17099e/llm_nimbus-0.3.0-py3-none-any.whl", hash = "sha256:2c8bab5c04cf920448b520bf104f96e7947be2e1331e08c9fcd9fe458066fa93", size = 140241, upload-time = "2026-12-20T07:38:15.837Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/06/7f118ea5e42c6b46220764b09c4968be8cfe8f72ba364abdd778f1a58fee/llm_nimbus-0.4.0-py3-none-any.whl", hash = "sha256:dd4f5aa2b9e2acc775859308439fb4708da01254647cce2e4c675ccff26867b4", size = 154468, upload-time = "2026-12-23T04:55:22.112Z" },
 ]
 
 [package.optional-dependencies]
-server = [
+client = [
+    { name = "aiohttp" },
+    { name = "msgspec" },
+    { name = "yarl" },
+]
+manager = [
+    { name = "aiohttp" },
     { name = "fastapi" },
     { name = "h11" },
     { name = "httpx" },
@@ -1218,6 +1224,7 @@ server = [
     { name = "pyzmq" },
     { name = "transformers" },
     { name = "uvicorn" },
+    { name = "yarl" },
 ]
 
 [[package]]
@@ -1631,7 +1638,8 @@ name = "numpy"
 version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "python_full_version >= '3.12'",
+    "python_full_version >= '3.13'",
+    "python_full_version == '3.12.*'",
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz", hash = "sha256:5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf", size = 20873892, upload-time = "2026-11-15T21:32:28.607Z" }
 wheels = [

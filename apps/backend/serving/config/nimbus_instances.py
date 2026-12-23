@@ -6,9 +6,10 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from llm_nimbus.manager.client import ManagerClient
+from llm_nimbus.manager.contract import validate_document
 
 from serving.config.app_config import config_value
-from serving.nimbus_manager.contract import runtime_dir, validate_document
 from serving.routing_runtime.errors import RoutingConflictError
 from serving.utils.logging import get_logger
 
@@ -39,36 +40,18 @@ async def manager_state(
     force_pid: int | None = None,
 ) -> dict[str, Any] | None:
     """Read the manager or reconcile a committed snapshot. Never persist the HF token."""
-    path = runtime_dir() / "manager.sock"
-    params = {"force_id": force_id} if force_id else {}
-    if force_id and force_pid is not None:
-        params["force_pid"] = str(force_pid)
-    headers = {}
-    if document is not None and (token := config_value("HF_TOKEN")):
-        headers["X-HF-Token"] = token
+    client = ManagerClient()
     try:
-        if not path.is_socket():
+        if not client.socket.is_socket():
             return None
-        async with (
-            aiohttp.ClientSession(
-                connector=aiohttp.UnixConnector(path=str(path)),
-                timeout=aiohttp.ClientTimeout(total=3),
-            ) as client,
-            client.request(
-                "GET" if document is None else "PUT",
-                "http://localhost/v1/state"
-                if document is None
-                else "http://localhost/v1/reconcile",
-                params=params,
-                json=document,
-                headers=headers,
-                allow_redirects=False,
-            ) as reply,
-        ):
-            if reply.status == 200:
-                state = await reply.json()
-                if isinstance(state, dict) and isinstance(state.get("instances"), dict):
-                    return state
+        if document is None:
+            return await client.state()
+        return await client.reconcile(
+            document,
+            force_id=force_id,
+            force_pid=force_pid,
+            token=config_value("HF_TOKEN"),
+        )
     except (OSError, aiohttp.ClientError, ValueError):
         # Neither the request headers nor an exception containing them belongs in logs.
         pass
@@ -78,7 +61,7 @@ async def manager_state(
 async def reconcile_manager(op_store: Any) -> None:
     """Retry missed updates after manager or worker restarts. No DB reads on unmanaged sites."""
     try:
-        if op_store is not None and (runtime_dir() / "manager.sock").is_socket():
+        if op_store is not None and ManagerClient().socket.is_socket():
             await manager_state(await load_document(op_store))
     except Exception as exc:
         logger.warning("Cannot refresh managed Nimbus instances (%s)", type(exc).__name__)

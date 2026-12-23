@@ -62,7 +62,6 @@ def mock_stores():
     op_store.get_user_tag_memberships = AsyncMock(return_value=[])
 
     log_store = MagicMock()
-    log_store.get_batch_usage = AsyncMock(return_value={})
     log_store.hard_delete_user_data = AsyncMock(return_value={})
     log_store.account_has_erasure_fence = AsyncMock(return_value=False)
 
@@ -222,19 +221,11 @@ async def test_user_routes_require_admin_auth(admin_client, method, path, body):
     assert response.status_code == 401
 
 
-@pytest.mark.parametrize(
-    "query",
-    [
-        pytest.param("role=banana", id="role"),
-        pytest.param("sort_by=invalid", id="sort-by"),
-        pytest.param("quota_state=bogus", id="quota-state"),
-    ],
-)
 @pytest.mark.asyncio
-async def test_list_users_rejects_an_unknown_value(admin_client, query):
+async def test_list_users_rejects_an_unknown_value(admin_client):
     client, op_store, _log_store, _log = admin_client
 
-    response = await client.get(f"/admin/users?{query}", headers=AUTH)
+    response = await client.get("/admin/users?sort_by=invalid", headers=AUTH)
 
     assert response.status_code == 422
     op_store.list_users.assert_not_awaited()
@@ -369,6 +360,27 @@ async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "limit", "offset"),
+    [
+        ("", 50, 0),
+        ("?limit=1000&offset=5", 1000, 5),
+        (f"?limit={10**20}&offset={10**20}", 1000, 2**63 - 1),
+        ("?limit=-1&offset=-1", 0, 0),
+    ],
+)
+async def test_list_audit_log_clamps_its_page(admin_client, query, limit, offset):
+    client, op_store, _log_store, _log = admin_client
+    op_store.list_audit_log.return_value = (0, [])
+
+    response = await client.get(f"/admin/audit-log{query}", headers=AUTH)
+
+    assert response.status_code == 200
+    call_kwargs = op_store.list_audit_log.await_args.kwargs
+    assert (call_kwargs["limit"], call_kwargs["offset"]) == (limit, offset)
+
+
+@pytest.mark.asyncio
 async def test_list_audit_log_filter_by_action(admin_client):
     """GET /admin/audit-log?action=approve_user filters correctly."""
     client, op_store, _log_store, _log = admin_client
@@ -403,22 +415,6 @@ async def test_list_audit_actions_requires_admin(admin_client):
 
     assert response.status_code in (401, 403)
     op_store.list_audit_actions.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_list_audit_log_pagination(admin_client):
-    """GET /admin/audit-log?limit=10&offset=20 passes pagination."""
-    client, op_store, _log_store, _log = admin_client
-    op_store.list_audit_log.return_value = (50, [])
-
-    response = await client.get("/admin/audit-log?limit=10&offset=20", headers=AUTH)
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["total"] == 50
-    call_kwargs = op_store.list_audit_log.await_args.kwargs
-    assert call_kwargs["limit"] == 10
-    assert call_kwargs["offset"] == 20
 
 
 @pytest.mark.asyncio
@@ -474,12 +470,9 @@ _LIFECYCLE_ACTIONS = {
     ("action", "status"),
     [
         pytest.param("delete", "pending_approval", id="delete-pending"),
-        pytest.param("delete", "deleted", id="delete-already-deleted"),
-        pytest.param("delete", "rejected", id="delete-rejected"),
         pytest.param("resume", "active", id="resume-not-deleted"),
         # A hard delete needs a soft delete first.
         pytest.param("hard-delete", "active", id="hard-delete-active"),
-        pytest.param("hard-delete", "suspended", id="hard-delete-suspended"),
     ],
 )
 async def test_a_lifecycle_action_refuses_a_user_in_the_wrong_state(admin_client, action, status):
@@ -559,7 +552,6 @@ async def test_delete_user_key_cleanup_covers_legacy_user_id(admin_client):
         # The schema's status pattern allows only active|suspended: no delete bypass.
         pytest.param({"status": "deleted"}, id="deleted-status"),
         pytest.param({"admin_note": "x" * 2001}, id="overlong-admin-note"),
-        pytest.param({"suspension_message": "x" * 2001}, id="overlong-suspension-message"),
     ],
 )
 async def test_patch_user_refuses_an_invalid_value(admin_client, body):
@@ -617,7 +609,7 @@ def signed_in_admin(admin_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["pro", "internal", "admin"])
+@pytest.mark.parametrize("role", ["pro", "admin"])
 async def test_the_admin_token_cannot_raise_an_accounts_role(admin_client, role):
     """An account whose password the caller knows, raised, would outlast the token."""
     client, op_store, _log_store, mock_log = admin_client
@@ -768,7 +760,7 @@ async def test_usage_totals_returned_by_default(admin_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "sort_by",
-    ["created", "cost_today", "cost_month", "cost_alltime", "last_login", "requests", "tokens"],
+    ["cost_today", "last_login"],
 )
 async def test_every_sort_order_is_passed_to_the_store(admin_client, sort_by):
     client, op_store, _log_store, _log = admin_client
@@ -1377,6 +1369,23 @@ async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, dec
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_a_decision_that_lost_to_another_is_a_conflict(admin_client, sent_emails, decision):
+    """Pending when read, decided by someone else before the write: no audit entry, no mail."""
+    client, op_store, _log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="pending_approval")
+    getattr(op_store, f"{decision}_user").return_value = False
+
+    resp = await client.post(
+        f"/admin/users/u1/{decision}", headers=AUTH, json={"reason": "r", "note": "n"}
+    )
+
+    assert resp.status_code == 409
+    log_action.assert_not_awaited()
+    assert sent_emails == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
 async def test_deciding_an_unknown_user_is_404(admin_client, decision):
     client, op_store, _log_store, _log = admin_client
     op_store.get_user_by_id.return_value = None
@@ -1393,7 +1402,6 @@ async def test_deciding_an_unknown_user_is_404(admin_client, decision):
         ("active", "suspended", True),
         ("suspended", "active", True),
         ("pending_approval", "active", False),  # approve/reject decide a signup
-        ("rejected", "active", False),
         ("deleted", "active", False),  # resume decides a deletion
         ("active", "active", False),
     ],
@@ -1885,7 +1893,8 @@ async def test_user_analytics_are_admin_only(admin_client, path):
 
 
 @pytest.mark.asyncio
-async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_client):
+async def test_user_detail_shows_the_same_usage_with_and_without_an_active_key(admin_client):
+    """Chat needs no key, and a revoked key's requests still count for the account."""
     client, op_store, log_store, _log = admin_client
     op_store.get_user_by_id.return_value = _user_row()
     log_store.get_user_detail_usage = AsyncMock(
@@ -1908,26 +1917,61 @@ async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_cli
     }
     with_key = (await client.get("/admin/users/u1/detail", headers=AUTH)).json()
 
+    # No active key: the account never had one, or every one is revoked.
     op_store.get_active_key_by_account.return_value = None
     without_key = (await client.get("/admin/users/u1/detail", headers=AUTH)).json()
 
-    assert with_key["has_key"] is True
-    assert with_key["key_prefix"] == "hyi-abc"
-    assert (with_key["quota_daily_usd"], with_key["quota_monthly_usd"]) == (2.0, None)
     assert with_key["usage_today_usd"] == pytest.approx(1.25)
+    assert with_key["usage_today_requests"] == 4
+    assert with_key["usage_month_usd"] == pytest.approx(9.5)
     assert with_key["usage_month_requests"] == 40
     assert with_key["models_used"] == ["a-model"]
     assert with_key["models_used_capped"] is True
     assert with_key["last_request_at"] is not None
+    assert with_key["avg_turns"] == pytest.approx(5.0)
 
-    assert without_key["has_key"] is False
-    assert without_key["usage_month_usd"] == 0
-    assert without_key["usage_today_requests"] == 0
-    assert without_key["models_used"] == []
-    assert without_key["models_used_capped"] is False
-    assert without_key["last_request_at"] is None
-    # Turn averages come from api_logs by user_id, so they stay visible.
-    assert without_key["avg_turns"] == pytest.approx(5.0)
+    # Only what is the key's own differs.
+    of_the_key = {"has_key": True, "key_prefix": "hyi-abc", "quota_daily_usd": 2.0}
+    assert {field: with_key[field] for field in of_the_key} == of_the_key
+    assert without_key == {
+        **with_key,
+        "has_key": False,
+        "key_prefix": None,
+        "quota_daily_usd": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_user_detail_of_an_account_with_no_key_and_no_requests_is_zero(admin_client):
+    client, op_store, log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.get_active_key_by_account.return_value = None
+    # What the log store answers for an account with no rows.
+    log_store.get_user_detail_usage = AsyncMock(
+        return_value={
+            "usage_today_usd": 0.0,
+            "usage_today_amount": Decimal("0"),
+            "usage_today_requests": 0,
+            "usage_month_usd": 0.0,
+            "usage_month_amount": Decimal("0"),
+            "usage_month_requests": 0,
+            "models_used": [],
+            "models_used_capped": False,
+            "last_request_at": None,
+            "avg_turns": None,
+            "avg_user_turns": None,
+            "ask_question_fraction": None,
+        }
+    )
+
+    response = await client.get("/admin/users/u1/detail", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert (detail["usage_today_usd"], detail["usage_today_requests"]) == (0, 0)
+    assert (detail["usage_month_usd"], detail["usage_month_requests"]) == (0, 0)
+    assert (detail["models_used"], detail["models_used_capped"]) == ([], False)
+    assert detail["last_request_at"] is None
 
 
 @pytest.mark.asyncio
@@ -2106,8 +2150,8 @@ def listed_in_admin_emails(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("role", "listed"),
-    [("pro", False), ("internal", False), ("admin", False), ("free", True)],
-    ids=["pro", "internal", "admin", "admin-email"],
+    [("pro", False), ("admin", False), ("free", True)],
+    ids=["pro", "admin", "admin-email"],
 )
 async def test_batch_approve_leaves_an_account_with_a_role_to_be_approved_on_its_own(
     admin_client, listed_in_admin_emails, role, listed
@@ -2187,8 +2231,8 @@ async def test_batch_approve_takes_a_full_page_of_users(admin_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "user_ids",
-    [[], [""], ["u1", "  "], [f"u{i}" for i in range(501)]],
-    ids=["empty", "blank", "blank-among-others", "over-the-limit"],
+    [[], ["u1", "  "], [f"u{i}" for i in range(501)]],
+    ids=["empty", "blank-among-others", "over-the-limit"],
 )
 async def test_batch_approve_refuses_a_bad_list_and_writes_nothing(admin_client, user_ids):
     client, op_store, _log_store, log_action = admin_client
@@ -2317,7 +2361,6 @@ TAKING_ACCESS_AWAY = [case for case in AGAINST_AN_ADMINISTRATOR if case.id not i
 #: administrator by its own role: (its role, whether ADMIN_EMAILS names it).
 WITH_A_ROLE = [
     pytest.param("pro", False, id="pro"),
-    pytest.param("internal", False, id="internal"),
     pytest.param("free", True, id="admin-email"),
 ]
 
@@ -2372,14 +2415,13 @@ async def test_the_admin_token_cannot_act_against_an_administrator(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["pro", "internal"])
 @pytest.mark.parametrize(_CASE, TAKING_ACCESS_AWAY)
 async def test_the_admin_token_still_takes_access_from_an_account_that_is_not_an_administrator(
-    admin_client, method, path, body, status, write, role
+    admin_client, method, path, body, status, write
 ):
     """So that it can contain an account at once."""
     client, op_store, _log_store, _log_action = admin_client
-    op_store.get_user_by_id.return_value = _user_row(status=status, role=role)
+    op_store.get_user_by_id.return_value = _user_row(status=status, role="pro")
 
     response = await client.request(method, path, headers=AUTH, json=body)
 
@@ -2648,7 +2690,6 @@ LOWERED_TO_FREE = [
     pytest.param(
         "admin", "suspended", {"role": "free", "status": "active"}, id="reactivated-at-free"
     ),
-    pytest.param("internal", "active", {"role": "free"}, id="internal"),
     pytest.param("pro", "active", {"role": "free"}, id="pro"),
 ]
 

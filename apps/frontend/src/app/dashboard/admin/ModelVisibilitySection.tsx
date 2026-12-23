@@ -13,7 +13,8 @@ import { NOTICE_ACTION, PANEL, TABLE_HEAD_CELL } from '@/components/features/adm
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
   ReauthPassword,
-  useConfirmsWithoutPassword,
+  SSO_ONE_CHANGE,
+  useConfirmMode,
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
@@ -61,7 +62,8 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
   const narrow = useNarrow();
   const writes = useConfirmAction();
   const password = useRef('');
-  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const withoutPassword = confirmMode !== 'password';
   const spendSso = useSpendAdminSso();
   const [models, setModels] = useState<AdminModelVisibilityItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -110,6 +112,10 @@ export function ModelVisibilitySection({ onToast, onUnsavedChange }: ModelVisibi
 
   const save = () => {
     if (changed.length === 0) return;
+    if (confirmMode === 'sso' && changed.length > 1) {
+      setSaveError(SSO_ONE_CHANGE);
+      return;
+    }
     const pending = changed.map((model) => ({ model, value: drafts[model.model_id] }));
     // Written already: a retry from the same confirmation skips them.
     const written = new Set<string>();

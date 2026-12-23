@@ -16,7 +16,7 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from serving import organizations
 from serving.audit import AuditActor
-from serving.auth.browser_sessions import email_verification_required
+from serving.auth.browser_sessions import email_verification_required, identity_unverified
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
@@ -25,8 +25,8 @@ from serving.routing_runtime.refresh import (
 )
 from serving.user_tags import tag_context
 from serving.utils import shared_secrets
+from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
-from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip
 
 logger = get_logger(__name__)
@@ -167,6 +167,8 @@ class AppServices:
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
+    lab_machine_refresh_task: Any | None = None
+    batch_route_refresh_task: Any | None = None
     nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
     # Models whose stored routes start could not build for a fault that can pass;
@@ -230,7 +232,7 @@ async def get_response_store(
 async def get_batch_store(
     services: AppServices = Depends(get_services),
 ) -> BatchStore | None:
-    """Dependency to obtain the batch job store (if configured)."""
+    """Dependency to obtain the batch job store, whatever ``BATCH_ENABLED`` says."""
     return getattr(services, "batch_store", None)
 
 
@@ -246,13 +248,6 @@ async def get_batch_webhook_store(
 ) -> BatchWebhookStore | None:
     """Dependency to obtain the batch webhook store (if configured)."""
     return getattr(services, "batch_webhook_store", None)
-
-
-async def get_batch_store_for_purge(
-    services: AppServices = Depends(get_services),
-) -> BatchStore | None:
-    """Dependency to obtain the batch store an erasure must purge, whatever ``BATCH_ENABLED`` says."""
-    return getattr(services, "batch_store", None)
 
 
 async def get_batch_model_limits(
@@ -455,13 +450,12 @@ async def _session_account(
     """Verify a console token and return the context of its account."""
     from serving.utils.jwt import verify_access_token
 
-    if not authorization or not authorization.startswith("Bearer "):
+    token = bearer_token(authorization)
+    if token is None:
         raise HTTPException(
             status_code=401,
             detail="Missing authentication token. Use 'Authorization: Bearer {token}' header.",
         )
-
-    token = authorization[7:]  # Strip "Bearer " prefix
 
     try:
         payload = verify_access_token(token)
@@ -514,10 +508,7 @@ async def _session_account(
             await organizations.suspended_organization_of(op_store, user_id), plain=True
         )
 
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user_row.get("email") and not user_row["email_verified"]
-    ) or phone_identity_unverified(user_row):
+    if identity_unverified(user_row, require_verification=await email_verification_required()):
         raise HTTPException(
             status_code=403,
             detail="Email not verified. Please check your email for the verification link.",
@@ -611,10 +602,7 @@ async def admit_admin_session(request: Request, op_store: Any, payload: dict[str
     user_row = await op_store.get_user_by_id(user_id)
     if not user_row or user_row["status"] != "active":
         raise HTTPException(status_code=403, detail="Admin account is no longer active.")
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user_row.get("email") and not user_row["email_verified"]
-    ) or phone_identity_unverified(user_row):
+    if identity_unverified(user_row, require_verification=await email_verification_required()):
         raise HTTPException(
             status_code=403,
             detail="Email not verified. Please verify your email to continue.",
@@ -660,13 +648,12 @@ async def verify_admin_access(
     """
     from serving.utils.jwt import verify_access_token
 
-    if not authorization or not authorization.startswith("Bearer "):
+    token = bearer_token(authorization)
+    if token is None:
         raise HTTPException(
             status_code=401,
             detail="Missing authentication. Provide a JWT or admin token via Authorization header.",
         )
-
-    token = authorization[7:]
 
     try:
         payload = verify_access_token(token)

@@ -5119,6 +5119,10 @@
     "source": "Go",
     "text": "前往"
   },
+  "dashboard.requests.hide_details": {
+    "source": "Hide details of {model}, {time}",
+    "text": "收起 {model}（{time}）的详情"
+  },
   "dashboard.requests.hours_ago": {
     "source": "{n}h ago",
     "text": "{n} 小时前"
@@ -5178,6 +5182,10 @@
   "dashboard.requests.reasoning_tokens": {
     "source": "{count} reasoning tokens",
     "text": "推理 token：{count}"
+  },
+  "dashboard.requests.show_details": {
+    "source": "Show details of {model}, {time}",
+    "text": "展开 {model}（{time}）的详情"
   },
   "dashboard.requests.status": {
     "source": "Status",
@@ -5725,6 +5733,14 @@
     "source": "Supported use cases",
     "text": "支持的使用场景"
   },
+  "meta.batch.title": {
+    "source": "Batch details",
+    "text": "批次详情"
+  },
+  "meta.key.title": {
+    "source": "API key details",
+    "text": "API key 详情"
+  },
   "meta.team.description": {
     "source": "The people building {app_name}.",
     "text": "{app_name} 背后的团队。"
@@ -5732,6 +5748,10 @@
   "meta.team.title": {
     "source": "Team",
     "text": "团队"
+  },
+  "meta.verify.title": {
+    "source": "Verify Email",
+    "text": "验证邮箱"
   },
   "organization.audit.access": {
     "source": "Access",
@@ -7732,8 +7752,8 @@
     "text": "编辑项目"
   },
   "dashboard.projects.invalid_limits": {
-    "source": "Enter non-negative budgets and a positive whole concurrency limit.",
-    "text": "请输入非负预算和正整数并发限制。"
+    "source": "Enter a positive whole concurrency limit, or leave it blank.",
+    "text": "并发限制请输入正整数，或留空。"
   },
   "dashboard.projects.monthly_label": {
     "source": "Monthly budget ({currency})",

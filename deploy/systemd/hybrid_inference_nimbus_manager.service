@@ -14,7 +14,7 @@ CacheDirectory=hybridinference-nimbus
 CacheDirectoryMode=0700
 Environment=HF_HOME=/var/cache/hybridinference-nimbus
 UMask=0077
-ExecStart=/srv/hybridInference/.venv-nimbus/bin/python -m serving.nimbus_manager --runtime-dir /run/nimbus
+ExecStart=/srv/hybridInference/.venv-nimbus/bin/python -m llm_nimbus.manager --runtime-dir /run/nimbus
 Restart=on-failure
 RestartSec=5s
 # Let the manager stop its children before systemd reaps the group.

@@ -107,7 +107,12 @@ def _offenders(compose: dict) -> dict[str, str]:
     return {
         where: text
         for where, text in _keys_and_values(compose)
-        if any(marker in text.lower() for marker in _DEPLOYMENT_MARKERS)
+        # The upstream container publisher is not a gateway site identity.
+        if not (
+            where == "services.nimbus-manager.image"
+            and re.fullmatch(r"\$:-ghcr\.io/harvardmadsys/nimbus:v\d+\.\d+\.\d+}", text)
+        )
+        and any(marker in text.lower() for marker in _DEPLOYMENT_MARKERS)
     }
 
 

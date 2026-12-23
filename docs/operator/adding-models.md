@@ -145,7 +145,9 @@ admin-only model, because embedding models try routes in order and ignore
 - Let levels through: list `reasoning_effort` in `supported_params` and the
   levels in `reasoning_efforts`, or give the route a `reasoning_effort_map`.
   With neither, the level is silently dropped. On a route without a map,
-  `/v1/messages` also drops levels `reasoning_efforts` doesn't list.
+  `/v1/messages` also drops levels `reasoning_efforts` doesn't list, except
+  `xhigh`: when every route that may serve the request lists `high`, it sends
+  `high` and records both levels in the `api_logs` metadata.
 - Pin each route and send `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
   `max`, a made-up level and no level through `/v1/chat/completions`, which
   passes any level on while the route has no map. Record which are accepted and
@@ -230,7 +232,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 - Set `quantization`, or the listing shows `bf16`.
 - Name the model, never a host, cluster or machine.
 - Check ids and aliases against every existing one. A clash serves whichever
-  model loads last, with at most a warning. Avoid `auto` and `auto-*`: a name
+  model loads last, with only a warning in the log. Avoid `auto` and `auto-*`: a name
   matching an [auto model](routing.md#auto-models) tier turns auto mode off at
   the next start.
 
@@ -305,7 +307,7 @@ are in [Route configuration](#route-configuration).
 | `supported_params` | list[string] | `temperature`, `top_p`, `max_tokens` | Optional parameters forwarded upstream, such as `seed` or `logprobs`. `temperature`, `top_p`, `max_tokens` and `stop` are always forwarded |
 | `reasoning_efforts` | list[string] | | Values `reasoning_effort` accepts; read only when `supported_params` includes `reasoning_effort`. No default. See [Reasoning effort in the model listings](#reasoning-effort-in-the-model-listings) |
 | `on_demand` | bool | false | Loaded on demand on shared GPUs. Shown in `/v1/models`; RouteWise's latency prober skips it |
-| `processor` | string | auto | `OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder` or `think_block`. `think_block`, the default when the upstream model name contains `minimax`, removes `<think>` blocks from the answer; their text is still billed |
+| `processor` | string | auto | `OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder`, `think_block` or `reasoning_extract`. `think_block`, the default when the upstream model name contains `minimax`, removes `<think>` blocks from the answer; their text is still billed. `reasoning_extract` moves them to `reasoning_content` |
 | `extra_body` | dict | | Merged into OpenAI-compatible request bodies; core fields and client parameters win. A reasoning control here (`reasoning_effort`, `reasoning`, `thinking`) counts as asking for reasoning when a cut-off stream is billed ([Authentication and quota](../developer/architecture.md#2-authentication-and-quota)) |
 | `priority_scheduling` | bool | false | Normally per route; see [Prioritizing decode on an sglang route](add-local-model.md#prioritizing-decode-on-an-sglang-route) |
 | `admission` | string | | Route-only. Set `"nimbus"` to require a lease before sending a request directly to SGLang. Set `base_url` to SGLang's `/v1` endpoint and supply `admission_lease_socket`. See [Nimbus admission](routing.md#nimbus-admission) |
@@ -315,6 +317,10 @@ are in [Route configuration](#route-configuration).
 | `pricing_currency` | string | `USD` | `USD` or `CNY`, for `pricing` and `pricing_schedule`; see [Accounting Currency](accounting.md) |
 | `pricing_schedule` | dict | | Price windows by time of day; see [Calendar-aware prices](#calendar-aware-prices) |
 | `pricing_source` | dict | | Follow a provider's published prices; see [Automatic DeepSeek prices](#automatic-deepseek-prices). `null` on a route keeps that route's own prices |
+
+Token prices are numbers, 0 or more; Admin refuses to save a model with any
+other price, because its requests would go uncharged. A cache price that is
+absent, `null`, empty or `0` bills those tokens at the `prompt` price.
 
 A request is charged its route's `pricing`: one price per kind of token,
 regardless of what the request asks for. `input_cache_writes` is a five-minute
@@ -569,8 +575,8 @@ After trailing slashes are removed, a base URL ending in `/v1` gets
 This route calls `https://gateway.example/api/v2/embeddings`; its fallbacks
 are unaffected, and `null` or `""` keeps the default. The field is route-only.
 Admin refuses a whitespace-only value, a non-string or a `..` segment. A
-`${VAR}` value that resolves blank stops the catalog registering any model,
-unless the route is `optional: true`, which skips only that route.
+`${VAR}` value that resolves blank skips the model and logs why, unless the
+route is `optional: true`, which skips only that route.
 
 ### Supported adapter kinds
 

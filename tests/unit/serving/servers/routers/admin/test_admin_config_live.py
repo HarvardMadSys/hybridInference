@@ -126,11 +126,10 @@ async def test_live_status_never_carries_a_secret(client, monkeypatch) -> None:
     assert alert_runtime.current().slack_webhook_url == WEBHOOK
     report = alert_runtime.GROUP.status.as_report()
 
-    async def fetch_status(_store, *, this_instance="p-test"):
+    async def fetch_status(_store):
         return {
             "source": "app_config",
             "version": store.version.as_dict(),
-            "this_instance": this_instance,
             "stale_after_seconds": 60.0,
             "groups": [
                 {
@@ -141,8 +140,7 @@ async def test_live_status_never_carries_a_secret(client, monkeypatch) -> None:
                     "coverage": {"registered": 1, "converged": 1, "verified": False},
                     "instances": [
                         {
-                            "instance_id": this_instance,
-                            "this_process": True,
+                            "instance_id": "p-test",
                             "build": "unknown",
                             "host": "h",
                             "lifecycle": "running",

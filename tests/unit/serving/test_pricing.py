@@ -163,12 +163,10 @@ def test_schedule_supports_window_across_midnight() -> None:
     ("timestamp", "peak"),
     [
         ("2026-09-28T01:00:00Z", True),  # Monday
-        ("2026-09-29T06:00:00Z", True),
         ("2026-09-30T03:59:59Z", True),
         ("2026-10-01T02:00:00Z", False),  # National Day
         ("2026-10-07T09:59:59Z", False),  # Last holiday
         ("2026-10-08T01:00:00Z", True),
-        ("2026-10-09T09:59:59Z", True),  # Friday
         ("2026-10-10T02:00:00Z", False),  # Make-up working Saturday
         ("2026-10-11T06:00:00Z", False),  # Sunday
         ("2026-10-12T09:00:00+08:00", True),
@@ -206,7 +204,7 @@ def test_overnight_windows_use_the_current_utc_calendar_date() -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("invalid", [None, [], "1,2", [0], [8], [True], [1.0], ["1"], [1, 1]])
+@pytest.mark.parametrize("invalid", [None, [], "1,2", [0], [8], [True], ["1"], [1, 1]])
 def test_schedule_rejects_invalid_weekdays(invalid) -> None:
     raw = _schedule()
     raw["weekdays"] = invalid

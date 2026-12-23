@@ -80,6 +80,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function dialog() {
   return screen.getByRole('dialog');
 }
@@ -122,6 +129,7 @@ describe('SiteUpdatesTab', () => {
     fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Half written' } });
 
     fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
+    expect(guarded()).toBe(true);
     expect(screen.queryByLabelText('Title')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Resume draft' })).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));
@@ -129,6 +137,7 @@ describe('SiteUpdatesTab', () => {
     expect(screen.getByLabelText('Title')).toHaveFocus();
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(guarded()).toBe(false);
     expect(screen.queryByLabelText('Title')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New update' })).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'New update' }));
@@ -158,6 +167,7 @@ describe('SiteUpdatesTab', () => {
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText('Title')).not.toBeInTheDocument());
+    expect(guarded()).toBe(false);
     expect(createSiteUpdate).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'New update' })).toHaveFocus();
   });
@@ -374,6 +384,107 @@ describe('SiteUpdatesTab', () => {
       await waitFor(() => expect(screen.queryByLabelText('Title')).toBeNull());
       expect(createSiteUpdate).toHaveBeenCalledTimes(2);
       expect(toast.success).toHaveBeenCalledWith('Update created');
+    });
+  });
+
+  describe('a refused field', () => {
+    async function composeWithLink(link: string) {
+      await renderTab();
+      fireEvent.click(screen.getByRole('button', { name: 'New update' }));
+      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'New model' } });
+      const field = screen.getByLabelText('Link URL (optional)');
+      fireEvent.change(field, { target: { value: link } });
+      return field;
+    }
+
+    it('says on the link what to fix, before sending, until the link is edited', async () => {
+      const link = await composeWithLink('example');
+      expect(link).not.toHaveAttribute('aria-invalid');
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Start the link with http:// or https://.',
+      );
+      expect(link).toBeInvalid();
+      expect(link).toHaveAccessibleDescription('Start the link with http:// or https://.');
+      expect(link).toHaveFocus();
+      expectNoWrites();
+
+      fireEvent.change(link, { target: { value: 'https://example.com' } });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(link).toBeValid();
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+      await waitFor(() => expect(createSiteUpdate).toHaveBeenCalledTimes(1));
+    });
+
+    // Every one of these passes the gateway's `_validate_link_url`, which strips
+    // white space as Python does and ignores the scheme's case.
+    it.each([
+      'HTTPS://example.com',
+      ' http://example.com',
+      '\x1c\x85https://example.com',
+      'http://',
+    ])('sends %j as typed', async (url) => {
+      await composeWithLink(url);
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+      await waitFor(() => expect(createSiteUpdate).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(createSiteUpdate).mock.calls[0][0].link_url).toBe(url);
+    });
+
+    it('sends a link of white space, which the gateway takes as none', async () => {
+      await composeWithLink('  ');
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+      await waitFor(() => expect(createSiteUpdate).toHaveBeenCalledTimes(1));
+    });
+
+    it('puts each field the gateway names on its field, in words, and focuses the first', async () => {
+      vi.mocked(createSiteUpdate).mockRejectedValueOnce(
+        new Error('Invalid request: body.link_label, body.link_url'),
+      );
+      const link = await composeWithLink('https://example.com');
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+
+      await waitFor(() => expect(link).toHaveFocus());
+      expect(link).toHaveAccessibleDescription(
+        'Enter a link that starts with http:// or https://, up to 2,000 characters.',
+      );
+      expect(screen.getByLabelText('Link label (optional)')).toHaveAccessibleDescription(
+        'Enter a label of up to 80 characters.',
+      );
+      expect(screen.getAllByRole('alert')).toHaveLength(2);
+      expect(screen.queryByText(/Invalid request/)).toBeNull();
+    });
+
+    it('keeps the gateway’s message when it names a field the form cannot mark', async () => {
+      vi.mocked(createSiteUpdate).mockRejectedValueOnce(
+        new Error('Invalid request: body.title, body.placement'),
+      );
+      await composeWithLink('');
+      fireEvent.click(screen.getByRole('button', { name: 'Create and publish' }));
+
+      expect(
+        await screen.findByText('Invalid request: body.title, body.placement'),
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText('Title')).toHaveAccessibleDescription(
+        'Enter a title of up to 200 characters.',
+      );
+    });
+
+    it('checks the link of an edit only when it is sent, and forgets the refusal on Cancel', async () => {
+      // A link saved before the gateway checked the scheme.
+      await renderPricingNote([{ ...PRICING_NOTE, link_url: 'example.com' }]);
+      fireEvent.click(screen.getByRole('button', { name: 'Edit Pricing note' }));
+      fireEvent.change(screen.getByLabelText('Link URL (optional)'), { target: { value: 'docs' } });
+      saveEdit('Pricing note');
+      expect(screen.getByLabelText('Link URL (optional)')).toBeInvalid();
+      expectNoWrites();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel editing Pricing note' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Edit Pricing note' }));
+      expect(screen.getByLabelText('Link URL (optional)')).toBeValid();
+      fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Prices' } });
+      saveEdit('Pricing note');
+      await waitFor(() => expect(updateSiteUpdate).toHaveBeenCalledWith('u1', { title: 'Prices' }));
     });
   });
 

@@ -7,6 +7,7 @@ that has only one caller is a smell — move it.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from serving.schemas_admin import AdminHistogramBucket
 if TYPE_CHECKING:
     import asyncpg
 
+    from serving.config.runtime_settings import RuntimeSettings
     from serving.storage.base import OperationalStore
 
 
@@ -28,6 +30,21 @@ DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
     "7d": (604_800, 21_600),
     "30d": (2_592_000, 86_400),
 }
+
+
+#: The most rows one page of a list may have.
+MAX_PAGE_ROWS = 1000
+#: The largest ``OFFSET`` PostgreSQL reads, a ``bigint``.
+_MAX_OFFSET = 2**63 - 1
+
+
+def clamp_page(limit: int, offset: int) -> tuple[int, int]:
+    """*limit* and *offset* within what one page may ask of the database.
+
+    Clamped rather than refused, so that no caller of an endpoint that took
+    any number gets a new error.
+    """
+    return min(max(limit, 0), MAX_PAGE_ROWS), min(max(offset, 0), _MAX_OFFSET)
 
 
 def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
@@ -44,6 +61,13 @@ def require_audited_pool(
     if op_store is None:
         raise HTTPException(500, "Database not configured")
     return require_db_pool(pool)
+
+
+def require_runtime_settings(rt: RuntimeSettings | None) -> RuntimeSettings:
+    """Return the singleton or raise 503 if the app hasn't initialized it yet."""
+    if rt is None:
+        raise HTTPException(status_code=503, detail="Runtime settings not initialized")
+    return rt
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -145,8 +169,7 @@ def _require_aware_utc(dt: datetime, name: str) -> datetime:
 #
 # The status alone does NOT identify that path. Both failure handlers log
 # whatever status they can pull off the upstream exception
-# (``completions_stream._extract_exception_status_code``,
-# ``routing_info._status_code_from_exception``), so an OpenAI-compatible
+# (``routing_info._status_code_from_exception``), so an OpenAI-compatible
 # provider that answers 499 — anything behind nginx, including another gateway
 # running this software — is logged as an ordinary failure at status 499.
 # Classifying every 499 as a local disconnect would take that genuine upstream
@@ -313,8 +336,44 @@ def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
     ]
 
 
+def is_canonical_model(model_id: str, route: Any) -> bool:
+    """Whether *model_id* is the model's own published name, not an alias of it."""
+    return (
+        getattr(route, "published", True)
+        and bool(route.adapters)
+        and route.adapters[0][0].config.id == model_id
+    )
+
+
 def nimbus_engine(adapter: Any) -> dict | None:
     """Return the runtime binding for an adapter owned by the Nimbus model editor."""
     metadata = getattr(adapter.config, "route_metadata", None) or {}
     engine = metadata.get("nimbus_engine")
     return engine if isinstance(engine, dict) else None
+
+
+def release_test_slot(
+    not_before: dict[str, float], admin_id: str, previous_deadline: float
+) -> None:
+    """Give back a reservation for a test that was never sent.
+
+    *not_before* is the earliest next test per administrator, on the monotonic
+    clock; each kind of test keeps its own. Restores the administrator's
+    previous deadline rather than clearing it, so a request rejected for a bad
+    URL cannot reset a window that was already running. A deadline in the past
+    is dropped, which also keeps the map from growing with every administrator
+    who ever pressed the button.
+    """
+    if previous_deadline > time.monotonic():
+        not_before[admin_id] = previous_deadline
+    else:
+        not_before.pop(admin_id, None)
+
+
+def security_action(verb: str, keys: list[str]) -> str:
+    """Name what a password confirms: "Changing SMTP_HOST", "Changing A, B and 3 more"."""
+    shown = keys[:3]
+    named = ", ".join(shown)
+    if len(keys) > len(shown):
+        named = f"{named} and {len(keys) - len(shown)} more"
+    return f"{verb} {named}"

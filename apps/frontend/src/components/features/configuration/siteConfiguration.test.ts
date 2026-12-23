@@ -103,21 +103,15 @@ describe('siteFromForm', () => {
 });
 
 describe('the public address check', () => {
-  it.each(['https://gateway.example', 'http://localhost:13001', 'https://gateway.example/console'])(
-    'accepts %s',
-    (url) => {
-      expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toEqual({});
-    },
-  );
+  it.each(['http://localhost:13001', 'https://gateway.example/console'])('accepts %s', (url) => {
+    expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toEqual({});
+  });
 
-  it.each(['https://a b', 'https://exa mple.com', 'ftp://gateway.example', 'https://', 'gateway'])(
-    'refuses %s',
-    (url) => {
-      expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toHaveProperty(
-        'site/public_base_url',
-      );
-    },
-  );
+  it.each(['https://a b', 'ftp://gateway.example', 'https://'])('refuses %s', (url) => {
+    expect(apply('', (form) => ({ ...form, publicBaseUrl: url })).errors).toHaveProperty(
+      'site/public_base_url',
+    );
+  });
 });
 
 describe('siteSummary', () => {

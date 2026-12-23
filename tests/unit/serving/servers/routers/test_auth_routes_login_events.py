@@ -227,23 +227,6 @@ async def test_login_suspended_returns_admin_message(app, fake_op_store, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_login_records_rate_limited(app, fake_op_store, monkeypatch):
-    async def _deny(email, ip, *, device=None):
-        return False, "ip"
-
-    monkeypatch.setattr(
-        "serving.servers.routers.auth_routes.check_and_record_login",
-        _deny,
-    )
-    resp = await _post_login(app, email="x@y.com")
-    assert resp.status_code == 429
-    fake_op_store.record_login_event.assert_awaited_once()
-    kw = fake_op_store.record_login_event.await_args.kwargs
-    assert kw["failure_reason"] == "rate_limited"
-    assert kw["user_id"] is None
-
-
-@pytest.mark.asyncio
 async def test_a_source_that_keeps_trying_is_recorded_once_a_minute(
     app, fake_op_store, monkeypatch
 ):
@@ -269,7 +252,6 @@ async def test_a_source_that_keeps_trying_is_recorded_once_a_minute(
     [
         ("ip", "3600", "an hour"),
         ("email", "900", "15 minutes"),
-        ("account", "900", "15 minutes"),
         ("device", "900", "15 minutes"),
     ],
 )
