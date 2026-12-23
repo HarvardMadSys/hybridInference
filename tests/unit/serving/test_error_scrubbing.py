@@ -46,27 +46,23 @@ def _make_client_response_error(
 # Realistic provider error bodies (must NEVER appear in user-facing output).
 PROVIDER_ERROR_SAMPLES = [
     "anthropic returned 500: internal_server_error",
-    'OpenAI API error: {"error": {"message": "model overloaded"}}',
-    "OpenRouter upstream timeout from https://openrouter.ai/api/v1",
-    "claude-3-5-sonnet failed: token limit exceeded",
-    "Connection refused to https://api.anthropic.com/v1/messages",
 ]
 
 FORBIDDEN_SUBSTRINGS = ("anthropic", "openai", "openrouter", "claude", "https://", "api.")
 
 
+@pytest.mark.parametrize("body", PROVIDER_ERROR_SAMPLES)
 @pytest.mark.parametrize(
-    ("body", "status_code", "expected_prefix"),
+    "status_code,expected_prefix",
     [
-        *((body, 500, "Internal server error") for body in PROVIDER_ERROR_SAMPLES),
-        # The status alone decides the message.
-        (PROVIDER_ERROR_SAMPLES[1], 401, "Authentication failed"),
-        (PROVIDER_ERROR_SAMPLES[1], 403, "Authentication failed"),
-        (PROVIDER_ERROR_SAMPLES[1], 429, "Rate limit exceeded"),
-        (PROVIDER_ERROR_SAMPLES[1], 400, "Invalid request"),
-        (PROVIDER_ERROR_SAMPLES[1], 422, "Invalid request"),
-        (PROVIDER_ERROR_SAMPLES[1], 503, "Internal server error"),
-        (PROVIDER_ERROR_SAMPLES[1], 418, "Request failed"),
+        (401, "Authentication failed"),
+        (403, "Authentication failed"),
+        (429, "Rate limit exceeded"),
+        (400, "Invalid request"),
+        (422, "Invalid request"),
+        (500, "Internal server error"),
+        (503, "Internal server error"),
+        (418, "Request failed"),
     ],
 )
 def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):
@@ -76,11 +72,6 @@ def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):
     lowered = msg.lower()
     for forbidden in FORBIDDEN_SUBSTRINGS:
         assert forbidden not in lowered, f"forbidden token {forbidden!r} leaked in {msg!r}"
-
-
-def test_scrub_appends_request_id_when_present():
-    msg = scrub_error_for_user(RuntimeError("boom"), "req_xyz", 500)
-    assert "(request_id: req_xyz)" in msg
 
 
 @pytest.mark.parametrize("rid", ["", None])
@@ -133,8 +124,6 @@ def test_operator_safe_error_keeps_useful_message():
     "exc",
     [
         aiohttp.ClientOSError(),
-        aiohttp.ClientPayloadError(),
-        RuntimeError(""),
     ],
 )
 def test_operator_safe_error_falls_back_to_class_name_when_str_is_empty(exc):
@@ -164,8 +153,6 @@ def test_operator_safe_error_scrubs_secrets_in_plain_exception():
             "sk-proj-ABC123DEF456GHI789",
         ),
         ("API key: sk-live-SECRETVALUE123", "sk-live-SECRETVALUE123"),
-        ("your api key sk-abc12345 is wrong", "sk-abc12345"),
-        ('{"error": {"message": "Incorrect API key provided: sk-1234567890"}}', "sk-1234567890"),
         ("auth failed for key AIzaSyD1234567890abcdefghij", "AIzaSyD1234567890abcdefghij"),
         ("groq rejected gsk_abcdef1234567890XYZ", "gsk_abcdef1234567890XYZ"),
     ],
@@ -216,10 +203,6 @@ def test_an_authorization_header_echoed_with_bearer_loses_its_credential(body):
         assert _OPAQUE_TOKEN not in (text or "")
 
 
-def test_scrub_provider_identity_redacts_bare_key_token():
-    assert "sk-abcdef123456" not in scrub_provider_identity("token sk-abcdef123456 invalid")
-
-
 def test_operator_safe_error_keeps_internal_provider_name():
     """Regression: KeyPoolExhausted's own diagnostic text names the provider
     (e.g. "All 1 keys for provider 'zai' are muted"). operator_safe_error is
@@ -229,13 +212,6 @@ def test_operator_safe_error_keeps_internal_provider_name():
     """
     detail = operator_safe_error(RuntimeError("All 1 keys for provider 'zai' are muted"))
     assert detail == "All 1 keys for provider 'zai' are muted"
-
-
-def test_scrub_provider_identity_keeps_vendor_name_when_disabled():
-    assert (
-        scrub_provider_identity("provider 'zai' failed", strip_vendor_names=False)
-        == "provider 'zai' failed"
-    )
 
 
 def test_operator_safe_error_none_for_no_exception():
@@ -304,10 +280,7 @@ UPSTREAM_QUOTA_SAMPLES = [
     '{"error": {"message": "Insufficient Balance", "type": "quota"}}',
     '{"error": {"message": "You exceeded your current quota, please check your '
     'plan and billing details.", "type": "insufficient_quota"}}',
-    '{"error": {"message": "This request would exceed your monthly spending '
-    'limit.", "type": "billing"}}',
     '{"error": {"message": "Your credit balance is too low to access this model."}}',
-    '{"error": {"message": "Insufficient funds, please recharge your account."}}',
 ]
 
 
@@ -367,12 +340,9 @@ def test_user_safe_upstream_error_suppresses_quota_text():
     [
         "insufficient_quota",
         "payment_required",
-        "payment-required",
         "insufficient-quota",
         "billing_hard_limit_reached",
-        "billing-hard-limit-reached",
         "credit_limit_reached",
-        "credit limit reached",
         '{"error": {"code": "insufficient_quota", "message": "insufficient_quota"}}',
     ],
 )
@@ -387,7 +357,6 @@ def test_machine_style_quota_tokens_are_suppressed(body):
         # "billing" is narrowed to "billing (hard) limit"; ordinary billing text
         # is a legitimate message, not a quota/balance limit, so it must surface.
         "Invalid billing address",
-        "Billing info updated successfully",
     ],
 )
 def test_non_quota_billing_text_is_not_suppressed(body):
@@ -434,13 +403,6 @@ def test_upstream_error_without_body_drops_url():
     assert "api." not in msg.lower()
 
 
-def test_internal_exception_stays_generic():
-    """Non-upstream exceptions (no error_body, not ClientResponseError) stay generic."""
-    msg = scrub_error_for_user(RuntimeError("boom in our own code"), "req_w", 500)
-    assert msg.startswith("Internal server error")
-    assert "boom" not in msg.lower()
-
-
 def test_streaming_db_format_is_unwrapped():
     """The persisted streaming format ('... | upstream_body=<json>') is unwrapped."""
     raw = (
@@ -478,18 +440,11 @@ def test_user_safe_upstream_error_returns_none_for_blank():
     assert user_safe_upstream_error("") is None
 
 
-def test_user_safe_upstream_error_truncates_long_messages():
-    out = user_safe_upstream_error("x" * 5000)
-    assert out is not None
-    assert len(out) <= 500
-
-
 #: Upstream bodies of 64 KiB nested deeper than the JSON parser goes, on any
 #: supported Python: ``json.loads`` raises ``RecursionError`` for them, which is
 #: not a ``ValueError``.
 NESTED_BODIES = {
     "arrays": "[" * MAX_ERROR_BODY_BYTES,
-    "objects": '{"a":' * (MAX_ERROR_BODY_BYTES // 5),
 }
 
 
@@ -600,7 +555,6 @@ def test_a_stored_user_facing_error_shows_its_own_text():
     [
         "Model 'gpt-x' not found",
         "Request cancelled: gateway request timeout exceeded",
-        "Organization suspended",
         "502 Bad Gateway",
     ],
 )

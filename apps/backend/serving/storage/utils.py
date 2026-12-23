@@ -701,6 +701,14 @@ def strip_null_bytes(value: Any, _depth: int = 0) -> Any:
     return value
 
 
+def command_tag_count(status: Any) -> int:
+    """The rows a statement affected, from its command tag (``DELETE 3``); 0 for no such tag."""
+    try:
+        return int(str(status).rsplit(" ", 1)[-1])
+    except ValueError:
+        return 0
+
+
 def coerce_json_object(value: Any) -> dict[str, Any] | None:
     """Return a JSON object from decoded JSON/JSONB values, or None for non-objects."""
     if isinstance(value, dict):
@@ -750,11 +758,20 @@ def billable_output_tokens(
     return completion_tokens + reasoning_tokens
 
 
-def calculate_cost(
-    usage: dict[str, Any] | None,
-    pricing: dict[str, str] | None,
-) -> Money | None:
-    """Compute request cost in the supplied pricing table's currency.
+def price_tokens(
+    *,
+    prompt_tokens: float,
+    completion_tokens: float,
+    reasoning_tokens: float,
+    total_tokens: float | None,
+    cache_read_tokens: float,
+    cache_write_tokens: float,
+    prompt_price: Any,
+    completion_price: Any,
+    cache_read_price: Any,
+    cache_write_price: Any,
+) -> Money:
+    """Price token counts at prices per million tokens, the one billing formula.
 
     In the ledger's arithmetic (:meth:`serving.accounting.AccountingPolicy.number`):
     binary floats on a USD ledger, exactly as before other ledgers existed, and
@@ -771,6 +788,45 @@ def calculate_cost(
     they fall back to being billed at the regular prompt rate so models
     that report cache tokens but lack cache-specific pricing aren't
     silently under-billed.
+
+    Raises:
+        ValueError, TypeError, ArithmeticError: A price cannot be read.
+    """
+    number = get_accounting_policy().number
+    prompt_price = number(prompt_price)
+    completion_price = number(completion_price)
+    cache_read_price = number(cache_read_price)
+    cache_write_price = number(cache_write_price)
+
+    billable_prompt_tokens = prompt_tokens
+    if cache_read_price > 0:
+        billable_prompt_tokens -= cache_read_tokens
+    if cache_write_price > 0:
+        billable_prompt_tokens -= cache_write_tokens
+    billable_prompt_tokens = max(billable_prompt_tokens, 0.0)
+
+    output_tokens = billable_output_tokens(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=total_tokens,
+    )
+
+    return (
+        (number(billable_prompt_tokens) * prompt_price / 1_000_000)
+        + (number(output_tokens) * completion_price / 1_000_000)
+        + (number(cache_read_tokens) * cache_read_price / 1_000_000)
+        + (number(cache_write_tokens) * cache_write_price / 1_000_000)
+    )
+
+
+def calculate_cost(
+    usage: dict[str, Any] | None,
+    pricing: dict[str, str] | None,
+) -> Money | None:
+    """Compute request cost in the supplied pricing table's currency (:func:`price_tokens`).
+
+    None when there is no usage or pricing, or a value of either cannot be read.
     """
     if not usage or not pricing:
         return None
@@ -798,32 +854,18 @@ def calculate_cost(
         cache_read_tokens = float(cache_read_raw) if cache_read_raw is not None else 0.0
         cache_write_tokens = float(cache_write_raw) if cache_write_raw is not None else 0.0
 
-        number = get_accounting_policy().number
-        prompt_price = number(pricing.get("prompt", "0"))
-        completion_price = number(pricing.get("completion", "0"))
-        # A null or empty cache price means none is set, as on the Chat path.
-        cache_read_price = number(pricing.get("input_cache_reads") or 0)
-        cache_write_price = number(pricing.get("input_cache_writes") or 0)
-
-        billable_prompt_tokens = prompt_tokens
-        if cache_read_price > 0:
-            billable_prompt_tokens -= cache_read_tokens
-        if cache_write_price > 0:
-            billable_prompt_tokens -= cache_write_tokens
-        billable_prompt_tokens = max(billable_prompt_tokens, 0.0)
-
-        output_tokens = billable_output_tokens(
+        return price_tokens(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
             total_tokens=total_tokens,
-        )
-
-        return (
-            (number(billable_prompt_tokens) * prompt_price / 1_000_000)
-            + (number(output_tokens) * completion_price / 1_000_000)
-            + (number(cache_read_tokens) * cache_read_price / 1_000_000)
-            + (number(cache_write_tokens) * cache_write_price / 1_000_000)
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            prompt_price=pricing.get("prompt", "0"),
+            completion_price=pricing.get("completion", "0"),
+            # A null or empty cache price means none is set, as on the Chat path.
+            cache_read_price=pricing.get("input_cache_reads") or 0,
+            cache_write_price=pricing.get("input_cache_writes") or 0,
         )
     except (ValueError, TypeError, ArithmeticError):
         return None

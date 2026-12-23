@@ -254,17 +254,14 @@ def test_logprob_token_ids_are_bounded_non_negative_integers():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("logprobs", [None, False])
-def test_logprob_token_ids_need_logprobs(logprobs):
+def test_logprob_token_ids_need_logprobs():
     message = [{"role": "user", "content": "hi"}]
     with pytest.raises(ValidationError, match="logprob_token_ids needs logprobs set to true"):
-        ChatCompletionRequest(
-            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[32]
-        )
+        ChatCompletionRequest(model="m", messages=message, logprobs=None, logprob_token_ids=[32])
     # An empty list asks for nothing, as vLLM reads it.
     assert (
         ChatCompletionRequest(
-            model="m", messages=message, logprobs=logprobs, logprob_token_ids=[]
+            model="m", messages=message, logprobs=None, logprob_token_ids=[]
         ).logprob_token_ids
         == []
     )

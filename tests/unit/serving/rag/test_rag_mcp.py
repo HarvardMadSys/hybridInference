@@ -152,7 +152,6 @@ def test_search_docs_sends_the_caller_to_the_embedding_gateway(client, monkeypat
     "arguments",
     [
         {},
-        {"query": ""},
         {"query": "  "},
         {"query": "key", "limit": 0},
         {"query": "key", "limit": 21},

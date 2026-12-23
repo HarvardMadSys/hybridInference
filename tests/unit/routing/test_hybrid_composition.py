@@ -854,7 +854,7 @@ async def test_routewise_scoped_wrapper_can_serve_an_explicit_cloud_range(
 
     cloud = router.backend("cloud")
     assert isinstance(cloud, RouteWiseCloudBackend)
-    assert cloud.allowed_endpoints() == frozenset({_CLOUD_ENDPOINT}), (
+    assert cloud.dispatch_scope(_MODEL_ID) == frozenset({_CLOUD_ENDPOINT}), (
         "the RouteWise cloud domain must not reach the local replicas"
     )
 

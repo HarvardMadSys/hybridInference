@@ -94,23 +94,20 @@ def test_redirect_file_is_present_and_wired() -> None:
 
 def test_every_target_is_a_page_we_build() -> None:
     pages = _pages()
+    problems = []
     for source, target, status in _rules():
-        assert status in {"301", "302", "308"}, f"{source}: unexpected status {status}"
         slug = _slug(target)
-        assert slug is None or slug in pages, (
-            f"{source} redirects to {target}, but no docs/{slug}.md|.rst "
-            "exists — the reader lands on the site index with a 200"
-        )
+        if status not in {"301", "302", "308"}:
+            problems.append(f"{source}: unexpected status {status}")
+        elif slug is not None and slug not in pages:
+            problems.append(f"{source} redirects to {target}, but no docs/{slug}.md|.rst exists")
+    assert not problems, f"a reader would land on the site index with a 200: {problems}"
 
 
 def test_no_source_shadows_a_live_page() -> None:
     pages = _pages()
-    for source, _target, _status in _rules():
-        slug = _slug(source)
-        assert slug is None or slug not in pages, (
-            f"{source} is redirected away, but docs/{slug} is a page this "
-            "repository still builds — the redirect makes it unreachable"
-        )
+    shadowed = [source for source, _, _ in _rules() if _slug(source) in pages]
+    assert not shadowed, f"these redirects make a page we still build unreachable: {shadowed}"
 
 
 def test_rename_rules_cover_the_translated_tree() -> None:

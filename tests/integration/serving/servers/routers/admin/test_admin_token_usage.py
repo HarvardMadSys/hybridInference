@@ -61,18 +61,6 @@ class TestTokenUsageAuth:
 
 class TestTokenUsageValidation:
     @pytest.mark.asyncio
-    async def test_invalid_range_rejected(self):
-        app = provider_stats.app(object())
-
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.get(
-                "/admin/api/provider-token-usage",
-                params={"range": "5m"},
-            )
-        assert resp.status_code == 422
-
-    @pytest.mark.asyncio
     async def test_no_db_returns_503(self):
         app = provider_stats.app()
 

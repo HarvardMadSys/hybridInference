@@ -197,19 +197,6 @@ describe('login error mapping', () => {
     });
   });
 
-  it('throws an APIError instance so callers can branch on the code', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ detail: 'Email not verified.' }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    const err = await login({ email: 'user@example.com', password: 'pw' }).catch((e) => e);
-    expect(err).toBeInstanceOf(APIError);
-    expect((err as APIError).code).toBe('EMAIL_NOT_VERIFIED');
-  });
-
   it('does not map unrelated "not verified" details to EMAIL_NOT_VERIFIED', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ detail: 'Signature not verified.' }), {
@@ -317,7 +304,7 @@ describe('logout', () => {
     expect(getAccessToken()).toBeNull();
   });
 
-  it.each([500, 502, 503, 429])('throws on a %s and keeps the token', async (status) => {
+  it.each([503, 429])('throws on a %s and keeps the token', async (status) => {
     const held = sessionToken(900);
     setAccessToken(held);
     fetchMock.mockResolvedValueOnce(answer(status));

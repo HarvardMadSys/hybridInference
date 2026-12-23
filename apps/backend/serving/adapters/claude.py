@@ -89,7 +89,7 @@ class ClaudeAdapter(BaseAdapter):
         # Note: API uses Vertex AI style - model is in URL, not payload
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
-            "messages": self._convert_messages(await self._inline_remote_media(messages)),
+            "messages": convert_messages(await self._inline_remote_media(messages)),
             # Claude Vertex expects message blocks; stream flag left to endpoint semantics
         }
 
@@ -97,7 +97,7 @@ class ClaudeAdapter(BaseAdapter):
         if params.get("system"):
             payload["system"] = params["system"]
         else:
-            sys_text = self._extract_system(messages)
+            sys_text = extract_system(messages)
             if sys_text:
                 payload["system"] = sys_text
 
@@ -121,7 +121,7 @@ class ClaudeAdapter(BaseAdapter):
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
-            converted_tools = self._convert_tools(params["tools"])
+            converted_tools = convert_tools(params["tools"])
             if converted_tools:
                 payload["tools"] = converted_tools
 
@@ -144,19 +144,12 @@ class ClaudeAdapter(BaseAdapter):
             "api-key": self.config.api_key,
         }
 
-        # retries=1 => exactly one attempt, NO retry: a completion POST is
-        # non-idempotent. Re-sending after the total timeout fires (i.e.
-        # after Vertex may have already generated and billed the response) or
-        # on a deterministic 4xx would double-bill and add latency; resilience
-        # comes from the router's fallback chain (same policy as openai_compat).
-        # The total is UPSTREAM_COMPLETION_TIMEOUT_S, as on the other adapters.
         async with self._upstream_slot():
-            data = await self.http.json_post_with_retry(
+            data = await self.http.json_post(
                 endpoint,
                 json=payload,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
         if "Code" in data and "Error" in data:
@@ -191,17 +184,16 @@ class ClaudeAdapter(BaseAdapter):
         # Build Claude-specific payload
         # Note: API uses Vertex AI style - model is in URL, not payload
         # Also: streaming is determined by endpoint, not "stream" parameter
-        converted_msgs = self._convert_messages(await self._inline_remote_media(messages))
         payload: dict[str, Any] = {
             "anthropic_version": self.ANTHROPIC_VERSION,
-            "messages": converted_msgs,
+            "messages": convert_messages(await self._inline_remote_media(messages)),
         }
 
         # Extract system prompt if present; otherwise derive from messages
         if params.get("system"):
             payload["system"] = params["system"]
         else:
-            sys_text = self._extract_system(messages)
+            sys_text = extract_system(messages)
             if sys_text:
                 payload["system"] = sys_text
 
@@ -224,7 +216,7 @@ class ClaudeAdapter(BaseAdapter):
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
-            converted_tools = self._convert_tools(params["tools"])
+            converted_tools = convert_tools(params["tools"])
             if converted_tools:
                 payload["tools"] = converted_tools
 
@@ -264,7 +256,6 @@ class ClaudeAdapter(BaseAdapter):
         )
 
         logger.debug(f"Starting stream to: {endpoint}")
-        logger.debug(f"Payload summary: {json.dumps(self._summarize_messages(converted_msgs))}")
 
         slot = await self._acquire_upstream_slot()
         # What the concurrency limiter is told when the slot goes back. Neutral
@@ -361,56 +352,23 @@ class ClaudeAdapter(BaseAdapter):
                         input_tokens + cache_read_input_tokens + cache_creation_input_tokens
                     )
 
-                    # Yield content chunk if present
                     if full_text:
                         total_content = full_text
-                        # Log full text length and preview for debugging
-                        logger.debug(
-                            f"Full text length: {len(full_text)}, preview: {full_text[:500]}"
-                        )
-                        logger.debug(f"Full text end: ...{full_text[-200:]}")
                         # Don't include role - router layer handles initial role chunk
                         yield self.format_stream_chunk(
                             full_text, self.config.id, completion_id=completion_id
                         )
 
-                    # Map stop_reason
-                    stop_reason = chunk_data.get("stop_reason", "end_turn")
-                    finish_reason = self._map_stop_reason(stop_reason)
+                    finish_reason = map_stop_reason(chunk_data.get("stop_reason", "end_turn"))
 
-                    # If tools present
                     if tool_calls_list:
-                        # Forward tool_calls to client per OpenAI streaming protocol
-                        # Router layer handles initial role chunk, we just send tools
-                        tool_chunk = self.format_tool_chunk(tool_calls_list, self.config.id)
-                        logger.debug(f"Yielding {len(tool_calls_list)} tool calls")
-                        yield tool_chunk
-
+                        yield self.format_tool_chunk(tool_calls_list, self.config.id)
                         # Ensure finish_reason reflects tool_calls for OpenAI
                         # clients -- but never mask a "length" truncation.
                         if finish_reason in (None, "", "stop"):
                             finish_reason = "tool_calls"
 
-                        # Send usage even for tool_calls to enable proper logging and billing
-                        yield make_final_usage_chunk(
-                            model=self.config.id,
-                            messages=messages,
-                            total_content=total_content,
-                            prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
-                            completion_tokens_override=output_tokens if output_tokens > 0 else None,
-                            finish_reason=finish_reason,
-                            provider=self.config.provider,
-                            base_url=self.config.base_url,
-                            cache_read_tokens=cache_read_input_tokens,
-                            cache_write_tokens=cache_creation_input_tokens,
-                            cache_read_reported=cache_read_reported,
-                            reasoning_tokens=thinking_tokens,
-                        )
-                        upstream_outcome = 200
-                        yield done_sentinel()
-                        return
-
-                    # Yield final usage chunk
+                    # Carries the finish reason too, tool calls included.
                     yield make_final_usage_chunk(
                         model=self.config.id,
                         messages=messages,
@@ -524,40 +482,3 @@ class ClaudeAdapter(BaseAdapter):
         }
         yield f"data: {json.dumps(final_chunk)}\n\n"
         yield done_sentinel()
-
-    def _convert_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Convert OpenAI-format messages to Claude format.
-
-        Delegates to ``claude_format.convert_messages``.
-        """
-        return convert_messages(messages)
-
-    def _convert_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Convert OpenAI tool format to Claude tool format."""
-        return convert_tools(tools)
-
-    def _map_stop_reason(self, claude_stop_reason: str) -> str:
-        """Map Claude's stop_reason to OpenAI's finish_reason."""
-        return map_stop_reason(claude_stop_reason)
-
-    def _extract_system(self, messages: list[dict[str, Any]]) -> str | None:
-        """Extract system text from input messages if present."""
-        return extract_system(messages)
-
-    def _summarize_messages(self, msgs: list[dict[str, Any]]) -> dict[str, Any]:
-        """Summarize message roles and block types for safe logging."""
-        summary: list[dict[str, Any]] = []
-        for m in msgs:
-            role = m.get("role")
-            content = m.get("content")
-            kinds: list[str] = []
-            if isinstance(content, list):
-                for b in content[:10]:  # cap for safety
-                    if isinstance(b, dict):
-                        kinds.append(str(b.get("type", "?")))
-                    else:
-                        kinds.append(type(b).__name__)
-            else:
-                kinds.append("text")
-            summary.append({"role": role, "blocks": kinds[:10]})
-        return {"count": len(msgs), "messages": summary}

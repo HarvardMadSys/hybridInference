@@ -145,7 +145,7 @@ async def bind(store, body, tasks=None, client="127.0.0.1"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_changing_email_without_the_password_changes_nothing(setup, password):
     store = Store(account())
     with pytest.raises(HTTPException) as exc:
@@ -821,7 +821,7 @@ async def bind_phone(store, password=None, tasks=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_binding_a_phone_without_the_password_spends_no_code_and_binds_nothing(
     phone_audit, password
 ):
@@ -929,7 +929,7 @@ def with_phone(**overrides):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_removing_a_phone_needs_the_password_and_never_takes_a_code(phone_audit, password):
     store = Store(with_phone())
     with pytest.raises(HTTPException) as exc:

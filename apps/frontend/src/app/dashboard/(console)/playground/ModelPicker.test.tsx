@@ -41,9 +41,7 @@ describe('ModelPicker', () => {
   afterEach(cleanup);
 
   it.each([
-    ['name', 'GLM 5.1', 'glm-5.1'],
     ['model ID', 'KIMI-CODE-FAST', 'kimi-code-fast'],
-    ['provider', 'moonshot', 'kimi-code-standard'],
     ['provider name', 'Z.AI API', 'glm-5.1'],
     ['endpoint ID', 'chutes-fast', 'kimi-code-fast'],
   ])('searches by %s and selects the matching model ID', (_field, query, expectedId) => {

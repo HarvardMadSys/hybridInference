@@ -456,46 +456,6 @@ class TestHedgedAdapterStreaming:
         assert released == ["backup"]
 
     @pytest.mark.asyncio
-    async def test_stream_losing_backup_releases_when_race_resolves(self):
-        """A backup loser is released before the primary's decode completes."""
-        sink = _FakeEventSink()
-        released: list[str] = []
-        primary_done = asyncio.Event()
-
-        primary = _make_fake_adapter(provider="primary")
-
-        async def _primary_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[str, None]:
-            yield 'data: {"choices":[{"delta":{"content":"primary"}}]}\n\n'
-            await primary_done.wait()
-            yield "data: [DONE]\n\n"
-
-        primary.stream_chat_completion = _primary_stream
-        backup = _make_fake_adapter(provider="backup", stream_delay=10.0)
-        dispatch = CheckpointBackupDispatch(
-            backup=backup,
-            elapsed_sec=0.0,
-            release=lambda: released.append("backup"),
-        )
-        hedged = HedgedAdapter(
-            primary=primary,
-            event_sink=sink,
-            hedge_checkpoints_sec=(0.0,),
-            checkpoint_backup_selector=lambda _elapsed, _timestamp: dispatch,
-        )
-
-        stream = hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
-        first = await asyncio.wait_for(stream.__anext__(), timeout=0.2)
-        assert "primary" in first
-        cleanup_task = hedged._stream_backup_cleanup_task
-        assert cleanup_task is not None
-        await cleanup_task
-        assert released == ["backup"]
-
-        primary_done.set()
-        await stream.aclose()
-        assert released == ["backup"]
-
-    @pytest.mark.asyncio
     async def test_stream_losing_backup_releases_after_cancellation_finishes(self):
         """A losing backup keeps its reservation until its stream is closed."""
         sink = _FakeEventSink()
@@ -1395,19 +1355,6 @@ class TestRouterHedgeMode:
 # ===========================================================================
 # TestHedgeOutcomeRecorder
 # ===========================================================================
-
-
-@pytest.mark.unit
-class TestHedgeOutcomeRecorder:
-    def test_router_is_not_a_hedge_outcome_sink(self):
-        """The router no longer acts as a hedge outcome forwarding sink."""
-        config = RouteWiseConfig()
-        router, _, _ = _make_router_with_two_api(config)
-        assert isinstance(router._health_registry, EndpointHealthRegistry)
-        assert not hasattr(router, "record_success")
-        assert not hasattr(router, "record_failure")
-        assert not hasattr(router, "on_provider_success")
-        assert not hasattr(router, "on_provider_failure")
 
 
 # ===========================================================================

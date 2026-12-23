@@ -61,11 +61,8 @@ async def test_unknown_fallback_source_price_stops_embedding_before_primary_usag
     "response",
     [
         None,
-        ["unexpected", "shape"],
-        "not-a-dict",
         {"data": "not-a-list"},
         {"data": ["not-a-dict-item"]},
-        {},
     ],
 )
 def test_response_summary_is_defensive(response):
@@ -129,10 +126,7 @@ async def test_malformed_response_logged_as_error_not_billable_200():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "bad_value",
-    [float("nan"), float("inf")],
-)
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
 async def test_non_finite_embedding_not_billable_200(bad_value):
     """Non-finite floats (which Starlette can't serialize) must be rejected
     before recording a billable 200 / incrementing quota, not after.

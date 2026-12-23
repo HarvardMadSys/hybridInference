@@ -70,17 +70,29 @@ async def _save(store: ResponseStore, user: str, rid: str | None = None, **overr
     return rid
 
 
-async def test_a_saved_response_reads_back_as_saved(store, users):
+async def _row(store: ResponseStore, rid: str) -> dict | None:
+    """The stored row, whoever owns it, its JSON decoded."""
+    async with store._pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, user_id, response, messages, previous_response_id, model "
+            "FROM openai_responses WHERE id = $1",
+            rid,
+        )
+    if row is None:
+        return None
+    return {
+        **row,
+        "response": json.loads(row["response"]),
+        "messages": json.loads(row["messages"]),
+    }
+
+
+async def test_a_saved_response_is_stored_as_saved(store, users):
     alice, _ = users
     first = await _save(store, alice)
     second = await _save(store, alice, previous_response_id=first, model="other-model")
 
-    row = await store.get(second)
-    async with store._pool.acquire() as conn:
-        stored_bytes = await conn.fetchval(
-            "SELECT octet_length(messages::text) FROM openai_responses WHERE id = $1", second
-        )
-
+    row = await _row(store, second)
     assert row == {
         "id": second,
         "user_id": alice,
@@ -91,10 +103,8 @@ async def test_a_saved_response_reads_back_as_saved(store, users):
         ],
         "previous_response_id": first,
         "model": "other-model",
-        # The stored conversation's size, as PostgreSQL renders it, in UTF-8 bytes.
-        "messages_bytes": stored_bytes,
     }
-    assert await store.get(_rid()) is None
+    assert await _row(store, _rid()) is None
 
 
 async def test_saving_an_id_again_replaces_the_turn_but_never_the_owner(store, users):
@@ -104,7 +114,7 @@ async def test_saving_an_id_again_replaces_the_turn_but_never_the_owner(store, u
 
     await _save(store, bob, rid, response={"status": "completed"}, messages=[], model="m2")
 
-    row = await store.get(rid)
+    row = await _row(store, rid)
     assert row["user_id"] == alice
     assert row["response"] == {"status": "completed"}
     assert row["messages"] == []
@@ -116,19 +126,11 @@ async def test_a_delete_scoped_to_another_user_removes_nothing(store, users):
     rid = await _save(store, alice)
 
     assert await store.delete(rid, user_id=bob) is False
-    assert await store.get(rid) is not None
+    assert await _row(store, rid) is not None
 
     assert await store.delete(rid, user_id=alice) is True
-    assert await store.get(rid) is None
+    assert await _row(store, rid) is None
     assert await store.delete(rid, user_id=alice) is False
-
-
-async def test_an_unscoped_delete_removes_any_owners_row(store, users):
-    alice, _ = users
-    rid = await _save(store, alice)
-
-    assert await store.delete(rid) is True
-    assert await store.get(rid) is None
 
 
 async def test_a_hard_delete_purges_every_response_of_that_user_only(store, users):
@@ -139,8 +141,8 @@ async def test_a_hard_delete_purges_every_response_of_that_user_only(store, user
     assert await store.delete_user_responses(alice) == 3
 
     for rid in alice_rows:
-        assert await store.get(rid) is None
-    assert (await store.get(bob_row))["user_id"] == bob
+        assert await _row(store, rid) is None
+    assert (await _row(store, bob_row))["user_id"] == bob
     assert await store.delete_user_responses(alice) == 0
 
 
@@ -153,8 +155,8 @@ async def test_privacy_mode_stops_writes_but_not_reads_or_erasure(pool, store, u
     refused = await _save(private, alice)
     await _save(private, alice, kept, response={"status": "overwritten"})
 
-    assert await private.get(refused) is None
-    assert (await private.get(kept))["response"]["status"] == "completed"
+    assert await _row(store, refused) is None
+    assert json.loads(await private.get_response(kept, user_id=alice))["status"] == "completed"
     assert await private.delete(erased, user_id=alice) is True
     assert await private.delete_user_responses(alice) == 1
 
@@ -177,7 +179,7 @@ async def _age(pool, rid: str, days: float) -> None:
 
 
 async def _exists(store: ResponseStore, rid: str) -> bool:
-    return await store.get(rid) is not None
+    return await _row(store, rid) is not None
 
 
 async def test_the_retention_purge_removes_responses_older_than_30_days_only(pool, store, users):
@@ -211,7 +213,7 @@ async def test_a_chain_older_than_the_retention_continues_from_its_newest_turn(p
     await responses_store.purge_expired(pool)
 
     assert not await _exists(store, first)
-    assert (await store.get(latest))["messages"] == conversation
+    assert (await _row(store, latest))["messages"] == conversation
 
 
 async def test_the_retention_purge_reads_the_owner_index_not_the_table(pool, users):

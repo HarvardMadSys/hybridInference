@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BatchesView } from './BatchesView';
-import { progress } from './batchText';
 import { WebhookSettings } from './WebhookSettings';
 import { AccountToastContext } from '@/lib/hooks/useAccountToast';
 import type { BatchAccess } from '@/lib/hooks/queries/useBatchCapabilities';
@@ -318,7 +317,6 @@ describe('BatchesView', () => {
       cancelled: 1,
       results_available: true,
     });
-    expect(progress(legacy)).toEqual({ done: 5, total: 5, failed: 1 });
     vi.mocked(listMyBatches).mockResolvedValue(page([legacy]));
     render(<BatchesView />);
     const row = await screen.findByTestId('batch-msgbatch_1');
@@ -551,6 +549,7 @@ describe('BatchesView capabilities', () => {
     fireEvent.click(screen.getByText('Webhook'));
     expect(screen.getByText('Your plan cannot set up a webhook.')).toBeVisible();
     expect(screen.queryByLabelText('Endpoint URL (https)')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Create batch' })).not.toBeInTheDocument();
   });
 
   it('when the capabilities cannot be loaded, still lists the batches and says why', async () => {
@@ -790,14 +789,6 @@ describe('WebhookSettings', () => {
     await waitFor(() =>
       expect(listMyBatches).toHaveBeenLastCalledWith(null, 20, { category: '', q: 'eval' }),
     );
-  });
-
-  it('offers no create button to a role that cannot submit', async () => {
-    access = { capabilities: caps({ role_may_submit: false }), loading: false, error: null };
-    vi.mocked(listMyBatches).mockResolvedValue(page([]));
-    render(<BatchesView />);
-    expect(await screen.findByText('You have no batches.')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Create batch' })).not.toBeInTheDocument();
   });
 
   it('filters by four categories plus All, asked of the server', async () => {

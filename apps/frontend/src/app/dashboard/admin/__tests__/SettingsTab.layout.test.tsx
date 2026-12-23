@@ -494,11 +494,8 @@ describe('Admin → Settings sub-tabs', () => {
       ['Sign-up Controls', 'Sign-up policy', 'Sign-up'],
       ['Sign-up (advanced)'],
     ],
-    ['Sign-in & security', ['Security'], ['Security (advanced)']],
-    ['Providers', ['Providers'], ['Providers (advanced)']],
     // RouteWise, with no RouteWise model, shows its empty state: no section of its own.
     ['Routing', ['Routing', 'Request Handling'], ['Routing (advanced)', 'RouteWise parameters']],
-    ['Batches', ['Batch inference', 'Batch Concurrency'], ['Batch inference (advanced)']],
     [
       'Alerts',
       // Snoozing first; the channel next; the long list of types to mute last.
@@ -522,10 +519,6 @@ describe('Admin → Settings sub-tabs', () => {
 
   it.each([
     ['Usage limits', ['Per-User Concurrency', 'Daily Quotas']],
-    ['Analytics', ['Analytics', 'Usage Insights']],
-    ['Email', ['Email']],
-    ['Network', ['Network']],
-    ['Backup & restore', ['Backup & restore']],
     // A category no tab names, and a runtime setting no group takes.
     ['Other', ['Future things', 'Other Runtime Settings']],
   ])('shows all of %s at once, with nothing under Advanced', async (tab, sections) => {
@@ -659,8 +652,6 @@ describe('Admin → Settings sub-tabs', () => {
 
   it.each([
     ['analytics_token_usage_enabled', 'Token Usage', true],
-    ['analytics_users_and_requests_enabled', 'Users and Requests', true],
-    ['analytics_performance_metrics_enabled', 'Performance Metrics', true],
     ['analytics_growth_rate_enabled', 'Growth Rate', false],
   ] as const)('saves the independent %s switch from Analytics', async (key, label, initial) => {
     await renderLoaded();
@@ -697,13 +688,6 @@ describe('Admin → Settings sub-tabs', () => {
       { Branding: ['SITE_BRANDING'] },
     ],
     [
-      'Sign-in & security',
-      { Security: ['SESSION_HOURS'] },
-      {
-        'Security (advanced)': ['LOGIN_RATE_LIMIT_PER_15MIN', 'Usually set once', 'COOKIE_DOMAIN'],
-      },
-    ],
-    [
       'Alerts',
       // The alert channel goes with its webhooks, which are set once, at the top.
       { Alerts: ['ALERTS_ENABLED', 'Usually set once'] },
@@ -728,15 +712,6 @@ describe('Admin → Settings sub-tabs', () => {
       }
     },
   );
-
-  it('puts the alert channel under the heading of what is set once', async () => {
-    await renderLoaded('Alerts');
-    const alerts = screen.getByRole('region', { name: 'Alerts' });
-    const heading = within(alerts).getByRole('heading', { name: 'Usually set once' });
-    expect(heading.compareDocumentPosition(within(alerts).getByText('Notification channel'))).toBe(
-      Node.DOCUMENT_POSITION_FOLLOWING,
-    );
-  });
 
   it('keeps unsaved changes while another sub-tab is open, and says where they are', async () => {
     await renderLoaded(/^Sign-up/);

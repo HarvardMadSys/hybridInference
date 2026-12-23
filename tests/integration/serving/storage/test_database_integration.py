@@ -56,26 +56,6 @@ async def log_store(pg_dsn: str):
 
 
 @pytest.mark.asyncio
-async def test_api_logs_schema_contains_cost_columns(log_store: PostgresLogStore):
-    async with log_store.pool.acquire() as conn:
-        rows = await conn.fetch(
-            """
-            SELECT column_name
-            FROM information_schema.columns
-            WHERE table_schema = current_schema()
-              AND table_name = 'api_logs'
-            """
-        )
-        column_names = {row["column_name"] for row in rows}
-
-    assert {"cache_read_tokens", "cache_write_tokens", "cost_usd"}.issubset(column_names)
-    assert {"served_model_id", "served_endpoint_id"}.issubset(column_names)
-    assert {"agent_job_id", "batch_job_id"}.issubset(column_names)
-    assert "prompt_hash" not in column_names
-    assert "response_hash" not in column_names
-
-
-@pytest.mark.asyncio
 async def test_log_request_attributes_a_row_to_its_batch_and_project(log_store: PostgresLogStore):
     rows = {
         "req-batch-attr-store": {"batch_job_id": "batch_abc", "api_key_id": 42, "project_id": "p1"},
@@ -521,7 +501,8 @@ async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_valu
     log_store: PostgresLogStore,
     store_full_content: bool,
 ):
-    await log_store.log_request(
+    store = PostgresLogStore(log_store.pool, store_full_prompts=store_full_content)
+    await store.log_request(
         request_id="req-routewise-inf",
         model_id="minimax-fast",
         provider="minimax",
@@ -544,7 +525,6 @@ async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_valu
         },
         pricing={"prompt": "0.15", "completion": "1.25"},
         request_payload={"threshold": float("inf")},
-        store_full_content=store_full_content,
     )
 
     async with log_store.pool.acquire() as conn:

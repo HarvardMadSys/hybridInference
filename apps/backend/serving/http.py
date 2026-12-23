@@ -10,12 +10,11 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json as jsonlib
-import logging
 import re
 import sys
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
 
@@ -38,8 +37,6 @@ logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-logger = logging.getLogger(__name__)
 
 # SGLang answers a request whose image, audio or video it cannot decode with a
 # 500 -- "An exception occurred while loading IMAGE data at index 0: ... cannot
@@ -634,7 +631,11 @@ class AsyncHTTPClient:
         timeout: aiohttp.ClientTimeout | None = None,
         max_body_bytes: int | None = None,
     ) -> dict[str, Any]:
-        """Send a POST request with JSON payload.
+        """Send a POST request with JSON payload, exactly once.
+
+        Never retried: a completion POST is not idempotent, so sending it again
+        after a timeout can bill the generation twice, and after a 429 it only
+        hammers the provider. Resilience comes from the router's fallback chain.
 
         On a non-2xx response, the upstream body is read and attached to the
         raised ``ClientResponseError`` as ``error_body`` so the actual provider
@@ -660,14 +661,10 @@ class AsyncHTTPClient:
             timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
         ) as resp:
             if resp.status >= 400:
-                from contextlib import suppress
-
                 error_body = ""
                 with suppress(Exception):
                     error_body = await read_error_text(resp)
                 raise upstream_status_error(resp, error_body)
-            from typing import cast
-
             body = await read_body(resp, max_body_bytes)
             return cast("dict[str, Any]", await _json_from_body(resp, body))
 
@@ -687,61 +684,12 @@ class AsyncHTTPClient:
             timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
         ) as resp:
             if resp.status >= 400:
-                from contextlib import suppress
-
                 error_body = ""
                 with suppress(Exception):
                     error_body = await read_error_text(resp)
                 raise upstream_status_error(resp, error_body)
-            from typing import cast
-
             body = await read_body(resp, max_body_bytes)
             return cast("dict[str, Any]", await _json_from_body(resp, body))
-
-    async def json_post_with_retry(
-        self,
-        url: str,
-        *,
-        json: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-        timeout: aiohttp.ClientTimeout | None = None,
-        retries: int = 3,
-        backoff_base: float = 0.5,
-        backoff_factor: float = 2.0,
-        max_body_bytes: int | None = None,
-    ) -> dict[str, Any]:
-        """POST JSON with simple exponential backoff retries.
-
-        Retries on aiohttp client errors and timeouts. Backoff delays are
-        computed as backoff_base * (backoff_factor ** attempt).
-        ``max_body_bytes`` is passed to :meth:`json_post`.
-        """
-        last_err: BaseException | None = None
-        limit = {} if max_body_bytes is None else {"max_body_bytes": max_body_bytes}
-        for attempt in range(retries):
-            try:
-                return await self.json_post(
-                    url, json=json, headers=headers, timeout=timeout, **limit
-                )
-            except (TimeoutError, aiohttp.ClientError) as err:
-                last_err = err
-                if attempt == retries - 1:
-                    raise
-                delay = backoff_base * (backoff_factor**attempt)
-                ctx = req_ctx.get()
-                logger.info(
-                    "http_retry",
-                    extra={
-                        "event": "http_retry",
-                        "provider": str(ctx.get("provider", "unknown")),
-                        "reason": err.__class__.__name__,
-                        "attempt": attempt + 1,
-                    },
-                )
-                await asyncio.sleep(delay)
-        # Should never reach here, but keep mypy happy.
-        assert last_err is not None
-        raise last_err
 
     async def stream_post(
         self,
@@ -847,7 +795,7 @@ class AsyncHTTPClient:
             await cm.__aexit__(exc_type, exc_val, exc_tb)
 
     async def _iterate_response_body(self, resp: Any, mode: str, url: str) -> AsyncIterator[str]:
-        """Yield SSE / NDJSON / raw lines from an already-connected response.
+        """Yield SSE / NDJSON lines from an already-connected response.
 
         No retry: any failure here means the upstream has begun responding,
         so resending the request would risk duplicate generation side effects
@@ -856,8 +804,6 @@ class AsyncHTTPClient:
         # Check status and read error body if present before raising
         if resp.status >= 400:
             error_body = ""
-            from contextlib import suppress
-
             with suppress(Exception):
                 error_body = await read_error_text(resp)
 
@@ -963,7 +909,7 @@ class AsyncHTTPClient:
                     yield output
 
             logger.info(f"Stream complete: chunks={chunk_count}, messages={message_count}")
-        elif detected_mode == "ndjson":
+        else:
             # Incremental UTF-8 decode + line buffering
             # ``errors="replace"`` for the same reason as the SSE parser: the
             # strict decoder raises for a whole 4 KiB read, and the handler that
@@ -986,10 +932,6 @@ class AsyncHTTPClient:
             tail = lines.flush().strip()
             if tail:
                 yield tail
-        else:
-            # Fallback to raw decoding (legacy behavior)
-            async for raw in resp.content:
-                yield raw.decode("utf-8").strip()
 
     async def request(
         self,

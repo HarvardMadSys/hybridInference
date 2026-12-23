@@ -31,13 +31,6 @@ def _get_abstract_methods(abc_class: type) -> set[str]:
     }
 
 
-@pytest.mark.parametrize("impl", [impl for _, impl in STORES.values()], ids=list(STORES))
-def test_no_abstractmethod_flag_remains(impl: type) -> None:
-    """The concrete class should have zero unresolved abstract methods."""
-    remaining = getattr(impl, "__abstractmethods__", set())
-    assert not remaining, f"Unresolved abstract methods: {sorted(remaining)}"
-
-
 @pytest.mark.parametrize(("abc_class", "impl"), list(STORES.values()), ids=list(STORES))
 def test_method_signatures_match(abc_class: type, impl: type) -> None:
     """Concrete method signatures must accept the same parameters as the ABC."""

@@ -433,18 +433,12 @@ class GeminiAdapter(BaseAdapter):
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
         url = f"{self.config.base_url}/models/{model_name}:generateContent"
 
-        # retries=1 => exactly one attempt, NO retry: a completion POST is
-        # non-idempotent (re-sending double-bills generations and hammers
-        # rate-limited providers). Resilience comes from the router's fallback
-        # chain (same policy as openai_compat). The explicit timeout replaces
-        # the previous unbounded wait.
         async with self._upstream_slot():
-            data = await self.http.json_post_with_retry(
+            data = await self.http.json_post(
                 url,
                 json=request_body,
                 headers=self._auth_headers(),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
         if data.get("candidates"):

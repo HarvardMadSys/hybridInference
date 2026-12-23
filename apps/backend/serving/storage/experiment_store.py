@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any
 from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS, elide_middle
 from serving.storage.erasure_fence import api_logs_fence_keys, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
-from serving.storage.utils import clamp_int32, strip_null_bytes
+from serving.storage.utils import clamp_int32, command_tag_count, strip_null_bytes
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -1340,7 +1340,7 @@ async def purge_user(conn: Any, user_id: str) -> int:
     write still in flight either committed before and is deleted here, or
     finds the tombstone and writes nothing.
     """
-    return _rowcount(await conn.execute(_PURGE_USER_SQL, user_id))
+    return command_tag_count(await conn.execute(_PURGE_USER_SQL, user_id))
 
 
 async def result_experiment_ids(pool: Any) -> set[str]:
@@ -1362,7 +1362,9 @@ async def purge_expired(
     purged = 0
     while True:
         async with pool.acquire() as conn:
-            deleted = _rowcount(await conn.execute(_PURGE_EXPIRED_SQL, retention_days, batch))
+            deleted = command_tag_count(
+                await conn.execute(_PURGE_EXPIRED_SQL, retention_days, batch)
+            )
         purged += deleted
         if deleted < batch:
             return purged
@@ -1385,7 +1387,7 @@ async def purge_experiment(
     purged = 0
     while True:
         async with pool.acquire() as conn:
-            deleted = _rowcount(
+            deleted = command_tag_count(
                 await conn.execute(_PURGE_EXPERIMENT_SQL, experiment_id, created_before, batch)
             )
         purged += deleted
@@ -1460,10 +1462,3 @@ def register_retention_job(
         max_instances=1,
     )
     logger.info("experiment_retention: registered on scheduler (cron minute=%d)", _PURGE_MINUTE)
-
-
-def _rowcount(status: Any) -> int:
-    try:
-        return int(str(status).rsplit(" ", 1)[-1])
-    except ValueError:
-        return 0

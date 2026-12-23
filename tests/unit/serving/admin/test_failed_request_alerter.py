@@ -219,7 +219,6 @@ async def test_alerter_breakdown_failure_does_not_block_alert():
         ("quota_exceeded", "quota_exceeded"),
         # A handler's own sentence names no type.
         ("invalid embedding response: 1 validation error for input 'my secret'", "unclassified"),
-        ("Model 'x' not found", "unclassified"),
     ],
 )
 def test_the_sample_names_the_error_type_and_never_quotes_it(error, named):

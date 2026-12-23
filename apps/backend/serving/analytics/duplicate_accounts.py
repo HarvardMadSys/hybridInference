@@ -44,7 +44,7 @@ use is treated as shared.
 The pure part (:class:`DuplicateAccountScan`) needs no database and is unit
 tested. :func:`gather_duplicate_scan` reads the tables over an asyncpg
 connection and runs it, giving a :class:`ScannedWindow` that reports at any
-``min_score`` and ``limit``; :func:`scan_duplicate_accounts` does both at once.
+``min_score`` and ``limit``.
 """
 
 from __future__ import annotations
@@ -887,20 +887,6 @@ async def gather_duplicate_scan(
     # Hundreds of thousands of rows can take seconds, and need the database no more.
     await asyncio.to_thread(activity)
     return ScannedWindow(days=days, since=since, scan=scan)
-
-
-async def scan_duplicate_accounts(
-    conn: asyncpg.Connection,
-    *,
-    days: int = DEFAULT_DAYS,
-    min_score: int = MERGE_THRESHOLD,
-    limit: int = DEFAULT_LIMIT,
-    now: datetime | None = None,
-    budget_sec: float = SCAN_BUDGET_SEC,
-) -> dict[str, Any]:
-    """:func:`gather_duplicate_scan`, reported at *min_score* and *limit*."""
-    window = await gather_duplicate_scan(conn, days=days, now=now, budget_sec=budget_sec)
-    return window.report(min_score=min_score, limit=limit)
 
 
 def _budgeted(conn: asyncpg.Connection, budget_sec: float) -> Callable[..., Any]:

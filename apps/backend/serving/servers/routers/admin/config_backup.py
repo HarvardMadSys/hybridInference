@@ -1472,7 +1472,6 @@ async def _apply_operational_and_batch_stores(
         # in step 3 so deleting and recreating a pinned SGLang key does not fail
         # the pinned-key deletion guard mid-restore.
         deferred_nimbus_routes = target_settings.pop(nimbus_routes.SETTING_KEY, None)
-        kept_nimbus_routes = previous.get(nimbus_routes.SETTING_KEY)
         for row in current_settings:
             existing_key = str(row["key"])
             if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
@@ -1531,24 +1530,14 @@ async def _apply_operational_and_batch_stores(
 
         if deferred_nimbus_routes is not None:
             nimbus_val, nimbus_vtype = deferred_nimbus_routes
-            if nimbus_val is not None:
-                await _call_store(
-                    op_store,
-                    "set_setting",
-                    nimbus_routes.SETTING_KEY,
-                    nimbus_val,
-                    nimbus_vtype,
-                    admin_id,
-                )
-            elif kept_nimbus_routes is not None:
-                await _call_store(
-                    op_store,
-                    "set_setting",
-                    nimbus_routes.SETTING_KEY,
-                    kept_nimbus_routes,
-                    "json",
-                    admin_id,
-                )
+            await _call_store(
+                op_store,
+                "set_setting",
+                nimbus_routes.SETTING_KEY,
+                nimbus_val,
+                nimbus_vtype,
+                admin_id,
+            )
 
         # 3b. The providers the backup records as serving without a key, now
         # that the keys are what it leaves; the store marks one only while it

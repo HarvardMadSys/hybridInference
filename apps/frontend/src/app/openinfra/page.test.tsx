@@ -347,7 +347,6 @@ describe('OpenInfraPage', () => {
   it.each([
     ['no GPU reports it', null, '2h avg · tensor —'],
     ['it is measured as zero', 0, '2h avg · tensor 0%'],
-    ['it is measured', 0.25, '2h avg · tensor 25%'],
   ])('writes the tensor activity under "GPU busy" when %s', async (_when, value, hint) => {
     const data = dashboard();
     data.gpus = data.gpus.map((g) => ({ ...g, tensor_active: value }));

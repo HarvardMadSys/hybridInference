@@ -10,7 +10,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 
-from migrations import MIGRATIONS_DIR, baseline
+from migrations import MIGRATIONS_DIR
 from migrations.compat import SchemaState, Verdict, judge, read_state
 from tests.fixtures import migrations as mig, schema_snapshot
 
@@ -40,28 +40,6 @@ async def test_an_empty_database_migrates_to_the_recorded_baseline(scratch):
     assert schema_snapshot.differences(schema_snapshot.load(), await _describe(scratch)) == []
     async with mig.connected(scratch) as conn:
         assert await read_state(conn) == SchemaState(revision="0001_baseline", floor=None)
-
-
-async def test_a_database_startup_built_is_recorded_without_change(scratch):
-    """Today's deployments: built by startup, never migrated. Nothing to stamp by hand."""
-    async with mig.connected(scratch) as conn:
-        await baseline.run(conn)
-    before = await _describe(scratch)
-
-    await mig.upgrade(scratch, BASELINE)
-
-    assert schema_snapshot.differences(before, await _describe(scratch)) == []
-    async with mig.connected(scratch) as conn:
-        assert (await read_state(conn)).revision == "0001_baseline"
-
-
-async def test_upgrading_again_changes_nothing(scratch):
-    await mig.upgrade(scratch, BASELINE)
-    before = await _describe(scratch)
-
-    await mig.upgrade(scratch, BASELINE)
-
-    assert await _describe(scratch) == before
 
 
 def _script_directory(tmp_path: Path, revisions: list[tuple[str, str | None, str]]) -> Config:

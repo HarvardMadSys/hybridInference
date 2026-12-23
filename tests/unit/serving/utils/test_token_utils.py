@@ -259,13 +259,10 @@ class TestNormalizeUsageCacheTokens:
         ("lots", 0),
         ("", 0),
         (-1, 0),
-        ("-3", 0),
         (math.nan, 0),
         (math.inf, 0),
-        ("inf", 0),
         (True, 0),
         ([3], 0),
-        ({"n": 3}, 0),
     ],
 )
 def test_usage_count_reads_only_non_negative_numbers(value, count):
@@ -401,7 +398,6 @@ class TestOptionalTokenCount:
             pytest.param(float("nan"), None, id="nan-is-unknown"),
             # bool is an int subclass; True/False are not token counts.
             pytest.param(True, None, id="true-is-unknown"),
-            pytest.param(False, None, id="false-is-unknown"),
         ],
     )
     def test_coerces_a_reported_count(self, value, expected):

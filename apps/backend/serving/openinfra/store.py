@@ -1348,7 +1348,7 @@ async def convert_six_second_buckets(conn: Any) -> int:
     """Give samples with a 6-second bucket their second's; how many there were.
 
     Revision ``0027_openinfra_archives`` converted those stored before it. The
-    release before writes more if it runs again after it, as in a rollback;
+    release before writes more while it still serves during an upgrade;
     left as they are they would read as decades old. They all sit below every
     per-second bucket, so each key costs one index probe while there are none.
     A sample whose second already has one of its own gives way to it.

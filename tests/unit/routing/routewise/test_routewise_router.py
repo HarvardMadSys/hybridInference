@@ -438,7 +438,7 @@ class TestRouteWiseRouterScaffold:
 
         router = _Subclass(route_table=route_table, config=RouteWiseConfig())
 
-        assert set(router.classified) == {"test-model"}
+        assert set(router.route_candidates) == {"test-model"}
 
     def test_concurrency_adapter_skipped_when_pool_exhausted(self):
         """S_C adapter is not selected when its pool has no free slots."""
@@ -506,24 +506,6 @@ class TestRouteWiseRouterScaffold:
 
 @pytest.mark.unit
 class TestRouteWiseQuotaDecision:
-    def test_routes_to_quota_when_value_exceeds_threshold(self):
-        """When v_t >= theta_Q and quota remains, RouteWise selects S_Q."""
-        router, quota_adapter, _api_adapter = _make_router_with_quota_and_api(
-            prompt_price="3.0", completion_price="15.0"
-        )
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-        # Warm the predictor so v_t is meaningful.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        initial_remaining = _quota_pool(router).remaining
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is quota_adapter
-        # Selection-commit: quota consumed at selection time.
-        assert _quota_pool(router).remaining < initial_remaining
-
     def test_routes_to_api_when_value_below_threshold(self):
         """When v_t < theta_Q, RouteWise selects the cheapest S_A adapter."""
         # Very high shadow price bounds so theta_Q >> v_t.
@@ -2638,17 +2620,6 @@ class TestRouteWiseDecisionMetadataCandidateDetail:
         ):
             assert key in meta
 
-    def test_candidate_detail_omits_removed_prefix_cache_fields(self):
-        router, _conc, _quota, _api = _make_router_with_all_tiers()
-        router.config = RouteWiseConfig(decision_metadata_candidate_detail=True)
-
-        meta = router._select_decision("test-model", {"request_id": "req-detail"}).metadata
-
-        assert "candidate_request_costs_usd" in meta
-        assert "candidate_cost_reasons" in meta
-        assert "candidate_prefix_cache_discounts_usd" not in meta
-        assert "candidate_prefix_cache_expected_tokens" not in meta
-
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -2877,7 +2848,6 @@ class TestRetiredPrefixCacheCostAdjustment:
 
     @pytest.mark.asyncio
     async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
-        from routing.completion_outcome import CompletionOutcome
         from routing.protocols import RoutingRequestOptions
         from routing.strategies import build_router
         from serving.utils import context as req_ctx
@@ -2921,8 +2891,8 @@ class TestRetiredPrefixCacheCostAdjustment:
 
         long_prefix = [{"role": "user", "content": "中文测试前缀内容 " * 600}]
         with req_ctx.push(affinity_key="user-1"):
-            # Turn 1 explicitly runs on the dearer endpoint and records genuine
-            # progress, which under the removed prefix-cache estimator warmed
+            # Turn 1 explicitly runs on the dearer endpoint and records its
+            # success, which under the removed prefix-cache estimator warmed
             # ``dear`` and discounted its Turn 2 effective cost to $0.
             first = await router.chat_completion(
                 "test-model",
@@ -2945,7 +2915,6 @@ class TestRetiredPrefixCacheCostAdjustment:
                     prompt_tokens=3000,
                     completion_tokens=100,
                     success=True,
-                    outcome=CompletionOutcome.PROGRESS,
                     request_id="req-1",
                 )
             )

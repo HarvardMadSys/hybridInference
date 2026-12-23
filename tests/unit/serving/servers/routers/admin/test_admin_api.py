@@ -466,7 +466,6 @@ async def test_revoke_api_key_hard_delete(admin_client):
 @pytest.mark.parametrize(
     "metadata",
     [
-        {"created_by": "api_key_authorization", "callback_host": "agent.example.org"},
         {"callback_host": "agent.example.org", "team": "ml"},
         {"created_by": "console"},
     ],

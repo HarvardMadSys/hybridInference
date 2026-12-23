@@ -147,7 +147,7 @@ Review these on a new deployment:
 
 | Setting | Effect |
 |---|---|
-| `BASE_URL` | Public origin used in signup and password-reset links. Set it behind a TLS proxy: the server ignores `X-Forwarded-*`, so a blank value builds `http://…` links |
+| `BASE_URL` | Public origin of this API: trusted for sign-in requests, the default issuer of identity tokens, and what alerts infer their environment from. Emails link to `FRONTEND_URL` |
 | `FRONTEND_URL` | Console URL in emails |
 | `USER_AUTH_ENABLED` | `1` (default) requires an API key for inference; `0` allows anonymous inference but keeps account and admin sign-in. Switchable in **Admin → Settings → Sign-in & security** |
 | `DB_STORE_FULL_CONTENT` | `false` (default) stores no prompts or responses; see [Request logging and privacy](database.md#request-logging-and-privacy) |

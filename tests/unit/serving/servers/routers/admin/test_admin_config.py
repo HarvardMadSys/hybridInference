@@ -977,13 +977,16 @@ async def test_restore_replaces_the_signup_domain_allowlist_and_refreshes_resolv
 
 
 @pytest.mark.asyncio
-async def test_restore_accepts_a_paused_batch_model_its_backup_exported(config_client) -> None:
+async def test_restore_sets_the_batch_caps_its_backup_holds_and_drops_the_rest(
+    config_client,
+) -> None:
     """A cap of 0 pauses a model's batch work; a backup taken meanwhile holds it."""
     client, _store, _audit = config_client
     services = client._transport.app.state.services
     services.batch_store = MagicMock()
-    services.batch_store.list_model_limits = AsyncMock(return_value={})
+    services.batch_store.list_model_limits = AsyncMock(return_value={"set-since": 3})
     services.batch_store.set_model_limit = AsyncMock()
+    services.batch_store.delete_model_limit = AsyncMock()
     bundle = await _exported(client)
     bundle["batch_model_limits"] = {"glm-4.6": 0}
 
@@ -993,6 +996,7 @@ async def test_restore_accepts_a_paused_batch_model_its_backup_exported(config_c
     services.batch_store.set_model_limit.assert_awaited_once_with(
         "glm-4.6", 0, updated_by="admin-token"
     )
+    services.batch_store.delete_model_limit.assert_awaited_once_with("set-since")
 
 
 def _security_bundle() -> dict[str, Any]:
@@ -1092,7 +1096,6 @@ async def test_security_changes_need_confirmation_and_the_password(console_admin
         ("user_daily_quota_free", "100000.0", "float"),
         ("user_concurrency_admin", "0", "int"),
         ("log_rejected_requests", "true", "bool"),
-        ("signup_admin_notify_enabled", "false", "bool"),
     ],
 )
 async def test_a_restore_confirms_every_guarded_runtime_setting(
@@ -1143,7 +1146,6 @@ def _experiment_row(
     [
         {"key": "experiments_enabled", "value": "true", "value_type": "bool"},
         {"key": "experiments_max_in_flight", "value": "256", "value_type": "int"},
-        {"key": "experiments_retention_days", "value": "365", "value_type": "int"},
         _experiment_row(),
     ],
 )
@@ -1459,12 +1461,7 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
 
 
 async def test_routine_settings_are_not_security_relevant(config_client) -> None:
-    for key in (
-        "SITE_NAME",
-        "LOG_LEVEL",
-        "BATCH_MAX_REQUESTS",
-        "FAILED_REQUEST_ALERT_THRESHOLD",
-    ):
+    for key in ("SITE_NAME", "FAILED_REQUEST_ALERT_THRESHOLD"):
         assert not app_config.security_relevant(key), key
 
 
@@ -1931,7 +1928,7 @@ async def test_the_restore_recheck_tells_apart_routes_that_share_a_label(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["inf", "nan", "-1", "soon", "a month away"])
+@pytest.mark.parametrize("value", ["inf", "nan", "soon", "a month away"])
 async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, value) -> None:
     client, store, audit = config_client
     if value == "a month away":

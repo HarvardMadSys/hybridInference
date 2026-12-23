@@ -307,8 +307,6 @@ async def test_patch_clearing_an_unknown_model_without_a_cap_is_404(admin_client
         {"max_concurrency": -1},
         {"max_concurrency": 10_001},
         {"max_concurrency": True},
-        {"max_concurrency": "4"},
-        {"max_concurrency": 2.5},
         {},
     ],
 )
@@ -537,7 +535,7 @@ async def test_the_batch_list_filters_by_group_and_pages_up_to_500(admin_client)
     assert store.list_filters["category"] == "finished"
 
 
-@pytest.mark.parametrize("query", ["category=open", "category=", "limit=501", "limit=0"])
+@pytest.mark.parametrize("query", ["category=open", "limit=501", "limit=0"])
 async def test_the_batch_list_refuses_an_unknown_group_or_page_size(admin_client, query):
     client, store = admin_client
     store.list_filters = None

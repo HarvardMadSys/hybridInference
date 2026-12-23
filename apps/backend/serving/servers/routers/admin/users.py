@@ -94,7 +94,6 @@ from serving.servers.deps import (
     get_admin_audit_actor,
     get_admin_user_id,
     get_batch_store,
-    get_batch_store_for_purge,
     get_log_store,
     get_operational_store,
     get_response_store,
@@ -307,7 +306,6 @@ def _organization_of(row: Any) -> AccountOrganization | None:
 
 @router.get("/users", response_model=ListUsersResponse)
 async def list_users(
-    request: Request,
     status: str | None = None,
     search: str | None = None,
     sort_by: Literal[
@@ -2166,7 +2164,7 @@ async def hard_delete_user(
     op_store=Depends(get_operational_store),
     log_store=Depends(get_log_store),
     response_store=Depends(get_response_store),
-    batch_store=Depends(get_batch_store_for_purge),
+    batch_store=Depends(get_batch_store),
 ) -> HardDeleteUserResponse:
     """Permanently delete a user and all linked rows.
 
@@ -2279,8 +2277,7 @@ async def hard_delete_user(
         if response_store is not None:
             await response_store.delete_user_responses(user_id)
 
-        # Purge the user's batches, with the requests and results they hold
-        # (also while the batch schema migration is still pending at boot).
+        # Purge the user's batches, with the requests and results they hold.
         if batch_store is not None:
             await batch_store.delete_user_batches(user_id)
 
