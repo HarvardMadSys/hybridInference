@@ -664,7 +664,12 @@ async def test_ingest_refuses_a_missing_or_wrong_token(monkeypatch, headers):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "headers", [{"Authorization": f"Bearer {TOKEN}"}, {"x-ingest-token": TOKEN}]
+    "headers",
+    [
+        {"Authorization": f"Bearer {TOKEN}"},
+        {"Authorization": f"bearer {TOKEN}"},
+        {"x-ingest-token": TOKEN},
+    ],
 )
 async def test_ingest_stores_a_snapshot(monkeypatch, headers):
     _settings(monkeypatch, OPENINFRA_INGEST_TOKEN=f"  {TOKEN}  ")

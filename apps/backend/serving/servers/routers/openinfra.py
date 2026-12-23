@@ -70,6 +70,7 @@ from serving.servers.deps import get_db_pool
 from serving.servers.request_body import read_bounded_body
 from serving.servers.routers.internal_auth import error, refuse_blocked_source
 from serving.utils import shared_secrets
+from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
 from serving.utils.single_flight import SingleFlightCache
 
@@ -487,10 +488,8 @@ async def require_ingest_token(
             "This deployment does not collect OpenInfra metrics.",
         )
     await refuse_blocked_source(request)
-    if authorization and authorization.startswith("Bearer "):
-        presented = authorization[7:]
-    else:
-        presented = x_ingest_token or ""
+    token = bearer_token(authorization)
+    presented = token if token is not None else x_ingest_token or ""
     # As bytes: compare_digest refuses two str with non-ASCII characters.
     if not presented or not hmac.compare_digest(presented.encode(), expected.encode()):
         await shared_secrets.record_wrong_secret(request, config.INGEST_TOKEN)
