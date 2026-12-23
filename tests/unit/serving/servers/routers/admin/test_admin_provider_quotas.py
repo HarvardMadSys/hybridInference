@@ -423,6 +423,29 @@ class TestProviderQuotasRoute:
         assert resp.status_code == 401
 
     @pytest.mark.asyncio
+    async def test_route_preserves_source_and_display_fields(self, admin_app):
+        admin_app.dependency_overrides[verify_admin_access] = lambda: "admin@test"
+        admin_app.state.services.operational_store.list_settings = AsyncMock(return_value=[])
+        usage = ProviderQuotaUsage(
+            label="Plan",
+            unit="requests",
+            used=2,
+            limit=100,
+            display_label="Plan (5h)",
+            display_unit="%",
+        )
+        _register_fake("alpha", "Alpha", [_result("alpha", "Alpha", usages=[usage])])
+
+        transport = ASGITransport(app=admin_app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/admin/provider-quotas")
+
+        assert resp.status_code == 200
+        row = resp.json()["providers"][0]["usages"][0]
+        assert (row["label"], row["unit"]) == ("Plan", "requests")
+        assert (row["display_label"], row["display_unit"]) == ("Plan (5h)", "%")
+
+    @pytest.mark.asyncio
     async def test_route_names_cards_as_the_registry_names_their_provider(self, admin_app):
         """A name given to a provider in the registry replaces its fetcher's,
         and a provider with several keys keeps each card's number."""
