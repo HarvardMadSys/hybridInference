@@ -160,10 +160,6 @@ class CostEnvelopeEstimator:
             self._prune_locked(pool, ts)
             return len(self._samples.get(pool, ()))
 
-    def _prune(self, pool: str, now: float) -> None:
-        with self._lock:
-            self._prune_locked(pool, now)
-
     def _prune_locked(self, pool: str, now: float) -> None:
         samples = self._samples.get(pool)
         if not samples:

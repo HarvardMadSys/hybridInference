@@ -77,7 +77,7 @@ _FALLBACK_LIMITS: dict[str, int] = _build_fallback_limits()
 
 
 def static_limits_provider(limits: dict[str, int]) -> LimitsProvider:
-    """Wrap a plain dict in a ``LimitsProvider`` (test helper)."""
+    """Wrap a plain dict in a ``LimitsProvider``."""
     snapshot = dict(limits)
 
     async def _provider() -> dict[str, int]:

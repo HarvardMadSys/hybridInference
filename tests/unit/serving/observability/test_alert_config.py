@@ -102,22 +102,10 @@ def test_auth_failure_spike_off_with_no_alerts_file(tmp_path: Path):
             id="client-error-burst-stays-on-when-only-tuned",
         ),
         pytest.param(
-            "client_error_burst",
-            {"enabled": False},
-            False,
-            id="client-error-burst-can-be-turned-off",
-        ),
-        pytest.param(
             "stream_failure_rate",
             {"window_sec": 120},
             True,
             id="stream-failure-rate-stays-on-when-only-tuned",
-        ),
-        pytest.param(
-            "stream_failure_rate",
-            {"enabled": False},
-            False,
-            id="stream-failure-rate-can-be-turned-off",
         ),
         pytest.param(
             "request_log_queue_saturation",

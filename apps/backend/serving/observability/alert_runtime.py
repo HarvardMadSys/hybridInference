@@ -14,7 +14,7 @@ active, a saved change is validated as a whole, prepared and published by
 :mod:`serving.config.live` without a restart. Preparing builds the channel
 object and nothing else: no test message is sent, and no connection is opened.
 
-``ALERTS_ENABLED``, ``alerts.yaml`` and the alert engine are not part of the
+``ALERTS_ENABLED``, ``ALERT_RULES`` and the alert engine are not part of the
 group: they keep their restart-required behavior.
 """
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -14,6 +14,8 @@ from serving.utils.email import deliver_email
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     import asyncpg
 
 logger = get_logger(__name__)
@@ -26,6 +28,9 @@ _paused = False
 
 BATCH_SIZE = 50
 BATCH_DELAY_SECONDS = 1.0
+#: Waits before each new try of a sending broadcast's database work. Its mail
+#: is already out, so a dropped connection should not end the send.
+DB_RETRY_DELAYS_SECONDS = (1.0, 5.0)
 
 
 def _spawn_background(coro) -> None:
@@ -78,9 +83,9 @@ def pause_jobs() -> None:
 def resume_jobs() -> None:
     """Run scheduled jobs again after :func:`pause_jobs`.
 
-    A broadcast that fell due during the pause would be skipped as missed, so
-    the scheduled ones are looked up again, and a due one is sent now (its
-    claim makes sure only one process sends it).
+    Another process may have taken broadcasts meanwhile, so the scheduled ones
+    are looked up again, and a due one is sent now (its claim makes sure only
+    one process sends it).
     """
     global _paused
     if _scheduler is None or not _paused:
@@ -163,6 +168,10 @@ def _add_scheduler_job(broadcast_id: str, run_at: datetime) -> None:
         id=broadcast_id,
         args=[broadcast_id],
         replace_existing=True,
+        # A late broadcast is still sent, however late: by default APScheduler
+        # drops a job one second overdue, which a time just passed or a busy
+        # event loop reaches, and nothing would send it until a restart.
+        misfire_grace_time=None,
     )
 
 
@@ -177,12 +186,48 @@ async def _run_broadcast(broadcast_id: str) -> None:
     await execute_broadcast(broadcast_id)
 
 
+async def _with_retries(operation: Callable[[asyncpg.Connection], Awaitable[Any]]) -> Any:
+    """Run *operation* on a pooled connection, trying again after a database error.
+
+    For work that is safe to repeat: every caller sets rows to fixed values or
+    only reads.
+    """
+    assert _db_pool is not None
+    for delay in DB_RETRY_DELAYS_SECONDS:
+        try:
+            async with _db_pool.acquire() as conn:
+                return await operation(conn)
+        except Exception as exc:
+            logger.warning(f"Broadcast database work failed, trying again in {delay}s: {exc}")
+            await asyncio.sleep(delay)
+    async with _db_pool.acquire() as conn:
+        return await operation(conn)
+
+
+async def _finish(broadcast_id: str, status: str) -> None:
+    """End a sending broadcast as *status*; one cancelled meanwhile stays cancelled."""
+    await _with_retries(
+        lambda conn: conn.execute(
+            "UPDATE email_broadcasts SET status = $1, sent_at = NOW() "
+            "WHERE id = $2 AND status = 'sending'",
+            status,
+            broadcast_id,
+        )
+    )
+
+
 async def execute_broadcast(broadcast_id: str) -> None:
     """Send emails for a broadcast using a pre-snapshotted recipient list.
 
     Atomically claims the broadcast via UPDATE...RETURNING so concurrent replicas
     cannot double-send. SMTP I/O is dispatched to a thread pool so it doesn't
     block the event loop.
+
+    The status is read again before each batch, and a broadcast cancelled while
+    it sends stops there. One that an error interrupts ends as ``failed``, its
+    unsent recipients still ``pending``. A process killed while sending leaves
+    ``sending``, which nothing resumes: another process may be the sender, and
+    the interrupted batch may be out already. An administrator cancels it.
     """
     if not _db_pool:
         logger.error(f"Cannot execute broadcast {broadcast_id}: no DB pool")
@@ -206,13 +251,21 @@ async def execute_broadcast(broadcast_id: str) -> None:
         )
         return
 
-    subject = row["subject"]
-    body_html = row["body_html"]
-    body_text = row["body_text"]
+    try:
+        await _send_claimed(broadcast_id, row["subject"], row["body_html"], row["body_text"])
+    except Exception:
+        logger.exception(
+            f"Broadcast {broadcast_id} stopped by an error; its pending recipients were not "
+            "recorded as sent"
+        )
+        await _finish(broadcast_id, "failed")
 
+
+async def _send_claimed(broadcast_id: str, subject: str, body_html: str, body_text: str) -> None:
+    """Send a broadcast this process has claimed, batch by batch, and record its end."""
     # Recipients were snapshotted at create time.
-    async with _db_pool.acquire() as conn:
-        recipients = await conn.fetch(
+    recipients = await _with_retries(
+        lambda conn: conn.fetch(
             """
             SELECT user_id, email FROM email_broadcast_recipients
             WHERE broadcast_id = $1 AND status = 'pending'
@@ -220,11 +273,23 @@ async def execute_broadcast(broadcast_id: str) -> None:
             """,
             broadcast_id,
         )
+    )
 
     sent_count = 0
     failed_count = 0
 
     for i in range(0, len(recipients), BATCH_SIZE):
+        status = await _with_retries(
+            lambda conn: conn.fetchval(
+                "SELECT status FROM email_broadcasts WHERE id = $1", broadcast_id
+            )
+        )
+        if status != "sending":
+            logger.info(
+                f"Broadcast {broadcast_id} is {status}: stopped after {sent_count} sent, "
+                f"{failed_count} failed"
+            )
+            return
         batch = recipients[i : i + BATCH_SIZE]
 
         # Delivery is sync; offload to a thread so it doesn't block the event loop.
@@ -251,47 +316,51 @@ async def execute_broadcast(broadcast_id: str) -> None:
             else:
                 failed_results.append((user_id, error_msg or "unknown error"))
 
-        # One connection acquisition per batch, not per recipient.
-        async with _db_pool.acquire() as conn:
-            if sent_user_ids:
-                await conn.execute(
-                    """
-                    UPDATE email_broadcast_recipients
-                    SET status = 'sent', sent_at = NOW()
-                    WHERE broadcast_id = $1 AND user_id = ANY($2::text[])
-                    """,
-                    broadcast_id,
-                    sent_user_ids,
-                )
-                sent_count += len(sent_user_ids)
-            if failed_results:
-                # Single-statement bulk update with per-user error messages, joined
-                # via UNNEST so we don't N round-trip the DB per failed recipient.
-                await conn.execute(
-                    """
-                    UPDATE email_broadcast_recipients AS r
-                    SET status = 'failed', error = u.err
-                    FROM UNNEST($2::text[], $3::text[]) AS u(uid, err)
-                    WHERE r.broadcast_id = $1 AND r.user_id = u.uid
-                    """,
-                    broadcast_id,
-                    [uid for uid, _ in failed_results],
-                    [err for _, err in failed_results],
-                )
-                failed_count += len(failed_results)
+        await _record_batch(broadcast_id, sent_user_ids, failed_results)
+        sent_count += len(sent_user_ids)
+        failed_count += len(failed_results)
 
         if i + BATCH_SIZE < len(recipients):
             await asyncio.sleep(BATCH_DELAY_SECONDS)
 
     final_status = "failed" if sent_count == 0 and failed_count > 0 else "sent"
-    async with _db_pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE email_broadcasts SET status = $1, sent_at = NOW() WHERE id = $2",
-            final_status,
-            broadcast_id,
-        )
+    await _finish(broadcast_id, final_status)
 
     logger.info(
         f"Broadcast {broadcast_id} complete: {sent_count} sent, {failed_count} failed, "
         f"status={final_status}"
     )
+
+
+async def _record_batch(
+    broadcast_id: str, sent_user_ids: list[str], failed_results: list[tuple[str, str]]
+) -> None:
+    """Record what became of one batch, on one connection."""
+
+    async def record(conn: asyncpg.Connection) -> None:
+        if sent_user_ids:
+            await conn.execute(
+                """
+                UPDATE email_broadcast_recipients
+                SET status = 'sent', sent_at = NOW()
+                WHERE broadcast_id = $1 AND user_id = ANY($2::text[])
+                """,
+                broadcast_id,
+                sent_user_ids,
+            )
+        if failed_results:
+            # Single-statement bulk update with per-user error messages, joined
+            # via UNNEST so we don't N round-trip the DB per failed recipient.
+            await conn.execute(
+                """
+                UPDATE email_broadcast_recipients AS r
+                SET status = 'failed', error = u.err
+                FROM UNNEST($2::text[], $3::text[]) AS u(uid, err)
+                WHERE r.broadcast_id = $1 AND r.user_id = u.uid
+                """,
+                broadcast_id,
+                [uid for uid, _ in failed_results],
+                [err for _, err in failed_results],
+            )
+
+    await _with_retries(record)

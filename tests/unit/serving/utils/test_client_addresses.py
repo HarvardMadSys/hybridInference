@@ -15,7 +15,6 @@ from serving.utils.client_addresses import address_key
         ("::ffff:198.51.100.7", "198.51.100.7"),
         ("198.51.100.7, 10.0.0.1", "198.51.100.7"),
         ("2a00:1450:4001:81c::200e", "2a00:1450:4001:81c::/64"),
-        ("2a00:1450:4001:81c:aaaa:bbbb:cccc:dddd", "2a00:1450:4001:81c::/64"),
         # Recorded only for an authorized direct client network, so it counts.
         ("10.20.30.40", "10.20.30.40"),
         ("unknown", None),

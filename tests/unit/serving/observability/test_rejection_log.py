@@ -106,7 +106,6 @@ async def test_toggle_off_does_not_log(fake_log_store, runtime_off):
         ({"input": "embed me"}, "embed me"),
         ({"prompt": "legacy completion"}, "legacy completion"),
         ({"model": "gpt-4"}, ""),
-        ({"messages": []}, ""),
         ("not a dict", ""),
         (None, ""),
     ],

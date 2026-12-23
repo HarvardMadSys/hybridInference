@@ -13,13 +13,12 @@ function path(values: Array<number | null>): string | null {
 }
 
 describe('Sparkline', () => {
-  it('is one labelled image of the given size and colour', () => {
-    render(<Sparkline values={[1, 2]} label="7-day cost trend" color="#123456" />);
+  it('is one labelled image of a fixed size', () => {
+    render(<Sparkline values={[1, 2]} label="7-day cost trend" />);
 
     const image = screen.getByRole('img', { name: '7-day cost trend' });
     expect(image).toHaveAttribute('width', '60');
     expect(image).toHaveAttribute('height', '16');
-    expect(image.querySelector('path')).toHaveAttribute('stroke', '#123456');
   });
 
   it('scales from zero to the highest value', () => {

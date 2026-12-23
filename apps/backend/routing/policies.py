@@ -280,8 +280,15 @@ class FixedPolicy:
         local: frozenset[str],
         cloud: frozenset[str] | None,
     ) -> str:
-        """Return the backend that owns a pinned provider or endpoint."""
-        for adapter, _weight in self._compute.eligible_adapters(model_id):
+        """Return the backend that owns a pinned provider or endpoint.
+
+        Looked up in every enabled route, not ``eligible_adapters``: a pin
+        bypasses circuit admission, so an open circuit does not hide its owner.
+        """
+        route = self._compute.effective_route_for_model(self._compute.canonical_id(model_id))
+        for adapter, weight in route.adapters if route is not None else ():
+            if weight <= 0:
+                continue
             endpoint_id = endpoint_id_for_adapter(adapter)
             if provider in (endpoint_id, adapter.config.provider):
                 return (

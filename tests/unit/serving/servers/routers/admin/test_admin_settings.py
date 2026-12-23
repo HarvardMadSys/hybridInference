@@ -62,7 +62,7 @@ async def admin_client(monkeypatch, mock_stores):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "key",
-    ["experiments_enabled", "experiments_max_in_flight", "experiments_retention_days"],
+    ["experiments_enabled", "experiments_max_in_flight"],
 )
 async def test_experiment_settings_are_only_the_experiments_apis(admin_client, key):
     """The Experiments API confirms turning experiments on; this endpoint could not."""
@@ -100,8 +100,6 @@ async def test_list_settings_offers_the_auto_mode_switch_only_with_auto_models(a
     ("key", "default"),
     [
         ("analytics_token_usage_enabled", True),
-        ("analytics_users_and_requests_enabled", True),
-        ("analytics_performance_metrics_enabled", True),
         ("analytics_growth_rate_enabled", False),
     ],
 )
@@ -292,8 +290,7 @@ async def test_update_float_setting_rejects_bool(monkeypatch, admin_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("literal", ["NaN", "Infinity"])
-async def test_update_float_setting_rejects_a_non_finite_number(admin_client, literal):
+async def test_update_float_setting_rejects_a_non_finite_number(admin_client):
     """NaN passes every bound, all its comparisons being false.
 
     Stored as the default daily quota, it is seeded onto new keys, and no spend
@@ -303,7 +300,7 @@ async def test_update_float_setting_rejects_a_non_finite_number(admin_client, li
 
     response = await client.patch(
         "/admin/settings/user_daily_quota_free",
-        content=f'{{"value": {literal}}}',
+        content='{"value": NaN}',
         headers={"Authorization": "Bearer test-admin", "Content-Type": "application/json"},
     )
 

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -6,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ConfigEntry, ConfigResponse, LiveConfigStatus } from '@/lib/api/config';
 import { APIError } from '@/lib/utils/errors';
-import { chooseOption } from '@/test-utils/select';
 
 const navigateToMock = vi.fn();
 
@@ -65,7 +65,7 @@ vi.mock('react-hot-toast', () => ({
 
 import toast from 'react-hot-toast';
 import { getConfig, getLiveConfigStatus, patchConfig } from '@/lib/api/config';
-import { updateModelConcurrency, updateModelVisibility } from '@/lib/api/admin';
+import { updateModelConcurrency } from '@/lib/api/admin';
 
 import { ModelsTab } from '../ModelsTab';
 import { LEAVE_MESSAGE } from '../useLeaveGuard';
@@ -279,31 +279,6 @@ describe('Admin → Routing → Models', () => {
     // The catalog applies after a restart, which this page offers.
     expect(await screen.findByRole('region', { name: 'Restart pending' })).toHaveTextContent(
       'MODEL_CATALOG',
-    );
-  });
-
-  it("saves a model's visibility override and says so", async () => {
-    await renderModels();
-
-    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
-    expect(updateModelVisibility).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
-    // Who may use a model is confirmed with the administrator's password.
-    const confirmation = screen.getByRole('dialog', { name: 'Change who may use gpt-4o-mini?' });
-    fireEvent.change(within(confirmation).getByLabelText('Your password'), {
-      target: { value: 'admin-password' },
-    });
-    fireEvent.click(within(confirmation).getByRole('button', { name: 'Save changes' }));
-
-    await waitFor(() =>
-      expect(updateModelVisibility).toHaveBeenCalledWith(
-        'gpt-4o-mini',
-        'internal',
-        'admin-password',
-      ),
-    );
-    await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith('Updated visibility for gpt-4o-mini.'),
     );
   });
 

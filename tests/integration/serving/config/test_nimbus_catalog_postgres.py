@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 
 import pytest
-from fastapi import HTTPException
 from llm_nimbus.manager.contract import lease_path
 
-from serving.config import nimbus_catalog
+from serving.config import nimbus_catalog, nimbus_instances
 from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
+from serving.routing_runtime.errors import RoutingRuntimeError
 from tests.fixtures import migrations as mig
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON, nimbus_backup_setting
 
@@ -53,7 +53,7 @@ async def test_catalog_and_override_writes_refuse_mismatches_in_both_orders():
             await nimbus_catalog.validate_catalog_write(tx, catalog)
             await tx.write([ConfigRow("MODEL_CATALOG", catalog)])
         async with store.transaction() as tx:
-            with pytest.raises(HTTPException) as exc:
+            with pytest.raises(RoutingRuntimeError) as exc:
                 await nimbus_catalog.validate_override(
                     tx, "one", "one:local-8001", other + "/v1", None
                 )
@@ -62,7 +62,7 @@ async def test_catalog_and_override_writes_refuse_mismatches_in_both_orders():
                 tx, "one", "one:local-8001", engine + "/v1", "gpu"
             )
             moved = {"instances": {"gpu": {"engine_url": other}}}
-            with pytest.raises(HTTPException) as exc:
+            with pytest.raises(RoutingRuntimeError) as exc:
                 await nimbus_catalog.validate_instance_change(tx, document, moved)
             assert exc.value.status_code == 409
         row = await conn.fetchrow(
@@ -76,7 +76,6 @@ async def test_nimbus_revision_and_legacy_unlink_are_transactional(monkeypatch):
     from unittest.mock import AsyncMock
 
     from serving.config import nimbus_routes
-    from serving.servers.routers.admin import nimbus
 
     doc = {
         "instances": {
@@ -98,7 +97,7 @@ async def test_nimbus_revision_and_legacy_unlink_are_transactional(monkeypatch):
     }
     catalog = json.dumps({"models": [{"id": "one", "route": [route]}]})
     state = {"epoch": "0", "revision": 1, "instances": {"gpu": {"state": "stopped"}}}
-    monkeypatch.setattr(nimbus, "manager_state", AsyncMock(return_value=state))
+    monkeypatch.setattr(nimbus_instances, "manager_state", AsyncMock(return_value=state))
     async with mig.migrated_database() as database, mig.connected(database) as conn:
         store = AppConfigStore(conn)
         await conn.execute(
@@ -148,7 +147,7 @@ async def test_restoring_runtime_binding_onto_an_embedding_model_rolls_back_cata
     async with mig.migrated_database() as database, mig.connected(database) as conn:
         store = AppConfigStore(conn)
         await store.write([ConfigRow("MODEL_CATALOG", chat)])
-        with pytest.raises(HTTPException, match="chat") as exc:
+        with pytest.raises(RoutingRuntimeError, match="chat") as exc:
             async with store.transaction() as tx:
                 await tx.write([ConfigRow("MODEL_CATALOG", embedding)])
                 await nimbus_catalog.validate_runtime_write(

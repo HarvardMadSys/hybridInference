@@ -73,7 +73,7 @@ def _schedule_cost_increment(
 ) -> Money | None:
     """Record the daily quota cost of a billed embedding in the spend ledger.
 
-    Mirrors the chat path's ``CostTracker.schedule_increment`` effect: the
+    Mirrors the chat path's ``CostTracker.charge`` effect: the
     ``api_logs.cost_usd`` column alone is not read by ``verify_api_key`` for
     quota enforcement, so paid embeddings must also bump the operational
     counter. Uses the same ``calculate_cost`` helper as the log row, so the
@@ -437,7 +437,7 @@ async def execute_embeddings(
         )
 
     # The same gate every inference surface applies (serving/model_access.py):
-    # the model's published state and tier declaration from models.yaml.
+    # the model's published state and tier declaration from the catalog.
     # Embedding models never enter the weighted route table where the chat
     # surface reads it, so the registry records their gate on the router
     # (``embedding_routes``) for this surface to enforce; without it the

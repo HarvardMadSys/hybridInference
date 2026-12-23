@@ -184,7 +184,7 @@ describe('HomePage', () => {
     stubGateway();
   });
 
-  it.each(['freeinference', 'legacy', 'custom-deployment'])(
+  it.each(['freeinference', 'custom-deployment'])(
     'preserves the full marketing homepage for %s',
     (id) => {
       distributionId = id;
@@ -217,26 +217,24 @@ describe('HomePage', () => {
     },
   );
 
-  it.each([FREE_USER, ADMIN_USER])(
-    'keeps the FreeInference landing for a signed-in $role user',
-    (user) => {
-      distributionId = 'freeinference';
-      signIn(user);
+  it('keeps the FreeInference landing for a signed-in user', () => {
+    const user = FREE_USER;
+    distributionId = 'freeinference';
+    signIn(user);
 
-      render(<HomePage />);
+    render(<HomePage />);
 
-      expect(
-        screen.getByRole('heading', {
-          name: 'FreeInference for open-source, research and education',
-        }),
-      ).toBeInTheDocument();
-      expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
-      expect(screen.queryByRole('link', { name: 'Sign up free' })).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
-      expect(screen.queryByText('Your models')).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
-    },
-  );
+    expect(
+      screen.getByRole('heading', {
+        name: 'FreeInference for open-source, research and education',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
+    expect(screen.queryByRole('link', { name: 'Sign up free' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Your models')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
+  });
 
   it('offers sign-in and sign-up to anonymous visitors, sign-up only with public signup', () => {
     const { unmount } = render(<HomePage />);

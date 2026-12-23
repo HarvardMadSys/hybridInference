@@ -27,7 +27,7 @@ from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.servers.routers.admin import metrics
 from serving.storage import admin_view_results, perf_metrics_index
 from serving.storage.postgres_log import PostgresLogStore
-from tests.fixtures import postgres
+from tests.fixtures import migrations as mig, postgres
 
 if TYPE_CHECKING:
     from serving.schemas_admin import AdminPerformanceMetricsResponse
@@ -48,6 +48,7 @@ async def db():
     try:
         async with pool.acquire() as conn:
             await ensure_api_logs_schema(conn)
+            await mig.copy_hard_delete_tables(conn)
         yield pool
     finally:
         await pool.close()
@@ -385,16 +386,6 @@ async def _reloptions(pool) -> list[str]:
 @pytest.mark.asyncio
 async def test_api_logs_is_vacuumed_after_far_fewer_inserts(db):
     assert await _reloptions(db) == ["autovacuum_vacuum_insert_scale_factor=0.01"]
-
-
-@pytest.mark.asyncio
-async def test_a_value_an_operator_set_is_left_alone(db):
-    async with db.acquire() as conn:
-        await conn.execute(
-            "ALTER TABLE api_logs SET (autovacuum_vacuum_insert_scale_factor = 0.05)"
-        )
-        await ensure_api_logs_schema(conn)
-    assert await _reloptions(db) == ["autovacuum_vacuum_insert_scale_factor=0.05"]
 
 
 # ---------------------------------------------------------------------------

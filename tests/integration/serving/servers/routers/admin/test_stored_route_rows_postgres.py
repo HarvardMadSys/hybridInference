@@ -20,8 +20,9 @@ from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import live
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.routing_runtime import provider_specs as runtime_provider_specs
 from serving.servers.deps import AppServices, model_router_transition_lock
-from serving.servers.routers.admin import provider_definitions, provider_routes
+from serving.servers.routers.admin import provider_routes
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
@@ -212,14 +213,18 @@ async def test_the_refresh_retries_what_start_left_out_with_no_revision_counter(
     await gateway.drop_revision()
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", _resolver(LAB_HOST))
     # This process's provider definitions and status report are not under test.
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {})
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", AsyncMock())
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     services = gateway.process()
     await provider_routes.apply_persisted_provider_route_configs(
         services, services.operational_store
     )
-    sync = RoutingSynchronizer(services, gateway.pool)
+    sync = RoutingSynchronizer(
+        services,
+        gateway.pool,
+        reconcile_model=provider_routes.reconcile_model_from_store,
+    )
 
     await sync.refresh()
 

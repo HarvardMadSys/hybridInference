@@ -45,6 +45,7 @@ from serving.schemas_admin import (
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_admin_audit_actor, get_operational_store, verify_admin_access
+from serving.servers.routers.admin._common import release_test_slot
 from serving.servers.routers.admin.reauthentication import ask_then_confirm_administrator
 
 router = APIRouter(prefix="/admin")
@@ -59,20 +60,6 @@ _TEST_SEND_INTERVAL_SECONDS = 10.0
 #: database is not consulted to make the window global, because a test that
 #: costs a write is worse than the handful of extra messages it would prevent.
 _test_send_not_before: dict[str, float] = {}
-
-
-def _release_test_slot(admin_id: str, previous_deadline: float) -> None:
-    """Give back a reservation for a test that was never sent.
-
-    Restores the administrator's previous deadline rather than clearing it, so
-    a request rejected for a bad URL cannot reset a window that was already
-    running. A deadline in the past is dropped, which also keeps the map from
-    growing with every administrator who ever pressed the button.
-    """
-    if previous_deadline > time.monotonic():
-        _test_send_not_before[admin_id] = previous_deadline
-    else:
-        _test_send_not_before.pop(admin_id, None)
 
 
 def _webhook_shape_ok(webhook_url: str) -> bool:
@@ -193,7 +180,7 @@ async def test_alert_endpoint(
                 ) from None
         webhook_url = _test_webhook(payload)
     except HTTPException:
-        _release_test_slot(admin_id, previous_deadline)
+        release_test_slot(_test_send_not_before, admin_id, previous_deadline)
         raise
     test_id = f"alert-test-{uuid.uuid4().hex[:12]}"
     sink = SlackSink(webhook_url) if payload.channel == "slack" else WeComSink(webhook_url)

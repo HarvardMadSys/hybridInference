@@ -1234,17 +1234,20 @@ msgstr ""
 
 #: ../operator/deployment.md:439
 msgid ""
-"Any configured store is down, the process is draining, or Kubernetes "
-"proxy discovery has no fresh proxy set. Use it for readiness"
-msgstr "任一已配置的存储不可用、进程正在排空，或 Kubernetes 代理发现没有新鲜的代理集合。用它做就绪检查"
+"Any configured store is down, the database was unreachable at startup, "
+"the process is draining, or Kubernetes proxy discovery has no fresh proxy"
+" set. Use it for readiness"
+msgstr "任一已配置的存储不可用、数据库在启动时无法连接、进程正在排空，或 Kubernetes 代理发现没有新鲜的代理集合。用它做就绪检查"
 
 #: ../operator/deployment.md:440
 msgid "`/health/deep`"
 msgstr ""
 
 #: ../operator/deployment.md:440
-msgid "Every configured store is down. It also reports each endpoint's health"
-msgstr "所有已配置的存储都不可用。它还会报告每个端点的健康状况"
+msgid ""
+"Every configured store is down, or the database was unreachable at "
+"startup. It also reports each endpoint's health"
+msgstr "所有已配置的存储都不可用，或者数据库在启动时无法连接。它还会报告每个端点的健康状况"
 
 #: ../operator/deployment.md:442
 msgid ""
@@ -1667,7 +1670,7 @@ msgstr "同一地址、同一用户名"
 
 #: ../operator/deployment.md:635
 msgid "5 in 15 minutes"
-msgstr "所有地址、同一用户名"
+msgstr "15 分钟 5 次"
 
 #: ../operator/deployment.md:635
 msgid "`LOGIN_RATE_LIMIT_PER_15MIN`"
@@ -1675,11 +1678,11 @@ msgstr ""
 
 #: ../operator/deployment.md:636
 msgid "Per username from all addresses"
-msgstr "同一地址"
+msgstr "所有地址、同一用户名"
 
 #: ../operator/deployment.md:636
 msgid "50 in 15 minutes"
-msgstr "15 分钟 5 次"
+msgstr "15 分钟 50 次"
 
 #: ../operator/deployment.md:636
 msgid "`LOGIN_ACCOUNT_RATE_LIMIT_PER_15MIN`"
@@ -1687,7 +1690,7 @@ msgstr ""
 
 #: ../operator/deployment.md:637
 msgid "Per address"
-msgstr "15 分钟 50 次"
+msgstr "同一地址"
 
 #: ../operator/deployment.md:637
 msgid "20 in an hour"

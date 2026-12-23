@@ -29,22 +29,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BACKEND = REPO_ROOT / "apps" / "backend"
 
-#: The tables an agent-owning gateway had. Named individually rather than
-#: matched by prefix: a prefix rule would also forbid the two below, and
-#: loosening it to make room for them is how the rest come back.
-DEPARTED_TABLES = (
-    "agent_jobs",
-    "agent_job_events",
-    "agent_attempts",
-    "agent_control_events",
-    "agent_repo_grants",
-    "agent_gitlab_connections",
-    "agent_runner_hosts",
-    "agent_threads",
-    "agent_thread_messages",
-    "agent_runner_policy",
-    "agent_enroll_tokens",
-)
 
 #: What this gateway still owns, and why. All are contract, not execution.
 RETAINED_TABLES = {
@@ -67,15 +51,6 @@ def _created_tables() -> set[str]:
     return names
 
 
-def test_a_departed_agent_table_is_not_created_here() -> None:
-    """It belongs to the cloud agent's database now, and to one schema owner."""
-    returned = _created_tables() & set(DEPARTED_TABLES)
-    assert not returned, (
-        f"{sorted(returned)} created by this gateway again. They moved to the cloud "
-        "agent at H4; two owners of one table is two schemas that drift."
-    )
-
-
 def test_a_retained_table_is_still_created_here() -> None:
     """The other direction, and the more useful one.
 
@@ -89,7 +64,7 @@ def test_a_retained_table_is_still_created_here() -> None:
 
 
 def test_no_agent_table_is_created_that_this_file_does_not_name() -> None:
-    """Catches a *new* agent table, which neither list above would.
+    """Catches an agent table, departed or *new*, that nobody named above.
 
     The failure mode this migration exists to prevent is the gateway growing
     agent state back. A name nobody chose to allow should fail here and be an

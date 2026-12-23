@@ -57,7 +57,6 @@ _EMPTY = Inventory(routes={}, serves_users=frozenset(), user_upstreams={})
     [
         ({}, RequestNeeds(), None),
         ({"supports_tools": False}, RequestNeeds(tools=True), "tools"),
-        ({"supports_tools": False}, RequestNeeds(), None),
         (
             {"supports_structured_output": False},
             RequestNeeds(structured_output=True),

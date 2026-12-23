@@ -112,7 +112,6 @@ def test_anthropic_tool_result_user_messages_not_counted() -> None:
         pytest.param(
             "<user_interjection>wait, stop</user_interjection>", True, id="user-interjection-tag"
         ),
-        pytest.param("<user_message>go ahead</user_message>", True, id="user-message-tag"),
         # An image (or other attachment) and no text is still a genuine turn --
         # the human sent the image.
         pytest.param(

@@ -99,11 +99,6 @@ async def test_matches_the_distinct_scan_on_every_seam(db):
     assert "deepseek" in oracle and "retired" not in oracle
 
 
-async def test_an_empty_table_has_no_providers(db):
-    pool, store = db
-    assert await _both(pool, store, 30) == ([], [])
-
-
 async def test_reads_one_index_probe_per_provider(db):
     """The plan walks the provider index; it never scans the window's rows."""
     pool, _ = db

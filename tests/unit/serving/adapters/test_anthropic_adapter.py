@@ -51,9 +51,7 @@ async def test_chat_completion_translates_to_anthropic_upstream(monkeypatch):
     }
     captured: dict[str, Any] = {}
 
-    async def fake_json_post_with_retry(
-        self, url, json=None, headers=None, timeout=None, retries=2
-    ):
+    async def fake_json_post(self, url, json=None, headers=None, timeout=None):
         captured["url"] = url
         captured["json"] = json
         captured["headers"] = headers
@@ -61,7 +59,7 @@ async def test_chat_completion_translates_to_anthropic_upstream(monkeypatch):
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_json_post_with_retry)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
 
     adapter = AnthropicAdapter(_cfg())
     out = await adapter.chat_completion(
@@ -104,9 +102,7 @@ async def test_messages_identity_passthrough(monkeypatch):
     }
     captured: dict[str, Any] = {}
 
-    async def fake_json_post_with_retry(
-        self, url, json=None, headers=None, timeout=None, retries=2
-    ):
+    async def fake_json_post(self, url, json=None, headers=None, timeout=None):
         captured["url"] = url
         captured["json"] = json
         captured["headers"] = headers
@@ -114,7 +110,7 @@ async def test_messages_identity_passthrough(monkeypatch):
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_json_post_with_retry)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
 
     adapter = AnthropicAdapter(_cfg())
     out = await adapter.messages(body_in, request_id="req_pass")

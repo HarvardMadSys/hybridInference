@@ -21,7 +21,7 @@ def _make_adapter(response_payload):
     )
     adapter = GeminiAdapter(config)
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = AsyncMock(return_value=response_payload)
+    adapter.http.json_post = AsyncMock(return_value=response_payload)
     return adapter
 
 

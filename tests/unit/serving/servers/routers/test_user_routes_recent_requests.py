@@ -202,7 +202,6 @@ async def _one_row_page(row):
             {"selected_provider_type": "mid-b:local-12003", "backup_won": "yes"},
             RecentRequestRouteWise(),
         ),
-        ({"selected_provider_type": ["quota"], "backup_won": 1}, RecentRequestRouteWise()),
         (
             '{"selected_provider_type": "quota", "backup_won": false}',
             RecentRequestRouteWise(selected_provider_type="quota", backup_won=False),

@@ -33,7 +33,7 @@ def _pricing_mapping_indicates_paid(pricing: Any) -> bool:
 
 
 def model_pricing_indicates_paid(model: Mapping[str, Any]) -> bool:
-    """Whether a raw models.yaml model entry can cost money to serve.
+    """Whether a raw catalog model entry can cost money to serve.
 
     Reads the same shapes the registry copies into adapters: model-level
     ``pricing`` / ``pricing_schedule`` / ``pricing_source`` and their
@@ -145,7 +145,7 @@ def model_cost_is_unknown_remote(model: Mapping[str, Any]) -> bool:
 
 
 def default_required_role_for_model(model: Mapping[str, Any]) -> str:
-    """The tier a models.yaml model publishes as when it does not name one.
+    """The tier a catalog model publishes as when it does not name one.
 
     Issue #1576: an omitted ``required_role`` used to publish every such model
     free-tier — including paid-upstream compatibility routes. Known paid

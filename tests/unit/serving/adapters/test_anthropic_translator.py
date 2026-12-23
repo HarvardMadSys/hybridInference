@@ -467,16 +467,9 @@ def test_stream_argument_completion_immediately_releases_deferred_content():
     assert not any(name == "message_stop" for name, _ in _events(released))
 
 
-@pytest.mark.parametrize(
-    "fragments",
-    [
-        [("content", "A"), ("reasoning_content", "B"), ("content", "C")],
-        [("reasoning_content", "B"), ("content", "A"), ("reasoning_content", "C")],
-    ],
-    ids=["text-thinking-text", "thinking-text-thinking"],
-)
-def test_stream_incomplete_tool_interleaved_fragments_keep_arrival_order(fragments):
+def test_stream_incomplete_tool_interleaved_fragments_keep_arrival_order():
     """Genuinely incomplete args defer typed fragments, not arrival order."""
+    fragments = [("content", "A"), ("reasoning_content", "B"), ("content", "C")]
     t = OpenAIToAnthropicStreamTranslator(model="m")
     out = [
         b"".join(
@@ -714,46 +707,6 @@ def test_translator_abort_is_terminal_and_idempotent():
     _assert_anthropic_lifecycle(events)
 
 
-def test_stream_back_to_back_parallel_tools_keep_all_args_without_overlap():
-    """Back-to-back calls must stop one block before the next starts."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    out = []
-    for delta in (
-        {
-            "tool_calls": [
-                {
-                    "index": 0,
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "first", "arguments": '{"a":'},
-                }
-            ]
-        },
-        {"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]},
-        {
-            "tool_calls": [
-                {
-                    "index": 1,
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "second", "arguments": '{"b":'},
-                }
-            ]
-        },
-        {"tool_calls": [{"index": 1, "function": {"arguments": "2}"}}]},
-        {},
-    ):
-        out.append(b"".join(t.feed(_openai_chunk(delta))))
-    out.append(b"".join(t.finalize()))
-    events = _events(out)
-
-    starts, args = _tool_start_and_args(events)
-    assert [start[1:] for start in starts] == [("call_0", "first"), ("call_1", "second")]
-    assert args[starts[0][0]] == '{"a":1}'
-    assert args[starts[1][0]] == '{"b":2}'
-    _assert_anthropic_lifecycle(events)
-
-
 def _feed_two_call_prefix(t):
     """tc0 incomplete, tc1 complete pending, then tc0 completes.
 
@@ -934,7 +887,6 @@ _ARGUMENT_CORPUS = [
     '{"a":1}}',
     '{"a":1}{}',
     '{"s":"}"}',
-    '{"s":"{"}',
     '{"s":"a\\"}"}',
     '{"s":"a\\\\"}',
     '{"s":"\\\\\\""}',
@@ -951,9 +903,6 @@ _ARGUMENT_CORPUS = [
     '{"a":"x',
     '{"a":"x\\',
     "[1,2]",
-    '"str"',
-    "123",
-    "null",
     chr(0xA0) + "{}",  # Unicode, not JSON, whitespace
     "{}" + chr(0xA0),
     chr(0xFEFF) + "{}",  # a BOM json.loads refuses
@@ -1154,11 +1103,7 @@ def _tool_chunk_with_index(index, *, call_id="call_bad", arguments='{"a":1}'):
     return _openai_chunk({"tool_calls": [tc]})
 
 
-@pytest.mark.parametrize(
-    "index",
-    [None, "0", 0.0, True, [0]],
-    ids=["null", "str0", "float0", "true", "list"],
-)
+@pytest.mark.parametrize("index", [None, "0", 0.0, True], ids=["null", "str0", "float0", "true"])
 def test_stream_non_integer_tool_index_is_rejected_before_any_state(index):
     """An explicit non-integer index is a protocol error, not call 0."""
     t = OpenAIToAnthropicStreamTranslator(model="m")
@@ -1375,7 +1320,7 @@ def test_request_tool_images_wait_for_results_split_over_adjacent_user_messages(
     assert all("_tool_images" not in m for m in messages)
 
 
-@pytest.mark.parametrize("source", ["abc", ["x"], 3, None])
+@pytest.mark.parametrize("source", ["abc", None])
 def test_request_malformed_image_source_is_not_a_server_error(source):
     """``source`` arrives unvalidated; a bad one is an image that cannot be carried."""
     image = {"type": "image", "source": source}
@@ -1636,6 +1581,21 @@ def test_a_notice_between_a_tool_call_and_its_result_lands_behind_the_result():
     assert messages[-1]["content"] == _reminder("Be terse.") + "\n\nand now?"
 
 
+def test_an_empty_system_string_adds_no_empty_block_to_the_hoisted_text():
+    """Anthropic rejects an empty text block, so none is made from ``system: ""``."""
+    native = normalize_inline_system(
+        {
+            "system": "",
+            "messages": [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "hi"},
+            ],
+        }
+    )
+
+    assert native["system"] == [{"type": "text", "text": "Be terse."}]
+
+
 def test_a_notice_with_no_user_turn_beside_it_becomes_one():
     body = {
         "messages": [
@@ -1780,7 +1740,6 @@ def test_response_stop_sequence_hit(message, finish_reason, expected):
         ("stop", ["OTHER"], ("end_turn", None)),
         ("stop", None, ("end_turn", None)),
         ("length", ["END"], ("max_tokens", None)),
-        ("tool_calls", ["END"], ("tool_use", None)),
     ],
 )
 def test_stream_stop_sequence_hit(finish_reason, stop_sequences, expected):

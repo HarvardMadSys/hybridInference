@@ -525,6 +525,7 @@ console) and `docker-compose.yml`; systemd units are in `deploy/systemd/`.
 Console and API share one origin: console route handlers forward `/v1`,
 `/anthropic`, `/auth`, `/user`, `/admin` and the published `/internal` paths,
 and `apps/frontend/next.config.js` rewrites `/health`, `/site-config`,
-`/site-updates` and `/public-stats` ([the public path table](public-path-table.md)).
+`/site-updates`, `/public-stats` and the `/public-openinfra` paths
+([the public path table](public-path-table.md)).
 The frontend has its own quality gates, separate from the Python `make`
 targets.

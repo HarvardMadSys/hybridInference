@@ -3,7 +3,7 @@
 A provider *label* is the slug that lands in ``api_logs.provider`` and
 ``provider_hourly_stats.provider``; it is what every provider-scoped admin view
 groups on. By default the label is the route ``kind`` (``vllm``, ``zai``, …),
-but ``config/models.yaml`` can override it per route so two endpoints of the
+but the model catalog can override it per route so two endpoints of the
 same kind — e.g. two local GPU boxes both served by vLLM — stay separate
 cohorts in the dashboard instead of collapsing into one row. See
 ``serving.servers.registry`` for the parsing side.
@@ -26,7 +26,7 @@ from serving.utils.logging import get_logger
 logger = get_logger(__name__)
 
 # Display names for labels that ship with the gateway. A route-level
-# ``provider_display_name`` in models.yaml and admin-created custom provider
+# ``provider_display_name`` in the model catalog and admin-created custom provider
 # definitions both take precedence over this table.
 BUILT_IN_DISPLAY_NAMES: dict[str, str] = {
     "anthropic": "Anthropic",
@@ -75,7 +75,7 @@ def humanize_provider(provider: str) -> str:
 
 
 def display_names_from_router(router_obj: Any) -> dict[str, str]:
-    """Map provider label → display name declared by models.yaml routes.
+    """Map provider label → display name declared by catalog routes.
 
     Walks the live routing table looking for the display name the registry
     stashed in ``route_metadata``. When several routes claim the same label,
@@ -112,7 +112,7 @@ def resolve_display_names(router_obj: Any) -> dict[str, str]:
     """Return every provider label the gateway can name, mapped to its name.
 
     Precedence, highest first: a route-level ``provider_display_name`` in
-    models.yaml, an admin-created custom provider definition, then the built-in
+    the model catalog, an admin-created custom provider definition, then the built-in
     table. Labels with no known name are absent from the result — callers fall
     back to showing the raw label rather than a guessed one. A view that has
     the operational store uses :func:`provider_display_names`, which adds the

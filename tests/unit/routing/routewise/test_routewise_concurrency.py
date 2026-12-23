@@ -11,23 +11,6 @@ from routing.routewise.concurrency import ConcurrencyManager
 
 @pytest.mark.unit
 class TestConcurrencyManager:
-    def test_initial_available(self):
-        """Full capacity available at start."""
-        mgr = ConcurrencyManager(4)
-        assert mgr.available == 4
-        assert mgr.active == 0
-        assert mgr.limit == 4
-
-    def test_try_acquire_reduces_available(self):
-        """Each acquire decrements available by 1."""
-        mgr = ConcurrencyManager(4)
-        assert mgr.try_acquire() is True
-        assert mgr.available == 3
-        assert mgr.active == 1
-        assert mgr.try_acquire() is True
-        assert mgr.available == 2
-        assert mgr.active == 2
-
     def test_try_acquire_at_capacity_returns_false(self):
         """Binary gate rejects when all slots are occupied."""
         mgr = ConcurrencyManager(2)

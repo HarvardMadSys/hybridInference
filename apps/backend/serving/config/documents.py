@@ -19,7 +19,6 @@ cookies counted: a key there named like a cookie is not refused
 from __future__ import annotations
 
 import functools
-import hashlib
 import json
 import re
 from datetime import date
@@ -388,12 +387,15 @@ def _cached_catalog_entry_problem(
     from serving.servers.registry import catalog_entry_problems
 
     problems = catalog_entry_problems(value, default_router=default_router)
-    if not problems:
-        return None
-    shown = list(problems[:_REASONS_SHOWN])
+    return _shown_problems(problems)
+
+
+def _shown_problems(problems: list[str]) -> str | None:
+    """Join the first :data:`_REASONS_SHOWN` *problems* and count the rest; None for none."""
+    shown = problems[:_REASONS_SHOWN]
     if len(problems) > _REASONS_SHOWN:
         shown.append(f"{len(problems) - _REASONS_SHOWN} more")
-    return "; ".join(shown)
+    return "; ".join(shown) or None
 
 
 def catalog_entry_problem(
@@ -417,6 +419,24 @@ def catalog_entry_problem(
         frozenset(ADAPTER_FACTORIES),
         frozenset(_PROCESSOR_MAP),
     )
+
+
+def catalog_price_problem(text: str | None, stored: str | None = None) -> str | None:
+    """Return why the model catalog *text* holds prices that cannot charge a request.
+
+    An entry the catalog *stored* holds unchanged is not reported.
+    """
+    from serving.servers.registry import catalog_price_problems
+
+    try:
+        document = parse(text or "")
+    except DocumentError:
+        return None  # Refused by validate().
+    try:
+        before = parse(stored or "")
+    except DocumentError:
+        before = {}
+    return _shown_problems(catalog_price_problems(document, before))
 
 
 @functools.lru_cache(maxsize=32)
@@ -537,38 +557,6 @@ def _check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
         from serving.config.sso import SsoProvidersDocument
 
         SsoProvidersDocument.model_validate(value)
-
-
-def separate_secrets(
-    value: dict[str, Any], namespace: str
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """Replace legacy embedded credentials with stable secret-setting references.
-
-    Names depend only on the document and field path, never on secret contents.
-    The caller stores both the returned document and secrets in one transaction.
-    """
-    secrets: dict[str, str] = {}
-
-    def visit(item: Any, path: str, credential: bool = False) -> Any:
-        if isinstance(item, dict):
-            return {
-                key: visit(
-                    val,
-                    f"{path}/{key}",
-                    credential or _is_credential_key(key),
-                )
-                for key, val in item.items()
-            }
-        if isinstance(item, list):
-            return [visit(val, f"{path}/{index}", credential) for index, val in enumerate(item)]
-        if credential and isinstance(item, str) and item and not _REFERENCE.fullmatch(item):
-            suffix = hashlib.sha256(f"{namespace}:{path}".encode()).hexdigest()[:20].upper()
-            name = f"CATALOG_SECRET_{suffix}"
-            secrets[name] = item
-            return "${" + name + "}"
-        return item
-
-    return visit(value, ""), secrets
 
 
 def resolve_credentials(value: Any, resolver: Callable[[str], str]) -> Any:
