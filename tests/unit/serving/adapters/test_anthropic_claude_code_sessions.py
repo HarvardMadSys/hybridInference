@@ -30,14 +30,6 @@ from tests.fixtures.anthropic_upstream import (
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
-#: One session in a terminal, one with ``-p``, and one with a refused request (the
-#: classifier's, for the 1M-token context); the other recordings repeat their requests.
-REPLAYED = (
-    "2.1.341-auto-interactive-claude-opus-4.7",
-    "2.1.341-auto-print-claude-opus-5-5",
-    "2.1.341-auto-print-claude-opus-5-5-sonnet-claude-sonnet-4.6",
-)
-
 
 @pytest.fixture
 def upstream(monkeypatch):
@@ -54,12 +46,7 @@ async def _replay(request: dict[str, Any]) -> Any:
 
 
 @pytest.mark.parametrize(
-    "recorded",
-    [
-        pytest.param(request, id=name)
-        for name, request in claude_code_session_requests()
-        if name.split("#")[0] in REPLAYED
-    ],
+    "recorded", [pytest.param(request, id=name) for name, request in claude_code_session_requests()]
 )
 async def test_each_request_is_refused_or_forwarded_as_it_was_answered(upstream, recorded):
     """A refused request is refused with the message Claude Code read; any other is sent as is."""
