@@ -1,4 +1,7 @@
+import { adminTitle } from '@/config/site-metadata.server';
 import { ExperimentResultsTab } from '../../../ExperimentResultsTab';
+
+export const generateMetadata = adminTitle('Results', 'Experiments');
 
 /**
  * One experiment's results: `?experiment=<id>` names it (each experiment's

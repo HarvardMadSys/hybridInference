@@ -1,4 +1,7 @@
+import { adminTitle } from '@/config/site-metadata.server';
 import { GeoGlobe } from '@/components/features/admin/geo/GeoGlobe';
+
+export const generateMetadata = adminTitle('Request origins', 'Analytics');
 
 export default function GeoAnalyticsPage() {
   return (

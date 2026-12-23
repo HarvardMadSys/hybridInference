@@ -5733,6 +5733,14 @@
     "source": "Supported use cases",
     "text": "支持的使用场景"
   },
+  "meta.batch.title": {
+    "source": "Batch details",
+    "text": "批次详情"
+  },
+  "meta.key.title": {
+    "source": "API key details",
+    "text": "API key 详情"
+  },
   "meta.team.description": {
     "source": "The people building {app_name}.",
     "text": "{app_name} 背后的团队。"
@@ -5740,6 +5748,10 @@
   "meta.team.title": {
     "source": "Team",
     "text": "团队"
+  },
+  "meta.verify.title": {
+    "source": "Verify Email",
+    "text": "验证邮箱"
   },
   "organization.audit.access": {
     "source": "Access",
