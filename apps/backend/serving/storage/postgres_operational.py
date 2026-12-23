@@ -37,6 +37,7 @@ from serving.exceptions import (
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
     HardDeleteStateChanged,
+    KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
     PreferencesTooLargeError,
@@ -1116,6 +1117,15 @@ async def reconcile_key_quota_copies(conn: asyncpg.Connection) -> int:
 _LOGIN_NAME_INDEX = "idx_users_login_name"
 
 
+#: Revokes the keys an ``AND`` appended to it selects, with the time of it: an
+#: organization is shown a member's revoked key by that time
+#: (``serving.organizations``). A key revoked before keeps its own.
+_REVOKE_KEYS_SQL = (
+    "UPDATE api_keys SET status = 'revoked', revoked_at = COALESCE(revoked_at, NOW()) "
+    "WHERE status <> 'revoked'"
+)
+
+
 async def _insert_key(
     conn: asyncpg.Connection,
     *,
@@ -1159,13 +1169,16 @@ async def _insert_key(
         metadata = json.dumps(metadata)
 
     await _lock_account_keys(conn, user_id)
-    # A suspension revokes every key of the account under this lock. A create
-    # that waited for it (a delete of the account's organization holds the lock
-    # of all accounts) would insert a live key after that, on a suspended
-    # account. An id with no account row, which an administrator may mint a key
-    # for, is not refused.
-    if await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id) == "suspended":
+    # A suspension or a deletion revokes every key of the account under this
+    # lock. A create that waited for it (a delete of the account's organization
+    # holds the lock of all accounts) would insert a live key after that, one
+    # that works once the account is resumed. An id with no account row, which
+    # an administrator may mint a key for, is not refused.
+    owner_status = await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id)
+    if owner_status == "suspended":
         raise KeyOwnerSuspendedError
+    if owner_status == "deleted":
+        raise KeyOwnerDeletedError
     # The status and expiry an administrator set on the account's keys are the
     # account's (``update_key``). Suspended keys are not active ones, so the
     # ceiling below would not stop a key that undoes their suspension, and a
@@ -1767,9 +1780,7 @@ class PostgresOperationalStore(
             ids,
             *columns.values(),
         )
-        await conn.execute(
-            "UPDATE api_keys SET status = 'revoked' WHERE user_id = ANY($1::text[])", ids
-        )
+        await conn.execute(f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[])", ids)
         await conn.execute(
             "UPDATE auth_sessions SET revoked = TRUE "
             "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
@@ -1838,8 +1849,7 @@ class PostgresOperationalStore(
             if role is not None:
                 details["role"] = role
             await conn.execute(
-                "UPDATE api_keys SET status = 'revoked' "
-                "WHERE (account_id = $1 OR user_id = $1) AND status = 'active'",
+                f"{_REVOKE_KEYS_SQL} AND (account_id = $1 OR user_id = $1) AND status = 'active'",
                 user_id,
             )
             await self._forget_phone_challenges(conn, user_id, erase_attempts=False)
@@ -2939,6 +2949,8 @@ class PostgresOperationalStore(
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            KeyOwnerDeletedError: The account is deleted, likewise (a
+                :class:`KeyOwnerSuspendedError`).
             AccountKeysSuspendedError: One of the account's unrevoked keys is
                 suspended (a :class:`KeyOwnerSuspendedError`).
             AccountKeysExpiredError: The soonest expiry of the account's
@@ -3365,11 +3377,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, account_id)
             revoked = await conn.fetchrow(
-                """
-                UPDATE api_keys SET status = 'revoked'
-                WHERE account_id = $1 AND key_prefix = $2 AND status = 'active'
-                RETURNING user_id
-                """,
+                f"{_REVOKE_KEYS_SQL} AND account_id = $1 AND key_prefix = $2 AND status = 'active' "
+                "RETURNING user_id",
                 account_id,
                 key_prefix,
             )
@@ -3626,6 +3635,8 @@ class PostgresOperationalStore(
                 continue
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
+        if fields.get("status") == "revoked":
+            set_parts.append("revoked_at = NOW()")
         sql = (
             f"UPDATE api_keys SET {', '.join(set_parts)} WHERE user_id = $1 AND status <> 'revoked'"
         )
@@ -3654,7 +3665,7 @@ class PostgresOperationalStore(
                 await conn.execute("DELETE FROM api_key_daily_cost WHERE user_id = $1", user_id)
             else:
                 await conn.execute(
-                    "UPDATE api_keys SET status = 'revoked' WHERE user_id = $1",
+                    f"{_REVOKE_KEYS_SQL} AND user_id = $1",
                     user_id,
                 )
 
