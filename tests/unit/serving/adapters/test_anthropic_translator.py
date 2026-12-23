@@ -13,7 +13,7 @@ from serving.adapters.anthropic_translator import (
     OpenAIToAnthropicStreamTranslator,
     _ToolArguments,
     anthropic_request_to_openai,
-    extract_anthropic_usage_from_sse,
+    extract_anthropic_usage_from_event,
     normalize_inline_system,
 )
 
@@ -1375,58 +1375,40 @@ def test_stream_invalid_index_behind_open_tool_aborts_with_a_closed_lifecycle():
 
 
 @pytest.mark.parametrize(
-    ("chunk", "expected"),
+    ("message_usage", "delta_usage"),
     [
         pytest.param(
-            b"event: message_start\n"
-            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":42,'
-            b'"cache_creation_input_tokens":3,"cache_read_input_tokens":7}}}\n\n'
-            b"event: message_delta\n"
-            b'data: {"type":"message_delta","usage":{"output_tokens":99}}\n\n',
             {
                 "input_tokens": 42,
-                "output_tokens": 99,
                 "cache_creation_input_tokens": 3,
                 "cache_read_input_tokens": 7,
             },
+            {"output_tokens": 99},
             id="cache-tokens-on-message-start",
         ),
         # Cache fields can also arrive on the final message_delta.
         pytest.param(
-            b"event: message_start\n"
-            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":10}}}\n\n'
-            b"event: message_delta\n"
-            b'data: {"type":"message_delta","usage":{"output_tokens":99,'
-            b'"cache_read_input_tokens":40,"cache_creation_input_tokens":5}}\n\n',
+            {"input_tokens": 42},
             {
-                "input_tokens": 10,
                 "output_tokens": 99,
-                "cache_creation_input_tokens": 5,
-                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 7,
             },
             id="cache-tokens-on-message-delta",
         ),
-        pytest.param(
-            b"garbage\n\n",
-            {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-            },
-            id="garbage-silently-ignored",
-        ),
     ],
 )
-def test_extract_usage_from_anthropic_sse(chunk, expected):
-    usage = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
+def test_extract_usage_from_anthropic_events(message_usage, delta_usage):
+    usage: dict[str, int] = {}
+    start = {"type": "message_start", "message": {"id": "x", "usage": message_usage}}
+    extract_anthropic_usage_from_event(start, usage)
+    extract_anthropic_usage_from_event({"type": "message_delta", "usage": delta_usage}, usage)
+    assert usage == {
+        "input_tokens": 42,
+        "output_tokens": 99,
+        "cache_creation_input_tokens": 3,
+        "cache_read_input_tokens": 7,
     }
-    extract_anthropic_usage_from_sse(chunk, usage)
-    assert usage == expected
 
 
 # ---------------------------------------------------------------------------

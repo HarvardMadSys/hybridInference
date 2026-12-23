@@ -53,7 +53,7 @@ class _ReferenceParser:
         while "\n\n" in self._buffer:
             frame, self._buffer = self._buffer.split("\n\n", 1)
             if frame.strip():
-                messages.append(SSEParser._parse_frame(frame))
+                messages.append(SSEParser._parse_normalized_frame(frame))
         return messages
 
     def flush(self) -> list[SSEMessage]:
@@ -61,7 +61,7 @@ class _ReferenceParser:
         self._buffer = self._pending_cr = ""
         if not residue.strip():
             return []
-        message = SSEParser._parse_frame(residue)
+        message = SSEParser._parse_normalized_frame(residue)
         return [message] if message.data else []
 
 

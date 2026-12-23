@@ -588,9 +588,6 @@ class NimbusRouter:
                 )
         return problems
 
-    def _route_endpoints(self) -> frozenset[str]:
-        return frozenset(endpoint_id_for_adapter(adapter) for adapter in self._adapters())
-
     def _local_scope(self) -> frozenset[str]:
         """Return the model's declared endpoints, read from the live table."""
         return CanonicalEndpointIds(
