@@ -13,7 +13,8 @@ in the route's ``supported_params`` or the route declares a
 ``serving.adapters.reasoning_effort``). Every surface
 reaches it the same way: ``/v1/chat/completions`` passes the field through,
 ``/v1/responses`` maps ``reasoning.effort`` onto it, and ``/v1/messages`` maps
-``output_config.effort`` onto it only for a value in the declared domain
+``output_config.effort`` onto it only for a value in the declared domain, or
+``xhigh`` lowered to a declared ``high``
 (``anthropic_messages._apply_reasoning_effort``). So an adapter is
 
 - **known, with a domain** -- a route with a ``reasoning_effort_map``: its
@@ -32,7 +33,9 @@ reaches it the same way: ``/v1/chat/completions`` passes the field through,
 **Per model.** A model is listed once, by its canonical id, with the routes of
 the entry the listing shows; any of them may serve a request. A value is
 published only if every route delivers it: one unknown route makes the model
-unknown, and routes that share no value publish an empty domain.
+unknown, and routes that share no value publish an empty domain. ``xhigh`` is
+not published where Messages would lower it: the listing names what a model
+runs at.
 
 Unknown publishes nothing, which is also what a gateway predating this field
 answers, so a client cannot mistake missing knowledge for "no effort".
