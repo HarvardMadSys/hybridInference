@@ -64,7 +64,9 @@ The gateway awaits `fetch(operational_store, services)`; RouteWise passes
 (`label`, `used`, `limit`, `unit`, optional timezone-aware `reset_at`), and
 turns its own failures into results instead of raising. A route's
 `quota_source.provider`, `usage_label` and `unit` must match a result and row
-exactly. For Admin, optional `display_label` and `display_unit` can clarify a
+exactly; the provider name is yours to choose.
+
+For Admin, optional `display_label` and `display_unit` can clarify a
 window or unit without changing those identifiers. They do not convert values.
 Use `%` for a percentage measured out of 100.
 
