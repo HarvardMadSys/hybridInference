@@ -146,7 +146,15 @@ def test_each_smtp_failure_is_explained_by_what_failed(error, stage, expected):
     ],
 )
 def test_each_smtp_failure_says_whose_it_is(error, stage, kind):
-    assert email._smtp_failure_kind(error, stage) == kind
+    assert email._smtp_failure_kind(error, stage, "noreply@localhost") == kind
+
+
+def test_a_sender_the_server_cannot_take_is_the_settings_failure():
+    """No message leaves with it, so it must alert though a recipient's does not."""
+    error, sender = smtplib.SMTPNotSupportedError("no"), "noreply@例え.jp"
+
+    assert email._smtp_failure_kind(error, "send", sender) == "settings"
+    assert sender in email._smtp_failure(error, "send", WHERE, sender)
 
 
 def _delivery_records(caplog) -> list:

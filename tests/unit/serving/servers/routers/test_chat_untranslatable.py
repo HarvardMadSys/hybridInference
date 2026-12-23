@@ -19,10 +19,12 @@ from httpx import ASGITransport, AsyncClient
 
 from routing.endpoint_health import _CircuitState
 from serving.adapters.anthropic import AnthropicAdapter
+from serving.adapters.anthropic_translator import UntranslatableRequest
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
 from serving.adapters.gemini import GeminiAdapter
 from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.adapters.profiles import ProviderProfile, normalize_tools_for_profile
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 HI = {"role": "user", "content": "hi"}
@@ -49,16 +51,6 @@ BAD_CALL_ID = {
 BAD_TOOL_TEXT = {
     "messages": [{"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": 5}]}]
 }
-
-
-def _nested_schema(depth: int) -> dict:
-    schema: dict = {}
-    for _ in range(depth):
-        schema = {"items": schema}
-    return {
-        "messages": [HI],
-        "tools": [{"type": "function", "function": {"name": "f", "parameters": schema}}],
-    }
 
 
 def _adapter(cls: type, profile: str | None = None):
@@ -133,7 +125,6 @@ def _uncharged(router) -> None:
         pytest.param(GeminiAdapter, None, BAD_TOOL_CHOICE, id="gemini-tool-choice"),
         pytest.param(GeminiAdapter, None, BAD_TOOL_TEXT, id="gemini-tool-result"),
         pytest.param(OpenAICompatAdapter, "minimax", BAD_CALL_ID, id="minimax-call-id"),
-        pytest.param(OpenAICompatAdapter, "kimi", _nested_schema(1200), id="kimi-schema"),
     ],
 )
 async def test_an_unreadable_chat_body_is_the_callers_400(
@@ -186,3 +177,15 @@ async def test_an_upstream_reply_that_cannot_be_read_is_still_the_endpoints(monk
 
     with pytest.raises(AttributeError):
         await adapter.chat_completion([HI])
+
+
+def test_a_tool_schema_nested_too_deep_to_normalize_is_the_callers_400():
+    """Called directly: not every supported Python can encode the body for a request."""
+    schema: dict = {}
+    for _ in range(1200):
+        schema = {"items": schema}
+    tools = [{"type": "function", "function": {"name": "f", "parameters": schema}}]
+
+    with pytest.raises(UntranslatableRequest) as refused:
+        normalize_tools_for_profile(ProviderProfile.KIMI, tools)
+    assert refused.value.status == 400
