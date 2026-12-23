@@ -508,7 +508,7 @@ that bypasses admission invalidates its view of the queue.
 These requests go straight to the cloud routes:
 
 - a `tool_choice` that forces a call;
-- `parallel_tool_calls: false`;
+- `parallel_tool_calls: false` with nonempty `tools` and `tool_choice` other than `none`;
 - the legacy `functions` and `function_call` fields;
 - a `response_format` other than text that the route doesn't take.
 
