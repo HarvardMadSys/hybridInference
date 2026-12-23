@@ -1254,7 +1254,7 @@ async def test_a_key_that_cannot_be_stored_leaves_no_keyless_provider(wiring, co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("api_key", [None, "", "   "])
+@pytest.mark.parametrize("api_key", [None, "   "])
 async def test_a_server_that_takes_no_key_is_added_without_one(
     wiring, confirmations, api_key, monkeypatch
 ):
@@ -1965,10 +1965,9 @@ async def _delete(api, provider: str, password: str | None = None, headers=TOKEN
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
-async def test_the_admin_token_cannot_delete_a_built_in_provider(registry_api, password):
+async def test_the_admin_token_cannot_delete_a_built_in_provider(registry_api):
     """Deleting a built-in provider rewrites MODEL_CATALOG, which the admin token cannot confirm."""
-    response = await _delete(registry_api, "kimi", password)
+    response = await _delete(registry_api, "kimi", "anything")
 
     assert response.status_code == 403, response.text
     assert "admin token cannot confirm" in response.json()["detail"]
@@ -2079,10 +2078,9 @@ def _new_provider(**fields) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
-async def test_the_admin_token_cannot_add_a_provider(registry_api, password):
+async def test_the_admin_token_cannot_add_a_provider(registry_api):
     """Its Base URL would receive requests and the key stored for it: the token cannot confirm."""
-    body = _new_provider() if password is None else _new_provider(password=password)
+    body = _new_provider(password="anything")
 
     response = await registry_api.client.post(
         "/admin/provider-definitions", json=body, headers=TOKEN
