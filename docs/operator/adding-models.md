@@ -187,8 +187,8 @@ are always forwarded. Chat Completions also takes `max_completion_tokens`,
 OpenAI's newer name for `max_tokens`, and forwards the smaller of the two as
 `max_tokens`. On OpenAI-compatible routes, `seed`, `top_k`, `min_p`,
 the penalties, `logprobs` with `top_logprobs` or vLLM's `logprob_token_ids`,
-`reasoning_effort` and `thinking` are forwarded only when `supported_params`
-lists them, except that a route with a
+`reasoning_effort`, `thinking` and `parallel_tool_calls` (with `tools`) are
+forwarded only when `supported_params` lists them, except that a route with a
 [map](#mapping-reasoning-effort-levels-on-a-route) always forwards
 `reasoning_effort`. Unlike the others, `logprob_token_ids` is never dropped. A
 Chat Completions request that carries it gets a 400 unless the model lists it

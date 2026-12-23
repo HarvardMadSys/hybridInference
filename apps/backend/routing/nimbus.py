@@ -125,7 +125,7 @@ def unsupported_locally(params: Mapping[str, Any]) -> str | None:
         return "response_format"
     if params.get("tool_choice") not in (None, "auto", "none"):
         return "tool_choice"
-    if params.get("parallel_tool_calls") is False:
+    if params.get("parallel_tool_calls") is False and _asks_for_tools(params):
         return "parallel_tool_calls"
     if "functions" in params or "function_call" in params:
         return "functions"

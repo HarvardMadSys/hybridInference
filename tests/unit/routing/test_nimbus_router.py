@@ -260,7 +260,11 @@ def test_nimbus_params_refuse_what_they_cannot_mean(params):
         ({"response_format": {"type": "structural_tag"}}, "response_format"),
         ({"tool_choice": "required"}, "tool_choice"),
         ({"tool_choice": {"type": "function", "function": {"name": "f"}}}, "tool_choice"),
-        ({"parallel_tool_calls": False}, "parallel_tool_calls"),
+        ({"parallel_tool_calls": False}, None),
+        ({"tools": [], "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "tool_choice": "none", "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "parallel_tool_calls": True}, None),
+        ({"tools": [{}], "parallel_tool_calls": False}, "parallel_tool_calls"),
         ({"functions": [{}]}, "functions"),
     ],
 )
@@ -859,7 +863,7 @@ async def test_only_one_process_is_asked():
     [
         {"response_format": {"type": "json_object"}},
         {"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"},
-        {"parallel_tool_calls": False},
+        {"tools": [{"type": "function", "function": {"name": "f"}}], "parallel_tool_calls": False},
     ],
 )
 async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
@@ -872,6 +876,13 @@ async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
     assert _routing(chunks)["nimbus"] == {"destination": "remote"}
     assert process.calls == 0
+
+
+async def test_serial_tool_flag_without_tools_stays_local():
+    process, cloud = _Process(supports_tools=False), _Cloud()
+    chunks = await _stream(await _nimbus(process, cloud), parallel_tool_calls=False)
+    assert _content(chunks) == "engine"
+    assert cloud.calls == 0
 
 
 async def test_tools_go_to_a_process_whose_route_takes_them_and_past_one_that_does_not():
