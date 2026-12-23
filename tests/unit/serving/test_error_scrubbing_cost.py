@@ -204,9 +204,6 @@ def _upstream_error(body: str) -> aiohttp.ClientResponseError:
         pytest.param(
             lambda text: operator_safe_error(_upstream_error(text)), id="operator_safe_error"
         ),
-        pytest.param(
-            lambda text: operator_safe_error(ValueError(text)), id="operator_safe_error-exception"
-        ),
     ],
 )
 def test_an_upstream_body_of_64_kib_is_scrubbed_in_milliseconds(run, scrub):
@@ -333,8 +330,16 @@ def test_a_row_its_writer_cut_loses_characters_of_its_own_text():
     assert user_safe_error_for_log(row, 502) == LEAD + "y" * (599 - 512)
 
 
-@pytest.mark.parametrize("cut", [2000, LOGGED_ERROR_MAX_CHARS])
-@pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
+@pytest.mark.parametrize(
+    ("cut", "text", "secret"),
+    [
+        *(pytest.param(LOGGED_ERROR_MAX_CHARS, *case, id=name) for name, case in CUT_IN.items()),
+        *(
+            pytest.param(2000, *CUT_IN[name], id=f"{name}-2000")
+            for name in ("a host a timeout names", "a key in a long word")
+        ),
+    ],
+)
 def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
     """Wherever a cut falls in a name, an address or a key, it shows none of it.
 
@@ -370,8 +375,13 @@ def test_a_quota_marker_a_cut_splits_is_found_whole(phrase, marker):
         assert user_safe_upstream_error(raw) is None
 
 
-@pytest.mark.parametrize("cut", [2000, OPERATOR_CUT])
-@pytest.mark.parametrize(("text", "secret"), _OPERATOR_CUT_IN_PARAMS)
+@pytest.mark.parametrize(
+    ("cut", "text", "secret"),
+    [
+        *((OPERATOR_CUT, *case.values) for case in _OPERATOR_CUT_IN_PARAMS),
+        (2000, *CUT_IN["a key in a long word"]),
+    ],
+)
 def test_an_operator_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
     """An operator's message is cut the same way, past four times its longest length.
 

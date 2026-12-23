@@ -384,6 +384,34 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode, params):
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
+@pytest.mark.parametrize("offloaded", [False, True], ids=["local", "offloaded"])
+@pytest.mark.parametrize("params", [{}, {"routewise": {}}], ids=["fixed", "routewise"])
+async def test_a_request_never_scans_the_catalog(mode, offloaded, params, monkeypatch):
+    process = _Process(answer_with=_declined() if offloaded else None)
+    cloud = _Cloud()
+    table = _fixed(process, cloud)
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT, **params})
+    router.attach_route_table(table, model_scope={MODEL})
+    await router.start()
+    scans = []
+    scan = table._effective_routes_locked
+    monkeypatch.setattr(
+        table, "_effective_routes_locked", lambda **kwargs: scans.append(1) or scan(**kwargs)
+    )
+
+    try:
+        if mode == "stream":
+            await _stream(router)
+        else:
+            await router.chat_completion(MODEL, MESSAGES)
+    finally:
+        await router.stop()
+
+    assert (process.calls, cloud.calls) == (1, int(offloaded))
+    assert len(scans) == 0
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
 @pytest.mark.parametrize("fail_primary", [False, True], ids=["primary", "fallback"])
 async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monkeypatch):
     monkeypatch.setattr("routing.routers.AFFINITY_ENABLED", True)
@@ -1121,19 +1149,10 @@ def test_route_problems_rejects_resource_provider_type_on_admission_route(
         router.attach_route_table(_fixed(process, cloud), model_scope={MODEL})
 
 
-def _nimbus_catalog_example(path: Path) -> dict[str, Any]:
-    """Return the one ``router: nimbus`` JSON example a Markdown page shows."""
-    blocks = re.findall(r"```json\n(.*?)\n```", path.read_text(), flags=re.DOTALL)
+def test_routing_guide_nimbus_example_has_valid_router_params() -> None:
+    guide = Path(__file__).resolve().parents[3] / "docs" / "operator" / "routing.md"
+    blocks = re.findall(r"```json\n(.*?)\n```", guide.read_text(), flags=re.DOTALL)
     examples = [json.loads(b) for b in blocks if '"router": "nimbus"' in b]
-    assert len(examples) == 1, f"{path.name} should show one router: nimbus example"
-    return examples[0]
 
-
-def test_routing_page_nimbus_example_matches_the_routing_guide() -> None:
-    """ROUTING.md repeats the guide's catalog entry; the two must not drift apart."""
-    repo = Path(__file__).resolve().parents[3]
-    page = _nimbus_catalog_example(repo / "ROUTING.md")
-    guide = _nimbus_catalog_example(repo / "docs" / "operator" / "routing.md")
-
-    assert page == guide
-    validate_router_config("nimbus", page["models"][0]["router_params"])
+    assert len(examples) == 1, "the guide should show one router: nimbus example"
+    validate_router_config("nimbus", examples[0]["models"][0]["router_params"])

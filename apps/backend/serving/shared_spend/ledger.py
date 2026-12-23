@@ -156,10 +156,6 @@ _UNAVAILABLE_ALERT_SECONDS = 60.0
 #: A failed connection (class 08) is retried too (:func:`_retryable`).
 _RETRY_ADMISSION_SQLSTATES = frozenset({"23505", "40001", "40P01"})
 
-#: Settlement outcomes after which a member's liability is no longer held
-#: anywhere this process can see: kept here, counted and reported.
-_UNACCOUNTED_OUTCOMES = frozenset({"missing", "mismatch"})
-
 
 def _display_amount(value: float | Decimal) -> float | str:
     """A ledger amount in a report: dollars to six places on USD, exact on a native ledger."""

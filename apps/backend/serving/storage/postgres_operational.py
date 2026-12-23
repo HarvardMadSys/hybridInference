@@ -2183,10 +2183,12 @@ class PostgresOperationalStore(
 
         All filters are applied in SQL so ``total``, the returned rows, and
         pagination are consistent. Spend today and this month (``usage_today``,
-        ``usage_month``) and the cost sorts sum the users' ``api_logs`` costs,
-        read through the daily rollup in :mod:`serving.storage.user_usage_rollup`
+        ``usage_month``), the cost sorts and ``min_cost_month`` sum the users'
+        ``api_logs`` costs, read through the daily rollup in
+        :mod:`serving.storage.user_usage_rollup`
         (:func:`~serving.storage.user_usage_rollup.cost_windows_sql`); the
-        cost filters sum the rows themselves, in correlated subqueries.
+        filters on today's spend sum the rows themselves, in correlated
+        subqueries.
         ``usage_alltime`` comes from ``user_daily_cost``, except when sorting
         by ``cost_alltime``, which reads ``api_logs`` through the rollup too.
 
@@ -2349,14 +2351,6 @@ class PostgresOperationalStore(
                 f">= ${len(filter_params) + 1}"
             )
             filter_params.append(policy.from_usd(min_cost_today))
-        if min_cost_month is not None:
-            where_clauses.append(
-                f"COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
-                f"  WHERE l.user_id = u.id "
-                f"    AND l.timestamp >= (date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')), 0) "
-                f">= ${len(filter_params) + 1}"
-            )
-            filter_params.append(policy.from_usd(min_cost_month))
         if quota_state in ("near", "over"):
             # threshold: 0.80 for near, 1.00 for over.
             threshold = "0.80" if quota_state == "near" else "1.00"
@@ -2430,17 +2424,40 @@ class PostgresOperationalStore(
         }
         order_clause = _sort_clauses[sort_by]
 
+        # The month's spend of the users every other filter keeps, read as for
+        # the cost sorts. A user without a row spent 0. Its placeholder follows
+        # the other filters' in both queries.
+        month_filter_sql = ""
+        if min_cost_month is not None:
+            filter_params.append(policy.from_usd(min_cost_month))
+            month_filter_sql = f"WHERE COALESCE(uc.month_cost_amount, 0) >= ${len(filter_params)}"
+        reads_costs = cost_sort_window is not None or min_cost_month is not None
+
         limit_idx = len(filter_params) + 1
         offset_idx = len(filter_params) + 2
         query_params = [*filter_params, limit, offset]
 
         async with self._pool.acquire() as conn:
-            # Total count — uses the SAME WHERE clause as the row query,
+            # Total count — uses the SAME filters as the row query,
             # so total reflects every applied filter.
-            count_row = await conn.fetchrow(
-                f"SELECT COUNT(*) as total FROM users u {where_sql}",
-                *filter_params,
-            )
+            if month_filter_sql:
+                month_costs = user_usage_rollup.cost_windows_sql(
+                    "IN (SELECT id FROM filtered_users)", ("month",)
+                )
+                async with conn.transaction():
+                    await conn.execute(user_usage_rollup.NO_JIT_SQL)
+                    count_row = await conn.fetchrow(
+                        f"WITH filtered_users AS (SELECT u.id FROM users u {where_sql}), "
+                        f"usage_costs AS ({month_costs}) "
+                        f"SELECT COUNT(*) AS total FROM filtered_users fu "
+                        f"LEFT JOIN usage_costs uc ON uc.user_id = fu.id {month_filter_sql}",
+                        *filter_params,
+                    )
+            else:
+                count_row = await conn.fetchrow(
+                    f"SELECT COUNT(*) as total FROM users u {where_sql}",
+                    *filter_params,
+                )
             total = count_row["total"] if count_row else 0
 
             # Status and tier counts, unfiltered, in one pass. The list filters
@@ -2504,12 +2521,12 @@ class PostgresOperationalStore(
             join_parts: list[str] = []
             select_extras: list[str] = []
 
-            if cost_sort_window is not None:
-                # Every filtered user's spend in the window, so the sort
-                # applies before LIMIT/OFFSET, and today's and this month's
-                # beside it, which the page shows: one statement reads the
-                # rows still counted live once.
-                cost_windows = tuple(dict.fromkeys(("today", "month", cost_sort_window)))
+            if reads_costs:
+                # Every filtered user's spend in the window, so the sort and
+                # ``min_cost_month`` apply before LIMIT/OFFSET, and today's
+                # and this month's beside it, which the page shows: one
+                # statement reads the rows still counted live once.
+                cost_windows = tuple(dict.fromkeys(("today", "month", cost_sort_window or "month")))
                 usage_costs = user_usage_rollup.cost_windows_sql(
                     "IN (SELECT id FROM filtered_users)", cost_windows
                 )
@@ -2535,11 +2552,12 @@ class PostgresOperationalStore(
             ctes = ", ".join(cte_parts)
 
             async with conn.transaction():
-                if needs_usage_sort or cost_sort_window is not None:
+                if needs_usage_sort or reads_costs:
                     await conn.execute(user_usage_rollup.NO_JIT_SQL)
                 rows = await conn.fetch(
                     f"WITH {ctes} "
                     f"SELECT fu.*{extra_cols} FROM filtered_users fu {joins} "
+                    f"{month_filter_sql} "
                     f"ORDER BY {order_clause} "
                     f"LIMIT ${limit_idx} OFFSET ${offset_idx}",
                     *query_params,
@@ -2553,8 +2571,8 @@ class PostgresOperationalStore(
             user_ids = [row["id"] for row in rows]
 
             # Today's and this month's spend, in one statement through the
-            # rollup, unless a cost sort returned them above.
-            if cost_sort_window is None:
+            # rollup, unless the query above returned them.
+            if not reads_costs:
                 page_costs = await user_usage_rollup.fetch_costs(conn, user_ids, ("today", "month"))
             else:
                 page_costs = {}

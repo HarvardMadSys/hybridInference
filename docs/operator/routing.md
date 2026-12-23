@@ -332,7 +332,8 @@ same model.
 on routes: `provider_type: on_demand | quota | concurrency`, `pricing:`,
 `quota: {limit}` with a `quota_source:`, `concurrency: {limit}`, and
 `quota_pool:` / `concurrency_pool:` ids for routes that share a subscription.
-A resource limit in `router_params:` fails at boot. The retired keys
+A model with a resource limit in `router_params:` is skipped at startup and
+logged. The retired keys
 `prefill_load_routing_enabled`, `prefill_load_scale_ms_per_1k`,
 `prefill_load_max_penalty_ms` and `latency_min_samples` are ignored with a
 warning; remove them.
@@ -390,8 +391,9 @@ DELETE /admin/routewise/model-settings/{key}?model_id=<model-id>
 ```
 
 Aliases use their canonical model's settings, and `DELETE` restores the
-inherited value. `GET`/`PATCH /admin/routewise/settings` sets the fallback for
-models with no override or `router_params:` value.
+inherited value. `PATCH /admin/routewise/settings/{key}` sets the fallback for
+models with no override or `router_params:` value;
+`GET /admin/routewise/settings` lists the fallbacks.
 
 ## Nimbus admission
 

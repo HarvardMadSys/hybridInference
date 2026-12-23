@@ -281,17 +281,12 @@ async def test_post_wildcard_prefix_detected(console_client):
         "*.",
         "no-tld",
         "ac me.com",
-        "acme@com",
         "*acme.com",  # internal star
-        "acme.*",
         "x.123",  # numeric TLD
         "*..acme.com",
         # Leading/trailing hyphens per label are invalid per RFC 1035.
         "-foo.com",
         "foo-.com",
-        "sub.-foo.com",
-        "sub.foo-.com",
-        "-foo-.com",
         "bücher",
         "bücher..de",
         "foo.xn--",

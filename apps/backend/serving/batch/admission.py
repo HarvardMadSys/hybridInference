@@ -34,6 +34,7 @@ goes through the same sequence:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -52,12 +53,18 @@ from serving.storage.batch_store import (
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from serving.batch.config import BatchConfig
+    from serving.batch.schemas import BatchRequestItem
 
 logger = get_logger(__name__)
 
 IDEMPOTENCY_HEADER = "idempotency-key"
 _MAX_IDEMPOTENCY_KEY = 255
+
+#: Characters of requests a digest covers between two turns of the event loop.
+_DIGEST_YIELD_CHARS = 1024 * 1024
 
 
 def idempotency_key(request: Request) -> str | None:
@@ -84,6 +91,37 @@ def request_digest(surface: str, **parts: Any) -> str:
         {"surface": surface, **parts}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def inline_request_digest(
+    surface: str, requests: Iterable[BatchRequestItem], **parts: Any
+) -> str:
+    """:func:`request_digest` of an inline create, hashed one request at a time.
+
+    The digest must equal the one-pass digest to the byte, or the keys already
+    stored would answer a replay with 409. The event loop gets a turn after
+    every :data:`_DIGEST_YIELD_CHARS`: the requests may be tens of megabytes.
+    """
+    encode = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode
+    digest = hashlib.sha256()
+    pending = 0
+    fields = {"surface": surface, "requests": None, **parts}
+    for position, name in enumerate(sorted(fields)):
+        digest.update((b"," if position else b"{") + encode(name).encode() + b":")
+        if name != "requests":
+            digest.update(encode(fields[name]).encode())
+            continue
+        digest.update(b"[")
+        for index, request in enumerate(requests):
+            text = encode(request.model_dump(mode="json"))
+            digest.update((b"," if index else b"") + text.encode())
+            pending += len(text)
+            if pending >= _DIGEST_YIELD_CHARS:
+                pending = 0
+                await asyncio.sleep(0)
+        digest.update(b"]")
+    digest.update(b"}")
+    return digest.hexdigest()
 
 
 async def find_replay(

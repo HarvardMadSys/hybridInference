@@ -251,6 +251,31 @@ async def test_a_non_streaming_post_opens_with_the_connect_bounds(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_forwarded_request_opens_with_the_connect_bounds(monkeypatch):
+    seen: list[dict] = []
+
+    class _Session:
+        def request(self, *_a, **kwargs):
+            seen.append(kwargs)
+            return _JsonResp()
+
+    async def _ensure(_self):
+        return _Session()
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _ensure)
+
+    status, body, _type = await AsyncHTTPClient.shared().request(
+        "GET", "http://up/v1/files", timeout=aiohttp.ClientTimeout(total=600, sock_read=45)
+    )
+
+    assert (status, body) == (200, b'{"ok": true}')
+    (kwargs,) = seen
+    assert (kwargs["timeout"].total, kwargs["timeout"].sock_read) == (600, 45)
+    assert kwargs["timeout"].connect == STREAM_CONNECT_TIMEOUT_S
+    assert kwargs["timeout"].sock_connect == STREAM_SOCK_CONNECT_TIMEOUT_S
+
+
+@pytest.mark.asyncio
 async def test_the_session_default_bounds_the_connect_too():
     client = AsyncHTTPClient()
     try:

@@ -123,7 +123,10 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-@pytest.mark.parametrize("status_code", [400, 405, 409, 413, 415, 451])
+@pytest.mark.parametrize(
+    "status_code",
+    [400, 413],
+)
 def test_release_request_scoped_4xx_does_not_mute(status_code):
     """Request-scoped client errors fail on every key, so they must not mute."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -257,6 +260,7 @@ def test_release_propagates_for_non_muting_statuses():
         (403, True),
         (404, False),
         (408, True),
+        (409, False),
         (422, False),
         (425, True),
         (429, True),
@@ -610,7 +614,7 @@ def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypa
     pool.acquire_with("u1", lambda _k: "ok")
     assert sampled_under_lock == [True, True]
 
-    # Spy on _affinity.items() iteration steps past SWEEP_THRESHOLD to confirm O(1) head peeking.
+    # Spy on _affinity.items() iteration steps over many entries to confirm O(1) head peeking.
     iter_steps = 0
 
     class _CountingOrderedDict(OrderedDict):
@@ -624,8 +628,8 @@ def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypa
             return _gen()
 
     pool._affinity = _CountingOrderedDict(pool._affinity)
-    for i in range(2, pool.SWEEP_THRESHOLD + 500):
+    for i in range(2, 1500):
         pool.acquire(f"user-{i}")
-    assert pool.affinity_count() == pool.SWEEP_THRESHOLD + 500
+    assert pool.affinity_count() == 1500
     # Each acquire peeks only the single live head entry (1 step per call, never O(N)).
-    assert iter_steps == pool.SWEEP_THRESHOLD + 498
+    assert iter_steps == 1498

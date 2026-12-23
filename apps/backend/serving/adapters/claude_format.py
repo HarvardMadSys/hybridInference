@@ -537,13 +537,6 @@ class ToolCallAccumulator:
         """Return all completed tool calls (may be empty)."""
         return self._completed
 
-    def reset(self) -> None:
-        """Clear all accumulated state."""
-        self._current_tool = None
-        self._input_pieces = []
-        self._current_index = 0
-        self._completed = []
-
 
 def is_output_event(event: dict[str, Any]) -> bool:
     """Return whether a Claude SSE event carries generated content.

@@ -427,8 +427,11 @@ def test_json_sent_as_text_counts_as_one_string():
 _ESCAPED = ["C:\\Users\\", 'say "hi"', 'a \\" b', '\\\\"\\', "é😀\u2028"]
 
 
-@pytest.mark.parametrize("ensure_ascii", [True, False], ids=["ascii", "utf-8"])
-@pytest.mark.parametrize("text", _ESCAPED)
+@pytest.mark.parametrize(
+    ("text", "ensure_ascii"),
+    # Only the last text is written differently as UTF-8.
+    [*((text, True) for text in _ESCAPED), (_ESCAPED[-1], False)],
+)
 def test_punctuation_in_text_does_not_count_whatever_its_escapes(text, ensure_ascii):
     """Each string counts its own two quotes, however its text escapes them."""
     filler = (text + ',:[{"}]') * 200_000

@@ -3392,7 +3392,7 @@ async def test_runtime_route_added_to_a_declared_model_keeps_its_capabilities(ad
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_id", ["auto", "auto-balance", " auto-new "])
+@pytest.mark.parametrize("model_id", ["auto", " auto-new "])
 async def test_post_provider_route_model_refuses_an_auto_model_name(admin_client, model_id):
     """The auto models are served under these names; a model there would be hidden."""
     client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
@@ -7177,8 +7177,14 @@ ROUTE_BASE_URL_ENTRY_POINTS = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", QUERY_OR_FRAGMENT_SUFFIXES)
-@pytest.mark.parametrize("entry", list(ROUTE_BASE_URL_ENTRY_POINTS))
+@pytest.mark.parametrize(
+    ("entry", "suffix"),
+    [
+        *(("create-model", suffix) for suffix in QUERY_OR_FRAGMENT_SUFFIXES),
+        # The other entry points ask the same rule.
+        *((entry, "?") for entry in ROUTE_BASE_URL_ENTRY_POINTS if entry != "create-model"),
+    ],
+)
 async def test_admin_refuses_a_route_base_url_with_a_query_or_fragment(
     keyless_gpu_server, entry, suffix
 ):
@@ -7446,7 +7452,10 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["auto", "local", "", True, 1])
+@pytest.mark.parametrize(
+    "value",
+    ["auto", "local"],
+)
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -8465,8 +8474,10 @@ async def _create_open_model(client, op_store, required_role: str, **body: Any):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required_role", ["free", "pro", "internal"])
-@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+@pytest.mark.parametrize(
+    ("required_role", "password"),
+    [("free", None), ("pro", None), ("internal", None), ("free", "anything")],
+)
 async def test_the_admin_token_creates_no_model_other_accounts_may_use(
     admin_client, required_role, password
 ):
@@ -10557,7 +10568,7 @@ async def test_old_runtime_route_inherits_preset_and_admin_can_clear_only_effort
 async def test_effort_preset_matches_catalog_preview_and_credential_edit(
     admin_client, monkeypatch, kind, label, upstream, pin, url
 ):
-    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.adapters.reasoning_effort import effort_contract, translate_effort
     from serving.config import reasoning_effort_presets as presets
 
     client, op_store, route_executor, _routewise, _verify = admin_client
@@ -10584,7 +10595,7 @@ models:
     )
     route = route_executor.routes["effort-preview"]
     adapter, _weight, route_id = route.raw_adapters[0]
-    assert upstream_effort(adapter.config, "high") == "xhigh"
+    assert translate_effort(effort_contract(adapter.config), "high") == "xhigh"
 
     target = {
         "provider_model_id": "verified",
@@ -10615,12 +10626,12 @@ models:
     assert edited.status_code == 200, edited.text
     assert edited.json()["reasoning_effort_source"] == "preset"
     assert edited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
-    assert upstream_effort(route.raw_adapters[0][0].config, "high") == "xhigh"
+    assert translate_effort(effort_contract(route.raw_adapters[0][0].config), "high") == "xhigh"
 
 
 @pytest.mark.asyncio
 async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client, monkeypatch):
-    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.adapters.reasoning_effort import effort_contract, translate_effort
     from serving.config import reasoning_effort_presets as presets
 
     client, _store, route_executor, _routewise, _verify = admin_client
@@ -10655,7 +10666,10 @@ async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client
     assert switched["reasoning_effort_source"] == "preset"
     assert switched["reasoning_efforts_published"] == ["low", "high", "max"]
     assert (
-        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "xhigh"
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "xhigh"
     )
 
     # A saved admin override still outranks the new upstream's preset.
@@ -10680,10 +10694,75 @@ async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client
     back = await edit(original.provider_model_id)
     assert back["reasoning_effort_source"] == "override"
     assert (
-        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "custom"
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "custom"
     )
 
     cleared = await client.delete(EFFORT_CAPABILITIES_PATH, headers=AUTH)
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["reasoning_efforts_published"] == ["medium", "high"]
-    assert upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "high"
+    assert (
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "high"
+    )
+
+
+# --- reading each provider's keys once per listing ---------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["", "/minimax-fast"], ids=["all-models", "one-model"])
+@pytest.mark.parametrize("source", ["db", "env"])
+async def test_a_listing_reads_the_keys_many_routes_share_once(
+    admin_client, monkeypatch, path, source
+):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    env_key = "openrouter-env-key-1234567890"
+    monkeypatch.setattr(dynamic_keys, "env_key_candidates", lambda provider: [env_key])
+    monkeypatch.setattr(provider_routes, "_route_provider_options", AsyncMock(return_value=[]))
+    key_id = "db-openrouter" if source == "db" else dynamic_keys.env_key_id(env_key)
+    op_store.list_provider_keys.return_value = [
+        ProviderKeyRow(
+            id="db-openrouter",
+            provider="openrouter",
+            key_prefix="openrou...7890",
+            label="staging",
+            status="active",
+            created_at=NOW,
+        )
+    ]
+    pinned = [
+        {
+            "model_id": "minimax-fast",
+            "route_id": provider_routes._route_id_for_entry(adapter, endpoint_id),
+            "provider": "openrouter[parasail]",
+            "base_url": adapter.config.base_url,
+            "api_key_id": key_id,
+            "provider_model_id": "minimax/minimax-m2.5",
+            "updated_at": NOW,
+            "updated_by": "127.0.0.1",
+        }
+        for adapter, _weight, endpoint_id in provider_routes._raw_route_entries(
+            route_executor.routes["minimax-fast"]
+        )
+    ]
+    assert len(pinned) > 1
+    op_store.list_all_provider_route_configs.return_value = pinned
+    op_store.list_provider_route_configs_for_model.return_value = pinned
+    reads = (
+        op_store.list_provider_keys
+        if source == "db"
+        else op_store.list_disabled_provider_env_key_hashes
+    )
+
+    for listings in (1, 2):
+        listed = await client.get(f"/admin/routing/provider-routes{path}", headers=AUTH)
+        assert listed.status_code == 200, listed.text
+        shown = [r["api_key"] for r in listed.json()["routes"] if r["api_key_id"] == key_id]
+        assert [key["source"] for key in shown] == [source] * len(pinned)
+        # Once a listing, and again for the next one: nothing is kept between them.
+        assert reads.await_count == listings

@@ -53,8 +53,13 @@ SERVER_TOOLS = [
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
-@pytest.mark.parametrize("tool", SERVER_TOOLS, ids=lambda tool: tool["type"])
+@pytest.mark.parametrize(
+    ("stream", "tool"),
+    [
+        *(pytest.param(False, tool, id=tool["type"]) for tool in SERVER_TOOLS),
+        pytest.param(True, SERVER_TOOLS[0], id="stream_messages"),
+    ],
+)
 async def test_a_server_tool_is_refused_before_anything_is_sent(upstream, stream, tool):
     custom = {"name": "lookup", "description": "d", "input_schema": {"type": "object"}}
 

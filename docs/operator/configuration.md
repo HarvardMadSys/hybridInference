@@ -66,8 +66,9 @@ When you upgrade from a release that read YAML files:
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves
-  embedded credentials into secret settings (`CATALOG_SECRET_*`). A catalog the
-  old release couldn't run registers no model; Admin and the log say why.
+  embedded credentials into secret settings (`CATALOG_SECRET_*`). An invalid
+  model is skipped, and a catalog that's invalid as a whole
+  registers no model; Admin and the log say why.
 - Migration `0042_drop_legacy_objects` drops the legacy rows. After it runs,
   you can't roll back to a release that read them.
 - Site identity, branding and alert rules in files aren't imported. Until you

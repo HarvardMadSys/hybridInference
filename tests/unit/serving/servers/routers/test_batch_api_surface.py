@@ -84,15 +84,13 @@ def test_the_openapi_document_has_one_batch_api_and_no_message_batches(app):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path"), _RETIRED)
 @pytest.mark.parametrize(
-    "headers",
+    ("method", "path", "headers"),
     [
-        {},
-        {"Authorization": "Bearer not-a-key", "anthropic-version": "2023-06-01"},
-        {"X-On-Behalf-Of": "someone-else"},
+        *((method, path, {}) for method, path in _RETIRED),
+        (*_RETIRED[0], {"Authorization": "Bearer not-a-key", "anthropic-version": "2023-06-01"}),
+        (*_RETIRED[0], {"X-On-Behalf-Of": "someone-else"}),
     ],
-    ids=["anonymous", "anthropic-client", "on-behalf-of"],
 )
 async def test_every_retired_operation_is_410_with_migration_guidance(
     app, settings, method, path, headers
@@ -110,7 +108,7 @@ async def test_every_retired_operation_is_410_with_migration_guidance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path"), _RETIRED)
+@pytest.mark.parametrize(("method", "path"), [_RETIRED[0], _RETIRED[-1]])
 async def test_a_retired_operation_is_404_while_batches_are_off(app, settings, method, path):
     settings["BATCH_ENABLED"] = "0"
 
