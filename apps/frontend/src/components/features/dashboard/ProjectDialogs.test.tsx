@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Project } from '@/lib/api/user';
+import { formatMoney, moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { ProjectDialogs, projectHasLimits, projectSummary } from './ProjectDialogs';
 
 const state = vi.hoisted(() => ({ create: vi.fn(), update: vi.fn(), archive: vi.fn() }));
@@ -77,16 +78,16 @@ it('rejects an empty model selection instead of allowing every model', () => {
   expect(screen.getByText('Pick at least one model, or allow all models.')).toBeInTheDocument();
 });
 
-it('rejects an invalid budget instead of making it unlimited', () => {
+it.each(['bad', '-1', '1e3', '0.12345', '1000001'])('rejects the budget %s', (value) => {
   const dialog = openCreate();
   fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Evaluations' } });
   fireEvent.change(within(dialog).getByLabelText('Daily budget (USD)'), {
-    target: { value: 'bad' },
+    target: { value },
   });
   fireEvent.click(within(dialog).getByRole('button', { name: 'Create Project' }));
   expect(state.create).not.toHaveBeenCalled();
   expect(
-    screen.getByText('Enter non-negative budgets and a positive whole concurrency limit.'),
+    screen.getByText('Enter an amount in USD, such as 5 or 12.50, or leave it blank.'),
   ).toBeInTheDocument();
 });
 
@@ -124,7 +125,11 @@ it('archives only after confirming, saying the keys stop working', async () => {
 
 it('sums up what a project spent against its budgets and what else it limits', () => {
   const t = (_slot: string, english: string) => english;
-  expect(projectSummary(CI, t)).toBe(
+  const money = {
+    value: (source: object | null | undefined, field: string) =>
+      formatMoney(moneyAmount(source, field), moneyCurrency(source)),
+  };
+  expect(projectSummary(CI, t, money)).toBe(
     '$1.25 of $5.00 today · $3.00 this month · 1 model(s) · Up to 2 at once',
   );
   expect(projectHasLimits(CI)).toBe(true);

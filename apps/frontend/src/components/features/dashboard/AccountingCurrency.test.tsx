@@ -7,6 +7,7 @@ import { buildTimeSiteConfig } from '@/config/site-config';
 import type { ApiKeyListItem } from '@/lib/api/user';
 import { useApiKeys, useModels, useUpdateApiKey, useUsageStats } from '@/lib/hooks';
 import { ApiKeyDetail } from './ApiKeyDetail';
+import { formatMoney, moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { limitsSummary } from './keyLimits';
 import { ModelsSection } from './ModelsSection';
 import { UsageStats } from './UsageStats';
@@ -235,14 +236,17 @@ describe('CNY API key budgets', () => {
 
   it('never relabels a USD budget as CNY when the native amount is missing', () => {
     const t = (_slot: string, english: string) => english;
-    const summary = limitsSummary(cnyKey({ budget_daily: undefined }), t);
+    const format = (source: object, field: string) =>
+      formatMoney(moneyAmount(source, field), moneyCurrency(source));
+    const summary = limitsSummary(cnyKey({ budget_daily: undefined }), t, format);
     expect(summary).toBe('—/day');
-    expect(limitsSummary(cnyKey(), t)).toBe('¥5.00/day');
+    expect(limitsSummary(cnyKey(), t, format)).toBe('¥5.00/day');
     // A USD key keeps its USD budget.
     expect(
       limitsSummary(
         cnyKey({ currency: undefined, budget_daily: undefined, budget_daily_usd: 5 }),
         t,
+        format,
       ),
     ).toBe('$5.00/day');
   });
