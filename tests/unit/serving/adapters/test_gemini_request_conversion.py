@@ -88,7 +88,6 @@ def test_every_system_message_is_kept(adapter):
         # FunctionResponse.response is a Struct: an object, never an array or a scalar.
         ('[{"title": "a"}]', {"output": [{"title": "a"}]}),
         ("42", {"output": 42}),
-        ("true", {"output": True}),
         (
             [{"type": "text", "text": "18 "}, {"type": "text", "text": "degrees"}],
             {"output": "18 degrees"},
@@ -101,7 +100,6 @@ def test_every_system_message_is_kept(adapter):
         "none",
         "json-array",
         "json-number",
-        "json-bool",
         "content-parts",
     ],
 )

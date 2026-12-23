@@ -43,6 +43,7 @@ The export, an administrator's download, lists the stored ids.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import math
@@ -51,7 +52,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from serving.config.settings import get_settings
-from serving.openinfra import fields, store
+from serving.openinfra import config, fields, store
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -413,7 +414,8 @@ async def build_dashboard(
 
     online_gpus = [gpu for gpu in gpus if gpu["status"] != "offline"]
     online_engines = [engine for engine in engines if engine["status"] != "offline"]
-    queued = _sum(engine["num_queue_reqs"] for engine in engines)
+    # An offline engine keeps the last figures it reported; none of them is live.
+    queued = _sum(engine["num_queue_reqs"] for engine in online_engines)
     mean_util = _avg(gpu["utilization_pct"] for gpu in online_gpus)
     public = PublicNames()
     return {
@@ -437,15 +439,17 @@ async def build_dashboard(
             "power_w": _sum(gpu["power_w"] for gpu in online_gpus),
             "sglang_servers": len(engines),
             "sglang_online": len(online_engines),
-            "running_reqs": _sum(engine["num_running_reqs"] for engine in engines),
+            "running_reqs": _sum(engine["num_running_reqs"] for engine in online_engines),
             "queue_reqs": queued,
             "gen_throughput": _sum(engine["gen_throughput"] for engine in online_engines),
             "token_usage": _avg(engine["token_usage"] for engine in online_engines),
             "cache_hit_rate": _avg(engine["cache_hit_rate"] for engine in online_engines),
-            "used_tokens": _sum(engine["num_used_tokens"] for engine in engines),
-            "max_tokens": _sum(engine["max_total_num_tokens"] for engine in engines),
-            "active_tokens": _sum(engine["num_active_tokens"] for engine in engines),
-            "waiting_tokens": _sum(engine["num_waiting_uncached_tokens"] for engine in engines),
+            "used_tokens": _sum(engine["num_used_tokens"] for engine in online_engines),
+            "max_tokens": _sum(engine["max_total_num_tokens"] for engine in online_engines),
+            "active_tokens": _sum(engine["num_active_tokens"] for engine in online_engines),
+            "waiting_tokens": _sum(
+                engine["num_waiting_uncached_tokens"] for engine in online_engines
+            ),
             "prefill_tps": _sum(engine["prefill_tps"] for engine in online_engines),
             "cpu_util_pct": _avg(node["cpu_util_pct"] for node in nodes),
             "load1": _avg(node["load1"] for node in nodes),
@@ -529,10 +533,12 @@ async def build_history(
         conn, clamp_hours(hours), grain=grain, node=node, retired=retired, now=now
     )
     public = PublicNames()
-    history["sglang"] = [
-        {**point, "server_id": public(point["server_id"]), "name": public(point.get("name"))}
-        for point in history["sglang"]
-    ]
+    # In place: the points were made for this document.
+    for i, point in enumerate(history["sglang"], 1):
+        point["server_id"] = public(point["server_id"])
+        point["name"] = public(point.get("name"))
+        if i % store.ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
     return {"generated_at": now, **history}
 
 
@@ -576,8 +582,12 @@ async def build_export(
         "days": whole_days,
         "hours": hours,
         "grain_ms": history["grain_ms"],
-        # None: kept indefinitely, nothing is deleted.
-        "retention": {"samples_hours": None, "rollup_20m_hours": None, "rollup_1h_hours": None},
+        # None: kept indefinitely, as the rollups always are.
+        "retention": {
+            "samples_hours": config.samples_kept_hours(),
+            "rollup_20m_hours": None,
+            "rollup_1h_hours": None,
+        },
         "nodes": [
             {
                 key: node[key]

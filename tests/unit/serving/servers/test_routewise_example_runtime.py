@@ -41,7 +41,7 @@ def _commented_reference_routes() -> list[dict]:
 
 
 def _catalog_environment(path: Path) -> dict[str, str]:
-    from serving.config.documents import separate_secrets
+    from tests.fixtures.application_documents import separate_secrets
 
     document, secrets = separate_secrets(yaml.safe_load(path.read_text()) or {}, "runtime-test")
     return {"MODEL_CATALOG": json.dumps(document), **secrets}

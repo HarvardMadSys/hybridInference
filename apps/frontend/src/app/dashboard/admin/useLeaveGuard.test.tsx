@@ -30,6 +30,11 @@ function Page({ unsaved }: { unsaved: number }) {
   );
 }
 
+function Editor() {
+  useLeaveGuard(1);
+  return null;
+}
+
 const confirm = vi.spyOn(window, 'confirm');
 
 beforeEach(() => {
@@ -52,6 +57,21 @@ describe('useLeaveGuard', () => {
   it('follows the link once the administrator confirms', () => {
     confirm.mockReturnValue(true);
     render(<Page unsaved={1} />);
+
+    fireEvent.click(screen.getByText('Routing'));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(followed).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks once when two editors of the page hold changes', () => {
+    confirm.mockReturnValue(true);
+    render(
+      <>
+        <Editor />
+        <Page unsaved={1} />
+      </>,
+    );
 
     fireEvent.click(screen.getByText('Routing'));
 

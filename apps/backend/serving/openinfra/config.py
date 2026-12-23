@@ -100,3 +100,11 @@ def archive_dir() -> Path | None:
 def delete_unarchived() -> bool:
     """Whether rows past the retention are deleted while there is no archive directory."""
     return (config_value(DELETE_UNARCHIVED) or "").strip() not in ("", "0")
+
+
+def samples_kept_hours() -> int | None:
+    """Hours a sample is kept at least; ``None`` while nothing deletes samples."""
+    days = retention_days()
+    if days == 0 or (archive_dir() is None and not delete_unarchived()):
+        return None
+    return days * 24

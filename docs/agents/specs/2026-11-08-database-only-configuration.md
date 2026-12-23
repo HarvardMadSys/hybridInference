@@ -6,9 +6,10 @@ Status: implemented. For the settings reference, see
 ## Decision
 
 Application configuration lives in the database, not in files. The model
-catalog, routing policy, alert rules, site identity and public branding are
-JSON documents in the existing `app_config` store (`MODEL_CATALOG`,
-`ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`, `SITE_BRANDING`). They
+catalog, routing policy, alert rules, site identity, public branding and
+single sign-on providers are JSON documents in the existing `app_config` store
+(`MODEL_CATALOG`, `ROUTING_POLICY`, `ALERT_RULES`, `SITE_CONFIGURATION`,
+`SITE_BRANDING`, `SSO_PROVIDERS`). They
 share the store's validation, conditional writes, audit, administrator
 reauthentication, backup and restore, and status reporting. No application
 file is a runtime fallback. Docker Compose and CI stay YAML.

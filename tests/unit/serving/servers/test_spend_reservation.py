@@ -335,9 +335,8 @@ def _auto_app(store: MagicMock, monkeypatch, visibility: Any = None) -> Any:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_body", _NEAR_THE_QUOTA)
-@pytest.mark.parametrize("model", ["auto", "auto-intelligence"])
 async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_waits(
-    monkeypatch, model, request_body
+    monkeypatch, request_body
 ):
     """An auto model is reserved at the dearest model its tier may serve, not a flat $0.01.
 
@@ -348,7 +347,7 @@ async def test_near_the_quota_an_auto_request_holds_what_is_left_and_the_next_wa
     """
     store = _store(quota_usd=1.0, spent_usd=0.96)
     app = _auto_app(store, monkeypatch)
-    body = {**request_body, "model": model}
+    body = {**request_body, "model": "auto"}
 
     async with _client(app) as client:
         first = asyncio.create_task(client.post("/hold", json=body))

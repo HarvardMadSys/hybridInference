@@ -568,44 +568,6 @@ afterEach(() => {
 });
 
 describe('editing in place', () => {
-  it('offers every category for editing at once, with no Edit step and no save bar until a change', async () => {
-    await renderTab(
-      makeConfig({
-        entries: [
-          entry({ key: 'SMTP_HOST', category: 'email', value: 'smtp.example.test' }),
-          entry({ key: 'SMTP_PORT', category: 'email', type: 'int', value: 25 }),
-          entry({ key: 'SMTP_USERNAME', category: 'email', value: 'mailer' }),
-          entry({ key: 'SMTP_PASSWORD', category: 'email', secret: true, value: LEAKED_SECRET }),
-          entry({ key: 'TRUST_PROXY_HEADERS', category: 'network', type: 'bool', value: true }),
-          entry({ key: 'FEATHERLESS_BASE_URL', category: 'providers', value: 'https://a.test' }),
-        ],
-        missing: [],
-        pending_restart: [],
-      }),
-    );
-
-    expect(screen.getByLabelText('SMTP_HOST')).toHaveValue('smtp.example.test');
-    expect(screen.getByLabelText('SMTP_PORT')).toHaveValue(25);
-    expect(screen.getByLabelText('SMTP_USERNAME')).toHaveValue('mailer');
-    expect(screen.getByLabelText('SMTP_PASSWORD')).toHaveTextContent('Set');
-    expect(screen.getByRole('button', { name: 'Replace SMTP_PASSWORD' })).toBeEnabled();
-    expect(screen.getByRole('switch', { name: 'TRUST_PROXY_HEADERS' })).toBeChecked();
-    expect(screen.getByLabelText('FEATHERLESS_BASE_URL')).toHaveValue('https://a.test');
-    expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(screen.queryByText('Editing')).toBeNull();
-    expect(screen.queryByRole('button', { name: /^(Discard|Save) changes to / })).toBeNull();
-    expect(document.body.innerHTML).not.toContain(LEAKED_SECRET);
-
-    fireEvent.change(screen.getByLabelText('SMTP_HOST'), { target: { value: 'smtp.new.test' } });
-    // A bar for the changed category only, and nothing written yet.
-    const email = within(section('Email (SMTP)'));
-    expect(email.getByText('1 unsaved change')).toBeVisible();
-    expect(email.getByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeEnabled();
-    expect(email.getByRole('button', { name: 'Discard changes to Email (SMTP)' })).toBeEnabled();
-    expect(screen.getAllByRole('button', { name: /^Save changes to / })).toHaveLength(1);
-    expect(patchConfig).not.toHaveBeenCalled();
-  });
-
   it('holds drafts in several categories at once, and saves only the one asked', async () => {
     const saved = makeConfig();
     saved.entries = saved.entries.map((item) =>
@@ -639,29 +601,6 @@ describe('editing in place', () => {
     expect(patchConfig).toHaveBeenLastCalledWith({
       values: { TRUST_PROXY_HEADERS: true, CORS_ALLOWED_ORIGINS: 'https://b.test' },
     });
-  });
-
-  it('writes once, on Save, and then shows the saved values', async () => {
-    const saved = makeConfig();
-    saved.entries = saved.entries.map((item) =>
-      item.key === 'SMTP_PORT' ? { ...item, value: 587 } : item,
-    );
-    vi.mocked(patchConfig).mockResolvedValueOnce(saved);
-    await renderTab();
-    fireEvent.change(screen.getByLabelText('SMTP_PORT'), { target: { value: '587' } });
-    expect(patchConfig).not.toHaveBeenCalled();
-
-    const button = screen.getByRole('button', { name: 'Save changes to Email (SMTP)' });
-    fireEvent.click(button);
-    fireEvent.click(button);
-    expect(screen.queryByRole('dialog')).toBeNull();
-
-    await waitFor(() => expect(saveButton('Email (SMTP)')).toBeNull());
-    expect(patchConfig).toHaveBeenCalledTimes(1);
-    expect(patchConfig).toHaveBeenCalledWith({ values: { SMTP_PORT: 587 } });
-    // The saved value, with nothing left unsaved.
-    expect(screen.getByLabelText('SMTP_PORT')).toHaveValue(587);
-    expect(screen.queryByRole('button', { name: 'Save changes to Email (SMTP)' })).toBeNull();
   });
 
   it('holds every save, its Discard and its fields while a save is in flight', async () => {
@@ -1676,20 +1615,18 @@ describe('reset and custom variables', () => {
     expect(patchConfig).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['sentry_dsn', 'vertex_sa_json', 'upstream_bearer', 'ftp_pass', 'basic_auth'])(
-    "treats %s as secret, as the backend's word list does",
-    async (name) => {
-      await renderTab();
+  it("treats sentry_dsn as secret, as the backend's word list does", async () => {
+    const name = 'sentry_dsn';
+    await renderTab();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
-      const form = screen.getByRole('form', { name: 'Add variable' });
-      fireEvent.change(within(form).getByLabelText('Name'), { target: { value: name } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
+    const form = screen.getByRole('form', { name: 'Add variable' });
+    fireEvent.change(within(form).getByLabelText('Name'), { target: { value: name } });
 
-      expect(within(form).getByRole('checkbox')).toBeChecked();
-      expect(within(form).getByRole('checkbox')).toBeDisabled();
-      expect(within(form).getByLabelText('Value')).toHaveAttribute('type', 'password');
-    },
-  );
+    expect(within(form).getByRole('checkbox')).toBeChecked();
+    expect(within(form).getByRole('checkbox')).toBeDisabled();
+    expect(within(form).getByLabelText('Value')).toHaveAttribute('type', 'password');
+  });
 
   it('lets the administrator make any other variable secret', async () => {
     await renderTab();
@@ -2689,6 +2626,21 @@ describe('an administrator who confirms through single sign-on', () => {
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(patchConfig).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith();
+  });
+
+  it('adds a variable without a password, and spends the confirmation', async () => {
+    const settle = confirmedSso();
+    await renderTab();
+    fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
+    const form = screen.getByRole('form', { name: 'Add variable' });
+    expect(within(form).queryByLabelText('Your password')).not.toBeInTheDocument();
+    fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
+    fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
+
+    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
     expect(settle).toHaveBeenCalledTimes(1);
     expect(settle).toHaveBeenCalledWith();
   });

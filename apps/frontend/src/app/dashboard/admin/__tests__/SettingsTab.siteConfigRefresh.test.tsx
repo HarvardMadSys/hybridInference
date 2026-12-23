@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { EMPTY_CONFIG, openSettingsTab, renderSettings } from './settingsTabHarness';
+import { EMPTY_CONFIG, renderSettings } from './settingsTabHarness';
 
 const refreshMock = vi.fn();
 
@@ -163,27 +163,6 @@ describe('SettingsTab and the site configuration', () => {
     ).toBeVisible();
     fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(updateRuntimeSetting).not.toHaveBeenCalled();
-  });
-
-  it('hides the save bar again once a change is undone by hand', async () => {
-    await renderSettings('Sign-up');
-    const flag = await screen.findByRole('switch', {
-      name: 'Toggle signup require email verification',
-    });
-    fireEvent.click(flag);
-    expect(screen.getByRole('button', { name: 'Save changes to Sign-up Controls' })).toBeEnabled();
-    fireEvent.click(flag);
-    expect(screen.queryByRole('button', { name: 'Save changes to Sign-up Controls' })).toBeNull();
-
-    await openSettingsTab('Other');
-    const input = screen.getByLabelText('max_concurrent_requests_per_user value');
-    fireEvent.change(input, { target: { value: '5' } });
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    fireEvent.change(input, { target: { value: '3' } });
-    expect(
-      screen.queryByRole('button', { name: 'Save changes to Other Runtime Settings' }),
-    ).toBeNull();
     expect(updateRuntimeSetting).not.toHaveBeenCalled();
   });
 

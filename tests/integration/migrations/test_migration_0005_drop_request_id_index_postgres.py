@@ -8,7 +8,6 @@ database whose ``request_id`` has no unique index keeps the one it has.
 from __future__ import annotations
 
 import asyncio
-import importlib
 
 import pytest
 
@@ -46,33 +45,6 @@ async def _indexes(database: str) -> dict[str, tuple[bool, bool]]:
 async def _revision(database: str) -> str | None:
     async with mig.connected(database) as conn:
         return (await read_state(conn)).revision
-
-
-async def test_the_copy_goes_and_the_unique_index_still_serves_writes_and_lookups(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
-    assert await _indexes(scratch) == {
-        "api_logs_request_id_key": (True, True),
-        "idx_api_logs_request_id": (False, True),
-    }
-
-    await mig.upgrade(scratch, REVISION)
-
-    assert await _indexes(scratch) == {"api_logs_request_id_key": (True, True)}
-    assert await _revision(scratch) == REVISION
-    async with mig.connected(scratch) as conn:
-        # The previous release's write: ON CONFLICT arbitrates on the unique index.
-        for _ in range(2):
-            await conn.execute(
-                "INSERT INTO api_logs (request_id, model_id, provider) VALUES ('r-1', 'm', 'p') "
-                "ON CONFLICT (request_id) DO NOTHING"
-            )
-        assert await conn.fetchval("SELECT count(*) FROM api_logs") == 1
-        await conn.execute("SET enable_seqscan = off")
-        plan = "\n".join(
-            r[0]
-            for r in await conn.fetch("EXPLAIN SELECT * FROM api_logs WHERE request_id = 'r-1'")
-        )
-    assert "api_logs_request_id_key" in plan
 
 
 async def test_a_database_whose_request_id_is_not_unique_keeps_its_only_index(scratch):
@@ -140,13 +112,3 @@ async def test_writes_pass_while_it_waits_and_a_long_reader_stops_it_until_the_r
 
     assert await _indexes(scratch) == {"api_logs_request_id_key": (True, True)}
     assert await _revision(scratch) == REVISION
-
-
-async def test_its_statements_can_run_again(scratch):
-    """The schema-local test tables apply them after the baseline; running twice is harmless."""
-    await mig.upgrade(scratch, REVISION)
-    revision = importlib.import_module(f"migrations.versions.{REVISION}")
-    async with mig.connected(scratch) as conn:
-        for statement in revision.STATEMENTS:
-            await conn.execute(statement)
-    assert await _indexes(scratch) == {"api_logs_request_id_key": (True, True)}

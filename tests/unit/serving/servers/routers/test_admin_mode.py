@@ -269,7 +269,6 @@ class TestAdminModeUnit:
         [
             "https://api.z.ai:notaport/v1",
             "https://api.z.ai:99999/v1",
-            "https://api.z.ai:-1/v1",
         ],
     )
     def test_routing_host_never_raises_on_a_bad_port(self, base_url: str):

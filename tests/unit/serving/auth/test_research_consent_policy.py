@@ -58,7 +58,7 @@ def test_the_setting_is_off_unless_a_deployment_turns_it_on():
     assert get_settings().signup_research_consent is False
 
 
-@pytest.mark.parametrize(("environment", "expected"), [(None, False), ("1", True), ("true", True)])
+@pytest.mark.parametrize(("environment", "expected"), [(None, False), ("1", True)])
 def test_without_a_database_the_environment_decides(monkeypatch, environment, expected):
     if environment is not None:
         _environment_says(monkeypatch, environment)

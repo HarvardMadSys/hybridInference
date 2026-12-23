@@ -54,6 +54,27 @@ describe('getOpenInfraDashboard', () => {
     expect(init.credentials).toBeUndefined();
   });
 
+  it('gives up on a request that never answers', async () => {
+    const timeout = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(timeout.signal);
+    fetchMock.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new Error('timed out')));
+        }),
+    );
+    setAccessToken(makeFakeToken());
+    const reads = [
+      getOpenInfraDashboard(),
+      getOpenInfraHistory(2),
+      getOpenInfraHistory(2, { grain: 5 }),
+      getOpenInfraHistory(2, { grain: 1, admin: true }),
+    ];
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(reads.length));
+    timeout.abort();
+    expect(await Promise.all(reads)).toEqual(reads.map(() => ({ status: 'error' })));
+  });
+
   it('is unavailable when the deployment does not publish the page', async () => {
     fetchMock.mockResolvedValueOnce(json({ detail: 'Not Found' }, 404));
     expect(await getOpenInfraDashboard()).toEqual({ status: 'unavailable' });

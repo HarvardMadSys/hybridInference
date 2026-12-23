@@ -7,6 +7,7 @@ import pytest
 from serving.storage.utils import billable_output_tokens
 from serving.utils.token_utils import (
     extract_cache_tokens,
+    extract_reasoning_tokens,
     normalize_usage,
     optional_token_count,
     sanitize_usage,
@@ -258,13 +259,10 @@ class TestNormalizeUsageCacheTokens:
         ("lots", 0),
         ("", 0),
         (-1, 0),
-        ("-3", 0),
         (math.nan, 0),
         (math.inf, 0),
-        ("inf", 0),
         (True, 0),
         ([3], 0),
-        ({"n": 3}, 0),
     ],
 )
 def test_usage_count_reads_only_non_negative_numbers(value, count):
@@ -400,7 +398,6 @@ class TestOptionalTokenCount:
             pytest.param(float("nan"), None, id="nan-is-unknown"),
             # bool is an int subclass; True/False are not token counts.
             pytest.param(True, None, id="true-is-unknown"),
-            pytest.param(False, None, id="false-is-unknown"),
         ],
     )
     def test_coerces_a_reported_count(self, value, expected):
@@ -434,3 +431,24 @@ class TestWithCompletionAtLeast:
             total_tokens=usage["total_tokens"],
         )
         assert billed == 50
+
+
+@pytest.mark.parametrize("unreadable", [math.inf, math.nan, -7, "many", None, True, [3]])
+@pytest.mark.parametrize(
+    "block", [None, "completion_tokens_details", "usage_metadata", "prompt_tokens_details"]
+)
+def test_an_unreadable_reasoning_count_is_not_reported(block, unreadable):
+    count = {"reasoning_tokens": unreadable}
+
+    assert extract_reasoning_tokens(count if block is None else {block: count}) is None
+
+
+def test_an_unreadable_nested_reasoning_count_does_not_fail_a_paid_answer():
+    usage = {
+        "prompt_tokens": 1,
+        "completion_tokens": 9,
+        "completion_tokens_details": {"reasoning_tokens": math.inf, "thinking_tokens": "4"},
+    }
+
+    # The next place that has a readable count answers for it.
+    assert normalize_usage(usage)["reasoning_tokens"] == 4

@@ -126,7 +126,8 @@ tabs (see
 [Runtime configuration from the admin console](configuration.md#runtime-configuration-from-the-admin-console)).
 
 The frontend forwards `/v1`, `/auth`, `/user` and `/admin` on port `13001` to
-the backend (`apps/frontend/next.config.js`), so you can call the API there:
+the backend (see [the public path table](../developer/public-path-table.md)), so
+you can call the API there:
 
 ```bash
 export HYBRIDINFERENCE_API_KEY='<your copied key>'
