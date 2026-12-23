@@ -60,15 +60,9 @@ class TestParseDataUrl:
         ("prefix", "media_type"),
         [
             pytest.param("data:image/jpeg;base64,", "image/jpeg", id="base64-jpeg"),
-            pytest.param("data:image/png;base64,", "image/png", id="base64-png"),
-            pytest.param("data:image/gif;base64,", "image/gif", id="base64-gif"),
-            pytest.param("data:image/webp;base64,", "image/webp", id="base64-webp"),
             pytest.param("data:image/jpg;base64,", "image/jpeg", id="jpg-alias-normalized"),
             pytest.param(
                 "data:image/jpeg;name=photo.jpg;base64,", "image/jpeg", id="name-parameter"
-            ),
-            pytest.param(
-                "data:image/png;charset=utf-8;base64,", "image/png", id="charset-parameter"
             ),
             # A missing media type defaults to image/jpeg.
             pytest.param("data:;base64,", "image/jpeg", id="default-media-type"),

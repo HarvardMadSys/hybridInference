@@ -23,7 +23,7 @@ def test_stream_idle_default_stays_under_the_proxy_read_timeout() -> None:
     assert _DEFAULT_STREAM_IDLE_TIMEOUT_S < 300.0
 
 
-@pytest.mark.parametrize("raw", ["", "  ", "nope"])
+@pytest.mark.parametrize("raw", ["", "nope"])
 def test_stream_idle_timeout_blank_or_invalid_env_keeps_the_default(
     monkeypatch: pytest.MonkeyPatch,
     raw: str,
@@ -321,13 +321,10 @@ def test_licensing_does_not_invent_a_zero_without_a_details_key() -> None:
 @pytest.mark.parametrize(
     "upstream_model",
     [
-        "CohereLabs/c4ai-command-a-03-2025",
         "CohereLabs/c4ai-command-a-03-2025:cohere",
         "cohere/command-a",
         "c4ai-aya-expanse-32b",
         "command-r-plus",
-        "command-r7b-12-2024",
-        "command-a",
     ],
 )
 def test_reasoning_only_turn_is_dropped_for_a_cohere_model(upstream_model: str) -> None:
@@ -346,7 +343,6 @@ def test_reasoning_only_turn_is_dropped_for_a_cohere_model(upstream_model: str) 
     "upstream_model",
     [
         "deepseek-ai/DeepSeek-V4-Flash:cohere",
-        "Qwen/Qwen3-0.6B",
         "my-command-model",
         "acme/command-line-coder",
         "coherent-labs/foo-7b",

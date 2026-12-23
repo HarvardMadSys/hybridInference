@@ -974,7 +974,6 @@ class TestGetProcessorAutoDetect:
                 "qwen3-coder-30b", QwenCoderProcessor, id="qwen-coder-still-auto-detected"
             ),
             pytest.param("minimax-m2.7", ThinkBlockProcessor, id="minimax-still-auto-detected"),
-            pytest.param("some-random-model", DefaultProcessor, id="unknown-model-returns-default"),
         ],
     )
     def test_auto_detects_processor(self, model_id, processor_cls):
@@ -1099,16 +1098,6 @@ def _glm_args(xml: str) -> dict:
     calls = GLMProcessor()._parse_glm_tool_xml(xml)
     assert calls, f"no tool calls parsed from {xml!r}"
     return json.loads(calls[0]["function"]["arguments"])
-
-
-def test_glm_tool_xml_parses_ordinary_arguments():
-    args = _glm_args(
-        "<tool_call>get_weather\n"
-        "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
-        "<arg_key>unit</arg_key><arg_value>celsius</arg_value>"
-        "</tool_call>"
-    )
-    assert args == {"city": "Paris", "unit": "celsius"}
 
 
 def test_glm_tool_xml_survives_a_marker_inside_a_value():

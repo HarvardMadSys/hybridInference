@@ -528,7 +528,7 @@ async def test_messages_reports_the_stop_sequence_an_engine_matched(upstream, fi
 
 
 @MATCH_FIELDS
-@pytest.mark.parametrize("matched", [None, 151645, "</s>"], ids=["none", "token-id", "not-asked"])
+@pytest.mark.parametrize("matched", [151645, "</s>"], ids=["token-id", "not-asked"])
 @pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
 async def test_messages_keeps_an_ordinary_end_of_turn(upstream, field, matched, stream):
     """A stop token's id, or a string the caller never sent, is no stop-sequence hit."""

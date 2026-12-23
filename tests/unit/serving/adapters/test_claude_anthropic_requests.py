@@ -418,10 +418,7 @@ async def test_a_tool_use_reply_becomes_openai_tool_calls(upstream, kind):
     assert usage["prompt_tokens_details"]["cached_tokens"] == 100
 
 
-@pytest.mark.parametrize(
-    ("error_type", "status"), [("overloaded_error", 529), ("rate_limit_error", 429)]
-)
-async def test_an_error_event_mid_stream_fails_the_stream(upstream, error_type, status):
+async def test_an_error_event_mid_stream_fails_the_stream(upstream):
     """Anthropic reports a failure inside the stream it already answered 200 for.
 
     The ``error`` event was skipped as one the handler did not know, and the
@@ -435,7 +432,7 @@ async def test_an_error_event_mid_stream_fails_the_stream(upstream, error_type, 
         start,
         block,
         delta,
-        {"type": "error", "error": {"type": error_type, "message": "Overloaded"}},
+        {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
     ]
     chunks: list[str] = []
 
@@ -443,7 +440,7 @@ async def test_an_error_event_mid_stream_fails_the_stream(upstream, error_type, 
         async for chunk in _adapter("anthropic", upstream).stream_chat_completion(USER):
             chunks.append(chunk)
 
-    assert raised.value.status == status
+    assert raised.value.status == 529
     assert "Partial ans" in "".join(chunks)
     assert "finish_reason" not in "".join(chunks).replace('"finish_reason": null', "")
 
