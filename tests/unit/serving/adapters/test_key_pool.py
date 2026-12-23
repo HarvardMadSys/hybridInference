@@ -260,6 +260,7 @@ def test_release_propagates_for_non_muting_statuses():
         (403, True),
         (404, False),
         (408, True),
+        (409, False),
         (422, False),
         (425, True),
         (429, True),

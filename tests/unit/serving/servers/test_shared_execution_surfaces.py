@@ -452,7 +452,7 @@ async def test_the_responses_api_strips_every_spelling_of_reasoning_passthrough(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "value",
-    ["false", "0"],
+    ["FALSE", "0"],
 )
 async def test_chat_still_honours_strict_reasoning_in_any_header_case(
     mock_db_pools, mock_log_store, value

@@ -335,7 +335,7 @@ async def test_streaming_client_error_leaves_the_circuit_closed(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("status", "callers"),
-    [(400, True), (401, False), (403, False), (404, False), (500, False)],
+    [(400, True), (422, True), (401, False), (403, False), (404, False), (500, False)],
 )
 async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_traceback(
     anthropic_test_client, monkeypatch, quiet_alerts, no_log_store, caplog, stream, status, callers

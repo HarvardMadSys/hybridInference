@@ -1385,7 +1385,11 @@ async def test_reject_a_pending_user_records_and_tells_them_why(admin_client, se
         ("approve", "suspended"),
         ("approve", "rejected"),
         ("approve", "deleted"),
+        # reject_user has a status check of its own.
         ("reject", "active"),
+        ("reject", "suspended"),
+        ("reject", "rejected"),
+        ("reject", "deleted"),
     ],
 )
 async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, decision, status):

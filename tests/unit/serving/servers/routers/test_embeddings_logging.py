@@ -448,6 +448,7 @@ async def test_embeddings_input_rejection_is_answered_with_the_upstream_reason(
     ("status", "level", "message"),
     [
         (400, logging.INFO, "Embedding request refused for model=emb-model: 400 Refused"),
+        (422, logging.INFO, "Embedding request refused for model=emb-model: 422 Refused"),
         (401, logging.ERROR, "Embedding request failed for model=emb-model: 401 Refused"),
         (500, logging.ERROR, "Embedding request failed for model=emb-model: 500 Refused"),
     ],
