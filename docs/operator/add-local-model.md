@@ -228,8 +228,9 @@ pooled by kind, so one `LOCAL_API_KEY` serves both.
 - A label is lowercase letters, digits, `-` or `_`, up to 64 characters, and
   not a built-in provider's name (`vllm`, `zai`, `openrouter`, …), which would
   merge its traffic into that provider's reporting and disable switch. Admin
-  refuses such a catalog; a stored one registers no catalog model and logs
-  `The model catalog (MODEL_CATALOG in Admin > Routing > Models) was not registered: …`.
+  refuses such a catalog; if one is already stored, the model is skipped and
+  logged as `Skipping invalid model entry in Admin model catalog: …`, and the
+  others keep serving.
 - `provider_display_name` alone renames a provider without splitting it.
 - If a custom provider from Routing → Providers already uses the label, it
   keeps its keys and target and the backend logs an error at startup; rename

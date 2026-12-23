@@ -49,31 +49,12 @@ Per-key and per-project budgets: {download}`2026-11-01-projects-and-api-keys-des
 
 ## Cost and quota in each response
 
-`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the charge and remaining quota in `usage` (for streams, in the usage chunk or `response.completed` event).
+`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the charge and remaining quota in `usage`. [What the gateway adds to a response](../user/api.md#what-the-gateway-adds-to-a-response) shows the fields to users. For operators:
 
-```json
-"usage": {
-  "prompt_tokens": 1000,
-  "completion_tokens": 500,
-  "total_tokens": 1500,
-  "cost_usd": 0.002,
-  "quota": {
-    "scope": "account",
-    "window": "day",
-    "quota_usd": 10.0,
-    "spent_usd": 2.502,
-    "remaining_usd": 7.498,
-    "reset_at": "2026-12-01T00:00:00+00:00"
-  }
-}
-```
-
-- `cost_usd` is the charge, including any structured-output retry, as the request log shows it, but capped at the per-request ceiling. Free models report `0`; unknown prices omit it.
-- `quota` is the key, project or account limit (daily or monthly) with the least left after this charge, with that limit's 429 fields. Organization limits are never reported; without user authentication there is no `quota`.
+- `cost_usd` includes any structured-output retry, as the request log shows it, but is capped at the per-request ceiling.
+- `quota` has the fields of that limit's 429. Without user authentication there is no `quota`.
 - `quota` counts spend as admission does, without running requests' estimates; back-to-back requests may count a cost twice, never miss one. In shared mode it is the counters as read.
-- On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds `quota`, `spent`, `remaining` and `currency`.
-
-Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's `cost_usd` and `quota`) are stripped. Anthropic `/v1/messages` responses have none.
+- Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's `cost_usd` and `quota`) are stripped.
 
 ## Shared accounting
 
