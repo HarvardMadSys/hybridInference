@@ -16,13 +16,13 @@ import pytest
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.servers.routers.completions_stream import (
-    _is_caller_error,
     _TTFTTracker,
     _unparseable_tool_call_arguments,
 )
 from serving.servers.routers.routing_info import RoutingInfo
 from serving.storage.utils import calculate_cost
 from serving.utils import context as req_ctx
+from serving.utils.errors import is_caller_error_status
 from serving.utils.logging import JsonFormatter, PlainFormatter
 from tests.fixtures.completions import (
     _make_session,
@@ -1070,7 +1070,7 @@ def test_only_a_malformed_too_large_or_unprocessable_request_is_the_callers_faul
     status: int, callers: bool
 ):
     """An upstream 401/402/403/404 rejects the gateway's key, account or model id."""
-    assert _is_caller_error(status) is callers
+    assert is_caller_error_status(status) is callers
 
 
 @pytest.mark.asyncio

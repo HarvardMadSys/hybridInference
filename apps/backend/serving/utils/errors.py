@@ -31,6 +31,19 @@ def categorize_exception(exc: BaseException) -> str:
     return "unknown"
 
 
+#: The statuses with which an upstream refuses a request for the request's own
+#: fault: malformed (400), too large (413), or unprocessable (422). Not 401,
+#: 402, 403 or 404: from an upstream those reject the gateway's own key,
+#: account or configured model id, an outage for every caller. Not 408 or 429:
+#: the service could not take the request now. Both are the operator's to see.
+_CALLER_ERROR_STATUSES = frozenset({400, 413, 422})
+
+
+def is_caller_error_status(status_code: int) -> bool:
+    """Whether an upstream's error status says the request was at fault, not the gateway."""
+    return status_code in _CALLER_ERROR_STATUSES
+
+
 # The value group deliberately consumes an optional ``Bearer `` prefix. Without
 # it, ``Authorization: Bearer <token>`` redacted only the word "Bearer" -- the
 # value pattern stops at whitespace -- and left the credential itself in the
