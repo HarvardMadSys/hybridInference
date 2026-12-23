@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 type StreamOptions = {
   onToken: (delta: string) => void;
@@ -100,6 +100,32 @@ describe('the docs assistant', () => {
     // The frame that was pending draws nothing more.
     nextFrame();
     expect(drawn.texts.at(-1)).toBe('Done');
+  });
+
+  // Each draw parses the whole reply again, so one a frame grew quadratic.
+  it('draws a long reply less often than once per frame, and whole at the end', async () => {
+    let now = 1_000;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    onTestFinished(() => clock.mockRestore());
+    await ask('How do I get a key?');
+    const long = 'a'.repeat(10_000);
+    act(() => stream.options?.onToken(long));
+    nextFrame();
+    expect(drawn.texts).toEqual([long]);
+
+    act(() => stream.options?.onToken('b'));
+    now += 16;
+    nextFrame();
+    expect(drawn.texts).toHaveLength(1);
+    now += 150;
+    nextFrame();
+    expect(drawn.texts.at(-1)).toBe(`${long}b`);
+
+    act(() => stream.options?.onToken('c'));
+    now += 16;
+    nextFrame();
+    await act(async () => stream.finish());
+    expect(drawn.texts.at(-1)).toBe(`${long}bc`);
   });
 
   // A longer question was sent, refused by the server and reported as a

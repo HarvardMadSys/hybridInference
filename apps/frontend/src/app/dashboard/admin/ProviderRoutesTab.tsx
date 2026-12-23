@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
@@ -68,7 +69,6 @@ import { ROUTING_MODELS_PATH } from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
 import { DecisionDisclosure } from './DecisionTimeline';
-import { NimbusDecisionsPanel } from './NimbusDecisionsPanel';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -95,7 +95,6 @@ import {
   type DeclaredChoice,
 } from './RouteCapabilityFields';
 import type { OffloadQueueInfo } from './OffloadRoutePanel';
-import { RoutewiseDecisionsPanel } from './RoutewiseDecisionsPanel';
 import {
   OPENROUTER_PROVIDER_AUTO,
   openRouterProviderLabel,
@@ -106,6 +105,20 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+
+// The two panels carry the recharts bundle, and most models show neither.
+const NimbusDecisionsPanel = dynamic(
+  () => import('./NimbusDecisionsPanel').then((m) => m.NimbusDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+const RoutewiseDecisionsPanel = dynamic(
+  () => import('./RoutewiseDecisionsPanel').then((m) => m.RoutewiseDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+
+function DecisionsLoading() {
+  return <div className="h-[280px] animate-pulse rounded-lg bg-gray-50" />;
+}
 
 type RouteForm = {
   upstreamProvider: string;
@@ -1590,55 +1603,49 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     ];
   }, [editingRoute, form.baseUrl, form.upstreamProvider, providerSelectBaseOptions]);
 
-  const loadKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setKeyOptions([]);
-        return;
-      }
-      setKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!editingRoute || !keyProvider) return undefined;
+    let cancelled = false;
+    setKeysLoading(true);
+    listProviderKeys(keyProvider)
+      .then((resp) => {
+        if (!cancelled) setKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setKeysLoading(false);
-      }
-    },
-    [toast],
-  );
+      })
+      .finally(() => {
+        if (!cancelled) setKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setKeysLoading(false);
+    };
+  }, [editingRoute, keyProvider, toast]);
 
-  const loadCreateKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setCreateKeyOptions([]);
-        return;
-      }
-      setCreateKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setCreateKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!createFormOpen || !createKeyProvider) return undefined;
+    let cancelled = false;
+    setCreateKeysLoading(true);
+    listProviderKeys(createKeyProvider)
+      .then((resp) => {
+        if (!cancelled) setCreateKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setCreateKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setCreateKeysLoading(false);
-      }
-    },
-    [toast],
-  );
-
-  useEffect(() => {
-    if (!editingRoute || !keyProvider) return;
-    void loadKeys(keyProvider);
-  }, [editingRoute, keyProvider, loadKeys]);
-
-  useEffect(() => {
-    if (!createFormOpen || !createKeyProvider) return;
-    void loadCreateKeys(createKeyProvider);
-  }, [createFormOpen, createKeyProvider, loadCreateKeys]);
+      })
+      .finally(() => {
+        if (!cancelled) setCreateKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setCreateKeysLoading(false);
+    };
+  }, [createFormOpen, createKeyProvider, toast]);
 
   useEffect(() => {
     if (!effortProvider || !effortModel || !effortUrl) return undefined;

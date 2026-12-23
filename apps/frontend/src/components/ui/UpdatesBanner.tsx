@@ -1,11 +1,14 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { getPublicSiteUpdates, type PublicSiteUpdate } from '@/lib/api/updates';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
+
+// Carries the Markdown renderer, which a page without an announcement has no use for.
+const loadBody = () => import('./UpdatesBannerBody');
+const UpdatesBannerBody = dynamic(loadBody, { ssr: false });
 
 export function UpdatesBanner(): JSX.Element | null {
   const { storageKeyPrefix } = useBranding();
@@ -16,13 +19,19 @@ export function UpdatesBanner(): JSX.Element | null {
 
   useEffect(() => {
     let active = true;
-    getPublicSiteUpdates().then((res) => {
-      if (!active || !res.banner) return;
-      setBanner(res.banner);
-      // Banners are dismissed per-id, so publishing a new banner re-shows it.
-      const stored = localStorage.getItem(dismissKey);
-      setDismissed(stored === res.banner.id);
-    });
+    void getPublicSiteUpdates()
+      .then(async ({ banner: published }) => {
+        // Banners are dismissed per-id, so publishing a new banner re-shows it.
+        if (!published || localStorage.getItem(dismissKey) === published.id) return;
+        // The renderer first, so the banner appears once and whole.
+        if (published.body) await loadBody();
+        if (!active) return;
+        setBanner(published);
+        setDismissed(false);
+      })
+      .catch(() => {
+        // The renderer did not load: no banner, rather than a broken page.
+      });
     return () => {
       active = false;
     };
@@ -41,15 +50,7 @@ export function UpdatesBanner(): JSX.Element | null {
         <span className="font-semibold text-crimson">{banner.title}</span>
         {banner.body && (
           <span className="[&_a]:text-crimson [&_a]:underline">
-            {/* Render markdown paragraphs as fragments so the banner stays inline:
-                a <p> nested in this <span> is invalid HTML and triggers a Next.js
-                hydration mismatch. */}
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              components={{ p: ({ children }) => <>{children}</> }}
-            >
-              {banner.body}
-            </ReactMarkdown>
+            <UpdatesBannerBody text={banner.body} />
           </span>
         )}
         {banner.link_url && (

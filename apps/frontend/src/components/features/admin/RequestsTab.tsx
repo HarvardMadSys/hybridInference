@@ -920,9 +920,10 @@ export function RequestsTab({
       const next = reqExpandedId === requestId ? null : requestId;
       setReqExpandedId(next);
       if (next === null) return;
-      if (reqContentCache.has(next)) return;
+      // Opening the row again retries a load that failed, and only that.
+      const cached = reqContentCache.get(next);
+      if (cached && !cached.error) return;
       setReqContentCache((prev) => {
-        if (prev.has(next)) return prev;
         const updated = new Map(prev);
         updated.set(next, {
           prompt: null,

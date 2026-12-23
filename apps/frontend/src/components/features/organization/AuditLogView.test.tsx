@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuditEntry, AuditPage } from '@/lib/api/organization';
 import { chooseOption } from '@/test-utils/select';
@@ -103,7 +103,10 @@ beforeEach(() => {
   state.refetch.mockReset();
   state.organization = { id: 'o-1', name: 'Example University' };
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 describe('the audit log of the organization', () => {
   it('opens on every row, the newest first', () => {
@@ -347,19 +350,20 @@ describe('the audit log of the organization', () => {
   });
 
   it('keeps the page when the text changes and the search does not', async () => {
+    vi.useFakeTimers();
     answer({ total: 120, entries: [entry({})] });
 
     render(<AuditLogView />);
     // At once: the page must also stay when the log has only just opened.
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
 
     // Spaces are not a search.
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search the log' }), {
       target: { value: '  ' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
   });
 

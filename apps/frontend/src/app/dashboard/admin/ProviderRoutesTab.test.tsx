@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import {
+  act,
   cleanup,
   fireEvent,
   render as renderUi,
@@ -174,6 +175,9 @@ import {
 } from '@/lib/api/admin';
 import type { ListProviderApiKeysResponse, ProviderRoute } from '@/lib/api/admin';
 import { chooseValue, openOptions } from '@/test-utils/select';
+// Loaded with next/dynamic: imported here so that no test waits for the chart library.
+import './NimbusDecisionsPanel';
+import './RoutewiseDecisionsPanel';
 import toast from 'react-hot-toast';
 import { APIError } from '@/lib/utils/errors';
 
@@ -2023,6 +2027,43 @@ describe('ProviderRoutesTab', () => {
       expect(screen.queryByRole('dialog', { name: 'Edit provider route' })).not.toBeInTheDocument();
     });
   });
+
+  it.each([
+    ['Add provider', 'Provider'],
+    ['Edit', 'Override provider'],
+  ])(
+    '%s keeps the keys of the provider now selected when an earlier list answers last',
+    async (open, field) => {
+      vi.mocked(listProviderRoutes).mockResolvedValue({
+        provider_options: [...providerOptions, labGpuOption],
+        openrouter_provider_options: openRouterProviderOptions,
+        routes: [route],
+      });
+      let answerLabGpu!: () => void;
+      const key = (provider: string) => ({
+        ...providerKeysResponse('openrouter').keys[0],
+        id: `${provider}-key`,
+        provider,
+        label: `${provider} team`,
+      });
+      vi.mocked(listProviderKeys).mockImplementation(async (provider?: string) => {
+        if (provider === 'lab_gpu') await new Promise<void>((resolve) => (answerLabGpu = resolve));
+        return { provider: provider!, keys: [key(provider!)] };
+      });
+      render(<ProviderRoutesTab />);
+      fireEvent.click(await screen.findByRole('button', { name: open }));
+      const dialog = within(screen.getByRole('dialog'));
+      chooseValue(dialog.getByLabelText(field), 'lab_gpu');
+      await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('lab_gpu'));
+      chooseValue(dialog.getByLabelText(field), 'openrouter');
+      const keys = () => openOptions(dialog.getByLabelText('API key')).textContent;
+      await waitFor(() => expect(keys()).toContain('openrouter team'));
+
+      await act(async () => answerLabGpu());
+      expect(keys()).toContain('openrouter team');
+      expect(keys()).not.toContain('lab_gpu team');
+    },
+  );
 
   it('updates provider route target', async () => {
     vi.mocked(listProviderRoutes).mockResolvedValue({

@@ -27,6 +27,8 @@ import {
 } from '@/lib/api/admin';
 import { APIError } from '@/lib/utils/errors';
 import { chooseOption, openOptions } from '@/test-utils/select';
+// Loaded with next/dynamic: imported here so that no test waits for the chart library.
+import '@/components/features/admin/ExperimentSummaryPanel';
 import { makeExperiment, makeExperimentList, makeSummary } from '@/test-utils/experiments';
 
 import {
