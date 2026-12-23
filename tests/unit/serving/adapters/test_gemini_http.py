@@ -226,6 +226,15 @@ async def test_the_request_names_the_model_and_carries_config_and_tools(upstream
     assert sent["tools"] == [{"functionDeclarations": [{"name": "f", "description": ""}]}]
 
 
+@pytest.mark.parametrize("name", ["max_tokens", "max_completion_tokens"])
+async def test_the_output_limit_is_clamped_to_the_routes(upstream, name):
+    upstream.reply = {"candidates": [_candidate([{"text": "ok"}])]}
+
+    await _adapter(upstream, max_output_length=100).chat_completion(USER, **{name: 5000})
+
+    assert upstream.sent["generationConfig"] == {"maxOutputTokens": 100}
+
+
 # --- the non-streaming reply ----------------------------------------------------------------
 
 
@@ -250,17 +259,59 @@ async def test_parallel_function_calls_get_distinct_ids_and_say_tool_calls(upstr
 @pytest.mark.parametrize(
     ("reply", "message"),
     [
-        ({"promptFeedback": {"blockReason": "SAFETY"}}, "Unexpected Gemini response structure"),
         ({"candidates": []}, "Unexpected Gemini response structure"),
-        ({"candidates": [{"finishReason": "MAX_TOKENS"}]}, "No content in candidate"),
+        ({"candidates": [{"index": 0}]}, "No content in candidate"),
     ],
-    ids=["blocked-prompt", "no-candidates", "no-content"],
+    ids=["no-candidates", "unfinished-candidate"],
 )
 async def test_a_reply_without_an_answer_raises(upstream, reply, message):
     upstream.reply = reply
 
     with pytest.raises(ValueError, match=message):
         await _adapter(upstream).chat_completion(USER)
+
+
+@pytest.mark.parametrize(
+    ("reply", "finish_reason"),
+    [
+        ({"promptFeedback": {"blockReason": "SAFETY"}}, "content_filter"),
+        ({"candidates": [{"finishReason": "MAX_TOKENS"}]}, "length"),
+    ],
+    ids=["blocked-prompt", "spent-thinking"],
+)
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+async def test_an_answer_gemini_ended_without_content_is_empty_and_billed(
+    upstream, mode, reply, finish_reason
+):
+    """Neither is an upstream fault: falling back would pay for the thinking twice."""
+    usage = {"promptTokenCount": 5, "thoughtsTokenCount": 100, "totalTokenCount": 105}
+    reply = {**reply, "usageMetadata": usage}
+    if mode == "chat":
+        upstream.reply = reply
+        out = await _adapter(upstream).chat_completion(USER)
+        assert out["choices"][0]["message"]["content"] == ""
+    else:
+        out = (await _stream(upstream, [_frame(reply)]))[-1]
+
+    assert out["choices"][0]["finish_reason"] == finish_reason
+    assert out["usage"]["prompt_tokens"] == 5
+    assert out["usage"]["completion_tokens"] == 0
+    assert out["usage"]["reasoning_tokens"] == 100
+
+
+@pytest.mark.parametrize(
+    "reason", ["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"]
+)
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+async def test_a_filtered_answer_says_so(upstream, mode, reason):
+    reply = {"candidates": [_candidate([], finish=reason)]}
+    if mode == "chat":
+        upstream.reply = reply
+        out = await _adapter(upstream).chat_completion(USER)
+    else:
+        out = (await _stream(upstream, [_frame(reply)]))[-1]
+
+    assert out["choices"][0]["finish_reason"] == "content_filter"
 
 
 async def test_a_reply_with_no_parts_is_an_empty_answer(upstream):
@@ -371,7 +422,7 @@ async def test_a_blocked_prompt_still_ends_the_stream_normally(upstream):
     """A refused prompt has no candidate and no finish reason, and is no upstream fault."""
     chunks = await _stream(upstream, [_frame({"promptFeedback": {"blockReason": "SAFETY"}})])
 
-    assert chunks[-1]["choices"][0]["finish_reason"] is not None
+    assert chunks[-1]["choices"][0]["finish_reason"] == "content_filter"
 
 
 @pytest.mark.parametrize("mode", ["chat", "stream"])
