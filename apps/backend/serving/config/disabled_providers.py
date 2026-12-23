@@ -14,18 +14,27 @@ from typing import Any
 
 
 class DisabledProviderResolver:
-    """Hold the set of disabled provider labels for synchronous routing reads."""
+    """Hold the set of disabled provider labels for synchronous routing reads.
+
+    A local write advances the generation, so a reload that read its rows before
+    the write cannot undo it.
+    """
 
     def __init__(self, store: Any) -> None:
         self._store = store
         self._disabled: frozenset[str] = frozenset()
+        self._generation = 0
         self._lock = RLock()
 
     async def load_all(self) -> bool:
         """Reload the disabled set and return whether its contents changed."""
+        with self._lock:
+            generation = self._generation
         rows = await self._store.list_disabled_providers()
         disabled = frozenset(str(row["provider"]) for row in rows)
         with self._lock:
+            if generation != self._generation:
+                return False
             changed = disabled != self._disabled
             self._disabled = disabled
             return changed
@@ -38,9 +47,11 @@ class DisabledProviderResolver:
     def set_disabled(self, provider: str) -> None:
         """Update the snapshot after a successful admin disable."""
         with self._lock:
+            self._generation += 1
             self._disabled = self._disabled | {provider}
 
     def clear_disabled(self, provider: str) -> None:
         """Update the snapshot after a successful admin re-enable."""
         with self._lock:
+            self._generation += 1
             self._disabled = self._disabled - {provider}

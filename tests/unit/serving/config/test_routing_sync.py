@@ -8,6 +8,7 @@ backend process meets the Admin edits another process made.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 from datetime import UTC, datetime
@@ -21,6 +22,9 @@ from routing.routers import FixedRouter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import live, revisions
+from serving.config.batch_routes import BatchRouteResolver
+from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_definitions, provider_routes
@@ -1098,3 +1102,79 @@ async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
     assert sync.state == "applied"
     assert GPU_BOX not in dynamic_keys.get_known_providers()
     assert sync.undefined_providers == set()
+
+
+@pytest.mark.parametrize(
+    ("resolver_type", "list_method", "stored", "write", "in_force"),
+    [
+        pytest.param(
+            DisabledProviderResolver,
+            "list_disabled_providers",
+            {"provider": "kept"},
+            lambda resolver: resolver.set_disabled("p"),
+            lambda resolver: resolver.is_disabled("p"),
+            id="provider-disabled",
+        ),
+        pytest.param(
+            DisabledProviderResolver,
+            "list_disabled_providers",
+            {"provider": "p"},
+            lambda resolver: resolver.clear_disabled("p"),
+            lambda resolver: not resolver.is_disabled("p"),
+            id="provider-enabled",
+        ),
+        pytest.param(
+            RouteStateResolver,
+            "list_all_provider_route_states",
+            {"model_id": "m", "route_id": "kept", "disabled": True, "removed": False},
+            lambda resolver: resolver.set_state("m", "r", RouteState(disabled=True)),
+            lambda resolver: resolver.is_excluded("m", "r"),
+            id="route-disabled",
+        ),
+        pytest.param(
+            RouteStateResolver,
+            "list_all_provider_route_states",
+            {"model_id": "m", "route_id": "r", "disabled": True, "removed": False},
+            lambda resolver: resolver.clear_model("m"),
+            lambda resolver: not resolver.is_excluded("m", "r"),
+            id="route-states-cleared",
+        ),
+        pytest.param(
+            BatchRouteResolver,
+            "list_all_provider_route_batch_policies",
+            {"model_id": "m", "route_id": "r", "batch_allowed": True},
+            lambda resolver: resolver.set_choice("m", "r", False),
+            lambda resolver: resolver.choice("m", "r") is False,
+            id="batch-choice",
+        ),
+        pytest.param(
+            BatchRouteResolver,
+            "list_all_provider_route_batch_policies",
+            {"model_id": "m", "route_id": "r", "batch_allowed": True},
+            lambda resolver: resolver.clear_model("m"),
+            lambda resolver: resolver.choice("m", "r") is None,
+            id="batch-choices-cleared",
+        ),
+    ],
+)
+async def test_a_reload_in_flight_does_not_undo_an_admin_write(
+    resolver_type, list_method, stored, write, in_force
+):
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def rows_read_before_the_write():
+        reading.set()
+        await release.wait()
+        return [stored]
+
+    store = SimpleNamespace(**{list_method: rows_read_before_the_write})
+    resolver = resolver_type(store)
+    reload = asyncio.create_task(resolver.load_all())
+    await reading.wait()
+    write(resolver)
+    release.set()
+
+    assert await reload is False
+    assert in_force(resolver)
+    # The next reload publishes what the store holds.
+    assert await resolver.load_all() is True

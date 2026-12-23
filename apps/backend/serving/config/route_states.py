@@ -38,11 +38,16 @@ ENABLED = RouteState()
 
 
 class RouteStateResolver:
-    """Hold per-route admin state for synchronous routing reads."""
+    """Hold per-route admin state for synchronous routing reads.
+
+    A local write advances the generation, so a reload that read its rows before
+    the write cannot undo it.
+    """
 
     def __init__(self, store: Any) -> None:
         self._store = store
         self._states: dict[tuple[str, str], RouteState] = {}
+        self._generation = 0
         self._lock = RLock()
         # "never" until a load is attempted, "failed" while none has succeeded.
         self._load_state = "never"
@@ -61,6 +66,8 @@ class RouteStateResolver:
 
     async def load_all(self) -> bool:
         """Reload every route state and return whether the snapshot changed."""
+        with self._lock:
+            generation = self._generation
         try:
             rows = await self._store.list_all_provider_route_states()
         except Exception:
@@ -77,6 +84,8 @@ class RouteStateResolver:
             if row["disabled"] or row["removed"]
         }
         with self._lock:
+            if generation != self._generation:
+                return False
             changed = states != self._states
             self._states = states
             self._load_state = "loaded"
@@ -99,6 +108,7 @@ class RouteStateResolver:
     def set_state(self, model_id: str, route_id: str, state: RouteState) -> None:
         """Update the snapshot after a successful admin write."""
         with self._lock:
+            self._generation += 1
             if state.excluded:
                 self._states[(model_id, route_id)] = state
             else:
@@ -107,4 +117,5 @@ class RouteStateResolver:
     def clear_model(self, model_id: str) -> None:
         """Forget every state of a removed model."""
         with self._lock:
+            self._generation += 1
             self._states = {key: value for key, value in self._states.items() if key[0] != model_id}
