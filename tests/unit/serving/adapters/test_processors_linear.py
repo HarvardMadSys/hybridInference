@@ -96,16 +96,18 @@ def test_the_scans_match_what_the_regexes_matched():
     [
         "a<think>x</think>b<think>y</think>c",  # repeated
         "<think><think>x</think>y</think>",  # nested: the first close ends the block
-        "keep<think>unclosed",  # unclosed: kept as it is
+        "keep<think>unclosed",  # cut off while thinking: dropped, as in a stream
         "<think>x</think><think>",  # closed, then unclosed
     ],
 )
-def test_think_blocks_strip_as_before(text):
+def test_think_blocks_are_stripped(text):
     response = {"choices": [{"message": {"content": text}}]}
 
     ThinkBlockProcessor().process_response(response)
 
-    assert response["choices"][0]["message"]["content"] == THINK_RE.sub("", text).strip()
+    assert response["choices"][0]["message"]["content"] == (
+        THINK_RE.sub("", text).partition("<think>")[0].strip()
+    )
 
 
 def test_a_value_ending_in_newlines_ends_where_the_regex_ended_it():
