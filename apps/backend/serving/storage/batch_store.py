@@ -89,6 +89,7 @@ import asyncpg
 
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
+from serving.storage.utils import like_escape
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -1888,7 +1889,7 @@ class BatchStore:
             args.append(category)
             conditions.append(f"{display_category_sql('j')} = ${len(args)}")
         if query:
-            args.extend([query, f"%{_like_escape(query)}%"])
+            args.extend([query, f"%{like_escape(query)}%"])
             conditions.append(
                 f"(j.id = ${len(args) - 1} OR j.display_name ILIKE ${len(args)} ESCAPE '\\')"
             )
@@ -4430,11 +4431,6 @@ def load_request(row: dict[str, Any]) -> dict[str, Any]:
     if "request_text" in row:
         row["request"] = _load_json(row.pop("request_text"))
     return row
-
-
-def _like_escape(text: str) -> str:
-    """*text* with the ``LIKE`` wildcards and the escape character taken literally."""
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _rowcount(result: Any) -> int:
