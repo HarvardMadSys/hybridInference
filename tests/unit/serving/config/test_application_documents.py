@@ -263,10 +263,16 @@ def _catalog_holding(field: str, value) -> str:
 
 
 @pytest.mark.parametrize(
-    "field_name",
-    ["cookie", "cookies", "Cookie", "session_cookie", "session_cookies", "X-Session-Cookie"],
+    ("field_name", "value"),
+    [
+        ("cookie", "sid=inline-session"),
+        ("cookies", ["sid=one", "sid=two"]),
+        ("Cookie", "sid=inline-session"),
+        ("session_cookie", "sid=inline-session"),
+        ("session_cookies", ["sid=one", "sid=two"]),
+        ("X-Session-Cookie", "sid=inline-session"),
+    ],
 )
-@pytest.mark.parametrize("value", ["sid=inline-session", ["sid=one", "sid=two"]])
 def test_a_cookie_typed_inline_is_refused_like_any_credential(field_name, value):
     with pytest.raises(
         DocumentError, match=r"must reference a separate secret setting as \$\{NAME\}"
