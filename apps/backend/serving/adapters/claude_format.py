@@ -201,6 +201,11 @@ def convert_tool_choice(tool_choice: str | dict[str, Any] | None, payload: dict[
             payload["tool_choice"] = {"type": "tool", "name": func_name}
 
 
+def convert_stop(stop: str | list[str]) -> list[str]:
+    """Return OpenAI's ``stop`` as Claude's ``stop_sequences``, which is always a list."""
+    return [stop] if isinstance(stop, str) else stop
+
+
 @converts_client_body
 def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI-format messages to Claude format.
@@ -468,6 +473,8 @@ def map_stop_reason(claude_stop_reason: str) -> str:
         "max_tokens": "length",
         "stop_sequence": "stop",
         "tool_use": "tool_calls",
+        "refusal": "content_filter",
+        "model_context_window_exceeded": "length",
     }
     return mapping.get(claude_stop_reason, "stop")
 
@@ -490,7 +497,7 @@ class ToolCallAccumulator:
         # on content_block_stop:
         acc.finish_tool()
         # on message_stop or when done:
-        tool_calls = acc.get_completed()
+        tool_calls = acc.get_completed(finish_reason)
     """
 
     def __init__(self) -> None:
@@ -533,8 +540,17 @@ class ToolCallAccumulator:
         """Return True if a tool call is currently being accumulated."""
         return self._current_tool is not None
 
-    def get_completed(self) -> list[dict[str, Any]]:
-        """Return all completed tool calls (may be empty)."""
+    def get_completed(self, finish_reason: str | None = None) -> list[dict[str, Any]]:
+        """Return all completed tool calls (may be empty).
+
+        A call without arguments streams no JSON and gets ``"{}"``, as in a
+        non-streamed answer. The exception is the last call of an answer that
+        ``finish_reason`` says was cut off: its arguments may be missing rather
+        than absent, so they stay empty and do not parse.
+        """
+        cut_off = finish_reason in ("length", "content_filter")
+        for call in self._completed[:-1] if cut_off else self._completed:
+            call["function"]["arguments"] = call["function"]["arguments"] or "{}"
         return self._completed
 
     def reset(self) -> None:
