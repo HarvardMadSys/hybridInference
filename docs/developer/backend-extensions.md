@@ -1,7 +1,8 @@
 # Backend Extensions
 
 A backend extension is a trusted Python module, loaded at startup, that adds an
-adapter kind, decides who may use the Cloud Agent or reports provider quotas.
+adapter kind, registers account policies or identity clients, decides who may
+use the Cloud Agent or reports provider quotas.
 If configuration alone can do it, see
 [Distribution customization](../operator/distribution-customization.md).
 
@@ -26,6 +27,53 @@ reserved provider label; `override=True` replaces a built-in one.
 `register()` may also add entries in place to the shared runtime-setting and
 provider metadata dictionaries. A minimal factory is in
 [Deployment-local adapters](provider-adapters.md#deployment-local-adapters).
+
+## Consent policy
+
+Call `serving.auth.research_consent.register_consent_policy` once from the
+extension. Supply these keyword arguments.
+
+| Argument | Contract |
+|---|---|
+| `terms` | Public plain text by locale. Supply `en` and optionally `zh-CN`. |
+| `refusal` | What to tell a registrant who has missed a required confirmation. |
+| `signup(accepted)` | Return `"research"` for explicit acceptance or `None` to refuse before creating the account. |
+| `pending(store, account)` | Async. Return whether this signed-in account needs to accept. Recheck a stale negative against `store.get_research_consent_at(account["id"])`. |
+| `eligible(consented_at, received_at)` | Synchronous. Return `True` to admit a request to a consent-filtered experiment or research export. The gateway excludes missing, ambiguous and later consent times before calling. |
+
+Each translation supplies `header`, `overview`, `data_use` (paragraphs),
+`signup_intro`, `gate_title`, `gate_intro`, `notice` and a nonempty `items` list.
+Each item needs an `id`, `title`, `body` and checkbox `label`. Body blocks can be
+paragraphs, lists of bullets or a pair of strings named `contact` and
+`fallback`, selected by the availability of a contact email. Keep item ids
+unique and in the same order across languages. The console reserves `age`
+and `terms`. The console inserts `{app_name}` and `{contact_email}` as text.
+Load terms at extension startup. The gateway publishes the validated copy as
+`consent_terms` on `/site-config` only while collecting consent.
+
+[Enabling collection and upgrading](../operator/distribution-customization.md#research-consent)
+covers the existing setting and records. A compiled legal module continues
+to own its entire checklist and text.
+
+## Additional identity clients
+
+Register each audience in trusted startup code. For example,
+
+```python
+from serving.utils.identity_tokens import register_identity_client
+
+register_identity_client(
+    client_id="reports",
+    label="Reports",
+    redirects_key="IDENTITY_REPORTS_REDIRECTS",
+)
+```
+
+Set its exact callback URLs under Integrations. Each client owns one guarded
+`IDENTITY_*_REDIRECTS` setting. The console learns only configured client ids
+and labels from `identity_clients` on `/site-config`. The server checks callbacks
+and binds the code and token to the client. Only pass `include_email=True`
+for an application authorized to receive the account's verified email.
 
 ## Cloud Agent access
 

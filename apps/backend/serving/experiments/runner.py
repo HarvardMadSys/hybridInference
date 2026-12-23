@@ -73,6 +73,7 @@ from serving.experiments.filters import (
 )
 from serving.experiments.pairs import PairRegistry
 from serving.experiments.prompts import PromptNotEditable, change_messages, change_prompt
+from serving.experiments.research_policy import is_research_id
 from serving.experiments.sampler import is_sampled, unit_key
 from serving.experiments.shadow import LiveServices, ShadowRequest, replay, shadow_services
 from serving.experiments.variants import (
@@ -348,6 +349,13 @@ class ExperimentRunner:
         request_id = (req_ctx.get() or {}).get("request_id") or secrets.token_hex(12)
         features: RequestFeatures | None = None
         for experiment in experiments:
+            # Old or imported rows may predate the save-time requirement.
+            # Never sample a research experiment with the consent filter missing.
+            if (
+                is_research_id(experiment.experiment_id)
+                and not experiment.filters.research_consent_only
+            ):
+                continue
             unit = unit_key(
                 experiment.sample_by,
                 request_id=str(request_id),

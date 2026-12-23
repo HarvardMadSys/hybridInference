@@ -187,30 +187,18 @@
     "source": "Age requirement",
     "text": "年龄要求"
   },
-  "auth.consent.all_required": [
-    {
-      "source": "All confirmations are required to continue.",
-      "text": "每一项都勾选后才能继续。"
-    },
-    {
-      "source": "All four confirmations are required to continue.",
-      "text": "四项都勾选后才能继续。"
-    }
-  ],
+  "auth.consent.all_required": {
+    "source": "All confirmations are required to continue.",
+    "text": "每一项都勾选后才能继续。"
+  },
   "auth.consent.continue": {
     "source": "Continue",
     "text": "继续"
   },
-  "auth.consent.intro": [
-    {
-      "source": "Please read the terms and confirm each item below.",
-      "text": "请阅读条款，并逐项确认以下内容。"
-    },
-    {
-      "source": "{app_name} is an experimental research service. Please read and confirm each item below.",
-      "text": "{app_name} 是一项实验性研究服务。请阅读并逐项确认以下内容。"
-    }
-  ],
+  "auth.consent.intro": {
+    "source": "Please read the terms and confirm each item below.",
+    "text": "请阅读条款，并逐项确认以下内容。"
+  },
   "auth.consent.kicker": {
     "source": "BEFORE YOU START",
     "text": "开始之前"
@@ -218,86 +206,6 @@
   "auth.consent.progress": {
     "source": "{done} of {total} confirmed",
     "text": "已确认 {done}/{total} 项"
-  },
-  "auth.consent.research_body": {
-    "source": "{app_name} is operated to study how people and software agents use large language models. If you participate, we may collect and analyze:",
-    "text": "运营 {app_name} 是为了研究人和软件 Agent 如何使用大语言模型。如果你参与，我们可能会收集并分析："
-  },
-  "auth.consent.research_consent": {
-    "source": "I consent to participate in this research and to the collection and analysis of my {app_name} usage data.",
-    "text": "我同意参与这项研究，并同意研究团队收集和分析我在 {app_name} 上的使用数据。"
-  },
-  "auth.consent.research_contact": {
-    "source": "If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team at {contact_email}.",
-    "text": "如果你对这项研究有任何疑问、顾虑或投诉，或者认为参与研究给你造成了伤害，请通过 {contact_email} 联系研究团队。"
-  },
-  "auth.consent.research_contact_fallback": {
-    "source": "If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team through the operator of this deployment.",
-    "text": "如果你对这项研究有任何疑问、顾虑或投诉，或者认为参与研究给你造成了伤害，请通过本部署的运营方联系研究团队。"
-  },
-  "auth.consent.research_item_1": {
-    "source": "prompts sent through {app_name};",
-    "text": "通过 {app_name} 发送的提示词；"
-  },
-  "auth.consent.research_item_2": {
-    "source": "model responses;",
-    "text": "模型的回复；"
-  },
-  "auth.consent.research_item_3": {
-    "source": "tool calls and tool outputs;",
-    "text": "工具调用及其输出；"
-  },
-  "auth.consent.research_item_4": {
-    "source": "model and provider information;",
-    "text": "模型和提供方信息；"
-  },
-  "auth.consent.research_item_5": {
-    "source": "timestamps and request/session information;",
-    "text": "时间戳以及请求和会话信息；"
-  },
-  "auth.consent.research_item_6": {
-    "source": "token counts, latency, routing, and other usage metadata.",
-    "text": "token 数量、延迟、路由和其他使用元数据。"
-  },
-  "auth.consent.research_title": {
-    "source": "Research participation",
-    "text": "参与研究"
-  },
-  "auth.consent.research_use": {
-    "source": "These data may be used by the research team to characterize LLM workloads, evaluate serving systems, and publish research results.",
-    "text": "研究团队可能会利用这些数据刻画 LLM 工作负载、评估推理服务系统，并发表研究成果。"
-  },
-  "auth.consent.research_voluntary": {
-    "source": "Participation is voluntary. If you do not agree, you cannot use the research service.",
-    "text": "参与完全自愿。如果你不同意，将无法使用这项研究服务。"
-  },
-  "auth.consent.research_warning": {
-    "source": "Do not submit passwords, credentials, confidential information, regulated data, or sensitive personal information.",
-    "text": "请不要提交密码、凭据、保密信息、受监管的数据或敏感个人信息。"
-  },
-  "auth.consent.sharing_body_1": {
-    "source": "Some data from this study may be included in research publications or released as a research dataset. Released data may include sanitized prompts and responses, tool calls and outputs, timing information, model and framework information, and usage and performance metadata.",
-    "text": "这项研究的部分数据可能会出现在研究论文中，或作为研究数据集公开发布。发布的数据可能包括清洗后的提示词和回复、工具调用及输出、时间信息、模型和框架信息，以及使用和性能元数据。"
-  },
-  "auth.consent.sharing_body_2": {
-    "source": "All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.",
-    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会删除或遮盖直接标识信息以及检测到的个人身份信息。但自动清洗无法保证清除每一处敏感或可识别的细节。"
-  },
-  "auth.consent.sharing_body_3": {
-    "source": "Once de-identified data have been publicly released, it may no longer be possible to withdraw or delete those copies.",
-    "text": "去标识化的数据一旦公开发布，可能就无法再撤回或删除这些副本。"
-  },
-  "auth.consent.sharing_consent": {
-    "source": "I understand and consent to the sharing and possible public release of de-identified research data derived from my {app_name} usage.",
-    "text": "我理解并同意：由我在 {app_name} 上的使用所产生的去标识化研究数据，可以被共享并可能公开发布。"
-  },
-  "auth.consent.sharing_future_use": {
-    "source": "Your sanitized information may be used in future research studies or shared with other researchers for future studies without asking for your informed consent again.",
-    "text": "你经过清洗的信息，可能会用于今后的研究，或共享给其他研究人员用于今后的研究，届时不会再次征求你的知情同意。"
-  },
-  "auth.consent.sharing_title": {
-    "source": "Research data sharing",
-    "text": "研究数据共享"
   },
   "auth.consent.terms_agree": {
     "source": "I agree to the Terms of Service.",
@@ -335,6 +243,10 @@
     "source": "Before you create an account",
     "text": "创建账户之前"
   },
+  "auth.consent.unavailable": {
+    "source": "The required terms are unavailable. Reload before continuing.",
+    "text": "暂时无法加载需要确认的条款。请刷新页面后再继续。"
+  },
   "auth.research_gate.admin": {
     "source": "As an administrator, you can open Admin without agreeing.",
     "text": "你是管理员，不同意也可以打开管理后台。"
@@ -351,10 +263,6 @@
     "source": "Decline and sign out",
     "text": "拒绝并退出登录"
   },
-  "auth.research_gate.intro": {
-    "source": "{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.",
-    "text": "{app_name} 现在请所有用户同意其研究条款。请阅读条款并逐项确认后继续。如果你拒绝，将会退出登录。"
-  },
   "auth.research_gate.kicker": {
     "source": "BEFORE YOU CONTINUE",
     "text": "继续之前"
@@ -362,10 +270,6 @@
   "auth.research_gate.reload_failed": {
     "source": "Your consent was recorded, but your account could not be reloaded. Try again.",
     "text": "已记录你的同意，但未能重新加载账号信息。请再试一次。"
-  },
-  "auth.research_gate.title": {
-    "source": "Consent to research use",
-    "text": "同意将数据用于研究"
   },
   "auth.email_bind.bind_hint": {
     "source": "We will send a verification link to this address.",
@@ -5357,10 +5261,6 @@
     "source": "Number of API requests (including errors). Retries count as separate requests.",
     "text": "API 请求的次数，出错的也算在内。每次重试都单独计一次。"
   },
-  "dashboard.usage.research_notice": {
-    "source": "Prompts and responses may be logged and, after anonymization, published or open-sourced for research.",
-    "text": "提示词和回复可能会被记录，并在匿名化处理后为研究目的发布或开源。"
-  },
   "dashboard.usage.resets_at": {
     "source": "Resets at {time}.",
     "text": "将在 {time} 重置。"
@@ -7557,30 +7457,18 @@
     "source": "The people behind",
     "text": "幕后团队 ·"
   },
-  "terms.header.intro": [
-    {
-      "source": "Last updated: December 7, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-      "text": "最近更新：2026 年 12 月 7 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-    },
-    {
-      "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
-      "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
-    }
-  ],
+  "terms.header.intro": {
+    "source": "Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.",
+    "text": "最近更新：2026 年 12 月 2 日。本条款是使用 {app_name} 的实际运营规则，不构成法律意见。"
+  },
   "terms.header.title": {
     "source": "Terms of Service",
     "text": "服务条款"
   },
-  "terms.s1.body_1": [
-    {
-      "source": "{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.",
-      "text": "{app_name} 是一项实验性研究服务，为实验和相关开发工作提供托管和路由的大语言模型推理能力。"
-    },
-    {
-      "source": "{app_name} provides access to hosted and routed large language model inference.",
-      "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
-    }
-  ],
+  "terms.s1.body_1": {
+    "source": "{app_name} provides access to hosted and routed large language model inference.",
+    "text": "{app_name} 提供托管和路由的大语言模型推理能力。"
+  },
   "terms.s1.body_2": {
     "source": "The service may route requests across local inference servers and remote model providers. Available models, providers, limits, features, latency, throughput, output quality, and routing behavior may change without notice, and there is no performance guarantee.",
     "text": "本服务可能会把请求路由到本地推理服务器或远程模型提供方。可用的模型、提供方、限额、功能、延迟、吞吐量、输出质量和路由方式都可能随时调整，恕不另行通知，也不对性能作任何保证。"
@@ -7641,23 +7529,9 @@
     "source": "4. Quotas and Limits",
     "text": "4. 额度与限制"
   },
-  "terms.s5.body_1": [
-    {
-      "source": "All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-      "text": "出于研究目的，所有提示词和回复都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-    },
-    {
-      "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
-      "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
-    }
-  ],
-  "terms.s5.body_2": {
-    "source": "All data will be anonymized before they are used for research or released: we sanitize all text to remove or redact sensitive or identifying content. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.",
-    "text": "所有数据在用于研究或发布之前都会经过匿名化处理：我们会清洗所有文本，删除或遮盖其中的敏感或可识别信息。但清洗并不能保证日志、衍生数据或第三方提供方系统中的所有敏感信息都被清除。"
-  },
-  "terms.s5.body_3": {
-    "source": "Logged requests are analyzed to study how the service is used, and anonymized data derived from them — such as sanitized prompts and responses, usage statistics, and routing metrics — may be published or open-sourced to support reproducible research. Any such release is intended to contain only de-identified data, but, as noted above, sanitization cannot guarantee that all sensitive information is removed.",
-    "text": "我们会分析已记录的请求，以研究本服务的使用方式。由此产生的匿名数据（例如清洗后的提示词和回复、使用统计和路由指标）可能会公开发布或开源，以支持可复现的研究。任何此类发布都只打算包含去标识化的数据，但正如上文所说，清洗无法保证所有敏感信息都被清除。"
+  "terms.s5.body_1": {
+    "source": "Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.",
+    "text": "提示词、回复和请求元数据都可能被记录、存储、哈希、脱敏或以其他方式处理，具体取决于运营方的配置和服务需要。日志及其衍生数据可能用于运营、保护、调试、改进和分析本服务。"
   },
   "terms.s5.body_4": {
     "source": "Do not submit sensitive personal information, confidential information, regulated data, secrets, credentials, or data you are not authorized to process through the service.",

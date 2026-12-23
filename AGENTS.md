@@ -300,9 +300,10 @@ of the contract (backend paths relative to `apps/backend/serving/`):
 - The research policy: `experiments/research_policy.py`. Research experiments
   are the `oe-` ids; every save of one, from either side, keeps the policy,
   and Admin creates no `oe-` id.
-- Sign-in: the identity client `openeval` in `utils/identity_tokens.py`
-  (`IDENTITY_CLIENTS`, `IDENTITY_OPENEVAL_REDIRECTS`), with its own callbacks
-  and token audience.
+- Sign-in: the distribution registers its identity client through
+  `utils/identity_tokens.py` and its consent policy through
+  `auth/research_consent.py`. The gateway enforces callback and audience
+  isolation and preserves account consent timestamps.
 
 openEval proposes and administrators start: the research credential never
 starts or widens an experiment. See

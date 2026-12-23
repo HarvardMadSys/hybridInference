@@ -33,7 +33,7 @@ CREATED = datetime(2026, 6, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def _environment(monkeypatch):
+def _environment(monkeypatch, consent_policy):
     monkeypatch.setenv("SIGNUP_ENABLED", "true")
     monkeypatch.delenv("SIGNUP_RESEARCH_CONSENT", raising=False)
     get_settings.cache_clear()
@@ -90,7 +90,7 @@ async def test_a_sign_up_without_research_consent_is_refused_while_it_is_asked(
 
     assert features["research_consent"] is True
     assert response.status_code == 400
-    assert response.json()["detail"] == research_consent.SIGNUP_REFUSAL
+    assert response.json()["detail"] == research_consent.signup_refusal()
     store.create_user.assert_not_awaited()
 
 
@@ -177,7 +177,7 @@ async def test_a_phone_sign_up_without_research_consent_is_refused_before_the_co
         await phone_signup()
 
     assert refused.value.status_code == 400
-    assert refused.value.detail == research_consent.SIGNUP_REFUSAL
+    assert refused.value.detail == research_consent.signup_refusal()
     store.consume_phone_code.assert_not_awaited()
     store.create_phone_user.assert_not_awaited()
 
@@ -308,3 +308,21 @@ async def test_consent_for_an_account_that_is_gone_is_refused(user_client, store
     response = await user_client.post("/user/research-consent")
 
     assert response.status_code == 404
+
+
+async def test_a_legacy_switch_alone_never_records_consent(
+    signup_client, user_client, store, monkeypatch
+):
+    monkeypatch.setattr(research_consent, "_policy", None)
+    _deployment_asks(store, True)
+    site = (await signup_client.get("/site-config")).json()
+    assert "consent_terms" not in site
+    assert "research_consent" not in site["features"]
+    assert not site["features"]["public_signup"]
+    signup = await signup_client.post(
+        "/auth/signup", json=create_signup_request(research_consent=True)
+    )
+    assert signup.status_code == 400
+    store.create_user.assert_not_awaited()
+    assert (await user_client.post("/user/research-consent")).status_code == 409
+    store.record_research_consent.assert_not_awaited()

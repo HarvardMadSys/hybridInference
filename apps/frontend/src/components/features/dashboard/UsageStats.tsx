@@ -6,7 +6,8 @@ import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import clsx from 'clsx';
 import { useUsageStats } from '@/lib/hooks';
-import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { useConsentCopy } from '@/site-ui/terms-sections';
+import { useBranding } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -163,7 +164,7 @@ function StatMetric({
 export function UsageStats(): JSX.Element {
   const money = useMoney();
   const branding = useBranding();
-  const { researchConsent } = useSiteConfig().features;
+  const copy = useConsentCopy();
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
   const quota = stats?.quota;
@@ -480,13 +481,8 @@ export function UsageStats(): JSX.Element {
           <p className="text-xs leading-relaxed text-gray-500">
             {branding.dataPolicyNotice
               ? `${branding.dataPolicyNotice} `
-              : researchConsent
-                ? `${t(
-                    'dashboard.usage.research_notice',
-                    // As the research terms put it: logging depends on the
-                    // operator's configuration, so "may be".
-                    'Prompts and responses may be logged and, after anonymization, published or open-sourced for research.',
-                  )} `
+              : copy
+                ? `${copy.notice} `
                 : null}
             {t(
               'dashboard.usage.footnote',

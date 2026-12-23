@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { ConsentChecklist, NO_CONSENT, type ConsentProgress } from '@/app/signup/SignupConsentStep';
 import { useAuth } from '@/components/providers';
 import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useConsentCopy } from '@/site-ui/terms-sections';
 import { useT } from '@/components/providers/useT';
 import { Button } from '@/components/ui/Button';
 import { giveResearchConsent } from '@/lib/api/user';
@@ -26,6 +27,7 @@ import { fill } from '@/lib/utils/interpolate';
 export function ResearchConsentGate(): JSX.Element {
   const t = useT();
   const branding = useBranding();
+  const copy = useConsentCopy();
   const { state, refreshUser, logout } = useAuth();
   const [progress, setProgress] = useState<ConsentProgress>(NO_CONSENT);
   const [pending, setPending] = useState<'agree' | 'decline' | null>(null);
@@ -79,16 +81,10 @@ export function ResearchConsentGate(): JSX.Element {
           {t('auth.research_gate.kicker', 'BEFORE YOU CONTINUE')}
         </p>
         <h1 id="research-gate-title" className="mt-1 text-xl font-semibold text-gray-900">
-          {t('auth.research_gate.title', 'Consent to research use')}
+          {copy?.gate_title ?? t('auth.consent.terms_title', 'Terms of Service')}
         </h1>
         <p className="mt-2 text-sm text-gray-600">
-          {fill(
-            t(
-              'auth.research_gate.intro',
-              '{app_name} now asks everyone who uses it to agree to its research terms. Please read them and confirm each item to continue. If you decline, you will be signed out.',
-            ),
-            { app_name: branding.appName },
-          )}
+          {copy && fill(copy.gate_intro, { app_name: branding.appName })}
         </p>
         {state.user?.is_admin ? (
           <p className="mt-2 text-sm text-gray-600">

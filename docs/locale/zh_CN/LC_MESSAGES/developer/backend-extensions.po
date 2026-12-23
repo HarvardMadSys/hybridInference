@@ -27,12 +27,13 @@ msgstr "后端扩展"
 #: ../developer/backend-extensions.md:3
 msgid ""
 "A backend extension is a trusted Python module, loaded at startup, that "
-"adds an adapter kind, decides who may use the Cloud Agent or reports "
-"provider quotas. If configuration alone can do it, see [Distribution "
+"adds an adapter kind, registers account policies or identity clients, "
+"decides who may use the Cloud Agent or reports provider quotas. If "
+"configuration alone can do it, see [Distribution "
 "customization](../operator/distribution-customization.md)."
 msgstr ""
-"后端扩展是启动时加载的受信任 Python 模块，用来新增 adapter kind、决定谁可以使用 Cloud Agent，或上报 "
-"provider 额度。如果只靠配置就能做到，请看[发行版定制](../operator/distribution-"
+"后端扩展是启动时加载的受信任 Python 模块，可以添加适配器、注册账户策略或身份客户端、决定谁可使用 Cloud "
+"Agent，或报告供应商额度。仅需调整配置时，请参阅[发行版定制](../operator/distribution-"
 "customization.md)。"
 
 #: ../developer/backend-extensions.md:8
@@ -80,6 +81,127 @@ msgstr ""
 " 只能注册一次，注册后成为保留的 provider 标签；`override=True` 可替换内置的 kind。`register()` "
 "还可以原地向共享的运行时设置项和 provider 元数据字典中添加条目。最小的 factory 示例见[部署本地的 adapter"
 "](provider-adapters.md#deployment-local-adapters)。"
+
+#: ../developer/backend-extensions.md:31
+msgid "Consent policy"
+msgstr "授权策略"
+
+#: ../developer/backend-extensions.md:33
+msgid ""
+"Call `serving.auth.research_consent.register_consent_policy` once from "
+"the extension. Supply these keyword arguments."
+msgstr ""
+"在扩展中调用一次 "
+"`serving.auth.research_consent.register_consent_policy`，传入以下关键字参数。"
+
+#: ../developer/backend-extensions.md:36
+msgid "Argument"
+msgstr "参数"
+
+#: ../developer/backend-extensions.md:36
+msgid "Contract"
+msgstr "约定"
+
+#: ../developer/backend-extensions.md:38
+msgid "`terms`"
+msgstr "`terms`"
+
+#: ../developer/backend-extensions.md:38
+msgid "Public plain text by locale. Supply `en` and optionally `zh-CN`."
+msgstr "按语言提供公开的纯文本。必须包含 `en`，也可提供 `zh-CN`。"
+
+#: ../developer/backend-extensions.md:39
+msgid "`refusal`"
+msgstr "`refusal`"
+
+#: ../developer/backend-extensions.md:39
+msgid "What to tell a registrant who has missed a required confirmation."
+msgstr "注册人漏掉必选项时显示的提示。"
+
+#: ../developer/backend-extensions.md:40
+msgid "`signup(accepted)`"
+msgstr "`signup(accepted)`"
+
+#: ../developer/backend-extensions.md:40
+msgid ""
+"Return `\"research\"` for explicit acceptance or `None` to refuse before "
+"creating the account."
+msgstr "用户明确同意时返回 `\"research\"`。若要在创建账户前拒绝注册，返回 `None`。"
+
+#: ../developer/backend-extensions.md:41
+msgid "`pending(store, account)`"
+msgstr "`pending(store, account)`"
+
+#: ../developer/backend-extensions.md:41
+msgid ""
+"Async. Return whether this signed-in account needs to accept. Recheck a "
+"stale negative against `store.get_research_consent_at(account[\"id\"])`."
+msgstr ""
+"异步函数，返回当前登录账户是否仍需确认。若缓存显示尚未同意，请用 "
+"`store.get_research_consent_at(account[\"id\"])` 再核对数据库。"
+
+#: ../developer/backend-extensions.md:42
+msgid "`eligible(consented_at, received_at)`"
+msgstr "`eligible(consented_at, received_at)`"
+
+#: ../developer/backend-extensions.md:42
+msgid ""
+"Synchronous. Return `True` to admit a request to a consent-filtered "
+"experiment or research export. The gateway excludes missing, ambiguous "
+"and later consent times before calling."
+msgstr "同步函数。返回 `True` 表示该请求可用于要求授权的实验或科研导出。网关会先排除授权时间缺失、时间不明确或晚于请求的记录。"
+
+#: ../developer/backend-extensions.md:44
+msgid ""
+"Each translation supplies `header`, `overview`, `data_use` (paragraphs), "
+"`signup_intro`, `gate_title`, `gate_intro`, `notice` and a nonempty "
+"`items` list. Each item needs an `id`, `title`, `body` and checkbox "
+"`label`. Body blocks can be paragraphs, lists of bullets or a pair of "
+"strings named `contact` and `fallback`, selected by the availability of a"
+" contact email. Keep item ids unique and in the same order across "
+"languages. The console reserves `age` and `terms`. The console inserts "
+"`{app_name}` and `{contact_email}` as text. Load terms at extension "
+"startup. The gateway publishes the validated copy as `consent_terms` on "
+"`/site-config` only while collecting consent."
+msgstr ""
+"每种语言均需提供 "
+"`header`、`overview`、`data_use`（段落）、`signup_intro`、`gate_title`、`gate_intro`、`notice`"
+" 和非空的 `items` 列表。每项包含 `id`、`title`、`body` 和复选框的 `label`。正文块可用段落、项目列表或包含 "
+"`contact` 与 `fallback` 两个字符串的对象，后者根据有无联系邮箱选择文案。各项 ID "
+"必须唯一，各种语言的顺序必须一致。控制台保留 `age` 和 `terms`，以纯文本插入 `{app_name}` 和 "
+"`{contact_email}`。扩展启动时加载条款。网关仅在收集授权时通过 `/site-config` 的 `consent_terms` "
+"发布校验后的文案。"
+
+#: ../developer/backend-extensions.md:54
+msgid ""
+"[Enabling collection and upgrading](../operator/distribution-"
+"customization.md#research-consent) covers the existing setting and "
+"records. A compiled legal module continues to own its entire checklist "
+"and text."
+msgstr ""
+"[启用授权和升级](../operator/distribution-customization.md#research-"
+"consent)介绍现有设置和记录。编译时引入的法律条款模块仍负责其完整的确认清单和正文。"
+
+#: ../developer/backend-extensions.md:58
+msgid "Additional identity clients"
+msgstr "其他身份客户端"
+
+#: ../developer/backend-extensions.md:60
+msgid "Register each audience in trusted startup code. For example,"
+msgstr "在受信任的启动代码中注册每个受众。示例如下。"
+
+#: ../developer/backend-extensions.md:72
+msgid ""
+"Set its exact callback URLs under Integrations. Each client owns one "
+"guarded `IDENTITY_*_REDIRECTS` setting. The console learns only "
+"configured client ids and labels from `identity_clients` on `/site-"
+"config`. The server checks callbacks and binds the code and token to the "
+"client. Only pass `include_email=True` for an application authorized to "
+"receive the account's verified email."
+msgstr ""
+"在集成设置中填写精确的回调地址。每个客户端拥有独立且受保护的 `IDENTITY_*_REDIRECTS` 设置。控制台只从 `/site-"
+"config` 的 `identity_clients` 获取已配置的客户端 ID "
+"和显示名称。服务端检查回调地址，并将授权码和令牌绑定到客户端。仅对有权获取账户已验证邮箱的应用传入 `include_email=True`。"
 
 #: ../developer/backend-extensions.md:30
 msgid "Cloud Agent access"

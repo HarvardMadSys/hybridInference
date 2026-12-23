@@ -1,10 +1,10 @@
 'use client';
 
-import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';
 import { TERMS_SECTION_ANCHOR } from '@/site-ui/contract';
-import { TermsSections, useResearchTerms } from '@/site-ui/terms-sections';
+import { TermsSections, useConsentCopy } from '@/site-ui/terms-sections';
 
 /**
  * The console's own terms page body: a card inside the console container.
@@ -18,9 +18,20 @@ import { TermsSections, useResearchTerms } from '@/site-ui/terms-sections';
  */
 export function TermsContent(): JSX.Element {
   const branding = useBranding();
-  const research = useResearchTerms();
+  const copy = useConsentCopy();
+  const { features } = useSiteConfig();
   const t = useT();
 
+  if (features.researchConsent && !copy) {
+    return (
+      <p role="alert">
+        {t(
+          'auth.consent.unavailable',
+          'The required terms are unavailable. Reload before continuing.',
+        )}
+      </p>
+    );
+  }
   return (
     <article className="mx-auto w-full max-w-3xl rounded-2xl border border-gray-200 bg-white px-6 py-8 shadow-sm sm:px-10 sm:py-10">
       <div className="border-b border-gray-200 pb-6">
@@ -29,13 +40,11 @@ export function TermsContent(): JSX.Element {
         </h1>
         <p className="mt-4 text-sm leading-6 text-gray-600">
           {fill(
-            t(
-              'terms.header.intro',
-              // Each version carries the date its own wording last changed.
-              research
-                ? 'Last updated: December 7, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.'
-                : 'Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
-            ),
+            copy?.header ??
+              t(
+                'terms.header.intro',
+                'Last updated: December 2, 2026. These terms are a practical operating policy for using {app_name} and are not legal advice.',
+              ),
             { app_name: branding.appName },
           )}
         </p>

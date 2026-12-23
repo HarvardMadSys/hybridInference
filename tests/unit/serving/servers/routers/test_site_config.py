@@ -230,7 +230,7 @@ async def test_phone_auth_flag_is_sent_only_while_enabled(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_manifest", [False, True], ids=["neutral", "manifest"])
 async def test_research_consent_flag_is_sent_only_while_enabled(
-    client, monkeypatch, tmp_path, with_manifest
+    client, monkeypatch, tmp_path, with_manifest, consent_policy
 ):
     # Off is the default and is left out, like phone_auth: an older console
     # parses `features` strictly. On, the console shows the research terms.
@@ -241,11 +241,15 @@ async def test_research_consent_flag_is_sent_only_while_enabled(
         get_settings.cache_clear()
         get_distribution_config.cache_clear()
 
-    monkeypatch.setattr(site_config, "research_consent_required", lambda: False)
-    assert "research_consent" not in (await client.get("/site-config")).json()["features"]
+    monkeypatch.setattr(site_config, "public_terms", lambda: None)
+    site = (await client.get("/site-config")).json()
+    assert "research_consent" not in site["features"]
+    assert "consent_terms" not in site
 
-    monkeypatch.setattr(site_config, "research_consent_required", lambda: True)
-    assert (await client.get("/site-config")).json()["features"]["research_consent"] is True
+    monkeypatch.setattr(site_config, "public_terms", lambda: consent_policy)
+    site = (await client.get("/site-config")).json()
+    assert site["features"]["research_consent"] is True
+    assert site["consent_terms"] == consent_policy
 
 
 @pytest.mark.asyncio

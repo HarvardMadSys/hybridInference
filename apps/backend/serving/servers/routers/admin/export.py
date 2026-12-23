@@ -23,6 +23,7 @@ import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from serving.auth import research_consent
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
     admit_admin_session,
@@ -422,7 +423,7 @@ async def _export_response(
     # and email are direct identifiers, which a dataset that may be shared
     # should not carry. The record keeps both fields, empty.
     identity_cols = (
-        "NULL::text AS user_name, NULL::text AS user_email"
+        "NULL::text AS user_name, NULL::text AS user_email, u.research_consent_at"
         if filters.research_consent
         else "u.user_name, u.email AS user_email"
     )
@@ -508,6 +509,12 @@ async def _export_response(
             pieces: list[str] = []
             gathered = 0
             for row in rows:
+                # The SQL cutoff avoids fetching ineligible content. Apply the
+                # same distribution policy as live experiments before encoding.
+                if filters.research_consent and not research_consent.eligible(
+                    row.get("research_consent_at"), row["timestamp"]
+                ):
+                    continue
                 for piece in _record_pieces(
                     row, include_content=include_content, research=filters.research_consent
                 ):

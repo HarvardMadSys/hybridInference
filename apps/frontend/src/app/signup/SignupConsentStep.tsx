@@ -2,14 +2,15 @@
 
 import { useEffect, useId, useRef } from 'react';
 import Link from 'next/link';
-import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
 import { useAuthAppearance } from '@/site-ui/appearance';
 import type { ConsentItems } from '@/site-ui/contract';
 import { SITE_UI_CLIENT } from '@/site-ui/module';
 import { AuthPageFrame } from '@/site-ui/SiteUiBoundary';
 import { fill } from '@/lib/utils/interpolate';
-import { TermsSections, useResearchTerms } from '@/site-ui/terms-sections';
+import type { ConsentCopy } from '@/config/site-config-document.server';
+import { TermsSections, useConsentCopy } from '@/site-ui/terms-sections';
 import { CheckIcon, SignupSteps } from './SignupSteps';
 
 /**
@@ -20,22 +21,10 @@ import { CheckIcon, SignupSteps } from './SignupSteps';
  * the text `/terms` publishes, and `/terms` shows the module's whenever it has
  * one.
  *
- * The console's confirmations are age and the terms. A deployment that runs
- * research (`signup_research_consent`, `features.researchConsent`) also asks
- * for consent to research participation and to research data sharing, beside
- * the research version of the terms.
- *
- * The sign-up request carries two flags: `accepted_tos` for age and the terms,
- * and `research_consent` for the research confirmations
- * (`givesResearchConsent`), which the gateway requires and records while the
- * deployment asks for it. Each confirmation is mandatory: the gateway records
- * no partial answer, and this step, not the module, decides that Continue
- * waits for all.
+ * The gateway may supply extra confirmations and terms at runtime. No
+ * consent is inferred from a feature flag or from a missing checklist.
  */
 const CONSOLE_CONSENT_IDS = ['age', 'terms'] as const;
-const RESEARCH_CONSENT_IDS = ['age', 'terms', 'research', 'sharing'] as const;
-/** The console's two research confirmations. */
-const RESEARCH_IDS = ['research', 'sharing'] as const;
 
 const checkboxClassName =
   'mt-0.5 h-4 w-4 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed';
@@ -75,19 +64,15 @@ export interface ConsentProgress {
 
 export const NO_CONSENT: ConsentProgress = { accepted: new Set(), termsRead: false };
 
-/**
- * Whether the confirmations given include consent to research use, which the
- * sign-up request sends as `research_consent`: both of the console's research
- * confirmations, checked. With a module's own legal text, every item the
- * module asks, while the deployment asks for research consent (*research*):
- * the module's text is then its research terms. Read from what was checked,
- * not from the setting alone, so a setting turned on after the visitor
- * confirmed never sends consent to terms they were not shown.
- */
-export function givesResearchConsent(progress: ConsentProgress, research: boolean): boolean {
-  const legal = SITE_UI_CLIENT.legalText;
-  if (legal) return research && legal.consentItems.every((item) => progress.accepted.has(item.id));
-  return RESEARCH_IDS.every((id) => progress.accepted.has(id));
+/** Never infer agreement from the switch alone, including across a rollout. */
+export function givesResearchConsent(
+  progress: ConsentProgress,
+  research: boolean,
+  copy?: ConsentCopy,
+): boolean {
+  if (!research) return false;
+  const items = SITE_UI_CLIENT.legalText?.consentItems ?? copy?.items;
+  return !!items?.length && items.every((item) => progress.accepted.has(item.id));
 }
 
 function ConsentBlock({
@@ -142,7 +127,8 @@ export function SignupConsentStep({
   const skin = useAuthAppearance();
   const branding = useBranding();
   const legal = SITE_UI_CLIENT.legalText;
-  const research = useResearchTerms();
+  const research = useSiteConfig().features.researchConsent;
+  const copy = useConsentCopy();
 
   return (
     <AuthPageFrame
@@ -151,12 +137,8 @@ export function SignupConsentStep({
       kicker={t('auth.consent.kicker', 'BEFORE YOU START')}
       title={t('auth.consent.title', 'Before you create an account')}
       subtitle={fill(
-        t(
-          'auth.consent.intro',
-          legal || !research
-            ? 'Please read the terms and confirm each item below.'
-            : '{app_name} is an experimental research service. Please read and confirm each item below.',
-        ),
+        (!legal && copy?.signup_intro) ||
+          t('auth.consent.intro', 'Please read the terms and confirm each item below.'),
         { app_name: branding.appName },
       )}
       // The step renders inside `AuthPageFrame` like the form after it, so the
@@ -231,11 +213,10 @@ export function ConsentChecklist({
   const t = useT();
   const skin = useAuthAppearance();
   const legal = SITE_UI_CLIENT.legalText;
+  const copy = useConsentCopy();
   const required: readonly string[] = legal
     ? legal.consentItems.map((item) => item.id)
-    : research
-      ? RESEARCH_CONSENT_IDS
-      : CONSOLE_CONSENT_IDS;
+    : [...CONSOLE_CONSENT_IDS, ...(copy?.items.map((item) => item.id) ?? [])];
   const { accepted, termsRead } = progress;
   // The confirmations about the terms stay disabled until the embedded terms
   // have been scrolled to the end once; scrolling back up does not re-lock them.
@@ -251,6 +232,22 @@ export function ConsentChecklist({
     // Once, on mount: `markTermsRead` is a fresh closure every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // An older gateway may advertise the flag without sending the terms.
+  // Keep decline available, but never accept the neutral checklist instead.
+  if (research && !legal && !copy) {
+    return (
+      <>
+        <p role="alert">
+          {t(
+            'auth.consent.unavailable',
+            'The required terms are unavailable. Reload before continuing.',
+          )}
+        </p>
+        {actions(false)}
+      </>
+    );
+  }
 
   const confirm: Confirm = (id) => ({
     checked: accepted.has(id),
@@ -309,7 +306,7 @@ export function ConsentChecklist({
           terms={terms}
           termsRead={termsRead}
           confirm={confirm}
-          research={research}
+          items={copy?.items ?? []}
         />
       )}
 
@@ -341,12 +338,7 @@ export function ConsentChecklist({
         {actions(allChecked)}
         {!allChecked && (
           <p className="text-center text-xs text-gray-500">
-            {t(
-              'auth.consent.all_required',
-              legal || !research
-                ? 'All confirmations are required to continue.'
-                : 'All four confirmations are required to continue.',
-            )}
+            {t('auth.consent.all_required', 'All confirmations are required to continue.')}
           </p>
         )}
       </div>
@@ -459,39 +451,21 @@ function ModuleConfirmations({
   );
 }
 
-/**
- * The console's confirmations, about the console's terms: age and the terms,
- * then research participation and data sharing on a deployment that runs
- * research.
- */
 function ConsoleConfirmations({
   terms,
   termsRead,
   confirm,
-  research,
+  items,
 }: {
   terms: React.ReactNode;
   termsRead: boolean;
   confirm: Confirm;
-  /** The deployment asks for research consent (`features.researchConsent`). */
-  research: boolean;
+  items: ConsentCopy['items'];
 }): JSX.Element {
   const t = useT();
   const branding = useBranding();
-  // The contact sentence names an address only when the deployment declared
-  // one; both wordings stay whole sentences so a translation can reorder them.
-  const researchContact = branding.contactEmail
-    ? fill(
-        t(
-          'auth.consent.research_contact',
-          'If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team at {contact_email}.',
-        ),
-        { contact_email: branding.contactEmail },
-      )
-    : t(
-        'auth.consent.research_contact_fallback',
-        'If you have questions, concerns, or complaints about the research, or feel that taking part has harmed you, please reach out to the research team through the operator of this deployment.',
-      );
+  const format = (text: string) =>
+    fill(text, { app_name: branding.appName, contact_email: branding.contactEmail || '' });
   return (
     <>
       <ConsentBlock
@@ -546,124 +520,40 @@ function ConsoleConfirmations({
         )}
       </ConsentBlock>
 
-      {research ? (
-        <>
-          <ConsentBlock
-            step={3}
-            done={confirm('research').checked}
-            title={t('auth.consent.research_title', 'Research participation')}
+      {items.map((item, index) => (
+        <ConsentBlock
+          key={item.id}
+          step={index + 3}
+          done={confirm(item.id).checked}
+          title={item.title}
+        >
+          {item.body.map((block, n) => {
+            if (Array.isArray(block)) {
+              return (
+                <ul key={n} className="list-disc space-y-0.5 pl-5">
+                  {block.map((line, i) => (
+                    <li key={i}>{format(line)}</li>
+                  ))}
+                </ul>
+              );
+            }
+            const text =
+              typeof block === 'string'
+                ? block
+                : branding.contactEmail
+                  ? block.contact
+                  : block.fallback;
+            return <p key={n}>{format(text)}</p>;
+          })}
+          <label
+            className={confirmationClassName(confirm(item.id).checked, true)}
+            data-auth="consent"
           >
-            <p>
-              {fill(
-                t(
-                  'auth.consent.research_body',
-                  '{app_name} is operated to study how people and software agents use large language models. If you participate, we may collect and analyze:',
-                ),
-                { app_name: branding.appName },
-              )}
-            </p>
-            <ul className="list-disc space-y-0.5 pl-5">
-              <li>
-                {fill(t('auth.consent.research_item_1', 'prompts sent through {app_name};'), {
-                  app_name: branding.appName,
-                })}
-              </li>
-              <li>{t('auth.consent.research_item_2', 'model responses;')}</li>
-              <li>{t('auth.consent.research_item_3', 'tool calls and tool outputs;')}</li>
-              <li>{t('auth.consent.research_item_4', 'model and provider information;')}</li>
-              <li>
-                {t('auth.consent.research_item_5', 'timestamps and request/session information;')}
-              </li>
-              <li>
-                {t(
-                  'auth.consent.research_item_6',
-                  'token counts, latency, routing, and other usage metadata.',
-                )}
-              </li>
-            </ul>
-            <p>
-              {t(
-                'auth.consent.research_use',
-                'These data may be used by the research team to characterize LLM workloads, evaluate serving systems, and publish research results.',
-              )}
-            </p>
-            <p className="font-medium">
-              {t(
-                'auth.consent.research_warning',
-                'Do not submit passwords, credentials, confidential information, regulated data, or sensitive personal information.',
-              )}
-            </p>
-            <p>
-              {t(
-                'auth.consent.research_voluntary',
-                'Participation is voluntary. If you do not agree, you cannot use the research service.',
-              )}
-            </p>
-            <p>{researchContact}</p>
-            <label
-              className={confirmationClassName(confirm('research').checked, true)}
-              data-auth="consent"
-            >
-              <input type="checkbox" className={checkboxClassName} {...confirm('research')} />
-              <span>
-                {fill(
-                  t(
-                    'auth.consent.research_consent',
-                    'I consent to participate in this research and to the collection and analysis of my {app_name} usage data.',
-                  ),
-                  { app_name: branding.appName },
-                )}
-              </span>
-            </label>
-          </ConsentBlock>
-
-          <ConsentBlock
-            step={4}
-            done={confirm('sharing').checked}
-            title={t('auth.consent.sharing_title', 'Research data sharing')}
-          >
-            <p>
-              {t(
-                'auth.consent.sharing_body_1',
-                'Some data from this study may be included in research publications or released as a research dataset. Released data may include sanitized prompts and responses, tool calls and outputs, timing information, model and framework information, and usage and performance metadata.',
-              )}
-            </p>
-            <p>
-              {t(
-                'auth.consent.sharing_body_2',
-                'All data will be anonymized before they are used for research or released: we remove or redact direct identifiers and detected personally identifiable information. Automated sanitization cannot guarantee removal of every sensitive or identifying detail.',
-              )}
-            </p>
-            <p>
-              {t(
-                'auth.consent.sharing_future_use',
-                'Your sanitized information may be used in future research studies or shared with other researchers for future studies without asking for your informed consent again.',
-              )}
-            </p>
-            <p>
-              {t(
-                'auth.consent.sharing_body_3',
-                'Once de-identified data have been publicly released, it may no longer be possible to withdraw or delete those copies.',
-              )}
-            </p>
-            <label
-              className={confirmationClassName(confirm('sharing').checked, true)}
-              data-auth="consent"
-            >
-              <input type="checkbox" className={checkboxClassName} {...confirm('sharing')} />
-              <span>
-                {fill(
-                  t(
-                    'auth.consent.sharing_consent',
-                    'I understand and consent to the sharing and possible public release of de-identified research data derived from my {app_name} usage.',
-                  ),
-                  { app_name: branding.appName },
-                )}
-              </span>
-            </label>
-          </ConsentBlock>
-        </>
-      ) : null}
+            <input type="checkbox" className={checkboxClassName} {...confirm(item.id)} />
+            <span>{format(item.label)}</span>
+          </label>
+        </ConsentBlock>
+      ))}
     </>
   );
 }

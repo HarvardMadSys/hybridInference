@@ -3,6 +3,8 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
+import { buildTimeSiteConfig } from '@/config/site-config';
 import AuthorizePage from './page';
 
 const REDIRECT = 'https://agents.staging.freeinference.org/auth/callback';
@@ -283,17 +285,23 @@ describe('several accounts on the browser', () => {
       account('user_1', { active: true }),
       account('user_2', { agent_access: false }),
     ];
-    validQuery({ client_id: 'openeval' });
-    render(<AuthorizePage />);
+    validQuery({ client_id: 'example' });
+    render(
+      <SiteConfigProvider
+        initialConfig={{ ...buildTimeSiteConfig, identityClients: { example: 'Example App' } }}
+      >
+        <AuthorizePage />
+      </SiteConfigProvider>,
+    );
 
-    expect(screen.getByText(/Continue to openEval/)).toBeInTheDocument();
+    expect(screen.getByText(/Continue to Example App/)).toBeInTheDocument();
     expect(screen.queryByText(/No access to this application/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('radio', { name: /user_2@example\.test/ }));
     fireEvent.click(screen.getByRole('button', { name: /continue/i }));
 
     await waitFor(() => expect(navigateToMock).toHaveBeenCalledTimes(1));
     expect(createCodeMock).toHaveBeenCalledWith(
-      expect.objectContaining({ client_id: 'openeval' }),
+      expect.objectContaining({ client_id: 'example' }),
       'token-for-user_2',
     );
   });

@@ -105,7 +105,7 @@ async def test_switching_to_an_agent_needs_the_bridge(make_app, no_bridge):
         app, "PUT", "/admin/usage-insights/settings", json={"engine": "agent", "agent": "agy"}
     )
     assert resp.status_code == 400
-    assert engines.DEFAULT_AGENTS_DIR in resp.json()["detail"]
+    assert engines.NO_BRIDGE in resp.json()["detail"]
     store.set_setting.assert_not_called()
 
 

@@ -418,9 +418,9 @@ async def test_the_settings_name_the_agent_that_writes_the_portraits(
         "agy:gemini-4-neon-low",
         False,
     )
-    assert engines.DEFAULT_AGENTS_DIR in body["engine_problem"]
+    assert engines.NO_BRIDGE in body["engine_problem"]
     run = await _call(app, "POST", "/admin/user-portraits/run", json={})
-    assert (run.status_code, engines.DEFAULT_AGENTS_DIR in run.json()["detail"]) == (400, True)
+    assert (run.status_code, engines.NO_BRIDGE in run.json()["detail"]) == (400, True)
 
     # The bridge copies its address and token in: found without any setting.
     (tmp_path / "url").write_text("http://host.docker.internal:8791")

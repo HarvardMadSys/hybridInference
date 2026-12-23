@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter, ValidationError
 
+from serving.auth import research_consent
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from datetime import datetime
@@ -77,7 +79,8 @@ def rejection(filters: ExperimentFilters, features: RequestFeatures) -> str | No
     ):
         return "organization"
     if filters.research_consent_only and (
-        features.research_consent_at is None or features.research_consent_at > features.received_at
+        not features.user_id
+        or not research_consent.eligible(features.research_consent_at, features.received_at)
     ):
         return "research_consent"
     if filters.stream == "stream" and not features.stream:

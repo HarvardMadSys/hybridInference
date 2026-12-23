@@ -282,9 +282,8 @@ export function UsageInsightsSettingsSection({
             </div>
             {!agentsConfigured && (
               <p className="text-[11px] text-gray-500">
-                No agent bridge found. Once the host&apos;s agent bridge runs, it leaves its address
-                and token in <code>var/data/agent-bridge/</code>, and the agents it finds appear
-                here.
+                No agent bridge found. Configure the bridge address and token or an explicit
+                directory on the gateway.
               </p>
             )}
             <p className="text-[12px] text-gray-600">

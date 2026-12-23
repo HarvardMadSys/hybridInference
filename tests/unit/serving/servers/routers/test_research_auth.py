@@ -179,12 +179,3 @@ def test_the_caller_acts_as_a_service_and_names_its_credential(config_env):
     assert caller.actor.type == "service"
     assert caller.actor.id is None
     assert caller.name == "research:openeval-1"
-
-
-def test_the_research_platforms_sign_in_callbacks_are_a_security_setting():
-    from serving.utils.identity_tokens import ENV_OPENEVAL_REDIRECTS
-
-    entry = static_entry(ENV_OPENEVAL_REDIRECTS)
-
-    assert entry is not None and entry.category == "integrations" and entry.description
-    assert security_relevant(ENV_OPENEVAL_REDIRECTS)

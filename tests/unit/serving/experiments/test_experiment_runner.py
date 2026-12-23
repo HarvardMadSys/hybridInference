@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -187,6 +188,27 @@ async def test_a_request_not_sampled_or_filtered_out_leaves_no_trace():
         assert candidate.calls == []
         assert gw.store.rows == []
         assert not gw.runner.counts
+
+
+@pytest.mark.parametrize("consent_filter", [False, True])
+async def test_a_stored_research_experiment_cannot_bypass_consent(consent_filter, consent_policy):
+    candidate = _candidate()
+    experiment = _experiment(
+        experiment_id="oe-synthetic",
+        filters=ExperimentFilters(research_consent_only=consent_filter),
+    )
+    gw = await _gateway(candidate, experiment)
+    try:
+        # Even a previously consenting caller cannot make a malformed row safe.
+        user = dict(CALLER)
+        if not consent_filter:
+            user["research_consent_at"] = datetime.now(UTC)
+        assert await gw.runner.capture(_capture(user_ctx=user)) is None
+    finally:
+        await gw.close()
+    assert candidate.calls == []
+    assert gw.store.rows == []
+    assert not gw.runner.counts
 
 
 async def test_only_a_routed_model_an_experiment_runs_on_is_sampled():

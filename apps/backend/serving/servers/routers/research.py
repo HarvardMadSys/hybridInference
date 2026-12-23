@@ -53,7 +53,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
 
 from serving import organizations
-from serving.auth.signup_policy import research_consent_required
+from serving.auth.research_consent import collecting as research_consent_required
 from serving.config.experiments import (
     DEFAULT_EXPIRY,
     MAX_EXPIRY,

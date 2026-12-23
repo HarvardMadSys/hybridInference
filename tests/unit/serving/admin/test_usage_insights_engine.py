@@ -56,6 +56,19 @@ def _bridge_error(status: int, message: str) -> aiohttp.ClientResponseError:
     return err
 
 
+def test_no_implicit_host_discovery(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in (engines.ENV_AGENTS_DIR, engines.ENV_AGENTS_URL, engines.ENV_AGENTS_TOKEN):
+        monkeypatch.delenv(key, raising=False)
+    for folder in (tmp_path, tmp_path / "var/data/agent-bridge"):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "url").write_text(BRIDGE)
+        (folder / "token").write_text("fixture")
+    assert not engines.agents_configured()
+    monkeypatch.setenv(engines.ENV_AGENTS_DIR, "var/data/agent-bridge")
+    assert engines.agents_configured()
+
+
 class TestResolve:
     def test_the_gateway_is_the_default_and_needs_its_key(self, no_bridge):
         engine = engines.resolve({ui._SETTING_API_KEY: "sk-x"})
@@ -70,7 +83,7 @@ class TestResolve:
 
     def test_an_agent_needs_the_bridge_and_a_choice(self, no_bridge, monkeypatch):
         values = {engines.SETTING_ENGINE: "agent", engines.SETTING_AGENT: "claude"}
-        assert engines.DEFAULT_AGENTS_DIR in engines.resolve(values).problem
+        assert engines.NO_BRIDGE in engines.resolve(values).problem
         monkeypatch.setenv(engines.ENV_AGENTS_URL, BRIDGE)
         monkeypatch.setenv(engines.ENV_AGENTS_TOKEN, "t")
         assert engines.resolve(values).problem is None
@@ -143,7 +156,7 @@ class TestCall:
             (409, 400, "Agent claude: claude is not signed in on the host"),
             # A stale copy of the token, or a bridge started before tokens were
             # per deployment, which never refreshes the copy: both are named.
-            (401, 502, "is out of date (the bridge refreshes it within five minutes)"),
+            (401, 502, "refused this gateway's token"),
             (404, 400, "no such agent"),
             (429, 429, "Agent claude: out of quota"),
             (504, 504, "Agent claude: timed out after 100 s"),

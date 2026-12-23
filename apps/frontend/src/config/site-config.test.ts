@@ -1,3 +1,4 @@
+import { consentTerms } from '@/test-utils/consent';
 import { describe, expect, it, vi } from 'vitest';
 import { buildTimeSiteConfig, withDefaultAssets } from './site-config';
 import { resolveRuntimeSiteConfig } from './site-config-document.server';
@@ -154,6 +155,33 @@ describe('resolveRuntimeSiteConfig', () => {
         features: { ...runtimeDocument.features, phone_auth: 'true' },
       }),
     ).toThrow();
+  });
+
+  it('requires distinct confirmations in each translation and only displays active terms', () => {
+    const document = {
+      ...runtimeDocument,
+      consent_terms: consentTerms,
+      identity_clients: { example: 'Example' },
+    };
+    expect(resolveRuntimeSiteConfig(document).consentTerms).toBeUndefined();
+    const enabled = { ...document, features: { ...document.features, research_consent: true } };
+    expect(resolveRuntimeSiteConfig(enabled).consentTerms).toEqual(consentTerms);
+    expect(resolveRuntimeSiteConfig(enabled).identityClients).toEqual({ example: 'Example' });
+    const item = consentTerms.en.items[0];
+    for (const items of [[], [item, item], [{ ...item, id: 'terms' }]]) {
+      expect(() =>
+        resolveRuntimeSiteConfig({
+          ...enabled,
+          consent_terms: { en: { ...consentTerms.en, items } },
+        }),
+      ).toThrow(SiteConfigLoadError);
+    }
+    expect(() =>
+      resolveRuntimeSiteConfig({
+        ...enabled,
+        consent_terms: { ...consentTerms, 'zh-CN': { ...consentTerms.en, items: [item] } },
+      }),
+    ).toThrow(SiteConfigLoadError);
   });
 
   it('reads research consent as opt-in: only an explicit true turns it on', () => {

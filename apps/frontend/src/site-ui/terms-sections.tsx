@@ -1,6 +1,7 @@
 'use client';
 
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { useLocaleState } from '@/components/providers/LocaleProvider';
 import { useT } from '@/components/providers/useT';
 import { fill } from '@/lib/utils/interpolate';
 
@@ -21,24 +22,18 @@ import { fill } from '@/lib/utils/interpolate';
  * A client component, because the table of contents is a `<details>` the reader
  * opens and the sign-up step embeds these sections live.
  *
- * Two versions, by the deployment's `signup_research_consent` setting
- * (`features.researchConsent`). Off, the default, the terms describe a gateway
- * that logs to operate the service. On, sections 1 and 5 say the service is
- * run for research, that all data will be anonymized before research use or
- * release, and that de-identified data may be published, matching the research
- * confirmations the sign-up step then asks for. The research wording is the
- * text deployments running research have published since June 20, 2026, word
- * for word, except section 5's anonymization statement, added December 7, 2026.
+ * A deployment may supply its overview and data-use paragraphs at runtime.
+ * Both the signup checklist and this page read the same validated text.
  */
-
-/** Whether the deployment runs the console's research terms. */
-export function useResearchTerms(): boolean {
-  return useSiteConfig().features.researchConsent;
+export function useConsentCopy() {
+  const { features, consentTerms } = useSiteConfig();
+  const { locale } = useLocaleState();
+  return features.researchConsent ? (consentTerms?.[locale] ?? consentTerms?.en) : undefined;
 }
 
 function useTermsSections(): { title: string; body: string[] }[] {
   const branding = useBranding();
-  const research = useResearchTerms();
+  const copy = useConsentCopy();
   const t = useT();
   // The contact paragraph names the operator only when the deployment declared
   // one; both wordings stay whole sentences so a translation can reorder them.
@@ -65,12 +60,11 @@ function useTermsSections(): { title: string; body: string[] }[] {
       title: t('terms.s1.title', '1. Service Overview'),
       body: [
         fill(
-          t(
-            'terms.s1.body_1',
-            research
-              ? '{app_name} is an experimental research service that provides access to hosted and routed large language model inference for experimentation and related development work.'
-              : '{app_name} provides access to hosted and routed large language model inference.',
-          ),
+          copy?.overview ??
+            t(
+              'terms.s1.body_1',
+              '{app_name} provides access to hosted and routed large language model inference.',
+            ),
           { app_name: branding.appName },
         ),
         t(
@@ -128,25 +122,12 @@ function useTermsSections(): { title: string; body: string[] }[] {
     {
       title: t('terms.s5.title', '5. Logging and Data Use'),
       body: [
-        t(
-          'terms.s5.body_1',
-          research
-            ? 'All prompts and responses may be logged for research purposes, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.'
-            : 'Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.',
-        ),
-        // Research only: how logged text is analyzed, and what may be published.
-        ...(research
-          ? [
-              t(
-                'terms.s5.body_2',
-                'All data will be anonymized before they are used for research or released: we sanitize all text to remove or redact sensitive or identifying content. Sanitization is not a guarantee that all sensitive information will be removed from logs, derived data, or third-party provider systems.',
-              ),
-              t(
-                'terms.s5.body_3',
-                'Logged requests are analyzed to study how the service is used, and anonymized data derived from them — such as sanitized prompts and responses, usage statistics, and routing metrics — may be published or open-sourced to support reproducible research. Any such release is intended to contain only de-identified data, but, as noted above, sanitization cannot guarantee that all sensitive information is removed.',
-              ),
-            ]
-          : []),
+        ...(copy?.data_use ?? [
+          t(
+            'terms.s5.body_1',
+            'Prompts, responses, and request metadata may be logged, stored, hashed, redacted, or otherwise processed depending on operator configuration and service needs. Logs and derived data may be used to operate, secure, debug, improve, and analyze the service.',
+          ),
+        ]),
         t(
           'terms.s5.body_4',
           'Do not submit sensitive personal information, confidential information, regulated data, secrets, credentials, or data you are not authorized to process through the service.',

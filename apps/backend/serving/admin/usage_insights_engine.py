@@ -9,19 +9,12 @@ engine in Admin → Settings → Usage Insights:
 
 - ``gateway`` (the default): this gateway's own OpenAI-compatible API, with
   the Usage Insights API key and model.
-- ``agent``: an agent CLI on the deployment's host, such as Claude Code
-  (``claude-p``), Antigravity (``agy``) or Grok, reached through the host's
-  agent bridge, which runs it headless with every tool disabled. The prompts
-  then go to that agent's provider, under the account it is signed in with.
+- ``agent``: an external agent reached through a deployment-configured
+  bridge. Its address and token come from explicit environment variables or
+  the ``url`` and ``token`` files in an explicitly selected directory.
 
-The bridge leaves its address and token for the backend in the deployment's
-data directory: ``url`` and ``token`` in :data:`DEFAULT_AGENTS_DIR`
-(``/app/var/data/agent-bridge`` in the container), which the host's
-``var/data`` is mounted on. So the backend finds an installed bridge by
-itself; :data:`ENV_AGENTS_URL` and :data:`ENV_AGENTS_TOKEN` override the
-files where a deployment has no such directory. Either way it is operator
-configuration, never request input: the analyses carry sampled user prompts,
-so where they go must not be choosable from a request (the same rule as
+The analyses carry sampled user prompts. Only operators may configure the
+bridge destination. Requests cannot select it (the same rule as
 ``usage_insights._analysis_base_url``).
 """
 
@@ -53,23 +46,14 @@ SETTING_ENGINE = "usage_insights_engine"
 SETTING_AGENT = "usage_insights_agent"
 SETTING_AGENT_MODEL = "usage_insights_agent_model"
 
-#: Where the host's agent bridge copies its ``url`` and ``token`` (relative
-#: to the backend's directory, ``/app`` in the container).
-DEFAULT_AGENTS_DIR = "var/data/agent-bridge"
 ENV_AGENTS_DIR = "USAGE_INSIGHTS_AGENTS_DIR"
 #: Overrides for the files, for a deployment without that directory.
 ENV_AGENTS_URL = "USAGE_INSIGHTS_AGENTS_URL"
 ENV_AGENTS_TOKEN = "USAGE_INSIGHTS_AGENTS_TOKEN"
 
-NO_BRIDGE = (
-    "No agent bridge found: the host's agent bridge leaves its address and token in "
-    f"{DEFAULT_AGENTS_DIR}/ (url, token) once it runs."
-)
-STALE_TOKEN = (
-    f"the agent bridge refused this gateway's token: the copy in {DEFAULT_AGENTS_DIR}/ "
-    "is out of date (the bridge refreshes it within five minutes), or the bridge process "
-    "predates this release: restart it"
-)
+NO_BRIDGE = "No agent bridge configured. Set its address and token or its directory."
+STALE_TOKEN = "the agent bridge refused this gateway's token. Check the bridge configuration."
+
 
 #: An administrator waits for an interactive analysis, and the edge cuts a
 #: request near 125 s; an agent starts slower than an API call does.
@@ -110,15 +94,19 @@ class AnalysisEngine:
         return self.model
 
 
-def agents_dir() -> Path:
+def agents_dir() -> Path | None:
     """The directory the bridge copies its ``url`` and ``token`` into."""
-    return Path(os.getenv(ENV_AGENTS_DIR) or DEFAULT_AGENTS_DIR)
+    directory = (os.getenv(ENV_AGENTS_DIR) or "").strip()
+    return Path(directory) if directory else None
 
 
 def _dropin(name: str) -> str | None:
     """One small file the bridge left in :func:`agents_dir`, stripped, or None."""
+    directory = agents_dir()
+    if directory is None:
+        return None
     try:
-        with (agents_dir() / name).open("rb") as f:
+        with (directory / name).open("rb") as f:
             return f.read(4096).decode("utf-8", "replace").strip() or None
     except OSError:
         return None
