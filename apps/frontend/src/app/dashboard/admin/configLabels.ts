@@ -100,6 +100,7 @@ const LABELS: Readonly<Record<string, string>> = {
   UPSTREAM_CONCURRENCY_MAX_LIMIT: 'Highest outbound concurrency',
   UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL: 'Successes between upward probes',
   UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC: 'Wait for an outbound slot (seconds)',
+  UPSTREAM_CONCURRENCY_FAIR_QUEUE: 'Share a full account fairly between callers',
   ROUTER_HEALTH_EWMA_ALPHA: 'Availability smoothing',
   CIRCUIT_FAILURE_THRESHOLD: 'Failures that open a circuit',
   CIRCUIT_COOLDOWN_SECONDS: 'Circuit cooldown (seconds)',

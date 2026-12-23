@@ -643,6 +643,34 @@ msgstr ""
 "`UPSTREAM_CONCURRENCY_ACQUIRE_TIMEOUT_SEC` 的请求会转移到其他路由，不计入熔断器。"
 
 #: ../operator/routing.md:203
+msgid "A key's queue is served in arrival order, so one caller who sends hundreds of requests at once holds everyone else back. `UPSTREAM_CONCURRENCY_FAIR_QUEUE=true` gives each slot that comes free to the waiting caller who has had the least time on that key, counting how long each caller's requests hold slots."
+msgstr "同一个 key 的队列按到达顺序服务，因此一次发来几百个请求的调用方会拖住其他所有人。设置 `UPSTREAM_CONCURRENCY_FAIR_QUEUE=true` 后，空出的槽位会分给等待者中使用该 key 时间最少的调用方，时间按各调用方的请求占用槽位的时长计算。"
+
+#: ../operator/routing.md:208
+msgid "A caller is an account, whatever API key it uses, or a client address when sign-in is off. Batch items count against their owner."
+msgstr "调用方指账户，不论使用哪个 API key；关闭登录时指客户端地址。批处理条目计入其所有者。"
+
+#: ../operator/routing.md:210
+msgid "Only time spent competing counts. A new or returning caller starts level with the others, and one who had the key to itself starts at most 30 seconds behind."
+msgstr "只计算竞争期间的时间。新来或回来的调用方与其他人从同一水平开始；此前独占该 key 的调用方最多落后 30 秒。"
+
+#: ../operator/routing.md:212
+msgid "No slot is kept idle: with room on the key, every request goes at once."
+msgstr "不会留出空闲槽位：key 还有余量时，所有请求立即发出。"
+
+#: ../operator/routing.md:213
+msgid "Heavy callers wait longer, so more of their requests time out, or go to the [offload route](#queue-wait-offload) if there is one."
+msgstr "用量大的调用方等待更久，因此会有更多请求超时；如果设有[卸载路由](#queue-wait-offload)，则转到该路由。"
+
+#: ../operator/routing.md:215
+msgid "It orders the queue of a provider key only. The line at a self-hosted engine with an [engine queue limit](#engine-queue-limit) stays in arrival order."
+msgstr "它只影响 provider key 的队列。设有[引擎队列上限](#engine-queue-limit)的自托管引擎，其队列仍按到达顺序。"
+
+#: ../operator/routing.md:217
+msgid "Time is counted per gateway process and lost on restart."
+msgstr "时间按网关进程统计，重启后清零。"
+
+#: ../operator/routing.md:203
 msgid ""
 "Self-hosted engines schedule their own work and bypass the cap. Mark each"
 " route with `deployment_type` in `route:` or the Admin Routing tab. It "
@@ -745,6 +773,18 @@ msgstr ""
 #: ../operator/routing.md
 msgid "Longest a request waits for a slot before failing over"
 msgstr "请求等待槽位的最长时间，超时后转去下一条路由"
+
+#: ../operator/routing.md:236
+msgid "`UPSTREAM_CONCURRENCY_FAIR_QUEUE`"
+msgstr "`UPSTREAM_CONCURRENCY_FAIR_QUEUE`"
+
+#: ../operator/routing.md:236
+msgid "`false`"
+msgstr "`false`"
+
+#: ../operator/routing.md:236
+msgid "`true` serves a full key's queue by who has had the least time on it, not in arrival order"
+msgstr "`true` 时，已满的 key 按使用时间从少到多服务队列，而不是按到达顺序"
 
 #: ../operator/routing.md:221
 msgid "Queue-wait offload"
