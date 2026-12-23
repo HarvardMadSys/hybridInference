@@ -37,11 +37,12 @@ from tests.fixtures.experiments import (
 )
 from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
-#: The routes an experiment copies, and the surface each serves.
+#: The routes an experiment copies, and the surface each serves. ``/v1/completions``
+#: is not among them: its prompt reaches the engine untemplated, which no chat
+#: shadow reproduces.
 COVERED = {
     "/v1/chat/completions": "chat",
     "/completion": "completions",
-    "/v1/completions": "completions",
     "/v1/responses": "responses",
     "/v1/messages": "messages",
     "/anthropic/v1/messages": "messages",
@@ -67,8 +68,6 @@ def _candidate(**kwargs) -> Upstream:
             "chat",
         ),
         ("/completion", {"messages": [{"role": "user", "content": "Hi"}]}, "completions"),
-        ("/v1/completions", {"prompt": "Once upon"}, "completions"),
-        ("/v1/completions", {"prompt": "Once upon", "stream": True}, "completions"),
         ("/v1/responses", {"input": "Hi"}, "responses"),
         ("/v1/responses", {"input": "Hi", "stream": True}, "responses"),
     ],
@@ -367,6 +366,6 @@ async def test_the_copy_leaves_a_body_of_too_many_values_undecoded(monkeypatch):
         "query_string": b"",
     }
     runner = _Runner()
-    assert await edge._take(runner, Request(scope, receive), CALLER, "chat", False) is None
+    assert await edge._take(runner, Request(scope, receive), CALLER, "chat") is None
     assert runner.captures == []
     assert decoded == []

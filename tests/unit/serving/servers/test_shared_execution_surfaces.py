@@ -638,33 +638,32 @@ async def test_responses_sse_events_and_headers(gateway):
 
 
 @pytest.mark.asyncio
-async def test_compat_routes_reach_chat_with_their_runtime_settings_and_shapes(gateway):
+async def test_the_single_completion_route_reaches_chat_with_its_shape(gateway):
     single = await gateway.post("/completion", _chat(MID))
+
+    assert single.status_code == 200
+    assert single.json()["object"] == "chat.completion"
+    (row,) = await _rows(gateway.log_store, 1)
+    assert [{"role": m["role"], "content": m["content"]} for m in row["prompt"]] == [
+        {"role": "user", "content": "hi"}
+    ]
+    assert {k: v for k, v in row["params"].items() if k != "request_id"} == {
+        "stream": False,
+        "max_tokens": 8000,
+    }
+
+
+@pytest.mark.asyncio
+async def test_text_completions_on_a_model_no_engine_serves_are_refused_and_logged(gateway):
+    """``/v1/completions`` is no chat alias: a model with no engine route is refused."""
     legacy = await gateway.post("/v1/completions", {"model": MID, "prompt": "hi"})
 
-    assert single.status_code == legacy.status_code == 200
-    assert single.json()["object"] == legacy.json()["object"] == "chat.completion"
-    rows = await _rows(gateway.log_store, 2)
-    sent = [{"role": "user", "content": "hi"}]
-    for row in rows:
-        assert row["prompt"] == [
-            {
-                "role": "user",
-                "content": "hi",
-                "tool_call_id": None,
-                "name": None,
-                "reasoning_content": None,
-                "tool_calls": None,
-            }
-        ]
-        # The legacy route's prompt arrives translated, as the chat body it
-        # became, and is stored in the prompt column: the body keeps the rest.
-        assert [{key: message[key] for key in sent[0]} for message in row["prompt"]] == sent
-        assert row["request_payload"] == {"model": MID}
-        assert {k: v for k, v in row["params"].items() if k != "request_id"} == {
-            "stream": False,
-            "max_tokens": 8000,
-        }
+    assert legacy.status_code == 400
+    assert "does not support /v1/completions" in legacy.json()["error"]["message"]
+    assert gateway.adapters[MID].calls == []
+    (row,) = await _rows(gateway.log_store, 1)
+    assert row["status_code"] == 400
+    assert row["metadata"]["surface"] == "completions"
 
 
 # -- Messages execution, called directly ------------------------------------------

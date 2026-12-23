@@ -105,9 +105,10 @@ MODES = ("route", "router")
 #: Where a prompt variant puts its text in the part of the prompt it changes (:class:`PromptEdit`).
 PROMPT_EDIT_PLACES = ("start", "end")
 #: The APIs whose requests an experiment can run in shadow: ``chat``
-#: (``/v1/chat/completions``), ``completions`` (``/v1/completions`` and
-#: ``/completion``), ``responses`` (``/v1/responses``) and ``messages``
-#: (``/v1/messages``).
+#: (``/v1/chat/completions``), ``completions`` (``/completion``, a chat body
+#: under another path), ``responses`` (``/v1/responses``) and ``messages``
+#: (``/v1/messages``). ``/v1/completions`` is not run in shadow: its prompt is
+#: sent to the engine untemplated, which no chat shadow reproduces.
 SURFACES = ("chat", "completions", "messages", "responses")
 #: The API whose requests are served without a router: the Messages execution
 #: picks its own route (``serving.servers.routers.anthropic_messages``), so a
