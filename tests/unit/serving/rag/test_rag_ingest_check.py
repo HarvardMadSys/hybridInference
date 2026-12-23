@@ -362,8 +362,7 @@ def test_settings_that_cannot_be_read_are_not_reported_as_drift(tmp_path, monkey
 def test_exit_1_is_never_silent(tmp_path, capsys):
     """Same ids, different order: the id-keyed explanation finds nothing to say.
 
-    Two files sharing a basename collide, because chunk ids are built from
-    `path.name`. Exiting 1 with no output sends the reader hunting for content
+    Exiting 1 with no output sends the reader hunting for content
     that did not change.
     """
     settings = _settings(tmp_path)
@@ -380,6 +379,19 @@ def test_exit_1_is_never_silent(tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.strip(), "exit 1 explained nothing"
     assert "different order" in err
+
+
+def test_pages_of_one_name_in_two_directories_stay_apart(tmp_path):
+    settings = _settings(tmp_path)
+    for name in ("a", "b"):
+        (settings.corpus_dir / name).mkdir()
+        _write(settings, f"{name}/index.md", f"# Page {name}\n\nText.\n")
+
+    chunks = ingest.chunk_corpus(settings)
+    assert [(c.id, c.source) for c in chunks] == [
+        ("a/index.md#0", "a/index.md"),
+        ("b/index.md#0", "b/index.md"),
+    ]
 
 
 # --- "current" must mean servable -------------------------------------------

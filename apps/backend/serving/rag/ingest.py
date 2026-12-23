@@ -78,7 +78,7 @@ def chunk_corpus(settings: RagSettings) -> list[Chunk]:
         chunks.extend(
             chunk_markdown(
                 text,
-                source=path.name,
+                source=path.relative_to(settings.corpus_dir).as_posix(),
                 max_chars=settings.chunk_max_chars,
                 overlap=settings.chunk_overlap_chars,
             )
@@ -112,7 +112,7 @@ def check_index(settings: RagSettings) -> int:
     name regardless of what was asked, and comparing the requested name would
     report drift on every offline build.
     """
-    # All four are chunker-derived — `source` is the file name and `title` the
+    # All four are chunker-derived — `source` is the path in the corpus and `title` the
     # heading breadcrumb — so all four are things a rebuild would change and a
     # hand-edit would break. Comparing only id and text called an index current
     # while it carried a `source` naming a file the corpus no longer has.
@@ -196,9 +196,9 @@ def check_index(settings: RagSettings) -> int:
     if not reported:
         # The verdict is an ordered comparison; the explanation above is keyed
         # by id. They disagree when the same ids appear in a different order —
-        # a corpus subdirectory moving, or two files sharing a basename, since
-        # chunk ids are built from `path.name`. Saying nothing while exiting 1
-        # would send someone hunting for content that did not change.
+        # an index another tool rewrote, or one that repeats an id. Saying
+        # nothing while exiting 1 would send someone hunting for content that
+        # did not change.
         first = next(
             index
             for index, (want, have) in enumerate(zip_longest(expected, actual, fillvalue=None))
