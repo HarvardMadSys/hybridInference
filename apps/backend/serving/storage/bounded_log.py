@@ -325,11 +325,36 @@ def _logged_fields(
     return kept, cut
 
 
-def _bound_served_body(payload: dict[Any, Any]) -> tuple[dict[Any, Any], bool]:
-    """A served request's body: its conversation bounded, any other field whole or dropped."""
+def _conversation_fits(prompt: Any, payload: Any) -> bool:
+    """Whether a row whose body holds *prompt* itself as ``messages`` keeps both whole.
+
+    True only when the prompt column and the body's conversation are each
+    within :data:`LOGGED_CONTENT_MAX_CHARS`, found by walking the messages once
+    where sizing the two columns walks them twice. The body's bound is the
+    tighter one: the same messages, a level deeper, beside its other fields.
+    """
+    if prompt is None or not isinstance(payload, dict) or payload.get("messages") is not prompt:
+        return False
+    size = json_size_within({"messages": prompt}, LOGGED_CONTENT_MAX_CHARS)
+    if size is None:
+        return False
+    others = {
+        key: value for key, value in payload.items() if key in CONTENT_FIELDS and key != "messages"
+    }
+    # Each size counts the 2 characters of the dict around it; the body has one.
+    return json_size_within(others, LOGGED_CONTENT_MAX_CHARS - size + 2) is not None
+
+
+def _bound_served_body(
+    payload: dict[Any, Any], *, conversation_fits: bool = False
+) -> tuple[dict[Any, Any], bool]:
+    """A served request's body: its conversation bounded, any other field whole or dropped.
+
+    *conversation_fits* says the conversation was already found within its bound.
+    """
     content = {key: value for key, value in payload.items() if key in CONTENT_FIELDS}
     cut = False
-    if content:
+    if content and not conversation_fits:
         content, cut = bounded_value(content, LOGGED_CONTENT_MAX_CHARS)
     if MESSAGE_RESIDUAL_KEY in payload:
         residuals, residuals_cut = bounded_value(
@@ -392,12 +417,15 @@ def _bound_served(log_data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     out = dict(log_data)
     cut = False
     prompt = out.get("prompt")
-    if prompt is not None:
+    payload = out.get("request_payload")
+    conversation_fits = _conversation_fits(prompt, payload)
+    if prompt is not None and not conversation_fits:
         out["prompt"], prompt_cut = bounded_value(prompt, LOGGED_CONTENT_MAX_CHARS)
         cut = cut or prompt_cut
-    payload = out.get("request_payload")
     if isinstance(payload, dict):
-        out["request_payload"], payload_cut = _bound_served_body(payload)
+        out["request_payload"], payload_cut = _bound_served_body(
+            payload, conversation_fits=conversation_fits
+        )
         cut = cut or payload_cut
     elif payload is not None:
         out["request_payload"], payload_cut = bounded_value(payload, LOGGED_CONTENT_MAX_CHARS)
