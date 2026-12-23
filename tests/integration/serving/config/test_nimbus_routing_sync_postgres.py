@@ -27,6 +27,7 @@ from serving.servers.routers.admin import (
     nimbus,
     offload_routes,
     provider_definitions,
+    provider_keys,
     provider_routes,
     providers,
     routing_weights,
@@ -601,7 +602,7 @@ CANARY = f"{MODEL}:canary"
 OFFLOAD = '{"route_id":"qwen3-8b:canary","wait_seconds":1}'
 
 
-async def _add_canary(store, weight=1 / 99):
+async def _add_canary(store, weight=1 / 99, api_key_id=None):
     await store.upsert_provider_route_candidate(
         MODEL,
         CANARY,
@@ -609,7 +610,7 @@ async def _add_canary(store, weight=1 / 99):
         PROVIDER,
         None,
         "https://canary.example/v1",
-        None,
+        api_key_id,
         MODEL,
         None,
         None,
@@ -1219,3 +1220,47 @@ async def test_failed_refresh_cannot_reuse_old_routing_snapshot(
         assert res.status_code == 503
         assert await _snapshot(b) == before
         assert (await _save(a, remote="routewise")).status_code == 422
+
+
+async def test_a_stored_route_that_cannot_be_built_does_not_lock_its_model(workers, missing_hosts):
+    (first, _), store, pool = workers
+    primary = f"{MODEL}:local-9001"
+    # A second key, so that deleting the pinned one leaves its provider one.
+    pinned, _other = [
+        await store.add_provider_key(
+            provider=PROVIDER, api_key=f"example-{n}-1234567890", label=None, created_by=None
+        )
+        for n in ("pinned", "other")
+    ]
+    await _add_canary(store, api_key_id=pinned)
+    async with _client(first, provider_keys.router) as client:
+        assert (await client.delete(f"/admin/provider-keys/{pinned}")).status_code == 200
+    dynamic_keys.reset()
+    worker = await _worker(pool, store, expect_applied=False)
+    worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+    assert [entry[2] for entry in worker.router.routes[MODEL].raw_adapters] == [primary]
+    state_path = f"/admin/routing/provider-route-states/{MODEL}/{primary}"
+    weight_path = f"/admin/routing/weights/{MODEL}/{primary}"
+
+    async with _client(worker, provider_routes.router, routing_weights.router) as client:
+        assert (await client.put(weight_path, json={"weight": 2})).status_code == 200
+        assert (await client.delete(weight_path)).status_code == 200
+        # The dead route is no route: it cannot stand in for the last live one.
+        assert (await client.patch(state_path, json={"disabled": True})).status_code == 409
+        assert (await client.put(weight_path, json={"weight": 0})).status_code == 400
+
+        # A strategy change still needs every route, and says which one it lacks.
+        switch = await _switch_to_routewise(client, "routewise")
+        assert switch.status_code == 503
+        assert CANARY in switch.json()["detail"]
+        assert "Retry" not in switch.json()["detail"]
+
+        await store.upsert_weight_override(MODEL, CANARY, 0.5, None)
+        candidate_path = f"/admin/routing/provider-route-candidates/{MODEL}/{CANARY}"
+        deleted = await client.delete(candidate_path)
+        assert deleted.status_code == 200, deleted.text
+        assert (await client.delete(candidate_path)).status_code == 400
+        assert await store.list_weight_overrides_for_model(MODEL) == []
+        assert (await _switch_to_routewise(client, "routewise")).status_code == 200
+    for owner in list(worker.managed_routers):
+        await owner.stop()

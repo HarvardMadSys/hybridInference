@@ -2042,6 +2042,16 @@ class _RoutesNotResolved(Exception):
         super().__init__(f"model {model_id!r} waits for these routes' hosts to resolve: {routes}")
 
 
+class _StoredRouteUnbuildable(Exception):
+    """A stored route that will not build until an administrator changes it."""
+
+    def __init__(self, route_id: str, exc: Exception) -> None:
+        reason = exc.detail if isinstance(exc, HTTPException) else "its stored values are not valid"
+        super().__init__(
+            f"stored route {route_id!r} cannot be built ({reason}). Fix or delete that route first."
+        )
+
+
 def _normalize_base_url(base_url: str) -> str:
     cleaned = base_url.strip()
     if not cleaned:
@@ -7857,6 +7867,81 @@ async def delete_provider_route_override(
     )
 
 
+async def _delete_unserved_candidate(
+    services, op_store, *, model_id: str, route_id: str, row: Mapping[str, Any], actor: AuditActor
+) -> None:
+    """Delete a stored runtime route this process does not serve, and what is keyed to it.
+
+    A route that cannot be built (its pinned key or provider is gone) is in no
+    live table, yet its row blocks a strategy change and holds its id.
+    """
+    if _offload_route_id(services, model_id) == route_id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"route {route_id!r} is the model's offload route; clear the offload "
+                "route before deleting it"
+            ),
+        )
+    endpoint_id = str(row.get("endpoint_id") or route_id)
+    if not await op_store.delete_provider_route_candidate_with_config(model_id, route_id):
+        raise HTTPException(status_code=404, detail="Provider route candidate not found")
+    await _forget_deleted_candidate(
+        services, op_store, model_id=model_id, route_id=route_id, endpoint_id=endpoint_id
+    )
+    await log_admin_action(
+        op_store,
+        action="routing.provider_routes.candidate.delete",
+        actor=actor,
+        target=AuditTarget.model(model_id),
+        details={
+            "model_id": model_id,
+            "route_id": route_id,
+            "upstream_provider": str(row["provider"]),
+            "endpoint_id": endpoint_id,
+        },
+    )
+
+
+async def _forget_deleted_candidate(
+    services, op_store, *, model_id: str, route_id: str, endpoint_id: str
+) -> None:
+    """Drop the state, batch choice, weight and capabilities of a deleted runtime route."""
+    route_states = _route_state_resolver(services)
+    if route_states is not None:
+        route_states.set_state(model_id, route_id, ENABLED)
+    batch_routes = _batch_route_resolver(services)
+    if batch_routes is not None:
+        batch_routes.clear_route(model_id, route_id)
+    await _delete_weight_override_for_route(
+        services,
+        op_store,
+        model_id=model_id,
+        endpoint_id=endpoint_id,
+    )
+    try:
+        await _clear_capability_override_for_route(
+            services,
+            op_store,
+            model_id=model_id,
+            route_id=route_id,
+        )
+    except Exception:
+        # The route is already out of the table and its
+        # candidate row deleted, so the delete stands: failing
+        # here would put that row back for a route this process
+        # no longer serves. Adding a route under this id clears
+        # the override first.
+        logger.error(
+            "Failed to delete capability override of removed runtime route "
+            "model=%s route_id=%s; a row left behind is cleared before a "
+            "route is added under this id",
+            model_id,
+            route_id,
+            exc_info=True,
+        )
+
+
 @router.delete(
     "/routing/provider-route-candidates/{model_route_path:path}",
     response_model=ListProviderRoutesResponse,
@@ -7872,6 +7957,9 @@ async def delete_provider_route_candidate(
 ) -> ListProviderRoutesResponse:
     """Delete a DB-backed runtime provider route candidate.
 
+    A stored route this process could not build is deleted too, though the
+    model's route list leaves it out (:func:`_delete_unserved_candidate`).
+
     When it is the last live route of a catalog model, the model leaves the
     model catalog with it, which the signed-in administrator confirms first
     (:func:`_remove_config_model_locked`): ``password`` in the optional body.
@@ -7884,6 +7972,24 @@ async def delete_provider_route_candidate(
     async with model_router_transition_lock(services, canonical_model_id):
         model_id, route_id, route = _split_model_route_path(services, model_route_path)
         current_entries = _raw_route_entries(route)
+        if not any(
+            _route_id_for_entry(a, endpoint) == route_id for a, _w, endpoint in current_entries
+        ):
+            row = _rows_by_route_id(
+                await op_store.list_provider_route_candidates_for_model(model_id)
+            ).get(route_id)
+            if row is not None:
+                await _finish_router_transition_on_cancellation(
+                    _delete_unserved_candidate(
+                        services,
+                        op_store,
+                        model_id=model_id,
+                        route_id=route_id,
+                        row=row,
+                        actor=actor,
+                    )
+                )
+                return await _list_model_routes_response(services, op_store, model_id, route)
         current_adapter = current_entries[_route_index_for_id(current_entries, route_id)][0]
         if not _is_runtime_candidate(current_adapter):
             raise HTTPException(
@@ -8008,39 +8114,13 @@ async def delete_provider_route_candidate(
                     )
                 else:
                     removed = _install_route_candidate_delete(services, route, route_id)
-                    route_states = _route_state_resolver(services)
-                    if route_states is not None:
-                        route_states.set_state(model_id, route_id, ENABLED)
-                    batch_routes = _batch_route_resolver(services)
-                    if batch_routes is not None:
-                        batch_routes.clear_route(model_id, route_id)
-                    await _delete_weight_override_for_route(
+                    await _forget_deleted_candidate(
                         services,
                         op_store,
                         model_id=model_id,
+                        route_id=route_id,
                         endpoint_id=removed[2],
                     )
-                    try:
-                        await _clear_capability_override_for_route(
-                            services,
-                            op_store,
-                            model_id=model_id,
-                            route_id=route_id,
-                        )
-                    except Exception:
-                        # The route is already out of the table and its
-                        # candidate row deleted, so the delete stands: failing
-                        # here would put that row back for a route this process
-                        # no longer serves. Adding a route under this id clears
-                        # the override first.
-                        logger.error(
-                            "Failed to delete capability override of removed runtime route "
-                            "model=%s route_id=%s; a row left behind is cleared before a "
-                            "route is added under this id",
-                            model_id,
-                            route_id,
-                            exc_info=True,
-                        )
                 live_removed = True
             except BaseException:
                 live_removed = live_removed or services.router.routes.get(model_id) is not route
@@ -8250,7 +8330,7 @@ async def update_provider_route_state(
                 raise HTTPException(503, "Could not verify the current routing policy. Retry.")
             if store is not None:
                 snapshot = await StrategySnapshot.read(store, op_store, model_id)
-                view, _ = await _strategy_view(services, op_store, snapshot)
+                view, _ = await _strategy_view(services, op_store, snapshot, strict=False)
                 _route_index_for_id(_raw_route_entries(view.router.routes[model_id]), route_id)
                 strategy = committed_model_strategy(
                     services,
@@ -9974,9 +10054,16 @@ async def _append_nimbus_engines(
 
 
 async def _strategy_view(
-    services: AppServices, op_store, snapshot: StrategySnapshot
+    services: AppServices, op_store, snapshot: StrategySnapshot, *, strict: bool = True
 ) -> tuple[AppServices, list[PreparedRouteCandidate | PreparedRouteUpdate]]:
-    """Prepare this model's committed routes privately, outside the database transaction."""
+    """Prepare this model's committed routes privately, outside the database transaction.
+
+    A strategy change needs every stored route to build. ``strict=False`` is
+    for an edit that only takes traffic off a route: it leaves out what the
+    reconciler would, so one dead row does not lock the model's other routes.
+    Such a row counts as no route, which only makes the last-route checks refuse
+    more.
+    """
     model_id = snapshot.model_id
     route = services.router.routes.get(model_id)
     if route is not None:
@@ -10013,15 +10100,20 @@ async def _strategy_view(
             # This worker may not have installed a newly created runtime
             # model yet. Seed only the private table, without registering keys.
             first = stored.candidates[0]
-            seed = await _prepare_model_route_candidate(
-                view,
-                op_store,
-                **_candidate_row_args(first),
-                pricing=first.get("pricing"),
-                strategy=strategy,
-                restoring=True,
-                rebuilt=True,
-            )
+            try:
+                seed = await _prepare_model_route_candidate(
+                    view,
+                    op_store,
+                    **_candidate_row_args(first),
+                    pricing=first.get("pricing"),
+                    strategy=strategy,
+                    restoring=True,
+                    rebuilt=True,
+                )
+            except Exception as exc:
+                if not _is_unbuildable_route(exc):
+                    raise
+                raise _StoredRouteUnbuildable(str(first["route_id"]), exc) from exc
             table.register_route(model_id, [(seed.adapter, seed.weight)])
             route = table.routes[model_id]
             setattr(route, BASELINE_ENTRIES_ATTR, [])
@@ -10035,14 +10127,18 @@ async def _strategy_view(
             stored,
             runtime=runtime,
             strategy=strategy or _configured_strategy_for_model(view, model_id),
-            strict=True,
+            strict=strict,
         )
-        if unresolved:
+        if unresolved and strict:
             raise _RoutesNotResolved(model_id, unresolved)
+    except _StoredRouteUnbuildable as exc:
+        raise HTTPException(503, f"Could not verify all cloud routes: {exc}") from exc
+    except _RoutesNotResolved as exc:
+        raise HTTPException(503, f"Could not verify all cloud routes: {exc}. Retry.") from exc
     except Exception as exc:
         logger.warning("Could not prepare stored routes for model=%s", model_id, exc_info=True)
         raise HTTPException(503, "Could not verify all cloud routes. Retry.") from exc
-    if not entries:
+    if not entries and strict:
         raise HTTPException(409, "Keep an enabled cloud route")
     # Only the route container is private. Do not change the capabilities
     # or key bindings of any adapter reused from the live table.
@@ -10172,7 +10268,8 @@ async def _prepare_stored_entries(
     """Build the catalog and database routes without publishing adapters or starting a router.
 
     Background reconciliation can skip an unbuildable row and retry DNS failures.
-    A strategy switch must validate the entire pool, including any missing canary.
+    A strategy switch must validate the entire pool, including any missing canary:
+    ``strict`` raises for an unbuildable row and names it.
     """
     live = _raw_route_entries(route)
     live_ids = [_route_id_for_entry(adapter, endpoint_id) for adapter, _w, endpoint_id in live]
@@ -10280,8 +10377,10 @@ async def _prepare_stored_entries(
                 candidate_entries[route_id] = current
             continue
         except Exception as exc:
-            if strict or not _is_unbuildable_route(exc):
+            if not _is_unbuildable_route(exc):
                 raise
+            if strict:
+                raise _StoredRouteUnbuildable(route_id, exc) from exc
             logger.warning(
                 "Failed to apply provider route candidate for model=%s route_id=%s: %s",
                 model_id,
@@ -10329,8 +10428,10 @@ async def _prepare_stored_entries(
             config_entries[route_id] = current if kept else baseline_entry
             continue
         except Exception as exc:
-            if strict or not _is_unbuildable_route(exc):
+            if not _is_unbuildable_route(exc):
                 raise
+            if strict:
+                raise _StoredRouteUnbuildable(route_id, exc) from exc
             logger.warning(
                 "Failed to apply provider route config for model=%s route_id=%s: %s",
                 model_id,
