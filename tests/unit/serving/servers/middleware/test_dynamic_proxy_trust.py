@@ -236,6 +236,7 @@ async def test_readiness_requires_fresh_membership_without_requiring_proxy_pod_r
 
     from serving.servers.routers import health
 
+    monkeypatch.setenv("DB_ENABLED", "false")
     settings = _settings()
     monkeypatch.setattr("serving.servers.middleware.proxy_trust.get_settings", lambda: settings)
     monkeypatch.setattr("serving.utils.request_ip.get_settings", lambda: settings)

@@ -11,9 +11,16 @@ snapshot exposed nothing else a consumer could have noticed.
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi import Response
 
 from serving.servers.routers.health import _endpoint_is_degraded, deep_health
+
+
+@pytest.fixture(autouse=True)
+def _no_database(monkeypatch):
+    """These gateways ask for no database, so the missing stores are no outage."""
+    monkeypatch.setenv("DB_ENABLED", "false")
 
 
 class _StubRouter:

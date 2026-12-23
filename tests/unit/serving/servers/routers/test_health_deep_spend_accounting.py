@@ -36,6 +36,12 @@ def _own_probe_cache(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _no_database(monkeypatch):
+    """These gateways ask for no database, so the missing stores are no outage."""
+    monkeypatch.setenv("DB_ENABLED", "false")
+
+
 class _StubRouter:
     def __init__(self) -> None:
         self.routes: dict[str, Any] = {}
