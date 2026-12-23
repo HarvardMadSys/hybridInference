@@ -194,7 +194,8 @@ address there's no pin.
 
 The gateway caps open requests per provider label and API key and queues the
 rest, trying another key with room first. The cap starts at
-`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429`, and rises by one
+`UPSTREAM_CONCURRENCY_INITIAL_LIMIT`, drops by one per `429` (or per `403`
+that names a concurrency limit), and rises by one
 every `UPSTREAM_CONCURRENCY_PROBE_SUCCESS_INTERVAL` successes or on the first
 success a minute after it last changed. That minute doubles, up to 32, each
 time a rise draws a `429`. A request queued past

@@ -68,6 +68,7 @@ from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
+    outcome_status,
     try_acquire_upstream_slot,
 )
 
@@ -1110,9 +1111,7 @@ class OpenAICompatAdapter(BaseAdapter):
                     **limit,
                 )
             except (TimeoutError, aiohttp.ClientError) as e:
-                slot.release(
-                    status_code=e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                )
+                slot.release(status_code=outcome_status(e))
                 raise
             else:
                 slot.release(status_code=200)
@@ -1191,7 +1190,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
             except (TimeoutError, aiohttp.ClientError) as e:
                 status = e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                slot.release(status_code=status)
+                slot.release(status_code=outcome_status(e))
                 outcome = self._key_pool.release(lease, status_code=status, tried=tried)
                 if outcome is ReleaseOutcome.PROPAGATE:
                     # Either a request-scoped client error (fails identically on
@@ -1321,7 +1320,9 @@ class OpenAICompatAdapter(BaseAdapter):
                 # status error is the AIMD signal that matters (429); anything
                 # else — I/O failure, cancellation — is a neutral release.
                 slot.release(
-                    status_code=exc.status if isinstance(exc, aiohttp.ClientResponseError) else None
+                    status_code=outcome_status(exc)
+                    if isinstance(exc, aiohttp.ClientResponseError)
+                    else None
                 )
                 raise
             yield stream_iter, None, first, slot
@@ -1401,7 +1402,7 @@ class OpenAICompatAdapter(BaseAdapter):
             except aiohttp.ClientResponseError as e:
                 # A single-use Nimbus grant cannot rotate after a POST. Tell
                 # the pool to cool down a failed key for the next grant instead.
-                slot.release(status_code=e.status)
+                slot.release(status_code=outcome_status(e))
                 outcome = self._key_pool.release(
                     lease, status_code=e.status, tried=() if grant is not None else tried
                 )

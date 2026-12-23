@@ -15,7 +15,10 @@ for a slot instead of piling onto the wire:
 - ``limit`` starts at the configured initial value and is clamped to
   ``[1, max_limit]``.
 - Any upstream 429 attributed to the bucket is multiplicative-decrease-by-one:
-  ``limit = max(1, limit - 1)``, and the probe counter restarts.
+  ``limit = max(1, limit - 1)``, and the probe counter restarts. Some providers
+  refuse the surplus with a 403 that says so ("You've reached your concurrent
+  request limit"); that counts as a 429 here (:func:`outcome_status`), and only
+  here: the key pool, the breaker and the caller still see the 403.
 - Every ``probe_success_interval`` **successful (HTTP 200) responses** the
   controller probes for headroom: ``limit += 1`` (up to ``max_limit``), the
   bucket is marked *probing*, and the counter restarts. A 429 while probing is
@@ -108,6 +111,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -1170,13 +1174,35 @@ def try_acquire_upstream_slot(
     )
 
 
+#: A provider's wording for "too many requests in flight on this account".
+#: Matched on the message, because the providers that send it as a 403 give it
+#: the error type they also use for a terminated account.
+_CONCURRENCY_REFUSAL_RE = re.compile(
+    r"\bconcurren(?:t|cy)(?:[ _-][a-z]+)?[ _-]limit|\btoo many concurrent\b", re.IGNORECASE
+)
+
+
+def _names_a_concurrency_limit(exc: aiohttp.ClientResponseError) -> bool:
+    """Whether an upstream's refusal says its concurrency limit was reached.
+
+    Reads ``error_body``, where ``serving.http`` keeps the upstream's answer,
+    and the exception's own message, where the adapters that read the response
+    themselves put it.
+    """
+    body = getattr(exc, "error_body", None)
+    texts = (body if isinstance(body, str) else "", exc.message or "")
+    return any(_CONCURRENCY_REFUSAL_RE.search(text) for text in texts)
+
+
 def outcome_status(exc: BaseException | None) -> int | None:
     """Map how a request ended onto the status the AIMD controller should see.
 
     - ``None`` (no exception) is a success: 200, the only value that counts
       toward the next probe.
-    - An HTTP status error reports its own status, which is the only way the
-      429 that drives the decrease rule ever arrives.
+    - An HTTP status error reports its own status, which is how the 429 that
+      drives the decrease rule arrives. A 403 whose body names a concurrency
+      limit is that same refusal and reports 429
+      (:data:`_CONCURRENCY_REFUSAL_RE`).
     - Any other ``Exception`` is a non-HTTP failure: 0, the same sentinel
       ``KeyPool`` uses.
     - A ``BaseException`` that is not an ``Exception`` (cancellation, generator
@@ -1187,6 +1213,8 @@ def outcome_status(exc: BaseException | None) -> int | None:
     if exc is None:
         return 200
     if isinstance(exc, aiohttp.ClientResponseError):
+        if exc.status == 403 and _names_a_concurrency_limit(exc):
+            return 429
         return exc.status
     if isinstance(exc, Exception):
         return 0
