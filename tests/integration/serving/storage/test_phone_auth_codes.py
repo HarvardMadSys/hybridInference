@@ -10,10 +10,12 @@ import pytest
 import pytest_asyncio
 
 from serving.storage.phone_auth import (
+    NO_LIVE_CODE,
     PHONE_LAST_SIGN_IN,
     PHONE_NOT_FOUND,
     PHONE_UNBOUND,
     UNRESOLVED_IP,
+    _lock,
 )
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
@@ -437,6 +439,34 @@ async def _erase_phone_user(store, user_id):
     await store.hard_delete_user(user_id, claim_token=claim, admin_id="synthetic-admin")
 
 
+async def _assert_no_identity_rows(store):
+    """Nothing left names the erased account or its number.
+
+    An attempt that was no guess at a live code may stay: it is recorded under
+    NO_LIVE_CODE for the client address's quota, like a stranger's.
+    """
+    async with store._pool.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM phone_auth_codes") == 0
+        assert await conn.fetchval("SELECT count(*) FROM login_events") == 0
+        named = await conn.fetch(
+            "SELECT phone, ip, kind FROM phone_auth_attempts WHERE phone <> $1", NO_LIVE_CODE
+        )
+    assert [tuple(row) for row in named] == []
+
+
+async def _backend_blocked_by(store, pid):
+    """Wait until a backend waits for a lock *pid* holds, and return its pid."""
+    async with store._pool.acquire() as conn, asyncio.timeout(10):
+        while True:
+            blocked = await conn.fetchval(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                pid,
+            )
+            if blocked is not None:
+                return blocked
+            await asyncio.sleep(0.01)
+
+
 async def test_hard_delete_racing_verification_and_login_diagnostics_leaves_no_identity_rows(
     phone_store,
 ):
@@ -454,10 +484,43 @@ async def test_hard_delete_racing_verification_and_login_diagnostics_leaves_no_i
         *(_consume(phone_store, user_id=user_id) for _ in range(20)),
         *(_record_phone_login(phone_store, user_id) for _ in range(20)),
     )
+    await _assert_no_identity_rows(phone_store)
+
+
+async def test_hard_delete_waits_for_a_verification_in_flight_and_erases_its_attempt(phone_store):
+    """The race above with its order fixed: attempts before, across and after the deletion."""
+    user_id = "erase-ordered-race"
+    await phone_store.create_phone_user(
+        user_id=user_id,
+        phone=PHONE,
+        user_name="Phone user",
+        status="active",
+        signup_reason=None,
+    )
+    await _issue(phone_store, user_id=user_id)
+    assert await _consume(phone_store, user_id=user_id) == "ok"
+    # The code is spent, so this one is recorded without the number.
+    assert await _consume(phone_store, user_id=user_id) == "invalid"
+    await _issue(phone_store, user_id=user_id, cooldown=0)
+
+    async with phone_store._pool.acquire() as holder:
+        async with holder.transaction():
+            # Stops the verification at the number's quota lock, which it takes
+            # holding the account's row.
+            await _lock(holder, PHONE, None, "verify")
+            verification = asyncio.create_task(_consume(phone_store, user_id=user_id))
+            verifying = await _backend_blocked_by(phone_store, holder.get_server_pid())
+            erasure = asyncio.create_task(_erase_phone_user(phone_store, user_id))
+            await _backend_blocked_by(phone_store, verifying)
+        assert await asyncio.wait_for(verification, timeout=10) == "ok"
+        await asyncio.wait_for(erasure, timeout=10)
+    assert await _consume(phone_store, user_id=user_id) == "invalid"
+
+    await _assert_no_identity_rows(phone_store)
     async with phone_store._pool.acquire() as conn:
-        assert await conn.fetchval("SELECT count(*) FROM phone_auth_codes") == 0
-        assert await conn.fetchval("SELECT count(*) FROM phone_auth_attempts") == 0
-        assert await conn.fetchval("SELECT count(*) FROM login_events") == 0
+        # Only the replay's: the address's quota still counts it.
+        attempts = await conn.fetch("SELECT phone, ip, kind FROM phone_auth_attempts")
+    assert [tuple(row) for row in attempts] == [(NO_LIVE_CODE, IP, "verify")]
 
 
 async def test_stale_erased_owner_cannot_reintroduce_otp_attempts_or_login_events(phone_store):

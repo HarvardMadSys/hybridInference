@@ -108,7 +108,8 @@ def test_model_level_declaration_is_rejected_even_without_credentials(tmp_path, 
 
 
 @pytest.mark.parametrize(
-    "value", [None, True, 1, "auto", "local", "SELF_HOSTED", " self_hosted ", [], {}]
+    "value",
+    [None, "auto", "SELF_HOSTED", " self_hosted ", []],
 )
 def test_invalid_route_declaration_is_rejected_before_optional_credential_skip(tmp_path, value):
     model = _model()

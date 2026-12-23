@@ -33,8 +33,7 @@ POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-10-23", "test-fixture"
 @asynccontextmanager
 async def accounting_db(revision: str = "head"):
     """A scratch database migrated to *revision*, and a connection to it."""
-    async with mig.scratch_database() as name:
-        await mig.upgrade(name, revision)
+    async with mig.migrated_database(revision) as name:
         conn = await postgres.connect(database=name)
         try:
             yield name, conn

@@ -17,6 +17,13 @@ from serving.utils.password import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _production_cost(production_password_context, monkeypatch):
+    """Hash as production does; the rest of the suite hashes cheaply (tests/conftest.py)."""
+    monkeypatch.setattr(password_module, "pwd_context", production_password_context)
+    monkeypatch.setattr(password_module, "_dummy_hash", None)
+
+
 class TestPasswordHashing:
     """Test password hashing and verification."""
 
