@@ -18,6 +18,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from serving.utils.domain_names import ascii_domain
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -95,7 +96,7 @@ class SsoProvider(BaseModel):
     @field_validator("domains")
     @classmethod
     def _domains(cls, value: list[str]) -> list[str]:
-        domains = [domain.strip().lower() for domain in value]
+        domains = [_ascii_entry(domain.strip().lower()) for domain in value]
         if any(not _DOMAIN_PATTERN.fullmatch(domain) for domain in domains):
             raise ValueError("each entry must be a domain such as example.edu or *.example.edu")
         if len(set(domains)) != len(domains):
@@ -133,11 +134,18 @@ class SsoProvidersDocument(BaseModel):
 
 
 def email_domain(email: str | None) -> str | None:
-    """The lower-cased domain of *email*, or None when it has none."""
+    """The lower-cased domain of *email* in its ``xn--`` form, or None when it has none."""
     if not email or "@" not in email:
         return None
-    domain = email.rsplit("@", 1)[1].strip().lower()
+    domain = ascii_domain(email.rsplit("@", 1)[1].strip().lower())
     return domain or None
+
+
+def _ascii_entry(entry: str) -> str:
+    """One ``domains`` entry in its ``xn--`` form, its ``*.`` kept."""
+    if entry.startswith("*."):
+        return f"*.{ascii_domain(entry[2:])}"
+    return ascii_domain(entry)
 
 
 def domain_matches(domain: str, entry: str) -> bool:
