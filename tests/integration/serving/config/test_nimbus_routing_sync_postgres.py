@@ -1308,3 +1308,52 @@ async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, mo
         gone = await client.delete("/admin/provider-definitions/sglang")
         assert gone.status_code == 200, gone.text
         assert gone.json()["deleted_keys"] == 1
+
+
+@pytest.mark.parametrize("meanwhile", ["delete", "rename", "route"])
+async def test_a_provider_edit_does_not_undo_what_happened_during_its_probe(
+    workers, monkeypatch, meanwhile
+):
+    (worker, _), store, _ = workers
+    await store.upsert_provider_definition(
+        provider="acme",
+        display_name="Acme",
+        adapter_kind="openai_compat",
+        default_base_url="https://acme.example/v1",
+        created_by=None,
+    )
+    path = "/admin/provider-definitions/acme"
+    monkeypatch.setattr(
+        provider_definitions, "_validate_server_base_url", AsyncMock(side_effect=lambda url: url)
+    )
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", AsyncMock())
+    try:
+        async with _client(worker, provider_definitions.router) as client:
+
+            async def probe(**_kwargs):
+                if meanwhile == "delete":
+                    assert (await client.delete(path)).status_code == 200
+                elif meanwhile == "rename":
+                    renamed = await client.patch(path, json={"display_name": "Renamed"})
+                    assert renamed.status_code == 200, renamed.text
+                else:
+                    monkeypatch.setattr(
+                        provider_definitions,
+                        "_models_by_provider",
+                        lambda _services: {"acme": {MODEL}},
+                    )
+
+            monkeypatch.setattr(provider_definitions, "_probe_openai_compat", probe)
+            edited = await client.patch(
+                path,
+                json={"default_base_url": "https://new.example/v1", "probe_model_id": "example"},
+            )
+        assert edited.status_code == (404 if meanwhile == "delete" else 409), edited.text
+        row = await store.get_provider_definition("acme")
+        if meanwhile == "delete":
+            assert row is None
+        else:
+            assert row.default_base_url == "https://acme.example/v1"
+            assert row.display_name == ("Renamed" if meanwhile == "rename" else "Acme")
+    finally:
+        provider_registry.unregister_provider_definition("acme")

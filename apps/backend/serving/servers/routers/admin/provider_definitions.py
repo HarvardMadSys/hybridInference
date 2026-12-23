@@ -1658,7 +1658,7 @@ async def update_provider_definition(
         _strip_chat_completions(cleaned_base_url)
         base_url_changed = cleaned_base_url != row.default_base_url
 
-    if base_url_changed:
+    def refuse_while_routed() -> None:
         models = _merge_config_models_by_provider(
             _models_by_provider(services),
             config_specs,
@@ -1671,6 +1671,9 @@ async def update_provider_definition(
                     "Update those routes in Routing before changing the provider Base URL."
                 ),
             )
+
+    if base_url_changed:
+        refuse_while_routed()
         # The key is the one the new Base URL is probed with, and optional: a
         # server that takes no key is probed without one.
         if not payload.probe_model_id:
@@ -1691,15 +1694,24 @@ async def update_provider_definition(
             api_key=payload.api_key,
             probe_model_id=payload.probe_model_id,
         )
+        # The probe can take half a minute, in which a route may have been added.
+        refuse_while_routed()
 
-    updated = await op_store.upsert_provider_definition(
-        provider=provider_slug,
+    updated = await op_store.update_provider_definition(
+        row,
         display_name=display_name,
-        adapter_kind=row.adapter_kind,
         default_base_url=cleaned_base_url,
-        created_by=admin_id,
-        status="active",
+        updated_by=admin_id,
     )
+    if updated is None:
+        # Deleted or edited meanwhile: writing the row as it was read would
+        # bring the provider back, or undo the other edit.
+        if await op_store.get_provider_definition(provider_slug) is None:
+            raise HTTPException(status_code=404, detail="provider not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"{row.display_name} was changed meanwhile. Reload before saving.",
+        )
     provider_registry.register_provider_definition(updated)
     # Re-activating a provider makes it known again, and unregistering it earlier
     # dropped its cached declarations while its key rows (and their tiers) survived.

@@ -2884,6 +2884,20 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def update_provider_definition(
+        self,
+        current: ProviderDefinitionRow,
+        *,
+        display_name: str,
+        default_base_url: str,
+        updated_by: str | None,
+    ) -> ProviderDefinitionRow | None:
+        """Update a definition only while it is still *current*, the row it was read as.
+
+        Returns None, writing nothing, when it was changed or deleted since.
+        """
+
+    @abstractmethod
     async def delete_provider_definition(self, provider: str) -> bool:
         """Delete a provider definition row. Returns True if removed."""
 

@@ -1482,6 +1482,7 @@ class CachedOperationalStore(OperationalStore):
     list_provider_definitions = _forward(OperationalStore.list_provider_definitions)
     get_provider_definition = _forward(OperationalStore.get_provider_definition)
     upsert_provider_definition = _forward(OperationalStore.upsert_provider_definition)
+    update_provider_definition = _forward(OperationalStore.update_provider_definition)
     delete_provider_definition = _forward(OperationalStore.delete_provider_definition)
     delete_provider_keys_for_provider = _forward(OperationalStore.delete_provider_keys_for_provider)
     list_provider_keys = _forward(OperationalStore.list_provider_keys)

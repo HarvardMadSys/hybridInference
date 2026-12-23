@@ -6723,6 +6723,29 @@ class PostgresOperationalStore(
             )
         return _provider_definition_row(row)
 
+    async def update_provider_definition(
+        self,
+        current: ProviderDefinitionRow,
+        *,
+        display_name: str,
+        default_base_url: str,
+        updated_by: str | None,
+    ) -> ProviderDefinitionRow | None:
+        """Update a definition only while it is still *current*; None when it is not."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE provider_definitions SET display_name = $3, default_base_url = $4, "
+                "status = 'active', updated_by = $5, updated_at = NOW() "
+                "WHERE provider = $1 AND updated_at = $2 "
+                f"RETURNING {_PROVIDER_DEFINITION_COLUMNS}",
+                current.provider,
+                current.updated_at,
+                display_name,
+                default_base_url,
+                updated_by,
+            )
+        return None if row is None else _provider_definition_row(row)
+
     async def delete_provider_definition(self, provider: str) -> bool:
         """Delete a custom provider definition."""
         async with self._pool.acquire() as conn:
