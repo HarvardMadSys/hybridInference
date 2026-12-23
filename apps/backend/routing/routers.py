@@ -1302,9 +1302,11 @@ class FixedRouter:
         if self._early_affinity_tracked.pop(key, None) is not None:
             self._compact_early_expiries_locked()
 
-    def _drop_affinity(self, model_id: str) -> None:
-        """Drop affinity entry for the current request's affinity_key + model.
+    def _drop_affinity(self, model_id: str, endpoint_id: str) -> None:
+        """Drop the current request's pin for ``model_id`` if it names ``endpoint_id``.
 
+        ``endpoint_id`` is the endpoint that failed. A pin on another one was
+        passed over for backlog and is kept, as its endpoint did not fail.
         No-op if affinity_key is missing from req_ctx or no entry exists.
         """
         affinity_key = req_ctx.get().get("affinity_key")
@@ -1312,7 +1314,10 @@ class FixedRouter:
             return
         with self._lock:
             key = (affinity_key, model_id)
-            self._affinity.pop(key, None)
+            entry = self._affinity.get(key)
+            if entry is None or entry.endpoint_id != endpoint_id:
+                return
+            del self._affinity[key]
             self._untrack_early_expiry_locked(key)
 
     def _maybe_sweep_affinity_locked(self, now: float) -> None:
@@ -3287,7 +3292,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
             # scope and the request's modalities exactly as selection was. The
@@ -3653,7 +3658,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
             # produce a corrupt response: duplicate role/system events from
