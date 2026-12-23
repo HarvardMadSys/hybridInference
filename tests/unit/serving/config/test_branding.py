@@ -50,6 +50,30 @@ def test_branding_written_before_nav_links_existed_still_loads() -> None:
     assert "footer" not in links
 
 
+def test_a_translated_data_policy_notice_is_published_and_otherwise_left_out() -> None:
+    data = _example()
+    payload = BrandingConfig.model_validate(data).public_payload(docs_url="")
+    # Left out, not {}, so an older console's strict schema accepts it.
+    assert "data_policy_notice_translations" not in payload
+
+    data["data_policy_notice"] = "Requests are logged."
+    data["data_policy_notice_translations"] = {"zh-CN": "请求会被记录。"}
+    payload = BrandingConfig.model_validate(data).public_payload(docs_url="")
+    assert payload["data_policy_notice"] == "Requests are logged."
+    assert payload["data_policy_notice_translations"] == {"zh-CN": "请求会被记录。"}
+
+
+@pytest.mark.parametrize("translations", [{"zh-CN": ""}, {"Chinese language": "请求会被记录。"}])
+def test_an_unusable_data_policy_notice_translation_is_refused(
+    translations: dict[str, str],
+) -> None:
+    data = _example()
+    data["data_policy_notice_translations"] = translations
+
+    with pytest.raises(ValidationError, match="data_policy_notice_translations"):
+        BrandingConfig.model_validate(data)
+
+
 @pytest.mark.parametrize(
     "link",
     [

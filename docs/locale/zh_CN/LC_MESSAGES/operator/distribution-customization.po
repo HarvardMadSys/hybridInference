@@ -411,6 +411,17 @@ msgstr ""
 
 #: ../operator/distribution-customization.md:125
 msgid ""
+"Readers see `data_policy_notice` as written, in every language. To give "
+"it in Chinese too, add `data_policy_notice_translations`, such as "
+"`{\"zh-CN\": \"...\"}`. Add it only once the console and the gateway both "
+"run a release that has it: an older one refuses the document."
+msgstr ""
+"无论读者使用哪种语言，`data_policy_notice` 都按原文显示。要同时提供中文，请添加 "
+"`data_policy_notice_translations`，例如 `{\"zh-CN\": "
+"\"...\"}`。请在控制台和网关都运行支持它的版本之后再添加：旧版本会拒绝这份文档。"
+
+#: ../operator/distribution-customization.md:130
+msgid ""
 "When `logo_url` or `favicon_url` is empty, the console uses a "
 "conventionally named file from `SITE_ASSETS_DIR` instead, if `/site-"
 "assets` serves it: the first of `logo.svg`, `logo.png` and `logo.webp` "
