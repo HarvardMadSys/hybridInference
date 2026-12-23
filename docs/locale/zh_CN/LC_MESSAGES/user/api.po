@@ -129,8 +129,68 @@ msgid ""
 msgstr "使用 OpenAI Python SDK 或任何 OpenAI 客户端时，把 base URL 设为你网关的 `/v1`："
 
 #: ../user/api.md:84
-msgid "The older `POST /v1/completions` works too."
-msgstr "旧的 `POST /v1/completions` 也可以用。"
+msgid "Complete raw text"
+msgstr "补全原始文本"
+
+#: ../user/api.md:86
+msgid ""
+"`POST /v1/completions` is OpenAI's text-completions endpoint. The model "
+"continues the `prompt` exactly as you send it, with no chat template, "
+"which is what a base model needs and what scoring text needs:"
+msgstr ""
+"`POST /v1/completions` 是 OpenAI 的文本补全端点。模型按你发送的原样续写 "
+"`prompt`，不套用聊天模板，这正是基座模型和文本打分所需要的："
+
+#: ../user/api.md:100
+msgid ""
+"Only models served on self-hosted engines (vLLM and SGLang) answer it. "
+"Any other model answers 400 and is used through `/v1/chat/completions` "
+"instead."
+msgstr ""
+"只有部署在自托管引擎（vLLM 和 SGLang）上的模型支持它。其他模型会返回 400，"
+"请改用 `/v1/chat/completions`。"
+
+#: ../user/api.md:102
+msgid ""
+"The answer has OpenAI's completions shape: `choices[0].text`, and with "
+"`logprobs` (0 to 20) the `tokens`, `token_logprobs`, `top_logprobs` and "
+"`text_offset` of each generated token."
+msgstr ""
+"回答采用 OpenAI 的补全格式：`choices[0].text`；设置 `logprobs`（0 到 20）时，"
+"还会返回每个生成 token 的 `tokens`、`token_logprobs`、`top_logprobs` 和 "
+"`text_offset`。"
+
+#: ../user/api.md:105
+msgid "`max_tokens` defaults to 16, as on OpenAI."
+msgstr "`max_tokens` 默认为 16，与 OpenAI 相同。"
+
+#: ../user/api.md:106
+msgid ""
+"`echo: true` returns the prompt before the answer, and with `logprobs` "
+"the prompt's own token logprobs. On vLLM, `max_tokens: 0` with `echo` "
+"scores a prompt without generating anything."
+msgstr ""
+"`echo: true` 会在回答前返回提示词；同时设置 `logprobs` 时，还会返回提示词本身"
+"各 token 的 logprobs。在 vLLM 上，`max_tokens: 0` 配合 `echo` 可以只给提示词"
+"打分，不生成任何内容。"
+
+#: ../user/api.md:109
+msgid ""
+"`prompt` is a string or one list of token ids. Each request returns one "
+"completion, so `n` and `best_of` must be 1; send one request per prompt."
+msgstr ""
+"`prompt` 是一个字符串或一个 token id 列表。每个请求只返回一个补全，因此 `n` "
+"和 `best_of` 必须为 1；每个提示词请单独发送一个请求。"
+
+#: ../user/api.md:111
+msgid ""
+"`top_k`, `min_p` and `logprob_token_ids` work where the model's listing "
+"includes them, as on chat."
+msgstr "`top_k`、`min_p` 和 `logprob_token_ids` 在模型列表包含它们时可用，与 chat 相同。"
+
+#: ../user/api.md:113
+msgid "Batches do not accept `/v1/completions` yet."
+msgstr "批处理暂不支持 `/v1/completions`。"
 
 #: ../user/api.md:86
 msgid "Stream the answer"

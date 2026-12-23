@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 
 
 class _Adapter(BaseAdapter):
+    # An engine route: it serves /v1/completions too.
+    serves_text_completions = True
+
     def __init__(self, cfg: ModelConfig):
         super().__init__(cfg)
         self.last_params: dict[str, Any] | None = None
@@ -101,8 +104,7 @@ _TOO_MANY_MESSAGES = [{"role": "user", "content": "hi"}] * (MAX_MESSAGES + 1)
         (
             "/v1/completions",
             {"model": "trk", "prompt": ["x"] * (MAX_PARTS_PER_MESSAGE + 1)},
-            "Too many content parts and tool calls in messages[0]: "
-            f"more than {MAX_PARTS_PER_MESSAGE}",
+            "/v1/completions takes one prompt per request: a string or one list of token ids",
         ),
     ],
     ids=["chat", "chat-unknown-model", "completion", "v1-completions"],

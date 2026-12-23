@@ -96,7 +96,6 @@ def test_the_logger_keeps_its_first_row_and_counts_the_rest():
 _SURFACES = {
     "chat": ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
     "completion": ("/completion", {"messages": [{"role": "user", "content": "Hi"}]}),
-    "completions": ("/v1/completions", {"prompt": "Hi"}),
     "responses": ("/v1/responses", {"input": "Hi"}),
     "messages": (
         "/v1/messages",

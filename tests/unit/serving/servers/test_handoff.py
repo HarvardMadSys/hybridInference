@@ -660,6 +660,7 @@ def _primed_chat_stream(session: _Session):
             self._head = None
             self._tail = session.stream
             self._frames_started = False
+            self.frame_shape = None
 
         async def prime(self) -> None:
             return None

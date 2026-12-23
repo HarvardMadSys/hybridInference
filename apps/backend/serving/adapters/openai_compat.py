@@ -19,6 +19,13 @@ from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES, stream_post_validated
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
+from serving.protocols.text_completions import (
+    CHAT_ONLY_BODY_FIELDS,
+    TEXT_COMPLETION_KINDS,
+    TEXT_COMPLETION_PARAM,
+    TextCompletion,
+    chat_chunk_from_engine,
+)
 from serving.stream import StreamChunk, StreamText, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
@@ -49,7 +56,7 @@ from .key_pool import (
     ReleaseOutcome,
 )
 from .nimbus_lease import complete_lease, engine_lease, lease_token_count
-from .processors import get_processor
+from .processors import DefaultProcessor, get_processor
 from .profiles import (
     ProviderProfile,
     default_chat_path,
@@ -684,6 +691,15 @@ class OpenAICompatAdapter(BaseAdapter):
     forwards_reasoning_effort = True
     #: ``_apply_supported_passthrough_params`` forwards it.
     forwards_logprob_token_ids = True
+
+    @property
+    def serves_text_completions(self) -> bool:
+        """A vLLM or SGLang engine serves ``/v1/completions``, unless an admission process answers for it.
+
+        The engines implement OpenAI's completions path beside their chat path.
+        An admission process (Nimbus) admits chat streams only.
+        """
+        return self.registered_kind in TEXT_COMPLETION_KINDS and self.config.admission is None
 
     def __init__(self, config):
         super().__init__(config)
@@ -1750,6 +1766,10 @@ class OpenAICompatAdapter(BaseAdapter):
         Returns:
             OpenAI-compatible response dict
         """
+        text = params.get(TEXT_COMPLETION_PARAM)
+        if text is not None:
+            return await self._text_completion(text, params)
+
         # Stream even a buffered reply so Nimbus sees progress and cancellations.
         if self.config.admission == "nimbus":
             return await self._chat_completion_from_stream(messages, params)
@@ -1818,6 +1838,13 @@ class OpenAICompatAdapter(BaseAdapter):
         Yields:
             Structured chunk dicts and the terminal ``[DONE]`` sentinel
         """
+        text = params.get(TEXT_COMPLETION_PARAM)
+        if text is not None:
+            async with aclosing(self._stream_text_completion(text, messages, params)) as stream:
+                async for chunk in stream:
+                    yield chunk
+            return
+
         # Before anything else this request would fetch or send, and once: the
         # route's map as it is now, whatever an admin edit does meanwhile.
         effort = self._resolve_effort(params)
@@ -1879,6 +1906,98 @@ class OpenAICompatAdapter(BaseAdapter):
             async for chunk in stream:
                 yield chunk
 
+    # -- Text completions (``/v1/completions``, serving.protocols.text_completions) --
+
+    def _text_completion_payload(
+        self, text: TextCompletion, params: dict[str, Any], *, stream: bool
+    ) -> dict[str, Any]:
+        """Build the engine's completions request: the prompt as given, never templated.
+
+        The output limit, temperature, top_p and stop are clamped as on chat.
+        OpenAI's completions parameters go to every engine, since each one that
+        serves this path implements them; the engine's own extensions follow the
+        model's ``supported_params``, as on chat. Without a limit the engine's
+        default applies, 16 tokens, as on OpenAI. The route's ``extra_body``
+        goes too, without the fields only a chat request reads.
+        """
+        if not self.serves_text_completions:
+            # The execution narrows a text completion to the routes that serve
+            # it; a route that got one anyway must not answer it as chat.
+            raise ValueError(
+                f"Route {self.config.provider} of {self.config.id} does not serve /v1/completions"
+            )
+        limits = dict(params)
+        if text.max_tokens is not None:
+            limits["max_tokens"] = text.max_tokens
+        payload: dict[str, Any] = {
+            **{
+                name: value
+                for name, value in self.config.extra_body.items()
+                if name not in CHAT_ONLY_BODY_FIELDS
+            },
+            "model": self._get_model_identifier(),
+            **text.engine_fields(),
+            **self.validate_params(limits),
+        }
+        for name in ("seed", "presence_penalty", "frequency_penalty"):
+            if params.get(name) is not None:
+                payload[name] = params[name]
+        for name in ("top_k", "min_p", "logprob_token_ids"):
+            if params.get(name) is not None and name in self.config.supported_params:
+                payload[name] = params[name]
+        if stream:
+            payload["stream"] = True
+            if getattr(self.config, "include_usage_in_stream", False):
+                existing_options = payload.get("stream_options") or {}
+                payload["stream_options"] = {**existing_options, "include_usage": True}
+        self._apply_upstream_priority(payload)
+        return payload
+
+    def _build_completions_url(self) -> str:
+        """Return the engine's completions URL, beside its chat one.
+
+        OpenAI-compatible servers serve ``…/completions`` where they serve
+        ``…/chat/completions``, so the route's chat URL, ``chat_path`` and
+        ``extra_query`` included, names it.
+        """
+        parts = urlsplit(self._build_url())
+        chat_suffix = "/chat/completions"
+        if not parts.path.endswith(chat_suffix):
+            raise ValueError(f"No completions path beside the chat path {parts.path!r}")
+        path = parts.path[: -len(chat_suffix)] + "/completions"
+        return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+    async def _text_completion(
+        self, text: TextCompletion, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Serve a text completion, answered in the chat shape the execution reads.
+
+        The engine's one ``text`` choice becomes the message content; its
+        logprobs, usage and finish reason go on as they are.
+        """
+        payload = self._text_completion_payload(text, params, stream=False)
+        response = await self._post_with_pool(self._build_completions_url(), payload)
+        return self._parse_completion_response(response)
+
+    async def _stream_text_completion(
+        self, text: TextCompletion, messages: list[dict[str, Any]], params: dict[str, Any]
+    ) -> AsyncGenerator[StreamChunk, None]:
+        """Stream a text completion as chat chunks, through the chat stream's own reader."""
+        payload = self._text_completion_payload(text, params, stream=True)
+        async with aclosing(
+            self._stream_prepared(
+                self._build_completions_url(),
+                payload,
+                self._prepare_messages(messages),
+                False,
+                None,
+                self._build_stream_timeout(),
+                text_completion=True,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
+
     async def _stream_prepared(
         self,
         url: str,
@@ -1887,7 +2006,16 @@ class OpenAICompatAdapter(BaseAdapter):
         reasoning_asked: bool,
         grant: ClientLease | None,
         stream_timeout: aiohttp.ClientTimeout | None,
+        *,
+        text_completion: bool = False,
     ) -> AsyncGenerator[StreamChunk, None]:
+        """Read an upstream stream into chat chunks.
+
+        With ``text_completion`` the upstream is an engine's completions
+        stream: each frame is read as the chat chunk it corresponds to
+        (``chat_chunk_from_engine``), and no processor rewrites the text, which
+        is the model's raw output.
+        """
         counted = 0
         # What reasoning out of sight may cost: the output limit as sent, read
         # from the payload that goes upstream, never from the client's body.
@@ -1900,7 +2028,11 @@ class OpenAICompatAdapter(BaseAdapter):
         # NOTE: headers are built per-attempt inside _open_stream_with_pool
 
         # Fresh processor per request — avoids shared mutable state across concurrent streams
-        processor = get_processor(self._processor_model_id, override=self._processor_override)
+        processor = (
+            DefaultProcessor()
+            if text_completion
+            else get_processor(self._processor_model_id, override=self._processor_override)
+        )
 
         # The output so far, for the usage estimate when the upstream reports
         # none: content and reasoning, the text the processor withheld (a
@@ -2092,6 +2224,8 @@ class OpenAICompatAdapter(BaseAdapter):
 
                     try:
                         data = json.loads(data_str)
+                        if text_completion:
+                            data = chat_chunk_from_engine(data)
 
                         if isinstance(data, dict):
                             raw_provider = data.get("provider")

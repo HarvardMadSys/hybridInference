@@ -302,9 +302,12 @@ OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         # The chat request (``ChatCompletionRequest``) reads ``max_tokens`` and
         # its alias ``max_completion_tokens``, the smaller when both are set,
-        # and drops ``max_output_tokens``; the legacy completions and the
-        # playground's chat are served as it.
+        # and drops ``max_output_tokens``; ``/completion`` and the playground's
+        # chat are served as it.
         "chat": ("max_tokens", "max_completion_tokens"),
+        # OpenAI's text completions (``TextCompletionRequest``) read
+        # ``max_tokens`` alone.
+        "completions": ("max_tokens",),
         # Required; forwarded as it is, or translated to the chat ``max_tokens``.
         "messages": ("max_tokens",),
         # Translated to the chat ``max_tokens``
