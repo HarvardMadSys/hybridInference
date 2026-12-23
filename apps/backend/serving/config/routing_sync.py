@@ -17,20 +17,19 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from serving.config import live, revisions
-from serving.routing_runtime import (
-    PROVIDERS_SCOPE,
-    ReconcileModelFn,
-    RoutesNotResolvedError,
-    StoredModelRoutes,
-    config_managed_provider_names,
-    config_route_provider_labels,
+from serving.routing_runtime.errors import RoutesNotResolvedError
+from serving.routing_runtime.refresh import (
     model_router_transition_lock,
     reload_effective_route_resolvers,
 )
+from serving.routing_runtime.snapshot import PROVIDERS_SCOPE
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from serving.routing_runtime.refresh import ReconcileModelFn
+    from serving.routing_runtime.snapshot import StoredModelRoutes
 
 logger = get_logger(__name__)
 GROUP = "routing.runtime"
@@ -229,8 +228,10 @@ class RoutingSynchronizer:
                 specs = runtime_provider_specs.configured_provider_specs()
                 await provider_registry.apply_provider_definitions_at_boot(
                     store,
-                    reserved_providers=config_managed_provider_names(specs),
-                    config_label_providers=config_route_provider_labels(specs),
+                    reserved_providers=runtime_provider_specs.config_managed_provider_names(specs),
+                    config_label_providers=runtime_provider_specs.config_route_provider_labels(
+                        specs
+                    ),
                     remove_missing=True,
                 )
             except Exception:

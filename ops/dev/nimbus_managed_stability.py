@@ -291,7 +291,7 @@ async def check_binding(client, doc, new_url):
 
     from serving.config.app_config_store import ConfigRow
     from serving.config.nimbus_catalog import validate_instance_change, validate_restored_bindings
-    from serving.routing_runtime import RoutingRuntimeError
+    from serving.routing_runtime.errors import RoutingRuntimeError
 
     old_url = doc["instances"][ID]["engine_url"]
     route = {

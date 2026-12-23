@@ -7,7 +7,8 @@ from fastapi import HTTPException
 
 from serving.config import nimbus_routes
 from serving.config.app_config_store import AppConfigStore
-from serving.routing_runtime import RoutingConflictError, RoutingModelSnapshot
+from serving.routing_runtime.errors import RoutingConflictError
+from serving.routing_runtime.snapshot import RoutingModelSnapshot
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
@@ -30,6 +31,7 @@ async def test_routing_model_snapshot_and_strategy_snapshot_share_optimistic_loc
             raw = await RoutingModelSnapshot.read(config_store, op_store, "m1")
             wrapped = await StrategySnapshot.read(config_store, op_store, "m1")
 
+            assert isinstance(wrapped, RoutingModelSnapshot)
             assert raw.version == wrapped.version
             assert raw.scope == wrapped.scope
             assert raw.settings == wrapped.settings

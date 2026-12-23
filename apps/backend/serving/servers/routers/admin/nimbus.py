@@ -22,7 +22,7 @@ from serving.nimbus_manager.contract import (
     runtime_dir,
     validate_document,
 )
-from serving.routing_runtime import RoutingRuntimeError
+from serving.routing_runtime.errors import RoutingRuntimeError
 from serving.schemas_admin import (
     NimbusDecisionBucket,
     NimbusDecisionsResponse,

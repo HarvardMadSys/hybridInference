@@ -64,25 +64,26 @@ from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
 from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
-from serving.routing_runtime import (
-    MODEL_ROUTER_STRATEGIES,
+from serving.routing_runtime import snapshot as _runtime_snapshot
+from serving.routing_runtime.errors import RoutesNotResolvedError, RoutingRuntimeError
+from serving.routing_runtime.provider_specs import (
     OPENROUTER_API_BASE_URL,
     PROVIDER_TARGETS,
     ProviderTarget,
-    RoutesNotResolvedError,
-    RoutingRuntimeError,
-    StoredModelRoutes,
-    candidate_restore_sort_key as _candidate_restore_sort_key,
     config_managed_provider_names as _config_managed_provider_names,
     config_route_provider_labels,
     configured_provider_specs as _configured_provider_specs,
+)
+from serving.routing_runtime.snapshot import (
+    MODEL_ROUTER_STRATEGIES,
+    StoredModelRoutes,
+    candidate_restore_sort_key as _candidate_restore_sort_key,
     model_id_from_required_role_setting_key as _model_id_from_required_role_setting_key,
     model_id_from_strategy_setting_key as _model_id_from_strategy_setting_key,
     model_required_role_setting_key as _model_required_role_setting_key,
     model_strategy_setting_key as _model_strategy_setting_key,
     normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
     read_stored_model_routes as read_stored_model_routes,
-    snapshot as _runtime_snapshot,
 )
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,

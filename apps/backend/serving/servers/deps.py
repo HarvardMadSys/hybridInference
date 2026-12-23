@@ -20,7 +20,7 @@ from serving.auth.browser_sessions import email_verification_required
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
-from serving.routing_runtime import (
+from serving.routing_runtime.refresh import (
     model_router_transition_lock as _runtime_model_router_transition_lock,
 )
 from serving.user_tags import tag_context

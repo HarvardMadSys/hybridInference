@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from serving.adapters import provider_registry
 from serving.exceptions import AdminConfirmationRequiredError
-from serving.routing_runtime import warn_of_custom_providers_under_reserved_names
+from serving.routing_runtime.provider_specs import warn_of_custom_providers_under_reserved_names
 from serving.schemas_admin import (
     CreateProviderDefinitionRequest,
     DeleteProviderDefinitionRequest,

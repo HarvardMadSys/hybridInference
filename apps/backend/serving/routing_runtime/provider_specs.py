@@ -18,9 +18,26 @@ from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+__all__ = [
+    "OPENROUTER_API_BASE_URL",
+    "PROVIDER_TARGETS",
+    "ConfigProviderSpec",
+    "ProviderTarget",
+    "base_url_with_provider_default",
+    "config_managed_provider_names",
+    "config_route_provider_labels",
+    "configured_provider_specs",
+    "credential_owner",
+    "is_config_managed_provider",
+    "registry_provider_names",
+    "reserved_for_built_in_adapters",
+    "route_provider_slug",
+    "warn_of_custom_providers_under_reserved_names",
+]
+
 OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
-ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
-PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
+_ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
+_PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
     "chutes": "https://llm.chutes.ai",
     "deepseek": "https://api.deepseek.com",
     "featherless": "https://api.featherless.ai",
@@ -177,7 +194,7 @@ def _expand_config_string(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     raw = value.strip()
-    match = ENV_TEMPLATE_RE.fullmatch(raw)
+    match = _ENV_TEMPLATE_RE.fullmatch(raw)
     if match is None:
         return raw
     var_name, fallback = match.groups()
@@ -205,7 +222,7 @@ def _provider_spec_from_route_kind(
 
 def base_url_with_provider_default(provider: str, base_url: str) -> str:
     """Return *base_url* or the built-in default URL for *provider*."""
-    return base_url or PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
+    return base_url or _PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
 
 
 def credential_owner(value: str) -> str:

@@ -6,7 +6,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from serving.config import nimbus_instances, nimbus_routes, revisions
 from serving.config.disabled_providers import DisabledProviderResolver
@@ -19,6 +19,22 @@ from serving.utils.logging import get_logger
 from .errors import RoutingConflictError, RoutingUnavailableError
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "MODEL_REQUIRED_ROLE_SETTING_PREFIX",
+    "MODEL_ROUTER_STRATEGIES",
+    "MODEL_ROUTER_STRATEGY_SETTING_PREFIX",
+    "PROVIDERS_SCOPE",
+    "RoutingModelSnapshot",
+    "StoredModelRoutes",
+    "candidate_restore_sort_key",
+    "model_id_from_required_role_setting_key",
+    "model_id_from_strategy_setting_key",
+    "model_required_role_setting_key",
+    "model_strategy_setting_key",
+    "normalize_runtime_model_pricing",
+    "read_stored_model_routes",
+]
 
 #: The counter that provider definitions, provider keys and env-key state share.
 PROVIDERS_SCOPE = "@providers"
@@ -172,7 +188,7 @@ class RoutingModelSnapshot:
     providers: DisabledProviderResolver
 
     @classmethod
-    async def read(cls, store: Any, op_store: Any, model_id: str) -> RoutingModelSnapshot:
+    async def read(cls, store: Any, op_store: Any, model_id: str) -> Self:
         """Read the revision and all mutable routing inputs without touching a live cache."""
         keys = [
             nimbus_instances.SETTING_KEY,

@@ -22,7 +22,7 @@ from serving.config.provider_labels import (
     humanize_provider,
 )
 from serving.http import read_at_most
-from serving.routing_runtime import (
+from serving.routing_runtime.provider_specs import (
     PROVIDER_TARGETS,
     ConfigProviderSpec,
     base_url_with_provider_default as _base_url_with_provider_default,

@@ -76,16 +76,18 @@ from serving.observability.alert_types import (
     ADMIN_ACTIVITY_ALERT_TYPES,
     ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
 )
-from serving.routing_runtime import (
-    MODEL_REQUIRED_ROLE_SETTING_PREFIX,
-    MODEL_ROUTER_STRATEGIES,
-    MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
-    RoutingRuntimeError,
+from serving.routing_runtime.errors import RoutingRuntimeError
+from serving.routing_runtime.provider_specs import (
     config_managed_provider_names as _config_managed_provider_names,
     config_route_provider_labels,
     configured_provider_specs as _configured_provider_specs,
-    normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
     warn_of_custom_providers_under_reserved_names,
+)
+from serving.routing_runtime.snapshot import (
+    MODEL_REQUIRED_ROLE_SETTING_PREFIX,
+    MODEL_ROUTER_STRATEGIES,
+    MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
+    normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
 )
 from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (

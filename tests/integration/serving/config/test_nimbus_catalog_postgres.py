@@ -10,7 +10,7 @@ from serving.config import nimbus_catalog, nimbus_instances
 from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
 from serving.nimbus_manager.contract import lease_path
-from serving.routing_runtime import RoutingRuntimeError
+from serving.routing_runtime.errors import RoutingRuntimeError
 from tests.fixtures import migrations as mig
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON, nimbus_backup_setting
 

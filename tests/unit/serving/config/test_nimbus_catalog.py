@@ -18,7 +18,7 @@ from serving.config.app_config_store import ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.nimbus_manager.contract import lease_path
-from serving.routing_runtime import RoutingRuntimeError
+from serving.routing_runtime.errors import RoutingRuntimeError
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import FakeAppConfigStore

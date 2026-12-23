@@ -52,7 +52,7 @@ from serving.http import AsyncHTTPClient
 from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
-from serving.routing_runtime import (
+from serving.routing_runtime.refresh import (
     EffectiveRouteRefreshState as _EffectiveRouteRefreshState,
     effective_refresh_state as _effective_refresh_state,
     reload_effective_route_resolvers as _runtime_reload_effective_route_resolvers,
@@ -1777,7 +1777,7 @@ async def initialize() -> AppServices:
     if operational_store is not None:
         try:
             from serving.adapters.provider_registry import apply_provider_definitions_at_boot
-            from serving.routing_runtime import (
+            from serving.routing_runtime.provider_specs import (
                 config_managed_provider_names,
                 config_route_provider_labels,
                 configured_provider_specs,

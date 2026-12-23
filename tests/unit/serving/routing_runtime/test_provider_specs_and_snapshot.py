@@ -11,17 +11,21 @@ import pytest
 
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config import app_config, nimbus_instances, nimbus_routes, revisions
-from serving.routing_runtime import (
+from serving.routing_runtime.errors import (
     RoutesNotResolvedError,
     RoutingConflictError,
-    RoutingModelSnapshot,
+    RoutingUnavailableError,
+)
+from serving.routing_runtime.provider_specs import (
     config_managed_provider_names,
     config_route_provider_labels,
     configured_provider_specs,
-    read_stored_model_routes,
     warn_of_custom_providers_under_reserved_names,
 )
-from serving.routing_runtime.errors import RoutingUnavailableError
+from serving.routing_runtime.snapshot import (
+    RoutingModelSnapshot,
+    read_stored_model_routes,
+)
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.nimbus import nimbus_backup_setting
