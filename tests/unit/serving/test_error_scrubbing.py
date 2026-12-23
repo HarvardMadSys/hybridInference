@@ -10,7 +10,6 @@ from yarl import URL
 from serving.exceptions import (
     AuthenticationError,
     HybridInferenceError,
-    QuotaExceededError,
     UserFacingError,
     is_model_queued_body,
     is_upstream_timeout_body,
@@ -343,9 +342,9 @@ def test_upstream_quota_on_429_falls_back_to_rate_limit():
 
 
 def test_user_quota_error_still_surfaces_own_message():
-    """Our own QuotaExceededError is user-facing and must still be shown."""
-    msg = scrub_error_for_user(QuotaExceededError(quota=5.0, spent=6.0), "req_q3", 402)
-    assert "Quota exceeded" in msg
+    """Our own error is user-facing and must still be shown, quota wording and all."""
+    msg = scrub_error_for_user(UserFacingError("Quota exceeded: $6.00 / $5.00"), "req_q3", 402)
+    assert "Quota exceeded: $6.00 / $5.00" in msg
     assert "(request_id: req_q3)" in msg
 
 
@@ -590,10 +589,10 @@ def test_a_stored_upstream_answer_shows_its_message(raw, shown):
 def test_a_stored_user_facing_error_shows_its_own_text():
     from serving.exceptions import user_safe_error_for_log
 
-    assert user_safe_error_for_log("QuotaExceededError: Daily cost quota exceeded", 429) == (
+    assert user_safe_error_for_log("ProjectNotFoundError: Daily cost quota exceeded", 429) == (
         "Daily cost quota exceeded"
     )
-    assert user_safe_error_for_log("QuotaExceededError: " + "q" * 600, 429) == "q" * 499 + "…"
+    assert user_safe_error_for_log("ProjectNotFoundError: " + "q" * 600, 429) == "q" * 499 + "…"
 
 
 @pytest.mark.parametrize(

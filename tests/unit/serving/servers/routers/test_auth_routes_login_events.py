@@ -143,11 +143,7 @@ async def test_login_records_a_refused_account(
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        require_verification,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", require_verification)
     resp = await _post_login(app, email="a@b.com")
     assert resp.status_code == 403
     kw = fake_op_store.record_login_event.await_args.kwargs
@@ -177,11 +173,7 @@ async def test_login_suspended_takes_precedence_over_unverified(app, fake_op_sto
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
     # Require verification: the pre-fix ordering would short-circuit into the
     # "email not verified" branch here before ever checking the status.
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        True,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", True)
     resp = await _post_login(app, email="a@b.com")
     assert resp.status_code == 403
     # The account-status branch must win over the email-verification branch, and
@@ -214,11 +206,7 @@ async def test_login_suspended_returns_admin_message(app, fake_op_store, monkeyp
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
 
     # With a message set, it is echoed back verbatim.
     fake_op_store.get_user_by_email.return_value = {
@@ -329,11 +317,7 @@ async def test_guessing_from_one_address_leaves_the_owner_able_to_sign_in(
         "serving.utils.password.verify_password",
         lambda plain, _hash: plain == "right",
     )
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
 
     guesses = [
         await _post_login(app, email="a@b.com", password="guess", client_ip="1.2.3.4")
@@ -368,11 +352,7 @@ async def test_login_records_success(app, fake_op_store, monkeypatch):
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     resp = await _post_login(app, email="a@b.com")
     assert resp.status_code == 200
     fake_op_store.record_login_event.assert_awaited_once()
@@ -406,11 +386,7 @@ async def test_a_password_replaced_before_the_session_is_stored_signs_nobody_in(
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     fake_op_store.create_session.return_value = False
 
     resp = await _post_login(app, email="a@b.com")
@@ -502,11 +478,7 @@ async def test_a_sign_in_refused_because_the_cookie_changed_is_recorded_as_refus
         "last_login_at": None,
     }
     monkeypatch.setattr("serving.utils.password.verify_password", lambda a, b: True)
-    monkeypatch.setattr(
-        "serving.config.settings.settings.signup_require_email_verification",
-        False,
-        raising=False,
-    )
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
 
     async def rotated_meanwhile(*args, **kwargs):
         raise HTTPException(status_code=401, detail=SESSION_CHANGED)

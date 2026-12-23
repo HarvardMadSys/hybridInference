@@ -12,7 +12,12 @@ from starlette.concurrency import run_in_threadpool
 from serving import organizations
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import research_consent
-from serving.auth.browser_sessions import complete_sign_in, hash_refresh_token, prepare_sign_in
+from serving.auth.browser_sessions import (
+    complete_sign_in,
+    email_verification_required,
+    hash_refresh_token,
+    prepare_sign_in,
+)
 from serving.auth.signup_policy import allowlist_is_empty, is_public_signup_enabled
 from serving.config.settings import get_signup_notify_emails, settings
 from serving.exceptions import AccountSuspendedError
@@ -382,15 +387,7 @@ async def phone_login(
         if user["status"] == "pending_approval":
             raise HTTPException(403, "Your registration is pending admin approval.")
         raise HTTPException(403, "Account is not active. Please contact support.")
-    require_verification = settings.signup_require_email_verification
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        require_verification = await get_runtime_settings_instance().get_bool(
-            "signup_require_email_verification"
-        )
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if (
         require_verification and user.get("email") and not user.get("email_verified")
     ) or phone_identity_unverified(user):

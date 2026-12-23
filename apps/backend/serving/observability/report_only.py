@@ -93,11 +93,6 @@ def reset_report_only_policy() -> None:
     apply_report_only_policy(enabled=False, categories=())
 
 
-def held_categories() -> frozenset[str]:
-    """The categories held for the report now."""
-    return _HELD
-
-
 def needs_context(key: str) -> bool:
     """Whether :func:`category_of` must see the alert's context to judge ``key``."""
     return bool(_HELD) and alert_type_of(key) in _CONTEXT_TYPES

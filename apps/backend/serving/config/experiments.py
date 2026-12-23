@@ -1048,11 +1048,6 @@ class ExperimentResolver:
         with self._lock:
             return dict(self._records)
 
-    def invalid_records(self) -> dict[str, str]:
-        """Every unreadable experiment, with why it could not be read."""
-        with self._lock:
-            return dict(self._invalid)
-
     def write_token(self) -> int:
         """Mark the start of an admin write, for :meth:`set_experiment`'s ``token``."""
         with self._lock:

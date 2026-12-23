@@ -70,7 +70,7 @@ describe('jsonOrThrow', () => {
           error: { type: 'unknown', message: 'Registration failed. Please try again.', code: 409 },
         },
       ],
-      // The gateway's handler for its UserAlreadyExistsError names it by its code.
+      // Named by its code, in the shape the gateway gives its own errors.
       [{ error_code: 'USER_ALREADY_EXISTS', message: 'Registration failed. Please try again.' }],
     ])('reads sign-up’s conflict as an address already registered: %j', async (body) => {
       const error = await conflict(body);
