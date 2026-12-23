@@ -10,6 +10,7 @@ registered, and every registered type must still have a call site.
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 import pytest
@@ -96,16 +97,20 @@ class _CallSites(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _alert_call_sites() -> list[tuple[str, str | None]]:
+@functools.cache
+def _alert_call_sites() -> tuple[tuple[str, str | None], ...]:
     sites: list[tuple[str, str | None]] = []
     for path in sorted(_BACKEND.rglob("*.py")):
         if path in _EXCLUDED:
             continue
-        module = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        source = path.read_text(encoding="utf-8")
+        if not any(sender in source for sender in _SENDERS):
+            continue
+        module = ast.parse(source, filename=str(path))
         visitor = _CallSites(path, module)
         visitor.visit(module)
         sites.extend(visitor.found)
-    return sites
+    return tuple(sites)
 
 
 def test_every_alert_call_site_sends_under_a_catalogued_type() -> None:

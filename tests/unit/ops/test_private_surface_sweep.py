@@ -21,9 +21,15 @@ _SAMPLES = {
 
 
 @pytest.mark.parametrize("label", sorted(_SAMPLES))
-def test_each_private_surface_shape_is_detected(label: str) -> None:
-    """Every retained detector has a negative test that proves it can fire."""
+def test_each_private_surface_shape_is_detected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, label: str
+) -> None:
+    """Every retained detector has a negative test through both PATTERNS and sweep()."""
     assert sweep_module.PATTERNS[label].search(_SAMPLES[label])
+    sample = tmp_path / "sample.txt"
+    sample.write_text(_SAMPLES[label], encoding="utf-8")
+    monkeypatch.setattr(sweep_module, "tracked_files", lambda _root: ["sample.txt"])
+    assert sweep_module.sweep(tmp_path) == [f"{label}:sample.txt:1"]
 
 
 @pytest.mark.parametrize(
@@ -33,13 +39,20 @@ def test_each_private_surface_shape_is_detected(label: str) -> None:
         "gp" + "u1",
         "cx" + "l",
         "internaldoc.example.org",
+        "staging-internal.example.org",
         "spar" + "k1",
         "freeinference-" + "direct",
     ],
 )
-def test_gpu_fleet_hostnames_are_detected(value: str) -> None:
+def test_gpu_fleet_hostnames_are_detected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
     """The fleet's GPU node names count as internal hostnames too."""
     assert sweep_module.PATTERNS["internal hostname"].search(value)
+    sample = tmp_path / "host.txt"
+    sample.write_text(value, encoding="utf-8")
+    monkeypatch.setattr(sweep_module, "tracked_files", lambda _root: ["host.txt"])
+    assert sweep_module.sweep(tmp_path) == ["internal hostname:host.txt:1"]
 
 
 @pytest.mark.parametrize("value", ["/home/agent", "/home/somebody"])

@@ -19,12 +19,11 @@ _BIND = "INSERT INTO application_accounts (application, handle_hash, user_id) VA
 
 @pytest.fixture
 async def scratch():
-    async with mig.scratch_database() as name:
+    async with mig.migrated_database() as name:
         yield name
 
 
 async def test_a_handle_is_bound_to_one_account_and_an_account_to_one_handle(scratch):
-    await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         await conn.execute(_USER, "u-1", "app-one")
         await conn.execute(_USER, "u-2", "app-two")
@@ -48,7 +47,6 @@ async def test_a_handle_is_bound_to_one_account_and_an_account_to_one_handle(scr
     ["a" * 63, "a" * 65, "A" * 64],
 )
 async def test_only_a_sha256_digest_is_stored(scratch, digest):
-    await mig.upgrade(scratch)
     async with mig.connected(scratch) as conn:
         await conn.execute(_USER, "u-1", "app-one")
         with pytest.raises(asyncpg.CheckViolationError):
