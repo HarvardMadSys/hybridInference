@@ -29,6 +29,7 @@ import type {
   UserDetail,
   UserSsoIdentity,
 } from '@/lib/api/admin';
+import { useLeaveGuard } from '../useLeaveGuard';
 import { UserAutomationPanel } from './UserAutomationPanel';
 import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
@@ -282,6 +283,7 @@ function AccountSettings({
   const invalidQuota = quotaError(detail, current);
   // An invalid quota is still an unsaved change: Save stays enabled and says why it cannot go.
   const changeCount = changes + (invalidQuota ? 1 : 0);
+  useLeaveGuard(changeCount);
 
   const change = (next: Partial<AccountDraft>) => {
     setSaveError(null);
@@ -579,6 +581,7 @@ function TextSetting({
   const value = draft && (hasDraftChange || draft.saved === saved) ? draft.value : (saved ?? '');
   const next = value.trim() ? value.trim() : null;
   const changed = draft !== null && next !== (saved ?? null);
+  useLeaveGuard(changed ? 1 : 0);
 
   const cancel = () => {
     if (busy) return;

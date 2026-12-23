@@ -118,6 +118,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function dialog() {
   return screen.getByRole('dialog');
 }
@@ -156,6 +163,7 @@ describe('BroadcastsTab', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
       expect(screen.queryByLabelText('Subject')).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Resume draft' })).toHaveFocus();
+      expect(guarded()).toBe(true);
 
       fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));
       expect(screen.getByLabelText('Subject')).toHaveValue('Heads up');
@@ -199,6 +207,33 @@ describe('BroadcastsTab', () => {
       );
       await waitFor(() => expect(within(history).queryByText('Recipients (1)')).toBeNull());
       expect(getBroadcastDetail).toHaveBeenCalledTimes(1);
+    });
+
+    it('says how many recipients are shown and loads the rest', async () => {
+      const recipients = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          user_id: `u${from + i}`,
+          email: `r${from + i}@example.com`,
+          status: 'sent',
+          error: null,
+          sent_at: null,
+        }));
+      vi.mocked(getBroadcastDetail).mockImplementation(async (_id, _limit, offset = 0) => ({
+        broadcast: BROADCAST,
+        total_recipients: 102,
+        recipients: offset === 0 ? recipients(0, 100) : recipients(100, 2),
+      }));
+      render(<BroadcastsTab />);
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Show recipients of Maintenance tonight' }),
+      );
+
+      expect(await screen.findByText(/Showing the first 100\./)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+      expect(await screen.findByText('r101@example.com')).toBeInTheDocument();
+      expect(screen.getByText('r0@example.com')).toBeInTheDocument();
+      expect(getBroadcastDetail).toHaveBeenLastCalledWith('b1', 500, 100);
+      expect(screen.queryByText(/Showing the first/)).toBeNull();
     });
 
     it('shows a failed recipients load in place and retries it', async () => {
@@ -602,6 +637,26 @@ describe('BroadcastsTab', () => {
       expect(vi.mocked(cancelBroadcast).mock.calls).toEqual([['b1']]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast cancelled');
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
+    });
+
+    it('stops a broadcast that is being sent', async () => {
+      const sending = { ...SCHEDULED, status: 'sending' } as typeof SCHEDULED;
+      vi.mocked(listBroadcasts).mockResolvedValue({ total: 1, broadcasts: [sending] });
+      vi.mocked(cancelBroadcast).mockResolvedValue(undefined);
+      render(<BroadcastsTab />);
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: 'Cancel sending broadcast November maintenance',
+        }),
+      );
+
+      expect(
+        screen.getByRole('dialog', { name: 'Stop sending the broadcast “November maintenance”?' }),
+      ).toHaveTextContent('Recipients it has not reached yet will not get it.');
+      expect(cancelBroadcast).not.toHaveBeenCalled();
+      clickInDialog('Cancel broadcast');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(vi.mocked(cancelBroadcast).mock.calls).toEqual([['b1']]);
     });
   });
 });

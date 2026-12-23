@@ -58,6 +58,13 @@ beforeEach(() => {
   vi.mocked(getNimbusModel).mockResolvedValue(emptyNimbus);
 });
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function render(ui: React.ReactElement) {
   const client = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
   return renderUi(ui, {
@@ -1353,10 +1360,14 @@ describe('ProviderRoutesTab', () => {
         );
 
       // Switching to routewise would hide the weights, and the draft with them.
+      expect(guarded()).toBe(false);
       fireEvent.change(weight, { target: { value: '3' } });
       expect(policy).toBeDisabled();
       expect(policy).toHaveAttribute('title', HELD);
+      // Leaving the page would drop the weight too.
+      expect(guarded()).toBe(true);
       discardWeights();
+      expect(guarded()).toBe(false);
       expect(policy).toBeEnabled();
 
       // A weight changed after the policy holds the policy's Save instead.

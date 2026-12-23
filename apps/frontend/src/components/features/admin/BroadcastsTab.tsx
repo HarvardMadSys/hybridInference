@@ -23,6 +23,7 @@ import {
   sendTestBroadcastEmail,
 } from '@/lib/api/admin';
 import { gatewayValidationFields } from '@/lib/api/detail';
+import { useLeaveGuard } from '@/app/dashboard/admin/useLeaveGuard';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { relTime } from '@/lib/utils/formatTime';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -304,7 +305,7 @@ export function BroadcastsTab() {
           <p>
             {later
               ? 'The recipient list is fixed when you confirm. Until it is sent, the broadcast can be cancelled from Send History.'
-              : 'The emails go out as soon as you confirm and cannot be recalled.'}
+              : 'The emails go out as soon as you confirm. Cancelling from Send History stops the rest; an email already sent cannot be recalled.'}
           </p>
         </>
       ),
@@ -333,17 +334,22 @@ export function BroadcastsTab() {
   }
 
   function confirmCancel(bc: BroadcastListItem) {
+    const sending = bc.status === 'sending';
     confirmation.request({
-      title: `Cancel the scheduled broadcast “${bc.subject}”?`,
+      title: sending
+        ? `Stop sending the broadcast “${bc.subject}”?`
+        : `Cancel the scheduled broadcast “${bc.subject}”?`,
       confirmLabel: 'Cancel broadcast',
       busyLabel: 'Cancelling…',
-      cancelLabel: 'Keep scheduled',
+      cancelLabel: sending ? 'Keep sending' : 'Keep scheduled',
       tone: 'danger',
       body: (
         <p>
-          {`It will not be sent to its ${plural(bc.recipient_count, 'recipient')}${
-            bc.scheduled_at ? ` at ${new Date(bc.scheduled_at).toLocaleString('en-US')}` : ''
-          }. This cannot be undone.`}
+          {sending
+            ? 'Recipients it has not reached yet will not get it. Emails already sent cannot be recalled, and this cannot be undone.'
+            : `It will not be sent to its ${plural(bc.recipient_count, 'recipient')}${
+                bc.scheduled_at ? ` at ${new Date(bc.scheduled_at).toLocaleString('en-US')}` : ''
+              }. This cannot be undone.`}
         </p>
       ),
       run: async () => {
@@ -374,6 +380,23 @@ export function BroadcastsTab() {
     }
   };
 
+  // The recipients come a page at a time, in a fixed order.
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadMoreRecipients = async (id: string, offset: number) => {
+    setLoadingMore(true);
+    try {
+      const next = await getBroadcastDetail(id, 500, offset);
+      if (openIdRef.current !== id) return;
+      setBroadcastDetail(
+        (shown) => shown && { ...next, recipients: [...shown.recipients, ...next.recipients] },
+      );
+    } catch (err) {
+      toast.error(getErrorMessage(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   const toggleDetail = async (id: string) => {
     if (openIdRef.current === id) {
       openIdRef.current = null;
@@ -392,6 +415,7 @@ export function BroadcastsTab() {
     bcSubject !== '' ||
     bcBodyMarkdown !== '' ||
     Object.values(bcTemplateVars).some((v) => v !== '');
+  useLeaveGuard(hasDraft ? 1 : 0);
 
   return (
     <>
@@ -902,10 +926,10 @@ export function BroadcastsTab() {
                           </td>
                           <td className="py-2 pr-3 align-top">
                             <div className="flex items-center justify-end gap-0.5">
-                              {bc.status === 'scheduled' && (
+                              {(bc.status === 'scheduled' || bc.status === 'sending') && (
                                 <button
                                   type="button"
-                                  aria-label={`Cancel scheduled broadcast ${bc.subject}`}
+                                  aria-label={`Cancel ${bc.status} broadcast ${bc.subject}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     confirmCancel(bc);
@@ -1019,6 +1043,25 @@ export function BroadcastsTab() {
                                         </tbody>
                                       </table>
                                     </div>
+                                    {broadcastDetail.recipients.length <
+                                      broadcastDetail.total_recipients && (
+                                      <p className="mt-2 text-[12px] text-gray-500">
+                                        Showing the first {broadcastDetail.recipients.length}.{' '}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void loadMoreRecipients(
+                                              bc.id,
+                                              broadcastDetail.recipients.length,
+                                            )
+                                          }
+                                          disabled={loadingMore}
+                                          className={NOTICE_ACTION}
+                                        >
+                                          {loadingMore ? 'Loading…' : 'Load more'}
+                                        </button>
+                                      </p>
+                                    )}
                                   </>
                                 ) : null}
                               </div>
