@@ -96,25 +96,28 @@ it('rejects a concurrency limit the gateway does not accept, and takes the highe
   const create = within(dialog).getByRole('button', { name: 'Create Project' });
   fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Evaluations' } });
 
-  fireEvent.change(concurrency, { target: { value: '100001' } });
+  fireEvent.change(concurrency, { target: { value: '2147483648' } });
   fireEvent.click(create);
   expect(state.create).not.toHaveBeenCalled();
-  expect(screen.getByText('Max concurrent requests can be at most 100,000.')).toBeInTheDocument();
+  expect(
+    screen.getByText('Max concurrent requests can be at most 2,147,483,647.'),
+  ).toBeInTheDocument();
 
-  fireEvent.change(concurrency, { target: { value: '100000' } });
+  fireEvent.change(concurrency, { target: { value: '2147483647' } });
   fireEvent.click(create);
   await waitFor(() =>
     expect(state.create).toHaveBeenCalledWith(
-      expect.objectContaining({ max_concurrent_requests: 100000 }),
+      expect.objectContaining({ max_concurrent_requests: 2_147_483_647 }),
     ),
   );
 });
 
 it('edits a project starting from its saved limits', async () => {
-  render(<ProjectDialogs dialog={{ mode: 'edit', project: CI }} onClose={vi.fn()} />);
+  const project = { ...CI, max_concurrent_requests: 100_001 };
+  render(<ProjectDialogs dialog={{ mode: 'edit', project }} onClose={vi.fn()} />);
   const dialog = screen.getByRole('dialog');
   expect(within(dialog).getByLabelText('Daily budget (USD)')).toHaveValue('5');
-  expect(within(dialog).getByLabelText('Max concurrent requests')).toHaveValue('2');
+  expect(within(dialog).getByLabelText('Max concurrent requests')).toHaveValue('100001');
   fireEvent.change(within(dialog).getByLabelText('Daily budget (USD)'), { target: { value: '' } });
   fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
   await waitFor(() =>
@@ -124,7 +127,7 @@ it('edits a project starting from its saved limits', async () => {
         name: 'CI',
         budget_daily_usd: null,
         budget_monthly_usd: null,
-        max_concurrent_requests: 2,
+        max_concurrent_requests: 100_001,
         allowed_models: ['model-one'],
       },
     }),
