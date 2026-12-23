@@ -657,8 +657,6 @@ async def admin_provider_token_usage(
             ORDER BY (
                   COALESCE(SUM(total_prompt_tokens), 0)
                 + COALESCE(SUM(total_completion_tokens), 0)
-                + COALESCE(SUM(total_cache_read_tokens), 0)
-                + COALESCE(SUM(total_reasoning_tokens), 0)
             ) DESC
             """,
             start,

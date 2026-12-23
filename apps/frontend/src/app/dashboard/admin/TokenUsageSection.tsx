@@ -39,8 +39,9 @@ function fmtUtcRange(fromIso: string, toIso: string): string {
   return `${fmt(from)}–${fmt(to)} UTC`;
 }
 
+// Cached tokens are part of the input and reasoning tokens part of the output.
 function rowTotal(r: ProviderTokenUsageRow): number {
-  return r.input_tokens + r.output_tokens + r.cached_tokens + r.reasoning_tokens;
+  return r.input_tokens + r.output_tokens;
 }
 
 function groupByProvider(
@@ -258,6 +259,7 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
   const {
     data,
     busy: perfMetricsLoading,
+    error,
     load: loadPerformanceMetrics,
   } = useRefreshedAdminView(getPerformanceMetrics);
   const perfMetrics = data?.windows ?? [];
@@ -285,13 +287,18 @@ export function PerformanceMetricsSection({ refreshKey }: { refreshKey?: number 
           )}
         </div>
       </div>
+      {error ? (
+        <div role="alert" className="mb-3 rounded-lg bg-red-50 px-4 py-2.5 text-sm text-red-600">
+          {error}
+        </div>
+      ) : null}
       {perfMetrics.length > 0 ? (
         <div className="grid gap-3 md:grid-cols-2">
           {perfMetrics.map((metric) => (
             <PerformanceMetricsCard key={metric.key} metric={metric} />
           ))}
         </div>
-      ) : !perfMetricsLoading ? (
+      ) : !perfMetricsLoading && !error ? (
         <div className="rounded-xl border border-dashed border-gray-200 py-8 text-center">
           <p className="text-[13px] text-gray-500">No performance metrics available.</p>
         </div>
