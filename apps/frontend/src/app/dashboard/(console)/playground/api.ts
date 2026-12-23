@@ -152,6 +152,17 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** Why a reply stopped early, by the name Chat Completions gives it. */
+const CHAT_FINISH_REASONS = new Map([
+  ['max_output_tokens', 'length'], // Responses
+  ['max_tokens', 'length'], // Anthropic Messages
+  ['refusal', 'content_filter'], // Anthropic Messages
+]);
+
+function chatFinishReason(reason: string): string {
+  return CHAT_FINISH_REASONS.get(reason) ?? reason;
+}
+
 /** Normalize one decoded SSE payload, whatever API format produced it. */
 export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEvent | null {
   const event = asRecord(parsed);
@@ -229,7 +240,9 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
       if (typeof usage.output_tokens === 'number' && usage.output_tokens) {
         result.tokens = usage.output_tokens;
       }
-      if (typeof response.status === 'string') result.finishReason = response.status;
+      const { reason } = asRecord(response.incomplete_details);
+      if (typeof reason === 'string' && reason) result.finishReason = chatFinishReason(reason);
+      else if (typeof response.status === 'string') result.finishReason = response.status;
     } else if (event.type === 'response.failed') {
       result.error = errorMessage(response.error) ?? 'The upstream reported an error.';
     } else if (event.type === 'error') {
@@ -264,7 +277,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
         result.tokens = usage.output_tokens;
       }
       if (typeof delta.stop_reason === 'string' && delta.stop_reason) {
-        result.finishReason = delta.stop_reason;
+        result.finishReason = chatFinishReason(delta.stop_reason);
       }
     } else if (event.type === 'error') {
       result.error = errorMessage(event.error) ?? 'The upstream reported an error.';
