@@ -73,19 +73,59 @@ async def connected(database: str) -> AsyncIterator[Any]:
         await conn.close()
 
 
+async def _drop_databases(*names: str) -> None:
+    admin = await postgres.connect_maintenance()
+    try:
+        for name in names:
+            await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+    finally:
+        await admin.close()
+
+
 @contextlib.asynccontextmanager
-async def scratch_database() -> AsyncIterator[str]:
-    """Create an empty database for one test; drop it afterwards."""
+async def scratch_database(*, template: str | None = None) -> AsyncIterator[str]:
+    """Create an empty database (or a copy of *template*) for one test; drop it afterwards."""
     name = f"migration_test_{uuid.uuid4().hex[:12]}"
-    await postgres.ensure_database(name)
+    await postgres.ensure_database(name, template=template)
     try:
         yield name
     finally:
-        admin = await postgres.connect_maintenance()
+        await _drop_databases(name)
+
+
+#: This process's migrated databases to copy, by revision.
+_templates: dict[str, str] = {}
+
+
+@contextlib.asynccontextmanager
+async def migrated_database(revision: str = "head") -> AsyncIterator[str]:
+    """A database of its own for one test, already at *revision*; dropped afterwards.
+
+    The first use in a process runs the migrations and later ones copy the
+    result, a tenth of the time. A test of the migrations themselves runs them
+    on a :func:`scratch_database` instead.
+    """
+    if revision not in _templates:
+        # Named and marked so that `make test-db-local-reset` and `-clean` find
+        # one that a killed run could not drop.
+        template = f"{postgres.target().name}_template_{uuid.uuid4().hex[:8]}"
+        await postgres.ensure_database(template)
         try:
-            await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
-        finally:
-            await admin.close()
+            await postgres.record_owner([template], str(postgres._REPO_ROOT))
+            await upgrade(template, revision)
+        except BaseException:
+            await _drop_databases(template)
+            raise
+        _templates[revision] = template
+    async with scratch_database(template=_templates[revision]) as name:
+        yield name
+
+
+def drop_templates() -> None:
+    """Drop what :func:`migrated_database` keeps, at the end of the test session."""
+    if _templates:
+        asyncio.run(_drop_databases(*_templates.values()))
+        _templates.clear()
 
 
 #: Revisions after the baseline that change the tables

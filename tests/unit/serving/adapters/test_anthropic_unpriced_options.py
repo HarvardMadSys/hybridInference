@@ -451,10 +451,8 @@ async def test_the_beta_header_is_read_whatever_its_case(upstream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("sent_by", "header"), sorted(claude_code_betas().items()))
-async def test_every_beta_header_claude_code_was_seen_sending_goes_through(
-    upstream, sent_by, header
-):
+@pytest.mark.parametrize("header", sorted(set(claude_code_betas().values())))
+async def test_every_beta_header_claude_code_was_seen_sending_goes_through(upstream, header):
     """Each ``anthropic-beta`` header Claude Code sent by default, for each model tried."""
     await call_native(False, native_body(), {"anthropic-beta": header})
 

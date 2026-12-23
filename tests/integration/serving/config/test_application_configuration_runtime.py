@@ -94,9 +94,8 @@ async def test_database_configuration_across_real_processes(tmp_path):
     processes = []
     logs = []
     ports = [free_port(), free_port()]
-    async with mig.scratch_database() as database:
+    async with mig.migrated_database() as database:
         try:
-            await mig.upgrade(database)
             env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
             env.update(
                 {

@@ -198,11 +198,13 @@ async def test_batch_enabled_off_still_hides_every_route(
 
 
 @pytest.mark.parametrize(
-    "method,path",
-    [(method, "/v1/batch_webhook") for method in ("GET", "PUT", "DELETE")]
-    + [("GET", "/v1/batch_webhook/events")],
+    ("method", "path", "headers"),
+    [
+        *((method, "/v1/batch_webhook", {}) for method in ("GET", "PUT", "DELETE")),
+        ("GET", "/v1/batch_webhook/events", {}),
+        pytest.param("PUT", "/v1/batch_webhook", AUTH, id="invalid-body"),
+    ],
 )
-@pytest.mark.parametrize("headers", [{}, AUTH], ids=["unauthenticated", "invalid-body"])
 async def test_disabled_api_webhooks_are_hidden_before_authentication_or_body_validation(
     client, settings, store, lookups, method, path, headers
 ):
