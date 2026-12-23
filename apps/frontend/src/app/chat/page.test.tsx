@@ -128,6 +128,60 @@ describe('the docs assistant', () => {
     expect(drawn.texts.at(-1)).toBe(`${long}bc`);
   });
 
+  it.each([
+    ['isComposing', { isComposing: true }],
+    ['key code 229, as Safari does', { keyCode: 229 }],
+  ])('does not send on the Enter that accepts an input candidate (%s)', async (_how, init) => {
+    render(<ChatPage />);
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: '怎么获取' } });
+
+    await act(async () => {
+      fireEvent.keyDown(box, { key: 'Enter', ...init });
+    });
+    expect(stream.options).toBeNull();
+    expect(box).toHaveValue('怎么获取');
+
+    await act(async () => {
+      fireEvent.keyDown(box, { key: 'Enter' });
+    });
+    expect(stream.options).not.toBeNull();
+  });
+
+  it('stops following the answer once the reader scrolls up, until the next question', async () => {
+    await ask('How do I get a key?');
+    act(() => stream.options?.onToken('Open the dashboard'));
+    nextFrame();
+
+    const scrollTo = vi.mocked(Element.prototype.scrollTo);
+    const pane = screen.getByTestId('reply').closest('.overflow-y-auto') as HTMLElement;
+    const place = (top: number) => {
+      Object.defineProperty(pane, 'scrollHeight', { value: 2000, configurable: true });
+      Object.defineProperty(pane, 'clientHeight', { value: 500, configurable: true });
+      Object.defineProperty(pane, 'scrollTop', { value: top, configurable: true });
+      fireEvent.scroll(pane);
+    };
+    place(1500);
+    scrollTo.mockClear();
+    act(() => stream.options?.onToken('.'));
+    nextFrame();
+    expect(scrollTo).toHaveBeenCalledWith({ top: 2000, behavior: 'smooth' });
+
+    place(300);
+    scrollTo.mockClear();
+    act(() => stream.options?.onToken(' Then choose API keys.'));
+    nextFrame();
+    expect(screen.getByTestId('reply')).toHaveTextContent('Then choose API keys.');
+    await act(async () => stream.finish());
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'And then?' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    });
+    expect(scrollTo).toHaveBeenCalled();
+  });
+
   // A longer question was sent, refused by the server and reported as a
   // generic failure.
   it('takes no longer a question than the server accepts', () => {
