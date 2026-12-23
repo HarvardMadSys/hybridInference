@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -43,32 +44,41 @@ vi.mock('@/config/site-config.server', () => ({
   }),
 }));
 
+// Client views imported alongside `generateMetadata` on `/` and `/terms`;
+// metadata tests never render them.
+vi.mock('@/app/HomeContent', () => ({ HomeContent: () => null }));
+vi.mock('@/site-ui/SiteUiBoundary', () => ({ TermsPageContent: () => null }));
+
 type GenerateMetadata = () => Promise<Metadata>;
 
+const PAGE_LOADERS = {
+  '/': () => import('@/app/page'),
+  '/login': () => import('@/app/login/layout'),
+  '/signup': () => import('@/app/signup/layout'),
+  '/forgot-password': () => import('@/app/forgot-password/layout'),
+  '/reset-password': () => import('@/app/reset-password/layout'),
+  '/verify-email': () => import('@/app/verify-email/layout'),
+  '/terms': () => import('@/app/terms/page'),
+  '/team': () => import('@/app/team/page'),
+} satisfies Record<string, () => Promise<{ generateMetadata: GenerateMetadata }>>;
+
+type PublicRoute = keyof typeof PAGE_LOADERS;
+const ALL_ROUTES = Object.keys(PAGE_LOADERS) as PublicRoute[];
+
 /**
- * Compile in a server entry exporting this wording, and read every page's
- * metadata. One import at a time, after the reset: see `module.test.tsx`.
- *
- * Each call resets the module registry and imports eight pages afresh, which
- * on a loaded CI runner takes longer than the default 5s; the suite below that
- * calls it gets the same 60s allowance as this file's type-check tests.
+ * Compile in a server entry exporting this wording, and read the requested
+ * pages' metadata. One import at a time, after the reset: see `module.test.tsx`.
  */
-async function metadataWith(metaMessages: unknown, locale = 'fr') {
+async function metadataWith(
+  metaMessages: unknown,
+  locale = 'fr',
+  routes: readonly PublicRoute[] = ALL_ROUTES,
+) {
   vi.resetModules();
   vi.doMock('@site-ui/server', () => ({ locale, metaMessages }));
-  const pages: Record<string, () => Promise<{ generateMetadata: GenerateMetadata }>> = {
-    '/': () => import('@/app/page'),
-    '/login': () => import('@/app/login/layout'),
-    '/signup': () => import('@/app/signup/layout'),
-    '/forgot-password': () => import('@/app/forgot-password/layout'),
-    '/reset-password': () => import('@/app/reset-password/layout'),
-    '/verify-email': () => import('@/app/verify-email/layout'),
-    '/terms': () => import('@/app/terms/page'),
-    '/team': () => import('@/app/team/page'),
-  };
   const metadata: Record<string, Metadata> = {};
-  for (const [path, load] of Object.entries(pages)) {
-    metadata[path] = await (await load()).generateMetadata();
+  for (const path of routes) {
+    metadata[path] = await (await PAGE_LOADERS[path]()).generateMetadata();
   }
   return metadata;
 }
@@ -115,12 +125,16 @@ describe('public page titles', { timeout: 60_000 }, () => {
   });
 
   it('leave a console route in English, whatever the module’s dictionary holds', async () => {
-    const metadata = await metadataWith({
-      'meta.team.title': 'Équipe',
-      'meta.team.description': 'Les personnes derrière {app_name}.',
-      'team.eyebrow': 'Notre équipe',
-      'chat.title': 'Discussion',
-    });
+    const metadata = await metadataWith(
+      {
+        'meta.team.title': 'Équipe',
+        'meta.team.description': 'Les personnes derrière {app_name}.',
+        'team.eyebrow': 'Notre équipe',
+        'chat.title': 'Discussion',
+      },
+      'fr',
+      ['/team'],
+    );
 
     expect(metadata['/team']).toEqual({
       title: 'Team | Runtime Console',
@@ -129,12 +143,16 @@ describe('public page titles', { timeout: 60_000 }, () => {
   });
 
   it('drop undeclared keys and values that are not text', async () => {
-    const metadata = await metadataWith({
-      'meta.login.title': 42,
-      'meta.signup.title': ['Inscription'],
-      'meta.dashboard.title': 'Tableau de bord',
-      toString: 'not a key',
-    });
+    const metadata = await metadataWith(
+      {
+        'meta.login.title': 42,
+        'meta.signup.title': ['Inscription'],
+        'meta.dashboard.title': 'Tableau de bord',
+        toString: 'not a key',
+      },
+      'fr',
+      ['/login', '/signup'],
+    );
 
     expect(metadata['/login']).toEqual({ title: 'Log In | Runtime Console' });
     expect(metadata['/signup']).toEqual({ title: 'Sign Up | Runtime Console' });
@@ -168,10 +186,14 @@ describe('public page titles', { timeout: 60_000 }, () => {
   // language, whatever the module's own is.
   it.each(['', 'fr'])('the console words are the reader’s, not a module’s %j', async (l) => {
     reader.locale = 'zh-CN';
-    expect((await metadataWith({}, l))['/login']).toEqual({ title: '登录 | Runtime Console' });
+    expect((await metadataWith({}, l, ['/login']))['/login']).toEqual({
+      title: '登录 | Runtime Console',
+    });
 
     reader.locale = 'en';
-    expect((await metadataWith({}, l))['/login']).toEqual({ title: 'Log In | Runtime Console' });
+    expect((await metadataWith({}, l, ['/login']))['/login']).toEqual({
+      title: 'Log In | Runtime Console',
+    });
   });
 
   it('are declared for exactly the pages that read them', () => {
@@ -230,18 +252,39 @@ describe('the server bridge', () => {
     return { root, bridge: join(app, 'src', 'site-ui', 'active', 'server.ts') };
   }
 
-  function typeErrors(bridge: string): string[] {
-    const config = ts.getParsedCommandLineOfConfigFile(
-      join(frontend, 'tsconfig.json'),
-      {},
-      { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
-    );
-    if (!config) throw new Error('tsconfig.json could not be read');
-    const program = ts.createProgram([bridge], {
-      ...config.options,
+  const baseConfig = ts.getParsedCommandLineOfConfigFile(
+    join(frontend, 'tsconfig.json'),
+    {},
+    { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
+  );
+  if (!baseConfig) throw new Error('tsconfig.json could not be read');
+  const sourceFileCache = new Map<string, ts.SourceFile | undefined>();
+  let oldProgram: ts.Program | undefined;
+
+  function typeErrors(bridge: string, scratchRoot: string): string[] {
+    const realScratchRoot = realpathSync(scratchRoot);
+    const options: ts.CompilerOptions = {
+      ...baseConfig!.options,
       noEmit: true,
       incremental: false,
-    });
+    };
+    const host = ts.createCompilerHost(options);
+    const originalGetSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      if (fileName.startsWith(scratchRoot) || fileName.startsWith(realScratchRoot)) {
+        return originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      }
+      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
+      if (!sourceFileCache.has(key)) {
+        sourceFileCache.set(
+          key,
+          originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+        );
+      }
+      return sourceFileCache.get(key);
+    };
+    const program = ts.createProgram([bridge], options, host, oldProgram);
+    oldProgram = program;
     return ts
       .getPreEmitDiagnostics(program)
       .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
@@ -269,7 +312,7 @@ describe('the server bridge', () => {
   it('fails the type check on wording that is not text', () => {
     const { root, bridge } = bridgeFor("export const metaMessages = { 'meta.terms.title': 42 };\n");
     try {
-      const errors = typeErrors(bridge);
+      const errors = typeErrors(bridge, root);
 
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatch(/is not assignable to type 'SiteUiServerModule/);
@@ -292,7 +335,7 @@ describe('the server bridge', () => {
     (_case, source) => {
       const { root, bridge } = bridgeFor(source);
       try {
-        expect(typeErrors(bridge)).toEqual([]);
+        expect(typeErrors(bridge, root)).toEqual([]);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

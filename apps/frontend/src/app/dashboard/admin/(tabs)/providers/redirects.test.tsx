@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 
 // Next's permanentRedirect never returns: it throws, and the router follows

@@ -25,7 +25,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { PACKAGED_ASSETS } from './prepare-module.mjs';
+import { PACKAGED_ASSETS, SiteUiBuildError, main as runMain } from './prepare-module.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const frontend = path.resolve(here, '..', '..');
@@ -43,21 +43,33 @@ const { verifyModuleImports } = createRequire(import.meta.url)(
   path.join(frontend, 'src', 'site-ui', 'verify-imports.js'),
 ) as { verifyModuleImports: (dir: string) => string[] };
 
-/** Run the tool, returning its status and output rather than throwing. */
+const { resolveSiteUi } = createRequire(import.meta.url)(
+  path.join(frontend, 'src', 'site-ui', 'resolve.js'),
+) as { resolveSiteUi: (dir: string, env?: Record<string, string>) => { id: string } };
+
+/** Run the tool in-process, returning its status and captured output rather than throwing. */
 function run(...args: string[]): { status: number; output: string } {
+  const lines: string[] = [];
+  const origLog = console.log;
+  const origError = console.error;
+  const prevApi = process.env.SITE_UI_API;
+  process.env.SITE_UI_API = '';
+  console.log = (...parts: unknown[]) => lines.push(parts.map(String).join(' '));
+  console.error = (...parts: unknown[]) => lines.push(parts.map(String).join(' '));
   try {
-    const output = execFileSync('node', [script, ...args], {
-      encoding: 'utf8',
-      stdio: 'pipe',
-      env: { ...process.env, SITE_UI_API: '' },
-    });
-    return { status: 0, output };
+    const status = runMain(args);
+    return { status, output: lines.join('\n') };
   } catch (error) {
-    const failure = error as { status?: number; stdout?: string; stderr?: string };
-    return {
-      status: failure.status ?? 1,
-      output: `${failure.stdout ?? ''}${failure.stderr ?? ''}`,
-    };
+    if (error instanceof SiteUiBuildError) {
+      lines.push(`site-ui: ${error.message}`);
+      return { status: 1, output: lines.join('\n') };
+    }
+    throw error;
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    if (prevApi === undefined) delete process.env.SITE_UI_API;
+    else process.env.SITE_UI_API = prevApi;
   }
 }
 
@@ -298,18 +310,12 @@ describe('the container build\u2019s module handling', () => {
       '1',
     );
     expect(result.status).toBe(0);
-    const resolver = path.join(frontend, 'src/site-ui/resolve.js');
-    const command = `const r = require(${JSON.stringify(resolver)}); process.stdout.write(r.resolveSiteUi(process.cwd()).id)`;
     const invoke = (selected: boolean) =>
-      execFileSync('node', ['-e', command], {
-        cwd: scratch,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          SITE_UI_DIR: selected ? into : '',
-          SITE_UI_API: selected ? '1' : '',
-        },
-      });
+      resolveSiteUi(scratch, {
+        ...process.env,
+        SITE_UI_DIR: selected ? into : '',
+        SITE_UI_API: selected ? '1' : '',
+      }).id;
     expect(invoke(true)).toBe('example');
     expect(invoke(false)).toBe('neutral');
   });

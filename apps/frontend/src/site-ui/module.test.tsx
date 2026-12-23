@@ -1,7 +1,13 @@
-// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { forwardRef, memo } from 'react';
@@ -364,20 +370,50 @@ describe('a module\u2019s legal text', () => {
 describe('the client module type check', () => {
   const frontend = join(__dirname, '..', '..');
   const hostModule = join(__dirname, 'module.tsx');
+  const baseConfig = ts.getParsedCommandLineOfConfigFile(
+    join(frontend, 'tsconfig.json'),
+    {},
+    { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
+  );
+  if (!baseConfig) throw new Error('tsconfig.json could not be read');
 
-  function typeCheckAgainst(client: string): string[] {
-    const config = ts.getParsedCommandLineOfConfigFile(
-      join(frontend, 'tsconfig.json'),
-      {},
-      { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => undefined },
-    );
-    if (!config) throw new Error('tsconfig.json could not be read');
-    const program = ts.createProgram([hostModule], {
-      ...config.options,
+  // Cache parsed SourceFiles for immutable library and host files across
+  // candidate checks so TypeScript does not re-parse lib.dom and @types/react
+  // on every test case. Avoid matching `tmpdir()` directly because worktrees
+  // themselves can live under `/tmp`; only bypass the cache for the dynamic
+  // client file and per-test scratch directories.
+  const sourceFileCache = new Map<string, ts.SourceFile | undefined>();
+  let oldProgram: ts.Program | undefined;
+
+  function typeCheckAgainst(client: string, scratchDir?: string): string[] {
+    const realScratchDir = scratchDir ? realpathSync(scratchDir) : null;
+    const options: ts.CompilerOptions = {
+      ...baseConfig!.options,
       noEmit: true,
       incremental: false,
-      paths: { ...config.options.paths, '@site-ui/client': [client] },
-    });
+      paths: { ...baseConfig!.options.paths, '@site-ui/client': [client] },
+    };
+    const host = ts.createCompilerHost(options);
+    const originalGetSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      if (
+        fileName === client ||
+        (scratchDir && fileName.startsWith(scratchDir)) ||
+        (realScratchDir && fileName.startsWith(realScratchDir))
+      ) {
+        return originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      }
+      const key = `${fileName}\0${typeof languageVersion === 'object' ? languageVersion.languageVersion : languageVersion}`;
+      if (!sourceFileCache.has(key)) {
+        sourceFileCache.set(
+          key,
+          originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile),
+        );
+      }
+      return sourceFileCache.get(key);
+    };
+    const program = ts.createProgram([hostModule], options, host, oldProgram);
+    oldProgram = program;
     return ts
       .getPreEmitDiagnostics(program)
       .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
@@ -392,7 +428,7 @@ describe('the client module type check', () => {
           'export const Landing = 42;\n',
       );
 
-      const errors = typeCheckAgainst(join(dir, 'client.tsx'));
+      const errors = typeCheckAgainst(join(dir, 'client.tsx'), dir);
 
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatch(/is not assignable to type 'SiteUiClientModule'/);
@@ -411,7 +447,7 @@ describe('the client module type check', () => {
           'export const TermsFrame = (_props: { children?: unknown }) => null;\n',
       );
 
-      const errors = typeCheckAgainst(join(dir, 'client.tsx'));
+      const errors = typeCheckAgainst(join(dir, 'client.tsx'), dir);
 
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatch(/is not assignable to type 'SiteUiClientModule'/);
@@ -434,7 +470,7 @@ describe('the client module type check', () => {
           'export const consentItems = [] as const;\n',
       );
 
-      const errors = typeCheckAgainst(join(dir, 'client.tsx'));
+      const errors = typeCheckAgainst(join(dir, 'client.tsx'), dir);
 
       expect(errors).toHaveLength(1);
       expect(errors[0]).toMatch(/Types of property 'consentItems' are incompatible/);

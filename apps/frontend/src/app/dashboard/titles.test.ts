@@ -27,6 +27,49 @@ vi.mock('@/config/site-config.server', () => ({
   }),
 }));
 
+// These client views are imported beside `generateMetadata` in each page/layout
+// file, pulling in React, Recharts, D3, PrismJS, and TanStack Query even though
+// `generateMetadata` never touches them.
+vi.mock('@/components/features/auth/ProtectedRoute', () => ({ ProtectedRoute: () => null }));
+vi.mock('@/components/features/batches/BatchesView', () => ({ BatchesView: () => null }));
+vi.mock('@/components/features/dashboard/DashboardView', () => ({ DashboardView: () => null }));
+vi.mock('@/components/features/admin/geo/GeoGlobe', () => ({ GeoGlobe: () => null }));
+vi.mock('@/app/dashboard/admin/AnalyticsTab', () => ({ AnalyticsTab: () => null }));
+vi.mock('@/components/features/admin/AnnouncementsTab', () => ({ AnnouncementsTab: () => null }));
+vi.mock('@/components/features/admin/LabMachinesTab', () => ({ LabMachinesTab: () => null }));
+vi.mock('@/components/features/admin/BatchModelsTab', () => ({ BatchModelsTab: () => null }));
+vi.mock('@/app/dashboard/admin/BatchesSectionNav', () => ({ BatchesSectionNav: () => null }));
+vi.mock('@/components/features/admin/batchHealthContext', () => ({
+  BatchHealthProvider: () => null,
+  BatchProblemsBanner: () => null,
+}));
+vi.mock('@/app/dashboard/admin/ExperimentsTab', () => ({ ExperimentsTab: () => null }));
+vi.mock('@/app/dashboard/admin/ExperimentResultsTab', () => ({ ExperimentResultsTab: () => null }));
+vi.mock('@/components/features/admin/LogTab', () => ({ LogTab: () => null }));
+vi.mock('@/components/features/admin/organizations/OrganizationsFeatureGate', () => ({
+  OrganizationsFeatureGate: () => null,
+}));
+vi.mock('@/app/dashboard/admin/organizations/OrganizationsAdmin', () => ({
+  OrganizationsAdmin: () => null,
+}));
+vi.mock('@/components/features/admin/RequestsTab', () => ({ RequestsTab: () => null }));
+vi.mock('@/app/dashboard/admin/ModelsTab', () => ({ ModelsTab: () => null }));
+vi.mock('@/components/features/admin/providerSelection', () => ({
+  ProviderSelectionProvider: () => null,
+}));
+vi.mock('@/app/dashboard/admin/RoutingSectionNav', () => ({ RoutingSectionNav: () => null }));
+vi.mock('@/components/features/admin/PerformanceTab', () => ({ PerformanceTab: () => null }));
+vi.mock('@/components/features/admin/ProvidersTab', () => ({ ProvidersTab: () => null }));
+vi.mock('@/app/dashboard/admin/SettingsTab', () => ({ SettingsTab: () => null }));
+vi.mock('@/app/dashboard/admin/settingsLayout', () => ({ settingsTabKey: () => 'overview' }));
+vi.mock('@/app/dashboard/admin/users', () => ({ default: () => null }));
+vi.mock('@/components/features/admin/UserPortraitsTab', () => ({ UserPortraitsTab: () => null }));
+vi.mock('@/components/features/organization/AuditLogView', () => ({ AuditLogView: () => null }));
+vi.mock('@/components/features/organization/MembersView', () => ({ MembersView: () => null }));
+vi.mock('@/components/features/organization/OverviewView', () => ({ OverviewView: () => null }));
+vi.mock('@/components/features/organization/SettingsView', () => ({ SettingsView: () => null }));
+vi.mock('@/components/features/organization/UsageView', () => ({ UsageView: () => null }));
+
 const APP = join(__dirname, '..');
 
 /** The page files under a directory of `app/`, but for those that only redirect. */
