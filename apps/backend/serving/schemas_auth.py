@@ -606,8 +606,8 @@ class APIKeyCreateRequest(BaseModel):
 API_KEY_BUDGET_MAX_USD = Decimal("1000000")
 #: Most models a key's allowlist may name.
 API_KEY_ALLOWED_MODELS_MAX = 200
-#: The highest concurrency cap an account, project or tag may have.
-MAX_CONCURRENT_REQUESTS_MAX = 100_000
+#: Project and account concurrency caps are stored as PostgreSQL integers.
+MAX_CONCURRENT_REQUESTS_MAX = 2_147_483_647
 
 
 class APIKeyUpdateRequest(MoneyInput):
