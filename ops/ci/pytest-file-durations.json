@@ -1,6 +1,5 @@
 {
   "durations": {
-    "tests/integration/migrations/test_role_migration.py": 0.141583,
     "tests/integration/serving/adapters/test_openai_compat_multi_key.py": 1.067914,
     "tests/integration/serving/adapters/test_openrouter_integration.py": 0.001662,
     "tests/integration/serving/admin/test_geo_demand_rollup_postgres.py": 0.001105,
@@ -9,7 +8,6 @@
     "tests/integration/serving/servers/routers/admin/test_admin_provider_stats.py": 4.235634,
     "tests/integration/serving/servers/routers/admin/test_admin_signup_domains.py": 17.94016,
     "tests/integration/serving/servers/routers/admin/test_admin_token_usage.py": 3.325661,
-    "tests/integration/serving/servers/routers/test_account_id_backfill.py": 0.334033,
     "tests/integration/serving/servers/routers/test_auth_routes_postgres.py": 1.592344,
     "tests/integration/serving/servers/routers/test_completions_log_payload_contract.py": 0.098762,
     "tests/integration/serving/servers/routers/test_email_verification_required.py": 0.896851,
