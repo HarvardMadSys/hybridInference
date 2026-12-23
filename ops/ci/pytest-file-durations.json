@@ -25,7 +25,6 @@
     "tests/unit/ops/test_partition_pytest_files.py": 0.260103,
     "tests/unit/ops/test_pytest_file_durations.py": 2.040669,
     "tests/unit/ops/test_summarize_actions_run.py": 0.096594,
-    "tests/unit/repo/test_auth_test_helpers.py": 0.081446,
     "tests/unit/routing/routewise/test_pending_prefix_cache_store.py": 0.048153,
     "tests/unit/routing/routewise/test_routewise_candidates.py": 0.055231,
     "tests/unit/routing/routewise/test_routewise_concurrency.py": 0.031635,

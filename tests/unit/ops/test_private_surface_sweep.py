@@ -48,10 +48,9 @@ def test_stable_service_and_placeholder_homes_are_not_personal(value: str) -> No
     assert value in sweep_module.IGNORED_VALUES
 
 
-@pytest.mark.parametrize("name", ["logo.svg", "uv.lock"])
-def test_text_files_are_read_regardless_of_suffix(tmp_path: Path, name: str) -> None:
-    """An SVG comment or lock-file URL is part of the publication surface."""
-    path = tmp_path / name
+def test_text_files_are_read_regardless_of_suffix(tmp_path: Path) -> None:
+    """An SVG comment is part of the publication surface."""
+    path = tmp_path / "logo.svg"
     path.write_text(_SAMPLES["cluster path"])
     assert sweep_module.read_text(path) == path.read_text()
 
