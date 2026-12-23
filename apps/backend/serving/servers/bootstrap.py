@@ -1519,11 +1519,11 @@ async def initialize() -> AppServices:
     # Routing manager (optional)
     routing_manager = _apply_routing_manager(router)
 
-    # Per-model router registry — config-driven from models.yaml.
+    # Per-model router registry — config-driven from the model catalog.
     # Each model's `router:` field selects a strategy from the registry in
     # routing.strategies; `router_params:` is validated by the strategy's
     # Pydantic model.  Models that omit `router:` fall back to
-    # routing.yaml's `default_router`.
+    # the routing policy's `default_router`.
     settings = get_settings()
     models_config: dict[str, dict[str, Any]] = {}
     # alias -> canonical model_id.  Without this, ModelRouterRegistry cannot
@@ -1546,9 +1546,8 @@ async def initialize() -> AppServices:
             models_config[alias] = entry
             alias_to_model[alias] = info.model_id
 
-    # Load routing.yaml to read `default_router`.  RoutingManager loads the
-    # same file internally for weight assignment but does not expose its
-    # parsed RoutingConfig; we re-load here cheaply (small YAML).
+    # Read on its own, not from RoutingManager: weights that fail to apply
+    # there must not change the default router.
     default_router_name = "fixed"
     try:
         from routing.config import routing_config_from_data
@@ -1752,7 +1751,7 @@ async def initialize() -> AppServices:
     # webhook/relay env vars and not on ALERTS_ENABLED. Their policy therefore
     # has to be applied outside the alert-engine block below, or every knob in
     # ``state_changes`` would be ignored by exactly the deployments still being
-    # paged. Best-effort: a deployment with no alerts.yaml keeps the defaults
+    # paged. Best-effort: a deployment with no alert rules keeps the defaults
     # (page once per outage, 300s apart).
     from serving.observability.alert_config import (
         AlertConfig as _AlertConfig,
@@ -1909,7 +1908,7 @@ async def initialize() -> AppServices:
                 operational_store,
             )
             # After the routes above, so every route an override names is in
-            # place: models.yaml routes, restored runtime routes and their
+            # place: catalog routes, restored runtime routes and their
             # target overrides. Before the removals, so a deleted config route
             # still counts as served; restoring it re-applies its override.
             await sync_route_capability_overrides(
@@ -1925,7 +1924,7 @@ async def initialize() -> AppServices:
             logger.warning(f"Failed to apply DB-backed provider route configs at boot: {exc}")
 
         # Restoring the routes above can make a provider known for the first time —
-        # a built-in provider with no YAML route and no provider-definition row is
+        # a built-in provider with no catalog route and no provider-definition row is
         # reached only through its persisted route. Key tier reservations were
         # loaded before that, so load them again now or every key on such a route
         # would serve every tier until the next restart (and then again). The call
@@ -2158,7 +2157,7 @@ async def initialize() -> AppServices:
     # Per-user concurrency limiter — reads live caps from RuntimeSettings so
     # operators can tune them at runtime. Falls back to registry defaults
     # when runtime_settings is unavailable (e.g., DB not configured).
-    from serving.servers.concurrency import static_limits_provider
+    from serving.servers.concurrency import _FALLBACK_LIMITS, static_limits_provider
 
     if runtime_settings is not None:
         rt = runtime_settings  # capture for closure
@@ -2180,9 +2179,7 @@ async def initialize() -> AppServices:
         user_concurrency_limiter = UserConcurrencyLimiter(_read_concurrency_limits)
         logger.info("User concurrency limiter initialized (runtime-tunable)")
     else:
-        user_concurrency_limiter = UserConcurrencyLimiter(
-            static_limits_provider({"free": 3, "pro": 3, "internal": 10, "admin": 0})
-        )
+        user_concurrency_limiter = UserConcurrencyLimiter(static_limits_provider(_FALLBACK_LIMITS))
         logger.warning(
             "User concurrency limiter initialized with static defaults "
             "(runtime_settings unavailable)"

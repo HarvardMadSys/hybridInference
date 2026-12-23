@@ -121,18 +121,6 @@ def _endpoint_is_degraded(endpoint_status: dict[str, Any]) -> bool:
     run, so the endpoint keeps reporting degraded until it actually serves one:
     no other failure is evidence the credential works, least of all the pool
     exhaustion the rejections themselves cause.
-
-    Known coverage limit — this verdict is only as wide as the traffic that
-    reaches ``EndpointHealthRegistry``, which today means the router-driven
-    surfaces (``/v1/...``). The Anthropic-native surface
-    (``/anthropic/v1/messages``) picks ``route.adapters[0]`` and calls the adapter
-    directly, so it records neither success nor failure and never consults
-    ``allow_request``: a model whose traffic is entirely Anthropic-native can be
-    fully broken while every endpoint here still reads healthy, and once /v1
-    traffic does open the circuit that surface keeps hitting the dead endpoint.
-    Pre-existing (this function only reports what the registry knows); wiring it
-    up is a routing change, not a reporting one, and recording only its failures
-    would skew availability rather than fix it.
     """
     availability = endpoint_status.get("availability")
     if endpoint_status.get("circuit_state") == "open":
@@ -638,7 +626,7 @@ async def get_routing(
 
     Anyone sees each published route's provider and weight. Only an
     administrator (:func:`_admin_caller`) also sees its upstream ``base_url``
-    and the routing file's probe results, which are keyed by endpoint URL;
+    and the routing manager's probe results, which are keyed by endpoint URL;
     ``GET /admin/routing`` adds the unpublished routes.
     """
     show_addresses = admin is True
