@@ -110,6 +110,33 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
     assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
+@pytest.mark.parametrize("later", [0, None])
+def test_a_cut_off_stream_keeps_the_prompt_counts_its_message_delta_reported(later):
+    """A server that learns the prompt's size late reports it in ``message_delta``.
+
+    The counts are cumulative: a later 0 or null replaces none of them.
+    """
+    prompt = {"input_tokens": 1200, "cache_read_input_tokens": 9000}
+    acc = _feed(
+        [
+            ("message_start", {"message": {"usage": {"input_tokens": 0, "output_tokens": 0}}}),
+            ("message_delta", {"delta": {}, "usage": {**prompt, "output_tokens": 7}}),
+            (
+                "message_delta",
+                {"delta": {}, "usage": dict.fromkeys([*prompt, "output_tokens"], later)},
+            ),
+        ]
+    )
+
+    assert acc["usage"] == {**prompt, "output_tokens": 7}
+    usage, _estimated = amod._resolve_stream_usage(
+        {"input_tokens": 0, "output_tokens": 0},
+        acc,
+        {"messages": [{"role": "user", "content": "word " * 9000}]},
+    )
+    assert {key: usage[key] for key in prompt} == prompt
+
+
 @pytest.mark.parametrize(
     "events",
     [

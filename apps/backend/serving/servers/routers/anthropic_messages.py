@@ -1947,11 +1947,18 @@ def _apply_sse_payload(acc: dict | None, event_type: str, payload: Any) -> dict 
                     acc["stop_sequence"] = delta["stop_sequence"]
             extra_usage = payload.get("usage") or {}
             if isinstance(extra_usage, dict):
-                if "output_tokens" in extra_usage:
-                    acc["usage"]["output_tokens"] = extra_usage["output_tokens"]
-                for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-                    if k in extra_usage:
-                        acc["usage"][k] = extra_usage[k]
+                # The prompt's counts too, from a server that did not know them
+                # at message_start. Counts are cumulative, so a later 0 or null
+                # never replaces an earlier count.
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ):
+                    count = optional_token_count(extra_usage.get(k))
+                    if count or (count == 0 and k not in acc["usage"]):
+                        acc["usage"][k] = count
     except Exception:
         # Logging must never disrupt the forwarded stream; drop this event.
         pass
