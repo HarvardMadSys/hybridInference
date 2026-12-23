@@ -3,6 +3,7 @@
 Run with: make test-db
 """
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -12,6 +13,7 @@ from httpx import AsyncClient
 
 import serving.config.settings as settings_module
 from serving.auth.mail_links import hash_link_token
+from serving.servers.routers import auth_routes
 from serving.storage.base import ADMIN_EMAILS_PROMOTION
 from serving.utils.jwt import verify_access_token
 from tests.fixtures.auth_factories import create_signup_request, create_test_user
@@ -152,6 +154,30 @@ class TestSignup:
         )
 
         assert response.status_code == 409  # Conflict
+
+    @pytest.mark.asyncio
+    async def test_two_signups_at_once_with_one_email(
+        self, auth_app_client: AsyncClient, mock_email_service, monkeypatch
+    ):
+        """Both pass the lookup before either writes: the second is a 409, not a 500."""
+        hash_password = auth_routes.password_utils.hash_password_async
+        both_looked_up = asyncio.Barrier(2)
+
+        async def hash_once_both_looked_up(password):
+            async with asyncio.timeout(10):
+                await both_looked_up.wait()
+            return await hash_password(password)
+
+        monkeypatch.setattr(
+            auth_routes.password_utils, "hash_password_async", hash_once_both_looked_up
+        )
+        signup_data = create_signup_request()
+
+        responses = await asyncio.gather(
+            *(auth_app_client.post("/auth/signup", json=signup_data) for _ in range(2))
+        )
+
+        assert sorted(response.status_code for response in responses) == [201, 409]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

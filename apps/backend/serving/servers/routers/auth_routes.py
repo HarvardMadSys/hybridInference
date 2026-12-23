@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
@@ -125,6 +126,12 @@ logger = get_logger(__name__)
 # How long the link a reset request, or a verification resend, mails stays good.
 _RESET_LINK_LIFETIME = timedelta(hours=1)
 _VERIFICATION_LINK_LIFETIME = timedelta(hours=24)
+
+#: The answer to a sign-up with an address that is taken, or listed in ``ADMIN_EMAILS``.
+_SIGNUP_CONFLICT = "Registration failed. Please try again."
+
+#: The unique constraint on ``users.email``, created by the migrations.
+_USERS_EMAIL_KEY = "users_email_key"
 
 
 def get_base_url(request: Request) -> str:
@@ -391,7 +398,7 @@ async def signup(
     # timing tells a listed address from a taken one.
     existing_user = await op_store.get_user_by_email(body.email)
     if existing_user or is_admin_email(body.email):
-        raise HTTPException(status_code=409, detail="Registration failed. Please try again.")
+        raise HTTPException(status_code=409, detail=_SIGNUP_CONFLICT)
 
     # Determine initial status from the admin-editable signup domain
     # allowlist (replaces the legacy SIGNUP_REQUIRE_APPROVAL env var).
@@ -424,16 +431,22 @@ async def signup(
     user_id = generate_ulid()
     password_hash_str = await password_utils.hash_password_async(body.password)
 
-    await op_store.create_user(
-        user_id=user_id,
-        email=body.email,
-        password_hash=password_hash_str,
-        user_name=body.user_name,
-        email_verified=False,
-        status=initial_status,
-        signup_reason=(body.use_case or "").strip() or None,
-        signup_consent=signup_consent,
-    )
+    try:
+        await op_store.create_user(
+            user_id=user_id,
+            email=body.email,
+            password_hash=password_hash_str,
+            user_name=body.user_name,
+            email_verified=False,
+            status=initial_status,
+            signup_reason=(body.use_case or "").strip() or None,
+            signup_consent=signup_consent,
+        )
+    except asyncpg.UniqueViolationError as exc:
+        # Another sign-up took the address after the lookup above.
+        if exc.constraint_name == _USERS_EMAIL_KEY:
+            raise HTTPException(status_code=409, detail=_SIGNUP_CONFLICT) from exc
+        raise
 
     # Send verification email only when verification is required and SMTP is configured.
     # Skipping when SIGNUP_REQUIRE_EMAIL_VERIFICATION=false avoids burning SMTP quota.

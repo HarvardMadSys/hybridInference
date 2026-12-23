@@ -3,6 +3,7 @@
 import asyncio
 from unittest.mock import AsyncMock
 
+import asyncpg
 import pytest
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
@@ -143,6 +144,34 @@ async def test_signup_refuses_a_disposable_domain_and_its_subdomains(signup_clie
     assert response.status_code == 400
     assert response.json()["detail"] == "This email domain is not allowed"
     store.create_user.assert_not_awaited()
+
+
+def _refused_by(constraint: str) -> asyncpg.UniqueViolationError:
+    """What asyncpg raises for a write the unique *constraint* refuses."""
+    error = asyncpg.UniqueViolationError("duplicate key value violates unique constraint")
+    error.constraint_name = constraint
+    return error
+
+
+@pytest.mark.asyncio
+async def test_an_address_another_signup_took_meanwhile_is_a_409(signup_client):
+    """The lookup misses a sign-up that commits in between; the constraint does not."""
+    client, store = signup_client
+    store.create_user.side_effect = _refused_by("users_email_key")
+
+    response = await client.post("/auth/signup", json=create_signup_request())
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Registration failed. Please try again."
+
+
+@pytest.mark.asyncio
+async def test_any_other_refused_write_at_signup_is_not_a_taken_address(signup_client):
+    client, store = signup_client
+    store.create_user.side_effect = _refused_by("users_pkey")
+
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await client.post("/auth/signup", json=create_signup_request())
 
 
 @pytest.mark.asyncio
