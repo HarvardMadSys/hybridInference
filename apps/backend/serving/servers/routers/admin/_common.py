@@ -169,8 +169,7 @@ def _require_aware_utc(dt: datetime, name: str) -> datetime:
 #
 # The status alone does NOT identify that path. Both failure handlers log
 # whatever status they can pull off the upstream exception
-# (``completions_stream._extract_exception_status_code``,
-# ``routing_info._status_code_from_exception``), so an OpenAI-compatible
+# (``routing_info._status_code_from_exception``), so an OpenAI-compatible
 # provider that answers 499 — anything behind nginx, including another gateway
 # running this software — is logged as an ordinary failure at status 499.
 # Classifying every 499 as a local disconnect would take that genuine upstream

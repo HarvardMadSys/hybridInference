@@ -94,7 +94,6 @@ from serving.servers.deps import (
     get_admin_audit_actor,
     get_admin_user_id,
     get_batch_store,
-    get_batch_store_for_purge,
     get_log_store,
     get_operational_store,
     get_response_store,
@@ -2165,7 +2164,7 @@ async def hard_delete_user(
     op_store=Depends(get_operational_store),
     log_store=Depends(get_log_store),
     response_store=Depends(get_response_store),
-    batch_store=Depends(get_batch_store_for_purge),
+    batch_store=Depends(get_batch_store),
 ) -> HardDeleteUserResponse:
     """Permanently delete a user and all linked rows.
 

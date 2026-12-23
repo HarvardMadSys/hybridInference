@@ -232,7 +232,7 @@ async def get_response_store(
 async def get_batch_store(
     services: AppServices = Depends(get_services),
 ) -> BatchStore | None:
-    """Dependency to obtain the batch job store (if configured)."""
+    """Dependency to obtain the batch job store, whatever ``BATCH_ENABLED`` says."""
     return getattr(services, "batch_store", None)
 
 
@@ -248,13 +248,6 @@ async def get_batch_webhook_store(
 ) -> BatchWebhookStore | None:
     """Dependency to obtain the batch webhook store (if configured)."""
     return getattr(services, "batch_webhook_store", None)
-
-
-async def get_batch_store_for_purge(
-    services: AppServices = Depends(get_services),
-) -> BatchStore | None:
-    """Dependency to obtain the batch store an erasure must purge, whatever ``BATCH_ENABLED`` says."""
-    return getattr(services, "batch_store", None)
 
 
 async def get_batch_model_limits(

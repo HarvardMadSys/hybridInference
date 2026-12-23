@@ -1611,7 +1611,7 @@ def _schedule_messages_cost_increment(
     ``increment_user_costs``) is. Without this, Anthropic-surface traffic
     (e.g. Claude Code) bypasses the per-user daily cost cap entirely, the same
     way the chat and embedding paths would if they omitted their own
-    increments (``CostTracker.schedule_increment`` /
+    increments (``CostTracker.charge`` /
     ``embeddings._schedule_cost_increment``).
 
     ``usage`` is the OpenAI-shaped dict already built for the log row, so the

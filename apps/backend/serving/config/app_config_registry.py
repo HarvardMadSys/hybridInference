@@ -441,9 +441,8 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "base_url",
         "general",
-        "Public URL of this backend API, used as the origin for outgoing links. Left "
-        "blank, the backend derives it from each request, which yields plain http "
-        "behind a TLS-terminating proxy; set it on any HTTPS deployment.",
+        "Public URL of this backend API: an origin trusted for sign-in requests and "
+        "the default issuer of identity tokens. Links in emails use the frontend URL.",
         "str",
         setup=True,
         one_time=True,

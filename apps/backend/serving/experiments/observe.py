@@ -13,10 +13,7 @@ The answer is what the reply said and did (:func:`answer_of`): its content,
 then each tool call it made, on a line of its own as ``[tool_call]
 name(arguments)``; a reply with neither is read by its reasoning. A Messages
 row's response, an Anthropic message, is read the same way from its blocks, in
-their order, and its finish reason is its ``stop_reason``. The request-log
-classifier (``routing.response_text``) reads a tool call as a bare marker,
-which tells work from none; read so here, every two tool calls would be the
-same answer. A streamed row's response is the reply its stream assembled, so
+their order, and its finish reason is its ``stop_reason``. A streamed row's response is the reply its stream assembled, so
 one reader serves both stream modes. The would-be cost is what the price the
 arm ran at charges for its usage, as ``log_request`` computes a row's cost.
 
