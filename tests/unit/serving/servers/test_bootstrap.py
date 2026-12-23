@@ -1,6 +1,7 @@
 """Tests for bootstrap module."""
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import sys
@@ -1536,6 +1537,41 @@ async def test_the_lifespan_starts_the_batch_scheduler_once_services_are_set(mon
 
     async with app_module.lifespan(app):
         assert started == [(app, services)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_lifespan_loads_the_token_encoding_in_the_background(monkeypatch, fails):
+    """Started before anything can estimate tokens, and stopped last, or when startup fails."""
+    from fastapi import FastAPI
+
+    from serving.servers import app as app_module
+
+    order: list[str] = []
+
+    async def initialize():
+        order.append("initialize")
+        if fails:
+            raise RuntimeError("no database")
+        return AppServices(router=FixedRouter())
+
+    async def shutdown(_services):
+        order.append("shutdown")
+
+    monkeypatch.setattr(app_module, "start_encoding_loader", lambda: order.append("start"))
+    monkeypatch.setattr(app_module, "stop_encoding_loader", lambda: order.append("stop"))
+    monkeypatch.setattr(app_module.bootstrap, "initialize", initialize)
+    monkeypatch.setattr(app_module.bootstrap, "shutdown", shutdown)
+    monkeypatch.setattr(app_module.bootstrap, "start_batch_scheduler", MagicMock())
+
+    with pytest.raises(RuntimeError) if fails else contextlib.nullcontext():
+        async with app_module.lifespan(FastAPI()):
+            order.append("serving")
+
+    if fails:
+        assert order == ["start", "initialize", "stop"]
+    else:
+        assert order == ["start", "initialize", "serving", "shutdown", "stop"]
 
 
 @pytest.mark.asyncio
