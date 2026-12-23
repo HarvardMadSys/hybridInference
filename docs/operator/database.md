@@ -246,11 +246,12 @@ load and needs about twice the database's size plus 1 GiB free on Docker's
 volume disk.
 
 By hand, use `pg_dump` in custom format, and never add `-t` to `docker exec`
-(a TTY corrupts the binary stream):
+(a TTY corrupts the binary stream). The `umask` keeps the dump, and the secrets
+in it, from other accounts on the host:
 
 ```bash
-docker exec hybridinference-postgres \
-  sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hybridinference-$(date +%F).dump
+(umask 077 && docker exec hybridinference-postgres \
+  sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > hybridinference-$(date +%F).dump)
 ```
 
 To restore over a running database, stop only the backend first,
@@ -296,7 +297,7 @@ make down COMPOSE_PROFILES=admin
 ```
 
 The console serves it at `/pgadmin/`; its `pgadmin` network reaches only the
-console and the database. The Compose file pins `dpage/pgadmin4:9.19`; a
+console and the database. The Compose file pins `dpage/pgadmin4:9.20`; a
 volume that ran `dpage/pgadmin4:8` is upgraded on first start and can't go
 back.
 
