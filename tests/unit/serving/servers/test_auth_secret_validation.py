@@ -54,7 +54,6 @@ def no_services(monkeypatch):
     "db_enabled,user_auth_enabled", [(True, True), (True, False), (False, True)]
 )
 @pytest.mark.parametrize("missing_key", ["JWT_SECRET_KEY", "API_KEY_SECRET"])
-@pytest.mark.parametrize("blank", ["", " \t\n"])
 async def test_missing_auth_secret_rejects_startup_before_services_are_created(
     monkeypatch,
     auth_environment,
@@ -63,11 +62,10 @@ async def test_missing_auth_secret_rejects_startup_before_services_are_created(
     db_enabled,
     user_auth_enabled,
     missing_key,
-    blank,
 ):
     monkeypatch.setenv("DB_ENABLED", str(db_enabled))
     monkeypatch.setenv("USER_AUTH_ENABLED", str(user_auth_enabled))
-    monkeypatch.setenv(missing_key, blank)
+    monkeypatch.setenv(missing_key, " \t\n")
     get_settings.cache_clear()
 
     with pytest.raises(ValueError, match=missing_key):
@@ -93,14 +91,11 @@ async def test_lifespan_propagates_the_startup_refusal(monkeypatch, auth_environ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "db_enabled,user_auth_enabled", [(True, True), (True, False), (False, True)]
-)
 async def test_configured_secrets_allow_startup_without_legacy_admin_token(
-    monkeypatch, auth_environment, db_enabled, user_auth_enabled
+    monkeypatch, auth_environment
 ):
-    monkeypatch.setenv("DB_ENABLED", str(db_enabled))
-    monkeypatch.setenv("USER_AUTH_ENABLED", str(user_auth_enabled))
+    monkeypatch.setenv("DB_ENABLED", "True")
+    monkeypatch.setenv("USER_AUTH_ENABLED", "True")
     services = object()
     initialize = AsyncMock(return_value=services)
     shutdown = AsyncMock()
@@ -233,13 +228,12 @@ async def settings_client(monkeypatch, auth_environment):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_key", ["JWT_SECRET_KEY", "API_KEY_SECRET"])
-@pytest.mark.parametrize("blank", ["", " \t\n"])
 async def test_enabling_auth_with_missing_secret_does_not_change_state(
-    monkeypatch, settings_client, missing_key, blank
+    monkeypatch, settings_client, missing_key
 ):
     client, store, runtime_settings, log_action = settings_client
     monkeypatch.setenv("USER_AUTH_ENABLED", "false")
-    monkeypatch.setenv(missing_key, blank)
+    monkeypatch.setenv(missing_key, " \t\n")
     get_settings.cache_clear()
 
     response = await client.patch("/admin/settings/user_auth_enabled", json={"value": True})

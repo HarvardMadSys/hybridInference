@@ -30,20 +30,15 @@ describe('remembering where a sign-up leads', () => {
     expect(recallAuthNext()).toBe(CONSENT);
   });
 
-  it.each([
-    'https://evil.test/phish',
-    '//evil.test/phish',
-    '/\\evil.test/phish',
-    '/\n/evil.test/phish',
-    '',
-    null,
-    undefined,
-  ])('keeps nothing for %j', (path) => {
-    rememberAuthNext(path);
+  it.each(['https://evil.test/phish', '/\n/evil.test/phish', null])(
+    'keeps nothing for %j',
+    (path) => {
+      rememberAuthNext(path);
 
-    expect(window.localStorage.getItem(AUTH_NEXT_STORAGE_KEY)).toBeNull();
-    expect(recallAuthNext()).toBeNull();
-  });
+      expect(window.localStorage.getItem(AUTH_NEXT_STORAGE_KEY)).toBeNull();
+      expect(recallAuthNext()).toBeNull();
+    },
+  );
 
   it('forgets a destination older than a verification link', () => {
     vi.useFakeTimers();

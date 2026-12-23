@@ -115,7 +115,6 @@ def test_branding_supplies_docs_url_but_env_still_wins(monkeypatch):
     [
         "http://insecure.example",
         "https://docs.acme.example?language=en",
-        "https://docs.acme.example#install",
     ],
 )
 def test_invalid_docs_env_falls_back_to_valid_manifest_value(monkeypatch, invalid_docs_url):

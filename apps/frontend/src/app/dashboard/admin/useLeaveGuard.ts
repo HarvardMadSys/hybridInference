@@ -2,6 +2,9 @@ import { useEffect } from 'react';
 
 export const LEAVE_MESSAGE = 'Leave this page? Its unsaved changes will be lost.';
 
+/** Clicks already answered: a page with several guards asks once. */
+const allowed = new WeakSet<MouseEvent>();
+
 /**
  * While a page holds unsaved changes, leaving it asks first. A link to another
  * page of the console -- an admin tab, the side navigation -- is followed only
@@ -27,7 +30,7 @@ export function useLeaveGuard(unsaved: number): void {
     };
     // Captured on the document, before the console's links act on the click.
     const click = (event: MouseEvent) => {
-      if (event.defaultPrevented || event.button !== 0) return;
+      if (event.defaultPrevented || event.button !== 0 || allowed.has(event)) return;
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null;
       if (!(anchor instanceof HTMLAnchorElement)) return;
@@ -35,7 +38,9 @@ export function useLeaveGuard(unsaved: number): void {
       const url = new URL(anchor.href, window.location.href);
       if (url.origin !== window.location.origin) return;
       if (url.pathname === window.location.pathname) return;
-      if (!window.confirm(LEAVE_MESSAGE)) {
+      if (window.confirm(LEAVE_MESSAGE)) {
+        allowed.add(event);
+      } else {
         event.preventDefault();
         event.stopPropagation();
       }

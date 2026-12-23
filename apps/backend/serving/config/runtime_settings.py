@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import time
 from typing import Any
@@ -543,7 +544,12 @@ def _environment_value(key: str, entry: dict[str, Any]) -> str | None:
         )
         return None
     low, high = entry.get("min"), entry.get("max")
-    if (low is not None and value < low) or (high is not None and value > high):
+    # NaN compares false with both bounds, so a non-finite number is refused on its own.
+    if (
+        (isinstance(value, float) and not math.isfinite(value))
+        or (low is not None and value < low)
+        or (high is not None and value > high)
+    ):
         logger.warning(f"Not importing {key.upper()}: {value} is outside the allowed range")
         return None
     return str(value)

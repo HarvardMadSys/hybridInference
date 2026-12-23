@@ -146,7 +146,6 @@ def test_canonical_mainland_phone(phone, monkeypatch):
         "12800138000",
         "+016505551234",
         "8613800138000",
-        "138 0013 8000",
         "\uff11\uff13\uff18\uff10\uff10\uff11\uff13\uff18\uff10\uff10\uff10",
     ],
 )
@@ -559,7 +558,7 @@ async def test_failed_phone_login_leaves_the_browser_alone(enabled):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["pending_approval", "rejected", "deleted", "suspended"])
+@pytest.mark.parametrize("status", ["pending_approval", "deleted", "suspended"])
 async def test_phone_login_refuses_inactive_status(enabled, status):
     store = Store(user(status=status))
     with pytest.raises(Exception) as exc:

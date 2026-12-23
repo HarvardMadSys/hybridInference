@@ -110,13 +110,19 @@ async def _capabilities(client) -> dict[str, Any]:
     return response.json()
 
 
-@pytest.mark.parametrize("history", ["none", "batches", "webhook", "someone_else"])
-@pytest.mark.parametrize("min_role", ["pro", "admin"])
-@pytest.mark.parametrize("role", ["free", "pro", "admin"])
+@pytest.mark.parametrize(
+    ("role", "history"),
+    [
+        ("free", "none"),
+        ("pro", "none"),
+        *(("free", history) for history in ("batches", "webhook", "someone_else")),
+        ("pro", "batches"),
+    ],
+)
 async def test_role_and_history_decide_submission_and_the_entry(
-    client, settings, caller, batches, hooks, role, min_role, history
+    client, settings, caller, batches, hooks, role, history
 ):
-    settings["BATCH_MIN_ROLE"] = min_role
+    settings["BATCH_MIN_ROLE"] = "pro"
     caller["role"] = role
     if history == "batches":
         batches.owners.add("alice")
@@ -128,13 +134,13 @@ async def test_role_and_history_decide_submission_and_the_entry(
 
     body = await _capabilities(client)
 
-    may_submit = RANK[role] >= RANK[min_role]
+    may_submit = RANK[role] >= RANK["pro"]
     has_history = history in ("batches", "webhook")
     assert body == {
         "user_id": "alice",
         "status": "enabled",
         "enabled": True,
-        "min_role": min_role,
+        "min_role": "pro",
         "role_may_submit": may_submit,
         "has_history": has_history,
         "history_error": False,

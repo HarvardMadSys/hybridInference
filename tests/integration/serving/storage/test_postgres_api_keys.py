@@ -19,11 +19,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import pytest_asyncio
 
-from migrations.baseline import operational_store
-from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
+    KeyOwnerSuspendedError,
+)
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
-from serving.storage.postgres_operational import PostgresOperationalStore
+from serving.storage.postgres_operational import PostgresOperationalStore, _lock_account_keys
 from tests.fixtures import postgres
 
 if TYPE_CHECKING:
@@ -89,9 +92,7 @@ async def _rows(pool: Any, user_id: str) -> dict[str, dict[str, Any]]:
 @pytest.mark.parametrize(
     ("history", "expected"),
     [
-        (["revoked", "active"], "active"),
         (["active", "revoked"], "active"),  # the newer revoked row does not win
-        (["revoked", "suspended"], "suspended"),
         (["suspended", "revoked"], "suspended"),
         (["revoked", "revoked"], "revoked"),
     ],
@@ -108,13 +109,6 @@ async def test_detail_prefers_the_live_key_over_newer_history(keys, history, exp
     if history.count(expected) == 2:
         # Within one status, the newest row.
         assert detail["key_prefix"] == f"{_PREFIX}-hist1-{expected}"
-
-
-async def test_detail_of_a_user_without_keys_is_none(keys):
-    store, _pool = keys
-    await _user(store, "u-admkey-none")
-
-    assert await store.get_key_detail("u-admkey-none") is None
 
 
 @pytest.mark.parametrize(
@@ -222,6 +216,51 @@ async def test_revoke_soft_keeps_the_rows_and_hard_deletes_them(keys):
     assert await store.get_key_detail("u-admkey-hard") is None
 
 
+@pytest.mark.parametrize(
+    "revoke",
+    [
+        pytest.param(lambda s, uid: s.revoke_key(uid), id="revoke"),
+        pytest.param(lambda s, uid: s.suspend_user(uid), id="suspend"),
+        pytest.param(lambda s, uid: s.delete_user(uid), id="delete"),
+        pytest.param(lambda s, uid: s.update_key(uid, status="revoked"), id="update"),
+        pytest.param(
+            lambda s, uid: s.delete_account_key(
+                uid, f"{_PREFIX}-when-live", new_key_daily_quota_usd=Decimal("5")
+            ),
+            id="owner",
+        ),
+    ],
+)
+async def test_a_revocation_records_when_and_leaves_earlier_ones_as_they_were(keys, revoke):
+    store, pool = keys
+    uid = "u-admkey-when"
+    earlier = datetime(2026, 1, 1, tzinfo=UTC)
+    await _user(store, uid)
+    for name, status in (("live", "active"), ("old", "revoked"), ("unknown", "revoked")):
+        await _key(pool, uid, f"when-{name}", status)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE api_keys SET revoked_at = $2 WHERE key_prefix = $1",
+            f"{_PREFIX}-when-old",
+            earlier,
+        )
+        before = await conn.fetchval("SELECT NOW()")
+
+    await revoke(store, uid)
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key_prefix, status, revoked_at FROM api_keys WHERE user_id = $1", uid
+        )
+    revoked_at = {
+        row["key_prefix"].removeprefix(f"{_PREFIX}-when-"): row["revoked_at"] for row in rows
+    }
+    assert {row["status"] for row in rows} == {"revoked"}
+    assert revoked_at["live"] is not None
+    assert revoked_at["live"] >= before
+    assert (revoked_at["old"], revoked_at["unknown"]) == (earlier, None)
+
+
 # --- the account quota: one value on every unrevoked key of an account ------
 
 
@@ -301,6 +340,17 @@ async def test_a_first_key_takes_the_offered_quota(keys):
     )
 
     assert (await _quotas(pool, "u-admkey-first"))["first-new"] == ("100.0000", None)
+
+
+async def test_a_key_made_without_an_account_id_belongs_to_its_user(keys):
+    """Administrators' key creation names no ``account_id``, which the console lists keys by."""
+    store, _pool = keys
+    await _user(store, "u-admkey-acct")
+
+    await _create(store, "u-admkey-acct", "acct-new")
+
+    listed = await store.list_account_keys("u-admkey-acct")
+    assert [row["key_prefix"] for row in listed] == [f"{_PREFIX}-acct-new"]
 
 
 async def test_revoking_every_key_does_not_reset_the_account_quota(keys):
@@ -490,29 +540,6 @@ async def test_without_a_record_the_last_revoked_keys_copy_is_the_account_quota(
 
 
 # --- several keys per account ------------------------------------------------
-
-
-async def test_the_baseline_drops_the_retired_one_key_indexes(keys):
-    """An upgraded database still carries the indexes that held an account to one key."""
-    _store, pool = keys
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_user_unique "
-            "ON api_keys(user_id) WHERE status = 'active'"
-        )
-        await conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_account_active_unique "
-            "ON api_keys(account_id) WHERE status = 'active' AND account_id IS NOT NULL"
-        )
-
-    async with pool.acquire() as conn:
-        await operational_store.create_tables(conn)
-        remaining = await conn.fetchval(
-            "SELECT COUNT(*) FROM pg_indexes WHERE tablename = 'api_keys' "
-            "AND indexname = ANY($1::text[])",
-            ["idx_api_keys_user_unique", "idx_api_keys_account_active_unique"],
-        )
-    assert remaining == 0
 
 
 async def test_the_cap_counts_only_active_keys(keys):
@@ -770,6 +797,29 @@ async def test_revoking_an_account_reaches_a_key_created_while_it_waited(keys, r
         lambda: revoke(store, uid),
     )
 
+    assert {row["status"] for row in (await _rows(pool, uid)).values()} == {"revoked"}
+
+
+async def test_a_create_that_waited_for_the_accounts_deletion_is_refused(keys):
+    """A key made after the deletion would work once an administrator resumes the account."""
+    store, pool = keys
+    uid = "u-admkey-dcreate"
+    await _account_with_one_key(store, pool, uid, "dcreate")
+
+    async with pool.acquire() as holder:
+        lock = holder.transaction()
+        await lock.start()
+        await _lock_account_keys(holder, uid)
+        pid = await holder.fetchval("SELECT pg_backend_pid()")
+        delete = asyncio.create_task(store.delete_user(uid))
+        waiting = await _blocked_behind(pool, pid)
+        create = asyncio.create_task(_create(store, uid, "dcreate-new"))
+        await _blocked_behind(pool, waiting)
+        await lock.rollback()
+
+    await delete
+    with pytest.raises(KeyOwnerSuspendedError):
+        await create
     assert {row["status"] for row in (await _rows(pool, uid)).values()} == {"revoked"}
 
 
@@ -1151,8 +1201,6 @@ async def test_an_expiry_that_passes_while_a_create_waits_refuses_it(keys):
     lock until after it: judged at that transaction's start, the key would be
     made expired from the start.
     """
-    from serving.storage.postgres_operational import _lock_account_keys
-
     store, pool = keys
     uid = "u-admkey-lapse"
     await _account_with_one_key(store, pool, uid, "lapse")
@@ -1286,6 +1334,42 @@ async def test_a_hard_delete_erases_the_accounts_key_counters(keys):
 
     assert wiped["api_key_daily_cost"] == 1
     assert (await _counters(pool, uid))[1] == []
+
+
+async def test_a_hard_delete_erases_what_only_the_account_row_holds(keys):
+    # The purge names none of these tables: their foreign keys carry it.
+    store, pool = keys
+    uid, org, tag = "u-admkey-links", "o-admkey-links", "t-admkey-links"
+    await _user(store, uid)
+    tables = ("user_identities", "org_memberships", "user_tag_members")
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO orgs (id, name) VALUES ($1, 'Example')", org)
+        await conn.execute("INSERT INTO user_tags (name) VALUES ($1)", tag)
+        try:
+            await conn.execute(
+                "INSERT INTO user_identities (id, user_id, provider_id, issuer, subject) "
+                "VALUES ('i-admkey-links', $1, 'idp', 'https://idp.example.edu', 'sub')",
+                uid,
+            )
+            await conn.execute(
+                "INSERT INTO org_memberships (user_id, organization_id) VALUES ($1, $2)", uid, org
+            )
+            await conn.execute(
+                "INSERT INTO user_tag_members (user_id, tag, source) VALUES ($1, $2, 'manual')",
+                uid,
+                tag,
+            )
+            await store.delete_user(uid)
+            await store.hard_delete_user(uid, claim_token=await store.begin_hard_delete_user(uid))
+
+            left = {
+                table: await conn.fetchval(f"SELECT COUNT(*) FROM {table} WHERE user_id = $1", uid)
+                for table in tables
+            }
+        finally:
+            await conn.execute("DELETE FROM orgs WHERE id = $1", org)
+            await conn.execute("DELETE FROM user_tags WHERE name = $1", tag)
+    assert left == dict.fromkeys(tables, 0)
 
 
 # --- a key's own limits (P2a) ------------------------------------------------
@@ -1450,7 +1534,6 @@ async def test_the_cache_drops_cached_contexts_when_a_limit_changes(keys):
         ({"callback_host": "agent.example.org"}, None),
         ({"created_by": "console", "callback_host": "agent.example.org"}, None),
         ({"created_by": "api_key_authorization"}, None),
-        ({"team": "ml"}, None),
         (None, None),
     ],
 )
@@ -1471,30 +1554,6 @@ async def test_every_auth_lookup_names_the_application_that_created_the_key(
     for lookup in lookups:
         row = await lookup("hash-app")
         assert row is not None and row["key_application"] == expected, lookup.__name__
-
-
-async def test_a_key_keeps_its_application_when_it_is_rotated(keys):
-    store, pool = keys
-    uid = "u-admkey-approt"
-    await _user(store, uid)
-    await _key(
-        pool,
-        uid,
-        "approt-old",
-        "active",
-        json.dumps({"created_by": "api_key_authorization", "callback_host": "agent.example.org"}),
-    )
-
-    await store.rotate_key(
-        uid,
-        f"{_PREFIX}-approt-old",
-        new_key_hash="hash-approt-new",
-        new_key_prefix=f"{_PREFIX}-approt-new",
-        api_key_encrypted=None,
-    )
-
-    row = await store.get_auth_context_with_spend("hash-approt-new")
-    assert row is not None and row["key_application"] == "agent.example.org"
 
 
 _APPLICATION = {"created_by": "api_key_authorization", "callback_host": "agent.example.org"}

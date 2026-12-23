@@ -77,6 +77,20 @@ def test_ua_automation_value_by_class() -> None:
     assert ua_automation_value(None) == pytest.approx(0.7)  # absent UA
 
 
+@pytest.mark.parametrize(
+    "ua",
+    [
+        "codex_cli_rs/0.160.0 (Linux)",
+        "codex-tui/0.160.0 (Pop!_OS 22.04)",
+        "Codex Desktop/1.2.3 (Mac OS)",
+        "codex-cli/0.1",
+    ],
+)
+def test_every_name_codex_sends_is_interactive(ua: str) -> None:
+    assert classify_client(ua) == "codex"
+    assert ua_automation_value(ua) == pytest.approx(0.1)
+
+
 def test_ua_base_is_request_weighted() -> None:
     assert ua_base_from_breakdown([]) is None
     # 90 curl (0.85) + 10 browser (0.1) -> request-weighted mean.

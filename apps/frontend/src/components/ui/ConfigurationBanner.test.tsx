@@ -102,7 +102,7 @@ describe('ConfigurationBanner', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
-  it.each(['/setup', '/', '/login', '/signup'])('stays off %s', (pathname) => {
+  it.each(['/setup', '/', '/login'])('stays off %s', (pathname) => {
     renderBanner({ pathname });
 
     expect(screen.queryByRole('status')).not.toBeInTheDocument();

@@ -80,6 +80,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 function dialog() {
   return screen.getByRole('dialog');
 }
@@ -122,6 +129,7 @@ describe('SiteUpdatesTab', () => {
     fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Half written' } });
 
     fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
+    expect(guarded()).toBe(true);
     expect(screen.queryByLabelText('Title')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Resume draft' })).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'Resume draft' }));
@@ -129,6 +137,7 @@ describe('SiteUpdatesTab', () => {
     expect(screen.getByLabelText('Title')).toHaveFocus();
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(guarded()).toBe(false);
     expect(screen.queryByLabelText('Title')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'New update' })).toHaveFocus();
     fireEvent.click(screen.getByRole('button', { name: 'New update' }));
@@ -158,6 +167,7 @@ describe('SiteUpdatesTab', () => {
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText('Title')).not.toBeInTheDocument());
+    expect(guarded()).toBe(false);
     expect(createSiteUpdate).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'New update' })).toHaveFocus();
   });

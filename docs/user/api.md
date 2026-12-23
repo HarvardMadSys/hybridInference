@@ -123,9 +123,12 @@ response = client.responses.create(model="<model-id>", input="Say hello.")
 print(response.output_text)
 ```
 
-Unless you send `"store": false`, the response is stored: pass its `id` as
+On a gateway that keeps request content (off by default), the response is
+stored unless you send `"store": false`: pass its `id` as
 `previous_response_id` to continue, `GET /v1/responses/{id}` to fetch it, or
-`DELETE /v1/responses/{id}` to delete it. Streaming works as for chat.
+`DELETE /v1/responses/{id}` to delete it. The response's `store` field says
+whether it was stored; if it's `false`, those requests get a `404`, so send the
+whole conversation in `input` instead. Streaming works as for chat.
 
 ## Anthropic's Messages API
 

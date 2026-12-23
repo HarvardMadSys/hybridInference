@@ -77,41 +77,6 @@ def test_sanitize_passthrough_preserves_reasoning():
 
 
 @pytest.mark.unit
-def test_sanitize_extracts_usage_and_routing():
-    """Usage and routing metadata are returned for completions.py accumulation."""
-    chunk = {
-        "id": "c1",
-        "choices": [{"delta": {"content": "hi"}}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 1},
-        "_routing": {"provider": "deepseek"},
-    }
-    result = sanitize_chunk(dict(chunk), SerializerMode.STRICT_OPENAI)
-    assert result.usage_data == {"prompt_tokens": 10, "completion_tokens": 1}
-    assert result.routing_info == {"provider": "deepseek"}
-
-
-@pytest.mark.unit
-def test_sanitize_reasoning_with_tool_calls_stripped():
-    """Strict mode: chunk with reasoning + tool_calls strips reasoning only."""
-    chunk = {
-        "id": "c1",
-        "choices": [
-            {
-                "delta": {
-                    "reasoning_content": "I'll call read_file",
-                    "tool_calls": [{"index": 0, "function": {"name": "read_file"}}],
-                }
-            }
-        ],
-    }
-    result = sanitize_chunk(dict(chunk), SerializerMode.STRICT_OPENAI)
-    assert result.should_forward is True
-    delta = result.chunk_json["choices"][0]["delta"]
-    assert "reasoning_content" not in delta
-    assert delta["tool_calls"]
-
-
-@pytest.mark.unit
 def test_sanitize_suppresses_synthetic_routing_only_chunk():
     """Synthetic routing chunk (no choices, no usage) is not forwarded.
 

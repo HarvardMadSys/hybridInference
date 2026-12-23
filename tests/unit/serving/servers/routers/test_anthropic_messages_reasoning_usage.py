@@ -355,13 +355,13 @@ async def test_concurrent_non_streaming_requests_each_log_their_own_reasoning(
         "second": USAGE_CASES["reported-zero"][0],
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         await asyncio.sleep(0)
         return _completion(by_text[json["messages"][-1]["content"]])
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     rows, _ = _capture_logs(anthropic_test_client)
 
     responses = await asyncio.gather(

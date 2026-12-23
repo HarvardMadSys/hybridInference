@@ -131,12 +131,11 @@ class TestSignupAllowlist:
         invalidate_allowlist_cache()
 
         # Pydantic settings cache env at import time, so patching env vars here
-        # has no effect; patch the resolved values at the auth_routes import
-        # site instead.
-        from serving.servers.routers import auth_routes as auth_routes_mod
+        # has no effect; patch the resolved values instead.
+        from serving.config.settings import get_settings
 
         for name, value in settings.items():
-            monkeypatch.setattr(auth_routes_mod.settings, name, value)
+            monkeypatch.setattr(get_settings(), name, value)
 
         notified: list[str] = []
 
@@ -144,14 +143,14 @@ class TestSignupAllowlist:
             notified.append(to_email)
             return True
 
-        # Patch the import site used by auth_routes (function reference,
+        # Patch the import site used by signup_policy (function reference,
         # not the source module) and force is_email_enabled() to True.
         with (
             patch(
-                "serving.servers.routers.auth_routes.send_new_registration_admin_email",
+                "serving.auth.signup_policy.send_new_registration_admin_email",
                 side_effect=_capture,
             ),
-            patch("serving.servers.routers.auth_routes.is_email_enabled", return_value=True),
+            patch("serving.auth.signup_policy.is_email_enabled", return_value=True),
         ):
             signup_data = create_signup_request(email="dan@outside-vendor.net")
             response = await auth_app_client.post("/auth/signup", json=signup_data)

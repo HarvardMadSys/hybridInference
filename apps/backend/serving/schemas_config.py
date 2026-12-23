@@ -422,7 +422,11 @@ class ConfigBackupSignupDomain(BaseModel):
 
 
 class ConfigBackupPayload(BaseModel):
-    """Complete backup bundle of all administrator-configurable state."""
+    """Backup bundle of the settings, documents, providers and routes set in Admin.
+
+    Account-level policy is not in it: accounts, organizations, and the user
+    tags with their limits are only in a database backup.
+    """
 
     schema_version: int = Field(1, description="Backup schema version")
     exported_at: datetime | None = Field(None, description="UTC timestamp when the backup was made")

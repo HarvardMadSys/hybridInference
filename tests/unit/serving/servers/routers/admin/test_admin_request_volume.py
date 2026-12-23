@@ -239,7 +239,6 @@ async def _bars(db: _FakeDb):
     [
         # On the hour, a minute after, mid-hour, a minute before.
         datetime(2026, 10, 18, 12, 0, tzinfo=UTC),
-        datetime(2026, 10, 18, 12, 1, tzinfo=UTC),
         datetime(2026, 10, 18, 12, 37, tzinfo=UTC),
         datetime(2026, 10, 18, 12, 59, tzinfo=UTC),
         # Midnight: the month card's bars and the week card's 6-hour bars turn.

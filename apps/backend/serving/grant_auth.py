@@ -177,7 +177,7 @@ async def _quota_check(
     direct path's does, and the request's admission reserves against it.
 
     A non-USD ledger compares the native limits and the native counters, as
-    the direct path does (:func:`serving.quota.first_refusal_amount`).
+    the direct path does (:func:`serving.quota.first_refusal`).
 
     Raises:
         AgentModelAuthError: If the account has no active key, if the store

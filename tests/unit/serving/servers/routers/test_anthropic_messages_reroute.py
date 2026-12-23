@@ -137,7 +137,7 @@ def _patch_upstream(monkeypatch):
     """Capture the upstream OpenAI request and return a canned reply."""
     captured: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured["url"] = url
         captured["json"] = json
         return {
@@ -156,7 +156,7 @@ def _patch_upstream(monkeypatch):
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     return captured
 
 
@@ -349,3 +349,21 @@ async def test_the_reroute_target_holds_the_prompt_to_its_offload_routes_max_inp
 
     assert (await rerouted("hi"))[0::2] == (FAST_MODEL, offload)
     assert (await rerouted("x" * 400))[0::2] == (REASONING_MODEL, reasoner)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"system": [{"type": "text", "text": None}]},
+        {"messages": [{"role": "user", "content": [{"type": "text", "text": None}]}]},
+    ],
+    ids=["system", "user turn"],
+)
+def test_a_null_text_block_is_no_safety_check(field):
+    """The request check lets a null text through, so the scan must read it as empty."""
+    from serving.servers.routers import anthropic_messages
+
+    body = {"messages": [{"role": "user", "content": "hi"}], **field}
+
+    assert anthropic_messages._shape_error(body) is None
+    assert anthropic_messages._is_tool_safety_check(body) is False

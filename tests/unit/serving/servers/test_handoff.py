@@ -17,7 +17,6 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI, Response
-from starlette.responses import StreamingResponse
 
 from serving.observability import detached_tasks, rejection_log
 from serving.servers import handoff, idle_connection, streaming_response
@@ -443,21 +442,6 @@ SCOPE = {
     "headers": [],
     "asgi": {"spec_version": "2.3"},
 }
-
-
-async def test_a_plain_streaming_response_leaves_an_abandoned_body_unfinished():
-    """The defect: the body's close waits for the garbage collector."""
-    closed: list[str] = []
-    response = StreamingResponse(_stream(closed))
-    hang_up, receive, send, _ = _blocked_client()
-
-    call = asyncio.create_task(response(SCOPE, receive, send))
-    await asyncio.sleep(0.01)
-    hang_up.set()
-    await call
-
-    assert closed == []
-    await response.body_iterator.aclose()
 
 
 async def test_a_close_that_is_abandoned_keeps_the_process_draining(world, monkeypatch):

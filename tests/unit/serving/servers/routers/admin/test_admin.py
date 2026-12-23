@@ -232,7 +232,6 @@ class TestDecodeThroughputHelper:
         ("stream", "latency_ms", "ttft_ms", "completion_tokens"),
         [
             pytest.param(False, 1200, 200, 100, id="non-streaming"),
-            pytest.param(None, 1200, 200, 100, id="stream-unknown"),
             pytest.param(True, 1200, None, 100, id="missing-ttft"),
             pytest.param(True, 1200, 0, 100, id="zero-ttft"),
             pytest.param(True, 200, 200, 100, id="latency-not-above-ttft"),

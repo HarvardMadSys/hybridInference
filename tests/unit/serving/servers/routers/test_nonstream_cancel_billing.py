@@ -25,10 +25,14 @@ from serving.adapters.dispatch_watch import report_sent
 from serving.batch.dispatch import dispatch_item
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
+from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.middleware.timeout import TimeoutMiddleware
-from serving.servers.routers import anthropic_messages, completions, responses
+from serving.servers.routers import anthropic_messages, completions, embeddings, responses
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.storage.utils import calculate_cost
+from serving.utils.tokens import estimate_text_tokens
+from tests.fixtures.batch_targets import EMBED, _owner, _setup
+from tests.fixtures.embeddings_app import _build_app, _CapturingLogger, _CapturingOpStore
 from tests.fixtures.server_app import ANTHROPIC_TEST_API_KEY
 
 pytestmark = pytest.mark.asyncio
@@ -298,3 +302,138 @@ async def test_a_messages_request_the_deadline_cuts_off_after_dispatch_is_billed
     charged = await _charged(mock_operational_store, set(anthropic_messages._cost_increment_tasks))
     assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
     assert charged == pytest.approx(prompt_tokens * 0.6 / 1_000_000)
+
+
+class _SlowEmbedder:
+    """An embedding backend that hangs, or fails at once with *error*."""
+
+    def __init__(
+        self,
+        provider: str = "emb",
+        *,
+        price: str = "1.0",
+        sends: bool = True,
+        error: Exception | None = None,
+    ) -> None:
+        self.config = ModelConfig(
+            id="emb-model",
+            name="emb-model",
+            provider=provider,
+            endpoint_id=f"emb-model:{provider}",
+            base_url="http://localhost:9999/v1",
+            pricing={"prompt": price, "completion": "0"},
+        )
+        self.sends = sends
+        self.error = error
+        self.sent = asyncio.Event()
+
+    async def embeddings(self, input_data: Any, **params: Any) -> dict[str, Any]:
+        if self.sends:
+            report_sent()
+            self.sent.set()
+        if self.error is not None:
+            raise self.error
+        await asyncio.sleep(30)
+        raise AssertionError("unreachable")
+
+
+async def _embed_past_the_deadline(
+    adapter: Any, payload: Any = PROMPT, **app_options: Any
+) -> tuple[_CapturingLogger, list[tuple[str, float]]]:
+    logger, store = _CapturingLogger(), _CapturingOpStore()
+    app = _build_app(adapter, logger, store, **app_options)
+    app.add_middleware(TimeoutMiddleware, timeout_s=0.3, stream_timeout_s=60)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        response = await client.post(
+            "/v1/embeddings",
+            json={"model": "emb-model", "input": payload},
+            headers={"X-Probe": "synthetic"} if app_options else None,
+        )
+    assert response.status_code == 504
+    await asyncio.gather(*embeddings._increment_tasks)
+    return logger, store.increments
+
+
+@pytest.mark.parametrize("payload", [PROMPT, ["hello there", "general"]], ids=["long", "list"])
+async def test_an_embedding_the_deadline_cuts_off_is_billed_and_logged(payload):
+    logger, increments = await _embed_past_the_deadline(_SlowEmbedder(), payload)
+
+    ((_, row),) = logger.calls
+    assert (row["status_code"], row["metadata"]["terminal_state"]) == (504, "request_timeout")
+    assert row["metadata"]["usage_estimated"] is True
+    assert row["metadata"]["endpoint_id"] == "emb-model:emb"
+    exact = sum(estimate_text_tokens(t) for t in ([payload] if payload is PROMPT else payload))
+    assert row["usage"]["prompt_tokens"] == pytest.approx(exact, rel=0.1)
+    ((user, charged),) = increments
+    assert user == "user-emb"
+    assert charged == pytest.approx(row["usage"]["prompt_tokens"] * 1.0 / 1_000_000)
+    assert charged == pytest.approx(calculate_cost(row["usage"], row["pricing"]))
+
+
+async def test_an_embedding_cut_off_before_it_was_sent_is_logged_but_not_billed():
+    logger, increments = await _embed_past_the_deadline(_SlowEmbedder(sends=False))
+
+    ((_, row),) = logger.calls
+    assert (row["status_code"], row["usage"]) == (504, None)
+    assert "usage_estimated" not in row["metadata"]
+    assert increments == []
+
+
+async def test_a_cut_off_embedding_is_priced_at_the_fallback_in_flight():
+    chain = FallbackEmbeddingAdapter(
+        [
+            _SlowEmbedder("down", price="9", error=RuntimeError("down")),
+            _SlowEmbedder("up", price="2"),
+        ]
+    )
+    logger, increments = await _embed_past_the_deadline(chain)
+
+    ((_, row),) = logger.calls
+    assert (row["provider"], row["metadata"]["endpoint_id"]) == ("up", "emb-model:up")
+    ((_, charged),) = increments
+    assert charged == pytest.approx(row["usage"]["prompt_tokens"] * 2 / 1_000_000)
+
+
+async def test_a_cut_off_embedding_probe_is_billed_but_its_row_stays_suppressed():
+    logger, increments = await _embed_past_the_deadline(_SlowEmbedder(), log_synthetic_probes=False)
+
+    assert logger.calls == []
+    assert len(increments) == 1
+
+
+async def test_an_embedding_whose_client_left_is_billed_and_logged_as_499():
+    embedder, logger, store = _SlowEmbedder(), _CapturingLogger(), _CapturingOpStore()
+    app = _build_app(embedder, logger, store)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        task = asyncio.create_task(
+            client.post("/v1/embeddings", json={"model": "emb-model", "input": "hello"})
+        )
+        await embedder.sent.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await asyncio.gather(*embeddings._increment_tasks)
+
+    ((_, row),) = logger.calls
+    assert (row["status_code"], row["metadata"]["terminal_state"]) == (499, "client_disconnect")
+    assert len(store.increments) == 1
+
+
+async def test_a_batch_embedding_cut_off_at_its_deadline_is_left_to_the_batch_worker():
+    app, services, _, embedder = _setup()
+    embedder.embeddings = _SlowEmbedder().embeddings
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body={"model": EMBED, "input": "hello"},
+        batch_id="batch-t",
+        target="embeddings",
+        timeout_s=0.3,
+    )
+
+    assert (result.status_code, result.cost_status) == (504, "unknown")
+    await asyncio.sleep(0.05)
+    services.operational_store.increment_user_cost.assert_not_awaited()
+    services.log_store.log_request.assert_not_awaited()

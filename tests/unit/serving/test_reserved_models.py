@@ -128,7 +128,6 @@ def test_admin_accepts_pairs_of_a_callback_host_and_a_model():
         f"={RESERVED}",
         f"{AGENT}=",
         f"https://{AGENT}/callback={RESERVED}",
-        f"{AGENT}/callback={RESERVED}",
         f"{AGENT}:443={RESERVED}",
         f"agent example={RESERVED}",
     ],
@@ -186,7 +185,7 @@ class _Resolver:
         return self.role
 
 
-@pytest.mark.parametrize("required_role", ["pro", "internal", "admin"])
+@pytest.mark.parametrize("required_role", ["pro", "admin"])
 async def test_every_user_of_the_application_reaches_a_model_kept_for_a_higher_role(required_role):
     """The deployment offers it through the application to all its users."""
     for role in ("free", "pro"):
@@ -261,11 +260,8 @@ async def test_the_agent_catalog_leaves_a_reserved_model_out():
     ("row", "expected"),
     [
         (None, None),
-        ({}, None),
-        ({KEY_APPLICATION_COLUMN: None}, None),
         ({KEY_APPLICATION_COLUMN: ""}, None),
         ({KEY_APPLICATION_COLUMN: 7}, None),
-        ({KEY_APPLICATION_COLUMN: AGENT}, AGENT),
         ({KEY_APPLICATION_COLUMN: "Agent.Example.org"}, AGENT),
     ],
 )

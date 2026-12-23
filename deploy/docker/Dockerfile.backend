@@ -20,7 +20,18 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 # --no-install-project: only install dependencies, not the project itself.
 # The project source is copied in the runtime stage and used via PYTHONPATH.
-RUN uv sync --frozen --no-dev --no-install-project
+# Bytecode is built into the image: otherwise each new container compiles every
+# module it imports before it can serve.
+RUN UV_COMPILE_BYTECODE=1 uv sync --frozen --no-dev --no-install-project
+# The file the gateway estimates tokens with, which it otherwise downloads
+# while it runs. A builder that cannot reach the host still gets an image: the
+# gateway then keeps trying in the background, on rougher estimates.
+RUN mkdir -p /app/tiktoken \
+    && { TIKTOKEN_CACHE_DIR=/app/tiktoken timeout 120 /app/.venv/bin/python -c \
+            "import tiktoken; tiktoken.get_encoding('cl100k_base')" \
+        || echo "WARNING: the tiktoken encoding was NOT baked into this image:" \
+            "the gateway will download it at run time. Once this builder can" \
+            "reach openaipublic.blob.core.windows.net, rebuild with --no-cache." >&2; }
 
 # ---- Stage 2: runtime ----
 FROM python:3.12.16-slim
@@ -33,11 +44,14 @@ WORKDIR /app
 # Copy virtualenv from builder
 COPY --from=builder /app/.venv .venv
 ENV PATH="/app/.venv/bin:$PATH"
+COPY --from=builder /app/tiktoken tiktoken
+ENV TIKTOKEN_CACHE_DIR=/app/tiktoken
 
 # Copy application source (only the packages needed at runtime)
 COPY apps/backend/serving/ serving/
 COPY apps/backend/routing/ routing/
 COPY apps/backend/migrations/ migrations/
+RUN python -m compileall -q serving routing migrations
 
 # The schema migrations ship with the code that needs them. A deploy runs
 # `python -m migrations upgrade` with this image before it starts it; the label
@@ -63,8 +77,8 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
 # any application code runs — upstream of the TRUST_PROXY_HEADERS gate in
 # serving/utils/request_ip.py, which would then filter an already-spoofed
 # "socket peer". Forwarded headers are interpreted in exactly one place, behind
-# that flag. Consequence: request.url.scheme is always http here, so any
-# deployment that builds absolute URLs (auth emails) must set BASE_URL.
+# that flag. Consequence: request.url.scheme is always http here, so
+# links in emails start with FRONTEND_URL, never with the request's own origin.
 #
 # --timeout-graceful-shutdown bounds the wait for open requests after SIGTERM.
 # uvicorn otherwise waits for every one, a stream outlasts any stop timeout,

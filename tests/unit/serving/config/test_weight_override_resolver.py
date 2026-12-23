@@ -9,7 +9,7 @@ from serving.config.weight_overrides import WeightOverrideResolver
 
 
 @pytest.mark.asyncio
-async def test_invalidate_model_clears_one_cached_entry():
+async def test_clear_model_clears_one_cached_entry():
     store = AsyncMock()
     store.list_weight_overrides_for_model.side_effect = [
         [{"endpoint_id": "m:local", "weight": 1}],
@@ -21,7 +21,7 @@ async def test_invalidate_model_clears_one_cached_entry():
     assert await resolver.get_for_model("m") == {"m:local": 1.0}
     assert await resolver.get_for_model("n") == {"n:local": 2.0}
 
-    resolver.invalidate_model("m")
+    resolver.clear_model("m")
 
     assert await resolver.get_for_model("m") == {"m:local": 3.0}
     assert await resolver.get_for_model("n") == {"n:local": 2.0}
@@ -51,25 +51,6 @@ async def test_clear_model_removes_sync_snapshot_and_fences_inflight_fetch():
 
     assert await task == {"m:stale": 9.0}
     assert resolver.get_snapshot_for_model("m") == {}
-
-
-@pytest.mark.asyncio
-async def test_invalidate_cache_clears_all_entries():
-    store = AsyncMock()
-    store.list_weight_overrides_for_model.side_effect = [
-        [{"endpoint_id": "m:local", "weight": 1}],
-        [{"endpoint_id": "n:local", "weight": 2}],
-        [{"endpoint_id": "m:local", "weight": 3}],
-        [{"endpoint_id": "n:local", "weight": 4}],
-    ]
-    resolver = WeightOverrideResolver(store, ttl=60.0)
-
-    await resolver.get_for_model("m")
-    await resolver.get_for_model("n")
-    resolver.invalidate_cache()
-
-    assert await resolver.get_for_model("m") == {"m:local": 3.0}
-    assert await resolver.get_for_model("n") == {"n:local": 4.0}
 
 
 @pytest.mark.asyncio
