@@ -754,10 +754,12 @@ export default function PlaygroundPage() {
       systemPrompt: sysPrompt,
       temperature: temp,
       maxTokens: maxTok,
+      reasoningEffort,
+      api: sessionApi,
     };
     setSessions((p) => [ns, ...p]);
     setActiveSessionId(id);
-  }, [models, modelId, selectedProvider, sysPrompt, temp, maxTok]);
+  }, [models, modelId, selectedProvider, sysPrompt, temp, maxTok, reasoningEffort, sessionApi]);
 
   const deleteSession = useCallback(
     (id: string) => {

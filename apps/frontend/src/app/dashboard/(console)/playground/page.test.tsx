@@ -1286,6 +1286,19 @@ describe('PlaygroundPage', () => {
     const call = fetchWithAuth.mock.calls.find(([, path]) => path === '/internal/playground/chat');
     const body = JSON.parse((call?.[2] as { body: string }).body);
     expect(body.reasoning_effort).toBe('high');
+
+    // A new chat asks the same way: same effort, same format.
+    chooseOption('API', 'Responses');
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    await sendPrompt('again');
+    await waitFor(() => {
+      const next = fetchWithAuth.mock.calls.find(
+        ([, path]) => path === '/internal/playground/responses',
+      );
+      expect(JSON.parse((next?.[2] as { body: string }).body).reasoning).toMatchObject({
+        effort: 'high',
+      });
+    });
   });
 
   it('shows Python first, then the cURL form of the selected API', async () => {

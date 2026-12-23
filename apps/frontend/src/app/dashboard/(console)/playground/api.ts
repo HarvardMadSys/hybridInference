@@ -229,7 +229,15 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
       if (typeof usage.output_tokens === 'number' && usage.output_tokens) {
         result.tokens = usage.output_tokens;
       }
-      if (typeof response.status === 'string') result.finishReason = response.status;
+      if (typeof response.status === 'string') {
+        const reason = asRecord(response.incomplete_details).reason;
+        result.finishReason =
+          reason === 'max_output_tokens'
+            ? 'length'
+            : reason === 'content_filter'
+              ? reason
+              : response.status;
+      }
     } else if (event.type === 'response.failed') {
       result.error = errorMessage(response.error) ?? 'The upstream reported an error.';
     } else if (event.type === 'error') {
@@ -264,7 +272,7 @@ export function parseStreamEvent(api: PlaygroundApi, parsed: unknown): StreamEve
         result.tokens = usage.output_tokens;
       }
       if (typeof delta.stop_reason === 'string' && delta.stop_reason) {
-        result.finishReason = delta.stop_reason;
+        result.finishReason = delta.stop_reason === 'max_tokens' ? 'length' : delta.stop_reason;
       }
     } else if (event.type === 'error') {
       result.error = errorMessage(event.error) ?? 'The upstream reported an error.';
