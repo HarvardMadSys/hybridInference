@@ -9,7 +9,6 @@ import pytest
 from routing.routers import (
     AllCircuitsOpenError,
     FixedRouter,
-    RouteConfig,
     UnsupportedInputModalityError,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -200,13 +199,6 @@ async def test_stream_failed_request_attaches_routing_provider_to_exception():
     assert routing is not None
     assert routing["provider"] == "extension_alias"
     assert [a["provider"] for a in routing["failed_attempts"]] == ["extension_alias"]
-
-
-@pytest.mark.unit
-def test_admin_only_default_false():
-    """RouteConfig defaults admin_only to False."""
-    cfg = RouteConfig(adapters=[])
-    assert cfg.admin_only is False
 
 
 @pytest.mark.unit

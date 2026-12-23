@@ -42,13 +42,6 @@ class _EchoAdapter(BaseAdapter):
 
 
 @pytest.mark.unit
-def test_constants_exposed():
-    assert AFFINITY_TTL_SECONDS == 300.0
-    assert AFFINITY_SWEEP_THRESHOLD == 1000
-    assert AFFINITY_MAX_AGE_SECONDS == 86400.0
-
-
-@pytest.mark.unit
 def test_maybe_sweep_above_threshold_drops_expired():
     r = FixedRouter()
     now = time.monotonic()

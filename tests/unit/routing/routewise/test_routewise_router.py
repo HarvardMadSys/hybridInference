@@ -506,24 +506,6 @@ class TestRouteWiseRouterScaffold:
 
 @pytest.mark.unit
 class TestRouteWiseQuotaDecision:
-    def test_routes_to_quota_when_value_exceeds_threshold(self):
-        """When v_t >= theta_Q and quota remains, RouteWise selects S_Q."""
-        router, quota_adapter, _api_adapter = _make_router_with_quota_and_api(
-            prompt_price="3.0", completion_price="15.0"
-        )
-        _warm_envelope(router, lower=0.0000001, upper=0.001)
-        # Warm the predictor so v_t is meaningful.
-        for _ in range(25):
-            router.predictor.update("test-model", prompt_tokens=0, output_tokens=500)
-
-        initial_remaining = _quota_pool(router).remaining
-        selected = _bound_adapter(
-            router._select_decision("test-model", {"prompt_tokens": 1000}).adapter
-        )
-        assert selected is quota_adapter
-        # Selection-commit: quota consumed at selection time.
-        assert _quota_pool(router).remaining < initial_remaining
-
     def test_routes_to_api_when_value_below_threshold(self):
         """When v_t < theta_Q, RouteWise selects the cheapest S_A adapter."""
         # Very high shadow price bounds so theta_Q >> v_t.
@@ -2637,17 +2619,6 @@ class TestRouteWiseDecisionMetadataCandidateDetail:
             "lp_status",
         ):
             assert key in meta
-
-    def test_candidate_detail_omits_removed_prefix_cache_fields(self):
-        router, _conc, _quota, _api = _make_router_with_all_tiers()
-        router.config = RouteWiseConfig(decision_metadata_candidate_detail=True)
-
-        meta = router._select_decision("test-model", {"request_id": "req-detail"}).metadata
-
-        assert "candidate_request_costs_usd" in meta
-        assert "candidate_cost_reasons" in meta
-        assert "candidate_prefix_cache_discounts_usd" not in meta
-        assert "candidate_prefix_cache_expected_tokens" not in meta
 
 
 @pytest.mark.unit

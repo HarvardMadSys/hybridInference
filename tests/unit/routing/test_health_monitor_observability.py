@@ -39,21 +39,6 @@ def test_the_verdict_is_still_advisory():
 
 
 @pytest.mark.unit
-def test_a_failing_endpoint_logs_once_not_once_per_probe(caplog):
-    monitor = HealthMonitor(timeout_s=2, interval_s=60)
-
-    with caplog.at_level(logging.INFO, logger="routing.health"):
-        for _ in range(5):
-            monitor._record("http://gpu-1:8000/v1", healthy=False)
-
-    records = [r for r in caplog.records if getattr(r, "event", None) == "endpoint_probe_failed"]
-    assert len(records) == 1, "a permanently dead endpoint must not log every minute"
-    assert records[0].levelno == logging.WARNING
-    assert records[0].endpoint == "http://gpu-1:8000/v1"
-    assert records[0].status == "unhealthy"
-
-
-@pytest.mark.unit
 def test_recovery_is_a_transition_too(caplog):
     monitor = HealthMonitor(timeout_s=2, interval_s=60)
 

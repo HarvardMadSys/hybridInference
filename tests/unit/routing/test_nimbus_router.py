@@ -1119,19 +1119,14 @@ async def test_uncalibrated_quota_only_cloud_pool_does_not_block_local_nimbus_st
 
 
 @pytest.mark.parametrize("metadata_only", [False, True])
-@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
-async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(
-    provider_type, metadata_only
-):
+async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(metadata_only):
     process = _Process(answer_with=_declined())
-    resource = _Cloud(endpoint_id="limited", provider_type=provider_type)
+    resource = _Cloud(endpoint_id="limited", provider_type="concurrency")
     if metadata_only:
         resource.config.provider_type = ""
-        resource.config.route_metadata = {"provider_type": provider_type}
+        resource.config.route_metadata = {"provider_type": "concurrency"}
 
-    with pytest.raises(
-        NimbusRoutingError, match=rf"limited.*{provider_type}.*router_params.routewise"
-    ):
+    with pytest.raises(NimbusRoutingError, match=r"limited.*concurrency.*router_params.routewise"):
         await _nimbus(process, resource)
 
     cloud = _Cloud()

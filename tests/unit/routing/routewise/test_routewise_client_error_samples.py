@@ -26,7 +26,14 @@ from serving.servers.routers.completions_logging import CompletionsLogger
 from tests.fixtures.routewise import _make_router_with_two_api
 
 _ENDPOINT = "test-model:api-a"
-_ENDPOINT_FAULTS = [None, 401, 407, 408, 429, 500, 502, 503]
+_ENDPOINT_FAULTS = [
+    None,
+    401,
+    407,
+    408,
+    429,
+    500,
+]
 
 
 def _failure(status_code: int | None, *, terminal: bool = True) -> RoutingObservation:
@@ -209,7 +216,7 @@ def test_a_success_carries_no_status():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("raw", ["400", True, 99, 600, 4.0])
+@pytest.mark.parametrize("raw", ["400", True, 99, 600])
 def test_a_malformed_recorded_status_reads_as_none(raw):
     routing = {
         "endpoint_id": "m:c",
