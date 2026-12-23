@@ -75,10 +75,6 @@ router = APIRouter(prefix="/admin")
 
 _PATH = "/experiments"
 
-#: The summaries read recently, which ``experiment_control`` keeps for every
-#: caller of the results.
-_SUMMARY_CACHE = control.SUMMARY_CACHE
-
 
 # -- confirmation and audit ---------------------------------------------------
 

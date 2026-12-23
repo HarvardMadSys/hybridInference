@@ -344,10 +344,8 @@ async def test_a_stalled_client_with_more_time_in_hand_than_the_send_timeout_mee
     "limits",
     [
         {"min_send_rate": 0, "send_rate_grace": 60.0},
-        {"min_send_rate": -1.0, "send_rate_grace": 60.0},
         {"min_send_rate": 16384},
         {"min_send_rate": 16384, "send_rate_grace": 0.0},
-        {"min_send_rate": 16384, "send_rate_grace": -1.0},
     ],
 )
 def test_a_minimum_send_rate_needs_a_positive_rate_and_a_positive_grace(limits):

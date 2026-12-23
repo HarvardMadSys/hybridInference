@@ -248,7 +248,8 @@ class ModelConfig:
     pricing_currency: Literal["USD", "CNY"] = "USD"
     # Output processor override for OpenAICompatAdapter.
     # When set, bypasses auto-detection based on model ID.
-    # Values: "default", "glm", "qwen_coder", "think_block".
+    # Values: "default", "glm", "qwen_coder", "think_block",
+    # "reasoning_extract".
     processor: str | None = None
     # Auth/header overrides for OpenAICompatAdapter-like providers.
     use_bearer_auth: bool = True

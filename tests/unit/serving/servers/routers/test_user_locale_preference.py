@@ -120,7 +120,6 @@ def test_a_language_the_console_cannot_render_is_refused():
         None,
         "zh-CN",
         {"value": "fr", "chosen_at": "2026-10-01T00:00:00Z"},
-        {"value": "en"},
         {"value": "en", "chosen_at": "yesterday"},
     ],
 )

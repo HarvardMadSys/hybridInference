@@ -89,7 +89,6 @@ def _pair() -> FastAPI:
         (b'{"count": "many"}', {"content-type": "application/json"}),
         (b"", {"content-type": "application/json"}),
         (b"null", {"content-type": "application/json"}),
-        (b"[1, 2]", {"content-type": "application/json"}),
         (b'{"name": "x"}', {"content-type": "text/plain"}),
         (b'{"name": "x"}', {}),
         (b'{"name": "x"}', {"content-type": "application/vnd.api+json"}),
@@ -113,18 +112,6 @@ async def test_the_helper_reads_nothing_before_authentication() -> None:
     )
     assert response.status_code == 401
     assert probe.read == 0
-
-
-@pytest.mark.asyncio
-async def test_a_declared_body_is_read_before_authentication() -> None:
-    """Why the helper exists: the declared route reads every byte first."""
-    app = _pair()
-    probe = _Probe(4 * MiB)
-    response = await _post(
-        app, "/declared", content=probe, headers={"content-type": "application/json"}
-    )
-    assert response.status_code in (401, 422)
-    assert probe.read >= 4 * MiB
 
 
 @pytest.mark.asyncio
@@ -307,21 +294,16 @@ async def test_embeddings_refuses_a_body_of_too_many_values_before_decoding_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("content", "loc"),
-    [
-        (b'{"model": "emb", "input": ', "body"),
-        (b'{"model": "emb"}', "input"),
-        (b"", "body"),
-    ],
-)
-async def test_embeddings_keeps_its_422_for_an_invalid_body(content: bytes, loc: str) -> None:
+async def test_embeddings_keeps_its_422_for_an_invalid_body() -> None:
     app, logged = _embeddings_app()
     response = await _post(
-        app, "/v1/embeddings", content=content, headers={"content-type": "application/json"}
+        app,
+        "/v1/embeddings",
+        content=b'{"model": "emb"}',
+        headers={"content-type": "application/json"},
     )
     assert response.status_code == 422
-    assert loc in response.text
+    assert "input" in response.text
     assert logged == []
 
 

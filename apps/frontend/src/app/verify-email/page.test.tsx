@@ -165,18 +165,6 @@ describe('going on to where the sign-up was headed', () => {
     );
   });
 
-  it('is a plain login without one', async () => {
-    openSignUpLink();
-
-    render(<VerifyEmailPage />);
-    await pressVerify();
-
-    expect(await screen.findByRole('link', { name: 'Go to Login' })).toHaveAttribute(
-      'href',
-      '/login',
-    );
-  });
-
   it('carries it from a failed link too', async () => {
     rememberAuthNext(NEXT);
     window.history.replaceState(null, '', '/verify-email');

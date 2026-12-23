@@ -48,6 +48,15 @@ def test_cost_calculation_no_cache_price_falls_back_to_prompt_rate() -> None:
     assert cost == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("unset", [None, ""])
+def test_cost_calculation_reads_an_unset_cache_price_as_none_configured(unset) -> None:
+    """Chat charges such a model; Messages and embeddings must not serve it free."""
+    usage = {"prompt_tokens": 1_000_000, "cache_read_tokens": 1000, "cache_write_tokens": 1000}
+    pricing = {"prompt": "3", "input_cache_reads": unset, "input_cache_writes": unset}
+
+    assert calculate_cost(usage, pricing) == pytest.approx(3.0)
+
+
 def test_cost_calculation_invalid_types_returns_none() -> None:
     usage = {"prompt_tokens": "invalid"}
     pricing = {"prompt": "0.15"}

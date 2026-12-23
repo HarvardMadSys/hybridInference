@@ -128,6 +128,14 @@ class TestProviderProfileRunningAggregates:
             / 1000.0
         )
 
+    def test_an_older_replayed_row_does_not_move_the_last_event_back(self):
+        """A peer's probe row can arrive after a newer live sample."""
+        profile = ProviderProfile(endpoint_id="ep1", window_sec=1000.0)
+        profile.record(500.0, 250.0)
+        profile.record(100.0, 300.0)
+
+        assert profile.last_event_time(500.0) == 500.0
+
     def test_aggregates_reset_once_the_window_empties(self):
         profile = ProviderProfile(endpoint_id="ep1", window_sec=5.0)
         profile.record(0.0, 250.0)

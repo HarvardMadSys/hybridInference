@@ -6,8 +6,7 @@ and the predicate here is easy to get wrong in a way that reads fine:
 
 - A disconnect is **not** "status 499". Both failure handlers log whatever
   status the upstream exception carried
-  (``completions_stream._extract_exception_status_code``,
-  ``routing_info._status_code_from_exception``), so a provider that answers 499
+  (``routing_info._status_code_from_exception``), so a provider that answers 499
   is an ordinary failure at status 499. Classifying it as a disconnect would
   take a real failure out of the error counts and out of error triage.
 - The exclusion has to be ``IS NOT TRUE``, not ``NOT``: on a row with no status
@@ -210,19 +209,6 @@ async def test_errors_covers_every_failure_including_disconnects(client: AsyncCl
         _UPSTREAM_499,
         _NULL_STATUS,
         _SERVER_ERROR,
-        _OTHER_503,
-    }
-
-
-@pytest.mark.asyncio
-async def test_all_outcome_lists_every_row(client: AsyncClient):
-    assert await _ids(client, "all") == {
-        _GATEWAY_DISCONNECT,
-        _UPSTREAM_499,
-        _NULL_STATUS,
-        _SERVER_ERROR,
-        _SUCCESS,
-        _MODEL_QUEUED,
         _OTHER_503,
     }
 

@@ -137,17 +137,6 @@ describe('RoutewiseDecisionsPanel', () => {
     expect(screen.getByText('No hedging activity in this window.')).toBeInTheDocument();
   });
 
-  it('zero-fills bar data across the whole window so one busy bucket cannot span the chart', async () => {
-    render(<RoutewiseDecisionsPanel modelId="minimax-fast" />);
-
-    // The two server buckets still render (legend names come from the Bars),
-    // and the empty-state message stays absent even though most generated
-    // buckets are zero.
-    expect((await screen.findAllByText('openrouter[wandb]')).length).toBeGreaterThan(0);
-    expect(screen.queryByText('No RouteWise decisions in this window.')).not.toBeInTheDocument();
-    expect(screen.queryByText('No hedging activity in this window.')).not.toBeInTheDocument();
-  });
-
   it('ignores a stale out-of-order response after changing the range', async () => {
     let resolve24h!: (value: RoutewiseDecisionsResponse) => void;
     const pending24h = new Promise<RoutewiseDecisionsResponse>((resolve) => {

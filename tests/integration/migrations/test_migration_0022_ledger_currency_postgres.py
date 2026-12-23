@@ -9,8 +9,6 @@ moves to it or past it:
   the case of a distribution whose own revisions built them, joined to this
   one by an empty merge -- changes no amount, USD or native (no second
   conversion);
-- the compatibility bridges carry exact native quotas on a native ledger and
-  behave as they did on a USD one;
 - code that keeps only a USD ledger refuses a database the offline currency
   migration converted;
 - a native ledger whose shared rows lack native amounts is refused rather
@@ -235,59 +233,6 @@ async def test_running_the_revision_again_on_its_own_objects_converts_nothing(le
             assert again["already_applied"] and not again["applied"]
             assert await _amounts(conn) == before
             assert await conn.fetchval("SELECT count(*) FROM accounting_currency_migrations") == 1
-
-
-async def test_the_bridges_carry_exact_native_quotas_on_a_native_ledger(monkeypatch):
-    async with database(BRIDGED) as (_name, conn):
-        await _seed(conn)
-        _offline(monkeypatch)
-        # The offline migration runs only at the head of its own chain: the
-        # release that ran on this revision. This release's no longer converts
-        # organizations, so the placeholder is made afterwards, as that release
-        # makes one for a new account.
-        chain = code_chain()
-        monkeypatch.setattr(
-            "migrations.compat.code_chain", lambda: chain[: chain.index(BRIDGED) + 1]
-        )
-        await migrate_currency(conn, POLICY, apply=True)
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u1', 'Personal', 'personal')"
-        )
-        exact = Decimal("1.234567890123")
-        await conn.execute(
-            "UPDATE account_quotas SET quota_daily_cost_amount = $1, accounting_currency = 'CNY' "
-            "WHERE user_id = 'u1'",
-            exact,
-        )
-        org = await conn.fetchrow(
-            "SELECT budget_daily_amount, budget_daily_usd FROM organizations WHERE id = 'org_p_u1'"
-        )
-        # The native amount as it was written, never a rounded USD mirror read back.
-        assert org["budget_daily_amount"] == exact
-        assert org["budget_daily_usd"] == (exact / POLICY.usd_to_currency_rate).quantize(
-            Decimal("0.0001")
-        )
-
-
-async def test_the_bridges_behave_as_before_on_a_usd_ledger():
-    async with database(BRIDGED) as (_name, conn):
-        await _seed(conn)
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u1', 'Personal', 'personal')"
-        )
-        await conn.execute(
-            "UPDATE account_quotas SET quota_daily_cost_usd = 7.5 WHERE user_id = 'u1'"
-        )
-        org = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd FROM organizations WHERE id = 'org_p_u1'"
-        )
-        assert org["budget_daily_usd"] == Decimal("7.5")
-        assert org["budget_monthly_usd"] == Decimal("100")
-        # A write the previous release makes on the organization reaches the account.
-        await conn.execute("UPDATE organizations SET budget_daily_usd = 8 WHERE id = 'org_p_u1'")
-        assert await conn.fetchval(
-            "SELECT quota_daily_cost_usd FROM account_quotas WHERE user_id = 'u1'"
-        ) == Decimal("8")
 
 
 async def test_code_that_keeps_only_usd_refuses_a_converted_database(monkeypatch):

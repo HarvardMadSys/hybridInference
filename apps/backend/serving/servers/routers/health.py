@@ -121,18 +121,6 @@ def _endpoint_is_degraded(endpoint_status: dict[str, Any]) -> bool:
     run, so the endpoint keeps reporting degraded until it actually serves one:
     no other failure is evidence the credential works, least of all the pool
     exhaustion the rejections themselves cause.
-
-    Known coverage limit — this verdict is only as wide as the traffic that
-    reaches ``EndpointHealthRegistry``, which today means the router-driven
-    surfaces (``/v1/...``). The Anthropic-native surface
-    (``/anthropic/v1/messages``) picks ``route.adapters[0]`` and calls the adapter
-    directly, so it records neither success nor failure and never consults
-    ``allow_request``: a model whose traffic is entirely Anthropic-native can be
-    fully broken while every endpoint here still reads healthy, and once /v1
-    traffic does open the circuit that surface keeps hitting the dead endpoint.
-    Pre-existing (this function only reports what the registry knows); wiring it
-    up is a routing change, not a reporting one, and recording only its failures
-    would skew availability rather than fix it.
     """
     availability = endpoint_status.get("availability")
     if endpoint_status.get("circuit_state") == "open":
@@ -307,6 +295,17 @@ async def root() -> dict[str, Any]:
     }
 
 
+def _database_failed_at_startup(store_health: dict[str, Any]) -> bool:
+    """Whether no store was built although this deployment wants a database.
+
+    A deployment that asked for no database is healthy without one. One whose
+    database failed to come up at startup reaches the identical state --
+    :func:`_test_store_health` cannot tell them apart -- and reporting it
+    healthy or ready is how an outage looks fine to a load balancer.
+    """
+    return not store_health["database_configured"] and database_enabled()
+
+
 def _for_caller(body: dict[str, Any], admin: bool) -> dict[str, Any]:
     """*body* for an administrator; for anyone else, only its ``status``.
 
@@ -367,18 +366,11 @@ async def _health_body(
     db_connected = store_health["healthy"]
 
     if not store_health["database_configured"]:
-        # No store was built. Two ways to arrive here and they are not the same
-        # answer: a deployment that asked for no database is healthy without
-        # one, while a deployment whose database failed to come up at startup
-        # reaches the identical state — `_test_store_health` cannot tell them
-        # apart, and reporting the second as healthy is how an outage looks
-        # fine to a load balancer.
-        #
         # Checked before `db_connected` because _test_store_health reports an
         # unconfigured database as healthy; reading `healthy` first made this
         # branch unreachable and claimed a connected database that never
         # existed.
-        if database_enabled():
+        if _database_failed_at_startup(store_health):
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
             return {
                 "status": "unhealthy",
@@ -470,6 +462,10 @@ async def _ready_body(
     # The probe /health shares: at most HEALTH_PROBE_TTL_SEC old.
     store_health = await _cached_store_health(op_store, log_store)
 
+    if _database_failed_at_startup(store_health):
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "not_ready", "reason": "database_unavailable_at_startup"}
+
     if store_health["all_healthy"]:
         return {
             "status": "ready",
@@ -513,16 +509,16 @@ async def deep_health(
 
     # The probe /health shares: at most HEALTH_PROBE_TTL_SEC old.
     store_health = await _cached_store_health(op_store, log_store)
-    db_connected = store_health["healthy"]
+    db_connected = store_health["healthy"] and not _database_failed_at_startup(store_health)
 
     provider_status = (
         router_exec.get_provider_status() if hasattr(router_exec, "get_provider_status") else {}
     )
 
     overall = "healthy"
-    if not db_connected and store_health["database_configured"]:
+    if not db_connected:
         overall = "unhealthy"
-    elif db_connected:
+    else:
         for _p, s in provider_status.items():
             if _endpoint_is_degraded(s):
                 overall = "degraded"
@@ -630,7 +626,7 @@ async def get_routing(
 
     Anyone sees each published route's provider and weight. Only an
     administrator (:func:`_admin_caller`) also sees its upstream ``base_url``
-    and the routing file's probe results, which are keyed by endpoint URL;
+    and the routing manager's probe results, which are keyed by endpoint URL;
     ``GET /admin/routing`` adds the unpublished routes.
     """
     show_addresses = admin is True

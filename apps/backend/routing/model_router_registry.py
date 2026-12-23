@@ -1,14 +1,13 @@
-"""Per-model router registry with YAML-config-driven dispatch.
+"""Per-model router registry driven by the model catalog.
 
-Reads each model's ``router`` and ``router_params`` from the parsed
-``models.yaml`` config. Fixed routing reuses the process-scoped router passed
-at construction; other strategies are constructed through
-``routing.strategies.build_router``. Routers are cached per model_id, so the
-first ``get_router(model_id)`` call pays the construction cost and subsequent
-calls return the same instance.
+Reads each model's ``router`` and ``router_params`` from ``MODEL_CATALOG``.
+Fixed routing reuses the process-scoped router passed at construction; other
+strategies are constructed through ``routing.strategies.build_router``. Routers
+are cached per model_id, so the first ``get_router(model_id)`` call pays the
+construction cost and subsequent calls return the same instance.
 
-When a model omits ``router:``, ``default_router_name`` (typically read
-from ``routing.yaml``'s ``default_router`` field) is used.
+When a model omits ``router``, ``default_router_name`` (read from
+``ROUTING_POLICY``'s ``default_router``) is used.
 """
 
 from __future__ import annotations
@@ -100,7 +99,7 @@ class RouterRuntimeOverride:
 
 
 class ModelRouterRegistry:
-    """Maps ``model_id -> RouterProtocol`` via per-model YAML configuration.
+    """Maps ``model_id -> RouterProtocol`` from each model's catalog entry.
 
     Args:
         models_config: Mapping ``{model_id: per_model_dict}``.  Each
@@ -559,14 +558,29 @@ class ModelRouterRegistry:
         return list(self._cache.values())
 
     def refresh_route_tables(self) -> None:
-        """Refresh each unique cached router that exposes the capability."""
+        """Refresh each unique cached router that exposes the capability.
+
+        A router that refuses its new routes keeps the old ones. Every other
+        router is still refreshed before the first error is raised, so one
+        model's bad route cannot hold back another's weights or disabled
+        providers.
+        """
         seen_ids: set[int] = set()
+        first_error: Exception | None = None
         for router in tuple(self._cache.values()):
             if id(router) in seen_ids:
                 continue
             seen_ids.add(id(router))
             if isinstance(router, RouteTableRefreshable):
-                router.refresh_route_table()
+                try:
+                    router.refresh_route_table()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    else:
+                        logger.exception("Another router failed to refresh its routes")
+        if first_error is not None:
+            raise first_error
 
     def configured_model_ids(self) -> list[str]:
         """Return model ids known to the registry config."""

@@ -110,6 +110,19 @@ describe('a deployment’s view', () => {
     expect(view.kpis.memory_total_mb).toBe(160_000);
   });
 
+  it('leaves out the last figures of an engine that is offline', () => {
+    const data = dashboard();
+    data.sglang = data.sglang.map((s) =>
+      s.id === 'node-a-code' ? { ...s, status: 'offline', num_queue_reqs: 3000 } : s,
+    );
+    const view = filterDash(data, 'code-model');
+    expect(view.kpis.queue_reqs).toBe(0);
+    expect(view.kpis.running_reqs).toBe(0);
+    expect(view.kpis.used_tokens).toBe(0);
+    expect(view.kpis.max_tokens).toBe(0);
+    expect(viewFleet(view)).not.toBe('degraded');
+  });
+
   it('is the whole snapshot when no deployment is chosen', () => {
     const data = dashboard();
     const view = filterDash(data, '');

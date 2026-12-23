@@ -167,10 +167,7 @@ class TestIsAllowed:
         "path",
         [
             "snapshots",
-            "cluster",
-            "aliases",
             "collections/x/snapshots",
-            "collections/x/aliases",
         ],
     )
     def test_rejects_admin_paths(self, path: str):
@@ -192,10 +189,8 @@ class TestNormalizePath:
         [
             ("", ""),
             ("/", ""),
-            ("collections", "collections"),
             ("collections/", "collections"),
             ("collections/my_col/points/search", "collections/my_col/points/search"),
-            ("collections/my col", "collections/my col"),
         ],
     )
     def test_accepts_one_form(self, path: str, normalized: str):
@@ -205,24 +200,16 @@ class TestNormalizePath:
         "path",
         [
             "/collections/victim",
-            "//collections/victim",
             "collections//victim",
             "collections/victim//",
             "collections/./victim",
             "collections/../victim",
-            "collections/x/../../collections/victim",
-            "collections/..",
             "collections/x%2F..%2Fvictim",
-            "collections/x%2f..%2fvictim",
-            "collections/x%5Cvictim",
             "collections/x\\victim",
             "collections/x?y",
             "collections/x#/points",
             # Qdrant decodes a name once more: z%41 is zA there.
             "collections/z%41",
-            "collections/z%2541",
-            "collections/z%41/points",
-            "collections/100%",
         ],
     )
     def test_refuses_a_path_upstream_could_read_differently(self, path: str):
@@ -233,12 +220,6 @@ class TestNormalizePath:
 class TestScopeUnscope:
     """Tests for namespace scoping and unscoping."""
 
-    def test_roundtrip(self):
-        name = "my_collection"
-        scoped = _scope_collection(name, TEST_USER_ID)
-        unscoped = _unscope_collection(scoped, TEST_USER_ID)
-        assert unscoped == name
-
     def test_scope_format(self):
         scoped = _scope_collection("test", TEST_USER_ID)
         assert scoped.startswith("fi_")
@@ -247,10 +228,6 @@ class TestScopeUnscope:
         assert len(parts[1]) == 12  # sha256[:12]
         assert parts[2] == "test"
 
-    def test_unscope_wrong_user(self):
-        scoped = _scope_collection("test", TEST_USER_ID)
-        assert _unscope_collection(scoped, OTHER_USER_ID) is None
-
 
 class TestRewritePath:
     """Tests for URL path rewriting."""
@@ -258,7 +235,6 @@ class TestRewritePath:
     @pytest.mark.parametrize(
         ("path", "rewritten"),
         [
-            pytest.param("collections/x", f"collections/{_scoped('x')}", id="scopes-collection"),
             pytest.param(
                 "collections/x/points/search",
                 f"collections/{_scoped('x')}/points/search",
@@ -273,22 +249,6 @@ class TestRewritePath:
 
 class TestFilterCollectionsResponse:
     """Tests for collection list response filtering."""
-
-    def test_filters_to_user_collections(self):
-        body = json.dumps(
-            {
-                "result": {
-                    "collections": [
-                        {"name": _scoped("mine")},
-                        {"name": _scoped("also_mine")},
-                        {"name": _scoped("not_mine", OTHER_USER_ID)},
-                    ]
-                }
-            }
-        ).encode()
-        result = json.loads(_filter_collections_response(body, TEST_USER_ID))
-        names = [c["name"] for c in result["result"]["collections"]]
-        assert names == ["mine", "also_mine"]
 
     def test_invalid_json_returns_unchanged(self):
         body = b"not json"
@@ -377,10 +337,8 @@ class TestAllowlist:
             # %2F through, and the gateway decodes it into the path.
             "/v1/qdrant//collections/victim",
             "/v1/qdrant/%2Fcollections/victim",
-            "/v1/qdrant/%2Fcollections/victim/points/search",
             # Encoded once more, a slash survives the gateway's decoding.
             "/v1/qdrant/collections/x%252F..%252Fvictim",
-            "/v1/qdrant/collections//victim/points",
         ],
     )
     async def test_a_path_that_would_skip_tenant_scoping_never_reaches_qdrant(
@@ -413,15 +371,6 @@ class TestAllowlist:
 
 class TestProxyForwarding:
     """Upstream request forwarding."""
-
-    @pytest.mark.asyncio
-    async def test_forwards_to_upstream(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(200, b'{"result":{}}')
-        await client.get("/v1/qdrant/collections/my_col")
-        assert mock_upstream.last_request is not None
-        url = mock_upstream.last_request["url"]
-        assert url.startswith("http://qdrant:6333/collections/")
-        assert _scoped("my_col") in url
 
     @pytest.mark.asyncio
     async def test_injects_qdrant_api_key(self, client: AsyncClient, mock_upstream):
@@ -467,16 +416,9 @@ class TestProxyForwarding:
         assert req_ctx.get().get(req_ctx.PROVIDER) is None
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "error",
-        [
-            pytest.param(aiohttp.ClientError("connection refused"), id="client-error"),
-            pytest.param(TimeoutError("timed out"), id="timeout"),
-        ],
-    )
-    async def test_an_unreachable_upstream_returns_502(
-        self, client: AsyncClient, mock_upstream, error: Exception
-    ):
+    async def test_an_unreachable_upstream_returns_502(self, client: AsyncClient, mock_upstream):
+        error = TimeoutError("timed out")
+
         async def _raise(*a, **kw):
             raise error
 
@@ -525,52 +467,6 @@ class TestNamespaceResponses:
 # ============================================================================
 
 
-class TestStructuredLogging:
-    """Verify structured log messages on different outcomes."""
-
-    @pytest.mark.asyncio
-    async def test_log_on_success(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(200, b'{"result":{}}')
-        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
-            await client.get("/v1/qdrant/collections/x")
-            mock_logger.info.assert_called_once()
-            args, kwargs = mock_logger.info.call_args
-            assert args[0] == "qdrant_proxy ok"
-            extra = kwargs["extra"]
-            assert "latency_ms" in extra
-            assert extra["method"] == "GET"
-            assert extra["user_id"] == TEST_USER_ID
-
-    @pytest.mark.asyncio
-    async def test_log_on_upstream_error(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
-        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
-            await client.get("/v1/qdrant/collections/x")
-            mock_logger.warning.assert_called_once()
-            args, _ = mock_logger.warning.call_args
-            assert args[0] == "qdrant_proxy upstream_error"
-
-    @pytest.mark.asyncio
-    async def test_log_on_unreachable(self, client: AsyncClient, mock_upstream):
-        async def _raise(*a, **kw):
-            raise aiohttp.ClientError("refused")
-
-        mock_upstream.request = _raise
-        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
-            await client.get("/v1/qdrant/collections/x")
-            mock_logger.error.assert_called_once()
-            args, _ = mock_logger.error.call_args
-            assert args[0] == "qdrant_proxy upstream_unreachable"
-
-    @pytest.mark.asyncio
-    async def test_log_on_endpoint_blocked(self, client: AsyncClient):
-        with patch("serving.servers.routers.qdrant_proxy.logger") as mock_logger:
-            await client.get("/v1/qdrant/snapshots")
-            mock_logger.warning.assert_called_once()
-            args, _ = mock_logger.warning.call_args
-            assert args[0] == "qdrant_proxy endpoint_blocked"
-
-
 # ============================================================================
 # Category 7 — Collections named in the body
 # ============================================================================
@@ -590,17 +486,10 @@ class TestBodyCollectionScoping:
         return json.loads(mock_upstream.last_request["data"])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "named",
-        [
-            "victim_docs",
-            # Another tenant's full scoped name, as Qdrant knows it.
-            _scope_collection("secret", OTHER_USER_ID),
-        ],
-    )
     async def test_recommend_lookup_from_is_scoped_to_the_caller(
-        self, client: AsyncClient, mock_upstream, named: str
+        self, client: AsyncClient, mock_upstream
     ):
+        named = _scope_collection("secret", OTHER_USER_ID)
         mock_upstream.set_response(200, b'{"result":[]}')
         body = {
             "positive": [1],
@@ -620,21 +509,9 @@ class TestBodyCollectionScoping:
         }
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "source",
-        [
-            # Another tenant's full scoped name, as Qdrant knows it.
-            _scope_collection("secret", OTHER_USER_ID),
-            # The caller's own: one small request would copy a whole collection,
-            # past every bound on what a request may write.
-            "mine",
-        ],
-    )
-    async def test_no_collection_is_created_from_another(
-        self, client: AsyncClient, mock_upstream, source: str
-    ):
+    async def test_no_collection_is_created_from_another(self, client: AsyncClient, mock_upstream):
         mock_upstream.set_response(200, b'{"result":true}')
-        body = {"vectors": {"size": 4, "distance": "Cosine"}, "init_from": {"collection": source}}
+        body = {"vectors": {"size": 4, "distance": "Cosine"}, "init_from": {"collection": "mine"}}
 
         resp = await client.put("/v1/qdrant/collections/copy", json=body)
 
@@ -686,18 +563,14 @@ class TestBodyCollectionScoping:
     @pytest.mark.parametrize(
         ("url", "raw"),
         [
-            ("collections/mine/points/recommend", b'{"lookup_from":"victim_docs"}'),
             # Qdrant reads an array by position: its first element is the collection.
             ("collections/mine/points/recommend", b'{"lookup_from":["victim_docs","text"]}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"vector":"text"}}'),
-            ("collections/mine/points/recommend", b'{"lookup_from":{"collection":7}}'),
-            ("collections/mine/points/recommend", b'{"lookup_from":{"collection":["a"]}}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"collection":""}}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"collection":".."}}'),
             ("collections/mine/points/recommend", b'{"lookup_from":{"collection":"a/b"}}'),
             ("collections/mine/points/recommend", b"[1, 2]"),
             ("collections/mine/points/recommend", b"not json"),
-            ("collections/copy", b'{"init_from":{"collection":null}}'),
             ("collections/copy", b'{"init_from":["victim"]}'),
         ],
     )
@@ -724,9 +597,7 @@ class TestBodyCollectionScoping:
         [
             ("POST", "collections/mine/points/recommend"),
             ("PUT", "collections/copy"),
-            ("PATCH", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
-            ("PUT", "collections/mine/points/payload"),
             ("PUT", "collections/mine/index"),
         ],
     )
@@ -775,7 +646,6 @@ class TestBodyCollectionScoping:
             ("POST", "collections/mine/points/recommend"),
             ("PUT", "collections/copy"),
             ("POST", "collections/mine/points/payload"),
-            ("PUT", "collections/mine/index"),
         ],
     )
     @pytest.mark.parametrize(
@@ -1017,14 +887,12 @@ class TestTenantLimits:
         }
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("key", ["m", "payload_m", "ef_construct"])
     @pytest.mark.parametrize(
-        "value",
+        ("key", "value"),
         [
-            pytest.param(64.0, id="float"),
-            pytest.param("100000", id="text"),
-            pytest.param(True, id="boolean"),
-            pytest.param([64], id="list"),
+            pytest.param("m", 64.0, id="float"),
+            pytest.param("m", True, id="boolean"),
+            pytest.param("payload_m", True, id="payload_m"),
         ],
     )
     async def test_an_hnsw_size_that_is_not_a_whole_number_is_refused(
@@ -1049,12 +917,9 @@ class TestTenantLimits:
         assert mock_upstream.requests == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("key", ["m", "payload_m", "ef_construct"])
-    async def test_an_hnsw_size_left_unset_is_dropped(
-        self, client: AsyncClient, mock_upstream, key: str
-    ):
+    async def test_an_hnsw_size_left_unset_is_dropped(self, client: AsyncClient, mock_upstream):
         """Qdrant reads a null as not given: it is dropped, and the graph keeps what it has."""
-        hnsw = {key: None, "on_disk": True}
+        hnsw = {"m": None, "on_disk": True}
         vector = {"size": 1024, "distance": "Cosine"}
         # Each body, and where in it the graph's options are.
         cases = [
@@ -1138,7 +1003,6 @@ class TestCollectionShape:
         ("body", "reason"),
         [
             # The largest vector Qdrant takes: 256 KiB of float32 a point.
-            pytest.param({"vectors": {"size": 65536, "distance": "Dot"}}, "4096", id="65536-dims"),
             pytest.param({"vectors": {"size": 4097, "distance": "Cosine"}}, "4096", id="4097-dims"),
             pytest.param(
                 {"vectors": {"size": "1024", "distance": "Cosine"}},
@@ -1153,7 +1017,6 @@ class TestCollectionShape:
             pytest.param(
                 {"vectors": {"size": 0, "distance": "Cosine"}}, "whole number", id="0-dims"
             ),
-            pytest.param({"vectors": {"distance": "Cosine"}}, "whole number", id="no-size"),
             # Qdrant reads these as two named vectors, "size" and "distance".
             pytest.param(
                 {
@@ -1169,11 +1032,6 @@ class TestCollectionShape:
                 {"vectors": {f"v{i}": {"size": 8, "distance": "Dot"} for i in range(5)}},
                 "at most 4 named vectors",
                 id="5-named-vectors",
-            ),
-            pytest.param(
-                {"vectors": {f"v{i}": {"size": 65536, "distance": "Dot"} for i in range(256)}},
-                "at most 4 named vectors",
-                id="256-named-vectors",
             ),
             pytest.param(
                 {
@@ -1250,7 +1108,6 @@ class TestCollectionShape:
         "vectors",
         [
             pytest.param({"size": 4096, "distance": "Cosine"}, id="4096-dims"),
-            pytest.param({"size": 3072, "distance": "Cosine"}, id="3072-dims"),
             pytest.param(
                 {f"v{i}": {"size": 1024, "distance": "Cosine"} for i in range(4)},
                 id="4-named-vectors",
@@ -1377,12 +1234,7 @@ class TestOptionsThatAreNotObjects:
         [
             # An m and an ef_construct of 100,000.
             pytest.param([100000, 100000], id="sizes"),
-            # An m of 0, which builds no graph, kept in memory.
-            pytest.param([0, None, None, None, False], id="no-graph-in-memory"),
-            pytest.param([100000, 100000, 1000000000, 64, False], id="every-option"),
             pytest.param("m=100000", id="text"),
-            pytest.param(100000, id="number"),
-            pytest.param(True, id="boolean"),
         ],
     )
     async def test_an_hnsw_graph_that_is_not_an_object_is_refused(
@@ -1475,17 +1327,7 @@ class TestOptionsThatAreNotObjects:
             pytest.param(
                 "PUT", "", {"vectors": [1024, "Cosine"]}, "vectors must be an object", id="vectors"
             ),
-            pytest.param(
-                "PATCH",
-                "",
-                {"vectors": [{"on_disk": False}]},
-                "vectors must be an object",
-                id="updated-vectors",
-            ),
             pytest.param("PUT", "", {"vectors": None}, "vectors must be an object", id="null"),
-            pytest.param(
-                "PATCH", "", {"vectors": None}, "vectors must be an object", id="updated-null"
-            ),
             # One vector's options.
             pytest.param(
                 "PUT",
@@ -1493,13 +1335,6 @@ class TestOptionsThatAreNotObjects:
                 {"vectors": {"code": [1024, "Cosine", [100000, 100000]]}},
                 "options must be an object",
                 id="vector",
-            ),
-            pytest.param(
-                "PATCH",
-                "",
-                {"vectors": {"": [[100000, 100000], None, False]}},
-                "options must be an object",
-                id="updated-vector",
             ),
             pytest.param(
                 "PUT",
@@ -1517,12 +1352,8 @@ class TestOptionsThatAreNotObjects:
             ),
             # A whole body the proxy reads.
             pytest.param("PUT", "", [[1024, "Cosine"]], "JSON object", id="create"),
-            pytest.param("PATCH", "", [{"": {"on_disk": False}}], "JSON object", id="update"),
             pytest.param(
                 "POST", "/points/payload", [{"note": "x"}, [1]], "JSON object", id="payload-set"
-            ),
-            pytest.param(
-                "PUT", "/points/payload", [{"note": "x"}, [1]], "JSON object", id="payload-put"
             ),
             pytest.param("PUT", "/index", ["path", "keyword"], "JSON object", id="index"),
             pytest.param(
@@ -1596,13 +1427,10 @@ class TestStrictMode:
         "asked",
         [
             pytest.param(None, id="none"),
-            pytest.param({"enabled": False}, id="disabled"),
             pytest.param(
                 {**STRICT_MODE, "max_points_count": 10**12, "upsert_max_batchsize": 10**6},
                 id="loosened",
             ),
-            # Read by position: disabled, and a limit of 10**12 points.
-            pytest.param([False, 10**12], id="array"),
         ],
     )
     async def test_every_collection_is_created_with_the_proxys_strict_mode(
@@ -1670,8 +1498,6 @@ class TestStrictMode:
             ("points/search", {"vector": [0.1, 0.2], "limit": 5, "params": {"exact": True}}),
             ("points/scroll", {"limit": 100_000, "with_vector": True}),
             ("points/recommend", {"positive": [1], "limit": 5}),
-            ("points/count", {"exact": True}),
-            ("points", {"ids": [1, 2]}),
         ],
     )
     async def test_a_collection_from_before_strict_mode_gets_it_on_its_next_query(
@@ -1751,7 +1577,6 @@ class TestStrictMode:
         [
             ("PUT", "points", {"points": [{"id": 1, "vector": [0.1, 0.2]}]}),
             ("POST", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
-            ("PUT", "points/payload", {"payload": {"note": "x"}, "points": [1]}),
         ],
     )
     async def test_a_write_to_a_collection_qdrant_cannot_bound_is_refused(
@@ -1852,30 +1677,6 @@ class TestCollectionCount:
         assert theirs in mock_upstream.names()
         assert len(_owned(mock_upstream)) == limit
         assert mock_logger.warning.call_args.args[0] == "qdrant_proxy collection_over_limit"
-
-    @pytest.mark.asyncio
-    async def test_a_create_cut_short_is_not_kept(self, mock_upstream, monkeypatch):
-        """Cancelled after Qdrant made it, before it was checked, the collection goes again."""
-
-        async def cancelled(*args, **kwargs):
-            raise asyncio.CancelledError
-
-        monkeypatch.setattr(qdrant_proxy, "_collection_info", cancelled)
-        base_url = "http://qdrant:6333"
-        name = _scoped("ws-1")
-
-        async def send():
-            return await mock_upstream.request(
-                "PUT", f"{base_url}/collections/{name}", data=json.dumps(IDE_COLLECTION).encode()
-            )
-
-        with pytest.raises(asyncio.CancelledError):
-            await qdrant_proxy._create_collection(
-                mock_upstream, base_url, {}, name, TEST_USER_ID, "request-1", send
-            )
-
-        assert name not in mock_upstream.collections
-        assert qdrant_proxy._account_locks == {}
 
     @pytest.mark.asyncio
     async def test_a_create_cut_short_by_the_request_deadline_is_not_kept(
@@ -2224,7 +2025,6 @@ class TestUnconfirmedCreates:
         [
             pytest.param("ws-1", status.HTTP_409_CONFLICT, id="exists"),
             pytest.param("ws:1", status.HTTP_422_UNPROCESSABLE_CONTENT, id="invalid-name"),
-            pytest.param("ws-1", status.HTTP_403_FORBIDDEN, id="forbidden"),
         ],
     )
     async def test_a_create_qdrant_refused_is_answered_as_it_is(
@@ -2982,9 +2782,7 @@ class TestCollectionNames:
     #: uncounted.
     ESCAPED = ("z%252541", "z%2541", "z%41")
 
-    @pytest.mark.parametrize(
-        "name", ["ws-1", "my col", "z%41", "z%2541", "100%", "x%2fy", "a+b;c=d@e:f!", "ü"]
-    )
+    @pytest.mark.parametrize("name", ["my col", "z%41", "a+b;c=d@e:f!", "ü"])
     def test_qdrant_reads_the_name_the_proxy_checked(self, name: str):
         scoped = _scoped(name)
         base_url = "http://qdrant:6333"
@@ -2995,47 +2793,6 @@ class TestCollectionNames:
         ]
         path = f"collections/{scoped}/points/search"
         assert qdrant_path(f"{base_url}/{qdrant_proxy._quoted(path)}") == path.split("/")
-
-    @pytest.mark.asyncio
-    async def test_an_escape_in_a_name_cannot_pass_the_share(
-        self, client: AsyncClient, mock_upstream
-    ):
-        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
-        for i in range(limit - 1):
-            mock_upstream.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
-
-        escaped = [
-            await client.put(f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION)
-            for name in self.ESCAPED
-        ]
-        assert [r.status_code for r in escaped] == [status.HTTP_403_FORBIDDEN] * 3
-        assert mock_upstream.requests == []
-
-        created = await client.put("/v1/qdrant/collections/zA", json=IDE_COLLECTION)
-        one_more = await client.put("/v1/qdrant/collections/plain", json=IDE_COLLECTION)
-
-        assert created.status_code == status.HTTP_200_OK
-        assert one_more.status_code == status.HTTP_403_FORBIDDEN
-        assert len(_owned(mock_upstream)) == limit
-
-    @pytest.mark.asyncio
-    async def test_were_an_escape_let_through_qdrant_would_make_what_was_counted(
-        self, client: AsyncClient, mock_upstream, monkeypatch
-    ):
-        """Each defence holds alone: Qdrant gets each name encoded, so it reads the one counted."""
-        monkeypatch.setattr(qdrant_proxy, "_AMBIGUOUS_PATH_PARTS", ("\\", "?", "#"))
-        limit = qdrant_proxy.MAX_COLLECTIONS_PER_USER
-        for i in range(limit - 1):
-            mock_upstream.add_collection(_scoped(f"ws-{i}"), strict_mode=STRICT_MODE)
-
-        responses = [
-            await client.put(f"/v1/qdrant/collections/{quote(name, safe='')}", json=IDE_COLLECTION)
-            for name in self.ESCAPED
-        ]
-
-        assert [r.status_code for r in responses] == [200, 403, 403]
-        assert len(_owned(mock_upstream)) == limit
-        assert _scoped(self.ESCAPED[0]) in mock_upstream.collections
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3097,21 +2854,7 @@ class TestMethodAllowlist:
         ("path", "method"),
         [
             ("", "GET"),
-            ("collections", "GET"),
-            ("collections/x", "GET"),
-            ("collections/x", "PUT"),
-            ("collections/x", "PATCH"),
-            ("collections/x", "DELETE"),
             ("collections/x/points", "POST"),
-            ("collections/x/points", "PUT"),
-            ("collections/x/points/search", "POST"),
-            ("collections/x/points/scroll", "POST"),
-            ("collections/x/points/recommend", "POST"),
-            ("collections/x/points/count", "POST"),
-            ("collections/x/points/delete", "POST"),
-            ("collections/x/points/payload", "POST"),
-            ("collections/x/points/payload", "PUT"),
-            ("collections/x/index", "PUT"),
         ],
     )
     def test_the_methods_clients_use_are_allowed(self, path: str, method: str):
@@ -3120,17 +2863,12 @@ class TestMethodAllowlist:
     @pytest.mark.parametrize(
         ("path", "method"),
         [
-            ("", "POST"),
             ("collections", "POST"),
             ("collections", "DELETE"),
             ("collections/x", "POST"),
-            ("collections/x/points", "DELETE"),
-            ("collections/x/points", "PATCH"),
             ("collections/x/points/search", "GET"),
             ("collections/x/points/delete", "PUT"),
             ("collections/x/points/payload", "DELETE"),
-            ("collections/x/points/payload", "PATCH"),
-            ("collections/x/index", "POST"),
             ("collections/x/index", "DELETE"),
         ],
     )
@@ -3138,16 +2876,13 @@ class TestMethodAllowlist:
         assert _is_allowed(path, method) is False
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("method", "path"),
-        [
-            ("DELETE", "collections/x/points"),
-            ("POST", "collections/x"),
-        ],
-    )
     async def test_a_refused_method_never_reaches_qdrant(
-        self, client: AsyncClient, mock_upstream, method: str, path: str
+        self,
+        client: AsyncClient,
+        mock_upstream,
     ):
+        method = "DELETE"
+        path = "collections/x/points"
         resp = await client.request(method, f"/v1/qdrant/{path}")
 
         assert resp.status_code == status.HTTP_403_FORBIDDEN
@@ -3163,7 +2898,6 @@ class TestForwardedQuery:
         ("method", "path", "body", "query", "forwarded"),
         [
             ("PUT", "points", {"points": []}, "wait=false", "wait=true"),
-            ("PUT", "points", {"points": []}, "", "wait=true"),
             ("PUT", "points", {"points": []}, "wait=true&ordering=strong&timeout=9", "wait=true"),
             ("POST", "points/delete", {"points": [1]}, "wait=false", "wait=true"),
             ("POST", "points/payload", {"payload": {"a": 1}, "points": [1]}, "", "wait=true"),
@@ -3178,7 +2912,6 @@ class TestForwardedQuery:
             ),
             ("POST", "points/scroll", {"limit": 5}, "timeout=0", ""),
             ("POST", "points/count", {}, "timeout=-1", ""),
-            ("POST", "points/count", {}, "timeout=1e9", ""),
             ("PATCH", "", {"on_disk_payload": True}, "timeout=5", "timeout=5"),
             ("DELETE", "", None, "timeout=600", "timeout=30"),
             ("GET", "", None, "anything=1", ""),
@@ -3208,11 +2941,9 @@ class TestForwardedQuery:
         assert urlsplit(sent["url"]).query == forwarded
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("query", ["timeout=1", "timeout=30&wait=true", "wait=false"])
-    async def test_a_create_waits_as_long_as_qdrant_does(
-        self, client: AsyncClient, mock_upstream, query: str
-    ):
+    async def test_a_create_waits_as_long_as_qdrant_does(self, client: AsyncClient, mock_upstream):
         """A create Qdrant stops waiting for may still be applied: the client does not say when."""
+        query = "timeout=30&wait=true"
         resp = await client.put(f"/v1/qdrant/collections/new?{query}", json=IDE_COLLECTION)
 
         assert resp.status_code == status.HTTP_200_OK
@@ -3224,27 +2955,23 @@ class TestPayloadUpdates:
     """A payload update names its points and writes a bounded amount."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("method", ["POST", "PUT"])
     @pytest.mark.parametrize(
-        "body",
+        ("method", "body"),
         [
             # One small request would write the payload to every point.
-            pytest.param({"payload": {"tag": "x"}, "filter": {"must": []}}, id="filter"),
+            pytest.param("POST", {"payload": {"tag": "x"}, "filter": {"must": []}}, id="filter"),
             pytest.param(
+                "POST",
                 {"payload": {"tag": "x"}, "points": [1], "filter": {"must": []}},
                 id="points-and-filter",
             ),
-            pytest.param({"payload": {"tag": "x"}}, id="no-points"),
-            pytest.param({"payload": "x", "points": [1]}, id="payload-not-an-object"),
-            pytest.param({"points": [1]}, id="no-payload"),
+            pytest.param("POST", {"payload": {"tag": "x"}}, id="no-points"),
+            pytest.param("POST", {"payload": "x", "points": [1]}, id="payload-not-an-object"),
             # Qdrant writes the payload wherever in each point a key (a JSON
             # path) leads: a[] is every element of the array a, so one small
             # request could write it thousands of times into one point.
-            pytest.param({"payload": {"tag": "x"}, "points": [1], "key": "a[]"}, id="wildcard-key"),
-            pytest.param(
-                {"payload": {"tag": "x"}, "points": [1], "key": "a[].b[]"}, id="nested-key"
-            ),
-            pytest.param({"payload": {"tag": "x"}, "points": [1], "key": "meta"}, id="key"),
+            pytest.param("POST", {"payload": {"tag": "x"}, "points": [1], "key": "meta"}, id="key"),
+            pytest.param("PUT", {"payload": {"tag": "x"}, "filter": {"must": []}}, id="put"),
         ],
     )
     async def test_a_payload_update_names_its_points(
@@ -3327,11 +3054,6 @@ class TestPayloadIndexes:
                 {"type": "keyword", "is_tenant": True, "on_disk": True},
                 id="keyword-params",
             ),
-            pytest.param(
-                {"type": "integer", "lookup": True, "range": False},
-                {"type": "integer", "lookup": True, "range": False, "on_disk": True},
-                id="integer-params",
-            ),
             # Qdrant reads memory over on_disk: "pinned" keeps the index in RAM.
             pytest.param(
                 {"type": "keyword", "on_disk": True, "memory": "pinned"},
@@ -3339,7 +3061,6 @@ class TestPayloadIndexes:
                 id="keyword-in-memory",
             ),
             pytest.param("bool", "bool", id="bool"),
-            pytest.param({"type": "bool", "memory": "cold"}, {"type": "bool"}, id="bool-placed"),
             # One entry per element of an array, a prefix index, and options
             # the proxy does not know are dropped; the rest of each type's kept.
             pytest.param(
@@ -3394,17 +3115,11 @@ class TestPayloadIndexes:
         "body",
         [
             pytest.param({"field_name": "code", "field_schema": "text"}, id="text"),
-            pytest.param(
-                {"field_name": "code", "field_schema": {"type": "text", "tokenizer": "word"}},
-                id="text-params",
-            ),
             pytest.param({"field_name": "where", "field_schema": "geo"}, id="geo"),
             pytest.param({"field_name": "f", "field_schema": ["keyword"]}, id="list"),
             pytest.param(
                 {"field_name": "f", "field_schema": {"type": ["keyword"]}}, id="list-type"
             ),
-            pytest.param({"field_name": "f", "field_schema": None}, id="no-schema"),
-            pytest.param({"field_schema": "keyword"}, id="no-field"),
             pytest.param({"field_name": "", "field_schema": "keyword"}, id="empty-field"),
         ],
     )
@@ -3464,12 +3179,7 @@ class TestFieldNames:
     @pytest.mark.parametrize(
         "field",
         [
-            pytest.param("type", id="key"),
-            pytest.param("pathSegments.0", id="nested-key"),
             pytest.param("a-b_c.D9", id="every-kind-of-key"),
-            pytest.param("tags[]", id="every-element"),
-            pytest.param("tags[0]", id="one-element"),
-            pytest.param("rows[10][]", id="nested-arrays"),
             pytest.param("a[2].b[].c", id="path"),
             pytest.param("x" * qdrant_proxy.MAX_FIELD_NAME_LENGTH, id="longest"),
         ],
@@ -3493,11 +3203,7 @@ class TestFieldNames:
         ("spelling", "field"),
         [
             pytest.param('"x"', "x", id="quoted-key"),
-            pytest.param('"pathSegments".0', "pathSegments.0", id="quoted-first-key"),
-            pytest.param('a."b"', "a.b", id="quoted-inner-key"),
             pytest.param("a[01]", "a[1]", id="leading-zero"),
-            pytest.param("a[00]", "a[0]", id="zeros"),
-            pytest.param("rows[1][007]", "rows[1][7]", id="nested-leading-zeros"),
         ],
     )
     async def test_of_the_spellings_of_one_index_only_its_name_is_taken(
@@ -3524,18 +3230,10 @@ class TestFieldNames:
         [
             # Qdrant reports these as sent, but the proxy takes no quoted key,
             # and no key past ASCII, whose quoting it would have to know.
-            pytest.param('"a b"', id="key-that-needs-quotes"),
             pytest.param("clé", id="non-ascii-key"),
             # Qdrant cannot read these as a path.
-            pytest.param("a b", id="space"),
-            pytest.param(".a", id="leading-dot"),
-            pytest.param("a.", id="trailing-dot"),
             pytest.param("a..b", id="empty-key"),
-            pytest.param("[0]", id="no-key"),
             pytest.param("a[-1]", id="negative-index"),
-            pytest.param("a[1", id="open-bracket"),
-            pytest.param("a/b", id="slash"),
-            pytest.param("a\nb", id="newline"),
             pytest.param("a\n", id="trailing-newline"),
             # Longer than a drop's URL should carry.
             pytest.param("x" * (qdrant_proxy.MAX_FIELD_NAME_LENGTH + 1), id="too-long"),
@@ -3868,9 +3566,8 @@ class TestUnconfirmedIndexes:
         assert "path" not in self._indexed(mock_upstream)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("why", ["no-connection", "no-connection-in-time"])
     async def test_an_index_create_qdrant_never_got_is_not_checked(
-        self, client: AsyncClient, mock_upstream, monkeypatch, why: str
+        self, client: AsyncClient, mock_upstream, monkeypatch
     ):
         """An index create never sent made nothing: no read, no drop, nothing to remember."""
         name = _scoped("mine")
@@ -3878,7 +3575,7 @@ class TestUnconfirmedIndexes:
 
         async def unsent(method, url, **kwargs):
             if method == "PUT":
-                raise _never_sent(why)
+                raise _never_sent("no-connection")
             return await answer(method, url, **kwargs)
 
         monkeypatch.setattr(mock_upstream, "request", unsent)

@@ -40,6 +40,14 @@ export function useConfirmsWithoutPassword(): boolean {
 }
 
 /**
+ * What a save of several guarded requests says to an administrator who confirms
+ * by single sign-on. One sign-in confirms one request, so the save would write
+ * the first and be refused the rest: it sends nothing instead.
+ */
+export const SSO_ONE_CHANGE =
+  'A sign-in at your identity provider confirms one change at a time. Undo all but one, save it, then do the next.';
+
+/**
  * The administrator's password, inside a confirmation dialog. The dialog's body
  * is fixed when it opens, so the field keeps its own state and hands the value
  * to the write through `valueRef`.

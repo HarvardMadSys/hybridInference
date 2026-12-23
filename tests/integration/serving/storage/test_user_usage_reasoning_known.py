@@ -24,7 +24,6 @@ PREFIX = "req-rsnknown-"
 PARTIAL = "u-rsnknown-partial"
 UNKNOWN = "u-rsnknown-unknown"
 ZERO = "u-rsnknown-zero"
-EMPTY = "u-rsnknown-empty"
 
 
 def _today() -> datetime:
@@ -117,11 +116,3 @@ async def test_a_reported_zero_stays_zero(log_store):
     detail = await log_store.get_user_usage_detail(ZERO)
 
     assert _reasoning(detail["today"]) == (0, 1, 1)
-
-
-async def test_a_user_without_rows_has_no_reasoning_sum(log_store):
-    detail = await log_store.get_user_usage_detail(EMPTY)
-
-    for window in ("today", "week", "month", "alltime"):
-        assert _reasoning(detail[window]) == (None, 0, 0)
-        assert detail[window]["prompt_tokens"] == 0

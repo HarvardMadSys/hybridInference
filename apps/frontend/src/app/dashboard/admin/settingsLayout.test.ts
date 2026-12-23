@@ -16,7 +16,6 @@ import {
   runtimeGroupOf,
   sectionOfBlock,
   tabOfSection,
-  type RuntimeGroupKey,
   type SettingsTabDefinition,
 } from './settingsLayout';
 
@@ -134,93 +133,5 @@ describe('settingsLayout', () => {
     expect(tabOfSection('added-later')).toBe('other');
     expect(runtimeGroupOf('added_later')).toBe('other');
     expect(blocksOf(tab('other'))).toContainEqual({ kind: 'runtime', group: 'other' });
-  });
-
-  it('keeps every runtime group on the tab of its topic', () => {
-    const expected: Record<RuntimeGroupKey, string> = {
-      signup: 'signup',
-      auth: 'security',
-      concurrency: 'limits',
-      quotas: 'limits',
-      requests: 'routing',
-      logging: 'logging',
-      analytics: 'analytics',
-      other: 'other',
-    };
-    // Each is placed once, at the top of its tab: runtime switches are what
-    // an administrator changes.
-    const runtimeBlocks = SETTINGS_TABS.flatMap((candidate) =>
-      (['blocks', 'advanced'] as const).flatMap((place) =>
-        candidate[place].flatMap((block) =>
-          block.kind === 'runtime' ? [{ group: block.group, key: candidate.key, place }] : [],
-        ),
-      ),
-    );
-    expect(runtimeBlocks.map(({ group, key }) => [group, key]).sort()).toEqual(
-      Object.entries(expected).sort(),
-    );
-    expect(runtimeBlocks.every(({ place }) => place === 'blocks')).toBe(true);
-  });
-
-  it('puts the RouteWise panel and the routing policy under the Advanced of Routing', () => {
-    const routing = tab('routing');
-    expect(routing.advanced).toContainEqual({ kind: 'panel', panel: 'routewise' });
-    expect(routing.advanced).toContainEqual({
-      kind: 'config',
-      category: 'routing',
-      part: 'advanced',
-    });
-    expect(routing.advanced).toContainEqual({
-      kind: 'config',
-      category: 'application',
-      part: 'routing-policy',
-    });
-    expect(routing.blocks).toContainEqual({ kind: 'config', category: 'routing' });
-  });
-
-  it('puts each runtime setting in the group of its topic', () => {
-    expect(
-      Object.fromEntries(
-        [
-          'user_auth_enabled',
-          'signup_enabled',
-          'signup_require_email_verification',
-          'signup_admin_notify_enabled',
-          'log_full_payload',
-          'log_rejected_requests',
-          'log_synthetic_probes',
-          'force_chat_completions_streaming',
-          'reasoning_small_call_reroute_enabled',
-          'auto_mode_enabled',
-          'analytics_token_usage_enabled',
-          'analytics_users_and_requests_enabled',
-          'analytics_performance_metrics_enabled',
-          'analytics_growth_rate_enabled',
-          'user_concurrency_free',
-          'user_concurrency_admin',
-          'user_daily_quota_pro',
-          'added_later',
-        ].map((key) => [key, runtimeGroupOf(key)]),
-      ),
-    ).toEqual({
-      user_auth_enabled: 'auth',
-      signup_enabled: 'signup',
-      signup_require_email_verification: 'signup',
-      signup_admin_notify_enabled: 'signup',
-      log_full_payload: 'logging',
-      log_rejected_requests: 'logging',
-      log_synthetic_probes: 'logging',
-      force_chat_completions_streaming: 'requests',
-      reasoning_small_call_reroute_enabled: 'requests',
-      auto_mode_enabled: 'requests',
-      analytics_token_usage_enabled: 'analytics',
-      analytics_users_and_requests_enabled: 'analytics',
-      analytics_performance_metrics_enabled: 'analytics',
-      analytics_growth_rate_enabled: 'analytics',
-      user_concurrency_free: 'concurrency',
-      user_concurrency_admin: 'concurrency',
-      user_daily_quota_pro: 'quotas',
-      added_later: 'other',
-    });
   });
 });

@@ -86,7 +86,7 @@ def record_upstream(
     """
     sent: list[dict[str, Any]] = []
 
-    async def json_post_with_retry(self, url, json=None, headers=None, **_kw):
+    async def json_post(self, url, json=None, headers=None, **_kw):
         sent.append({"json": json, "headers": headers})
         return dict(message)
 
@@ -112,7 +112,7 @@ def record_upstream(
     async def ensure_session(self):
         return _Session()
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", json_post_with_retry)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", json_post)
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", ensure_session)
     return sent
 

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from llm_nimbus.manager.client import ManagerClient
 from llm_nimbus.manager.contract import validate_document
 
 from serving.config.app_config import config_value
+from serving.routing_runtime.errors import RoutingConflictError
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping, Set as AbstractSet
 
 SETTING_KEY = "nimbus_managed_instances"
 logger = get_logger(__name__)
@@ -61,3 +65,37 @@ async def reconcile_manager(op_store: Any) -> None:
             await manager_state(await load_document(op_store))
     except Exception as exc:
         logger.warning("Cannot refresh managed Nimbus instances (%s)", type(exc).__name__)
+
+
+def is_manager_state_current(
+    document: Mapping[str, Any],
+    state: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether *state* reflects the exact ``(epoch, revision)`` of *document*."""
+    return bool(
+        state
+        and (document["epoch"], document["revision"]) == (state.get("epoch"), state.get("revision"))
+    )
+
+
+async def require_stopped(
+    document: Mapping[str, Any],
+    removed: AbstractSet[str],
+    *,
+    state_reader: Callable[[], Awaitable[dict[str, Any] | None]] | None = None,
+) -> None:
+    """Keep every draining child addressable until this exact revision has stopped it."""
+    if not removed:
+        return
+    if any(document["instances"][key]["enabled"] for key in removed):
+        raise RoutingConflictError("Stop the Nimbus instances before removing them.")
+    read_state = manager_state if state_reader is None else state_reader
+    state = await read_state()
+    if (
+        state is None
+        or not is_manager_state_current(document, state)
+        or any(state["instances"].get(key, {}).get("state") != "stopped" for key in removed)
+    ):
+        raise RoutingConflictError(
+            "Wait for the Nimbus manager to confirm the instances have stopped."
+        )

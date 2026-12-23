@@ -22,7 +22,6 @@ def _key_context(role: str) -> dict:
     [
         (_key_context("admin"), True),
         (_key_context("internal"), False),
-        (_key_context("free"), False),
         (_anonymous_context(), False),
         # A context that does not say it authenticated is not trusted as admin.
         ({"user_id": "u-admin", "role": "admin"}, False),

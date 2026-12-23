@@ -22,6 +22,7 @@ from serving.storage.accounting_schema import (
     accounting_schema_problems,
     require_accounting_schema,
 )
+from serving.storage.base import CostIncrement
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
@@ -33,8 +34,7 @@ POLICY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-10-23", "test-fixture"
 @asynccontextmanager
 async def accounting_db(revision: str = "head"):
     """A scratch database migrated to *revision*, and a connection to it."""
-    async with mig.scratch_database() as name:
-        await mig.upgrade(name, revision)
+    async with mig.migrated_database(revision) as name:
         conn = await postgres.connect(database=name)
         try:
             yield name, conn
@@ -424,15 +424,32 @@ async def test_role_quota_one_cny_and_batch_native_usage_keep_precision():
                 assert await store.get_batch_usage_amount(["user"], period) == {
                     "user": Decimal("0.00000003")
                 }
-                assert await logs.get_batch_usage_amount(["user"], period) == {
-                    "user": Decimal("0.00000003")
-                }
-                assert await logs.get_batch_usage(["user"], period) == {"user": 0.0}
             # The dashboard's windowed usage carries the exact native amount.
             detail = await logs.get_user_usage_detail("user")
             assert detail["today"]["cost_amount"] == Decimal("0.00000003")
             assert detail["alltime"]["cost_amount"] == Decimal("0.00000003")
             assert detail["today"]["cost_usd"] == 0.0
+
+
+@pytest.mark.parametrize("policy", [None, POLICY], ids=["usd", "native"])
+async def test_a_cost_batch_writes_each_counters_rows_in_one_order(policy):
+    """Two batches sharing accounts or keys lock their rows alike, so they never deadlock.
+
+    The tables are new and empty: their rows lie in the order they were written.
+    """
+    async with accounting_db() as (name, conn):
+        if policy is not None:
+            await _persist_policy(conn, policy)
+        bind_accounting_policy(policy)
+        numbers = [(i * 7919) % 300 for i in range(300)]
+        async with store_pool(name) as pool:
+            await PostgresOperationalStore(pool).increment_user_costs(
+                [CostIncrement(f"u{n:03}", "2026-10-23", n, Decimal("0.5"), 1) for n in numbers]
+            )
+        for table, column in (("user_daily_cost", "user_id"), ("api_key_daily_cost", "key_id")):
+            written = await conn.fetch(f"SELECT {column} FROM {table} ORDER BY ctid")
+            assert written == await conn.fetch(f"SELECT {column} FROM {table} ORDER BY {column}")
+            assert len(written) == 300
 
 
 async def test_partial_manual_policy_cannot_appear_as_completed_migration(monkeypatch):

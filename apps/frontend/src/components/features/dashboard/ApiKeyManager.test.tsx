@@ -352,6 +352,32 @@ describe('ApiKeyManager with several keys', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
+  it('keeps a new key on show until that key itself is revoked', async () => {
+    mockKeys([
+      makeItem({ name: 'old', key_prefix: 'hyi-old00001' }),
+      makeItem({ name: 'new', key_prefix: 'hyi-new00001' }),
+    ]);
+    const full = 'hyi-new00001-FULL-SECRET-VALUE';
+    mutations.create.mutateAsync.mockResolvedValue({ api_key: full });
+    render(<ApiKeyManager />);
+    fireEvent.click(screen.getByRole('button', { name: 'Create API key' }));
+    fireEvent.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Create API key' }),
+    );
+    expect(await screen.findByText(full)).toBeInTheDocument();
+
+    const revoke = async (name: string) => {
+      fireEvent.click(screen.getByRole('button', { name: `Actions for ${name}` }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke' }));
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    };
+    await revoke('old');
+    expect(screen.getByText(full)).toBeInTheDocument();
+    await revoke('new');
+    expect(screen.queryByText(full)).not.toBeInTheDocument();
+  });
+
   it('explains revocation and waits for confirmation before invalidating a key', async () => {
     mockKeys([makeItem({ name: 'laptop' })]);
     render(<ApiKeyManager />);
