@@ -67,6 +67,8 @@ import https from 'node:https';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 
+import { hopByHopHeaders } from './hopByHop';
+
 const BACKEND_INTERNAL_URL = (
   process.env.BUILT_BACKEND_INTERNAL_URL || 'http://backend:8080'
 ).replace(/\/+$/, '');
@@ -84,39 +86,17 @@ const BACKEND_INTERNAL_URL = (
  */
 export const UPSTREAM_IDLE_TIMEOUT_MS = 60 * 60 * 1000;
 
-/** Connection-scoped headers (RFC 9110 §7.6.1), never relayed. */
-const HOP_BY_HOP = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
-
 const agents = {
   'http:': new http.Agent({ keepAlive: true }),
   'https:': new https.Agent({ keepAlive: true }),
 };
 
-function connectionScoped(value: string | null): Set<string> {
-  return new Set(
-    (value || '')
-      .split(',')
-      .map((name) => name.trim().toLowerCase())
-      .filter(Boolean),
-  );
-}
-
 function upstreamHeaders(request: Request): Headers {
   const headers = new Headers();
-  const scoped = connectionScoped(request.headers.get('connection'));
+  const hopByHop = hopByHopHeaders(request.headers.get('connection'));
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (HOP_BY_HOP.has(lower) || scoped.has(lower) || lower === 'host') return;
+    if (hopByHop.has(lower) || lower === 'host') return;
     // The body's framing is set from the body this proxy sends: bodyFraming().
     if (lower === 'content-length') return;
     headers.append(name, value);
@@ -306,7 +286,7 @@ export function proxyToGateway(
         if (!upstream.writableFinished) upstream.destroy();
       });
       const headers = new Headers();
-      const scoped = connectionScoped(
+      const hopByHop = hopByHopHeaders(
         Array.isArray(res.headers.connection)
           ? res.headers.connection.join(',')
           : (res.headers.connection ?? null),
@@ -314,7 +294,7 @@ export function proxyToGateway(
       for (let i = 0; i < res.rawHeaders.length; i += 2) {
         const name = res.rawHeaders[i];
         const lower = name.toLowerCase();
-        if (HOP_BY_HOP.has(lower) || scoped.has(lower)) continue;
+        if (hopByHop.has(lower)) continue;
         headers.append(name, res.rawHeaders[i + 1]);
       }
       const status = res.statusCode ?? 502;

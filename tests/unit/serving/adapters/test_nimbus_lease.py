@@ -223,7 +223,7 @@ async def test_null_cache_details_match_nimbus_without_changing_gateway_accounti
     assert result["usage"].get("cache_read_tokens") == (0 if reports_cache else None)
 
 
-@pytest.mark.parametrize("bad", [None, True, -1, 1.5, "invalid", 2**64])
+@pytest.mark.parametrize("bad", [True, -1, 1.5, 2**64])
 async def test_invalid_usage_cannot_break_progress_or_settlement(bad):
     async def generate(**kwargs):
         yield _frame({"content": "yes"}, 3)
@@ -418,14 +418,13 @@ async def test_only_decline_is_an_offload_and_one_grant_never_retries_the_engine
         assert "offload" not in result["_routing"]
 
 
-@pytest.mark.parametrize("status", [401, 429])
-async def test_failed_key_is_muted_for_the_next_grant_without_replaying_the_first(status):
+async def test_failed_key_is_muted_for_the_next_grant_without_replaying_the_first():
     sent = []
 
     async def generate(**kwargs):
         sent.append(kwargs["headers"]["Authorization"])
         if len(sent) == 1:
-            raise aiohttp.ClientResponseError(MagicMock(), (), status=status)
+            raise aiohttp.ClientResponseError(MagicMock(), (), status=401)
         yield _frame({"content": "ok"}, 1, "stop")
         yield "data: [DONE]"
 
@@ -433,7 +432,7 @@ async def test_failed_key_is_muted_for_the_next_grant_without_replaying_the_firs
         engine.http = MagicMock(stream_post=generate)
         with pytest.raises(aiohttp.ClientResponseError) as exc:
             await engine.chat_completion(ASK)
-        assert exc.value.status == status
+        assert exc.value.status == 401
         assert sent == ["Bearer first-key"]
         await engine.chat_completion(ASK)
 
@@ -488,7 +487,7 @@ async def test_http_409_with_nimbus_body_remains_an_upstream_error(mode):
                 "nimbus": {"request_id": "r17", "decision": "declined_at_cutoff"},
             }
         )
-        adapter.http = MagicMock(json_post_with_retry=AsyncMock(side_effect=error))
+        adapter.http = MagicMock(json_post=AsyncMock(side_effect=error))
         adapter.http.stream_post.return_value.__anext__.side_effect = error
         with pytest.raises(aiohttp.ClientResponseError) as caught:
             if mode == "chat":

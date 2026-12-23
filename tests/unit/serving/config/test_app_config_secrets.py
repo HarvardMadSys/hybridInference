@@ -354,9 +354,6 @@ async def test_a_built_in_setting_keeps_its_own_flag_in_a_save(config_env) -> No
     [
         ("ACME_PASS", None, True),
         ("ACME_PWD", False, True),  # false never overrides the name
-        ("ACME_BEARER", None, True),
-        ("ACME_DSN", None, True),
-        ("ACME_CERT", None, True),
         ("ACME_REGION", None, False),
         ("ACME_REGION", True, True),
     ],

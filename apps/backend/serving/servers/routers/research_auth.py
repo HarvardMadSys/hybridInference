@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from serving.audit import AuditActor
 from serving.config import app_config
 from serving.servers.routers.internal_auth import error
+from serving.utils.bearer import bearer_token
 from serving.utils.request_ip import get_client_ip
 
 SETTING = "RESEARCH_PLATFORM_CREDENTIALS"
@@ -191,7 +192,7 @@ def require_research_platform(
     if not credentials:
         raise _not_configured()
     authorization = authorization or ""
-    token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+    token = (bearer_token(authorization) or "").strip()
     if len(token) < MIN_TOKEN_LENGTH:
         raise error(status.HTTP_401_UNAUTHORIZED, "unauthorized", "Invalid research token.")
     credential = _match(token, credentials)

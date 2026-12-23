@@ -23,7 +23,6 @@ from fastapi import FastAPI, Header, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from serving.batch import config as batch_config_module
-from serving.batch.config import batch_config
 from serving.batch.renderers import CATEGORIES, FINISHED, display_category, display_status
 from serving.servers.deps import AppServices, get_current_user
 from serving.servers.routers import batch_console
@@ -271,7 +270,7 @@ async def test_the_public_api_status_of_a_partly_failed_batch_is_unchanged(store
         failed_count=2,
         cancelled_count=0,
     )
-    api = batch_object(row, batch_config())
+    api = batch_object(row)
     assert api.status == "completed"
     assert (api.request_counts.completed, api.request_counts.failed) == (8, 2)
 

@@ -44,14 +44,14 @@ async def test_ses_existing_keys_masking_and_live_template_refresh(clean_config,
     assert "synthetic-session" not in description
     call = Mock(return_value={"MessageId": "accepted"})
     monkeypatch.setattr(ses, "call_tencent_cloud", call)
-    assert email.send_verification_email("user@example.org", "token", "https://api.example.org")
+    assert email.send_verification_email("user@example.org", "token")
     assert call.call_args.args[-1]["Template"]["TemplateID"] == 101
     # Another worker updates the database; the regular refresh picks it up.
     store.rows["TENCENT_SES_TEMPLATE_VERIFICATION"] = row(
         "TENCENT_SES_TEMPLATE_VERIFICATION", "201"
     )
     await app_config.refresh()
-    assert email.send_verification_email("user@example.org", "token", "https://api.example.org")
+    assert email.send_verification_email("user@example.org", "token")
     assert call.call_args.args[-1]["Template"]["TemplateID"] == 201
     await app_config.delete("TENCENT_SES_TEMPLATE_VERIFICATION", updated_by="admin")
     assert not email.is_email_enabled()

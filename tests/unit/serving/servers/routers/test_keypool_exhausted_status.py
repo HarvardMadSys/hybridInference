@@ -27,7 +27,6 @@ from routing.routers import AllCircuitsOpenError, FixedRouter, UnsupportedInputM
 from serving.adapters.base import ModelConfig
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted, KeyPoolRoleRestricted
 from serving.adapters.openai_compat import OpenAICompatAdapter
-from serving.servers.routers.completions_stream import _extract_exception_status_code
 from serving.servers.routers.routing_info import _status_code_from_exception
 from tests.fixtures.completions import _wait_for_db_log_kwargs
 
@@ -48,17 +47,8 @@ from tests.fixtures.completions import _wait_for_db_log_kwargs
         ),
     ],
 )
-def test_extract_exception_status_code(exc: Exception, status: int):
-    assert _extract_exception_status_code(exc) == status
-
-
-def test_status_code_from_exception_key_pool_exhausted_is_429():
-    assert _status_code_from_exception(KeyPoolExhausted("all keys muted")) == 429
-    assert _status_code_from_exception(KeyPoolRoleRestricted("reserved for pro")) == 429
-
-
-def test_status_code_from_exception_no_key_configured_is_503():
-    assert _status_code_from_exception(KeyPoolEmpty.for_provider("zai")) == 503
+def test_status_code_from_exception_of_a_gateway_refusal(exc: Exception, status: int):
+    assert _status_code_from_exception(exc) == status
 
 
 # ---------------------------------------------------------------------------

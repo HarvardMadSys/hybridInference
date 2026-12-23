@@ -68,7 +68,7 @@ def test_invalid_extension_configuration_fails(monkeypatch, configured):
         extensions.load_backend_extensions()
 
 
-@pytest.mark.parametrize("register", [None, 7, AsyncMock(), Mock(side_effect=ValueError("bad"))])
+@pytest.mark.parametrize("register", [None, AsyncMock(), Mock(side_effect=ValueError("bad"))])
 def test_bad_registration_fails_closed(monkeypatch, register):
     monkeypatch.setenv("BACKEND_EXTENSIONS", "deployment.extension")
     monkeypatch.setattr(

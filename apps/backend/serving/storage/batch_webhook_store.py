@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from serving.batch.webhooks import MAX_ATTEMPTS
 from serving.storage.batch_store import _CLAIM_LOCK_SQL, _USER_ADMISSION_LOCK_CLASS, _rowcount
 
 if TYPE_CHECKING:
@@ -138,7 +139,6 @@ class BatchWebhookStore:
         worker_id: str,
         limit: int,
         lease_seconds: int,
-        max_attempts: int = 8,
         exclude_users: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Lease due events (with their webhook's URL and secret) for delivery.
@@ -177,7 +177,7 @@ class BatchWebhookStore:
                 worker_id,
                 float(lease_seconds),
                 limit,
-                max_attempts,
+                MAX_ATTEMPTS,
                 list(exclude_users or ()),
             )
         return [dict(row) for row in rows]
@@ -229,7 +229,7 @@ class BatchWebhookStore:
             )
         return _rowcount(result) > 0
 
-    async def fail_exhausted(self, *, max_attempts: int = 8) -> int:
+    async def fail_exhausted(self) -> int:
         """Give up events that can no longer be delivered.
 
         Those whose every attempt was taken and whose last lease ran out, and
@@ -242,7 +242,7 @@ class BatchWebhookStore:
                 "last_error = COALESCE(last_error, 'delivery attempts exhausted') "
                 "WHERE status = 'pending' AND attempts >= $1 "
                 "AND (lease_expires_at IS NULL OR lease_expires_at <= now())",
-                max_attempts,
+                MAX_ATTEMPTS,
             )
             orphaned = await conn.execute(
                 "UPDATE batch_webhook_events AS e SET status = 'failed', "

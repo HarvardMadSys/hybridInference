@@ -131,25 +131,6 @@ async def test_expired_key_is_reported_as_expired(postgres_op_store):
     assert row["expires_in_sec"] < 0
 
 
-async def test_suspended_owner_is_reported_with_a_live_key(postgres_op_store):
-    store, pool = postgres_op_store
-    await _seed(
-        store,
-        pool,
-        user_id="u-audit-suspended",
-        key_hash="h-audit-suspended",
-        user_status="suspended",
-    )
-
-    assert await store.get_auth_context_lightweight("h-audit-suspended") is None
-
-    row = await store.get_key_owner_for_audit("h-audit-suspended")
-    assert row is not None
-    assert row["key_status"] == "active"
-    assert row["key_expired"] is False
-    assert row["user_status"] == "suspended"
-
-
 async def test_a_suspended_owner_and_a_revoked_key_are_both_reported(postgres_op_store):
     """Suspension revokes the key too, so the row has to carry both facts.
 

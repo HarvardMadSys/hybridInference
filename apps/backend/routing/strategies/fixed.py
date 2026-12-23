@@ -18,7 +18,7 @@ class FixedParams(BaseModel):
     Attributes:
         local_fraction: Fraction of traffic biased toward local deployments
             (0.0-1.0).  Currently informational; per-route weights in
-            ``models.yaml`` already encode the local/remote split, so
+            the model catalog already encode the local/remote split, so
             ``FixedRouter`` does not consult this field today.  Kept in the
             schema for forward compatibility with hybrid weighting.
         hybrid_composition: Explicitly enable local/cloud composition for this

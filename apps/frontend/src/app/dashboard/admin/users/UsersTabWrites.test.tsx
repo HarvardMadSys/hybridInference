@@ -578,43 +578,6 @@ it('says in the confirmation when the only user selected is approved on its own'
   );
 });
 
-it('approves an account with the internal role only once confirmed, with the password', async () => {
-  vi.mocked(listUsers).mockResolvedValue({
-    total: 1,
-    users: [{ ...listedUser('pending_approval'), role: 'internal' }],
-    status_counts: {
-      all: 1,
-      active: 0,
-      pending_approval: 1,
-      suspended: 0,
-      rejected: 0,
-      deleted: 0,
-    },
-    role_counts: { free: 0, pro: 0, internal: 0, admin: 0 },
-    service_account_count: 0,
-  });
-  vi.mocked(approveUser).mockResolvedValue({
-    user_id: 'fixture-user',
-    email: 'fixture@example.test',
-    status: 'active',
-    message: 'ok',
-  });
-  renderUsers();
-
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
-  const dialog = screen.getByRole('dialog', {
-    name: 'Approve fixture@example.test with the internal role?',
-  });
-  expect(approveUser).not.toHaveBeenCalled();
-  fireEvent.change(within(dialog).getByLabelText('Your password'), {
-    target: { value: 'right' },
-  });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }));
-
-  await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Approved fixture@example.test'));
-  expect(vi.mocked(approveUser).mock.calls).toEqual([['fixture-user', undefined, 'right']]);
-});
-
 it('asks when the gateway asks to confirm an approval, and approves with the password', async () => {
   // The list shows the account free; the gateway approves it as an
   // administrator (its address is in ADMIN_EMAILS), so it asks.

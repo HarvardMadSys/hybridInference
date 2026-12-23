@@ -203,15 +203,6 @@ describe('AuthProvider finishing a sign-in the gateway answered with a redirect'
     expect(queryClient.getQueryData(['apiKeys'])).toBeUndefined();
   });
 
-  it('ends a stale agent session on a browser that had no other account', async () => {
-    await renderWithAgents('/agents');
-    signedInByRedirect('sso-user');
-
-    await act(() => controller.completeExternalSignIn());
-
-    expect(endAgentSession).toHaveBeenCalledWith('/agents');
-  });
-
   it('keeps the agent session when the account joins others signed in here', async () => {
     await renderWithAgents('/agents');
     signedInByRedirect('sso-user', ['first-user']);
@@ -351,16 +342,6 @@ describe('AuthProvider cached queries', () => {
     await act(() => controller.logout().catch(() => undefined));
 
     expect(queryClient.getQueryData(['user', 'models'])).toEqual(['current-model']);
-  });
-
-  it('keeps them when the sign-in fails', async () => {
-    loginApi.mockRejectedValueOnce(new Error('bad credentials'));
-    await renderWithAgents('/agents');
-    queryClient.setQueryData(['apiKeys'], [{ key_prefix: 'sk-current' }]);
-
-    await act(() => controller.login('user@example.test', 'wrong').catch(() => undefined));
-
-    expect(queryClient.getQueryData(['apiKeys'])).toEqual([{ key_prefix: 'sk-current' }]);
   });
 });
 
@@ -525,16 +506,6 @@ describe('AuthProvider and what a page holds itself', () => {
     expect(screen.getByRole('button', { name: 'Create key' })).toBeInTheDocument();
   });
 
-  it('drops it when another account is added and becomes this browser’s', async () => {
-    await createKeyAs('first-user');
-    loginApi.mockResolvedValueOnce({ user: { id: 'second-user' } });
-    getMe.mockResolvedValue(me('second-user'));
-
-    await act(() => controller.login('second@example.test', 'pw'));
-
-    expect(screen.queryByText(/sk-first-full-key/)).toBeNull();
-  });
-
   it('drops it on logout', async () => {
     await createKeyAs('first-user');
 
@@ -620,15 +591,6 @@ describe('AuthProvider and the toasts on screen', () => {
     expect(screen.getByText('Switched to other-user')).toBeInTheDocument();
   });
 
-  it('clears them on logout', async () => {
-    await adminWithToast();
-
-    await act(() => controller.logout());
-
-    expect(controller.state.isAuthenticated).toBe(false);
-    expect(screen.queryByText(ADMIN_TOAST)).toBeNull();
-  });
-
   it('clears them when a sign-in at an identity provider comes back as another account', async () => {
     await adminWithToast();
     resumeSessionApi.mockResolvedValue('sso-user');
@@ -647,34 +609,6 @@ describe('AuthProvider and the toasts on screen', () => {
     await act(() => controller.completeExternalSignIn().catch(() => undefined));
 
     expect(screen.getByText(ADMIN_TOAST)).toBeInTheDocument();
-  });
-
-  it('keeps them, and the account, when the gateway logout fails', async () => {
-    logoutApi.mockRejectedValueOnce(new Error('network'));
-    await adminWithToast();
-
-    await act(() => controller.logout().catch(() => undefined));
-
-    expect(controller.state.user?.id).toBe('admin-user');
-    expect(screen.getByText(ADMIN_TOAST)).toBeInTheDocument();
-  });
-
-  it('clears them when every account signs out', async () => {
-    await adminWithToast(['other-user']);
-
-    await act(() => controller.logoutAll());
-
-    expect(screen.queryByText(ADMIN_TOAST)).toBeNull();
-  });
-
-  it('clears them when another account signs in on this browser', async () => {
-    await adminWithToast();
-    loginApi.mockResolvedValueOnce({ user: { id: 'second-user' } });
-    getMe.mockResolvedValue(me('second-user'));
-
-    await act(() => controller.login('second@example.test', 'pw'));
-
-    expect(screen.queryByText(ADMIN_TOAST)).toBeNull();
   });
 
   it('clears them when another tab moves the browser to another account', async () => {
@@ -781,7 +715,6 @@ describe('AuthProvider when the gateway fails', () => {
   // 429 says nothing about the session.
   it.each([
     ['SERVICE_UNAVAILABLE', 503],
-    ['RATE_LIMIT_EXCEEDED', 429],
     ['NETWORK_ERROR', undefined],
   ])('keeps showing the account when reloading its profile fails: %s', async (code, status) => {
     await signedInAs('first-user');

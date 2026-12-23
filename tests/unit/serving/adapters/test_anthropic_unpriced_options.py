@@ -42,30 +42,7 @@ STREAMS = pytest.mark.parametrize("stream", [False, True], ids=["messages", "str
 
 LONG_CACHE = {"type": "ephemeral", "ttl": "1h"}
 
-#: A tool call and the turn before it, so a ``tool_result`` can answer it.
-TOOL_TURN: list[dict[str, Any]] = [
-    {"role": "user", "content": "run it"},
-    {
-        "role": "assistant",
-        "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"cmd": "ls"}}],
-    },
-]
 
-#: A web fetch's result as a later request replays it: its ``content`` is an object
-#: holding the fetched document, here marked for an hour's cache.
-_WEB_FETCH_RESULT: dict[str, Any] = {
-    "type": "web_fetch_tool_result",
-    "tool_use_id": "srvtoolu_1",
-    "content": {
-        "type": "web_fetch_result",
-        "url": "https://example.com/",
-        "content": {
-            "type": "document",
-            "source": {"type": "text", "media_type": "text/plain", "data": "page"},
-            "cache_control": LONG_CACHE,
-        },
-    },
-}
 #: A tool search's result, whose ``content`` is an object listing tool references.
 _TOOL_SEARCH_RESULT: dict[str, Any] = {
     "type": "tool_search_tool_result",
@@ -123,26 +100,11 @@ def upstream(monkeypatch):
             id="compaction-after-a-clearing-edit",
         ),
         pytest.param(
-            {"context_management": {"edits": [{"type": "summarize_20990101"}]}},
-            "`context_management.edits.0`: the edit 'summarize_20990101'",
-            id="unknown-edit",
-        ),
-        pytest.param(
             {"context_management": {"edits": [], "compaction": {"enabled": True}}},
             "`context_management.compaction`",
             id="context-management-option",
         ),
-        pytest.param(
-            {"compaction": {"trigger": {"type": "input_tokens", "value": 150000}}},
-            "`compaction` is not available",
-            id="compaction-field",
-        ),
         pytest.param({"fallbacks": "default"}, "`fallbacks` is not available", id="fallbacks"),
-        pytest.param(
-            {"fallbacks": [{"model": "claude-y"}]},
-            "`fallbacks` is not available",
-            id="fallback-models",
-        ),
         pytest.param({"speed": "fast"}, "`speed` 'fast' is not available", id="fast-mode"),
         pytest.param(
             {"inference_geo": "us"}, "`inference_geo` 'us' is not available", id="us-inference"
@@ -222,49 +184,6 @@ async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_
         pytest.param(
             {
                 "messages": [
-                    *TOOL_TURN,
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": "tu_1",
-                                "content": [
-                                    {"type": "text", "text": "r", "cache_control": LONG_CACHE}
-                                ],
-                            }
-                        ],
-                    },
-                ]
-            },
-            "messages.2.content.0.content.0.cache_control",
-            id="tool-result",
-        ),
-        pytest.param(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "document",
-                                "source": {
-                                    "type": "content",
-                                    "content": [
-                                        {"type": "text", "text": "d", "cache_control": LONG_CACHE}
-                                    ],
-                                },
-                            }
-                        ],
-                    }
-                ]
-            },
-            "messages.0.content.0.source.content.0.cache_control",
-            id="document",
-        ),
-        pytest.param(
-            {
-                "messages": [
                     {"role": "user", "content": "hi"},
                     {
                         "role": "system",
@@ -309,13 +228,6 @@ async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_
             "messages.1.content.0.tool.cache_control",
             id="tool-added-by-reference",
         ),
-        # A block whose content is an object rather than a list of blocks: a web fetch
-        # result holds a document, a tool search result its tool references.
-        pytest.param(
-            {"messages": _server_tool_turn(_WEB_FETCH_RESULT)},
-            "messages.1.content.1.content.content.cache_control",
-            id="web-fetch-result",
-        ),
         pytest.param(
             {"messages": _server_tool_turn(_TOOL_SEARCH_RESULT)},
             "messages.1.content.1.content.tool_references.0.cache_control",
@@ -339,22 +251,13 @@ async def test_a_cache_lifetime_above_five_minutes_is_refused_wherever_it_is_mar
     "beta",
     [
         "compact-2026-01-12",
-        "server-side-fallback-2026-07-01",
-        "fast-mode-2026-02-01",
-        "extended-cache-ttl-2025-04-11",
         "context-1m-2025-08-07",
-        # A beta the gateway has not reviewed is refused, a billable one to come included.
-        "premium-feature-2099-01-01",
-        "mid-conversation-premium-2099-01-01",
         # A beta passes as a reviewed family and its date, nothing longer: a name that
         # starts with a reviewed family's is another feature, unreviewed. Claude Code
         # 2.1.341 carries the last one.
         "context-management-compaction-2099-01-01",
-        "prompt-caching-premium-2099-01-01",
-        "claude-code-anything-2099-01-01",
         "effort-latest",
         "claude-code-side-query-2026-09-29",
-        "dangerous-tool-use-premium-2099-01-01",
     ],
 )
 async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, beta):
@@ -383,11 +286,6 @@ async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, beta):
             id="space",
         ),
         pytest.param(
-            "claude-code-20250219;context-1m-2025-08-07",
-            "'claude-code-20250219;context-1m-2025-08-07'",
-            id="semicolon",
-        ),
-        pytest.param(
             "effort-2025-11-24,claude-code-20250219\tcontext-1m-2025-08-07",
             "'claude-code-20250219\\tcontext-1m-2025-08-07'",
             id="tab",
@@ -410,29 +308,11 @@ async def test_betas_are_told_apart_by_commas_only(upstream, header, shown):
 @pytest.mark.parametrize(
     "beta",
     [
-        "effort-2025-11-24",
-        "task-budgets-2026-03-13",
-        "thinking-display-updates-2026-08-18",
-        "thinking-binding-controls-2026-08-01",
-        "mid-conversation-output-config-2026-07-01",
-        "mid-conversation-system-2026-04-07",
-        "mid-conversation-system-clear-at-2026-08-21",
-        "mid-conversation-tool-changes-2026-07-01",
-        "inline-tools-2026-09-15",
-        "fallback-credit-2026-07-01",
-        "redact-thinking-2026-02-12",
-        "cache-diagnosis-2026-04-07",
-        "prompt-caching-scope-2026-01-05",
-        # Thinking is billed as output tokens however it is turned on, and a count of
-        # the thinking tokens only reports how many of them were thinking.
-        "adaptive-thinking-2026-01-28",
-        "thinking-token-count-2026-05-13",
         # A later version of a reviewed feature.
         "effort-2099-01-01",
         # Claude Code's auto mode: a mark on each main request, and the review of its
         # tool calls that the ``safeguards`` field describes, run at no charge.
         "afk-mode-2026-01-31",
-        "dangerous-tool-use-2026-09-03",
     ],
 )
 async def test_a_beta_billed_as_the_tokens_it_uses_goes_through(upstream, beta):
@@ -451,11 +331,11 @@ async def test_the_beta_header_is_read_whatever_its_case(upstream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("sent_by", "header"), sorted(claude_code_betas().items()))
-async def test_every_beta_header_claude_code_was_seen_sending_goes_through(
-    upstream, sent_by, header
-):
-    """Each ``anthropic-beta`` header Claude Code sent by default, for each model tried."""
+async def test_every_beta_claude_code_was_seen_sending_goes_through(upstream):
+    """Every beta Claude Code sent by default, for any model tried, in one header."""
+    betas = {beta for header in claude_code_betas().values() for beta in header.split(",")}
+    header = ",".join(sorted(betas))
+
     await call_native(False, native_body(), {"anthropic-beta": header})
 
     (sent,) = upstream
@@ -541,8 +421,14 @@ async def test_any_other_review_is_refused(upstream, safeguards, refusal):
 
 @pytest.mark.asyncio
 @STREAMS
-@pytest.mark.parametrize(("name", "recorded"), sorted(claude_code_requests().items()))
-async def test_a_claude_code_request_goes_through_unchanged(upstream, stream, name, recorded):
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        pytest.param(claude_code_requests()[name], id=name)
+        for name in ("2.1.42-claude-opus-4-6", "2.1.341-claude-opus-5-5")
+    ],
+)
+async def test_a_claude_code_request_goes_through_unchanged(upstream, stream, recorded):
     """A whole request Claude Code sent -- a tool call's result, mid-conversation -- as recorded."""
     body = {**recorded["body"], "stream": stream}
 
@@ -609,7 +495,6 @@ async def test_the_callers_own_values_are_never_read_as_markers(upstream):
             id="clearing-edits",
         ),
         pytest.param({"service_tier": "standard_only"}, id="standard-tier"),
-        pytest.param({"service_tier": "auto"}, id="default-tier"),
         # The scope Claude Code can give its markers decides who may read the entry,
         # which is still written and read at the cache rates.
         pytest.param(

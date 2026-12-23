@@ -169,7 +169,8 @@ async def test_postgres_store_does_not_mutate_the_caller_payload() -> None:
 @pytest.mark.asyncio
 async def test_postgres_store_privacy_mode_still_stores_no_payload() -> None:
     store, conn = _store_with_capture()
-    await _log(store, store_full_content=False, request_payload=_sample_body())
+    store.store_full_prompts = False
+    await _log(store, request_payload=_sample_body())
     assert conn.execute.await_args.args[REQUEST_PAYLOAD_ARG] is None
 
 
@@ -205,10 +206,10 @@ async def test_postgres_store_handles_json_string_and_none_payloads() -> None:
 @pytest.mark.asyncio
 async def test_response_identity_survives_privacy_mode_without_content_or_metadata_spoofing():
     store, conn = _store_with_capture()
+    store.store_full_prompts = False
     metadata = {"agent_job_id": "thread:1", "response_id": "spoofed"}
     await _log(
         store,
-        store_full_content=False,
         metadata=metadata,
         response={"id": "msg_123", "content": "private response"},
     )
@@ -227,9 +228,9 @@ async def test_response_identity_survives_privacy_mode_without_content_or_metada
 )
 async def test_invalid_response_identity_is_never_reconstructed_or_truncated(response_id):
     store, conn = _store_with_capture()
+    store.store_full_prompts = False
     await _log(
         store,
-        store_full_content=False,
         metadata={"response_id": "spoofed"},
         response={"id": response_id},
     )

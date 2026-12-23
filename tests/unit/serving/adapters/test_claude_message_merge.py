@@ -4,29 +4,10 @@ Tests that consecutive messages with the same role are properly merged,
 as required by Claude API's alternating user/assistant role constraint.
 """
 
-import pytest
-
-from serving.adapters.base import ModelConfig
-from serving.adapters.claude import ClaudeAdapter
+from serving.adapters.claude_format import convert_messages
 
 
-@pytest.fixture
-def claude_adapter():
-    """Create a Claude adapter instance for testing."""
-    config = ModelConfig(
-        id="claude-test",
-        name="Claude Test",
-        provider="claude",
-        base_url="https://test.example.com",
-        api_key="test-key",
-        context_length=200000,
-        max_output_length=4096,
-        supports_tools=True,
-    )
-    return ClaudeAdapter(config)
-
-
-def test_alternating_roles(claude_adapter):
+def test_alternating_roles():
     """Test that the final message list has strictly alternating roles."""
     messages = [
         {"role": "system", "content": "You are helpful"},
@@ -48,7 +29,7 @@ def test_alternating_roles(claude_adapter):
         {"role": "user", "content": "Follow up"},
     ]
 
-    converted = claude_adapter._convert_messages(messages)
+    converted = convert_messages(messages)
 
     # Verify strictly alternating roles (system is skipped)
     for i in range(len(converted) - 1):
@@ -57,7 +38,7 @@ def test_alternating_roles(claude_adapter):
         )
 
 
-def test_empty_assistant_messages_are_skipped(claude_adapter):
+def test_empty_assistant_messages_are_skipped():
     """Test that consecutive assistant messages are merged, even if some are empty."""
     messages = [
         {"role": "user", "content": "Hello"},
@@ -66,7 +47,7 @@ def test_empty_assistant_messages_are_skipped(claude_adapter):
         {"role": "assistant", "content": "Real response"},
     ]
 
-    converted = claude_adapter._convert_messages(messages)
+    converted = convert_messages(messages)
 
     assistant_msgs = [m for m in converted if m["role"] == "assistant"]
     # All assistant messages should be merged into one
@@ -83,7 +64,7 @@ def test_empty_assistant_messages_are_skipped(claude_adapter):
     assert real_response_found, "Should contain the real response"
 
 
-def test_tool_result_follows_tool_use_with_interleaved_messages(claude_adapter):
+def test_tool_result_follows_tool_use_with_interleaved_messages():
     """Test that tool_result immediately follows tool_use even with interleaved messages.
 
     This tests the scenario where the client sends:
@@ -116,7 +97,7 @@ def test_tool_result_follows_tool_use_with_interleaved_messages(claude_adapter):
         {"role": "tool", "content": "Tool output here", "tool_call_id": "toolu_123"},
     ]
 
-    converted = claude_adapter._convert_messages(messages)
+    converted = convert_messages(messages)
 
     # Find the assistant message with tool_use
     tool_use_msg_idx = None
@@ -148,7 +129,7 @@ def test_tool_result_follows_tool_use_with_interleaved_messages(claude_adapter):
     assert tool_result_found, "tool_result must be in the message immediately after tool_use"
 
 
-def test_multiple_tool_uses_with_interleaved_messages(claude_adapter):
+def test_multiple_tool_uses_with_interleaved_messages():
     """Test handling of multiple tool_uses with interleaved non-tool messages.
 
     Scenario:
@@ -182,7 +163,7 @@ def test_multiple_tool_uses_with_interleaved_messages(claude_adapter):
         {"role": "tool", "content": "Result B", "tool_call_id": "tool_b"},
     ]
 
-    converted = claude_adapter._convert_messages(messages)
+    converted = convert_messages(messages)
 
     # Find the assistant message with tool_uses
     tool_use_msg_idx = None

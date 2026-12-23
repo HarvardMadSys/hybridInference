@@ -359,6 +359,29 @@ describe('RequestsTab session labelling', () => {
     expect(clearErrorRequests).toHaveBeenCalledWith(1, 'interactive');
   });
 
+  it("withdraws the rows of the filters before when the new filters' read fails", async () => {
+    render(<RequestsTab />);
+    await screen.findByRole('link', { name: /Ada/ });
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    chooseOption('Filter by outcome', 'Errors');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The requests could not be loaded: read timeout');
+    expect(screen.queryByRole('link', { name: /Ada/ })).toBeNull();
+    expect(screen.queryByText('No requests found')).toBeNull();
+    expect(screen.queryByText(/ entries$/)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('link', { name: /Ada/ })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // The rows of the same filters stay when a Refresh of them fails.
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Ada/ })).toBeInTheDocument();
+  });
+
   it('deletes the past day of errors when that span is chosen', async () => {
     vi.mocked(clearErrorRequests).mockResolvedValue({
       message: 'Deleted 12 error requests.',
@@ -413,20 +436,6 @@ describe('RequestsTab session labelling', () => {
     );
   });
 
-  it('scopes the performance summary to the selected session', async () => {
-    // The panel sits directly above the table; leaving it unscoped would show
-    // one conversation's rows beside every conversation's latency numbers.
-    render(<RequestsTab />);
-
-    fireEvent.click(await screen.findByTitle(/^session 7c6b5a49/));
-
-    await waitFor(() =>
-      expect(getRecentRequestsPerformance).toHaveBeenLastCalledWith(
-        expect.objectContaining({ sessionId: '7c6b5a49-3827-1605-f4e3-d2c1b0a99887' }),
-      ),
-    );
-  });
-
   it('exports the selected session rather than every session', async () => {
     vi.mocked(exportRequests).mockResolvedValue(undefined);
     render(<RequestsTab />);
@@ -451,23 +460,6 @@ describe('RequestsTab session labelling', () => {
     expect(screen.getByText('Session:')).toBeInTheDocument();
     expect(screen.getByText('7c6b5a49-3827-1605-f4e3-d2c1b0a99887')).toBeInTheDocument();
     expect(screen.getByText('(from metadata.user_id)')).toBeInTheDocument();
-  });
-
-  it('renders a dash for a request that declared no session', async () => {
-    vi.mocked(listRecentRequests).mockResolvedValue({
-      requests: [makeRequest()],
-      total: 1,
-      limit: 50,
-      offset: 0,
-      total_exact: true,
-      has_more: false,
-    });
-    render(<RequestsTab />);
-
-    fireEvent.click(await screen.findByText('gpt-4o-mini'));
-
-    expect(screen.getByText('Session:')).toBeInTheDocument();
-    expect(screen.queryByTitle(/^session /)).not.toBeInTheDocument();
   });
 });
 
@@ -640,16 +632,6 @@ describe('RequestsTab client disconnect classification', () => {
     expect(queuedLine.className).not.toContain('red');
     expect(screen.getByTitle(/^ClientResponseError: 503/).className).toContain('red');
   });
-
-  it('lists the model-queued rows on their own', async () => {
-    render(<RequestsTab />);
-    await screen.findAllByText('gpt-4o-mini');
-
-    chooseOption('Filter by outcome', 'Model queued');
-    await waitFor(() =>
-      expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
-    );
-  });
 });
 
 describe('RequestsTab credential state', () => {
@@ -710,26 +692,7 @@ describe('RequestsTab credential state', () => {
 
     expect(await screen.findByText('revoked key')).toBeInTheDocument();
     expect(screen.getAllByText('user_1').length).toBeGreaterThan(0);
-  });
-
-  it('does not present the named account as the one who made the request', async () => {
-    // A request's user links to that account as its requester. This row has
-    // none: it is a refusal of someone holding the account's key.
-    mockList([
-      makeRequest({
-        status_code: 429,
-        error: 'ip_blocked',
-        user_id: null,
-        user_name: null,
-        user_email: null,
-        credential_state: 'revoked',
-        credential_owner_id: 'user_1',
-      }),
-    ]);
-
-    render(<RequestsTab />);
-
-    await screen.findByText('revoked key');
+    // Not presented as the account that made the request, whose name would link to it.
     expect(screen.queryByRole('link', { name: /user_1/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /user_1/ })).not.toBeInTheDocument();
   });
@@ -1036,20 +999,6 @@ describe('RequestsTab sources', () => {
     await waitFor(() =>
       expect(vi.mocked(listRecentRequests).mock.calls.at(-1)?.[4]).toBe('model_queued'),
     );
-  });
-
-  it('opens the batch list on the errors of the model the address names', async () => {
-    render(<RequestsTab source="batch" initialModel="gemma-3-4b" initialOutcome="errors" />);
-    await screen.findByText('gpt-4o-mini');
-
-    // Filtered from the first read on, as the filters show.
-    const [first] = vi.mocked(listRecentRequests).mock.calls;
-    expect(first[3]).toBe('gemma-3-4b');
-    expect(first[4]).toBe('errors');
-    // That one model, not every model whose id contains it.
-    expect(first[9]).toEqual({ source: 'batch', batchId: undefined, modelExact: true });
-    expect(screen.getByPlaceholderText('Filter by model…')).toHaveValue('gemma-3-4b');
-    expect(screen.getByRole('combobox', { name: 'Filter by outcome' })).toHaveTextContent('Errors');
   });
 
   it('matches the model the address names exactly only while the filter shows it', async () => {

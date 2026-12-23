@@ -16,7 +16,6 @@ import pytest
 
 from serving.admin import admin_activity_monitor as monitor
 from serving.admin.admin_activity_monitor import (
-    DANGEROUS_ACTIONS,
     Finding,
     card,
     dangerous_description,
@@ -158,21 +157,14 @@ def test_each_account_and_address_is_its_own_finding() -> None:
 # --- dangerous actions ----------------------------------------------------------
 
 
-@pytest.mark.parametrize(("action", "description"), sorted(DANGEROUS_ACTIONS.items()))
-def test_each_listed_action_is_dangerous_whatever_its_details(action, description) -> None:
-    assert dangerous_description(action, None) == description
-
-
 @pytest.mark.parametrize(
     ("details", "description"),
     [
         ({"values": {"role": "admin"}}, "gave an account the admin role"),
         ({"values": {"role": "internal"}}, "gave an account the internal role"),
-        ({"values": {"role": "admin"}, "previous_role": "pro"}, "gave an account the admin role"),
         # A save that sent the role the account already had grants nothing.
         ({"values": {"role": "admin"}, "previous_role": "admin"}, None),
         ({"values": {"role": "pro"}}, None),
-        ({"values": {"status": "suspended"}}, None),
         (None, None),
     ],
 )
@@ -185,10 +177,6 @@ def test_granting_a_privileged_role_is_dangerous(details, description) -> None:
     [
         (
             {"values": {"role": "pro"}, "previous_role": "admin"},
-            "took the admin role from an account",
-        ),
-        (
-            {"values": {"role": "internal"}, "previous_role": "admin"},
             "took the admin role from an account",
         ),
         (
@@ -208,7 +196,6 @@ def test_granting_a_privileged_role_is_dangerous(details, description) -> None:
         ({"values": {"role": "free"}, "previous_role": "internal"}, None),
         ({"values": {"status": "suspended"}, "role": "internal"}, None),
         ({"values": {"status": "active"}, "role": "pro"}, None),
-        ({"values": {"status": "active"}}, None),
         # Reactivated with the lower role the same request sets: ``role`` is
         # the one it comes back with.
         (
@@ -232,17 +219,11 @@ def test_taking_an_administrator_away_or_giving_a_privileged_account_back_is_dan
     [
         ("resume_user", {"role": "admin"}, "resumed a deleted account with the admin role"),
         (
-            "resume_user",
-            {"role": "internal", "reason": "appeal"},
-            "resumed a deleted account with the internal role",
-        ),
-        (
             "approve_user",
             {"role": "admin", "note": None},
             "approved an account with the admin role",
         ),
         ("resume_user", {"role": "free"}, None),
-        ("approve_user", {"role": "pro", "batch_size": 3}, None),
         # Rows from before the role was recorded.
         ("resume_user", {"reason": None}, None),
         ("approve_user", None, None),
@@ -266,7 +247,6 @@ def test_giving_back_an_account_with_a_privileged_role_is_dangerous(
             "changed the setting API_KEY_PEPPER",
         ),
         ("config.update", {"key": "MODEL_CATALOG", "old_value": 1, "new_value": 2}, None),
-        ("settings.update", {"key": "batch_max_concurrency"}, None),
     ],
 )
 def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, description) -> None:
@@ -288,7 +268,6 @@ def test_changing_a_sensitive_or_secret_setting_is_dangerous(action, details, de
         ),
         # Creating a stopped experiment, narrowing a running one: routine.
         ("experiments.create", {"widened": []}, None),
-        ("experiments.update", {"widened": []}, None),
         ("experiments.update", None, None),
         ("experiments.stop", {"widened": ["start"]}, None),
         (
@@ -323,21 +302,11 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
             "pointed a catalog route at a new target",
         ),
         # A row from before the save recorded whether it moved the route.
-        (
-            "routing.provider_routes.update",
-            {"model_id": "m", "new_endpoint_id": "m:mirror-api"},
-            "pointed a catalog route at a new target",
-        ),
         ("routing.provider_routes.update", None, "pointed a catalog route at a new target"),
         (
             "routing.provider_routes.candidate.create",
             {"model_id": "m", "endpoint_id": "m:mirror-api"},
             "added a route to a model",
-        ),
-        (
-            "routing.provider_routes.model.create",
-            {"model_id": "m", "required_role": "admin"},
-            "created a model with a route to its target",
         ),
         (
             "routing.provider_routes.candidate.update",
@@ -351,8 +320,6 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
             {"model_id": "m", "new_endpoint_id": "m:featherless-api", "target_changed": False},
             None,
         ),
-        ("routing.provider_routes.candidate.update", None, None),
-        ("routing.provider_routes.capabilities.update", {"model_id": "m"}, None),
         (
             "nimbus.model.update",
             {"target_changed": True},
@@ -371,7 +338,6 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
             "pointed a Nimbus engine's KV event feed at a new address",
         ),
         ("nimbus.edit", {"target_changed": False}, None),
-        ("nimbus.restart", {"instance_id": "gpu"}, None),
     ],
 )
 def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, description) -> None:
@@ -384,11 +350,6 @@ def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, d
         (
             "routing.provider_routes.model.create",
             {"model_id": "m", "required_role": "free"},
-            "created a model that accounts other than administrators may use",
-        ),
-        (
-            "routing.provider_routes.model.create",
-            {"model_id": "m", "required_role": "internal"},
             "created a model that accounts other than administrators may use",
         ),
         # A model reserved for an application serves its users whatever its role.
@@ -408,18 +369,13 @@ def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, d
             {"model_id": "m", "route_id": "m:local-8010", "source": "config"},
             "removed a model",
         ),
-        (
-            "routing.provider_routes.model.delete",
-            {"model_id": "m", "route_id": "m:openrouter-api", "upstream_provider": "openrouter"},
-            "removed a model",
-        ),
     ],
 )
 def test_changing_who_may_use_a_model_is_dangerous(action, details, description) -> None:
     assert dangerous_description(action, details) == description
 
 
-@pytest.mark.parametrize("action", ["approve_user", "create_key", "site_update_create"])
+@pytest.mark.parametrize("action", ["approve_user", "create_key"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None
 

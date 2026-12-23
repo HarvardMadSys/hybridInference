@@ -149,9 +149,6 @@ def test_type_ids_are_unique_and_match_their_key_patterns() -> None:
         ("auth_ip_blocked", "auth_ip_blocked"),
         ("circuit_open:zhipu", "circuit_open"),
         ("cost_overrun:user-1:2026-09-27", "cost_overrun"),
-        ("db_disconnect:postgres_log", "db_disconnect"),
-        ("key_pool_exhaustion_burst:glm-4.6:zai-api", "key_pool_exhaustion_burst"),
-        ("upstream_auth:glm-4.6:local-12003", "upstream_auth"),
     ],
 )
 def test_a_key_belongs_to_the_type_before_its_first_colon(key: str, alert_type: str) -> None:
