@@ -19,7 +19,6 @@ cookies counted: a key there named like a cookie is not refused
 from __future__ import annotations
 
 import functools
-import hashlib
 import json
 import re
 from datetime import date
@@ -558,38 +557,6 @@ def _check(kind: str, value: dict[str, Any], *, in_force: bool = False) -> None:
         from serving.config.sso import SsoProvidersDocument
 
         SsoProvidersDocument.model_validate(value)
-
-
-def separate_secrets(
-    value: dict[str, Any], namespace: str
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """Replace legacy embedded credentials with stable secret-setting references.
-
-    Names depend only on the document and field path, never on secret contents.
-    The caller stores both the returned document and secrets in one transaction.
-    """
-    secrets: dict[str, str] = {}
-
-    def visit(item: Any, path: str, credential: bool = False) -> Any:
-        if isinstance(item, dict):
-            return {
-                key: visit(
-                    val,
-                    f"{path}/{key}",
-                    credential or _is_credential_key(key),
-                )
-                for key, val in item.items()
-            }
-        if isinstance(item, list):
-            return [visit(val, f"{path}/{index}", credential) for index, val in enumerate(item)]
-        if credential and isinstance(item, str) and item and not _REFERENCE.fullmatch(item):
-            suffix = hashlib.sha256(f"{namespace}:{path}".encode()).hexdigest()[:20].upper()
-            name = f"CATALOG_SECRET_{suffix}"
-            secrets[name] = item
-            return "${" + name + "}"
-        return item
-
-    return visit(value, ""), secrets
 
 
 def resolve_credentials(value: Any, resolver: Callable[[str], str]) -> Any:

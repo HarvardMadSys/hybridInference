@@ -16,13 +16,13 @@ from serving.config.documents import (
     get,
     inline_cookies,
     resolve_credentials,
-    separate_secrets,
     validate,
     withhold_inline_cookies,
 )
 from serving.servers.registry import ADAPTER_FACTORIES, register_from_models_document
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
+from tests.fixtures.application_documents import separate_secrets
 
 
 @pytest.fixture
@@ -125,17 +125,6 @@ async def test_branding_can_be_configured_without_a_site_document(configuration)
 def test_invalid_documents_are_refused(key, text, reason):
     with pytest.raises(DocumentError, match=reason):
         validate(key, text)
-
-
-def test_import_secret_names_never_depend_on_credential_values():
-    first, first_secrets = separate_secrets(
-        {"headers": {"Authorization": "Bearer first"}}, "models"
-    )
-    second, second_secrets = separate_secrets(
-        {"headers": {"Authorization": "Bearer second"}}, "models"
-    )
-    assert first == second
-    assert list(first_secrets) == list(second_secrets)
 
 
 @pytest.mark.parametrize(
