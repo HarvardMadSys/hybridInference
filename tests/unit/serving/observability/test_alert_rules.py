@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1015,6 +1016,44 @@ async def test_provider_hourly_spend_job_fires(monkeypatch):
         assert mock_alert.await_count == 1
         args, _ = mock_alert.call_args
         assert "openai" in args[1]
+
+
+async def test_spend_late_in_an_hour_is_judged_once_the_hour_has_turned(monkeypatch):
+    from serving.observability import alert_rules
+    from serving.observability.alerts import reset_dedupe_state
+
+    reset_dedupe_state()
+    clock = {"now": datetime(2026, 5, 3, 12, 57, tzinfo=UTC)}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(alert_rules.dt, "datetime", _Clock)
+    spends = {"12": {"early": 20.0, "late": 1.0}, "13": {}}
+
+    class _Store:
+        async def query_provider_hourly_spend(self, hour_iso):
+            return dict(spends[hour_iso[11:13]])
+
+    cfg = AlertConfig().cost.provider_hourly_spend
+    cfg.budgets = {"early": 10.0, "late": 10.0}
+    job = alert_rules.ProviderHourlySpendJob(cfg, _Store())
+    with patch(
+        "serving.observability.alerts.alert_on_transition", new=AsyncMock()
+    ) as mock_transition:
+        await job.run()
+        spends["12"]["late"] = 50.0  # spent at 12:58, between two checks
+        for now in ((13, 2), (13, 7)):
+            clock["now"] = datetime(2026, 5, 3, *now, tzinfo=UTC)
+            await job.run()
+
+    keys = [call.kwargs["key"] for call in mock_transition.await_args_list]
+    assert keys == [
+        "provider_spend:early:2026-05-03T12:00:00+00:00",
+        "provider_spend:late:2026-05-03T12:00:00+00:00",
+    ]
 
 
 # ---------------------------------------------------------------------------
