@@ -649,6 +649,7 @@ async def _assert_cloud_cap(worker, monkeypatch, *, blocked=False):
             await owner.chat_completion(
                 MODEL,
                 [{"role": "user", "content": "Long input. " * 100}],
+                tools=[{"type": "function", "function": {"name": "f"}}],
                 parallel_tool_calls=False,
             )
     completion.assert_not_awaited()

@@ -239,25 +239,17 @@ def reply(text: str = "B answer", *, prompt_tokens: int = 10, completion_tokens:
     }
 
 
-def frames(*pieces: str, usage: dict | None = None) -> list[str]:
-    """A streamed reply as an adapter yields it: SSE frames, usage last, then [DONE]."""
-    out = [
-        "data: "
-        + json.dumps(
-            {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
-        )
-        + "\n\n"
+def frames(*pieces: str, usage: dict | None = None) -> list[dict[str, Any] | str]:
+    """A streamed reply as an adapter yields it: structured chunks, usage last, then [DONE]."""
+    out: list[dict[str, Any] | str] = [
+        {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
         for piece in pieces
     ]
     out.append(
-        "data: "
-        + json.dumps(
-            {
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                "usage": usage or {"prompt_tokens": 10, "completion_tokens": len(pieces)},
-            }
-        )
-        + "\n\n"
+        {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": usage or {"prompt_tokens": 10, "completion_tokens": len(pieces)},
+        }
     )
     out.append("data: [DONE]\n\n")
     return out

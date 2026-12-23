@@ -299,10 +299,8 @@ async def test_streaming_logs_and_bills_reasoning_like_chat(
     async for chunk in _adapter(anthropic_test_client).stream_chat_completion(
         [{"role": "user", "content": "hi"}], stream=True
     ):
-        for line in chunk.splitlines():
-            if line.startswith("data: {"):
-                payload = json.loads(line[len("data: ") :])
-                chat_usage = payload.get("usage") or chat_usage
+        if isinstance(chunk, dict):
+            chat_usage = chunk.get("usage") or chat_usage
     pricing = _pricing(anthropic_test_client)
     chat_cost = calculate_cost(normalize_usage(chat_usage), pricing)
     logged_cost = calculate_cost(row["usage"], row["pricing"])

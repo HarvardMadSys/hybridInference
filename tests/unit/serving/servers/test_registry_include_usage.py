@@ -52,7 +52,9 @@ def _chunk(*, delta: dict, finish_reason: str | None = None, usage: dict | None 
     return f"data: {json.dumps(payload)}"
 
 
-async def _stream_and_capture(adapter, *, usage: dict | None = None) -> tuple[dict, list[str]]:
+async def _stream_and_capture(
+    adapter, *, usage: dict | None = None
+) -> tuple[dict, list[dict | str]]:
     """Run one streamed request; return (outbound JSON body, emitted SSE chunks).
 
     ``usage`` is attached to a final empty-choices delta, which is the shape an
@@ -80,13 +82,8 @@ async def _stream_and_capture(adapter, *, usage: dict | None = None) -> tuple[di
     return adapter.http.stream_post.call_args.kwargs["json"], chunks
 
 
-def _final_usage(chunks: list[str]) -> dict:
-    payloads = [
-        json.loads(chunk[6:])
-        for chunk in chunks
-        if chunk.startswith("data: ") and chunk.strip() != "data: [DONE]"
-    ]
-    usage_chunks = [payload for payload in payloads if payload.get("usage")]
+def _final_usage(chunks: list[dict | str]) -> dict:
+    usage_chunks = [chunk for chunk in chunks if isinstance(chunk, dict) and chunk.get("usage")]
     assert usage_chunks, "expected a final chunk carrying usage"
     return usage_chunks[-1]["usage"]
 

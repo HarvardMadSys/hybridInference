@@ -760,7 +760,7 @@ async def _fallback_stream(
     ledger = AttemptLedger()
     remember = router._rememberer(params.get("request_id"), model_id)
 
-    def history_frame() -> str | None:
+    def history_frame() -> dict[str, Any] | None:
         if not ledger.attempts:
             return None
         return attempt_history_chunk(

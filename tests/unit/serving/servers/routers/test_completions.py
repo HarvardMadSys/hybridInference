@@ -63,7 +63,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         thinking_chunk = {
             "id": "chatcmpl-thinking",
             "object": "chat.completion.chunk",
@@ -77,7 +77,7 @@ class ThinkingDeltaAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(thinking_chunk)}\n\n"
+        yield thinking_chunk
         yield self.format_stream_chunk(model=self.config.id, content="answer")
         yield make_final_usage_chunk(
             model=self.config.id,
@@ -93,21 +93,49 @@ class SplitToolCallNameAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"id":"call_1","type":"function","function":{"name":"get_",'
-            '"arguments":"{\\"city"}}]},"finish_reason":null}]}\n\n'
-        )
-        yield (
-            'data: {"id":"tool-1","object":"chat.completion.chunk",'
-            '"created":123,"model":"gpt-4",'
-            '"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
-            '"function":{"name":"weather","arguments":"\\":\\"Boston\\"}"}}]},'
-            '"finish_reason":"tool_calls"}]}\n\n'
-        )
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_", "arguments": '{"city'},
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield {
+            "id": "tool-1",
+            "object": "chat.completion.chunk",
+            "created": 123,
+            "model": "gpt-4",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"name": "weather", "arguments": '":"Boston"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 
@@ -138,15 +166,21 @@ class AdapterWithReasoningContent(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         # Emit a chunk with reasoning_content (non-standard field)
-        chunk_with_reasoning = (
-            'data: {"id": "test-123", "object": "chat.completion.chunk", '
-            '"created": 1234567890, "model": "' + self.config.id + '", '
-            '"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", '
-            '"reasoning_content": "\\n"}, "finish_reason": null}]}\n\n'
-        )
-        yield chunk_with_reasoning
+        yield {
+            "id": "test-123",
+            "object": "chat.completion.chunk",
+            "created": 1234567890,
+            "model": self.config.id,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "", "reasoning_content": "\n"},
+                    "finish_reason": None,
+                }
+            ],
+        }
 
         # Emit normal content chunks
         yield self.format_stream_chunk(model=self.config.id, content="Test ")
@@ -1008,7 +1042,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-tool-reasoning",
             "object": "chat.completion.chunk",
@@ -1022,7 +1056,7 @@ class ToolCallsOnlyAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield self.format_tool_chunk(
             tool_calls=[
                 {
@@ -1054,7 +1088,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         reasoning_chunk = {
             "id": "chatcmpl-empty-terminal",
             "object": "chat.completion.chunk",
@@ -1068,7 +1102,7 @@ class TrueEmptyTerminalAdapter(BaseAdapter):
                 }
             ],
         }
-        yield f"data: {json.dumps(reasoning_chunk)}\n\n"
+        yield reasoning_chunk
         yield make_final_usage_chunk(model=self.config.id, messages=messages, total_content="")
         yield done_sentinel()
 

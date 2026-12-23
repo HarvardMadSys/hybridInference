@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from unittest.mock import ANY, AsyncMock
 
 import pytest
@@ -60,16 +59,10 @@ class HeldAdapter(BaseAdapter):
         self.started.set()
         await self.finish.wait()
         yield self.format_stream_chunk(model="m", content="ok")
-        yield (
-            "data: "
-            + json.dumps(
-                {
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101},
-                }
-            )
-            + "\n\n"
-        )
+        yield {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 1, "total_tokens": 101},
+        }
         yield "data: [DONE]\n\n"
 
 

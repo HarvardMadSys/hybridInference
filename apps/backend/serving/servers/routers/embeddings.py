@@ -633,7 +633,15 @@ async def execute_embeddings(
                         }
                     )
             with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}), gate_ctx:
-                response = await adapter.embeddings(request.input, **params)
+                if isinstance(adapter, FallbackEmbeddingAdapter):
+                    response = await adapter.embeddings(
+                        request.input,
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                        **params,
+                    )
+                else:
+                    response = await adapter.embeddings(request.input, **params)
         finally:
             # Attribute the log row and cost increment to the backend whose
             # answer the request got. For a fallback chain

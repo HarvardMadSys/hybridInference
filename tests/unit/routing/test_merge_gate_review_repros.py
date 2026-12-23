@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 
 import pytest
 
@@ -151,7 +150,7 @@ async def test_each_attempt_keeps_feedback_after_both_scopes_change(monkeypatch,
         yield  # pragma: no cover
 
     async def succeed_stream(*args, **kwargs):
-        yield f"data: {json.dumps(response)}\n\n"
+        yield response
         yield "data: [DONE]\n\n"
 
     monkeypatch.setattr(local, "chat_completion", fail_chat)

@@ -396,7 +396,7 @@ async def _drain_chat(stream: ChatStream) -> None:
                 await _aclose(items)
         else:
             await stream.prime()
-            async for _ in stream.frames():
+            async for _ in stream.chunks():
                 pass
     finally:
         await stream.aclose()

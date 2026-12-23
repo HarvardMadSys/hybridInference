@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any
 
@@ -29,8 +28,8 @@ class _Status(RuntimeError):
         self.status_code = status_code
 
 
-def _content(text: str) -> str:
-    return "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+def _content(text: str) -> dict[str, Any]:
+    return {"choices": [{"delta": {"content": text}}]}
 
 
 def _hedging_router(seen: dict[str, list[int]]) -> tuple[RouteWiseRouter, Any, Any]:
@@ -118,7 +117,12 @@ async def test_an_ordinary_prompt_still_hedges():
 
     chunks = [chunk async for chunk in router.stream_chat_completion("m", prompt)]
 
-    assert '"content": "m:b"' in "".join(chunks)
+    assert any(
+        (c.get("delta") or {}).get("content") == "m:b"
+        for chunk in chunks
+        if isinstance(chunk, dict)
+        for c in chunk.get("choices") or []
+    )
     assert len(seen["m:a"]) == len(seen["m:b"]) == 1
 
 

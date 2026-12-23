@@ -15,6 +15,7 @@ from serving.protocols import responses_translator
 from serving.protocols.responses_translator import (
     ResponsesStreamTranslator,
     SharedText,
+    assistant_message_from_chat,
     merge_leading_system_messages,
     request_echo,
     responses_input_to_messages,
@@ -170,6 +171,15 @@ def test_params_tool_choice_string_passthrough():
     assert params["tool_choice"] == "required"
 
 
+@pytest.mark.parametrize("value", [False, True])
+def test_params_parallel_tool_calls_are_forwarded(value):
+    """It was only echoed, so a caller told ``false`` could still get several calls at once."""
+    params, _ = responses_request_to_chat_params({"parallel_tool_calls": value})
+
+    assert params == {"parallel_tool_calls": value}
+    assert responses_request_to_chat_params({"parallel_tool_calls": None}) == ({}, [])
+
+
 # --- non-streaming response translation ------------------------------------
 
 
@@ -203,8 +213,8 @@ def test_tool_choice_function_not_a_dict_does_not_raise():
 
 def test_stream_length_finish_emits_incomplete_terminal():
     chunks = [
-        'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n',
-        'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n',
+        {"choices": [{"index": 0, "delta": {"content": "partial"}}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
     ]
     t, joined = _collect(chunks)
     assert "event: response.incomplete" in joined
@@ -214,6 +224,44 @@ def test_stream_length_finish_emits_incomplete_terminal():
 
 
 # --- cache evidence: UNKNOWN / MISS / HIT are distinct ---------------------
+
+
+# --- the turn a store keeps ------------------------------------------------
+
+
+_CALL = {"index": 0, "id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("answer", "finish_reason", "content"),
+    [
+        ({"reasoning_content": "Let me think"}, "length", ""),
+        ({"content": "Hello"}, "stop", "Hello"),
+        ({"reasoning_content": "I need f", "tool_calls": [_CALL]}, "tool_calls", None),
+    ],
+    ids=["reasoning-only", "text", "tool-call"],
+)
+def test_a_stored_turn_has_content_or_tool_calls(answer, finish_reason, content, stream):
+    """A turn cut off while reasoning was stored with null content, which the adapter drops.
+
+    Upstreams refuse an assistant message with neither, so every later request
+    of the chain failed.
+    """
+    if stream:
+        t = ResponsesStreamTranslator(response_id="r", created_at=1, model="m", request_body={})
+        for delta, finish in ((answer, None), ({}, finish_reason)):
+            list(t._process_obj({"choices": [{"delta": delta, "finish_reason": finish}]}))
+        list(t.finalize())
+        message = t.assistant_message
+    else:
+        message = assistant_message_from_chat(
+            {"choices": [{"message": {"content": None, **answer}, "finish_reason": finish_reason}]}
+        )
+
+    assert message["content"] == content
+    assert message.get("reasoning_content") == answer.get("reasoning_content")
+    assert bool(message.get("tool_calls")) is ("tool_calls" in answer)
 
 
 # --- what a stream holds of its request ------------------------------------
@@ -247,8 +295,8 @@ def test_stream_length_finish_emits_incomplete_terminal():
 def test_a_stream_echoes_the_same_from_its_request_echo_as_from_the_request(body):
     """A stream holds its request for as long as it runs, and echoes only these fields."""
     events = [
-        'data: {"id":"c","choices":[{"delta":{"content":"Hi"}}]}\n\n',
-        'data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        {"id": "c", "choices": [{"delta": {"content": "Hi"}}]},
+        {"id": "c", "choices": [{"delta": {}, "finish_reason": "stop"}]},
         "data: [DONE]\n\n",
     ]
 

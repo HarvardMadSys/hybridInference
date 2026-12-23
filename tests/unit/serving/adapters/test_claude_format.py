@@ -246,4 +246,37 @@ def test_tool_use_blocks_come_back_as_indexed_openai_tool_calls():
     assert fmt.parse_response_content([{"type": "text", "text": "plain"}]) == ("plain", None)
 
 
+@pytest.mark.parametrize(
+    ("finish_reason", "arguments"),
+    [
+        ("tool_calls", ["{}", "{}"]),
+        (None, ["{}", "{}"]),
+        # The answer was cut off inside its last call; the first one is whole.
+        ("length", ["{}", ""]),
+        ("content_filter", ["{}", ""]),
+    ],
+)
+def test_streamed_calls_without_arguments(finish_reason, arguments):
+    acc = fmt.ToolCallAccumulator()
+    for tool_id in ("t1", "t2"):
+        acc.start_tool(tool_id, "get_time")
+        acc.accumulate_json("")
+        acc.finish_tool()
+
+    calls = acc.get_completed(finish_reason)
+
+    assert [c["function"]["arguments"] for c in calls] == arguments
+
+
+def test_a_cut_off_call_keeps_the_fragments_it_got():
+    acc = fmt.ToolCallAccumulator()
+    acc.start_tool("t1", "write_file")
+    acc.accumulate_json('{"path": "a')
+    acc.finish_tool()
+
+    [call] = acc.get_completed("length")
+
+    assert call["function"]["arguments"] == '{"path": "a'
+
+
 # --- data URLs ------------------------------------------------------------------------

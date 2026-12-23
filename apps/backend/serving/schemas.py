@@ -181,6 +181,7 @@ class ChatCompletionRequest(BaseModel):  # type: ignore[no-any-unimported]
     # Tools / structured output
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    parallel_tool_calls: bool | None = None
     response_format: ResponseFormat | None = None
 
     # Pydantic v2 configuration: ignore extra fields in requests

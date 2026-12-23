@@ -362,9 +362,9 @@ async def test_chat_completion_from_stream_collects_thinking_delta() -> None:
     adapter = OpenRouterAdapter(_make_or_cfg())
 
     async def fake_stream(messages: list[dict[str, Any]], **params: Any):
-        yield 'data: {"choices":[{"delta":{"thinking":"step 1 "},"finish_reason":null}]}\n\n'
-        yield 'data: {"choices":[{"delta":{"reasoning":"step 2"},"finish_reason":null}]}\n\n'
-        yield 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+        yield {"choices": [{"delta": {"thinking": "step 1 "}, "finish_reason": None}]}
+        yield {"choices": [{"delta": {"reasoning": "step 2"}, "finish_reason": None}]}
+        yield {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
         yield "data: [DONE]\n\n"
 
     with patch.object(adapter, "stream_chat_completion", fake_stream):

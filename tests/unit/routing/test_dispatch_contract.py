@@ -238,7 +238,10 @@ async def test_a_leaf_returns_the_adapters_own_iterator() -> None:
     chunks = [chunk async for chunk in stream]
     assert adapter.stream_calls == 1
     assert adapter.seen_params == [{"temperature": 0.25}]
-    assert '"content"' in "".join(chunks)
+    assert any(
+        isinstance(c, dict) and c.get("choices") and "content" in c["choices"][0].get("delta", {})
+        for c in chunks
+    )
 
 
 # ---------------------------------------------------------------------------

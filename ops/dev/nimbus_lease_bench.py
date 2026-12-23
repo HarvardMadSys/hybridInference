@@ -184,12 +184,11 @@ async def request(router, i, args, offload=None):
     messages = [{"role": "user", "content": prompt}]
     times, content, routing, usage = [], [], {}, {}
     start = time.monotonic()
-    async for frame in router.stream_chat_completion(
+    async for chunk in router.stream_chat_completion(
         MODEL, messages, request_id=str(i), max_tokens=args.tokens
     ):
-        if frame.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        chunk = json.loads(frame.removeprefix("data: "))
         routing.update(chunk.get("_routing") or {})
         usage.update(chunk.get("usage") or {})
         for choice in chunk.get("choices", []):

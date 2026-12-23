@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -29,7 +28,7 @@ class _ContractAdapter(BaseAdapter):
         config: ModelConfig,
         *,
         chat_error: BaseException | None = None,
-        stream_chunks: tuple[str, ...] = (),
+        stream_chunks: tuple[dict[str, Any] | str, ...] = (),
         stream_error: BaseException | None = None,
     ) -> None:
         super().__init__(config)
@@ -56,7 +55,7 @@ class _ContractAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self.stream_calls += 1
         self.stream_params.append(dict(params))
         for chunk in self.stream_chunks:
@@ -77,7 +76,7 @@ def _adapter(
     price: str = "1",
     input_modalities: list[str] | None = None,
     chat_error: BaseException | None = None,
-    stream_chunks: tuple[str, ...] = (),
+    stream_chunks: tuple[dict[str, Any] | str, ...] = (),
     stream_error: BaseException | None = None,
 ) -> _ContractAdapter:
     config = ModelConfig(
@@ -193,7 +192,7 @@ async def test_routing_options_are_consumed_before_adapter_dispatch(
     primary = _adapter(
         "primary",
         stream_chunks=(
-            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            {"choices": [{"delta": {"content": "ok"}}]},
             "data: [DONE]\n\n",
         ),
     )
@@ -224,14 +223,14 @@ async def test_required_modalities_filter_chat_and_stream_routes(
     text_only = _adapter(
         "text-only",
         price="0.001",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"wrong"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "wrong"}}]},),
     )
     vision = _adapter(
         "vision",
         price="100",
         input_modalities=["text", "image"],
         stream_chunks=(
-            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            {"choices": [{"delta": {"content": "ok"}}]},
             "data: [DONE]\n\n",
         ),
     )
@@ -314,16 +313,12 @@ def test_base_router_is_not_public_or_in_serving_router_mro() -> None:
     assert all(base.__name__ != "BaseRouter" for base in RouteWiseRouter.__mro__[1:])
 
 
-def _routing_payloads(chunks: list[str]) -> list[dict[str, Any]]:
+def _routing_payloads(chunks: list[Any]) -> list[dict[str, Any]]:
     payloads: list[dict[str, Any]] = []
     for chunk in chunks:
-        if not chunk.startswith("data: "):
+        if not isinstance(chunk, dict):
             continue
-        raw = chunk.removeprefix("data: ").strip()
-        if raw == "[DONE]":
-            continue
-        payload = json.loads(raw)
-        routing = payload.get("_routing")
+        routing = chunk.get("_routing")
         if isinstance(routing, dict):
             payloads.append(routing)
     return payloads
@@ -431,7 +426,7 @@ async def test_public_request_health_classification_contract(
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0")
     primary = _adapter(
         "primary",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"healthy"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "healthy"}}]},),
     )
     router = router_factory.build([primary])
     request_id = f"contract-health-{router_factory.name}-{operation}-{status_code}"
@@ -482,15 +477,15 @@ async def test_public_request_health_classification_contract(
 @pytest.mark.parametrize(
     ("successful_chunk", "improves_availability"),
     (
-        ('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n', False),
-        ('data: {"choices":[{"delta":{"content":"healthy"}}]}\n\n', True),
+        ({"choices": [{"delta": {"role": "assistant"}}]}, False),
+        ({"choices": [{"delta": {"content": "healthy"}}]}, True),
     ),
     ids=("role-only-does-not-reset", "content-resets"),
 )
 async def test_first_non_empty_stream_chunk_updates_health_contract(
     router_factory: _RouterFactory,
     monkeypatch: pytest.MonkeyPatch,
-    successful_chunk: str,
+    successful_chunk: dict[str, Any],
     improves_availability: bool,
 ) -> None:
     monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "10")
@@ -531,7 +526,7 @@ async def test_stream_routing_metadata_contract(router_factory: _RouterFactory) 
     primary = _adapter(
         "primary",
         stream_chunks=(
-            'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+            {"choices": [{"delta": {"content": "hello"}}]},
             "data: [DONE]\n\n",
         ),
     )
@@ -548,7 +543,7 @@ async def test_stream_routing_metadata_contract(router_factory: _RouterFactory) 
 
     routing = _routing_payloads(chunks)[0]
     _assert_primary_routing(routing)
-    assert "hello" in chunks[1]
+    assert isinstance(chunks[1], dict) and chunks[1]["choices"][0]["delta"]["content"] == "hello"
     assert primary.stream_calls == 1
 
 
@@ -587,7 +582,7 @@ async def test_stream_falls_back_before_upstream_payload_contract(
     backup = _adapter(
         "backup",
         price="100",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"backup"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "backup"}}]},),
     )
     router = router_factory.build([primary, backup])
 
@@ -622,16 +617,16 @@ async def test_stream_does_not_fallback_after_upstream_payload_contract(
     primary = _adapter(
         "primary",
         price="1",
-        stream_chunks=('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"role": "assistant"}}]},),
         stream_error=ConnectionError("failed after payload"),
     )
     backup = _adapter(
         "backup",
         price="100",
-        stream_chunks=('data: {"choices":[{"delta":{"content":"spliced"}}]}\n\n',),
+        stream_chunks=({"choices": [{"delta": {"content": "spliced"}}]},),
     )
     router = router_factory.build([primary, backup])
-    chunks: list[str] = []
+    chunks: list[Any] = []
 
     with pytest.raises(ConnectionError, match="failed after payload"):
         async for chunk in router.stream_chat_completion(
@@ -641,7 +636,21 @@ async def test_stream_does_not_fallback_after_upstream_payload_contract(
         ):
             chunks.append(chunk)
 
-    assert any('"role":"assistant"' in chunk for chunk in chunks)
-    assert not any("spliced" in chunk for chunk in chunks)
+    assert any(
+        isinstance(chunk, dict)
+        and any(
+            (choice.get("delta") or {}).get("role") == "assistant"
+            for choice in chunk.get("choices") or []
+        )
+        for chunk in chunks
+    )
+    assert not any(
+        isinstance(chunk, dict)
+        and any(
+            "spliced" in ((choice.get("delta") or {}).get("content") or "")
+            for choice in chunk.get("choices") or []
+        )
+        for chunk in chunks
+    )
     assert primary.stream_calls == 1
     assert backup.stream_calls == 0

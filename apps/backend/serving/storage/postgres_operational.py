@@ -82,8 +82,9 @@ from serving.storage.user_tags import (
     tag_daily_caps,
     user_tags_join,
 )
-from serving.storage.utils import command_tag_count as _parse_command_tag_count
+from serving.storage.utils import command_tag_count as _parse_command_tag_count, like_escape
 from serving.user_tags import tighten_identity
+from serving.utils.domain_names import ascii_domain
 from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import mask_provider_key
 
@@ -2272,27 +2273,30 @@ class PostgresOperationalStore(
         if service_account is not None:
             where_clauses.append(f"u.is_service_account = ${len(filter_params) + 1}")
             filter_params.append(service_account)
+        search = search.strip() if search else None
         if search:
             # Search matches email, login name, phone and display name as
             # substrings, plus a user.id prefix and an active key_prefix
-            # prefix.
+            # prefix. The text is matched literally: ``_`` and ``%`` are
+            # ordinary characters of an address.
+            escaped = like_escape(search)
             substr_idx = len(filter_params) + 1  # %search%
             id_idx = len(filter_params) + 2  # search% (id prefix)
             kp_idx = len(filter_params) + 3  # search% (key prefix)
             where_clauses.append(
-                f"(u.email ILIKE ${substr_idx} "
-                f"OR u.login_name ILIKE ${substr_idx} "
-                f"OR u.phone ILIKE ${substr_idx} "
-                f"OR u.user_name ILIKE ${substr_idx} "
-                f"OR u.id::text LIKE ${id_idx} "
+                f"(u.email ILIKE ${substr_idx} ESCAPE '\\' "
+                f"OR u.login_name ILIKE ${substr_idx} ESCAPE '\\' "
+                f"OR u.phone ILIKE ${substr_idx} ESCAPE '\\' "
+                f"OR u.user_name ILIKE ${substr_idx} ESCAPE '\\' "
+                f"OR u.id::text LIKE ${id_idx} ESCAPE '\\' "
                 f"OR EXISTS (SELECT 1 FROM api_keys k2 "
                 f"           WHERE k2.account_id = u.id "
                 f"             AND k2.status = 'active' "
-                f"             AND k2.key_prefix LIKE ${kp_idx}))"
+                f"             AND k2.key_prefix LIKE ${kp_idx} ESCAPE '\\'))"
             )
-            filter_params.append(f"%{search}%")
-            filter_params.append(f"{search}%")
-            filter_params.append(f"{search}%")
+            filter_params.append(f"%{escaped}%")
+            filter_params.append(f"{escaped}%")
+            filter_params.append(f"{escaped}%")
         if active_within_hours is not None:
             where_clauses.append(
                 f"u.last_login_at >= NOW() - ${len(filter_params) + 1}::int * INTERVAL '1 hour'"
@@ -4840,11 +4844,12 @@ class PostgresOperationalStore(
         a wildcard match) and checks whether any allowlist row matches
         with the appropriate ``is_wildcard`` flag. The bare top-level
         domain is excluded from wildcard candidates so ``*.acme.com``
-        does not match ``alice@acme.com``.
+        does not match ``alice@acme.com``. Entries are stored in the ``xn--``
+        form, so an internationalized domain is matched in it.
         """
         if "@" not in email:
             return False
-        domain = email.rsplit("@", 1)[1].strip().lower()
+        domain = ascii_domain(email.rsplit("@", 1)[1].strip().lower())
         if not domain:
             return False
 
