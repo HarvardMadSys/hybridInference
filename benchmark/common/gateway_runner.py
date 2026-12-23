@@ -62,15 +62,15 @@ class _LatencyHistogram:
     def summary(self) -> dict[str, float | int]:
         n = self._count
         if n == 0:
-            return {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "max": 0.0}
-        targets = tuple(max(1, math.ceil(q * n)) for q in (0.50, 0.95, 0.99))
-        found = [self._max_ms, self._max_ms, self._max_ms]
+            return {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "p999": 0.0, "max": 0.0}
+        targets = tuple(max(1, math.ceil(q * n)) for q in (0.50, 0.95, 0.99, 0.999))
+        found = [self._max_ms] * len(targets)
         acc = ti = 0
         for idx, cnt in enumerate(self._buckets):
             if not cnt:
                 continue
             acc += cnt
-            while ti < 3 and acc >= targets[ti]:
+            while ti < len(targets) and acc >= targets[ti]:
                 mid = (
                     (idx + 0.5) * 0.1
                     if idx < _B0_END
@@ -82,13 +82,14 @@ class _LatencyHistogram:
                 )
                 found[ti] = min(self._max_ms, mid)
                 ti += 1
-            if ti == 3:
+            if ti == len(targets):
                 break
         return {
             "count": n,
             "p50": round(found[0], 3),
             "p95": round(found[1], 3),
             "p99": round(found[2], 3),
+            "p999": round(found[3], 3),
             "max": round(self._max_ms, 3),
         }
 
@@ -270,8 +271,9 @@ class _BenchTelemetry:
         if (acquired := getattr(conn, "_acquired", None)) is not None:
             self._peak_upstream_acquired = max(self._peak_upstream_acquired, len(acquired))
 
-    def start(self, app: Any) -> None:
-        self._install_pool_hooks(app)
+    def start(self, app: Any, *, pools: bool = True) -> None:
+        if pools:
+            self._install_pool_hooks(app)
         gc.callbacks.append(self._on_gc)
         self.reset(app)
         self._task = asyncio.create_task(self._sample_loop(app))
@@ -383,7 +385,11 @@ class _BenchTelemetry:
 
 
 def build_bench_app(
-    *, configured_loop: str = "uvloop", configured_http: str = "httptools", disable_gc: bool = False
+    *,
+    configured_loop: str = "uvloop",
+    configured_http: str = "httptools",
+    disable_gc: bool = False,
+    instrument_pools: bool = True,
 ) -> Any:
     """Wrap the production FastAPI app with benchmark-only local telemetry endpoints."""
     from fastapi.responses import JSONResponse
@@ -410,7 +416,7 @@ def build_bench_app(
             if disable_gc:
                 gc.collect()
                 gc.disable()
-            telemetry.start(target_app)
+            telemetry.start(target_app, pools=instrument_pools)
             try:
                 yield
             finally:
@@ -445,11 +451,26 @@ def main() -> None:
     p.add_argument(
         "--disable-gc", action="store_true", help="Diagnostic ablation only (not for production)"
     )
+    p.add_argument("--request-probe", choices=("detail", "light", "no-log"))
+    p.add_argument("--request-pool", type=int)
     args = p.parse_args()
+    if args.request_probe and args.host != "127.0.0.1":
+        p.error("request probes require loopback")
+    if args.request_pool:
+        from serving.storage import pools
+
+        pools.REQUEST_POOL_MAX_SIZE = args.request_pool
 
     app = build_bench_app(
-        configured_loop=args.loop, configured_http=args.http, disable_gc=args.disable_gc
+        configured_loop=args.loop,
+        configured_http=args.http,
+        disable_gc=args.disable_gc,
+        instrument_pools=args.request_probe != "light",
     )
+    if args.request_probe:
+        from benchmark.throughput.probe import install
+
+        install(app, args.request_probe != "light", args.request_probe == "no-log")
     uvicorn.Server(
         uvicorn.Config(
             app,
