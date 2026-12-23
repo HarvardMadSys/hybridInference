@@ -125,10 +125,12 @@ class UnsupportedInputModalityError(ValueError):
 # - excluded: this request was already refused a dispatch claim for it and
 #   passed it over.
 # - no_capacity: the concurrency pool or quota it draws from has nothing left.
+# - quota_snapshot_missing: its provider's quota usage has not been read yet.
 ROUTE_REFUSAL_CIRCUIT_OPEN = "circuit_open"
 ROUTE_REFUSAL_WEIGHT_0 = "weight_0"
 ROUTE_REFUSAL_EXCLUDED = "excluded"
 ROUTE_REFUSAL_NO_CAPACITY = "no_capacity"
+ROUTE_REFUSAL_QUOTA_SNAPSHOT_MISSING = "quota_snapshot_missing"
 
 
 def describe_route_refusals(
