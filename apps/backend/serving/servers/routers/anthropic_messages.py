@@ -115,6 +115,7 @@ from serving.exceptions import (
 from serving.experiments.edge import capture_for, note_error_answer
 from serving.grant_auth import ledger_attribution
 from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.model_effort_capabilities import model_effort_domain
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
@@ -1447,8 +1448,10 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 # translation and, more importantly, the domain check: the accepted values are
 # per-model (glm-5.3 takes low/high/max and has no medium), so a value this
 # model never declared is dropped here, and logged, rather than sent upstream
-# to become a 400 nobody can trace back to a CLI flag. The line is INFO: the
-# drop is the documented outcome, and a client can repeat it on every request.
+# to become a 400 nobody can trace back to a CLI flag. One level is lowered
+# instead of dropped: `xhigh` becomes `high`, because the model's default may be
+# less than either. Both lines are INFO: they are the documented outcome, and a
+# client can repeat them on every request.
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
@@ -1471,13 +1474,21 @@ def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortR
     return None
 
 
-def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> None:
+def _apply_reasoning_effort(
+    body: dict[str, Any], adapter, request_id: str, *, routes: list[Any]
+) -> dict[str, str] | None:
     """Translate a requested reasoning effort into the OpenAI parameter.
 
     Reads ``output_config.effort`` (and a directly-supplied top-level
     ``reasoning_effort``, so both spellings meet the same check). Sets
     ``body["reasoning_effort"]`` when the resolved model both advertises the
     parameter and declares the value; otherwise removes it and logs why.
+
+    An undeclared ``xhigh`` becomes ``high`` when every one of ``routes``, the
+    adapters that may serve this request, delivers ``high``. A route with a
+    ``reasoning_effort_map`` that lacks it would answer 400 to a request that
+    runs today, so there the level is dropped like any other. Returns
+    ``{"requested", "sent"}`` for the request log when it lowered the level.
 
     Postcondition: ``body["reasoning_effort"]`` is either absent or a value this
     model's own registry entry declared -- except on a route with a
@@ -1490,7 +1501,7 @@ def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> N
     if effort is None:
         effort = body.pop("reasoning_effort", None)
     if effort is None:
-        return
+        return None
     body.pop("reasoning_effort", None)
 
     cfg = getattr(adapter, "config", None)
@@ -1501,21 +1512,29 @@ def _apply_reasoning_effort(body: dict[str, Any], adapter, request_id: str) -> N
         # a level it declares and refuses any other with a 400, so nothing is
         # dropped here.
         body["reasoning_effort"] = effort
-        return
+        return None
     if not contract.forwards:
         logger.info(
             f"[{request_id}] Dropped reasoning effort {effort!r}: "
             f"model {model_id!r} does not support reasoning_effort"
         )
-        return
+        return None
     declared = contract.levels or ()
-    if effort not in declared:
+    if effort in declared:
+        body["reasoning_effort"] = effort
+        return None
+    if effort == "xhigh" and "high" in (model_effort_domain(routes) or ()):
         logger.info(
-            f"[{request_id}] Dropped reasoning effort {effort!r}: "
+            f"[{request_id}] Lowered reasoning effort 'xhigh' to 'high': "
             f"model {model_id!r} declares {sorted(declared)}"
         )
-        return
-    body["reasoning_effort"] = effort
+        body["reasoning_effort"] = "high"
+        return {"requested": "xhigh", "sent": "high"}
+    logger.info(
+        f"[{request_id}] Dropped reasoning effort {effort!r}: "
+        f"model {model_id!r} declares {sorted(declared)}"
+    )
+    return None
 
 
 def _sanitize_for_openai_backend(body: dict[str, Any]) -> list[str]:
@@ -3475,7 +3494,7 @@ async def execute_messages(
                     **{
                         key: value
                         for key, value in metadata.items()
-                        if key not in {"endpoint_id", "nimbus"}
+                        if key not in {"endpoint_id", "nimbus", "reasoning_effort"}
                     },
                     "offload": spill.offload,
                 },
@@ -3576,6 +3595,7 @@ async def execute_messages(
                 f"model may have written before dispatch to {canonical}"
             )
 
+    lowered_effort: dict[str, str] | None = None
     if adapter.native_format == "openai":
         normalized_tool_inputs = _count_non_object_tool_inputs(body)
         if normalized_tool_inputs:
@@ -3586,7 +3606,20 @@ async def execute_messages(
         # Before the sanitizer, which pops the `output_config` this reads, and
         # after the reroute, so the domain check runs against the model that
         # will actually serve the request.
-        _apply_reasoning_effort(body, adapter, request_id)
+        serving_routes = [adapter]
+        if dispatcher is not None:
+            # The router may send this body to any route in its scope, including
+            # one whose circuit is open now and closes before a retry.
+            serving_routes = [
+                entry[0]
+                for entry in _route.adapters
+                if (
+                    dispatcher.endpoint_scope is None
+                    or endpoint_id_for_adapter(entry[0]) in dispatcher.endpoint_scope
+                )
+                and adapter_supports_modalities(entry[0], dispatcher.modalities)
+            ]
+        lowered_effort = _apply_reasoning_effort(body, adapter, request_id, routes=serving_routes)
         dropped = _sanitize_for_openai_backend(body)
         if dropped:
             # DEBUG: the expected translation to an OpenAI-backed model, so a
@@ -3695,6 +3728,8 @@ async def execute_messages(
         metadata["nimbus"] = nimbus.decision_metadata(canonical, local=admission_spill is not None)
     if offload_reason is not None:
         metadata["offload"] = offload_reason
+    if lowered_effort is not None:
+        metadata["reasoning_effort"] = lowered_effort
     # The session resolved from the client's request, back where the body was
     # still pristine (see above).
     if declared_session is not None:
