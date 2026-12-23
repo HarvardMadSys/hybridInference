@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   sendPhoneCode: vi.fn(),
   unbindPhone: vi.fn(),
   updatePassword: vi.fn(),
+  updateProfile: vi.fn(),
 }));
 // The requests single sign-on makes; what reads a code or a refusal stays real.
 const sso = vi.hoisted(() => ({
@@ -52,6 +53,7 @@ vi.mock('@/lib/api/auth', async (importOriginal) => ({
 vi.mock('@/lib/api/user', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/user')>()),
   updatePassword: api.updatePassword,
+  updateProfile: api.updateProfile,
 }));
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }),
@@ -74,6 +76,7 @@ beforeEach(() => {
   api.sendPhoneCode.mockReset().mockResolvedValue({ message: 'sent', retry_after: 60 });
   api.unbindPhone.mockReset().mockResolvedValue({ message: 'Phone number removed.' });
   api.updatePassword.mockReset().mockResolvedValue({ message: 'Password changed successfully.' });
+  api.updateProfile.mockReset().mockResolvedValue({});
   sso.listSsoIdentities.mockReset().mockResolvedValue([]);
   sso.onlyProvider = null;
   sso.readSsoIdentities.mockReset().mockImplementation(async () => ({
@@ -119,6 +122,30 @@ function renderSettings(phoneAuth: boolean, ssoOffered = false) {
     </SiteConfigProvider>,
   );
 }
+
+describe('the portrait', () => {
+  it('goes back to the saved one when a change is refused', async () => {
+    const saved = 'data:image/png;base64,c2F2ZWQ=';
+    user = { ...user, avatar_url: saved };
+    let refuse = (_error: Error) => {};
+    api.updateProfile.mockReturnValueOnce(
+      new Promise((_resolve, reject) => {
+        refuse = reject;
+      }),
+    );
+    renderSettings(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('img', { name: /portrait$/ })).not.toBeInTheDocument(),
+    );
+    refuse(new Error('Could not save the portrait'));
+
+    expect(await screen.findByRole('img', { name: /portrait$/ })).toHaveAttribute('src', saved);
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeEnabled();
+    expect(toast.error).toHaveBeenCalledWith('Could not save the portrait');
+  });
+});
 
 describe('account phone binding', () => {
   it('shows verified phone identity, offers email binding and password setup, and retains profile settings for a phone-only account', () => {
