@@ -747,6 +747,10 @@
     "source": "Select a country code, then enter your phone number.",
     "text": "先选择国家或地区代码，再输入手机号。"
   },
+  "auth.phone.owner_code_sent": {
+    "source": "A verification code has been sent to {phone}.",
+    "text": "验证码已发送至 {phone}。"
+  },
   "auth.phone.phone_hint": {
     "source": "Include the country code, such as +12025550123.",
     "text": "请带上国家代码，例如 +12025550123。"

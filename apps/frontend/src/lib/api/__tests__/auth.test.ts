@@ -139,6 +139,13 @@ describe('resendVerification', () => {
     expect(init).toMatchObject({ method: 'POST' });
     expect(JSON.parse(init.body as string)).toEqual({ email: 'user@example.com' });
   });
+
+  it('reports a lost connection as one', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(resendVerification('user@example.com')).rejects.toMatchObject({
+      code: 'NETWORK_ERROR',
+    });
+  });
 });
 
 describe('a verification link', () => {
