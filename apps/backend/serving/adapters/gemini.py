@@ -22,6 +22,7 @@ from .openai_compat import (
     _stream_error_message,
     _stream_error_status,
     completion_timeout_s,
+    idle_bounded,
 )
 from .upstream_limiter import (
     UpstreamSlot,
@@ -589,8 +590,9 @@ class GeminiAdapter(BaseAdapter):
         # AIMD state.
         upstream_outcome: int | None = None
         try:
-            async for line in self.http.stream_post(
-                url, json=request_body, headers=headers, mode="auto"
+            async for line in idle_bounded(
+                self.http.stream_post(url, json=request_body, headers=headers, mode="auto"),
+                self.config,
             ):
                 if not line:
                     continue

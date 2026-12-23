@@ -46,7 +46,7 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s
+from .openai_compat import completion_timeout_s, idle_bounded
 from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
@@ -277,11 +277,14 @@ class ClaudeAdapter(BaseAdapter):
             # aiohttp applies one to reading the body too, and a fixed 120 s cut
             # off every generation still streaming at two minutes. stream_post
             # bounds opening the connection; the gateway bounds the request.
-            async for line in self.http.stream_post(
-                endpoint,
-                json=payload,
-                headers=headers,
-                mode="auto",
+            async for line in idle_bounded(
+                self.http.stream_post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    mode="auto",
+                ),
+                self.config,
             ):
                 if not line.strip():
                     continue

@@ -57,7 +57,7 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s
+from .openai_compat import completion_timeout_s, idle_bounded
 from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 logger = get_logger(__name__)
@@ -1119,7 +1119,8 @@ class AnthropicAdapter(BaseAdapter):
                     message=error_body[:500],
                     headers=resp.headers,
                 )
-            async for message in _sse_events(resp.content.iter_any()):
+            # The clock wraps the parsed events, so a ping counts as a sign of life.
+            async for message in idle_bounded(_sse_events(resp.content.iter_any()), self.config):
                 for payload in _data_lines(message):
                     try:
                         evt = json.loads(payload)
