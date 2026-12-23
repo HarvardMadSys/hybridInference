@@ -795,6 +795,65 @@ describe('PlaygroundPage', () => {
     expect(screen.getByText('first answer')).toBeInTheDocument();
   });
 
+  it('labels and finds a History chat by the model that answered, not the one selected later', async () => {
+    const models = {
+      ok: true,
+      json: async () => ({
+        models: [
+          { id: 'glm-4.6', name: 'GLM 4.6', provider: 'zai', providers: [] },
+          { id: 'deepseek-v4', name: 'DeepSeek V4', provider: 'deepseek', providers: [] },
+        ],
+      }),
+    };
+    const chats: unknown[] = [
+      errorResponse('upstream down'),
+      sseResponse([contentFrame('an answer'), 'data: [DONE]\n\n']),
+      errorResponse('upstream down'),
+    ];
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) =>
+      path === '/internal/playground/models' ? models : chats.shift(),
+    );
+    const pickModel = (from: string, to: RegExp) => {
+      fireEvent.click(screen.getByRole('button', { name: `Model: ${from}` }));
+      fireEvent.click(screen.getByRole('option', { name: to }));
+    };
+    const expectLabel = (label: string) => {
+      openHistory();
+      expect(screen.getByRole('button', { name: /^a question/ })).toHaveTextContent(label);
+      fireEvent.click(screen.getByRole('button', { name: 'Close history' }));
+    };
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: DeepSeek V4' });
+
+    // Nothing answered yet: the model that was asked.
+    await sendPrompt('a question');
+    await screen.findByText(/upstream down/);
+    pickModel('DeepSeek V4', /GLM 4.6, glm-4.6/);
+    expectLabel('2 messages · deepseek-v4');
+
+    await sendPrompt('again');
+    await screen.findByText('an answer');
+    pickModel('GLM 4.6', /DeepSeek V4, deepseek-v4/);
+    expectLabel('4 messages · glm-4.6');
+
+    // A model that only failed never answered.
+    await sendPrompt('once more');
+    await waitFor(() => expect(screen.getAllByText(/upstream down/)).toHaveLength(2));
+    expectLabel('6 messages · glm-4.6');
+
+    // The search reads the same label, and an empty chat keeps its selected model.
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    openHistory();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'glm-4.6' } });
+    expect(screen.getByRole('button', { name: /^a question/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^New session/ })).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'deepseek' } });
+    expect(screen.queryByRole('button', { name: /^a question/ })).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /^New session No messages · deepseek-v4/ }),
+    ).toBeInTheDocument();
+  });
+
   it('closes History with Escape and keeps the two mobile drawers mutually exclusive', async () => {
     mockStream([]);
     render(<PlaygroundPage />);

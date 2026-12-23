@@ -57,6 +57,8 @@ export interface Message {
   /** Why the turn did not complete; any partial content is kept alongside. */
   status?: 'error' | 'aborted';
   error?: string;
+  /** The model asked for this reply; the picker may have moved on since. */
+  modelId?: string;
   modelName?: string;
   routing?: RoutingInfo;
 }
