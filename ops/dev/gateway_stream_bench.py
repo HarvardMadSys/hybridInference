@@ -423,10 +423,12 @@ def _aggregate_trials(
                 int(t["telemetry"].get("db_pools", {}).get("database_busy_errors", 0))
                 for t in trials
             )
-        if isinstance(agg_tel.get("log_queue"), dict) and "dropped_window" in agg_tel["log_queue"]:
-            agg_tel["log_queue"]["dropped_window"] = max(
-                int(t["telemetry"].get("log_queue", {}).get("dropped_window", 0)) for t in trials
-            )
+        if isinstance(agg_tel.get("log_queue"), dict):
+            for k in ("dropped_window", "failed_window"):
+                if k in agg_tel["log_queue"]:
+                    agg_tel["log_queue"][k] = max(
+                        int(t["telemetry"].get("log_queue", {}).get(k, 0)) for t in trials
+                    )
 
     ratio = 0.98 if mode == "acceptance" else 0.95
     passed = sum(
@@ -490,6 +492,7 @@ def _evaluate_trial(
     )
     log_q = tel.get("log_queue", {})
     log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
+    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
     bad_frames = sum(
         int(load["integrity"].get(k, 0))
         for k in (
@@ -515,6 +518,8 @@ def _evaluate_trial(
         reasons.append(f"integrity_errors={bad_frames}")
     if log_drops > 0:
         reasons.append(f"log_drops={log_drops}")
+    if log_failed > 0:
+        reasons.append(f"log_write_failures={log_failed}")
 
     hints: list[str] = []
     if reasons:
@@ -556,6 +561,8 @@ def _evaluate_trial(
             hints.append(f"GC pause spike (max={gc_max:.1f}ms, gen2_max={g2_max:.1f}ms)")
         if log_drops > 0:
             hints.append(f"request-log queue overflowed ({log_drops} dropped)")
+        if log_failed > 0:
+            hints.append(f"request-log DB writes failed ({log_failed} failed)")
     return reasons, hints
 
 
@@ -963,6 +970,11 @@ def main() -> None:
                     tel = ld.pop("window_telemetry", None)
                     post_tel = ld.pop("post_drain_telemetry", None)
                     if not isinstance(tel, dict):
+                        ld["valid_run"] = False
+                        invalid = list(ld.get("invalid_reasons") or [])
+                        if not any(r.startswith("telemetry_snapshot_") for r in invalid):
+                            invalid.append("telemetry_snapshot_missing")
+                        ld["invalid_reasons"] = invalid
                         tel = _http_json(f"{gw_url}/__bench__/telemetry")
                     trials.append(
                         {"load": ld, "telemetry": tel, "post_drain_telemetry": post_tel, "rss": rss}

@@ -371,7 +371,9 @@ def _synthetic_trial(
                 "peak_qsize": 2,
                 "maxsize": 1024,
                 "dropped_window": 0,
+                "failed_window": 0,
                 "dropped_total": 0,
+                "failed_total": 0,
             },
         },
         "rss": {"avg_mb": 120.0, "peak_mb": 135.5, "end_mb": 130.0},
@@ -429,3 +431,104 @@ def test_per_metric_median_active_streams_and_acceptance_vs_regression_modes() -
         }
     )
     assert "uvloop.Loop" in md and "72.9%" in md and "1/3" in md and "First breach at `C=256`" in md
+
+
+@pytest.mark.unit
+@pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain is required")
+@pytest.mark.parametrize(
+    ("reset_status", "snap_status", "ramp_sec", "expected_prefixes"),
+    [
+        (500, 200, 0.0, ["telemetry_reset_failed:"]),
+        (500, 200, 0.05, ["telemetry_reset_failed:"]),
+        (200, 500, 0.0, ["telemetry_snapshot_failed:"]),
+        (500, 500, 0.05, ["telemetry_reset_failed:", "telemetry_snapshot_failed:"]),
+    ],
+)
+def test_go_engine_invalidates_trial_when_synchronized_telemetry_fails(
+    tmp_path: Path,
+    reset_status: int,
+    snap_status: int,
+    ramp_sec: float,
+    expected_prefixes: list[str],
+) -> None:
+    """Failed synchronized telemetry reset/snapshot endpoints must mark the run invalid."""
+    binary = compile_go_engine(tmp_path)
+
+    class _TelemetryFaultHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if (length := int(self.headers.get("Content-Length", "0"))) > 0:
+                _ = self.rfile.read(length)
+            body = b'{"ok":true}' if reset_status == 200 else b'{"error":"reset boom"}'
+            self.send_response(reset_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            body = b'{"rusage":{"cpu_percent":12.3}}' if snap_status == 200 else b'{"error":"boom"}'
+            self.send_response(snap_status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TelemetryFaultHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    tel_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        with _running_mock(binary, tmp_path, ttft_ms=10, interval_ms=5, frames=5) as mock_url:
+            res = _run_load(
+                binary,
+                mock_url,
+                mock_url=mock_url,
+                telemetry_url=tel_url,
+                concurrency=2,
+                frames=5,
+                frame_interval_ms=5,
+                ramp_sec=ramp_sec,
+                duration_sec=0.2,
+                drain_timeout_sec=5.0,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert res["valid_run"] is False
+    for prefix in expected_prefixes:
+        assert any(r.startswith(prefix) for r in res["invalid_reasons"]), res["invalid_reasons"]
+    diag = diagnose_first_bottleneck([{"load": res, "telemetry": {}, "rss": {}}])
+    assert diag["passed_all"] is False
+    assert any("invalid_run(" in r for r in diag["reasons"])
+
+
+@pytest.mark.unit
+def test_diagnose_rejects_failed_request_log_writes_single_and_aggregated() -> None:
+    """Failed asynchronous request-log writes must reject both single and aggregated trials."""
+    single = _synthetic_trial(128)
+    single["telemetry"]["log_queue"]["failed_window"] = 100
+    diag = diagnose_first_bottleneck([single])
+    assert diag["passed_all"] is False
+    assert "log_write_failures=100" in diag["reasons"]
+    assert any("DB writes failed (100 failed)" in h for h in diag["limiting_resource_hints"])
+
+    # Fallback to failed_total when failed_window is omitted.
+    fallback = _synthetic_trial(128)
+    fallback["telemetry"]["log_queue"].pop("failed_window")
+    fallback["telemetry"]["log_queue"]["failed_total"] = 7
+    diag_fb = diagnose_first_bottleneck([fallback])
+    assert diag_fb["passed_all"] is False
+    assert "log_write_failures=7" in diag_fb["reasons"]
+
+    # Worst-case failed_window is preserved across repeats even when the median is 0.
+    ok1, ok2, bad = _synthetic_trial(128), _synthetic_trial(128), _synthetic_trial(128)
+    bad["telemetry"]["log_queue"]["failed_window"] = 5
+    agg = _aggregate_trials([ok1, ok2, bad])
+    assert agg["telemetry"]["log_queue"]["failed_window"] == 5
+    assert agg["repeat_summary"]["passed_trials"] == 2
+    diag_agg = diagnose_first_bottleneck([agg])
+    assert diag_agg["passed_all"] is False
+    assert any("log_write_failures=5" in r for r in diag_agg["reasons"])
