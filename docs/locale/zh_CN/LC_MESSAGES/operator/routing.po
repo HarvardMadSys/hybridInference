@@ -1731,8 +1731,12 @@ msgstr ""
 #, python-brace-format
 msgid ""
 "Add a route to a model; `PATCH` and `DELETE` on "
-"`.../{model_id}/{route_id}` edit or remove it."
-msgstr "给模型加一条路由；对 `.../{model_id}/{route_id}` 做 `PATCH` 和 `DELETE` 来编辑或删除它。"
+"`.../{model_id}/{route_id}` edit or remove it. `DELETE` also removes a "
+"stored route that can't be built, its key or provider gone, which the "
+"route list leaves out."
+msgstr ""
+"给模型加一条路由；对 `.../{model_id}/{route_id}` 做 `PATCH` 和 `DELETE` 来编辑或删除它。"
+"`DELETE` 也能删除已存储但无法构建（密钥或提供商已不存在）、因而不在路由列表中的路由。"
 
 #: ../operator/routing.md
 #, python-brace-format

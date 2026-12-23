@@ -801,7 +801,7 @@ Admin routing endpoints, all requiring admin authentication:
 | `GET /admin/routing` | The weight distribution, including unpublished routes. |
 | `GET /admin/routing/provider-routes` | Every served route per model, tagged `source: yaml`, `override` or `runtime`; `.../{model_id}` for one model. |
 | `POST /admin/routing/provider-route-models` | Create a runtime model with its first route. |
-| `POST /admin/routing/provider-route-candidates/{model_id}` | Add a route to a model; `PATCH` and `DELETE` on `.../{model_id}/{route_id}` edit or remove it. |
+| `POST /admin/routing/provider-route-candidates/{model_id}` | Add a route to a model; `PATCH` and `DELETE` on `.../{model_id}/{route_id}` edit or remove it. `DELETE` also removes a stored route that can't be built, its key or provider gone, which the route list leaves out. |
 | `PUT /admin/routing/provider-routes/{model_id}/{route_id}` | Retarget a registry route; `DELETE` restores the YAML route. |
 | `PATCH /admin/routing/provider-route-states/{model_id}/{route_id}` | Disable or enable a route; a disabled route keeps its weights but gets no traffic. |
 | `PATCH /admin/routing/provider-route-batch/{model_id}/{route_id}` | Allow or forbid batch work on a route, or follow its locality (`null`); see [Which routes batch work may use](batches.md#which-routes-batch-work-may-use). |
