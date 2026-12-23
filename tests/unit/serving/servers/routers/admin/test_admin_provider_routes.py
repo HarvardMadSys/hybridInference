@@ -10698,3 +10698,60 @@ async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client
         )
         == "high"
     )
+
+
+# --- reading each provider's keys once per listing ---------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["", "/minimax-fast"], ids=["all-models", "one-model"])
+@pytest.mark.parametrize("source", ["db", "env"])
+async def test_a_listing_reads_the_keys_many_routes_share_once(
+    admin_client, monkeypatch, path, source
+):
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    env_key = "openrouter-env-key-1234567890"
+    monkeypatch.setattr(dynamic_keys, "env_key_candidates", lambda provider: [env_key])
+    monkeypatch.setattr(provider_routes, "_route_provider_options", AsyncMock(return_value=[]))
+    key_id = "db-openrouter" if source == "db" else dynamic_keys.env_key_id(env_key)
+    op_store.list_provider_keys.return_value = [
+        ProviderKeyRow(
+            id="db-openrouter",
+            provider="openrouter",
+            key_prefix="openrou...7890",
+            label="staging",
+            status="active",
+            created_at=NOW,
+        )
+    ]
+    pinned = [
+        {
+            "model_id": "minimax-fast",
+            "route_id": provider_routes._route_id_for_entry(adapter, endpoint_id),
+            "provider": "openrouter[parasail]",
+            "base_url": adapter.config.base_url,
+            "api_key_id": key_id,
+            "provider_model_id": "minimax/minimax-m2.5",
+            "updated_at": NOW,
+            "updated_by": "127.0.0.1",
+        }
+        for adapter, _weight, endpoint_id in provider_routes._raw_route_entries(
+            route_executor.routes["minimax-fast"]
+        )
+    ]
+    assert len(pinned) > 1
+    op_store.list_all_provider_route_configs.return_value = pinned
+    op_store.list_provider_route_configs_for_model.return_value = pinned
+    reads = (
+        op_store.list_provider_keys
+        if source == "db"
+        else op_store.list_disabled_provider_env_key_hashes
+    )
+
+    for listings in (1, 2):
+        listed = await client.get(f"/admin/routing/provider-routes{path}", headers=AUTH)
+        assert listed.status_code == 200, listed.text
+        shown = [r["api_key"] for r in listed.json()["routes"] if r["api_key_id"] == key_id]
+        assert [key["source"] for key in shown] == [source] * len(pinned)
+        # Once a listing, and again for the next one: nothing is kept between them.
+        assert reads.await_count == listings
