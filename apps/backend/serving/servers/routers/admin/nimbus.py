@@ -10,7 +10,7 @@ from llm_nimbus.manager.contract import (
     managed_id,
     normalize_engine_url,
     runtime_dir,
-    validate_document,
+    validate_update,
 )
 
 from serving.audit import AuditActor, AuditTarget
@@ -293,8 +293,13 @@ class _Writer:
             if action == "restart":
                 instances[key]["restart_generation"] += 1
         try:
-            doc = validate_document(
-                {"instances": instances, "revision": expected_revision + 1, "epoch": expected_epoch}
+            doc = validate_update(
+                {
+                    "instances": instances,
+                    "revision": expected_revision + 1,
+                    "epoch": expected_epoch,
+                },
+                previous=before,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -432,7 +437,9 @@ def _model_change(
     for removed in previous.values():
         if key := removed["instance_id"]:
             del instances[key]
-    doc = validate_document({**before, "revision": before["revision"] + 1, "instances": instances})
+    doc = validate_update(
+        {**before, "revision": before["revision"] + 1, "instances": instances}, previous=before
+    )
     model = {
         "active": payload.strategy == "nimbus",
         "cloud_ttft": payload.cloud_ttft,

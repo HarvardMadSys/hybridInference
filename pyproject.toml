@@ -47,7 +47,7 @@ nimbus-manager = ["llm-nimbus[manager]>=0.4.0,<0.5"]
 
 # Preview only. Remove this source and refresh uv.lock against PyPI before merging.
 [tool.uv.sources]
-llm-nimbus = { url = "https://github.com/HarvardMadSys/Nimbus/archive/59421e7667968ad9a78d659295770b46ac165965563f5e4bf85152c2cec34215.tar.gz" }
+llm-nimbus = { url = "https://github.com/HarvardMadSys/Nimbus/archive/cebf228f20ae34cbf5fd39d3aefc3e0bcbf3703a075a8d21b0574bb49811bc78.tar.gz" }
 
 [tool.setuptools.packages.find]
 where = ["apps/backend"]
