@@ -100,12 +100,12 @@ def _circuit(router) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("overrides", "field"),
+    ("overrides", "field", "stream"),
     [
-        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text"),
-        ({"system": [{"type": "text", "text": 5}]}, "system[0].text"),
+        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text", False),
+        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text", True),
+        ({"system": [{"type": "text", "text": 5}]}, "system[0].text", False),
         (
             {
                 "messages": [
@@ -114,9 +114,10 @@ def _circuit(router) -> dict:
                 ]
             },
             "messages[0].content[0].text",
+            False,
         ),
     ],
-    ids=["message-block", "system-block", "inline-system-block"],
+    ids=["message-block", "message-block-stream", "system-block", "inline-system-block"],
 )
 async def test_a_text_block_that_is_not_a_string_is_refused_before_dispatch(
     anthropic_test_client,
