@@ -10557,7 +10557,7 @@ async def test_old_runtime_route_inherits_preset_and_admin_can_clear_only_effort
 async def test_effort_preset_matches_catalog_preview_and_credential_edit(
     admin_client, monkeypatch, kind, label, upstream, pin, url
 ):
-    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.adapters.reasoning_effort import effort_contract, translate_effort
     from serving.config import reasoning_effort_presets as presets
 
     client, op_store, route_executor, _routewise, _verify = admin_client
@@ -10584,7 +10584,7 @@ models:
     )
     route = route_executor.routes["effort-preview"]
     adapter, _weight, route_id = route.raw_adapters[0]
-    assert upstream_effort(adapter.config, "high") == "xhigh"
+    assert translate_effort(effort_contract(adapter.config), "high") == "xhigh"
 
     target = {
         "provider_model_id": "verified",
@@ -10615,12 +10615,12 @@ models:
     assert edited.status_code == 200, edited.text
     assert edited.json()["reasoning_effort_source"] == "preset"
     assert edited.json()["reasoning_efforts_published"] == ["low", "high", "max"]
-    assert upstream_effort(route.raw_adapters[0][0].config, "high") == "xhigh"
+    assert translate_effort(effort_contract(route.raw_adapters[0][0].config), "high") == "xhigh"
 
 
 @pytest.mark.asyncio
 async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client, monkeypatch):
-    from serving.adapters.reasoning_effort import upstream_effort
+    from serving.adapters.reasoning_effort import effort_contract, translate_effort
     from serving.config import reasoning_effort_presets as presets
 
     client, _store, route_executor, _routewise, _verify = admin_client
@@ -10655,7 +10655,10 @@ async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client
     assert switched["reasoning_effort_source"] == "preset"
     assert switched["reasoning_efforts_published"] == ["low", "high", "max"]
     assert (
-        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "xhigh"
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "xhigh"
     )
 
     # A saved admin override still outranks the new upstream's preset.
@@ -10680,10 +10683,18 @@ async def test_retarget_effort_defaults_follow_the_catalog_identity(admin_client
     back = await edit(original.provider_model_id)
     assert back["reasoning_effort_source"] == "override"
     assert (
-        upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "custom"
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "custom"
     )
 
     cleared = await client.delete(EFFORT_CAPABILITIES_PATH, headers=AUTH)
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["reasoning_efforts_published"] == ["medium", "high"]
-    assert upstream_effort(_route_adapter(route_executor, EFFORT_ROUTE_ID).config, "high") == "high"
+    assert (
+        translate_effort(
+            effort_contract(_route_adapter(route_executor, EFFORT_ROUTE_ID).config), "high"
+        )
+        == "high"
+    )

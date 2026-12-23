@@ -283,7 +283,6 @@ class KeyPool:
     # it, and a key whose quota window has already rolled over should not be
     # held out of service for minutes afterwards.
     MUTE_SECONDS: float = 20.0
-    SWEEP_THRESHOLD: int = 1000
     MAX_AFFINITY_ENTRIES: int = 50_000
     # Sole-remaining-key backoff for key-specific failures (429/401/402/403):
     # tolerate this many consecutive failures with no mute at all, then start

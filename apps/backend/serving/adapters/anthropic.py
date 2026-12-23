@@ -1095,7 +1095,6 @@ class AnthropicAdapter(BaseAdapter):
         cache_creation_input_tokens = 0
         cache_read_reported = False
         finish_reason = "stop"
-        total_content = ""
         saw_output = False
 
         # The slot is chained onto the response context manager so it is held for
@@ -1149,7 +1148,6 @@ class AnthropicAdapter(BaseAdapter):
                         cache_creation_input_tokens = result.cache_write_tokens
 
                     if result.text_delta:
-                        total_content += result.text_delta
                         yield self.format_stream_chunk(
                             result.text_delta, self.config.id, completion_id=completion_id
                         )
