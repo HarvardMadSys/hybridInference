@@ -1989,6 +1989,8 @@ async def initialize() -> AppServices:
     offload_route_refresh_task = None
     experiment_resolver: ExperimentResolver | None = None
     experiment_refresh_task = None
+    lab_machine_refresh_task = None
+    batch_route_refresh_task = None
     if operational_store is not None and ROUTEWISE_AVAILABLE:
         try:
             routewise_settings_resolver = RouteWiseSettingsResolver(
@@ -2129,11 +2131,15 @@ async def initialize() -> AppServices:
         # Which routes batch work may use (serving/config/batch_routes.py), and
         # the switches lab routes need (serving/config/lab_machines.py).
         lab_machine_resolver = await _load_lab_machines(operational_store)
-        _spawn_background_task(_refresh_lab_machine_snapshots(lab_machine_resolver))
+        lab_machine_refresh_task = _spawn_background_task(
+            _refresh_lab_machine_snapshots(lab_machine_resolver)
+        )
         batch_route_resolver = await _attach_batch_routes(
             router, operational_store, lab_machine_resolver
         )
-        _spawn_background_task(_refresh_batch_route_snapshots(batch_route_resolver))
+        batch_route_refresh_task = _spawn_background_task(
+            _refresh_batch_route_snapshots(batch_route_resolver)
+        )
 
     # Say which routes the operational store just took out of service. Both
     # resolvers are attached by now, so this is the first moment the effective
@@ -2298,6 +2304,8 @@ async def initialize() -> AppServices:
         route_state_refresh_task=route_state_refresh_task,
         offload_route_refresh_task=offload_route_refresh_task,
         experiment_refresh_task=experiment_refresh_task,
+        lab_machine_refresh_task=lab_machine_refresh_task,
+        batch_route_refresh_task=batch_route_refresh_task,
     )
     if operational_store is not None and pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
@@ -2432,6 +2440,32 @@ async def _stop_batch_scheduler(services: AppServices) -> None:
     services.batch_scheduler = None
 
 
+async def _stop_refresh_tasks(services: AppServices) -> None:
+    """Cancel and await the periodic refreshes, while the stores they read are open.
+
+    Closing a pool waits for the connections in use, so a refresh still reading
+    would hold the shutdown up for as long as its query may take.
+    """
+    tasks = [
+        task
+        for task in (
+            services.routewise_settings_refresh_task,
+            services.nimbus_refresh_task,
+            services.weight_override_refresh_task,
+            services.disabled_provider_refresh_task,
+            services.route_state_refresh_task,
+            services.offload_route_refresh_task,
+            services.experiment_refresh_task,
+            services.lab_machine_refresh_task,
+            services.batch_route_refresh_task,
+        )
+        if task is not None
+    ]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def shutdown(services: AppServices) -> None:
     """Gracefully shutdown resources initialized in :func:`initialize`.
 
@@ -2460,15 +2494,7 @@ async def shutdown(services: AppServices) -> None:
 
         bind_pricing_snapshot_provider(None)
 
-    if services.routewise_settings_refresh_task is not None:
-        services.routewise_settings_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.routewise_settings_refresh_task
-
-    if services.nimbus_refresh_task is not None:
-        services.nimbus_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.nimbus_refresh_task
+    await _stop_refresh_tasks(services)
     await app_config.stop_refresh()
     # No snapshot arrives any more: stop applying, retire what was replaced
     # and report this process stopped. The state in use stays published for
@@ -2481,8 +2507,6 @@ async def shutdown(services: AppServices) -> None:
     if services.runtime_settings is not None:
         with contextlib.suppress(Exception):
             await services.runtime_settings.stop_refresh()
-
-    # Agent attempt reaper: stop before the stores it writes to are torn down.
 
     # Alert engine — stop drain task and remove scheduled jobs first so they
     # don't fire while we're tearing down stores below.
@@ -2552,31 +2576,6 @@ async def shutdown(services: AppServices) -> None:
             await managed_router.stop()
         except Exception as exc:
             logger.error(f"Managed router shutdown failed: {exc}")
-
-    if services.weight_override_refresh_task is not None:
-        services.weight_override_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.weight_override_refresh_task
-
-    if services.disabled_provider_refresh_task is not None:
-        services.disabled_provider_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.disabled_provider_refresh_task
-
-    if services.route_state_refresh_task is not None:
-        services.route_state_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.route_state_refresh_task
-
-    if services.offload_route_refresh_task is not None:
-        services.offload_route_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.offload_route_refresh_task
-
-    if services.experiment_refresh_task is not None:
-        services.experiment_refresh_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await services.experiment_refresh_task
 
     # A circuit that closed within its settle period is waiting on a timer that
     # dies with this process, and the next process knows nothing of the

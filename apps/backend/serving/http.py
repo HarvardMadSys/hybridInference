@@ -1015,7 +1015,7 @@ class AsyncHTTPClient:
             url,
             data=data,
             headers=headers,
-            timeout=timeout if timeout is not None else _aiohttp_sentinel,
+            timeout=connect_bounded(timeout) if timeout is not None else _aiohttp_sentinel,
         ) as resp:
             body = await read_body(resp, max_body_bytes)
             content_type = resp.headers.get("content-type", "application/json")

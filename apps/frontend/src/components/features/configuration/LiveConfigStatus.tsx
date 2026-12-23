@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   getLiveConfigStatus,
@@ -8,6 +8,7 @@ import {
   type LiveGroupInstance,
   type LiveGroupStatus,
 } from '@/lib/api/config';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { useNarrow } from '@/components/features/admin/useNarrow';
 
@@ -276,20 +277,25 @@ export function LiveConfigStatus({
   const [status, setStatus] = useState<LiveStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Only the latest read may land: the one after a save can overtake a poll.
+  const generation = useRef(0);
+
   const read = useCallback(async () => {
+    const mine = ++generation.current;
     try {
-      setStatus(await getLiveConfigStatus());
+      const next = await getLiveConfigStatus();
+      if (mine !== generation.current) return;
+      setStatus(next);
       setError(null);
     } catch (e) {
-      setError(getErrorMessage(e));
+      if (mine === generation.current) setError(getErrorMessage(e));
     }
   }, []);
 
   useEffect(() => {
     void read();
-    const timer = setInterval(() => void read(), POLL_MS);
-    return () => clearInterval(timer);
   }, [read, refreshKey]);
+  useVisiblePolling(read, POLL_MS);
 
   const group = status?.groups.find((candidate) => candidate.name === groupName);
   return (

@@ -184,6 +184,25 @@ describe('RequestsTab row expansion', () => {
     expect(releasePointerCaptureSpy).not.toHaveBeenCalled();
   });
 
+  it('loads the content again when a row whose load failed is opened again', async () => {
+    vi.mocked(getRecentRequestContent).mockRejectedValueOnce(new Error('gateway away'));
+    render(<RequestsTab />);
+
+    const cell = await screen.findByText('gpt-4o-mini');
+    fireEvent.click(cell);
+    expect(await screen.findByText(/Failed to load content: gateway away/)).toBeInTheDocument();
+    fireEvent.click(cell);
+    fireEvent.click(cell);
+    expect(await screen.findByText('Prompt:')).toBeInTheDocument();
+    expect(getRecentRequestContent).toHaveBeenCalledTimes(2);
+
+    // What loaded is kept.
+    fireEvent.click(cell);
+    fireEvent.click(cell);
+    expect(screen.getByText('Prompt:')).toBeInTheDocument();
+    expect(getRecentRequestContent).toHaveBeenCalledTimes(2);
+  });
+
   it('pans on mouse drag and swallows the trailing click instead of expanding', async () => {
     render(<RequestsTab />);
 

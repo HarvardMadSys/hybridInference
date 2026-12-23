@@ -622,7 +622,7 @@ class CachedOperationalStore(OperationalStore):
             budget_daily_amount=budget_daily_amount,
             budget_monthly_amount=budget_monthly_amount,
         )
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return row
 
     list_projects = _forward(OperationalStore.list_projects)
@@ -634,13 +634,13 @@ class CachedOperationalStore(OperationalStore):
     ) -> Row | None:
         """Delegate, then invalidate auth caches."""
         row = await self._store.update_project(user_id, project_id, changes)
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return row
 
     async def archive_project(self, user_id: str, project_id: str) -> int:
         """Delegate, then invalidate auth caches."""
         revoked = await self._store.archive_project(user_id, project_id)
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return revoked
 
     get_project_spend = _forward(OperationalStore.get_project_spend)

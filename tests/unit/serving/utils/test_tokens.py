@@ -10,12 +10,18 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import tiktoken
 
+from serving.adapters.base import ModelConfig
+from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.stream import make_final_usage_chunk
 from serving.utils import tokens as tokens_mod
 from serving.utils.tokens import (
     AUDIO_TOKEN_ESTIMATE,
@@ -30,7 +36,6 @@ from serving.utils.tokens import (
     estimate_text_tokens,
     output_allowance,
     requested_token_count,
-    tokenize_text,
 )
 
 # Every special token of the encoding this module uses (cl100k_base).
@@ -129,12 +134,10 @@ class TestSpecialTokenTextIsOrdinaryText:
         """Not just ``<|endoftext|>`` -- the whole special set for cl100k_base."""
         text = f"prefix {special} suffix"
         assert estimate_text_tokens(text) > 0
-        assert tokenize_text(text)
 
     def test_special_token_text_is_not_encoded_as_a_special_id(self):
         """It must tokenize as plain characters, not collapse to one special id."""
-        token_ids = tokenize_text("<|endoftext|>")
-        assert len(token_ids) > 1
+        assert estimate_text_tokens("<|endoftext|>") > 1
 
 
 class TestNoTiktokenFallback:
@@ -144,17 +147,161 @@ class TestNoTiktokenFallback:
     def no_encoding(self, monkeypatch):
         monkeypatch.setattr(tokens_mod, "_get_tiktoken_encoding", lambda: None)
 
-    def test_tokenize_text_uses_byte_chunks(self, no_encoding):
-        token_ids = tokenize_text("abcdefgh")
-        assert token_ids == [
-            int.from_bytes(b"abcd", byteorder="big"),
-            int.from_bytes(b"efgh", byteorder="big"),
-        ]
-        assert tokenize_text("") == []
+    @pytest.mark.parametrize(
+        ("text", "tokens"),
+        [("", 0), ("a", 1), ("abcdefgh", 2), ("\u4f60\u597d" * 100, 150), ("\ud800" * 8, 6)],
+        ids=["empty", "short", "ascii", "cjk", "lone-surrogates"],
+    )
+    def test_four_bytes_count_as_a_token(self, no_encoding, text, tokens):
+        """Bytes, not characters: 4 CJK characters to a token would bill a fraction."""
+        assert estimate_text_tokens(text) == tokens
+
+    def test_no_output_limit_is_chosen_from_the_heuristic(self, no_encoding):
+        """An undercounted prompt would send a limit the engine refuses."""
+        messages = [{"role": "user", "content": "hi"}]
+        assert default_output_limit(messages, context_length=100_000, max_output_length=1000) == 0
 
     def test_special_token_text_is_fine_in_the_fallback_too(self, no_encoding):
         assert estimate_text_tokens("<|endoftext|>") > 0
-        assert tokenize_text("<|endoftext|>")
+
+
+class _FakeTiktoken:
+    """``tiktoken.get_encoding`` that records who calls it, and fails or waits as told."""
+
+    def __init__(self, encoding: Any) -> None:
+        self.encoding = encoding
+        self.error: Exception | None = None
+        self.callers: list[str] = []
+        self.called = threading.Event()
+        self.release = threading.Event()
+        self.release.set()
+
+    def get_encoding(self, name: str) -> Any:
+        assert name == "cl100k_base"
+        self.callers.append(threading.current_thread().name)
+        self.called.set()
+        assert self.release.wait(10)
+        if self.error is not None:
+            raise self.error
+        return self.encoding
+
+
+class TestLoadingTheEncoding:
+    """Loading the encoding neither holds up the event loop nor loses a request's usage.
+
+    tiktoken downloads its file when it is not cached, with no timeout and
+    under a lock, and tries again on every call after a failure. Called from
+    the event loop, that stopped every stream; raised into the end of one, it
+    lost the usage the request is billed by.
+    """
+
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        fake = _FakeTiktoken(tiktoken.get_encoding("cl100k_base"))
+        monkeypatch.setattr(tokens_mod, "tiktoken", fake)
+        monkeypatch.setattr(tokens_mod, "_encoding", None)
+        monkeypatch.setattr(tokens_mod, "_loader", None)
+        monkeypatch.setattr(tokens_mod, "_retry_at", 0.0)
+        yield fake
+        loader = tokens_mod._loader
+        tokens_mod.stop_encoding_loader()
+        fake.release.set()
+        if loader is not None:
+            loader._thread.join(10)
+
+    @pytest.fixture
+    def warnings(self, monkeypatch):
+        log = MagicMock()
+        monkeypatch.setattr(tokens_mod, "logger", log)
+        return log.warning
+
+    def test_a_failed_download_is_not_tried_again_on_every_request(
+        self, fake, warnings, monkeypatch
+    ):
+        fake.error = OSError("offline")
+        clock = [1000.0]
+        monkeypatch.setattr(tokens_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+        assert [estimate_text_tokens("abcdefgh") for _ in range(5)] == [2] * 5
+        assert len(fake.callers) == 1
+        assert warnings.call_count == 1
+
+        fake.error = None
+        clock[0] += tokens_mod._LOAD_RETRY_SECONDS
+        assert estimate_text_tokens("abcdefgh" * 100) != 200
+        assert len(fake.callers) == 2
+
+    def test_a_failed_download_loses_no_final_usage(self, fake):
+        fake.error = OSError("offline")
+        messages = [{"role": "user", "content": "abcdefgh"}]
+
+        chunk = make_final_usage_chunk(model="m", messages=messages, total_content="abcdefgh" * 5)
+        usage = json.loads(chunk.removeprefix("data: "))["usage"]
+        assert usage == {
+            "prompt_tokens": 1 + 2 + 4 + 3,
+            "completion_tokens": 10,
+            "total_tokens": 20,
+        }
+
+        adapter = OpenAICompatAdapter(
+            ModelConfig(id="m", name="m", provider="vllm", base_url="http://localhost:9/v1")
+        )
+        assert (
+            adapter._build_fallback_usage(
+                messages=messages, total_content="abcdefgh" * 5, prompt_tokens_override=None
+            )
+            == usage
+        )
+
+    def test_nothing_waits_for_the_loader(self, fake):
+        """While it downloads, an estimate falls back without calling tiktoken."""
+        fake.release.clear()
+        tokens_mod.start_encoding_loader()
+        tokens_mod.start_encoding_loader()
+        assert fake.called.wait(10)
+
+        assert estimate_text_tokens("abcdefgh") == 2
+        assert estimate_prompt_tokens_bounded([{"role": "user", "content": "x" * 100_000}]) > 0
+
+        assert fake.callers == ["tiktoken-loader"]
+        assert tokens_mod._loader._thread.daemon
+        fake.release.set()
+        tokens_mod._loader._thread.join(10)
+        assert tokens_mod._get_tiktoken_encoding() is fake.encoding
+        assert fake.callers == ["tiktoken-loader"]
+
+    def test_the_loader_retries_backing_off_and_warns_once(self, fake, warnings):
+        fake.error = OSError("offline")
+        loader = tokens_mod._EncodingLoader()
+        waits: list[float] = []
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            if len(waits) == 9:
+                fake.error = None
+
+        loader._stopped = SimpleNamespace(is_set=lambda: False, wait=wait)
+        loader._run()
+
+        assert waits == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+        assert warnings.call_count == 1
+        assert tokens_mod._encoding is fake.encoding
+
+    def test_a_stopped_loader_ends_and_leaves_nothing_behind(self, fake):
+        fake.release.clear()
+        tokens_mod.start_encoding_loader()
+        assert fake.called.wait(10)
+        thread = tokens_mod._loader._thread
+
+        tokens_mod.stop_encoding_loader()
+        assert tokens_mod._loader is None
+        fake.release.set()
+        thread.join(10)
+
+        assert not thread.is_alive()
+        assert tokens_mod._encoding is None
+        # Without a loader, as in a script, the encoding is loaded on first use.
+        assert tokens_mod._get_tiktoken_encoding() is fake.encoding
 
 
 class TestUnsplittableRunsEncodeInLinearTime:
@@ -181,7 +328,6 @@ class TestUnsplittableRunsEncodeInLinearTime:
     def test_estimate_stays_fast(self, text):
         start = time.perf_counter()
         assert estimate_text_tokens(text) > 0
-        assert tokenize_text(text)
         elapsed = time.perf_counter() - start
         # Tens of ms on tiktoken 0.13+; 7-60 s on 0.12. The bound leaves slow CI room.
         assert elapsed < 2.0, f"encoding took {elapsed:.1f}s; is tiktoken older than 0.13?"

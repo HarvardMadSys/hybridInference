@@ -102,7 +102,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import _serialize_for_audit
+from serving.servers.routers.admin._common import _serialize_for_audit, clamp_page
 from serving.servers.routers.admin.providers import _enumerate_routable_providers
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
@@ -1962,7 +1962,7 @@ async def list_audit_log(
     - action: Filter by action type (e.g. approve_user, reject_user)
     - target_user_id: Filter by affected user (matches ``target_user_id``)
     - organization_id: Only the rows that belong to this organization
-    - limit: Max results (default: 50)
+    - limit: Max results (default: 50, at most 1000)
     - offset: Pagination offset
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
@@ -1970,6 +1970,7 @@ async def list_audit_log(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
+    limit, offset = clamp_page(limit, offset)
     scope = {"organization_id": organization_id} if organization_id else {}
     total, rows = await op_store.list_audit_log(
         action=action, target_user_id=target_user_id, limit=limit, offset=offset, **scope

@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,7 +13,6 @@ import {
 } from '@/components/features/admin/AdminPrimitives';
 import { FORM_LABEL, NOTICE_ACTION, PILL } from '@/components/features/admin/adminStyles';
 import { ExperimentPairsPanel } from '@/components/features/admin/ExperimentPairsPanel';
-import { ExperimentSummaryPanel } from '@/components/features/admin/ExperimentSummaryPanel';
 import { EXPERIMENTS_TAB_PATH } from '@/components/features/admin/experimentRoutes';
 import {
   INACTIVE_REASON_LABELS,
@@ -36,6 +36,15 @@ import {
   type ExperimentVersionCount,
 } from '@/lib/api/admin';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
+
+// Carries the recharts bundle; the experiment and its samples show first.
+const ExperimentSummaryPanel = dynamic(
+  () =>
+    import('@/components/features/admin/ExperimentSummaryPanel').then(
+      (m) => m.ExperimentSummaryPanel,
+    ),
+  { ssr: false, loading: () => <AdminLoading /> },
+);
 
 const DEFAULT_WINDOW: ExperimentSummaryHours = 24;
 /** The version picker's value for every version. */

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('@/lib/api/admin', () => ({
   getUserPortraitSettings: vi.fn(),
@@ -22,6 +22,7 @@ import {
   type UserPortraitSettings,
 } from '@/lib/api/admin';
 
+import { chooseOption } from '@/test-utils/select';
 import { UserPortraitsTab } from './UserPortraitsTab';
 
 const SETTINGS: UserPortraitSettings = {
@@ -208,5 +209,57 @@ describe('UserPortraitsTab', () => {
     expect(screen.getByText(/on this host, under the account it is signed in with/)).toBeVisible();
     expect(screen.getByPlaceholderText('Not used: an agent writes the portraits')).toBeVisible();
     expect(screen.getByText(/No portrait can be written: No agent chosen/)).toBeVisible();
+  });
+
+  it('does not poll while the page is hidden, and reads again on coming back', async () => {
+    vi.useFakeTimers();
+    let visibility: DocumentVisibilityState = 'hidden';
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    onTestFinished(() => {
+      spy.mockRestore();
+      vi.useRealTimers();
+    });
+    vi.mocked(getUserPortraitDay).mockResolvedValue({
+      ...DAY,
+      run: { ...DAY.run!, finished_at: null },
+    });
+    render(<UserPortraitsTab />);
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => vi.advanceTimersByTimeAsync(120_000));
+    expect(getUserPortraitDay).toHaveBeenCalledTimes(1);
+
+    visibility = 'visible';
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(getUserPortraitDay).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops the poll of the day shown before once another day is chosen', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const running = { ...DAY, run: { ...DAY.run!, finished_at: null } };
+    const earlier = {
+      ...DAY,
+      day: '2026-12-01',
+      run: { ...DAY.run!, day: '2026-12-01' },
+      portraits: [portrait({ email: 'earlier@example.com' })],
+    };
+    let answerPoll!: (value: UserPortraitDay) => void;
+    vi.mocked(listUserPortraitRuns).mockResolvedValue([running.run, earlier.run]);
+    vi.mocked(getUserPortraitDay)
+      .mockResolvedValueOnce(running)
+      .mockReturnValueOnce(new Promise((resolve) => (answerPoll = resolve)))
+      .mockResolvedValueOnce(earlier);
+    render(<UserPortraitsTab />);
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(getUserPortraitDay).toHaveBeenCalledTimes(2);
+
+    chooseOption('Day (UTC)', '2026-12-01');
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText('earlier@example.com')).toBeInTheDocument();
+
+    await act(async () => answerPoll(running));
+    expect(screen.getByText('earlier@example.com')).toBeInTheDocument();
+    expect(screen.queryByText('bot@example.com')).toBeNull();
   });
 });
