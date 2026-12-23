@@ -148,9 +148,7 @@ def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
 def test_a_dotenv_without_a_login_keeps_the_managed_one(tmp_path, fresh_clone):
     """Hardening an install through ``.env`` must not cut it off from its database."""
     dotenv = tmp_path / ".env"
-    dotenv.write_text(
-        "# DB_PASSWORD=unset\nADMIN_TWO_FACTOR_REQUIRED=true\nFRONTEND_PORT=13001\n"
-    )
+    dotenv.write_text("# DB_PASSWORD=unset\nADMIN_TWO_FACTOR_REQUIRED=true\nFRONTEND_PORT=13001\n")
     output = fresh_clone("up")
     assert STANDALONE in output and "--env-file .env" in output
     assert "http://localhost:13001" in output
