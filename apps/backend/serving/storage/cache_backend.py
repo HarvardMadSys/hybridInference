@@ -36,13 +36,9 @@ __all__ = [
 class CacheBackend(ABC):
     """Minimal async cache interface. Implementations must be concurrency-safe.
 
-    Generational publication is supported through the *generation* parameter of
-    :meth:`set`.  A reader passes the generation it observed before it began the
-    underlying read; a publication whose generation differs from the store's
-    current generation is dropped.  Implementations that do not track
-    generations treat every publication as current, which is safe only for
-    caches without invalidation events -- :class:`InMemoryCache` below is the
-    canonical tracking implementation.
+    A reader that fills the cache passes the generation it observed before it
+    began the underlying read to :meth:`set_if_generation`; a publication whose
+    generation differs from the cache's current one is dropped.
 
     A value may be published with *tags*, names it can later be removed by all
     together (:meth:`delete_tag`) -- one account's entries, say -- so evicting
@@ -57,6 +53,7 @@ class CacheBackend(ABC):
     async def set(self, key: str, value: Any, ttl: int, *, tags: Iterable[str] = ()) -> None:
         """Store *value* under *key* with a TTL in seconds, indexed under each of *tags*."""
 
+    @abstractmethod
     async def set_if_generation(
         self,
         key: str,
@@ -72,15 +69,8 @@ class CacheBackend(ABC):
         synchronization boundary, so an invalidation that races a fill cannot
         interleave between the check and the write. Returns True if the value
         was published, False if the generation changed (a stale fill was
-        dropped). The default implementation performs a check-then-set and is
-        safe only for backends whose invalidation and publication are already
-        atomic within :meth:`set`; tracking backends SHOULD override this with
-        a single critical section.
+        dropped).
         """
-        if self.current_generation() != generation:
-            return False
-        await self.set(key, value, ttl, tags=tags)
-        return True
 
     @abstractmethod
     async def delete(self, key: str) -> None:
@@ -90,26 +80,13 @@ class CacheBackend(ABC):
     async def delete_pattern(self, pattern: str) -> None:
         """Remove all keys matching a glob *pattern* (e.g. ``user:*``)."""
 
+    @abstractmethod
     async def delete_tag(self, tag: str) -> None:
-        """Remove every key published with *tag*; an invalidation event like :meth:`delete`.
+        """Remove every key published with *tag*; an invalidation event like :meth:`delete`."""
 
-        A backend without a tag index cannot find those keys, so this default
-        removes every key instead: evicting too much costs a refill, while a
-        key left behind would be served stale.
-        """
-        await self.delete_pattern("*")
-
-    # -- generation hooks (optional; a tracking implementation overrides) ----
-
+    @abstractmethod
     def current_generation(self) -> int:
         """Monotonic counter bumped by every invalidation event."""
-        return 0
-
-    # -- observability (optional) -------------------------------------------
-
-    def stats(self) -> dict[str, int]:
-        """Snapshot of size / hits / misses / evictions counters."""
-        return {"size": 0, "hits": 0, "misses": 0, "evictions": 0}
 
 
 class InMemoryCache(CacheBackend):
@@ -137,9 +114,6 @@ class InMemoryCache(CacheBackend):
         self._key_tags: dict[str, tuple[str, ...]] = {}
         self._lock = asyncio.Lock()
         self._generation = 0
-        self._hits = 0
-        self._misses = 0
-        self._evictions = 0
         self._max_entries = max_entries
 
     # -- internal helpers (lock must be held) -------------------------------
@@ -178,7 +152,6 @@ class InMemoryCache(CacheBackend):
         while len(self._store) > self._max_entries:
             key, _ = self._store.popitem(last=False)
             self._untag_locked(key)
-            self._evictions += 1
 
     def _purge_expired_locked(self, bound: int = 256) -> None:
         """Drop up to *bound* expired entries, oldest-first.
@@ -190,17 +163,12 @@ class InMemoryCache(CacheBackend):
         get(); bounding the sweep here only caps the per-miss cleanup cost.
         """
         now = time.monotonic()
-        purged = 0
         # Materialized before anything is deleted: the map cannot change size
         # under its own iterator.
         for key in list(islice(self._store.keys(), bound)):
             _, expires_at = self._store[key]
             if now > expires_at:
                 self._remove_locked(key)
-                purged += 1
-        if purged:
-            # Expiry is a form of eviction for observability purposes.
-            self._evictions += purged
 
     # -- CacheBackend API ----------------------------------------------------
 
@@ -209,16 +177,12 @@ class InMemoryCache(CacheBackend):
         async with self._lock:
             entry = self._store.get(key)
             if entry is None:
-                self._misses += 1
                 self._purge_expired_locked()
                 return None
             value, expires_at = entry
             if self._expired(expires_at):
                 self._remove_locked(key)
-                self._evictions += 1
-                self._misses += 1
                 return None
-            self._hits += 1
             # LRU: most recently used goes to the end.
             self._store.move_to_end(key)
             return value
@@ -291,17 +255,6 @@ class InMemoryCache(CacheBackend):
     def current_generation(self) -> int:
         """Return the current invalidation generation counter."""
         return self._generation
-
-    # -- observability -------------------------------------------------------
-
-    def stats(self) -> dict[str, int]:
-        """Snapshot of size / hits / misses / evictions counters."""
-        return {
-            "size": len(self._store),
-            "hits": self._hits,
-            "misses": self._misses,
-            "evictions": self._evictions,
-        }
 
 
 #: The leaf types of a decoded JSON value, which a copy shares rather than copies.

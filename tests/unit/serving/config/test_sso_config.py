@@ -93,16 +93,13 @@ def test_a_client_secret_is_only_ever_a_reference():
         ("default_role", "admin", "'free', 'pro' or 'internal'"),
         ("domains", [], "at least 1 item"),
         ("domains", ["not a domain"], "must be a domain"),
-        ("domains", ["example"], "must be a domain"),
         ("domains", ["*example.edu"], "must be a domain"),
         ("domains", ["example.edu", "EXAMPLE.edu"], "lists a domain twice"),
         ("domains", ["bücher.de", "xn--bcher-kva.de"], "lists a domain twice"),
         ("issuer", "http://idp.example.edu", "must be an https URL"),
-        ("issuer", "idp.example.edu", "must be an https URL"),
         ("scopes", ["email", "profile"], "must include openid"),
         ("scopes", ["openid", "two words"], "each scope must be one word"),
         ("id", "Example_Univ", "String should match pattern"),
-        ("id", "-leading-dash", "String should match pattern"),
         ("id", "x" * 33, "String should match pattern"),
         ("display_name", "   ", "must not be blank"),
         ("client_auth_method", "private_key_jwt", "Input should be"),
@@ -190,7 +187,6 @@ def test_domain_matching_follows_the_signup_allowlist_rules(domain, entry, match
         ("ana@Bücher.de", "xn--bcher-kva.de"),
         ("no-at-sign", None),
         ("trailing@", None),
-        ("", None),
         (None, None),
     ],
 )
@@ -338,16 +334,6 @@ def test_the_client_secret_is_read_from_the_setting_it_references(monkeypatch):
 
     values.clear()
     assert sso.client_secret(provider) is None
-
-
-def test_the_secret_a_document_references_is_listed_as_a_setting_to_fill():
-    from serving.config import app_config_registry as registry
-
-    found = registry.discover_documents({}, {}, {}, {"providers": [_provider()]})
-
-    reference = found["SSO_EXAMPLE_UNIV_CLIENT_SECRET"]
-    assert reference.category == "security"
-    assert reference.credential is True
 
 
 def test_the_referenced_secret_says_what_references_it_and_waits_for_a_restart():

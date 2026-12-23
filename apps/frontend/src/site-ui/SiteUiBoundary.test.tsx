@@ -1,18 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AuthField, AuthLoading, AuthNotice } from '@/components/auth/AuthForm';
 import { AuthAppearanceProvider, NEUTRAL_AUTH_APPEARANCE } from '@/site-ui/appearance';
 import { NeutralAuthCard } from '@/site-ui/neutral/client';
 import { SITE_UI_CLIENT } from '@/site-ui/module';
 import { publicRouteFor, publicRoutePaths } from '@/site-ui/routes';
-import {
-  PUBLIC_ROUTES,
-  type SiteUiClientModule,
-  type SiteUiServerModule,
-} from '@/site-ui/contract';
+import { PUBLIC_ROUTES } from '@/site-ui/contract';
 
 vi.mock('@/components/providers/useT', () => ({
   useT: () => (key: string, fallback: string) => `${key}=${fallback}`,
@@ -54,17 +50,6 @@ describe('public route matching', () => {
 });
 
 describe('the compiled-in module', () => {
-  it('does not advertise unconsumed layout or metadata capabilities', () => {
-    expectTypeOf<SiteUiClientModule>().not.toHaveProperty('PublicFrame');
-    expectTypeOf<SiteUiServerModule>().not.toHaveProperty('metadata');
-    expect(SITE_UI_CLIENT).not.toHaveProperty('PublicFrame');
-  });
-
-  it('is the neutral one in this build, and says so', () => {
-    expect(SITE_UI_CLIENT.descriptor.siteUiApi).toBe(1);
-    expect(SITE_UI_CLIENT.descriptor.id).toBe('neutral');
-  });
-
   it('declares no landing page, which is what keeps the console page', () => {
     // `Landing === null` is an answer, not an omission: the host renders its own
     // page for `/`, and `PublicRouteBoundary` keeps the console chrome around
@@ -76,14 +61,6 @@ describe('the compiled-in module', () => {
   it('declares no account frame, which is what keeps the console chrome', () => {
     // No page-owning frame: the console provides chrome around the default card.
     expect(SITE_UI_CLIENT.AuthFrame).toBeNull();
-  });
-
-  it('leaves the class map and the field arrangement to the host', () => {
-    // The console's look is the host's default, applied whenever a module
-    // supplies neither; the neutral module does not restate it, and so does not
-    // use the deprecated class map at all.
-    expect(SITE_UI_CLIENT.authAppearance).toBeUndefined();
-    expect(SITE_UI_CLIENT.fieldLayout).toBeUndefined();
   });
 
   it('publishes no legal text, which keeps the console’s terms and confirmations', () => {

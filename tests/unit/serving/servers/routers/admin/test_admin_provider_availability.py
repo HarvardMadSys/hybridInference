@@ -141,6 +141,36 @@ async def test_provider_toggle_audits_a_provider_target_not_a_user(admin_client,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/admin/provider-quotas"),
+        ("GET", "/admin/providers/routable"),
+        ("PATCH", "/admin/providers/openrouter/disabled"),
+    ],
+)
+async def test_an_unreadable_disabled_list_is_not_shown_as_empty(
+    admin_client, monkeypatch, method, path
+):
+    client, op_store, _, _ = admin_client
+    monkeypatch.setattr(
+        "serving.servers.routers.admin.providers.gather_all", AsyncMock(return_value=[])
+    )
+    op_store.list_settings = AsyncMock(return_value=[])
+    op_store.list_disabled_providers.side_effect = ConnectionError("database is down")
+
+    response = await client.request(
+        method,
+        path,
+        json={"disabled": False} if method == "PATCH" else None,
+        headers={"Authorization": "Bearer test-admin"},
+    )
+
+    assert response.status_code == 503
+    op_store.clear_provider_disabled.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_disable_unknown_provider_returns_404(admin_client):
     client, _, _, _ = admin_client
 

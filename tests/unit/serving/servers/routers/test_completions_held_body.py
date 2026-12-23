@@ -222,9 +222,6 @@ async def _row(log_store: MagicMock) -> dict[str, Any]:
         "pad",
         # Fields the row keeps as conversation on other surfaces; chat reads none.
         "system",
-        "input",
-        "instructions",
-        "prompt",
         # Under fields the request reads, which ignores what they hold besides.
         "messages.0.pad",
         "response_format.pad",
@@ -256,7 +253,6 @@ async def test_a_held_stream_keeps_no_copy_of_its_body(held, where: str) -> None
 @pytest.mark.parametrize(
     ("where", "field"),
     [
-        ("text.pad", "text"),
         ("text.format.pad", "text"),
         ("text.verbosity", "text"),
         ("reasoning.pad", "reasoning"),

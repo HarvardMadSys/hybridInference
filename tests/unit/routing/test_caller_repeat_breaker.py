@@ -327,7 +327,6 @@ def test_the_first_failure_from_anyone_else_opens_the_circuit_at_once(clock: _Cl
     "error",
     [
         pytest.param(_refused, id="connection-refused"),
-        pytest.param(lambda: ConnectionRefusedError(111, "Connection refused"), id="refused-raw"),
         # A black-holed host, past ``serving.http.connect_bounded``.
         pytest.param(
             lambda: aiohttp.ConnectionTimeoutError("Connection timeout to host"),

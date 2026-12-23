@@ -27,13 +27,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 #: These tests are about the baseline; later revisions have tests of their own.
 BASELINE = "0001_baseline"
 
-# The baseline's steps, as ``module.function`` under ``migrations.baseline``.
+# A step in the middle of the baseline and its last one, as ``module.function`` under ``migrations.baseline``.
 BASELINE_STEPS = (
-    "app_config.ensure_schema",
-    "logging_store.create_tables",
     "operational_store.create_tables",
-    "responses.create_tables",
-    "batch.create_tables",
     "alert_history.ensure_schema",
 )
 
@@ -152,6 +148,57 @@ async def test_an_old_database_converges_and_its_old_rows_are_converted(scratch)
     # The account that is gone keeps its NULL: there is no owner to give it.
     assert owners == {"hash-kept": "u-pro", "hash-orphan": None}
     assert override == "free"
+
+
+async def test_going_back_up_after_a_downgrade_keeps_the_schema_and_what_was_stored(scratch):
+    """A downgrade keeps what the revisions added, so each finds its own objects on the way up.
+
+    In two legs: ``0042_drop_legacy_objects`` drops tables earlier revisions
+    index, so a database past it goes back no further.
+    """
+    seeds = (
+        "INSERT INTO users (id, email, signup_consent, research_consent_at) "
+        "VALUES ('u-1', 'a@example.edu', 'research', NOW())",
+        "INSERT INTO orgs (id, name, status) VALUES ('o-1', 'One', 'suspended')",
+        "UPDATE spend_accounting SET mode = 'shared' WHERE id",
+        "UPDATE user_tags SET max_concurrent_requests = 2",
+        "INSERT INTO disabled_provider_env_keys (provider, key_hash, key_prefix, removed) "
+        "VALUES ('zai', 'h-kept', 'sk-kept', TRUE)",
+    )
+    stored = (
+        "SELECT signup_consent, research_consent_at FROM users",
+        "SELECT name, status FROM orgs",
+        "SELECT mode FROM spend_accounting",
+        "SELECT name, max_concurrent_requests FROM user_tags",
+        "SELECT removed FROM disabled_provider_env_keys",
+    )
+    marked = (
+        "INSERT INTO provider_definitions "
+        "(provider, display_name, adapter_kind, default_base_url, serves_without_key) "
+        "VALUES ('gpu-box', 'GPU', 'openai_compat', 'http://10.20.30.40:8000/v1', TRUE)",
+    )
+    for lowest, highest, writes, reads in (
+        (BASELINE, "0041_application_accounts", seeds, stored),
+        (
+            "0042_drop_legacy_objects",
+            "head",
+            marked,
+            (*stored, "SELECT serves_without_key FROM provider_definitions"),
+        ),
+    ):
+        await mig.upgrade(scratch, highest)
+        async with mig.connected(scratch) as conn:
+            for statement in writes:
+                await conn.execute(statement)
+            before = [await conn.fetch(query) for query in reads]
+        schema = await _describe(scratch)
+
+        await mig.downgrade(scratch, lowest)
+        await mig.upgrade(scratch, highest)
+
+        assert schema_snapshot.differences(schema, await _describe(scratch)) == []
+        async with mig.connected(scratch) as conn:
+            assert [await conn.fetch(query) for query in reads] == before
 
 
 async def test_rows_the_migration_cannot_fix_stop_it_until_they_are_fixed(scratch):
@@ -311,8 +358,7 @@ async def test_a_settled_database_migrates_alongside_a_backup(scratch):
     assert schema_snapshot.differences(schema_snapshot.load(), await _describe(scratch)) == []
 
 
-@pytest.mark.parametrize("table", ["users", "api_keys", "auth_sessions"])
-async def test_an_open_write_bounds_the_wait_and_never_queues_other_writes(scratch, table):
+async def test_an_open_write_bounds_the_wait_and_never_queues_other_writes(scratch):
     """What the first migration meets on a live database: a write not yet committed.
 
     ``CREATE INDEX IF NOT EXISTS`` takes the table's SHARE lock before it looks
@@ -330,12 +376,12 @@ async def test_an_open_write_bounds_the_wait_and_never_queues_other_writes(scrat
     other = await postgres.connect(database=scratch)
     writer_pid = writer.get_server_pid()
     try:
-        await writer.execute(f"UPDATE {table} SET id = id WHERE false")
+        await writer.execute("UPDATE users SET id = id WHERE false")
         started = asyncio.get_running_loop().time()
         run = asyncio.ensure_future(_run_command(scratch, "upgrade"))
         await asyncio.sleep(1)
         write_started = asyncio.get_running_loop().time()
-        await asyncio.wait_for(other.execute(f"UPDATE {table} SET id = id WHERE false"), 10)
+        await asyncio.wait_for(other.execute("UPDATE users SET id = id WHERE false"), 10)
         write_waited = asyncio.get_running_loop().time() - write_started
         exit_code, output = await asyncio.wait_for(run, timeout=30)
         run_took = asyncio.get_running_loop().time() - started

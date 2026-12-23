@@ -33,18 +33,11 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import is_canonical_model
 from serving.servers.routers.admin.config import log_config_changes
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
-
-
-def _is_canonical_model(model_id: str, route) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
 
 
 def _model_routes(router) -> dict[str, object]:
@@ -80,7 +73,7 @@ async def list_model_visibility(
     routes = _model_routes(services.router)
     for model_id in sorted(routes):
         route = routes[model_id]
-        if not _is_canonical_model(model_id, route):
+        if not is_canonical_model(model_id, route):
             continue
 
         baseline = baseline_required_role(route)
@@ -136,7 +129,7 @@ async def update_model_visibility(
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     route = _model_routes(services.router).get(model_id)
-    if route is None or not _is_canonical_model(model_id, route):
+    if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
     await confirm_administrator(
         request, op_store, payload.password, action=f"Changing who may use {model_id}"
@@ -144,7 +137,7 @@ async def update_model_visibility(
 
     async with model_router_transition_lock(services, model_id):
         route = _model_routes(services.router).get(model_id)
-        if route is None or not _is_canonical_model(model_id, route):
+        if route is None or not is_canonical_model(model_id, route):
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
         baseline = baseline_required_role(route)
@@ -229,13 +222,14 @@ async def update_model_reservation(
 
     Raises:
         HTTPException: 404 for an unknown model, 400 for an application that
-            is not listed, a refused confirmation or an invalid value, and the
-            configuration store's own refusals.
+            is not listed, a refused confirmation or an invalid value, 409
+            when the configuration changed meanwhile, and the configuration
+            store's own refusals.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     route = _model_routes(services.router).get(model_id)
-    if route is None or not _is_canonical_model(model_id, route):
+    if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
 
     current = reserved_for(model_id)
@@ -257,11 +251,16 @@ async def update_model_reservation(
         action=f"Changing which applications {model_id} is reserved for",
     )
 
+    # Both read before anything is awaited: the value holds every model's
+    # reservation, so one written from a stale copy would drop another's.
+    version = app_config.source_version()
     raw = config_value(ENV_RESERVED_MODELS) or ""
     value = with_reservation(raw, model_id, wanted)
     if not same_entries(value, raw):
         try:
-            changes = await app_config.update({ENV_RESERVED_MODELS: value}, updated_by=admin_id)
+            changes = await app_config.update(
+                {ENV_RESERVED_MODELS: value}, updated_by=admin_id, expected_version=version
+            )
         except app_config.ConfigUpdateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
         await log_config_changes(op_store, changes, actor=actor)

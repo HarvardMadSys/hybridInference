@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from serving.auth.mail_links import hash_link_token
+from serving.config.settings import get_settings
 from serving.servers.routers import auth_routes
 from serving.utils import email as email_utils, password as password_utils
 from tests.fixtures.auth_factories import create_signup_request
@@ -36,17 +37,17 @@ def mailed(monkeypatch):
     monkeypatch.setattr(
         auth_routes,
         "send_verification_email",
-        MagicMock(side_effect=lambda _to, token, _base: sent["verify"].append(token)),
+        MagicMock(side_effect=lambda _to, token: sent["verify"].append(token)),
     )
     monkeypatch.setattr(
         auth_routes,
         "send_bind_email_verification",
-        MagicMock(side_effect=lambda _to, token, _base, **_asker: sent["bind"].append(token)),
+        MagicMock(side_effect=lambda _to, token, **_asker: sent["bind"].append(token)),
     )
     monkeypatch.setattr(
         email_utils,
         "send_password_reset_email",
-        MagicMock(side_effect=lambda _to, token, _base: sent["reset"].append(token)),
+        MagicMock(side_effect=lambda _to, token: sent["reset"].append(token)),
     )
     return sent
 
@@ -129,7 +130,7 @@ async def test_a_signup_verification_link_read_from_the_table_verifies_nothing(
 ):
     """Proving an address one does not own would make it an ``ADMIN_EMAILS`` administrator."""
     operational_store, _, db_pools, _ = auth_backend
-    monkeypatch.setattr(auth_routes.settings, "signup_require_email_verification", True)
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", True)
 
     signup = await auth_app_client.post("/auth/signup", json=create_signup_request())
 

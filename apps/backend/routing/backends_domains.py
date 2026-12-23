@@ -147,16 +147,6 @@ class LocalBackend(TreeBackend):
             if self._observation_scope.includes_endpoint(endpoint_id)
         )
 
-    def allowed_endpoints(self) -> frozenset[str]:
-        """Return every endpoint id this local backend currently serves.
-
-        Reads through the same dual-shape helper the provider index uses, so a
-        router holding its table in ``route_table`` works here too.
-        """
-        return frozenset(
-            endpoint_id_for_adapter(adapter) for adapter in _adapters_in_router(self._router)
-        )
-
     def resolve_target(
         self,
         target: RoutingTarget,

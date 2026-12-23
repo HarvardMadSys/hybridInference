@@ -40,6 +40,7 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         {},
     ),
     ("update_user_fields", ("u1",), {"role": "pro"}),
+    ("update_user_fields", ("u1",), {"max_concurrent_requests": 1}),
     (
         "promote_listed_account",
         ("u1",),

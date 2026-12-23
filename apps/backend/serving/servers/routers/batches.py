@@ -53,7 +53,6 @@ import asyncio
 import json
 import re
 import uuid
-from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -191,7 +190,7 @@ async def _change_target(
     return found["user_id"], {**details, "status": found["status"]}
 
 
-def _completion_window(row: dict[str, Any], config: BatchConfig) -> str:
+def _completion_window(row: dict[str, Any]) -> str:
     """Return the window the batch was created with, as OpenAI spells it (``24h``).
 
     Read off the batch's own timestamps rather than the live setting, which may
@@ -201,18 +200,15 @@ def _completion_window(row: dict[str, Any], config: BatchConfig) -> str:
     OpenAI clients still read a value they know; its null ``expires_at`` says
     it never expires.
     """
-    created, expires = row.get("created_at"), row.get("expires_at")
-    if isinstance(created, datetime) and isinstance(expires, datetime):
-        return f"{max(1, round((expires - created).total_seconds() / 3600))}h"
-    if isinstance(created, datetime):
-        if row.get("api_surface") == SURFACE_OPENAI_FILE:
-            return FILE_COMPLETION_WINDOW
-        return NO_COMPLETION_WINDOW
-    hours = config.completion_window_hours
-    return f"{hours}h" if hours else NO_COMPLETION_WINDOW
+    expires = row.get("expires_at")
+    if expires is not None:
+        return f"{max(1, round((expires - row['created_at']).total_seconds() / 3600))}h"
+    if row.get("api_surface") == SURFACE_OPENAI_FILE:
+        return FILE_COMPLETION_WINDOW
+    return NO_COMPLETION_WINDOW
 
 
-def batch_object(row: dict[str, Any], config: BatchConfig) -> BatchObject:
+def batch_object(row: dict[str, Any]) -> BatchObject:
     """Map a store row to the API object.
 
     Field by field, so the row's ownership columns (``user_id``, ``key_hash``)
@@ -227,7 +223,7 @@ def batch_object(row: dict[str, Any], config: BatchConfig) -> BatchObject:
         endpoint=row.get("endpoint") or CHAT_COMPLETIONS_URL,
         errors=row.get("validation_error") if status == "failed" else None,
         input_file_id=row.get("input_file_id"),
-        completion_window=_completion_window(row, config),
+        completion_window=_completion_window(row),
         status=status,
         output_file_id=row.get("output_file_id") if sealed else None,
         error_file_id=row.get("error_file_id") if sealed else None,
@@ -631,7 +627,7 @@ async def create_batch(
             store, owner=owner, surface=surface, key=key, digest=digest
         )
         if replay is not None:
-            return batch_object(replay, config)
+            return batch_object(replay)
         # The key belongs to the account, not to one input method: a key that
         # already named a batch made the other way is a different request.
         # Answered early here, before the requests are validated; the create
@@ -706,7 +702,7 @@ async def create_batch(
             extra={"user_id": owner},
         )
     admission.wake_worker(services)
-    return batch_object(row, config)
+    return batch_object(row)
 
 
 @router.get("/v1/batches", response_model=BatchList)
@@ -717,9 +713,9 @@ async def list_batches(
     store=Depends(get_batch_store),
 ) -> BatchList:
     """List the caller's batches, every target and input alike, newest first."""
-    store, config = _surface(store)
+    store, _config = _surface(store)
     rows = await store.list_batches(user_id=caller_id(user_ctx), limit=limit + 1, after=after)
-    page = [batch_object(row, config) for row in rows[:limit]]
+    page = [batch_object(row) for row in rows[:limit]]
     return BatchList(
         data=page,
         has_more=len(rows) > limit,
@@ -737,7 +733,7 @@ async def retrieve_batch(
     op_store=Depends(get_operational_store),
 ) -> BatchObject:
     """Return a batch: its status and request counts."""
-    store, config = _surface(store)
+    store, _config = _surface(store)
     row = await store.get_batch(batch_id, user_id=lookup_scope(user_ctx))
     if row is None:
         raise _not_found(batch_id)
@@ -749,7 +745,7 @@ async def retrieve_batch(
         action="batch.jobs.read",
         details={"batch_id": batch_id},
     )
-    return batch_object(row, config)
+    return batch_object(row)
 
 
 @router.post("/v1/batches/{batch_id}/cancel", response_model=BatchObject)
@@ -767,7 +763,7 @@ async def cancel_batch(
     returned unchanged. Another owner's batch is audited before it is
     cancelled (:func:`~serving.servers.routers.files.audited_change`).
     """
-    store, config = _surface(store)
+    store, _config = _surface(store)
     scope = lookup_scope(user_ctx)
     owner, details = await _change_target(store, batch_id, scope)
     # The action the admin console's cancel records, written before the cancel.
@@ -777,7 +773,7 @@ async def cancel_batch(
         row = await store.cancel_batch(batch_id, user_id=scope)
         if row is None:
             raise _not_found(batch_id)
-    return batch_object(row, config)
+    return batch_object(row)
 
 
 @router.post("/v1/batches/{batch_id}/retry-failed", response_model=BatchRetryFailed)

@@ -52,7 +52,7 @@ from .profiles import (
     ProviderProfile,
     default_chat_path,
     drop_reasoning_only_turns,
-    extract_tool_calls_for_profile,
+    extract_tool_calls,
     filter_response_format,
     filter_sampling_params,
     get_stream_first_byte_timeout_seconds,
@@ -60,7 +60,6 @@ from .profiles import (
     get_usage_normalizer,
     normalize_messages_for_profile,
     normalize_tools_for_profile,
-    resolve_tool_choice_for_profile,
     supports_guided_json,
 )
 from .reasoning_effort import EFFORT_PARAM, EffortContract, effort_contract, translate_effort
@@ -391,7 +390,7 @@ async def idle_bounded(
         break
     async for item in _iter_with_idle_timeout(
         source,
-        get_stream_idle_timeout_seconds(ProviderProfile.DEFAULT),
+        get_stream_idle_timeout_seconds(),
         endpoint_id=getattr(config, "endpoint_id", None) or config.provider,
         frames_already_seen=1,
     ):
@@ -947,10 +946,6 @@ class OpenAICompatAdapter(BaseAdapter):
         """Normalize tool definitions for the active provider profile."""
         return normalize_tools_for_profile(self._usage_profile, tools)
 
-    def _resolve_tool_choice(self, tool_choice: Any) -> Any:
-        """Resolve the tool_choice value for the active provider profile."""
-        return resolve_tool_choice_for_profile(self._usage_profile, tool_choice)
-
     def _build_stream_timeout(self) -> aiohttp.ClientTimeout | None:
         """Return the socket-level streaming timeout, if one is configured.
 
@@ -961,15 +956,21 @@ class OpenAICompatAdapter(BaseAdapter):
         default), and the mid-stream idle budget is enforced per frame in
         ``_iter_with_idle_timeout`` where the two can be told apart.
         """
-        first_byte_timeout = get_stream_first_byte_timeout_seconds(self._usage_profile)
+        first_byte_timeout = get_stream_first_byte_timeout_seconds()
         if first_byte_timeout is None:
             return None
         return aiohttp.ClientTimeout(total=None, sock_read=first_byte_timeout)
 
     def _format_passthrough_chunk(self, processed_chunk: dict[str, Any]) -> str:
-        """Forward an upstream delta while normalizing model/role fields."""
+        """Forward an upstream delta while normalizing model/role fields.
+
+        Its ``finish_reason`` and ``usage`` are left to the final chunk, which
+        carries both: a client that stops at the first finish would miss what
+        follows, and the raw usage block names what the upstream charged.
+        """
         chunk_copy = dict(processed_chunk)
         chunk_copy["model"] = self.config.id
+        chunk_copy.pop("usage", None)
 
         choices = list(chunk_copy.get("choices") or [])
         if choices:
@@ -978,6 +979,7 @@ class OpenAICompatAdapter(BaseAdapter):
             # The router emits the initial role chunk, so avoid duplicating it here.
             delta.pop("role", None)
             choice["delta"] = delta
+            choice["finish_reason"] = None
             choices[0] = choice
             chunk_copy["choices"] = choices
 
@@ -1116,22 +1118,12 @@ class OpenAICompatAdapter(BaseAdapter):
         if self._key_pool is None:
             headers = self._build_headers()
             slot = await self._acquire_upstream_slot(self.config.api_key)
-            # retries=1 => exactly one attempt, NO retry. A chat.completion POST
-            # is non-idempotent: re-sending on any ClientError (which includes a
-            # response-phase >=400, or a total timeout that fires while the
-            # upstream has already generated and billed the response) would
-            # double-bill the generation, hammer a 429'd provider ignoring
-            # Retry-After, and just add latency on deterministic 4xx. Resilience
-            # comes from the router's provider fallback chain, not from blindly
-            # re-running the same generation (mirrors the pooled path, which does
-            # one json_post per key).
             try:
-                response = await self.http.json_post_with_retry(
+                response = await self.http.json_post(
                     url=url,
                     json=payload,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=_COMPLETION_TIMEOUT_S),
-                    retries=1,
                     **limit,
                 )
             except (TimeoutError, aiohttp.ClientError) as e:
@@ -1665,7 +1657,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # Add optional features
         if params.get("tools") and self.config.supports_tools:
             payload["tools"] = self._normalize_tools(params["tools"])
-            tool_choice = self._resolve_tool_choice(params.get("tool_choice"))
+            tool_choice = params.get("tool_choice")
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
@@ -1729,7 +1721,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # Add optional features
         if params.get("tools") and self.config.supports_tools:
             payload["tools"] = self._normalize_tools(params["tools"])
-            tool_choice = self._resolve_tool_choice(params.get("tool_choice"))
+            tool_choice = params.get("tool_choice")
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
@@ -1895,10 +1887,12 @@ class OpenAICompatAdapter(BaseAdapter):
                             tool_text.append(args)
                 return self._format_passthrough_chunk(processed_chunk)
 
+            if choices[0].get("logprobs") is not None:
+                # Rebuilding the chunk from its text would drop them, and a token
+                # that completes no character has logprobs but no text.
+                return self._format_passthrough_chunk(processed_chunk)
+
             if isinstance(content, str) and content:
-                if choices[0].get("logprobs") is not None:
-                    # Rebuilding the chunk from its text would drop them.
-                    return self._format_passthrough_chunk(processed_chunk)
                 return self.format_stream_chunk(
                     content=content,
                     model=self.config.id,
@@ -1931,7 +1925,7 @@ class OpenAICompatAdapter(BaseAdapter):
             primed = first
             break  # helper yields exactly once
 
-        idle_timeout = get_stream_idle_timeout_seconds(self._usage_profile)
+        idle_timeout = get_stream_idle_timeout_seconds()
         stream_endpoint_id = getattr(self.config, "endpoint_id", None) or self.config.provider
 
         async def _drain() -> AsyncIterator[str]:
@@ -2306,11 +2300,24 @@ class OpenAICompatAdapter(BaseAdapter):
     def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
         """Parse response into OpenAI-compatible format."""
         choice, message = unpack_first_choice(response, self.config.provider)
-        if choice.get("finish_reason") == _ABORTED_FINISH_REASON:
-            raise UpstreamStreamError(_ABORTED_ERROR, _UNCLASSIFIED_STREAM_ERROR_STATUS)
-        tool_calls = extract_tool_calls_for_profile(self._usage_profile, message)
+        finish_reason = choice.get("finish_reason") or "stop"
+        if finish_reason in ("error", _ABORTED_FINISH_REASON):
+            # A failure, never a finish, as in a stream: what was generated so
+            # far must not pass for the model's answer.
+            error = choice.get("error") or response.get("error")
+            if not error:
+                error = (
+                    _ABORTED_ERROR
+                    if finish_reason == _ABORTED_FINISH_REASON
+                    else "Upstream reported that the generation failed"
+                )
+            raise UpstreamStreamError(_stream_error_message(error), _stream_error_status(error))
+        tool_calls = extract_tool_calls(message)
+        # Some providers report "stop" beside tool calls; never mask "length".
+        if tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
 
-        usage = self._parse_usage(response.get("usage", {}))
+        usage = self._parse_usage(response.get("usage"))
 
         formatted = self.format_response(
             content=message.get("content", ""),
@@ -2318,17 +2325,26 @@ class OpenAICompatAdapter(BaseAdapter):
             usage=usage,
             tool_calls=tool_calls,
             reasoning_content=extract_reasoning_text(message),
-            finish_reason=choice.get("finish_reason", "stop"),
+            finish_reason=finish_reason,
         )
         if choice.get("logprobs") is not None:
             formatted["choices"][0]["logprobs"] = choice["logprobs"]
         if matched_stop := _matched_stop(choice):
             formatted[MATCHED_STOP_KEY] = matched_stop
+        if routing := self._completion_routing(response, usage):
+            formatted["_routing"] = routing
         return formatted
 
-    def _parse_usage(self, usage_data: dict[str, Any]) -> UsageInfo:
+    def _completion_routing(
+        self, response: dict[str, Any], usage: UsageInfo
+    ) -> dict[str, Any] | None:
+        """Return the ``_routing`` metadata of a non-streaming reply, if the provider has any."""
+        del response, usage
+        return None
+
+    def _parse_usage(self, usage_data: dict[str, Any] | None) -> UsageInfo:
         """Parse usage information from response using the adapter's profile."""
-        return self._usage_normalizer(usage_data)
+        return self._usage_normalizer(usage_data or {})
 
     def _build_fallback_usage(
         self,

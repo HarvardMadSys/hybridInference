@@ -126,7 +126,8 @@ claude mcp add --transport http docs https://<gateway>/v1/rag/mcp --header "Auth
 
 Its read-only tools:
 
-- `list_docs` lists every indexed page by file name and first heading.
+- `list_docs` lists every indexed page by its path in the corpus and first
+  heading.
 - `search_docs` takes `query` and `limit` (1–20, default `RAG_TOP_K`) and
   returns the closest chunks with page and section. The query is embedded on
   the caller's behalf, so it's billed to them; it still needs `RAG_API_KEY`.

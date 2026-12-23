@@ -173,13 +173,11 @@ async def create_api_key(
 
 @router.get("/api-keys", response_model=ListAPIKeysResponse)
 async def list_api_keys(
-    request: Request,
     status: str | None = None,
     limit: int = 100,
     offset: int = 0,
     admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
-    log_store=Depends(get_log_store),
 ) -> ListAPIKeysResponse:
     """List all API keys with optional filtering.
 
@@ -205,7 +203,7 @@ async def list_api_keys(
     usage_month_map: dict[str, Any] = {}
     usage_today_amounts: dict[str, Decimal] = {}
     usage_month_amounts: dict[str, Decimal] = {}
-    if op_store and user_ids:
+    if user_ids:
         usage_today_map = await op_store.get_batch_usage(user_ids, period="today")
         usage_month_map = await op_store.get_batch_usage(user_ids, period="month")
         if get_accounting_policy().native:
@@ -246,7 +244,6 @@ async def list_api_keys(
 
 @router.get("/api-keys/{user_id}", response_model=APIKeyDetailResponse)
 async def get_api_key_detail(
-    request: Request,
     user_id: str,
     admin_id: str = Depends(verify_admin_access),
     op_store=Depends(get_operational_store),
@@ -348,7 +345,6 @@ async def get_api_key_detail(
 
 @router.patch("/api-keys/{user_id}", response_model=UpdateAPIKeyResponse)
 async def update_api_key(
-    request: Request,
     user_id: str,
     payload: UpdateAPIKeyRequest,
     actor: AuditActor = Depends(get_admin_audit_actor),
@@ -416,7 +412,6 @@ async def update_api_key(
 
 @router.delete("/api-keys/{user_id}", response_model=RevokeAPIKeyResponse)
 async def revoke_api_key(
-    request: Request,
     user_id: str,
     hard_delete: bool = False,
     actor: AuditActor = Depends(get_admin_audit_actor),

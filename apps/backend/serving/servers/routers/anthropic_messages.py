@@ -65,6 +65,7 @@ from serving.adapters.anthropic_translator import (
     openai_response_to_anthropic,
     openai_usage_record,
 )
+from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
     DispatchRecord,
@@ -152,7 +153,6 @@ from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
-from serving.storage.bounded_log import bound_log_payload
 from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -292,6 +292,15 @@ def _anthropic_error(
         },
         headers=headers,
     )
+
+
+def _error_frame(error_type: str, message: str) -> bytes:
+    """The SSE ``error`` event a stream that failed after its 200 ends with.
+
+    The message is one already scrubbed for the caller.
+    """
+    err = {"type": "error", "error": {"type": error_type, "message": message}}
+    return f"event: error\ndata: {json.dumps(err)}\n\n".encode()
 
 
 def _messages_error(
@@ -898,17 +907,6 @@ class _RoutedMessagesDispatcher:
                             usage_sink[ATTEMPT_START_SINK_KEY] = translator.attempt_started_at
                     for ant in frames:
                         yield ant
-            except Exception as exc:
-                if usage_sink is not None:
-                    merged_routing = translator.routing
-                    exc_routing = getattr(exc, "_routing", None)
-                    if isinstance(exc_routing, dict) and exc_routing:
-                        merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
-                    if merged_routing is not None:
-                        usage_sink[ROUTING_SINK_KEY] = merged_routing
-                for ant in translator.abort():
-                    yield ant
-                raise
             except BaseException as exc:
                 if usage_sink is not None:
                     merged_routing = translator.routing
@@ -917,6 +915,10 @@ class _RoutedMessagesDispatcher:
                         merged_routing, _ = merge_stream_routing_chunk(merged_routing, exc_routing)
                     if merged_routing is not None:
                         usage_sink[ROUTING_SINK_KEY] = merged_routing
+                # Not on a cancellation or a closed generator, which must not yield.
+                if isinstance(exc, Exception):
+                    for ant in translator.abort():
+                        yield ant
                 raise
         translator_usage = translator.usage
         final_usage: dict[str, Any] = {
@@ -1297,7 +1299,7 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
     if isinstance(sysval, str):
         parts.append(sysval[:4000])
     elif isinstance(sysval, list):
-        parts.append(" ".join(b.get("text", "") for b in sysval if isinstance(b, dict))[:4000])
+        parts.append(" ".join(b.get("text") or "" for b in sysval if isinstance(b, dict))[:4000])
     for msg in body.get("messages", []) or []:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content")
@@ -1306,7 +1308,7 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
             elif isinstance(content, list):
                 parts.append(
                     " ".join(
-                        b.get("text", "")
+                        b.get("text") or ""
                         for b in content
                         if isinstance(b, dict) and b.get("type") == "text"
                     )[:4000]
@@ -1431,9 +1433,6 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-# --- Field sanitization for OpenAI backends --------------------------------
-
-
 # --- Reasoning effort -------------------------------------------------------
 #
 # Claude Code sends its `--effort` choice as `output_config.effort`, the shape
@@ -1497,13 +1496,10 @@ def _apply_reasoning_effort(
     to translate or refuse (400), never dropped. Called after any reroute, so
     the check runs against the model that will actually serve the request.
     """
-    requested = body.get("output_config")
-    effort = requested.get("effort") if isinstance(requested, dict) else None
-    if effort is None:
-        effort = body.pop("reasoning_effort", None)
+    effort = _requested_effort(body)
+    body.pop("reasoning_effort", None)
     if effort is None:
         return None
-    body.pop("reasoning_effort", None)
 
     cfg = getattr(adapter, "config", None)
     contract = effort_contract(cfg)
@@ -1615,7 +1611,7 @@ def _schedule_messages_cost_increment(
     ``increment_user_costs``) is. Without this, Anthropic-surface traffic
     (e.g. Claude Code) bypasses the per-user daily cost cap entirely, the same
     way the chat and embedding paths would if they omitted their own
-    increments (``CostTracker.schedule_increment`` /
+    increments (``CostTracker.charge`` /
     ``embeddings._schedule_cost_increment``).
 
     ``usage`` is the OpenAI-shaped dict already built for the log row, so the
@@ -1643,7 +1639,6 @@ def _schedule_messages_cost_increment(
 
 
 def _schedule_log_store_task(
-    log_store,
     *,
     request_id: str,
     model_id: str,
@@ -1663,7 +1658,7 @@ def _schedule_log_store_task(
     operator_error: str | None = None,
     op_store: Any = None,
     user_id: str | None = None,
-    completions_logger=None,
+    completions_logger,
     charge: bool | None = None,
     served_model_id: str | None = None,
 ) -> None:
@@ -1761,24 +1756,9 @@ def _schedule_log_store_task(
     }
     if upstream_cost_usd is not None:
         log_payload["upstream_cost_usd"] = upstream_cost_usd
-    if completions_logger is not None:
-        # Same bounded, shutdown-drained queue as every other api_logs surface.
-        # The quota-authoritative cost increment remains separate below.
-        completions_logger.schedule_log(request_id, log_payload)
-    else:
-        # Compatibility for direct helper callers in older tests/tools. Every
-        # route passes the shared logger; this fallback is not shut down as a
-        # member of app services and must not be used by request handlers.
-        async def _log() -> None:
-            try:
-                await log_store.log_request(**bound_log_payload(log_payload))
-            except Exception:
-                from serving.observability.rejection_log import record_lost_row
-
-                record_lost_row()
-                logger.debug(f"Background log store task failed for {request_id}", exc_info=True)
-
-        detached_tasks.detach(_log(), name="request_log_fallback")
+    # Same bounded, shutdown-drained queue as every other api_logs surface.
+    # The quota-authoritative cost increment remains separate below.
+    completions_logger.schedule_log(request_id, log_payload)
 
     # Successful, billed requests must also advance the daily quota counter that
     # verify_api_key enforces; error rows (status != 200) are logged but never
@@ -1946,11 +1926,18 @@ def _apply_sse_payload(acc: dict | None, event_type: str, payload: Any) -> dict 
                     acc["stop_sequence"] = delta["stop_sequence"]
             extra_usage = payload.get("usage") or {}
             if isinstance(extra_usage, dict):
-                if "output_tokens" in extra_usage:
-                    acc["usage"]["output_tokens"] = extra_usage["output_tokens"]
-                for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-                    if k in extra_usage:
-                        acc["usage"][k] = extra_usage[k]
+                # The prompt's counts too, from a server that did not know them
+                # at message_start. Counts are cumulative, so a later 0 or null
+                # never replaces an earlier count.
+                for k in (
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                ):
+                    count = optional_token_count(extra_usage.get(k))
+                    if count or (count == 0 and k not in acc["usage"]):
+                        acc["usage"][k] = count
     except Exception:
         # Logging must never disrupt the forwarded stream; drop this event.
         pass
@@ -2319,7 +2306,6 @@ def _record_messages_routewise_observation(
     total_latency_ms: float,
     usage_source: dict[str, Any] | None,
     success: bool,
-    response_body: Any = None,
     exc: BaseException | None = None,
 ) -> None:
     """Forward a ``/v1/messages`` outcome to ``RouteWiseRouter.record_observation``."""
@@ -2353,7 +2339,6 @@ def _record_messages_routewise_observation(
             completion_tokens=completion_tokens,
             success=success,
             cached_tokens=cached_tokens,
-            response_body=response_body,
             status_code=http_status_of(exc) if exc is not None else None,
             uncharged=is_uncharged_failure(exc) if exc is not None else False,
         )
@@ -2368,7 +2353,6 @@ def _log_failure(
     *,
     request_id: str,
     canonical: str,
-    adapter,
     metadata: dict[str, Any],
     params_for_log: dict[str, Any],
     messages_for_log,
@@ -2376,24 +2360,23 @@ def _log_failure(
     start: float,
     status_code: int,
     error_message: str,
-    operator_error: str | None = None,
-    completions_logger=None,
-    provider: str | None = None,
-    pricing: dict[str, str] | None = None,
-    served_model_id: str | None = None,
+    operator_error: str,
+    completions_logger,
+    provider: str,
+    pricing: dict[str, str],
+    served_model_id: str | None,
 ) -> None:
     latency_ms = int((time.time() - start) * 1000)
     if log_store:
         _schedule_log_store_task(
-            log_store,
             request_id=request_id,
             model_id=canonical,
             served_model_id=served_model_id,
-            provider=provider if provider is not None else adapter.config.provider,
+            provider=provider,
             usage={},
             latency_ms=latency_ms,
             status_code=status_code,
-            pricing=pricing if pricing is not None else (effective_pricing(adapter.config) or {}),
+            pricing=pricing,
             metadata=metadata,
             params=params_for_log,
             prompt=messages_for_log,
@@ -2475,7 +2458,6 @@ def _finalize_cancelled_message(
         return
     try:
         _schedule_log_store_task(
-            log_store,
             request_id=request_id,
             model_id=canonical,
             served_model_id=served_model_id,
@@ -3483,7 +3465,6 @@ async def execute_messages(
         )
         if isinstance(outcome, MessagesError) and not handed.dispatched and log_store:
             _schedule_log_store_task(
-                log_store,
                 request_id=request_id,
                 model_id=canonical,
                 served_model_id=served_model_id,
@@ -3854,6 +3835,8 @@ async def execute_messages(
                     was delivered.
                     """
                     nonlocal response_acc, health_success_recorded, usage_reported
+                    nonlocal stream_failed, stream_exception, stream_status_code
+                    nonlocal stream_error_message, stream_error_operator
                     well_formed = bool(events)
                     for event_type, data in events:
                         # Parsed once, here, for all three uses: the
@@ -3885,6 +3868,33 @@ async def execute_messages(
                                 # is resident, so the endpoint is decoding and
                                 # its prefix is safe to remember.
                                 prefill_load.release(prefill_lease, prefill_confirmed=True)
+                        if (
+                            not stream_failed
+                            and isinstance(payload, dict)
+                            and "error" in (event_type, payload.get("type"))
+                        ):
+                            # The upstream failed after its 200: a failed
+                            # stream, as on the chat surface. Its event reaches
+                            # the client as sent, so no error event is added.
+                            stream_failed = True
+                            stream_exception = exc = stream_error(payload.get("error"))
+                            stream_status_code, _ = _map_upstream_status(exc.status)
+                            stream_error_message = scrub_error_for_user(
+                                exc if stream_status_code == exc.status else None,
+                                request_id,
+                                stream_status_code,
+                            )
+                            stream_error_operator = operator_safe_error(exc)
+                            logger.warning(
+                                f"[{request_id}] Upstream reported an error inside the "
+                                f"stream, status {exc.status}"
+                            )
+                            _record_dispatch_failure(
+                                dispatch_endpoint_id,
+                                reason="messages_stream_error_event",
+                                detail=stream_error_operator,
+                                exc=exc,
+                            )
                     return well_formed
 
                 # The adapter runs in the reader's copy of this context.
@@ -3929,14 +3939,7 @@ async def execute_messages(
                                     reason="messages_stream_idle",
                                     detail=stream_error_operator,
                                 )
-                                err = {
-                                    "type": "error",
-                                    "error": {
-                                        "type": "api_error",
-                                        "message": stream_error_message,
-                                    },
-                                }
-                                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                                yield _error_frame("api_error", stream_error_message)
                                 break
                             # Heartbeat so a slow stream isn't dropped by the client.
                             yield b": keepalive\n\n"
@@ -4013,10 +4016,16 @@ async def execute_messages(
                         _account_events(sse_parser.feed(chunk))
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
-                            if not chunk:
-                                continue
-                        sent_frames = True
-                        yield chunk
+                            if stream_failed:
+                                chunk += renamer.flush()
+                        if chunk:
+                            sent_frames = True
+                            yield chunk
+                        if stream_failed:
+                            # The error event ends the message. Reading on could
+                            # only fail a second time, as a dropped connection
+                            # or an idle timeout with an error event of its own.
+                            break
                 finally:
                     reader_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -4047,14 +4056,7 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": err_type,
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame(err_type, stream_error_message)
             except KeyPoolExhausted as exc:
                 # A route with no key at all is unavailable until it holds one
                 # again, not rate-limited: 503 overloaded_error, as for an open
@@ -4078,14 +4080,7 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": _ERROR_TYPE_BY_STATUS[stream_status_code],
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame(_ERROR_TYPE_BY_STATUS[stream_status_code], stream_error_message)
             except UpstreamSaturated as exc:
                 declined = isinstance(exc, EngineDeclined)
                 stream_failed = True
@@ -4103,14 +4098,9 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": "overloaded_error" if declined else "rate_limit_error",
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame(
+                    "overloaded_error" if declined else "rate_limit_error", stream_error_message
+                )
             except UnsupportedInputModalityError as exc:
                 # RouteWise found no enabled route that takes the request's
                 # media. Nothing was sent, so no endpoint is charged with it,
@@ -4125,14 +4115,7 @@ async def execute_messages(
                 logger.warning(
                     f"[{request_id}] Streaming dispatch refused: {stream_error_operator}"
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame("invalid_request_error", stream_error_message)
             except (AllCircuitsOpenError, TargetUnavailableError) as exc:
                 stream_failed = True
                 stream_exception = exc
@@ -4142,14 +4125,7 @@ async def execute_messages(
                 logger.warning(
                     f"[{request_id}] Streaming dispatch unavailable: {stream_error_operator}"
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": "overloaded_error",
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame("overloaded_error", stream_error_message)
             except Exception as exc:
                 # Deliberately not BaseException: a client disconnect arrives as
                 # CancelledError and must pass straight through. The client gave
@@ -4167,15 +4143,11 @@ async def execute_messages(
                     detail=stream_error_operator,
                     exc=exc,
                 )
-                err = {
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": stream_error_message,
-                    },
-                }
-                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                yield _error_frame("api_error", stream_error_message)
             except (asyncio.CancelledError, GeneratorExit):
+                if stream_failed:
+                    # Failed before the client left: it keeps that status.
+                    raise
                 stream_cancelled = True
                 # The client went away (its task is cancelled, or this
                 # generator closed), or the gateway's own deadline cancelled
@@ -4281,7 +4253,6 @@ async def execute_messages(
                         if is_empty_completion:
                             log_metadata = {**log_metadata, "empty_completion": True}
                         _schedule_log_store_task(
-                            log_store,
                             request_id=request_id,
                             model_id=canonical,
                             served_model_id=served_model_id,
@@ -4328,7 +4299,6 @@ async def execute_messages(
                             total_latency_ms=(time.time() - start) * 1000,
                             usage_source=None if stream_failed else resolved_usage,
                             success=not stream_failed and not is_empty_completion,
-                            response_body=None if stream_failed else final_acc,
                             exc=stream_exception if stream_failed else None,
                         )
             if spilled and admission_spill is not None:
@@ -4342,7 +4312,7 @@ async def execute_messages(
                     finally:
                         await outcome.aclose()
                 elif isinstance(outcome, MessagesError):
-                    yield f"event: error\ndata: {json.dumps(outcome.body())}\n\n".encode()
+                    yield _error_frame(outcome.error_type, outcome.message)
 
         return MessagesStream(
             _gen(),
@@ -4408,7 +4378,6 @@ async def execute_messages(
             log_store,
             request_id=request_id,
             canonical=canonical,
-            adapter=adapter,
             metadata=err_metadata,
             params_for_log=params_for_log,
             messages_for_log=messages_for_log,
@@ -4550,8 +4519,12 @@ async def execute_messages(
             headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
         )
     except TimeoutError as exc:
-        error_message = scrub_error_for_user(None, request_id, 504)
-        logger.warning(f"[{request_id}] Adapter messages() timed out")
+        # A connection that timed out opening is a TimeoutError too, but nothing
+        # was sent: an unreachable upstream (502), as a refused connection is,
+        # which a batch retries. A 504 it takes for a generation past its limit.
+        timeout_status = 502 if isinstance(exc, aiohttp.ConnectionTimeoutError) else 504
+        error_message = scrub_error_for_user(None, request_id, timeout_status)
+        logger.warning(f"[{request_id}] Adapter messages() timed out: {type(exc).__name__}")
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
@@ -4560,11 +4533,11 @@ async def execute_messages(
         )
         _log_and_observe_ns_failure(
             exc,
-            status_code=504,
+            status_code=timeout_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
         )
-        return _messages_error(504, error_message)
+        return _messages_error(timeout_status, error_message)
     except Exception as exc:
         error_message = scrub_error_for_user(exc, request_id, 502)
         logger.exception(f"[{request_id}] Adapter messages() failed")
@@ -4669,7 +4642,6 @@ async def execute_messages(
     )
     if log_store:
         _schedule_log_store_task(
-            log_store,
             request_id=request_id,
             model_id=canonical,
             served_model_id=served_model_id,
@@ -4699,7 +4671,6 @@ async def execute_messages(
             total_latency_ms=(time.time() - start) * 1000,
             usage_source=usage_for_log,
             success=True,
-            response_body=resp,
         )
     return MessagesResponse(resp)
 

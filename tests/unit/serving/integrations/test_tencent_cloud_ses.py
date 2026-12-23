@@ -44,19 +44,19 @@ def configured(monkeypatch):
     [
         (
             email.send_verification_email,
-            ("user@example.org", "test-token", "https://api.example.org"),
+            ("user@example.org", "test-token"),
             101,
             "token",
         ),
         (
             email.send_bind_email_verification,
-            ("user@example.org", "test-token", "https://api.example.org"),
+            ("user@example.org", "test-token"),
             101,
             "token",
         ),
         (
             email.send_password_reset_email,
-            ("user@example.org", "test-token", "https://api.example.org"),
+            ("user@example.org", "test-token"),
             102,
             "token",
         ),
@@ -103,7 +103,7 @@ def test_ses_account_links_keep_reviewed_domain_and_encode_token(
     call = Mock(return_value={"MessageId": "accepted-id"})
     monkeypatch.setattr(ses, "call_tencent_cloud", call)
     token = 'token+value/&next=https://other.example/?x="value"'
-    assert function("user@example.org", token, "https://api.example.org")
+    assert function("user@example.org", token)
     data = json.loads(call.call_args.args[-1]["Template"]["TemplateData"])
     template = (EXAMPLE_TEMPLATES / template_file).read_text()
     for key, value in data.items():
@@ -146,7 +146,7 @@ def test_ses_failure_never_falls_back_to_smtp(configured, monkeypatch):
     smtp = Mock()
     monkeypatch.setattr(ses, "call_tencent_cloud", call)
     monkeypatch.setattr(email.smtplib, "SMTP", smtp)
-    assert not email.send_verification_email("user@example.org", "token", "https://api.example.org")
+    assert not email.send_verification_email("user@example.org", "token")
     assert call.call_count == 1
     smtp.assert_not_called()
 

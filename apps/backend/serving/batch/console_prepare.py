@@ -53,6 +53,7 @@ from pydantic import BaseModel, ValidationError
 from routing.model_selection import is_auto_model_id
 from serving.batch.admission import MAX_JSON_DEPTH, has_invalid_unicode, nests_too_deeply
 from serving.batch.delivery import READ_LEASE_SECONDS, LeaseKeeper
+from serving.batch.schemas import MAX_CUSTOM_ID_LENGTH
 from serving.batch.targets import TARGET_URLS, ItemRejected, resolve_model
 from serving.batch.validation import LineTooLong, iter_lines
 from serving.protocols.request_limits import (
@@ -106,7 +107,6 @@ _MAX_OTHER_PARAMS = 50
 _MAX_MODEL_NAME = 256
 
 _ENVELOPE = ("custom_id", "method", "url", "body")
-_MAX_CUSTOM_ID = 512
 _BOM = b"\xef\xbb\xbf"
 
 #: What to do about a field the gateway would not forward, where there is
@@ -450,7 +450,7 @@ class _Distribution:
 
 def _custom_id_of(entry: dict[str, Any]) -> str | None:
     custom_id = entry.get("custom_id")
-    if isinstance(custom_id, str) and 0 < len(custom_id) <= _MAX_CUSTOM_ID:
+    if isinstance(custom_id, str) and 0 < len(custom_id) <= MAX_CUSTOM_ID_LENGTH:
         return custom_id
     return None
 
@@ -679,7 +679,7 @@ class ConsoleScan:
         if custom_id is None or "\x00" in custom_id:
             errors.add(
                 "invalid_custom_id",
-                f"custom_id must be a string of 1 to {_MAX_CUSTOM_ID} characters",
+                f"custom_id must be a string of 1 to {MAX_CUSTOM_ID_LENGTH} characters",
                 line=line_no,
                 field="custom_id",
             )

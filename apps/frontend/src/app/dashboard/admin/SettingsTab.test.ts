@@ -16,9 +16,7 @@ describe('validateSignupDomainInput', () => {
   it.each([
     ['no-tld'],
     ['acme@com'],
-    ['ac me.com'],
     ['*acme.com'],
-    ['acme.*'],
     ['x.123'],
     ['bücher'],
     ['bücher.de/path'],

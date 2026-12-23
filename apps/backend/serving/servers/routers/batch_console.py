@@ -52,7 +52,7 @@ from serving.servers.deps import (
     get_current_user,
 )
 from serving.servers.routers.batches import results_final
-from serving.servers.routers.files import content_disposition, epoch, jsonl_download
+from serving.servers.routers.files import caller_id, content_disposition, epoch, jsonl_download
 from serving.storage.batch_store import (
     PHASE_VALIDATING,
     SURFACE_OPENAI_FILE,
@@ -636,10 +636,6 @@ async def my_webhook_events(
     return await _events(webhook_store, current_user["user_id"])
 
 
-def _key_owner(user_ctx: dict[str, Any]) -> str:
-    return user_ctx.get("user_id") or "anonymous"
-
-
 @router.get("/v1/batch_webhook", dependencies=[Depends(_require_webhook_surface)])
 async def get_webhook(
     user_ctx: dict = Depends(verify_batch_management_identity),
@@ -647,7 +643,7 @@ async def get_webhook(
 ) -> dict[str, Any]:
     """The caller's batch webhook (never its secret)."""
     webhook_store = _require_webhooks(webhook_store)
-    return _webhook_view(await webhook_store.get_webhook(_key_owner(user_ctx)))
+    return _webhook_view(await webhook_store.get_webhook(caller_id(user_ctx)))
 
 
 @router.put("/v1/batch_webhook", dependencies=[Depends(_require_webhook_surface)])
@@ -660,7 +656,7 @@ async def put_webhook(
     webhook_store = _require_webhooks(webhook_store)
     return await _save_webhook(
         webhook_store,
-        _key_owner(user_ctx),
+        caller_id(user_ctx),
         settings,
         role=user_ctx.get("role"),
         check_owner=bool(user_ctx.get("authenticated")),
@@ -674,7 +670,7 @@ async def delete_webhook(
 ) -> dict[str, Any]:
     """Remove the caller's webhook and its undelivered events."""
     webhook_store = _require_webhooks(webhook_store)
-    return {"deleted": await webhook_store.delete_webhook(_key_owner(user_ctx))}
+    return {"deleted": await webhook_store.delete_webhook(caller_id(user_ctx))}
 
 
 @router.get("/v1/batch_webhook/events", dependencies=[Depends(_require_webhook_surface)])
@@ -684,4 +680,4 @@ async def webhook_events(
 ) -> dict[str, Any]:
     """The caller's recent webhook events and how their delivery went."""
     webhook_store = _require_webhooks(webhook_store)
-    return await _events(webhook_store, _key_owner(user_ctx))
+    return await _events(webhook_store, caller_id(user_ctx))

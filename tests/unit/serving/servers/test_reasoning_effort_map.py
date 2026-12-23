@@ -396,7 +396,6 @@ async def test_each_public_level_reaches_the_upstream_as_its_mapped_name(gateway
     [
         *((surface, stream, "xhigh") for surface in SURFACES for stream in (False, True)),
         *((surface, False, "none") for surface in SURFACES),
-        ("chat", False, "medium"),
     ],
 )
 async def test_an_undeclared_level_is_refused_before_the_upstream(

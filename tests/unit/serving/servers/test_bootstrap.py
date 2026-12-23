@@ -1282,6 +1282,83 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     assert [entry[2] for entry in services.router.routes["m"].raw_adapters] == ["m:first-api"]
 
 
+@pytest.mark.parametrize(
+    ("read", "attr", "refresh", "rows"),
+    [
+        (
+            "list_disabled_providers",
+            "disabled_provider_resolver",
+            "_refresh_disabled_provider_snapshots",
+            [{"provider": "zai"}],
+        ),
+        (
+            "list_all_weight_overrides",
+            "weight_override_resolver",
+            "_refresh_weight_override_snapshots",
+            [{"model_id": "m", "endpoint_id": "m:zai-api", "weight": 0.0}],
+        ),
+    ],
+)
+async def test_initialize_keeps_admin_routing_choices_when_their_first_load_fails(
+    mock_env, read, attr, refresh, rows
+):
+    """The router consults them once a retry succeeds, not only after a restart."""
+    with _database_boot(AsyncMock()) as (_pool, _store_class):
+        store = bootstrap.CachedOperationalStore()
+        for name in (
+            "list_disabled_providers",
+            "list_all_weight_overrides",
+            "list_all_provider_route_states",
+            "list_all_provider_route_candidates",
+            "list_all_provider_route_configs",
+            "list_all_route_capability_overrides",
+            "list_settings",
+        ):
+            setattr(store, name, AsyncMock(return_value=[]))
+        setattr(store, read, AsyncMock(side_effect=ConnectionError("database unavailable")))
+        loop = AsyncMock()
+        with patch.object(bootstrap, refresh, new=loop):
+            services = await bootstrap.initialize()
+
+    resolver = getattr(services, attr)
+    assert resolver is not None
+    assert getattr(services.router, attr) is resolver
+    loop.assert_called_once()
+    assert loop.call_args.args[0] is resolver
+    assert loop.call_args.kwargs["rebuild_pending"] is True
+    assert getattr(services, attr.replace("resolver", "refresh_task")) is not None
+
+    setattr(store, read, AsyncMock(return_value=rows))
+    assert await resolver.load_all()
+
+
+async def test_initialize_keeps_the_models_whose_routes_it_could_not_build(mock_env):
+    """The routing refresh retries them, and it reads the final services."""
+
+    async def one_route_failed(services, _store):
+        services.routing_retry_models.add("unresolved-host")
+        return set()
+
+    with (
+        _database_boot(AsyncMock()),
+        patch(
+            "serving.servers.routers.admin.provider_routes"
+            ".apply_persisted_provider_route_candidates",
+            new=one_route_failed,
+        ),
+        patch(
+            "serving.servers.routers.admin.provider_routes"
+            ".apply_persisted_model_router_strategy_overrides",
+            new=AsyncMock(),
+        ),
+        patch("serving.config.routing_sync.RoutingSynchronizer") as synchronizer,
+    ):
+        synchronizer.return_value.start = AsyncMock()
+        services = await bootstrap.initialize()
+
+    assert services.routing_retry_models == {"unresolved-host"}
+
+
 # --- Batch inference wiring ---------------------------------------------------
 
 
@@ -1495,6 +1572,20 @@ async def test_shutdown_ends_every_refresh_before_the_pools_close():
 
     db_pools.cleanup.assert_awaited_once()
     assert running_at_close == []
+
+
+@pytest.mark.asyncio
+async def test_shutdown_ends_startup_work_before_the_pools_close():
+    """A backfill or index build still running at stop may hold a connection for hours."""
+    building = bootstrap._spawn_background_task(asyncio.Event().wait())
+    ended_at_close: list[bool] = []
+    db_pools = MagicMock()
+    db_pools.cleanup = AsyncMock(side_effect=lambda: ended_at_close.append(building.done()))
+
+    await bootstrap.shutdown(AppServices(router=FixedRouter(), db_pools=db_pools))
+
+    assert ended_at_close == [True]
+    assert building.cancelled()
 
 
 @pytest.mark.asyncio

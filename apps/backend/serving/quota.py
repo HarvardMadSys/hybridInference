@@ -255,7 +255,7 @@ class BudgetRefusal:
     the project's or the organization's name.
 
     ``limit_usd`` / ``spent_usd`` keep their USD meaning. A refusal decided in
-    the native ledger (:func:`first_refusal_amount`) also carries the exact
+    the native ledger (:func:`first_refusal`) also carries the exact
     native ``limit_amount`` / ``spent_amount`` it compared, so the 429 reports
     them without a lossy round trip through the USD equivalents.
     """

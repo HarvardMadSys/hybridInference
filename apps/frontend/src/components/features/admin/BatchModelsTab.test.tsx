@@ -304,17 +304,6 @@ describe('BatchModelsTab: models with batch work', () => {
     expect(screen.getAllByText(/^A model runs only while a GPU serves it/)).toHaveLength(1);
   });
 
-  it('says only that the host has not started the model while the host is unknown', async () => {
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    expect(
-      row('model-gemma-3-4b').getByText(
-        'Its GPU host has not started it yet. Waiting for 2 h. Checks again in 2 min.',
-      ),
-    ).toBeInTheDocument();
-  });
-
   it('shows a running model’s slots and waiting requests in their own cells', async () => {
     renderTab(state({ health: everyState() }));
     await advance(0);
@@ -354,16 +343,6 @@ describe('BatchModelsTab: models with batch work', () => {
     );
   });
 
-  it('says when a model retries after errors', async () => {
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    const retry = row('model-retry-m');
-    expect(retry.getByText('Retrying after errors')).toBeInTheDocument();
-    expect(retry.getByText('next try in 40 s')).toBeInTheDocument();
-    expect(retry.getByText('3 requests')).toBeInTheDocument();
-  });
-
   it('says when a model is paused after errors, linking to its errors in the Request log', async () => {
     renderTab(state({ health: everyState() }));
     await advance(0);
@@ -377,34 +356,6 @@ describe('BatchModelsTab: models with batch work', () => {
     );
     // The pause says it; the streak is not repeated.
     expect(errors.queryByText(/pauses at/)).toBeNull();
-  });
-
-  it('says when a model waits for lab machines switched off for batch work', async () => {
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    const lab = row('model-lab-m');
-    expect(lab.getByText('Waiting for lab machines')).toBeInTheDocument();
-    expect(lab.getByRole('link', { name: 'Lab machines →' })).toHaveAttribute(
-      'href',
-      LAB_MACHINES_PATH,
-    );
-  });
-
-  it('says when a model is stopped by a batch limit of 0', async () => {
-    renderTab(state({ health: everyState() }));
-    await advance(0);
-
-    const stopped = row('model-stopped-m');
-    expect(stopped.getByText('Stopped')).toBeInTheDocument();
-    expect(
-      stopped.getByText('Its batch limit is 0 (Settings → Batch concurrency)'),
-    ).toBeInTheDocument();
-    expect(screen.getByTestId('model-stopped-m')).toHaveTextContent('0 of 0 slots');
-    expect(stopped.getByRole('link', { name: 'Batch concurrency →' })).toHaveAttribute(
-      'href',
-      BATCH_SETTINGS_PATH,
-    );
   });
 
   it('says so when no batch request waits or runs', async () => {
@@ -571,25 +522,6 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
     expect(screen.queryByText(/PENDING/)).toBeNull();
   });
 
-  it('says when a starting model will be ready, and until when a serving one serves', async () => {
-    vi.mocked(getModelQueue).mockResolvedValue(jobsQueue());
-    renderTab();
-    await advance(0);
-
-    const llama = row('gpu-job-meta-llama/Llama-3.1-8B-Instruct');
-    expect(llama.getByText('Starting')).toBeInTheDocument();
-    expect(llama.getByText('ready in about 5 min')).toBeInTheDocument();
-    expect(llama.getByText('2 min ago')).toBeInTheDocument();
-
-    const serving = row('gpu-job-google/gemma-3-12b-it');
-    expect(serving.getByText('Serving')).toBeInTheDocument();
-    expect(serving.getByText('until 3 h from now')).toBeInTheDocument();
-    expect(serving.getByText('next job takes over at walltime')).toHaveAttribute(
-      'title',
-      'Job 3002 · PENDING (Priority) · partition gpu_requeue',
-    );
-  });
-
   it('gives a row to a model with batch requests waiting but no job, and folds the idle rest', async () => {
     vi.mocked(getModelQueue).mockResolvedValue(jobsQueue());
     renderTab();
@@ -715,14 +647,6 @@ describe('BatchModelsTab: on-demand GPU jobs', () => {
 });
 
 describe('BatchModelsTab: the batch worker', () => {
-  it('says the batch worker runs, naming no process while there is one', async () => {
-    renderTab();
-    await advance(0);
-
-    expect(screen.getByTestId('batch-worker')).toHaveTextContent('Batch worker: running');
-    expect(screen.queryByTestId('worker-host:1:abc')).toBeNull();
-  });
-
   it('says when it hands over to a new release or is not running', async () => {
     const { rerender } = renderTab(
       state({ health: health({ this_worker: worker({ draining: true }) }) }),

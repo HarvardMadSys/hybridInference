@@ -15,7 +15,6 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from serving.adapters.base import BaseAdapter
 
 from routing.backends import LeafBackend
-from routing.completion_outcome import CompletionOutcome
 from routing.dispatch import EndpointBinding, binding_for_adapter, execution_adapter
 from routing.endpoint_health import (
     DispatchClaim,
@@ -125,10 +123,12 @@ class UnsupportedInputModalityError(ValueError):
 # - excluded: this request was already refused a dispatch claim for it and
 #   passed it over.
 # - no_capacity: the concurrency pool or quota it draws from has nothing left.
+# - quota_snapshot_missing: its provider's quota usage has not been read yet.
 ROUTE_REFUSAL_CIRCUIT_OPEN = "circuit_open"
 ROUTE_REFUSAL_WEIGHT_0 = "weight_0"
 ROUTE_REFUSAL_EXCLUDED = "excluded"
 ROUTE_REFUSAL_NO_CAPACITY = "no_capacity"
+ROUTE_REFUSAL_QUOTA_SNAPSHOT_MISSING = "quota_snapshot_missing"
 
 
 def describe_route_refusals(
@@ -259,40 +259,6 @@ class RoutingObservation:
     learning router must too: it says nothing about the endpoint it names.
     """
 
-    outcome: CompletionOutcome | None = field(default=None)
-    """Typed semantic result of the completed request.
-
-    Defaults to ``None`` so every existing construction site keeps working and
-    stays back-compatible. ``None`` means "not classified"; it is deliberately
-    NOT treated as evidence of useful work. See
-    :class:`routing.completion_outcome.CompletionOutcome`.
-    """
-
-    @property
-    def admits_real_work(self) -> bool:
-        """Whether this observation may be used as evidence that real work happened.
-
-        Transport success (``success=True``) is not sufficient: a provider warmup
-        notice is a well-formed HTTP 200 containing text, so it scores
-        ``success=True`` while being no work at all. Only an outcome that admits
-        real work qualifies. ``__post_init__`` guarantees ``outcome`` is never
-        ``None``, so an unclassified observation reads as ``UNKNOWN`` and does
-        not admit.
-        """
-        return bool(self.outcome.admits_real_work)
-
-    def __post_init__(self) -> None:
-        """Default an unset outcome to ``UNKNOWN``, never to a positive claim.
-
-        An observation that was not classified carries no evidence that work
-        happened, so it must not admit real work. Defaulting to ``PROGRESS``
-        whenever ``success`` is true would reintroduce the exact defect this
-        type exists to prevent: a warmup notice is a 200 with text, and would be
-        read as evidence of useful serving.
-        """
-        if self.outcome is None:
-            self.outcome = CompletionOutcome.UNKNOWN
-
 
 @dataclass(slots=True)
 class _Affinity:
@@ -381,7 +347,7 @@ EXCLUSION_WEIGHT_OVERRIDE = "weight_override"
 EXCLUSION_PROVIDER_DISABLED = "provider_disabled"
 #: A ``provider_route_states`` row disabled (or removed) this one route.
 EXCLUSION_ROUTE_DISABLED = "route_disabled"
-#: ``RoutingManager`` reweighted the route from ``routing.yaml``'s local/remote
+#: ``RoutingManager`` reweighted the route from ``ROUTING_POLICY``'s local/remote
 #: split. Only reachable where no weight-override resolver is attached: with one,
 #: selection reads the registration weights and the manager's pass is inert.
 EXCLUSION_ROUTING_YAML = "routing_yaml"
@@ -1300,9 +1266,11 @@ class FixedRouter:
         if self._early_affinity_tracked.pop(key, None) is not None:
             self._compact_early_expiries_locked()
 
-    def _drop_affinity(self, model_id: str) -> None:
-        """Drop affinity entry for the current request's affinity_key + model.
+    def _drop_affinity(self, model_id: str, endpoint_id: str) -> None:
+        """Drop the current request's pin for ``model_id`` if it names ``endpoint_id``.
 
+        ``endpoint_id`` is the endpoint that failed. A pin on another one was
+        passed over for backlog and is kept, as its endpoint did not fail.
         No-op if affinity_key is missing from req_ctx or no entry exists.
         """
         affinity_key = req_ctx.get().get("affinity_key")
@@ -1310,7 +1278,10 @@ class FixedRouter:
             return
         with self._lock:
             key = (affinity_key, model_id)
-            self._affinity.pop(key, None)
+            entry = self._affinity.get(key)
+            if entry is None or entry.endpoint_id != endpoint_id:
+                return
+            del self._affinity[key]
             self._untrack_early_expiry_locked(key)
 
     def _maybe_sweep_affinity_locked(self, now: float) -> None:
@@ -1767,19 +1738,10 @@ class FixedRouter:
         weights before normalization, selection weights after), and a report that
         mixed the scales would flag every multi-route model as diverged.
 
-        This deliberately *mirrors* ``_get_effective_adapters`` instead of
-        calling it. That method may await an async-only override resolver, which
-        raises when called from inside a running event loop -- and this runs on
-        ``/health/deep``, inside exactly such a loop. A diagnostic must never be
-        the thing that takes the status endpoint down.
+        This *mirrors* ``_get_effective_adapters`` instead of calling it, since
+        it also reports which of the runtime mechanisms set each weight.
         ``test_describe_route_weights_agrees_with_selection`` pins the mirror
         against drift.
-
-        Known limit: an override resolver that exposes only the async
-        ``get_for_model`` cannot be read from here, so its overrides are reported
-        as absent. That under-reports rather than raises, which is the right
-        failure for a status surface; every resolver the gateway constructs
-        exposes the sync snapshot.
         """
         disabled_resolver = self.disabled_provider_resolver
         route_states = self.route_state_resolver
@@ -1829,7 +1791,7 @@ class FixedRouter:
                 elif _shares_differ(baseline_share[index], configured):
                     # Selection's starting weights are not the registry's, and
                     # no runtime override has been applied yet: what rewrote
-                    # them is RoutingManager applying routing.yaml's local/remote
+                    # them is RoutingManager applying ROUTING_POLICY's local/remote
                     # split. Unreachable with a weight resolver attached, where
                     # selection reads the registration weights and the manager's
                     # pass is inert.
@@ -1879,8 +1841,8 @@ class FixedRouter:
         ``provider_weight_overrides`` row is per (model, endpoint) and is undone
         in the admin console's routing-weights view, a ``disabled_providers``
         row is a provider-wide kill switch undone in the providers view, a
-        ``routing.yaml`` split is undone in the overlay's routing file, and a
-        weight of 0 in the model registry is undone in its models file.
+        ``routing_yaml`` split is undone in ``ROUTING_POLICY``, and a weight of
+        0 in the model registry is undone in ``MODEL_CATALOG``.
         Different owners, different fixes.
         """
         return [fact for fact in self.describe_route_weights() if fact["effective_weight"] <= 0]
@@ -1981,24 +1943,11 @@ class FixedRouter:
         return snapshot
 
     def _weight_override_snapshot(self, model_id: str) -> dict[str, float] | None:
-        """Return the synchronous weight-override snapshot for one model.
-
-        ``None`` means "no overrides are readable from here": either no resolver
-        is attached -- the case ``_get_effective_adapters`` itself falls back to
-        the route's own weights for -- or the one attached offers only the async
-        ``get_for_model`` shape, which a diagnostic must not await (see
-        ``describe_route_weights``). Reporting the second as "no overrides" can
-        understate an override that is in fact set; every resolver the gateway
-        constructs exposes the sync snapshot, and under-reporting beats a status
-        endpoint that raises.
-        """
+        """Return one model's weight overrides, or ``None`` when no resolver is attached."""
         resolver = self.weight_override_resolver
         if resolver is None:
             return None
-        get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
-        if get_snapshot is None:
-            return None
-        return dict(get_snapshot(model_id))
+        return dict(resolver.get_snapshot_for_model(model_id))
 
     def record_observation(self, obs: RoutingObservation) -> None:
         """Ignore observations because fixed routing has no online-learning state."""
@@ -2146,31 +2095,7 @@ class FixedRouter:
         if resolver is None or not raw_adapters:
             return self._apply_disabled_providers(route.adapters, override_model_id, batch=batch)
 
-        get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
-        if get_snapshot is not None:
-            overrides = get_snapshot(override_model_id)
-            return self._apply_disabled_providers(
-                [
-                    (adapter, float(overrides.get(endpoint_id, raw_weight)))
-                    for adapter, raw_weight, endpoint_id in raw_adapters
-                ],
-                override_model_id,
-                batch=batch,
-            )
-
-        result = resolver.get_for_model(override_model_id)
-        if isawaitable(result):
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                overrides = asyncio.run(result)
-            else:
-                raise RuntimeError(
-                    "FixedRouter cannot await weight overrides during active event-loop selection"
-                ) from None
-        else:
-            overrides = result
-
+        overrides = resolver.get_snapshot_for_model(override_model_id)
         return self._apply_disabled_providers(
             [
                 (adapter, float(overrides.get(endpoint_id, raw_weight)))
@@ -3285,7 +3210,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
             # scope and the request's modalities exactly as selection was. The
@@ -3651,7 +3576,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
             # produce a corrupt response: duplicate role/system events from

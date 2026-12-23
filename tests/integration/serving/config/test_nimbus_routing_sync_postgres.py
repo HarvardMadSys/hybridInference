@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import AllCircuitsOpenError, FixedRouter
@@ -20,6 +20,10 @@ from serving.config.offload_routes import OffloadRouteResolver, offload_route_se
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
+from serving.routing_runtime import (
+    provider_specs as runtime_provider_specs,
+    snapshot as runtime_snapshot,
+)
 from serving.servers import bootstrap
 from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
@@ -27,6 +31,7 @@ from serving.servers.routers.admin import (
     nimbus,
     offload_routes,
     provider_definitions,
+    provider_keys,
     provider_routes,
     providers,
     routing_weights,
@@ -35,6 +40,7 @@ from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.servers.routewise_compat import routewise_router_for
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
+from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
@@ -91,7 +97,11 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     disabled = DisabledProviderResolver(store)
     await disabled.load_all()
     services.disabled_provider_resolver = router.disabled_provider_resolver = disabled
-    services.routing_sync = RoutingSynchronizer(services, pool)
+    services.routing_sync = RoutingSynchronizer(
+        services,
+        pool,
+        reconcile_model=provider_routes.reconcile_model_from_store,
+    )
     await services.routing_sync.refresh()
     if expect_applied:
         assert services.routing_sync.state == "applied"
@@ -105,7 +115,7 @@ async def workers(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-nimbus-worker-jwt-secret" * 2)
     monkeypatch.setenv("NIMBUS_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(nimbus, "ask_then_confirm_administrator", AsyncMock())
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", dict)
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     get_settings.cache_clear()
     dynamic_keys.reset()
@@ -569,10 +579,12 @@ async def _snapshot(client):
     return {key: data[key] for key in ("epoch", "revision", "strategy", "model")}
 
 
-async def _save(client, *, remote="fixed", strategy="nimbus", host=None, cap=None):
+async def _save(client, *, remote="fixed", strategy="nimbus", host=None, cap=None, engines=None):
     snapshot = await _snapshot(client)
-    engines = snapshot["model"]["engines"]
-    if not engines or host:
+    given = engines is not None
+    if not given:
+        engines = snapshot["model"]["engines"]
+    if not given and (not engines or host):
         engines = [
             {
                 "base_url": f"http://{host}:30000/v1" if host else ENGINE,
@@ -600,7 +612,7 @@ CANARY = f"{MODEL}:canary"
 OFFLOAD = '{"route_id":"qwen3-8b:canary","wait_seconds":1}'
 
 
-async def _add_canary(store, weight=1 / 99):
+async def _add_canary(store, weight=1 / 99, api_key_id=None):
     await store.upsert_provider_route_candidate(
         MODEL,
         CANARY,
@@ -608,7 +620,7 @@ async def _add_canary(store, weight=1 / 99):
         PROVIDER,
         None,
         "https://canary.example/v1",
-        None,
+        api_key_id,
         MODEL,
         None,
         None,
@@ -671,7 +683,7 @@ async def test_backup_restore_never_publishes_intermediate_cloud_router(workers,
         assert (await _save(client, cap=1)).status_code == 200
     if not sync:
         worker.routing_sync = None
-    read = provider_routes.read_stored_model_routes
+    read = runtime_snapshot.read_stored_model_routes
     started, resume = asyncio.Event(), asyncio.Event()
 
     async def pause(store):
@@ -679,7 +691,7 @@ async def test_backup_restore_never_publishes_intermediate_cloud_router(workers,
         await resume.wait()
         return await read(store)
 
-    monkeypatch.setattr(provider_routes, "read_stored_model_routes", pause)
+    monkeypatch.setattr(runtime_snapshot, "read_stored_model_routes", pause)
     task = asyncio.create_task(provider_routes.reconcile_live_routes_from_store(worker, store))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
@@ -1218,3 +1230,256 @@ async def test_failed_refresh_cannot_reuse_old_routing_snapshot(
         assert res.status_code == 503
         assert await _snapshot(b) == before
         assert (await _save(a, remote="routewise")).status_code == 422
+
+
+async def test_a_stored_route_that_cannot_be_built_does_not_lock_its_model(workers, missing_hosts):
+    (first, _), store, pool = workers
+    primary = f"{MODEL}:local-9001"
+    # A second key, so that deleting the pinned one leaves its provider one.
+    pinned, _other = [
+        await store.add_provider_key(
+            provider=PROVIDER, api_key=f"example-{n}-1234567890", label=None, created_by=None
+        )
+        for n in ("pinned", "other")
+    ]
+    await _add_canary(store, api_key_id=pinned)
+    async with _client(first, provider_keys.router) as client:
+        assert (await client.delete(f"/admin/provider-keys/{pinned}")).status_code == 200
+    dynamic_keys.reset()
+    worker = await _worker(pool, store, expect_applied=False)
+    worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+    assert [entry[2] for entry in worker.router.routes[MODEL].raw_adapters] == [primary]
+    state_path = f"/admin/routing/provider-route-states/{MODEL}/{primary}"
+    weight_path = f"/admin/routing/weights/{MODEL}/{primary}"
+
+    async with _client(worker, provider_routes.router, routing_weights.router) as client:
+        assert (await client.put(weight_path, json={"weight": 2})).status_code == 200
+        assert (await client.delete(weight_path)).status_code == 200
+        # The dead route is no route: it cannot stand in for the last live one.
+        assert (await client.patch(state_path, json={"disabled": True})).status_code == 409
+        assert (await client.put(weight_path, json={"weight": 0})).status_code == 400
+
+        # A strategy change still needs every route, and says which one it lacks.
+        switch = await _switch_to_routewise(client, "routewise")
+        assert switch.status_code == 503
+        assert CANARY in switch.json()["detail"]
+        assert "Retry" not in switch.json()["detail"]
+
+        await store.upsert_weight_override(MODEL, CANARY, 0.5, None)
+        candidate_path = f"/admin/routing/provider-route-candidates/{MODEL}/{CANARY}"
+        deleted = await client.delete(candidate_path)
+        assert deleted.status_code == 200, deleted.text
+        assert (await client.delete(candidate_path)).status_code == 400
+        assert await store.list_weight_overrides_for_model(MODEL) == []
+        assert (await _switch_to_routewise(client, "routewise")).status_code == 200
+    for owner in list(worker.managed_routers):
+        await owner.stop()
+
+
+async def test_a_provider_whose_key_an_engine_uses_cannot_be_deleted(workers, monkeypatch):
+    (worker, _), store, _ = workers
+    key = await store.add_provider_key(
+        provider="sglang", api_key="nimbus-local-fixture-key", label=None, created_by=None
+    )
+    async with _client(worker, provider_definitions.router) as client:
+        assert (await _save(client)).status_code == 200
+        snapshot = await _snapshot(client)
+        engine = snapshot["model"]["engines"][0] | {"api_key_id": key}
+        bound = await _save(client, engines=[engine])
+        assert bound.status_code == 200, bound.text
+
+        # A catalog route of kind sglang makes it a built-in provider.
+        spec = provider_definitions.ConfigProviderSpec(
+            provider="sglang",
+            adapter_kind="sglang",
+            default_base_url="",
+            model_ids=frozenset(["catalog-model"]),
+        )
+        remove = AsyncMock(return_value=(1, 1))
+        monkeypatch.setattr(
+            provider_definitions, "_configured_provider_specs", lambda: {"sglang": spec}
+        )
+        monkeypatch.setattr(provider_definitions, "_confirm_recording_refusal", AsyncMock())
+        monkeypatch.setattr(provider_definitions, "_remove_provider_from_catalog", remove)
+        refused = await client.delete("/admin/provider-definitions/sglang")
+        assert refused.status_code == 409, refused.text
+        remove.assert_not_awaited()
+        assert await store.list_disabled_providers() == []
+
+        # An engine bound after that check still keeps its key.
+        with pytest.raises(nimbus_routes.NimbusRouteConflict):
+            await store.delete_provider_keys_for_provider("sglang")
+        assert await store.get_provider_key_full(key) is not None
+        assert await store.delete_provider_keys_for_provider("other") == 0
+
+        assert (await _save(client, strategy="fixed", engines=[])).status_code == 200
+        gone = await client.delete("/admin/provider-definitions/sglang")
+        assert gone.status_code == 200, gone.text
+        assert gone.json()["deleted_keys"] == 1
+
+
+@pytest.mark.parametrize("meanwhile", ["delete", "rename", "route"])
+async def test_a_provider_edit_does_not_undo_what_happened_during_its_probe(
+    workers, monkeypatch, meanwhile
+):
+    (worker, _), store, _ = workers
+    await store.upsert_provider_definition(
+        provider="acme",
+        display_name="Acme",
+        adapter_kind="openai_compat",
+        default_base_url="https://acme.example/v1",
+        created_by=None,
+    )
+    path = "/admin/provider-definitions/acme"
+    monkeypatch.setattr(
+        provider_definitions, "_validate_server_base_url", AsyncMock(side_effect=lambda url: url)
+    )
+    monkeypatch.setattr(provider_definitions, "ask_then_confirm_administrator", AsyncMock())
+    try:
+        async with _client(worker, provider_definitions.router) as client:
+
+            async def probe(**_kwargs):
+                if meanwhile == "delete":
+                    assert (await client.delete(path)).status_code == 200
+                elif meanwhile == "rename":
+                    renamed = await client.patch(path, json={"display_name": "Renamed"})
+                    assert renamed.status_code == 200, renamed.text
+                else:
+                    monkeypatch.setattr(
+                        provider_definitions,
+                        "_models_by_provider",
+                        lambda _services: {"acme": {MODEL}},
+                    )
+
+            monkeypatch.setattr(provider_definitions, "_probe_openai_compat", probe)
+            edited = await client.patch(
+                path,
+                json={"default_base_url": "https://new.example/v1", "probe_model_id": "example"},
+            )
+        assert edited.status_code == (404 if meanwhile == "delete" else 409), edited.text
+        row = await store.get_provider_definition("acme")
+        if meanwhile == "delete":
+            assert row is None
+        else:
+            assert row.default_base_url == "https://acme.example/v1"
+            assert row.display_name == ("Renamed" if meanwhile == "rename" else "Acme")
+    finally:
+        provider_registry.unregister_provider_definition("acme")
+
+
+def _between_check_and_write(monkeypatch, edit):
+    """Run *edit*, another process's, after the next edit's check and before its write."""
+    transaction = AppConfigStore.transaction
+
+    @asynccontextmanager
+    async def interleave(self, **kwargs):
+        monkeypatch.setattr(AppConfigStore, "transaction", transaction)
+        assert (await edit()).status_code == 200
+        async with transaction(self, **kwargs) as tx:
+            yield tx
+
+    monkeypatch.setattr(AppConfigStore, "transaction", interleave)
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize("other", ["disable", "delete"])
+async def test_two_workers_cannot_delete_a_models_last_routes(
+    workers, missing_hosts, monkeypatch, other, concurrent
+):
+    processes, store, _ = workers
+    await _add_canary(store, weight=1)
+    for worker in processes:
+        worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+        assert await worker.routing_sync.refresh()
+    primary = f"{MODEL}:local-9001"
+    candidates = f"/admin/routing/provider-route-candidates/{MODEL}"
+    writer, reader = processes
+    async with (
+        _client(writer, provider_routes.router) as a,
+        _client(reader, provider_routes.router) as b,
+    ):
+
+        async def take_out_primary():
+            if other == "delete":
+                return await a.delete(f"{candidates}/{primary}")
+            return await a.patch(
+                f"/admin/routing/provider-route-states/{MODEL}/{primary}", json={"disabled": True}
+            )
+
+        if concurrent:
+            _between_check_and_write(monkeypatch, take_out_primary)
+        else:
+            assert (await take_out_primary()).status_code == 200
+        refused = await b.delete(f"{candidates}/{CANARY}")
+        assert refused.status_code == 409, refused.text
+    rows = await store.list_provider_route_candidates_for_model(MODEL)
+    assert CANARY in {row["route_id"] for row in rows}
+    assert len(rows) == (1 if other == "delete" else 2)
+    for worker in processes:
+        assert await worker.routing_sync.refresh()
+        eligible = worker.router.eligible_adapters(MODEL)
+        assert [adapter.config.endpoint_id for adapter, _ in eligible] == [CANARY]
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_a_model_is_not_removed_with_a_route_another_worker_joined(
+    workers, missing_hosts, monkeypatch, concurrent
+):
+    (_, reader), store, _ = workers
+
+    async def join():
+        await _add_canary(store, weight=1)
+        return Response(200)
+
+    async with _client(reader, provider_routes.router) as client:
+        if concurrent:
+            _between_check_and_write(monkeypatch, join)
+        else:
+            await join()
+        path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
+        refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert MODEL in reader.router.routes
+    assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_two_workers_cannot_remove_a_catalog_models_last_routes(
+    workers, monkeypatch, concurrent
+):
+    processes, store, _ = workers
+    model_id = "catalog-model"
+    for worker in processes:
+        entries = [
+            (
+                _compat_adapter(
+                    model_id=model_id,
+                    provider="chutes",
+                    endpoint_id=f"{model_id}:{name}",
+                    base_url=f"https://{name}.example/v1",
+                    provider_model_id="example",
+                ),
+                1.0,
+            )
+            for name in ("one", "two")
+        ]
+        worker.router.register_route(model_id, entries)
+        worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+    writer, reader = processes
+    path = f"/admin/routing/provider-route-removals/{model_id}/{model_id}"
+    async with (
+        _client(writer, provider_routes.router) as a,
+        _client(reader, provider_routes.router) as b,
+    ):
+
+        async def remove_first():
+            return await a.post(f"{path}:one")
+
+        if concurrent:
+            _between_check_and_write(monkeypatch, remove_first)
+        else:
+            assert (await remove_first()).status_code == 200
+        refused = await b.post(f"{path}:two")
+        assert refused.status_code == 409, refused.text
+    states = await bootstrap._attach_route_states(FixedRouter(), store)
+    assert states.removed_routes() == [(model_id, f"{model_id}:one")]

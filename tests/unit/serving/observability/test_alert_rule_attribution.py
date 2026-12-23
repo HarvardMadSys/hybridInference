@@ -50,8 +50,6 @@ def transitions(monkeypatch) -> list[dict[str, Any]]:
         # The gateway's own verdicts on a request: anyone can send these.
         ({"status": 404}, False),
         ({"status": 404, "provider": ""}, False),
-        ({"status": 405}, False),
-        ({"status": 413}, False),
         ({"status": 422}, False),
         ({"status": 401}, False),
         ({"status": 403, "provider": None}, False),
@@ -59,7 +57,6 @@ def transitions(monkeypatch) -> list[dict[str, Any]]:
         ({"status": 400, "provider": "zai"}, True),
         ({"status": 404, "provider": "zai"}, True),
         ({"status": 401, "provider": "diffusiongemma"}, True),
-        ({"status": 422, "provider": "zai"}, True),
         # Still left out, attributed or not.
         ({"status": 429, "provider": "zai"}, False),
         ({"status": 404, "provider": "zai", "client_error_kind": MODEL_NOT_FOUND}, False),

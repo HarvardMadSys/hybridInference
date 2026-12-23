@@ -9,16 +9,20 @@ done one is not, and that the portraits leave with their account.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
 from serving.admin import user_portraits
+from serving.schemas_admin import UserPortraitRunRequest
 from serving.servers.routers.admin import usage_insights
 from tests.fixtures import postgres
+from tests.fixtures.audit import ADMIN_ACTOR
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
@@ -291,6 +295,80 @@ async def test_the_line_and_the_daily_cap_are_settings(pool, model):
     assert result.users_total == 2
     assert set(await _portraits(pool)) == {users[2], users[1]}
     assert len(calls) == 2
+
+
+async def test_the_daily_cap_holds_when_the_ranking_moves(pool, model):
+    """An account that overtakes a portrayed one later in the day is one too many."""
+    calls, fail = model
+    first, flaky, late = [await _user(pool, name) for name in ("first", "flaky", "late")]
+    for user, text in ((first, "a"), (flaky, "FLAKY request"), (late, "c")):
+        await _request(pool, user, _at(8), text=text)
+    await _spend(pool, first, 3.0)
+    await _spend(pool, flaky, 2.0)
+    await _setting(pool, user_portraits.SETTING_MAX_USERS, "2")
+    fail.add("FLAKY")
+    await user_portraits.run_day(pool, DAY)
+
+    await _spend(pool, late, 9.0)
+    fail.clear()
+    # A manual run retries the failed account, which already has its place.
+    result = await user_portraits.run_day(pool, DAY, triggered_by="admin-1")
+
+    assert set(await _portraits(pool)) == {first, flaky}
+    assert (result.users_total, result.users_done, result.users_failed) == (2, 2, 0)
+    assert len(calls) == 3
+
+    # A raised cap has a place for it.
+    await _setting(pool, user_portraits.SETTING_MAX_USERS, "3")
+    await user_portraits.run_day(pool, DAY)
+    assert late in await _portraits(pool)
+
+
+async def test_an_interrupted_sweep_neither_shows_as_running_nor_blocks_the_next(
+    pool, model, monkeypatch
+):
+    from serving.servers.routers.admin import user_portraits as routes
+
+    user = await _user(pool, "cutoff")
+    await _request(pool, user, _at(8))
+    await _spend(pool, user, 2.0)
+    started = asyncio.Event()
+
+    async def _hang(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def _run():
+        return (await routes.list_user_portraits(day=DAY, _admin_id="a", pool=pool)).run
+
+    async def _start():
+        return await routes.run_user_portraits(
+            UserPortraitRunRequest(),
+            admin_id="admin-1",
+            actor=ADMIN_ACTOR,
+            pool=pool,
+            op_store=AsyncMock(),
+        )
+
+    monkeypatch.setattr(user_portraits, "portray_user", _hang)
+    sweep = asyncio.create_task(user_portraits.run_day(pool, DAY))
+    await asyncio.wait_for(started.wait(), 10)
+
+    assert (await _run()).finished_at is None
+    with pytest.raises(HTTPException) as refused:
+        await _start()
+    assert refused.value.status_code == 409
+    assert DAY.isoformat() in refused.value.detail
+
+    sweep.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+
+    monkeypatch.setattr(routes, "_run_in_background", AsyncMock())
+    assert (await _start()).started
+    run = await _run()
+    assert run.finished_at is not None
+    assert "Interrupted" in run.error
 
 
 async def test_a_failed_account_is_retried_after_a_pause_and_only_so_often(pool, model):

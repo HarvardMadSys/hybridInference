@@ -65,6 +65,25 @@ def _usage_so_far(
     return usage
 
 
+#: Gemini's ``finishReason`` as OpenAI's ``finish_reason``; any other is "stop".
+_FINISH_REASONS = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+    "OTHER": "stop",
+}
+
+
+def _prompt_blocked(data: dict[str, Any]) -> bool:
+    """Whether Gemini refused the prompt itself: an answer with no candidates, not a fault."""
+    feedback = data.get("promptFeedback")
+    return isinstance(feedback, dict) and bool(feedback.get("blockReason"))
+
+
 class GeminiAdapter(BaseAdapter):
     """Adapter for Google Gemini 2.0/2.5 models.
 
@@ -414,35 +433,28 @@ class GeminiAdapter(BaseAdapter):
         model_name = getattr(self.config, "provider_model_id", None) or self.config.id
         url = f"{self.config.base_url}/models/{model_name}:generateContent"
 
-        # retries=1 => exactly one attempt, NO retry: a completion POST is
-        # non-idempotent (re-sending double-bills generations and hammers
-        # rate-limited providers). Resilience comes from the router's fallback
-        # chain (same policy as openai_compat). The explicit timeout replaces
-        # the previous unbounded wait.
         async with self._upstream_slot():
-            data = await self.http.json_post_with_retry(
+            data = await self.http.json_post(
                 url,
                 json=request_body,
                 headers=self._auth_headers(),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
-        if "candidates" not in data or not data["candidates"]:
+        if data.get("candidates"):
+            candidate = data["candidates"][0]
+        elif _prompt_blocked(data):
+            candidate = {"finishReason": "SAFETY"}
+        else:
             raise ValueError(f"Unexpected Gemini response structure: {json.dumps(data)}")
 
-        candidate = data["candidates"][0]
-
-        # Handle case where content or parts might be missing
-        # This can happen when model hits MAX_TOKENS during thinking phase
-        if "content" not in candidate:
+        # A finished candidate may have no content or parts: the model hit
+        # MAX_TOKENS while thinking, or the answer was filtered. The answer is
+        # empty then, and its usage is billed.
+        if "content" not in candidate and not candidate.get("finishReason"):
             raise ValueError(f"No content in candidate: {json.dumps(candidate)}")
 
-        content = candidate.get("content", {})
-        content_parts = content.get("parts", [])
-
-        # If no parts, the model likely hit token limit during thinking
-        # or content was filtered. Return empty response.
+        content_parts = (candidate.get("content") or {}).get("parts", [])
 
         text_content = ""
         tool_calls = []
@@ -517,13 +529,7 @@ class GeminiAdapter(BaseAdapter):
                 total_tokens=int(prompt_tokens + completion_tokens),
             )
 
-        finish_reason_map = {
-            "STOP": "stop",
-            "MAX_TOKENS": "length",
-            "SAFETY": "content_filter",
-            "OTHER": "stop",
-        }
-        finish_reason = finish_reason_map.get(candidate.get("finishReason", "STOP"), "stop")
+        finish_reason = _FINISH_REASONS.get(candidate.get("finishReason", "STOP"), "stop")
         # Gemini reports STOP for successful tool calls; OpenAI clients expect
         # "tool_calls". Never mask "length"/"content_filter" (truncated calls
         # must stay "length" -- same policy as openai_compat / the stream path).
@@ -611,9 +617,8 @@ class GeminiAdapter(BaseAdapter):
                         raise UpstreamStreamError(
                             _stream_error_message(error), _stream_error_status(error)
                         )
-                    if isinstance(data.get("promptFeedback"), dict) and data["promptFeedback"].get(
-                        "blockReason"
-                    ):
+                    if _prompt_blocked(data):
+                        finish_reason_raw = "SAFETY"
                         saw_end = True
 
                     # Every frame's usage metadata counts everything so far,
@@ -787,13 +792,7 @@ class GeminiAdapter(BaseAdapter):
         # Map finish_reason from Gemini to OpenAI format
         # Note: Gemini returns "STOP" for successful tool calls, but OpenAI protocol
         # requires finish_reason="tool_calls" when tool_calls are present in the response.
-        finish_reason_map = {
-            "STOP": "stop",
-            "MAX_TOKENS": "length",
-            "SAFETY": "content_filter",
-            "OTHER": "stop",
-        }
-        mapped_finish_reason = finish_reason_map.get(finish_reason_raw, "stop")
+        mapped_finish_reason = _FINISH_REASONS.get(finish_reason_raw, "stop")
 
         # Override finish_reason to "tool_calls" if we emitted tool_calls in this
         # response (Gemini reports STOP for successful tool calls). Do NOT

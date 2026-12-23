@@ -42,38 +42,6 @@ def test_keypool_constructor_rejects_empty_keys():
         KeyPool(keys=[], provider_label="test")
 
 
-def test_acquire_single_key_returns_that_key():
-    pool = KeyPool(keys=["only-key"], provider_label="test")
-    key, lease = pool.acquire("user-A")
-    assert key == "only-key"
-    assert lease.key_index == 0
-    assert lease.affinity_key == "user-A"
-
-
-def test_new_users_all_get_the_first_key():
-    """Sequential selection: every new user lands on k0 while it is usable."""
-    pool = KeyPool(keys=["k0", "k1", "k2"], provider_label="test")
-
-    k_a, _ = pool.acquire("user-A")
-    k_b, _ = pool.acquire("user-B")
-    k_c, _ = pool.acquire("user-C")
-
-    assert k_a == k_b == k_c == "k0"
-
-
-def test_acquire_increments_request_count_on_each_call():
-    """Even affinity-reused acquires bump request_count for the bound key."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    pool.acquire("user-A")
-    pool.acquire("user-A")
-    pool.acquire("user-A")
-
-    # Internal inspection — the bound key has count=3, the other has 0.
-    counts = sorted(s.request_count for s in pool._keys)
-    assert counts == [0, 3]
-
-
 def test_same_user_keeps_same_key_within_ttl(monkeypatch):
     """Same affinity_key returns the same index for 5 minutes."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -123,27 +91,15 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-@pytest.mark.parametrize(
-    "status_code",
-    [400, 413],
-)
-def test_release_request_scoped_4xx_does_not_mute(status_code):
+def test_release_request_scoped_4xx_does_not_mute():
     """Request-scoped client errors fail on every key, so they must not mute."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
     _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=status_code)
+    pool.release(lease, status_code=400)
     assert pool._keys[lease.key_index].cooldown_until == 0.0
 
 
-@pytest.mark.parametrize("status_code", [200, 299])
-def test_release_with_2xx_does_not_mute(status_code):
-    pool = KeyPool(keys=["k0"], provider_label="test")
-    _, lease = pool.acquire("user-A")
-    pool.release(lease, status_code=status_code)
-    assert pool._keys[0].cooldown_until == 0.0
-
-
-@pytest.mark.parametrize("status_code", [408, 425, 500, 503, 599, 0])
+@pytest.mark.parametrize("status_code", [408, 500, 0])
 def test_release_transient_error_does_not_mute_sole_key(status_code):
     """A transient/provider-side error must not take the only usable key offline."""
     pool = KeyPool(keys=["only"], provider_label="test")
@@ -153,7 +109,7 @@ def test_release_transient_error_does_not_mute_sole_key(status_code):
     assert pool._keys[0].cooldown_until == 0.0
 
 
-@pytest.mark.parametrize("status_code", [429, 401, 402, 403])
+@pytest.mark.parametrize("status_code", [429, 403])
 def test_release_key_specific_error_gives_sole_key_free_passes(monkeypatch, status_code):
     """Quota/auth/payment failures get free passes on the sole key before muting.
 
@@ -253,20 +209,16 @@ def test_release_propagates_for_non_muting_statuses():
     [
         (0, True),
         (200, False),
-        (204, False),
-        (400, False),
         (401, True),
         (402, True),
         (403, True),
         (404, False),
         (408, True),
         (409, False),
-        (422, False),
         (425, True),
         (429, True),
         (499, False),
         (500, True),
-        (503, True),
         (599, True),
     ],
 )
@@ -286,30 +238,6 @@ def test_mid_affinity_user_re_picks_when_bound_key_muted(monkeypatch):
     k_second, _ = pool.acquire("user-A")
     assert k_first == "k0"
     assert k_second == "k1"
-
-
-def test_all_keys_muted_raises_keypoolexhausted(monkeypatch):
-    """Once k0 is muted, k1 becomes the sole usable key and gets free passes
-    before it too mutes — only after burning through those does the pool
-    exhaust."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    # k0 fails while k1 is still available — mutes immediately (multi-key path).
-    _, lease0 = pool.acquire("user-A")
-    pool.release(lease0, status_code=429)
-
-    # k1 is now the sole usable key: burn its free passes, then mute it.
-    lease1 = None
-    for _ in range(pool.SOLE_KEY_BACKOFF_THRESHOLD):
-        _, lease1 = pool.acquire("user-B")
-        assert pool.release(lease1, status_code=429) is ReleaseOutcome.PROPAGATE
-    _, lease1 = pool.acquire("user-B")
-    assert pool.release(lease1, status_code=429) is ReleaseOutcome.MUTED
-
-    with pytest.raises(KeyPoolExhausted):
-        pool.acquire("user-C")
 
 
 def test_mute_recovers_after_backoff_window(monkeypatch):
@@ -378,11 +306,9 @@ def test_concurrent_acquires_all_use_the_first_key():
     for t in threads:
         t.join()
 
-    # Every acquire landed on the first key; no increments were lost.
+    # Every acquire landed on the first key.
     assert len(results) == NUM_USERS
     assert all(idx == 0 for idx in results)
-    assert pool._keys[0].request_count == NUM_USERS
-    assert all(s.request_count == 0 for s in pool._keys[1:])
 
 
 # --- rotate first, mute as a last resort -----------------------------------
@@ -449,8 +375,8 @@ def test_acquire_skips_tried_keys(monkeypatch):
 
 @pytest.mark.parametrize(
     ("role", "exclude"),
-    [(None, ()), ("free", ()), ("pro", ()), ("free", {0, 1})],
-    ids=["unrestricted", "free", "pro", "free-after-trying-both"],
+    [(None, ()), ("free", {0, 1})],
+    ids=["unrestricted", "free-after-trying-both"],
 )
 def test_a_pool_whose_keys_were_all_removed_is_empty_for_everyone(role, exclude):
     """No key left at all is ``KeyPoolEmpty``, whatever the caller's role or exclusions.

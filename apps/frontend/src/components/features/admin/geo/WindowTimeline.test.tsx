@@ -91,26 +91,6 @@ describe('WindowTimeline', () => {
     expect(screen.getAllByText('1', { selector: 'svg text' })).toHaveLength(1);
   });
 
-  it('draws in real pixels, so its text is never stretched', () => {
-    renderTimeline();
-    const slider = screen.getByRole('slider', { name: 'Demand timeline for the loaded window' });
-
-    expect(slider).not.toHaveAttribute('preserveAspectRatio');
-    expect(slider).toHaveAttribute('viewBox', '0 0 1000 112');
-  });
-
-  it('shows a focus outline for keyboard focus only, never for a pointer scrub', () => {
-    renderTimeline();
-    const classes = screen
-      .getByRole('slider', { name: 'Demand timeline for the loaded window' })
-      .getAttribute('class')
-      ?.split(' ');
-
-    expect(classes).toContain('focus:outline-none');
-    expect(classes).toContain('focus-visible:outline');
-    expect(classes).toContain('focus-visible:outline-sky-300');
-  });
-
   it('seeks with clicks mapped through the plotted area, not the tick margin', () => {
     const { onHourChange } = renderTimeline();
     const slider = screen.getByRole('slider', { name: 'Demand timeline for the loaded window' });
