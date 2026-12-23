@@ -52,6 +52,11 @@ import {
   TEXT_FIELD,
 } from './adminStyles';
 
+/** How many recipients a broadcast opens with: the endpoint's default page. */
+const RECIPIENTS_FIRST_PAGE = 100;
+/** How many more each "Load more" asks for: the most the endpoint returns. */
+const RECIPIENTS_MORE = 500;
+
 /** Every account role, lowest first. A new broadcast targets all of them. */
 const BROADCAST_ROLES: readonly Role[] = ['free', 'pro', 'internal', 'admin'];
 
@@ -361,6 +366,30 @@ export function BroadcastsTab() {
   const openIdRef = useRef<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  // The next recipients of the open broadcast, below the ones shown.
+  const [moreLoading, setMoreLoading] = useState(false);
+  const [moreError, setMoreError] = useState<string | null>(null);
+
+  const loadMoreRecipients = async (id: string, offset: number) => {
+    setMoreLoading(true);
+    setMoreError(null);
+    try {
+      const page = await getBroadcastDetail(id, RECIPIENTS_MORE, offset);
+      if (openIdRef.current !== id) return;
+      // Added only below the rows it was asked for after: the same broadcast
+      // may have been closed and opened again since.
+      setBroadcastDetail((shown) =>
+        shown?.broadcast.id === id && shown.recipients.length === offset
+          ? { ...page, recipients: [...shown.recipients, ...page.recipients] }
+          : shown,
+      );
+    } catch (err) {
+      if (openIdRef.current === id) setMoreError(getErrorMessage(err));
+    } finally {
+      if (openIdRef.current === id) setMoreLoading(false);
+    }
+  };
+
   const loadDetail = async (id: string) => {
     setBroadcastDetailLoading(true);
     setDetailError(null);
@@ -375,6 +404,8 @@ export function BroadcastsTab() {
   };
 
   const toggleDetail = async (id: string) => {
+    setMoreLoading(false);
+    setMoreError(null);
     if (openIdRef.current === id) {
       openIdRef.current = null;
       setOpenId(null);
@@ -1019,6 +1050,44 @@ export function BroadcastsTab() {
                                         </tbody>
                                       </table>
                                     </div>
+                                    {broadcastDetail.total_recipients > RECIPIENTS_FIRST_PAGE ? (
+                                      <div className="mt-2 flex flex-wrap items-center gap-3">
+                                        <span
+                                          role="status"
+                                          className="text-[12px] tabular-nums text-gray-500"
+                                        >
+                                          Showing{' '}
+                                          {broadcastDetail.recipients.length.toLocaleString(
+                                            'en-US',
+                                          )}{' '}
+                                          of{' '}
+                                          {broadcastDetail.total_recipients.toLocaleString('en-US')}
+                                        </span>
+                                        {broadcastDetail.recipients.length <
+                                        broadcastDetail.total_recipients ? (
+                                          <button
+                                            type="button"
+                                            className={BUTTON_SECONDARY}
+                                            disabled={moreLoading}
+                                            onClick={() =>
+                                              void loadMoreRecipients(
+                                                bc.id,
+                                                broadcastDetail.recipients.length,
+                                              )
+                                            }
+                                          >
+                                            {moreLoading ? 'Loading…' : 'Load more'}
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    ) : null}
+                                    {moreError ? (
+                                      <div className="mt-2">
+                                        <AdminNotice role="alert">
+                                          More recipients could not be loaded: {moreError}
+                                        </AdminNotice>
+                                      </div>
+                                    ) : null}
                                   </>
                                 ) : null}
                               </div>
