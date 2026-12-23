@@ -2443,6 +2443,10 @@
     "source": "Chat completions",
     "text": "Chat Completions"
   },
+  "batches.target.completions": {
+    "source": "Text completions",
+    "text": "文本补全"
+  },
   "batches.target.embeddings": {
     "source": "Embeddings",
     "text": "Embeddings"

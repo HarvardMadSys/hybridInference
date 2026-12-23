@@ -88,6 +88,7 @@ from serving.config.batch_routes import (
 )
 from serving.observability import detached_tasks
 from serving.observability.alerts import AlertSeverity, alert_on_transition
+from serving.protocols.text_completions import text_completion_refusal
 from serving.servers.auth import (
     StoredKeyOrganizationSuspended,
     StoredKeyQuotaExceeded,
@@ -108,6 +109,7 @@ from serving.storage.batch_store import (
     PAUSE_ORGANIZATION_SUSPENDED,
     RESULT_BUDGET_SPENT_MESSAGE,
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
 )
 from serving.storage.pools import DatabaseBusyError
@@ -829,12 +831,20 @@ class BatchScheduler:
         None while the model is paused for want of a lab machine
         (``batch_route_paused``): each item claimed would only be handed back,
         a claim and an attempt row apiece. Asked again every round, so claims
-        resume on the round after a machine is switched back on.
+        resume on the round after a machine is switched back on. Every item of
+        such a model waits, a text completion's too: no route of the model may
+        serve batch work now, a route that serves one included. A text
+        completion alone may be paused, its routes a subset of the model's:
+        while only those wait for a machine, text completion batches are left
+        out of the claim and the model's other work is claimed.
         """
         if self._cooling_down(model_id, now):
             return
         if batch_route_paused(self._services, model_id):
             return
+        exclude_targets = (
+            [TARGET_COMPLETIONS] if batch_route_paused(self._services, model_id, text=True) else []
+        )
         cap = cfg.default_model_concurrency
         if self._limits is not None:
             cap = await self._limits.limit_for(model_id, cfg.default_model_concurrency)
@@ -860,6 +870,7 @@ class BatchScheduler:
             # Never what runs here already, even should its lease have run out
             # (the heartbeat failing for a while): it is still running.
             exclude_ids=[e.item_id for e in self._in_flight.values() if not e.settled],
+            exclude_targets=exclude_targets,
         )
         if not items:
             return
@@ -1380,7 +1391,11 @@ class BatchScheduler:
             return
 
         target = item.get("target") or TARGET_CHAT
-        if target != TARGET_EMBEDDINGS and batch_route_paused(self._services, entry.model_id):
+        # A text completion is judged on the routes that serve one alone.
+        text = target == TARGET_COMPLETIONS
+        if target != TARGET_EMBEDDINGS and batch_route_paused(
+            self._services, entry.model_id, text=text
+        ):
             # Its only batch routes are lab routes an administrator switched
             # off: not a failure of the item or the model. It goes back, its
             # attempt unspent, to wait for a machine to be switched back on;
@@ -1388,17 +1403,24 @@ class BatchScheduler:
             await self._release(entry, delay=BATCH_PAUSED_RETRY_SECONDS)
             return
         if not batch_route_available(
-            self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS
+            self._services, entry.model_id, embeddings=target == TARGET_EMBEDDINGS, text=text
         ):
             # No route of the model may serve batch work any more (an admin
             # changed it since the batch was created). Failed, with the reason a
             # new batch is refused for, rather than queued for a route that
-            # never comes.
+            # never comes: for a text completion on a model that batch work may
+            # still use, that none of those routes serves one.
+            message = batch_route_refusal(entry.model_id)
+            if text and (
+                batch_route_available(self._services, entry.model_id)
+                or batch_route_paused(self._services, entry.model_id)
+            ):
+                message = text_completion_refusal(entry.model_id)
             await self._complete(
                 entry,
                 error={
                     "code": BATCH_ROUTE_UNAVAILABLE,
-                    "message": batch_route_refusal(entry.model_id),
+                    "message": message,
                     "status": 400,
                 },
                 status_code=400,

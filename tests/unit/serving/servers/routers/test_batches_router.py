@@ -70,6 +70,9 @@ OPENAI_BATCH_FIELDS = {
 
 
 class _Adapter(BaseAdapter):
+    # An engine route, so a text completion batch has a route that serves it.
+    serves_text_completions = True
+
     async def chat_completion(self, messages, **params):  # pragma: no cover - never dispatched
         raise AssertionError("the router must not run requests")
 
@@ -1008,12 +1011,19 @@ async def test_a_duplicate_custom_id_is_400(client, store):
 
 
 async def test_an_unknown_url_lists_every_target(client, store):
-    body = {"requests": [_request("a", url="/v1/completions")]}
+    # The chat-shaped alias is no batch target: /v1/completions is.
+    body = {"requests": [_request("a", url="/completion")]}
 
     response = await client.post("/v1/batches", json=body, headers=_auth())
 
     assert response.status_code == 400
-    for url in ("/v1/chat/completions", "/v1/embeddings", "/v1/messages", "/v1/responses"):
+    for url in (
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/messages",
+        "/v1/responses",
+    ):
         assert url in _message(response)
 
 
@@ -1295,6 +1305,7 @@ async def test_a_worker_that_cannot_be_woken_does_not_fail_the_create(client, sc
 
 _TARGET_BODIES = {
     "/v1/chat/completions": _chat(),
+    "/v1/completions": {"model": MODEL, "prompt": "Once upon", "max_tokens": 8},
     "/v1/embeddings": {"model": MODEL, "input": "hello"},
     "/v1/responses": {"model": MODEL, "input": "hello"},
 }

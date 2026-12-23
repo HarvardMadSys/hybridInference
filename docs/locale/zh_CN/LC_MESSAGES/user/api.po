@@ -189,8 +189,12 @@ msgid ""
 msgstr "`top_k`、`min_p` 和 `logprob_token_ids` 在模型列表包含它们时可用，与 chat 相同。"
 
 #: ../user/api.md:113
-msgid "Batches do not accept `/v1/completions` yet."
-msgstr "批处理暂不支持 `/v1/completions`。"
+msgid ""
+"Batches accept `/v1/completions` too, with the same body; see [Text "
+"completions in a batch](batches.md#text-completions-in-a-batch)."
+msgstr ""
+"批处理同样支持 `/v1/completions`，请求体相同；参见[批次中的文本补全]"
+"(batches.md#text-completions-in-a-batch)。"
 
 #: ../user/api.md:86
 msgid "Stream the answer"

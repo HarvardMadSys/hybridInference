@@ -1599,7 +1599,8 @@ async def execute_chat(
         else None
     )
     if batch_scope is not None and not batch_scope:
-        if batch_scope_paused(router_exec, model, lab_routes=lab_routes):
+        # A text completion waits only for a route that serves one.
+        if batch_scope_paused(router_exec, model, lab_routes=lab_routes, text=text is not None):
             raise HTTPException(
                 status_code=503, detail=batch_route_paused_message(model)
             ) from BatchRoutesPaused(model)
@@ -1627,8 +1628,17 @@ async def execute_chat(
         # A text completion goes to the routes that serve one and nowhere
         # else: the range narrows every selection, retry and fallback to them,
         # as a batch item's does to the batch routes. A model with none is
-        # refused before anything runs.
+        # refused before anything runs, unless it is a batch item whose only
+        # such routes are lab routes switched off: that waits, as above.
         serving_routes = [adapter for adapter in serving_routes if serves_text_completions(adapter)]
+        if (
+            not serving_routes
+            and ctx.batch is not None
+            and batch_scope_paused(router_exec, model, lab_routes=lab_routes, text=True)
+        ):
+            raise HTTPException(
+                status_code=503, detail=batch_route_paused_message(model)
+            ) from BatchRoutesPaused(model)
         if not serving_routes:
             text_refusal = text_completion_refusal(response_model or model)
             if log_store and not suppress_synthetic_logging:

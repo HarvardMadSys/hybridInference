@@ -113,6 +113,7 @@ Batch requests stay on batch-allowed routes through selection, retries, fallback
 - Items wait while a batch-allowed route is disabled, has an open circuit or has weight 0.
 - Embedding backends follow their locality, with no per-route choice.
 - A batch for a model with no batch-allowed route is refused (`batch_route_unavailable`, `400`), and queued items fail the same way. After an upgrade this can hit cloud-only models: allow one route if their queued batches should finish. The exception is a model whose only batch routes are switched-off lab routes (below).
+- A text-completions batch needs a batch-allowed route of its model with `kind` `vllm` or `sglang` and no `admission` (a Nimbus admission process admits chat streams only): without one it's refused, and its queued items fail, the same way.
 
 ## Lab machines
 
@@ -155,6 +156,7 @@ The proxy reclaims a GPU by stopping its engine, answering that engine's request
 From #1660 on, workers filter claims, expiry, finalizing, validation, sealing and cleanup by a batch's surface, target and schema version, so from any release with #1660 a rolling restart is safe. While both versions run:
 
 - an old process refuses a Messages-target create with `400`; retry it, or wait until every process runs the new version;
+- an old process never runs a text-completions batch, and refuses to create one with `400`; retry the create, or wait until every process runs the new version;
 - an old process ignores an `anthropic-version` header or `anthropic_version` field on a non-Messages batch, which the new version refuses;
 - an old process still serves `/v1/messages/batches`, where the new version returns `410`; the new version drains the batches created there.
 
@@ -184,6 +186,13 @@ An older version can't run every batch this one stores, so drain those first and
   ```sql
   SELECT id, phase, status FROM batch_jobs
   WHERE target = 'messages' AND api_surface <> 'anthropic' AND phase <> 'sealed';
+  ```
+
+- To a version from before text-completions batches: those batches. That version neither runs nor expires them, though it can cancel and delete them.
+
+  ```sql
+  SELECT id, phase, status FROM batch_jobs
+  WHERE target = 'completions' AND phase <> 'sealed';
   ```
 
 - To a version before #1660: every batch that isn't an inline chat batch, which it would run as chat completions.

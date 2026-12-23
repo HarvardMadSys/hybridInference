@@ -571,7 +571,13 @@ async def test_a_target_runs_without_a_request_or_a_handler(monkeypatch, target)
     """No synthetic HTTP request and no route handler on the batch execution path."""
     from starlette import requests
 
-    from serving.servers.routers import anthropic_messages, completions, embeddings, responses
+    from serving.servers.routers import (
+        anthropic_messages,
+        compat,
+        completions,
+        embeddings,
+        responses,
+    )
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("a batch item built a Request or called a route handler")
@@ -579,6 +585,7 @@ async def test_a_target_runs_without_a_request_or_a_handler(monkeypatch, target)
     monkeypatch.setattr(requests.Request, "__init__", refuse)
     for module, handler in (
         (completions, "chat_completions"),
+        (compat, "text_completions"),
         (embeddings, "create_embeddings"),
         (anthropic_messages, "anthropic_messages"),
         (responses, "create_response"),

@@ -8,6 +8,7 @@ circuit breaking), cost accounting and request logging apply to it unchanged:
 target             execution
 =================  ==========================================================
 ``chat``           ``completions.execute_chat`` (``ChatOptions.batch()``)
+``completions``    ``completions.execute_chat`` (``ChatOptions.text()``)
 ``embeddings``     ``embeddings.execute_embeddings``
 ``messages``       ``anthropic_messages.execute_messages``
 ``responses``      ``responses.execute_responses`` (no response store)
@@ -79,6 +80,7 @@ from serving.servers.auth import publish_caller_role
 from serving.servers.deps import get_completions_logger, get_cost_tracker, get_pricing_lookup
 from serving.storage.batch_store import (
     TARGET_CHAT,
+    TARGET_COMPLETIONS,
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
@@ -223,7 +225,8 @@ async def dispatch_item(
             :func:`serving.servers.auth.authenticate_stored_key` returned it.
         body: The item's request body for *target*.
         batch_id: The item's batch, recorded in ``api_logs.batch_job_id``.
-        target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+        target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+            ``responses``.
         item_id: The item, recorded in the log row's metadata.
         attempt: The attempt number, recorded likewise.
         protocol_profile: The ``anthropic-version`` of a Messages item.
@@ -446,6 +449,33 @@ async def _run_chat(
     return outcome
 
 
+async def _run_completions(
+    services: Any, ctx: ExecutionContext, body: dict, *, app: Any, protocol_profile: str | None
+) -> Any:
+    """Serve a text completion as ``/v1/completions`` serves one, with no runtime settings.
+
+    Its prompt reaches the engine untemplated, on the batch routes that serve a
+    text completion; the answer is a ``text_completion``.
+    """
+    from fastapi import HTTPException
+
+    from serving.protocols.text_completions import TextCompletionRequestError, chat_request
+    from serving.servers.routers.completions import ChatOptions, ChatStream, execute_chat
+
+    try:
+        chat_body, text = chat_request(body)
+    except TextCompletionRequestError as exc:
+        # Admitted when the batch was created; refused as the route refuses it.
+        raise HTTPException(400, exc.message) from None
+    outcome = await execute_chat(
+        chat_body, ctx, await _chat_services(services, app), ChatOptions.text(None, text)
+    )
+    if isinstance(outcome, ChatStream):
+        # Never expected (stream is forced off); closed here, answered as a 502.
+        await outcome.aclose()
+    return outcome
+
+
 async def _chat_services(services: Any, app: Any) -> Any:
     """The services the chat route would serve with, from the application's own."""
     from serving.servers.routers.completions import ChatServices
@@ -551,6 +581,7 @@ async def _run_responses(
 #: Each target's executor: its protocol's execution function, with no request.
 _EXECUTORS = {
     TARGET_CHAT: _run_chat,
+    TARGET_COMPLETIONS: _run_completions,
     TARGET_EMBEDDINGS: _run_embeddings,
     TARGET_MESSAGES: _run_messages,
     TARGET_RESPONSES: _run_responses,
@@ -809,7 +840,7 @@ def _completed(target: str, result: Any) -> DispatchResult:
         result = _responses_completed(result)
         if isinstance(result, DispatchResult):
             return result
-    if target == TARGET_CHAT:
+    if target in (TARGET_CHAT, TARGET_COMPLETIONS):
         result = _chat_completed(result)
         if isinstance(result, DispatchResult):
             return result
@@ -825,6 +856,8 @@ def _completed(target: str, result: Any) -> DispatchResult:
         return _failure(502, "The upstream response had an unexpected shape.")
     if target == TARGET_MESSAGES and result.get("type") == "error":
         return _error_from_body(target, 502, result)
+    # A text completion is stored as the route answers it: the route has no
+    # response model to apply (``serving.protocols.text_completions``).
     response = _client_body(result) if target == TARGET_CHAT else json_safe(result)
     # Messages already passed its HTTP JSON/UTF-8 encoding above. The other
     # targets need the same Unicode guarantee before PostgreSQL or a JSONL
