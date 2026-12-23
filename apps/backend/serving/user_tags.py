@@ -37,7 +37,7 @@ import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.utils.logging import get_logger
@@ -54,12 +54,6 @@ TAG_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
 #: The built-in automatic tag (seeded by migration ``0023_user_tags``).
 UNATTENDED_TAG = "unattended"
-
-#: How an account came to carry a tag; ``dismissed`` carries none of its limits.
-MemberSource = Literal["manual", "auto", "dismissed"]
-MEMBER_SOURCES: tuple[MemberSource, ...] = ("manual", "auto", "dismissed")
-#: The sources under which a tag applies.
-APPLIED_SOURCES: tuple[MemberSource, ...] = ("manual", "auto")
 
 #: The bounds of an automatic rule's window, in hours: a week at most.
 MAX_WINDOW_HOURS = 168
@@ -99,11 +93,6 @@ class TagLimits:
     quota_monthly_cost: Decimal | None = None
     max_concurrent_requests: int | None = None
     allowed_models: tuple[str, ...] | None = None
-
-
-def is_valid_tag_name(name: object) -> bool:
-    """Whether *name* is a tag name the table accepts."""
-    return isinstance(name, str) and bool(TAG_NAME_PATTERN.fullmatch(name))
 
 
 def ledger_amount(value: Any, currency: str | None) -> Decimal | None:

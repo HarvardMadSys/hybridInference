@@ -47,10 +47,6 @@ class InFlight:
         """How many shadows are running."""
         return self._total
 
-    def for_experiment(self, experiment_id: str) -> int:
-        """How many shadows of *experiment_id* are running."""
-        return self._by_experiment[experiment_id]
-
     def try_acquire(
         self,
         experiment_id: str,

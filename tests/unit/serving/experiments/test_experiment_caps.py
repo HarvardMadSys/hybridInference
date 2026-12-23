@@ -36,7 +36,7 @@ def test_each_cap_declines_by_name_and_never_counts_a_decline():
     assert _acquire(in_flight, experiment=1) is None
     assert _acquire(in_flight, experiment=1) == "experiment_cap"
     assert _acquire(in_flight, "t2", experiment=1) is None
-    assert in_flight.for_experiment("t1") == 1
+    assert in_flight._by_experiment["t1"] == 1
 
     in_flight = InFlight()
     assert _acquire(in_flight, per_target=1) is None
@@ -52,7 +52,7 @@ def test_release_frees_the_slot_and_never_goes_negative():
     assert _acquire(in_flight, experiment=1, per_target=1) is None
     in_flight.release("t1", "e1")
     assert in_flight.total == 0
-    assert in_flight.for_experiment("t1") == 0
+    assert in_flight._by_experiment["t1"] == 0
     assert _acquire(in_flight, experiment=1, per_target=1) is None
     in_flight.release("t1", "e1")
     in_flight.release("t1", "e1")
