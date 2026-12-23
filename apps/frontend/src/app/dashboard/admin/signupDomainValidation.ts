@@ -17,7 +17,8 @@ function asciiDomain(domain: string): string {
 }
 
 type ValidatedInput =
-  { ok: true; domain: string; isWildcard: boolean } | { ok: false; error: string };
+  | { ok: true; domain: string; isWildcard: boolean }
+  | { ok: false; error: string };
 
 export function validateSignupDomainInput(raw: string): ValidatedInput {
   const cleaned = (raw || '').trim().toLowerCase();
