@@ -668,7 +668,7 @@ async def test_a_streaming_refusal_ends_in_a_rate_limit_error_event(
         yield b""  # an async generator, like the real one
 
     monkeypatch.setattr(AnthropicAdapter, "stream_messages", refused)
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda store, **kw: captured.update(kw))
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
 
     body = {
         "model": NATIVE_MODEL,

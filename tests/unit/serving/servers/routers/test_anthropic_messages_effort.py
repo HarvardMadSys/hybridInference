@@ -202,7 +202,7 @@ def logged(monkeypatch) -> list[dict]:
     monkeypatch.setattr(
         anthropic_messages,
         "_schedule_log_store_task",
-        lambda _log_store, **row: rows.append(row),
+        lambda **row: rows.append(row),
     )
     return rows
 

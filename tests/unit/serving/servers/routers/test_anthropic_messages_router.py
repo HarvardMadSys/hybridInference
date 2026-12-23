@@ -504,7 +504,7 @@ async def test_non_streaming_upstream_error_logs_the_status_returned(
 
     from serving.servers.routers import anthropic_messages as amod
 
-    def fake_schedule(log_store, **kwargs):
+    def fake_schedule(**kwargs):
         captured.update(kwargs)
 
     monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
@@ -682,7 +682,7 @@ async def test_a_translated_stream_cut_after_message_start_bills_the_tool_defini
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", fake_ensure_session)
     captured: dict = {}
 
-    def fake_schedule(log_store, **kwargs):
+    def fake_schedule(**kwargs):
         captured.update(kwargs)
 
     monkeypatch.setattr(anthropic_messages, "_schedule_log_store_task", fake_schedule)
@@ -758,7 +758,7 @@ async def test_referer_header_captured_in_logged_metadata(anthropic_test_client,
 
     from serving.servers.routers import anthropic_messages as amod
 
-    def fake_schedule(log_store, **kwargs):
+    def fake_schedule(**kwargs):
         captured.update(kwargs)
 
     monkeypatch.setattr(amod, "_schedule_log_store_task", fake_schedule)
@@ -859,9 +859,7 @@ async def test_slow_first_frame_is_not_cut_by_the_mid_stream_ceiling(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
 
     body = {
         "model": NATIVE_MODEL,
@@ -933,9 +931,7 @@ async def test_translated_stream_after_complete_tool_keeps_idle_watchdog_fed(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
 
     body = {
         "model": OPENAI_MODEL,
@@ -1003,9 +999,7 @@ async def test_translated_stream_null_tool_index_is_an_error_not_a_200(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
 
     captured: dict = {}
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
-    )
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
 
     body = {
         "model": OPENAI_MODEL,
@@ -1174,7 +1168,7 @@ async def test_a_route_with_no_key_left_returns_503_not_429(
     sent = _refuse_every_send(monkeypatch)
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
+        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     body = {
@@ -1203,7 +1197,7 @@ async def test_a_stream_on_a_route_with_no_key_left_ends_in_overloaded_error(
     sent = _refuse_every_send(monkeypatch)
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda log_store, **kw: captured.update(kw)
+        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     body = {
@@ -1694,7 +1688,7 @@ async def test_a_stream_left_while_waiting_for_an_outbound_slot_bills_nothing(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _prefill_forever_session())
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda store, **kw: captured.update(kw)
+        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
     # Another request holds the route's one slot.
     busy = await acquire_upstream_slot("zai", "zai-test", base_url="https://example-zai.test")
@@ -1719,7 +1713,7 @@ async def test_a_stream_left_during_prefill_bills_the_prompt(
     monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _prefill_forever_session())
     captured: dict = {}
     monkeypatch.setattr(
-        anthropic_messages, "_schedule_log_store_task", lambda store, **kw: captured.update(kw)
+        anthropic_messages, "_schedule_log_store_task", lambda **kw: captured.update(kw)
     )
 
     await _stream_then_leave(anthropic_test_app, _LONG_PROMPT, zai_with_one_slot.sent)
@@ -1753,7 +1747,6 @@ def test_a_logged_row_is_charged_by_its_status_unless_told_otherwise(
         lambda op_store, user_id, usage, pricing, **kw: increments.append(usage),
     )
     anthropic_messages._schedule_log_store_task(
-        None,
         request_id="r",
         model_id="m",
         provider="p",

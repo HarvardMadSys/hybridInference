@@ -56,7 +56,7 @@ def no_log_store(monkeypatch):
     """Swap DB logging for an in-memory capture so tests stay unit-fast."""
     from serving.servers.routers import anthropic_messages as amod
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda log_store, **kwargs: None)
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: None)
 
 
 @pytest.fixture
