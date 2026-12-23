@@ -468,7 +468,7 @@ def main() -> None:
         instrument_pools=args.request_probe != "light",
     )
     if args.request_probe:
-        from bench_request_probe import install
+        from benchmark.throughput.probe import install
 
         install(app, args.request_probe != "light", args.request_probe == "no-log")
     uvicorn.Server(

@@ -978,8 +978,9 @@ func runLoad(args []string) error {
 	rampDur := time.Duration(*rampSec * float64(time.Second))
 	measureDur := time.Duration(*durationSec * float64(time.Second))
 	drainDur := time.Duration(effectiveDrain * float64(time.Second))
+	var telResetErr, telSnapErr error
 	if telBase != "" && rampDur == 0 {
-		_ = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
+		telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
 	}
 
 	tStart := time.Now()
@@ -1008,10 +1009,10 @@ func runLoad(args []string) error {
 			defer bgWG.Done()
 			if rampDur > 0 {
 				time.Sleep(time.Until(tMeasureStart))
-				_ = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
+				telResetErr = doJSON(ctrl, http.MethodPost, telBase+"/__bench__/reset", nil)
 			}
 			time.Sleep(time.Until(tMeasureEnd))
-			_ = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &windowTel)
+			telSnapErr = doJSON(ctrl, http.MethodGet, telBase+"/__bench__/telemetry", &windowTel)
 		}()
 	}
 
@@ -1123,6 +1124,17 @@ func runLoad(args []string) error {
 			invalid = append(invalid, chk.msg)
 		}
 	}
+	if telResetErr != nil {
+		invalid = append(invalid, "telemetry_reset_failed:"+compactString(telResetErr.Error(), 120))
+	}
+	if telSnapErr != nil {
+		invalid = append(invalid, "telemetry_snapshot_failed:"+compactString(telSnapErr.Error(), 120))
+	} else if telBase != "" {
+		trimmedTel := bytes.TrimSpace(windowTel)
+		if len(trimmedTel) == 0 || trimmedTel[0] != '{' {
+			invalid = append(invalid, "telemetry_snapshot_invalid")
+		}
+	}
 
 	ratio := func(num, den int64) float64 {
 		if den <= 0 {
@@ -1164,7 +1176,7 @@ func runLoad(args []string) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: gateway_stream_bench_engine <mock|load|requests> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: gateway_bench_engine <mock|load|requests> [flags]")
 		os.Exit(2)
 	}
 	var err error

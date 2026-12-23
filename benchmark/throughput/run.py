@@ -1,6 +1,6 @@
 """Fixed-arrival request benchmark. Run on Linux with a private disposable PG15.
 
-Example: python ops/dev/gateway_request_bench.py --output reports --block /sys/block/vda/stat --cpus 2,4,6,8,10,12,14
+Example: uv run python -m benchmark.throughput.run --output reports --block /sys/block/vda/stat --cpus 2,4,6,8,10,12,14
 CPU order: gateway, mock pair, generator pair, PostgreSQL pair. Use distinct physical cores.
 """
 
@@ -11,7 +11,6 @@ import math
 import os
 import secrets
 import subprocess
-import sys
 import tempfile
 import time
 from collections import Counter
@@ -20,9 +19,7 @@ from pathlib import Path
 
 import asyncpg
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from ops.dev import gateway_stream_bench as base
+from benchmark.common import harness as base
 
 
 def distribution(values):
@@ -38,6 +35,7 @@ def distribution(values):
 
 
 def load_stats(rows, mock, seconds, deadline):
+    """Summarize dispatch, completion and latency for one scheduled cohort."""
     sent = [r for r in rows if r["Sent"]]
     ok = [r for r in sent if r["Result"] == "ok"]
     window = seconds * 1000000
@@ -68,6 +66,7 @@ def load_stats(rows, mock, seconds, deadline):
 
 
 def docker(*args):
+    """Run the Docker CLI and return its output."""
     return subprocess.check_output(["docker", *args], text=True).strip()
 
 
@@ -126,6 +125,7 @@ def private_db(args):
 
 
 async def connect(name):
+    """Connect to the private benchmark database."""
     return await asyncpg.connect(
         user=base.BENCH_DB_USER,
         password=base.BENCH_DB_PASSWORD,
@@ -192,6 +192,7 @@ async def inspect_auth(name, db):
 
 
 async def snapshot(mon, name, disk):
+    """Read PostgreSQL and host disk counters at a trial boundary."""
     stats = dict(
         await mon.fetchrow(
             """SELECT xact_commit,xact_rollback,tup_inserted,tup_updated,tup_deleted,
@@ -211,6 +212,7 @@ async def snapshot(mon, name, disk):
 
 
 def db_stats(before, after, seconds):
+    """Calculate database and disk deltas for a trial."""
     a, b, x = before
     c, d, y = after
     delta = {k: c[k] - v for k, v in a.items()}
@@ -264,6 +266,7 @@ def db_stats(before, after, seconds):
 
 
 async def counters(db):
+    """Read per-owner request and cost totals for reconciliation."""
     return {
         (r[0], r[1]): (int(r[2]), int(r[3]))
         for r in await db.fetch("""
@@ -348,10 +351,12 @@ def reconcile(rows, logs, samples, owners, before, after, args):
 
 
 async def get(url, method="GET"):
+    """Call a local benchmark endpoint without blocking the event loop."""
     return await asyncio.to_thread(base._http_json, url, method=method, timeout=30)
 
 
 async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon=None, owners=None):
+    """Run one fixed-rate trial and save its report."""
     report = {"target": rate, "seconds": seconds, "prefix": prefix}
     if gw:
         prior = await counters(db)
@@ -521,6 +526,7 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
 
 
 async def run(args, tmp):
+    """Measure the direct baseline and gateway trials with isolated resources."""
     engine = base.compile_go_engine(tmp)
     mock_proc, mock = base._start_mock(engine, tmp, args)
     try:
@@ -591,7 +597,7 @@ async def run(args, tmp):
                     )
                     await db.execute("ANALYZE api_logs")
                 if args.cases:
-                    from ops.dev.bench_request_cases import exercise
+                    from benchmark.throughput.cases import exercise
 
                     proc, url, _ = base._start_gateway(tmp, name, api, jwt, args)
                     try:
@@ -654,6 +660,7 @@ async def run(args, tmp):
 
 
 def main():
+    """Validate the workload and CPU placement before starting any services."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--rates",

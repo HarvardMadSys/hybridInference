@@ -5,7 +5,7 @@ Runs a reproducible single-worker streaming concurrency ladder against a local
 paced Go mock upstream and a worktree-isolated PostgreSQL database (auth,
 accounting, and request logging all enabled):
 
-    uv run python ops/dev/gateway_stream_bench.py \
+    uv run python -m benchmark.streaming.run \
         --mode regression --loop uvloop --http httptools \
         --concurrencies 64,96,128,192,256 --ttft-ms 200 --frame-interval-ms 25 \
         --frames 400 --ramp-sec 15 --duration-sec 60 --repeats 3
@@ -15,348 +15,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import platform
-import re
-import resource
 import secrets
-import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-for candidate in (str(REPO_ROOT / "apps" / "backend"), str(REPO_ROOT)):
-    if candidate not in sys.path:
-        sys.path.insert(0, candidate)
-
-BENCH_DB_HOST, BENCH_DB_PORT = "127.0.0.1", 54329
-BENCH_DB_USER, BENCH_DB_PASSWORD = "postgres", "postgres"
-BENCH_MODEL_ID, BENCH_UPSTREAM_MODEL = "bench-chat", "bench-upstream"
-BENCH_UPSTREAM_KEY = "bench-upstream-local-key"
-
-GO_ENGINE_SRC = REPO_ROOT / "ops" / "dev" / "gateway_stream_bench_engine.go"
-GATEWAY_RUNNER_SRC = REPO_ROOT / "ops" / "dev" / "bench_gateway_runner.py"
-TEST_DB_LOCAL_SH = REPO_ROOT / "ops" / "dev" / "test-db-local.sh"
-
-
-def default_bench_db_name(repo_root: Path = REPO_ROOT) -> str:
-    """Derive a worktree-unique PostgreSQL database name containing ``_test_``."""
-    return f"hi_bench_{hashlib.sha1(str(repo_root.resolve()).encode()).hexdigest()[:10]}_test_db"
-
-
-def _validate_db_name(db_name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_]+", db_name) or "_test_" not in db_name:
-        raise ValueError(
-            f"benchmark DB name {db_name!r} must use [A-Za-z0-9_] and contain '_test_'"
-        )
-    return db_name
-
-
-def raise_nofile_limit(target: int = 65536) -> tuple[int, int]:
-    """Raise RLIMIT_NOFILE soft limit so 1K+ dual-sided sockets fit."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    new_soft = max(soft, target) if hard == resource.RLIM_INFINITY else min(hard, max(soft, target))
-    if new_soft > soft:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    return soft, hard
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _http_json(url: str, *, method: str = "GET", timeout: float = 15.0) -> dict[str, Any]:
-    with urllib.request.urlopen(
-        urllib.request.Request(url, method=method), timeout=timeout
-    ) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def _wait_http_ok(
-    url: str, *, timeout_sec: float = 45.0, proc: subprocess.Popen[Any] | None = None
-) -> None:
-    deadline, last_err = time.monotonic() + timeout_sec, None
-    while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            raise RuntimeError(f"subprocess exited early ({proc.returncode}) waiting for {url}")
-        try:
-            with urllib.request.urlopen(url, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return
-        except (OSError, urllib.error.URLError) as exc:
-            last_err = exc
-        time.sleep(0.15)
-    raise TimeoutError(f"timed out waiting for {url}: {last_err}")
-
-
-def _sample_rss_mb(pid: int) -> float | None:
-    try:
-        out = subprocess.check_output(
-            ["ps", "-o", "rss=", "-p", str(pid)], stderr=subprocess.DEVNULL, text=True
-        ).strip()
-        return round(int(out) / 1024.0, 2) if out else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-class _RssPoller:
-    """Poll timestamped RSS (MiB) of a child PID aligned to the steady-state window."""
-
-    def __init__(self, pid: int, interval_sec: float = 0.5) -> None:
-        self._pid, self._interval, self._stop = pid, interval_sec, threading.Event()
-        self._start_mono, self._samples = 0.0, []
-        self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            if (val := _sample_rss_mb(self._pid)) is not None:
-                self._samples.append((time.monotonic() - self._start_mono, val))
-            self._stop.wait(self._interval)
-
-    def start(self) -> None:
-        self._start_mono = time.monotonic()
-        self._thread.start()
-
-    def stop(
-        self, *, win_start: float | None = None, win_end: float | None = None
-    ) -> dict[str, float]:
-        self._stop.set()
-        self._thread.join(timeout=2.0)
-        if (val := _sample_rss_mb(self._pid)) is not None:
-            self._samples.append((time.monotonic() - self._start_mono, val))
-        if not self._samples:
-            return {"avg_mb": 0.0, "peak_mb": 0.0, "end_mb": 0.0, "all_peak_mb": 0.0}
-        all_v = [v for _, v in self._samples]
-        win_v = (
-            [v for ts, v in self._samples if win_start <= ts <= win_end]
-            if (win_start is not None and win_end is not None)
-            else all_v
-        )
-        win_v = win_v or all_v
-        return {
-            "avg_mb": round(sum(win_v) / len(win_v), 2),
-            "peak_mb": round(max(win_v), 2),
-            "end_mb": round(all_v[-1], 2),
-            "all_peak_mb": round(max(all_v), 2),
-        }
-
-
-def compile_go_engine(dst_dir: Path) -> Path:
-    """Compile the self-contained Go mock+load engine into *dst_dir*."""
-    binary = dst_dir / "gateway_stream_bench_engine"
-    subprocess.run(
-        ["go", "build", "-o", str(binary), str(GO_ENGINE_SRC)], check=True, cwd=str(REPO_ROOT)
-    )
-    return binary
-
-
-def prepare_benchmark_database(db_name: str) -> None:
-    """Ensure local test Postgres is up and migrate the isolated benchmark DB."""
-    _validate_db_name(db_name)
-    subprocess.run(["bash", str(TEST_DB_LOCAL_SH), "up"], check=True, cwd=str(REPO_ROOT))
-    _migrate_db(db_name)
-
-
-def _migrate_db(db_name: str) -> None:
-    from tests.fixtures.postgres import FENCE_SECRET
-
-    _validate_db_name(db_name)
-    env = {
-        **os.environ,
-        "TEST_DB_HOST": BENCH_DB_HOST,
-        "TEST_DB_PORT": str(BENCH_DB_PORT),
-        "TEST_DB_USER": BENCH_DB_USER,
-        "TEST_DB_PASSWORD": BENCH_DB_PASSWORD,
-        "TEST_DB_NAME": db_name,
-        "TEST_DB_REQUIRED": "1",
-        "ERASURE_FENCE_SECRET": FENCE_SECRET,
-    }
-    subprocess.run(
-        [sys.executable, "-m", "tests.fixtures.postgres", "prepare", "--workers", "1"],
-        check=True,
-        cwd=str(REPO_ROOT),
-        env=env,
-    )
-
-
-async def _seed_db(
-    *,
-    db_name: str,
-    mock_url: str,
-    num_accounts: int,
-    api_key_secret: str,
-    jwt_secret: str,
-    keys_path: Path,
-    price_per_million: str = "0.000001",
-    fault_models: bool = False,
-    stream_usage: bool = False,
-    single_project: bool = False,
-) -> None:
-    import asyncpg
-
-    from serving.config.app_config_store import AppConfigStore, ConfigRow
-    from serving.config.settings import get_settings
-    from serving.servers.auth import encrypt_api_key, generate_api_key, hash_api_key
-    from serving.storage.postgres_operational import PostgresOperationalStore
-    from serving.utils.jwt import generate_ulid
-    from tests.fixtures.postgres import FENCE_SECRET
-
-    os.environ.update(
-        {
-            "API_KEY_SECRET": api_key_secret,
-            "JWT_SECRET_KEY": jwt_secret,
-            "ERASURE_FENCE_SECRET": FENCE_SECRET,
-        }
-    )
-    get_settings.cache_clear()
-    _ = get_settings()
-
-    pool = await asyncpg.create_pool(
-        host=BENCH_DB_HOST,
-        port=BENCH_DB_PORT,
-        user=BENCH_DB_USER,
-        password=BENCH_DB_PASSWORD,
-        database=db_name,
-        min_size=1,
-        max_size=4,
-    )
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "TRUNCATE TABLE api_logs, user_daily_cost, api_keys, users RESTART IDENTITY CASCADE"
-            )
-        catalog = {
-            "models": [
-                {
-                    "id": BENCH_MODEL_ID,
-                    "name": "Benchmark Streaming Chat",
-                    "provider": "openai_compat",
-                    "required_role": "free",
-                    "context_length": 131072,
-                    "max_output_length": 16384,
-                    "supports_tools": True,
-                    "supports_structured_output": True,
-                    "supported_params": [
-                        "temperature",
-                        "top_p",
-                        "max_tokens",
-                        "stop",
-                        "stream_options",
-                    ],
-                    "input_modalities": ["text"],
-                    "output_modalities": ["text"],
-                    "pricing": {
-                        "prompt": price_per_million,
-                        "completion": price_per_million,
-                        "image": "0",
-                        "request": "0",
-                    },
-                    "route": [
-                        {
-                            "kind": "openai_compat",
-                            "weight": 1.0,
-                            "base_url": mock_url,
-                            "api_key": "${BENCH_UPSTREAM_API_KEY}",
-                            "provider_model_id": BENCH_UPSTREAM_MODEL,
-                            "deployment_type": "self_hosted",
-                        }
-                    ],
-                }
-            ]
-        }
-        if stream_usage:
-            catalog["models"][0]["route"][0]["include_usage_in_stream"] = True
-        if fault_models:
-            model = catalog["models"][0]
-            model["supported_params"].append("response_format")
-            route = model["route"][0]
-            catalog["models"].append(
-                {
-                    **model,
-                    "id": "bench-fallback",
-                    "route": [
-                        {**route, "provider_model_id": "bench-primary", "weight": 0.999999},
-                        {
-                            **route,
-                            "base_url": mock_url + "/secondary",
-                            "provider_model_id": "bench-secondary",
-                            "weight": 0.000001,
-                        },
-                    ],
-                }
-            )
-        policy = {
-            "default_router": "fixed",
-            "timeout": 120,
-            "health_check": 300,
-            "local_deployment": [],
-            "remote_deployment": [],
-        }
-        await AppConfigStore(pool).write(
-            [
-                ConfigRow(key="MODEL_CATALOG", value=json.dumps(catalog), source="admin"),
-                ConfigRow(key="ROUTING_POLICY", value=json.dumps(policy), source="admin"),
-                ConfigRow(
-                    key="BENCH_UPSTREAM_API_KEY",
-                    value=BENCH_UPSTREAM_KEY,
-                    secret=True,
-                    source="admin",
-                ),
-                ConfigRow(key="API_KEY_SECRET", value=api_key_secret, secret=True, source="admin"),
-                ConfigRow(key="JWT_SECRET_KEY", value=jwt_secret, secret=True, source="admin"),
-            ]
-        )
-
-        if fault_models:
-            await AppConfigStore(pool).write(
-                [ConfigRow(key="UPSTREAM_COMPLETION_TIMEOUT_S", value="1", source="admin")]
-            )
-        op_store = PostgresOperationalStore(pool, fence_secret=FENCE_SECRET)
-        dummy_pw = "$2b$04$benchmarkplaceholderhashvalue000000000000000000000000"
-        keys: list[str] = []
-        for idx in range(num_accounts):
-            if not single_project or idx == 0:
-                uid = generate_ulid()
-                await op_store.create_user(
-                    user_id=uid,
-                    email=f"bench-user-{idx:04d}@bench.local",
-                    password_hash=dummy_pw,
-                    user_name=f"bench-{idx:04d}",
-                    email_verified=True,
-                    status="active",
-                )
-            raw_key = generate_api_key()
-            await op_store.create_key(
-                key_hash=hash_api_key(raw_key),
-                key_prefix=raw_key[:12],
-                user_id=uid,
-                user_name=f"bench-{idx:04d}",
-                quota_daily_cost_usd=100_000.0,
-                api_key_encrypted=encrypt_api_key(raw_key),
-                name=f"bench-key-{idx:04d}",
-            )
-            keys.append(raw_key)
-        with os.fdopen(
-            os.open(str(keys_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
-            "w",
-            encoding="utf-8",
-        ) as fh:
-            fh.write("\n".join(keys) + "\n")
-    finally:
-        await pool.close()
+from benchmark.common import harness
 
 
 def _wait_idle(mock_url: str, gw_url: str | None = None, timeout_sec: float = 15.0) -> None:
@@ -364,14 +35,18 @@ def _wait_idle(mock_url: str, gw_url: str | None = None, timeout_sec: float = 15
     while time.monotonic() < deadline:
         try:
             if (
-                int(_http_json(f"{mock_url}/__mock__/stats", timeout=2.0).get("active_streams", 0))
+                int(
+                    harness._http_json(f"{mock_url}/__mock__/stats", timeout=2.0).get(
+                        "active_streams", 0
+                    )
+                )
                 != 0
             ):
                 time.sleep(0.1)
                 continue
             if gw_url is None:
                 return
-            tel = _http_json(f"{gw_url}/__bench__/telemetry", timeout=3.0)
+            tel = harness._http_json(f"{gw_url}/__bench__/telemetry", timeout=3.0)
             if (
                 int(tel.get("log_queue", {}).get("qsize", 0)) == 0
                 and int((tel.get("db_pools", {}).get("request_pool") or {}).get("in_use", 0)) == 0
@@ -458,10 +133,12 @@ def _aggregate_trials(
                 int(t["telemetry"].get("db_pools", {}).get("database_busy_errors", 0))
                 for t in trials
             )
-        if isinstance(agg_tel.get("log_queue"), dict) and "dropped_window" in agg_tel["log_queue"]:
-            agg_tel["log_queue"]["dropped_window"] = max(
-                int(t["telemetry"].get("log_queue", {}).get("dropped_window", 0)) for t in trials
-            )
+        if isinstance(agg_tel.get("log_queue"), dict):
+            for k in ("dropped_window", "failed_window"):
+                if k in agg_tel["log_queue"]:
+                    agg_tel["log_queue"][k] = max(
+                        int(t["telemetry"].get("log_queue", {}).get(k, 0)) for t in trials
+                    )
 
     ratio = 0.98 if mode == "acceptance" else 0.95
     passed = sum(
@@ -525,6 +202,7 @@ def _evaluate_trial(
     )
     log_q = tel.get("log_queue", {})
     log_drops = int(log_q.get("dropped_window", log_q.get("dropped_total", 0)))
+    log_failed = int(log_q.get("failed_window", log_q.get("failed_total", 0)))
     bad_frames = sum(
         int(load["integrity"].get(k, 0))
         for k in (
@@ -550,6 +228,8 @@ def _evaluate_trial(
         reasons.append(f"integrity_errors={bad_frames}")
     if log_drops > 0:
         reasons.append(f"log_drops={log_drops}")
+    if log_failed > 0:
+        reasons.append(f"log_write_failures={log_failed}")
 
     hints: list[str] = []
     if reasons:
@@ -591,6 +271,8 @@ def _evaluate_trial(
             hints.append(f"GC pause spike (max={gc_max:.1f}ms, gen2_max={g2_max:.1f}ms)")
         if log_drops > 0:
             hints.append(f"request-log queue overflowed ({log_drops} dropped)")
+        if log_failed > 0:
+            hints.append(f"request-log DB writes failed ({log_failed} failed)")
     return reasons, hints
 
 
@@ -775,109 +457,6 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _terminate(proc: subprocess.Popen[Any] | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
-
-
-def _start_mock(
-    engine_bin: Path, tmpdir: Path, args: argparse.Namespace
-) -> tuple[subprocess.Popen[Any], str]:
-    addr_file = tmpdir / "mock.addr"
-    proc = subprocess.Popen(
-        [
-            str(engine_bin),
-            "mock",
-            "--addr",
-            "127.0.0.1:0",
-            "--addr-file",
-            str(addr_file),
-            "--ttft-ms",
-            str(args.ttft_ms),
-            "--frame-interval-ms",
-            str(args.frame_interval_ms),
-            "--frames",
-            str(args.frames),
-            "--expected-model",
-            BENCH_UPSTREAM_MODEL,
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=sys.stderr,
-    )
-    deadline = time.monotonic() + 15.0
-    while not addr_file.exists() or not addr_file.read_text(encoding="utf-8").strip():
-        if proc.poll() is not None:
-            raise RuntimeError(f"mock provider exited early ({proc.returncode})")
-        if time.monotonic() > deadline:
-            raise TimeoutError("mock provider did not write addr-file")
-        time.sleep(0.05)
-    url = f"http://{addr_file.read_text(encoding='utf-8').strip()}"
-    _wait_http_ok(f"{url}/health", proc=proc)
-    return proc, url
-
-
-def _start_gateway(
-    tmpdir: Path, db_name: str, api_key_secret: str, jwt_secret: str, args: argparse.Namespace
-) -> tuple[subprocess.Popen[Any], str, dict[str, Any]]:
-    from tests.fixtures.postgres import FENCE_SECRET
-
-    gw_port = _find_free_port()
-    gw_url = f"http://127.0.0.1:{gw_port}"
-    gw_env = {
-        **os.environ,
-        "DB_ENABLED": "true",
-        "DB_HOST": BENCH_DB_HOST,
-        "DB_PORT": str(BENCH_DB_PORT),
-        "DB_NAME": db_name,
-        "DB_USER": BENCH_DB_USER,
-        "DB_PASSWORD": BENCH_DB_PASSWORD,
-        "USER_AUTH_ENABLED": "true",
-        "API_KEY_SECRET": api_key_secret,
-        "JWT_SECRET_KEY": jwt_secret,
-        "ERASURE_FENCE_SECRET": FENCE_SECRET,
-        "DB_STORE_FULL_CONTENT": "true" if args.store_full_content else "false",
-        "LOG_LEVEL": "WARNING",
-    }
-    cmd = [
-        sys.executable,
-        str(GATEWAY_RUNNER_SRC),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(gw_port),
-        "--backlog",
-        "4096",
-        "--loop",
-        args.loop,
-        "--http",
-        args.http,
-        *(["--disable-gc"] if args.disable_gc else []),
-    ]
-    if getattr(args, "request_probe", None):
-        cmd.extend(
-            ["--request-probe", args.request_probe, "--request-pool", str(args.request_pool)]
-        )
-    log_path = tmpdir / "gateway.log"
-    with log_path.open("w", encoding="utf-8") as fh:
-        proc = subprocess.Popen(
-            cmd, cwd=str(REPO_ROOT), env=gw_env, stdout=fh, stderr=subprocess.STDOUT
-        )
-        try:
-            _wait_http_ok(f"{gw_url}/health", timeout_sec=60.0, proc=proc)
-        except Exception:
-            fh.flush()
-            raise RuntimeError(
-                f"gateway failed to boot:\n{log_path.read_text(encoding='utf-8')[-2000:]}"
-            ) from None
-    return proc, gw_url, (_http_json(f"{gw_url}/__bench__/telemetry").get("runtime") or {})
-
-
 def main() -> None:
     """Orchestrate the end-to-end streaming capacity benchmark."""
     p = argparse.ArgumentParser(
@@ -907,8 +486,8 @@ def main() -> None:
     concurrencies = [int(x.strip()) for x in args.concurrencies.split(",") if x.strip()]
     if not concurrencies or any(c <= 0 for c in concurrencies) or args.repeats < 1:
         raise SystemExit("--concurrencies must be positive ints and --repeats >= 1")
-    db_name = _validate_db_name(args.db_name or default_bench_db_name())
-    soft_fd, hard_fd = raise_nofile_limit(65536)
+    db_name = harness._validate_db_name(args.db_name or harness.default_bench_db_name())
+    soft_fd, hard_fd = harness.raise_nofile_limit(65536)
     max_c = max(concurrencies)
     if soft_fd < max(256, max_c * 2 + 256):
         raise SystemExit(f"RLIMIT_NOFILE soft={soft_fd} hard={hard_fd} too low for C={max_c}")
@@ -926,14 +505,14 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="hi-stream-bench-") as tmp_str:
         tmpdir = Path(tmp_str)
-        engine_bin = compile_go_engine(tmpdir)
-        prepare_benchmark_database(db_name)
+        engine_bin = harness.compile_go_engine(tmpdir)
+        harness.prepare_benchmark_database(db_name)
         mock_proc = gw_proc = None
         try:
-            mock_proc, mock_url = _start_mock(engine_bin, tmpdir, args)
+            mock_proc, mock_url = harness._start_mock(engine_bin, tmpdir, args)
             keys_file = tmpdir / "keys.txt"
             asyncio.run(
-                _seed_db(
+                harness._seed_db(
                     db_name=db_name,
                     mock_url=mock_url,
                     num_accounts=num_accounts,
@@ -949,13 +528,13 @@ def main() -> None:
                     engine_bin,
                     mock_url,
                     mock_url,
-                    BENCH_UPSTREAM_MODEL,
+                    harness.BENCH_UPSTREAM_MODEL,
                     concurrency=max_c,
                     **common,
                 )
                 _wait_idle(mock_url)
 
-            gw_proc, gw_url, gw_rt = _start_gateway(
+            gw_proc, gw_url, gw_rt = harness._start_gateway(
                 tmpdir, db_name, api_key_secret, jwt_secret, args
             )
             print(
@@ -966,7 +545,7 @@ def main() -> None:
                 engine_bin,
                 gw_url,
                 mock_url,
-                BENCH_MODEL_ID,
+                harness.BENCH_MODEL_ID,
                 keys_file=keys_file,
                 concurrency=4,
                 frames=20,
@@ -984,13 +563,13 @@ def main() -> None:
                 for rep in range(args.repeats):
                     _wait_idle(mock_url, gw_url)
                     tag = f" [{rep + 1}/{args.repeats}]" if args.repeats > 1 else ""
-                    poller = _RssPoller(gw_proc.pid)
+                    poller = harness._RssPoller(gw_proc.pid)
                     poller.start()
                     ld = _run_load(
                         engine_bin,
                         gw_url,
                         mock_url,
-                        BENCH_MODEL_ID,
+                        harness.BENCH_MODEL_ID,
                         keys_file=keys_file,
                         concurrency=conc,
                         telemetry_url=gw_url,
@@ -1002,7 +581,12 @@ def main() -> None:
                     tel = ld.pop("window_telemetry", None)
                     post_tel = ld.pop("post_drain_telemetry", None)
                     if not isinstance(tel, dict):
-                        tel = _http_json(f"{gw_url}/__bench__/telemetry")
+                        ld["valid_run"] = False
+                        invalid = list(ld.get("invalid_reasons") or [])
+                        if not any(r.startswith("telemetry_snapshot_") for r in invalid):
+                            invalid.append("telemetry_snapshot_missing")
+                        ld["invalid_reasons"] = invalid
+                        tel = harness._http_json(f"{gw_url}/__bench__/telemetry")
                     trials.append(
                         {"load": ld, "telemetry": tel, "post_drain_telemetry": post_tel, "rss": rss}
                     )
@@ -1019,7 +603,7 @@ def main() -> None:
                     engine_bin,
                     gw_url,
                     mock_url,
-                    BENCH_MODEL_ID,
+                    harness.BENCH_MODEL_ID,
                     keys_file=keys_file,
                     concurrency=16,
                     frames=max(args.frames, 200),
@@ -1032,7 +616,7 @@ def main() -> None:
 
             try:
                 commit = subprocess.check_output(
-                    ["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True
+                    ["git", "rev-parse", "--short", "HEAD"], cwd=str(harness.REPO_ROOT), text=True
                 ).strip()
             except subprocess.SubprocessError:
                 commit = "unknown"
@@ -1067,8 +651,8 @@ def main() -> None:
                 args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
             print(format_markdown_report(report))
         finally:
-            _terminate(gw_proc)
-            _terminate(mock_proc)
+            harness._terminate(gw_proc)
+            harness._terminate(mock_proc)
 
 
 if __name__ == "__main__":
