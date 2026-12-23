@@ -1,6 +1,7 @@
 """Tests for bootstrap module."""
 
 import asyncio
+import dataclasses
 import json
 import sys
 from contextlib import contextmanager
@@ -284,6 +285,9 @@ class TestBootstrapInitialization:
             pools.initialize.assert_awaited_once()
             mock_pg_op.initialize.assert_called_once()
             assert isinstance(services.model_visibility_resolver, ModelVisibilityResolver)
+            # Kept, so that shutdown can stop them before the pools close.
+            assert services.lab_machine_refresh_task is not None
+            assert services.batch_route_refresh_task is not None
 
     @pytest.mark.asyncio
     async def test_initialize_attaches_model_visibility_resolver_when_operational_store_exists(
@@ -1467,6 +1471,29 @@ async def test_shutdown_stops_experiments_after_the_batch_scheduler_and_before_t
     runner.stop.assert_awaited_once()
     assert order[:2] == ["batch scheduler", "experiments"]
     assert services.experiment_runner is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_ends_every_refresh_before_the_pools_close():
+    """Closing a pool waits for the refresh that holds one of its connections."""
+    names = [f.name for f in dataclasses.fields(AppServices) if f.name.endswith("_refresh_task")]
+    assert {"lab_machine_refresh_task", "batch_route_refresh_task"} <= set(names)
+    reading = asyncio.Event()
+
+    async def refresh() -> None:
+        await reading.wait()
+
+    tasks = {name: asyncio.create_task(refresh()) for name in names}
+    running_at_close: list[str] = []
+    db_pools = MagicMock()
+    db_pools.cleanup = AsyncMock(
+        side_effect=lambda: running_at_close.extend(n for n, t in tasks.items() if not t.done())
+    )
+
+    await bootstrap.shutdown(AppServices(router=FixedRouter(), db_pools=db_pools, **tasks))
+
+    db_pools.cleanup.assert_awaited_once()
+    assert running_at_close == []
 
 
 @pytest.mark.asyncio
