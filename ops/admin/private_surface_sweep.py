@@ -1,16 +1,21 @@
 """Inventory private deployment metadata in this public repository.
 
 A direct-tree guard, not a publication filter: ``make test`` runs it through
-``tests/unit/ops/test_private_surface_sweep.py``, and any finding fails it.
+``tests/unit/ops/test_private_surface_sweep.py``. The default run fails on a
+finding outside an explicitly owned migration bucket. ``--strict`` also fails
+while any bucket still contains findings.
 
     uv run python ops/admin/private_surface_sweep.py
+    uv run python ops/admin/private_surface_sweep.py --strict
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 PATTERNS: dict[str, re.Pattern[str]] = {
@@ -31,6 +36,11 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     "cloudflare identifier": re.compile(r'(?:account_id|database_id)\s*=\s*"[0-9a-f-]{32,}"'),
 }
 
+# These are migration work streams, not publication exemptions. Remove each
+# entry when its findings have moved out or been neutralized. A strict run is
+# clean only when this mapping is empty and no unclassified finding remains.
+PENDING: dict[str, str] = {}
+
 GUARDS = {
     "ops/admin/private_surface_sweep.py",
     "tests/unit/ops/test_private_surface_sweep.py",
@@ -39,6 +49,8 @@ GUARDS = {
 IGNORED_VALUES = {
     "/home/agent",
     "/home/somebody",
+    # Placeholder in docs/developer/staging.md ("/home/to/dir"), not a person.
+    "/home/to",
     # Synthetic user in tests and sanitized historical worktree examples.
     "/home/dev",
 }
@@ -75,8 +87,14 @@ def read_text(path: Path) -> str | None:
     return (head + rest).decode("utf-8", errors="replace")
 
 
-def sweep(repo_root: Path) -> list[str]:
-    """Return every private value the tree still holds, as ``label:path:line``."""
+def classify(path: str) -> str | None:
+    """Return the pending migration bucket that owns a path."""
+    return next((prefix for prefix in PENDING if path.startswith(prefix)), None)
+
+
+def sweep(repo_root: Path) -> tuple[dict[str, list[str]], list[str]]:
+    """Return pending buckets and findings that have no migration owner."""
+    buckets: dict[str, set[str]] = defaultdict(set)
     violations: list[str] = []
 
     for relative in tracked_files(repo_root):
@@ -95,18 +113,50 @@ def sweep(repo_root: Path) -> list[str]:
                 if match.group() in IGNORED_VALUES:
                     continue
                 line = text.count("\n", 0, match.start()) + 1
-                violations.append(f"{label}:{relative}:{line}")
+                bucket = classify(relative)
+                if bucket is None:
+                    violations.append(f"{label}:{relative}:{line}")
+                else:
+                    buckets[bucket].add(relative)
 
-    return sorted(violations)
+    return (
+        {bucket: sorted(paths) for bucket, paths in buckets.items()},
+        sorted(violations),
+    )
 
 
 def main() -> int:
-    """Print the findings; non-zero while there is one."""
-    violations = sweep(Path(__file__).resolve().parents[2])
-    for finding in violations:
-        print(finding)
-    print(f"{len(violations)} private-surface finding(s)")
-    return 1 if violations else 0
+    """Print the direct-tree private-surface inventory."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit non-zero while any migration bucket or violation remains",
+    )
+    args = parser.parse_args()
+    repo_root = Path(__file__).resolve().parents[2]
+    buckets, violations = sweep(repo_root)
+
+    print("pending private-surface migration buckets:")
+    for prefix, paths in sorted(buckets.items()):
+        print(f"  {len(paths):4d}  {prefix:36s} {PENDING[prefix]}")
+    if not buckets:
+        print("  (none)")
+
+    if violations:
+        print(f"\nUNCLASSIFIED ({len(violations)}):")
+        for finding in violations:
+            print(f"  {finding}")
+    else:
+        print("\nno unclassified private-surface findings")
+
+    print(
+        f"\nreadiness: {len(violations)} unclassified, "
+        f"{len(buckets)} migration bucket(s) still active."
+    )
+    if violations or (args.strict and buckets):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
