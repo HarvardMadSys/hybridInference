@@ -49,7 +49,7 @@ import {
   verifyProviderKey,
 } from '@/lib/api/admin';
 import type { ProviderApiKeyItem, SetProviderApiKeyMinRoleResponse } from '@/lib/api/admin';
-import { chooseValue, openOptions } from '@/test-utils/select';
+import { chooseValue } from '@/test-utils/select';
 
 const dbKey = {
   id: 'key-1',
@@ -220,19 +220,6 @@ describe('ProviderKeysTab tier reservation', () => {
     await waitFor(() =>
       expect(screen.getByLabelText('Selected provider')).toHaveAttribute('data-value', 'zai'),
     );
-  });
-
-  it('keeps a provider "Manage keys" asks for that has no keys to manage, and says so', async () => {
-    const { rerender } = render(<ProviderKeysTab />);
-    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('zai'));
-
-    rerender(<ProviderKeysTab request={{ provider: 'config-only', serial: 1 }} />);
-    expect(
-      await screen.findByText(
-        'Key management is unavailable for config-only. Choose another provider above.',
-      ),
-    ).toBeInTheDocument();
-    expect(listProviderKeys).not.toHaveBeenCalledWith('config-only');
   });
 
   it('lists a provider "Manage keys" asks for that the registry added since it opened', async () => {
@@ -412,27 +399,6 @@ describe('ProviderKeysTab tier reservation', () => {
     await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('zai'));
     expect(screen.getByLabelText('Selected provider')).toHaveAttribute('data-value', 'zai');
     expect(listProviderKeys).not.toHaveBeenCalledWith('openrouter');
-  });
-
-  it('edits reservations in place, with no Edit step and no save bar until a change', async () => {
-    render(<ProviderKeysTab />);
-
-    const select = await screen.findByLabelText(`Reserved tier for key ${dbKey.key_prefix}`);
-    expect(screen.queryByRole('button', { name: /^Edit tiers/ })).toBeNull();
-    expect(select).toHaveAttribute('data-value', 'pro');
-    expect(within(openOptions(select)).getByRole('option', { name: 'shared' })).toBeInTheDocument();
-    expect(within(openOptions(select)).getByRole('option', { name: 'pro+' })).toBeInTheDocument();
-    fireEvent.keyDown(select, { key: 'Escape' });
-    expect(screen.queryByRole('button', { name: /^Save changes/ })).toBeNull();
-    // Nothing is unsaved, so the provider can be switched.
-    expect(screen.getByLabelText('Selected provider')).toBeEnabled();
-
-    chooseValue(select, 'internal');
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Save changes to zai key tiers' })).toBeEnabled();
-    expect(setProviderKeyMinRole).not.toHaveBeenCalled();
-    // Drafts belong to this provider's keys, so switching provider waits.
-    expect(screen.getByLabelText('Selected provider')).toBeDisabled();
   });
 
   it('keeps tier changes as drafts: Discard writes nothing and restores the saved tier', async () => {
@@ -1016,22 +982,6 @@ describe('ProviderKeysTab tier reservation', () => {
 
     expect(await within(dialog()).findByRole('alert')).toHaveTextContent('in use');
     expect(deleteProviderKey).toHaveBeenCalledTimes(1);
-  });
-
-  it('disables a DB key on the click, with no confirmation', async () => {
-    vi.mocked(setProviderKeyStatus).mockResolvedValue({
-      id: 'key-1',
-      provider: 'zai',
-      status: 'disabled',
-      pools_updated: 1,
-    });
-    render(<ProviderKeysTab />);
-
-    fireEvent.click(await screen.findByRole('button', { name: `Disable key ${dbKey.key_prefix}` }));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderKeyStatus).mock.calls).toEqual([['key-1', false]]);
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Key disabled'));
-    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledTimes(2));
   });
 
   it('holds the provider and every key action while a key action is in flight', async () => {

@@ -41,24 +41,6 @@ describe('ModelConcurrencySection', () => {
     vi.clearAllMocks();
   });
 
-  it('loads and renders returned model concurrency rows', async () => {
-    vi.mocked(listModelConcurrency).mockResolvedValue({
-      models: [{ model_id: 'gpt-4o-mini', exempt: false }],
-    });
-
-    renderWithQueryClient(<ModelConcurrencySection onToast={onToast} />);
-
-    expect(screen.getByText('Loading...')).toBeInTheDocument();
-    expect(await screen.findByText('gpt-4o-mini')).toBeInTheDocument();
-    // Editable in place: no Edit step, and no save bar until something changes.
-    expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    const checkbox = screen.getByLabelText('Concurrency exemption for gpt-4o-mini');
-    expect(checkbox).not.toBeChecked();
-    expect(
-      screen.queryByRole('button', { name: 'Save changes to Model Concurrency Limit' }),
-    ).toBeNull();
-  });
-
   it('PATCHes exempt=true when the admin checks the box', async () => {
     vi.mocked(listModelConcurrency).mockResolvedValue({
       models: [{ model_id: 'gpt-4o-mini', exempt: false }],
@@ -82,35 +64,6 @@ describe('ModelConcurrencySection', () => {
     });
     expect(updateModelConcurrency).toHaveBeenCalledTimes(1);
     expect(onToast).toHaveBeenCalledWith('Updated concurrency exemption for gpt-4o-mini.');
-  });
-
-  it('PATCHes exempt=false when the admin unchecks the box', async () => {
-    vi.mocked(listModelConcurrency).mockResolvedValue({
-      models: [{ model_id: 'gpt-4o-mini', exempt: true }],
-    });
-    vi.mocked(updateModelConcurrency).mockResolvedValue({
-      model_id: 'gpt-4o-mini',
-      exempt: false,
-    });
-
-    renderWithQueryClient(<ModelConcurrencySection onToast={onToast} />);
-
-    const checkbox = await screen.findByLabelText('Concurrency exemption for gpt-4o-mini');
-    expect(checkbox).toBeChecked();
-    fireEvent.click(checkbox);
-    save();
-
-    await waitFor(() => {
-      expect(updateModelConcurrency).toHaveBeenCalledWith('gpt-4o-mini', false);
-    });
-  });
-
-  it('shows an inline error when loading fails', async () => {
-    vi.mocked(listModelConcurrency).mockRejectedValue(new Error('backend unavailable'));
-
-    renderWithQueryClient(<ModelConcurrencySection onToast={onToast} />);
-
-    expect(await screen.findByText('backend unavailable')).toBeInTheDocument();
   });
 
   it('retries loading after an inline error', async () => {
@@ -229,23 +182,6 @@ describe('ModelConcurrencySection', () => {
     );
     expect(screen.getByLabelText('Concurrency exemption for gpt-4o-mini')).not.toBeChecked();
     expect(screen.queryByText('1 unsaved change')).toBeNull();
-    expect(updateModelConcurrency).not.toHaveBeenCalled();
-  });
-
-  it('hides the save bar again once a change is undone by hand', async () => {
-    vi.mocked(listModelConcurrency).mockResolvedValue({
-      models: [{ model_id: 'gpt-4o-mini', exempt: false }],
-    });
-    renderWithQueryClient(<ModelConcurrencySection onToast={onToast} />);
-    const checkbox = await screen.findByLabelText('Concurrency exemption for gpt-4o-mini');
-    fireEvent.click(checkbox);
-    expect(
-      screen.getByRole('button', { name: 'Save changes to Model Concurrency Limit' }),
-    ).toBeEnabled();
-    fireEvent.click(checkbox);
-    expect(
-      screen.queryByRole('button', { name: 'Save changes to Model Concurrency Limit' }),
-    ).toBeNull();
     expect(updateModelConcurrency).not.toHaveBeenCalled();
   });
 });

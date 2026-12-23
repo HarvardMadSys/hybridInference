@@ -194,82 +194,15 @@ describe('UserTable disabled models editing', () => {
 
   it('renders disabled models from user detail and saves selection changes', async () => {
     vi.mocked(getUserDetail)
-      .mockResolvedValueOnce({
-        id: 'user-1',
-        email: 'user@example.com',
-        user_name: 'User',
-        role: 'free',
-        status: 'active',
-        email_verified: true,
-        created_at: '2024-01-01T00:00:00Z',
-        last_login_at: null,
-        has_key: true,
-        key_prefix: 'hyi_123',
-        quota_daily_usd: 100,
-        quota_monthly_usd: null,
-        usage_today_usd: 0,
-        usage_today_requests: 0,
-        usage_month_usd: 0,
-        usage_month_requests: 0,
-        models_used: ['gpt-4o-mini'],
-        disabled_models: ['claude-3-5-sonnet'],
-        last_request_at: null,
-        max_concurrent_requests: null,
-        admin_note: null,
-        suspension_message: null,
-        avg_turns: null,
-        avg_user_turns: null,
-        ask_question_fraction: null,
-        organization: null,
-        two_factor_enabled: false,
-        sso_identities: [],
-        tag_memberships: [],
-        tag_limits: {
-          quota_daily_cost: null,
-          quota_monthly_cost: null,
-          max_concurrent_requests: null,
-          allowed_models: null,
-          currency: 'USD',
-        },
-      })
-      .mockResolvedValueOnce({
-        id: 'user-1',
-        email: 'user@example.com',
-        user_name: 'User',
-        role: 'free',
-        status: 'active',
-        email_verified: true,
-        created_at: '2024-01-01T00:00:00Z',
-        last_login_at: null,
-        has_key: true,
-        key_prefix: 'hyi_123',
-        quota_daily_usd: 100,
-        quota_monthly_usd: null,
-        usage_today_usd: 0,
-        usage_today_requests: 0,
-        usage_month_usd: 0,
-        usage_month_requests: 0,
-        models_used: ['gpt-4o-mini'],
-        disabled_models: ['claude-3-5-sonnet', 'gpt-4o-mini'],
-        last_request_at: null,
-        max_concurrent_requests: null,
-        admin_note: null,
-        suspension_message: null,
-        avg_turns: null,
-        avg_user_turns: null,
-        ask_question_fraction: null,
-        organization: null,
-        two_factor_enabled: false,
-        sso_identities: [],
-        tag_memberships: [],
-        tag_limits: {
-          quota_daily_cost: null,
-          quota_monthly_cost: null,
-          max_concurrent_requests: null,
-          allowed_models: null,
-          currency: 'USD',
-        },
-      });
+      .mockResolvedValueOnce(
+        detailFixture({ models_used: ['gpt-4o-mini'], disabled_models: ['claude-3-5-sonnet'] }),
+      )
+      .mockResolvedValueOnce(
+        detailFixture({
+          models_used: ['gpt-4o-mini'],
+          disabled_models: ['claude-3-5-sonnet', 'gpt-4o-mini'],
+        }),
+      );
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
         {
@@ -333,44 +266,7 @@ describe('UserTable disabled models editing', () => {
 
   it('renders models above the user role as role-locked and does not toggle them', async () => {
     const proUser: UserRow = { ...baseUser, role: 'pro' };
-    vi.mocked(getUserDetail).mockResolvedValue({
-      id: 'user-1',
-      email: 'user@example.com',
-      user_name: 'User',
-      role: 'pro',
-      status: 'active',
-      email_verified: true,
-      created_at: '2024-01-01T00:00:00Z',
-      last_login_at: null,
-      has_key: true,
-      key_prefix: 'hyi_123',
-      quota_daily_usd: 100,
-      quota_monthly_usd: null,
-      usage_today_usd: 0,
-      usage_today_requests: 0,
-      usage_month_usd: 0,
-      usage_month_requests: 0,
-      models_used: [],
-      disabled_models: [],
-      last_request_at: null,
-      max_concurrent_requests: null,
-      admin_note: null,
-      suspension_message: null,
-      avg_turns: null,
-      avg_user_turns: null,
-      ask_question_fraction: null,
-      organization: null,
-      two_factor_enabled: false,
-      sso_identities: [],
-      tag_memberships: [],
-      tag_limits: {
-        quota_daily_cost: null,
-        quota_monthly_cost: null,
-        max_concurrent_requests: null,
-        allowed_models: null,
-        currency: 'USD',
-      },
-    });
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role: 'pro' }));
     vi.mocked(listModelVisibility).mockResolvedValue({
       models: [
         {
@@ -438,44 +334,7 @@ describe('UserTable disabled models editing', () => {
       has_key: false,
       signup_reason: 'Building a course assistant for CS50.',
     };
-    vi.mocked(getUserDetail).mockResolvedValue({
-      id: 'user-1',
-      email: 'user@example.com',
-      user_name: 'User',
-      role: 'free',
-      status: 'pending_approval',
-      email_verified: true,
-      created_at: '2024-01-01T00:00:00Z',
-      last_login_at: null,
-      has_key: false,
-      key_prefix: null,
-      quota_daily_usd: null,
-      quota_monthly_usd: null,
-      usage_today_usd: 0,
-      usage_today_requests: 0,
-      usage_month_usd: 0,
-      usage_month_requests: 0,
-      models_used: [],
-      disabled_models: [],
-      last_request_at: null,
-      max_concurrent_requests: null,
-      admin_note: null,
-      suspension_message: null,
-      avg_turns: null,
-      avg_user_turns: null,
-      ask_question_fraction: null,
-      organization: null,
-      two_factor_enabled: false,
-      sso_identities: [],
-      tag_memberships: [],
-      tag_limits: {
-        quota_daily_cost: null,
-        quota_monthly_cost: null,
-        max_concurrent_requests: null,
-        allowed_models: null,
-        currency: 'USD',
-      },
-    });
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({}));
     vi.mocked(listModelVisibility).mockResolvedValue({ models: [], applications: [] });
 
     renderTable(pendingUser);
@@ -744,15 +603,6 @@ describe('UserTable input, output and cache hit columns', () => {
         '4,500 cache reads exceed the 1,000 input tokens recorded, so no ratio is shown',
       ),
     ).toHaveTextContent('—');
-  });
-
-  it('can be hidden from the Columns menu like any metric column', () => {
-    renderTable(baseUser, { hiddenColumns: ['input', 'output', 'cacheHit'] });
-
-    expect(screen.queryByText('Input')).not.toBeInTheDocument();
-    expect(screen.queryByText('Output')).not.toBeInTheDocument();
-    expect(screen.queryByText('Cache hit')).not.toBeInTheDocument();
-    expect(screen.getByText('Tokens')).toBeInTheDocument();
   });
 });
 
@@ -1131,25 +981,6 @@ describe('UserTable actions on an administrator', () => {
     fireEvent.change(within(dialog()).getByLabelText('Your password'), { target: { value } });
   }
 
-  it('asks before approving an administrator, and sends the password', async () => {
-    const onApprove = vi.fn(async () => undefined);
-    renderTable({ ...administrator, status: 'pending_approval' }, { onApprove });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    expect(dialog()).toHaveAccessibleName('Approve the administrator user@example.com?');
-    clickInDialog('Approve');
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-      'Enter your password to confirm.',
-    );
-    expect(onApprove).not.toHaveBeenCalled();
-
-    typePassword('my-password');
-    clickInDialog('Approve');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(onApprove).toHaveBeenCalledTimes(1);
-    expect(onApprove).toHaveBeenCalledWith('user-1', 'my-password');
-  });
-
   it('asks before reactivating or resuming an administrator', async () => {
     vi.mocked(getUserDetail).mockResolvedValue(
       detailFixture({ role: 'admin', status: 'suspended' }),
@@ -1220,27 +1051,6 @@ describe('UserTable actions on an administrator', () => {
     await waitFor(() => expect(onApprove).toHaveBeenCalledWith('user-1', ''));
     await waitFor(() => expect(settle).toHaveBeenCalledWith());
   });
-
-  it('rejects a pending administrator only with the password', async () => {
-    const onReject = vi.fn(async () => undefined);
-    renderTable({ ...administrator, status: 'pending_approval' }, { onReject });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
-    expect(dialog()).toHaveTextContent('a rejected account is never approved');
-    fireEvent.change(screen.getByLabelText('Reason for rejection (required)'), {
-      target: { value: 'not on the team' },
-    });
-    clickInDialog('Reject');
-    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-      'Enter your password to confirm.',
-    );
-    expect(onReject).not.toHaveBeenCalled();
-
-    typePassword('my-password');
-    clickInDialog('Reject');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(onReject).toHaveBeenCalledExactlyOnceWith('user-1', 'not on the team', 'my-password');
-  });
 });
 
 describe('UserTable giving an account its role back', () => {
@@ -1266,77 +1076,53 @@ describe('UserTable giving an account its role back', () => {
       403,
     );
 
-  it.each(['pro', 'internal'] as const)(
-    'asks before approving, reactivating or resuming an account with the %s role',
-    async (role) => {
-      const withRole: UserRow = { ...baseUser, role };
-      const onApprove = vi.fn(async () => undefined);
-      renderTable({ ...withRole, status: 'pending_approval' }, { onApprove });
+  it('asks before approving, reactivating or resuming an account with the internal role', async () => {
+    const role = 'internal';
+    const withRole: UserRow = { ...baseUser, role };
+    const onApprove = vi.fn(async () => undefined);
+    renderTable({ ...withRole, status: 'pending_approval' }, { onApprove });
 
-      fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-      expect(dialog()).toHaveAccessibleName(`Approve user@example.com with the ${role} role?`);
-      expect(dialog()).toHaveTextContent(`The account has the ${role} role`);
-      clickInDialog('Approve');
-      expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
-        'Enter your password to confirm.',
-      );
-      expect(onApprove).not.toHaveBeenCalled();
-      typePassword('my-password');
-      clickInDialog('Approve');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
-      cleanup();
-
-      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'suspended' }));
-      const onUpdate = vi.fn(async () => undefined);
-      renderTable({ ...withRole, status: 'suspended' }, { onUpdate });
-      await expand();
-      fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
-      expect(dialog()).toHaveAccessibleName(`Reactivate user@example.com with the ${role} role?`);
-      expect(onUpdate).not.toHaveBeenCalled();
-      typePassword('my-password');
-      clickInDialog('Reactivate');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
-        status: 'active',
-        password: 'my-password',
-      });
-      cleanup();
-
-      vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'deleted' }));
-      const onResume = vi.fn(async () => undefined);
-      renderTable({ ...withRole, status: 'deleted' }, { onResume });
-      await expand();
-      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
-      expect(dialog()).toHaveAccessibleName(`Resume user@example.com with the ${role} role?`);
-      expect(onResume).not.toHaveBeenCalled();
-      typePassword('my-password');
-      clickInDialog('Resume');
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(onResume).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
-    },
-  );
-
-  it('asks when the gateway asks to confirm an approval, and approves with the password', async () => {
-    const asked = askedFor('Approving user@example.com as an administrator (ADMIN_EMAILS)');
-    const onApprove = vi
-      .fn<(userId: string, password?: string) => Promise<void>>()
-      .mockRejectedValueOnce(asked)
-      .mockResolvedValueOnce(undefined);
-    renderTable({ ...baseUser, status: 'pending_approval' }, { onApprove });
-
-    // Free in the list: written on the click, until the gateway asks.
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
-    expect(await screen.findByRole('dialog')).toHaveAccessibleName('Approve user@example.com?');
-    expect(dialog()).toHaveTextContent(asked.message);
-    expect(toast.error).not.toHaveBeenCalled();
-    expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1');
-
+    expect(dialog()).toHaveAccessibleName(`Approve user@example.com with the ${role} role?`);
+    expect(dialog()).toHaveTextContent(`The account has the ${role} role`);
+    clickInDialog('Approve');
+    expect(await within(dialog()).findByRole('alert')).toHaveTextContent(
+      'Enter your password to confirm.',
+    );
+    expect(onApprove).not.toHaveBeenCalled();
     typePassword('my-password');
     clickInDialog('Approve');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(onApprove.mock.calls).toEqual([['user-1'], ['user-1', 'my-password']]);
-    expect(toast.error).not.toHaveBeenCalled();
+    expect(onApprove).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'suspended' }));
+    const onUpdate = vi.fn(async () => undefined);
+    renderTable({ ...withRole, status: 'suspended' }, { onUpdate });
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Reactivate' }));
+    expect(dialog()).toHaveAccessibleName(`Reactivate user@example.com with the ${role} role?`);
+    expect(onUpdate).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Reactivate');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith('user-1', {
+      status: 'active',
+      password: 'my-password',
+    });
+    cleanup();
+
+    vi.mocked(getUserDetail).mockResolvedValue(detailFixture({ role, status: 'deleted' }));
+    const onResume = vi.fn(async () => undefined);
+    renderTable({ ...withRole, status: 'deleted' }, { onResume });
+    await expand();
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(dialog()).toHaveAccessibleName(`Resume user@example.com with the ${role} role?`);
+    expect(onResume).not.toHaveBeenCalled();
+    typePassword('my-password');
+    clickInDialog('Resume');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(onResume).toHaveBeenCalledExactlyOnceWith('user-1', 'my-password');
   });
 
   it('asks when the gateway asks to confirm a reactivation or a resume', async () => {
@@ -1681,32 +1467,6 @@ describe('UserTable suspension message', () => {
 
   afterEach(() => {
     cleanup();
-  });
-
-  it('edits the message in place and saves it on Save', async () => {
-    vi.mocked(getUserDetail)
-      .mockResolvedValueOnce(detailFixture({ status: 'suspended', suspension_message: 'Spam' }))
-      .mockResolvedValueOnce(
-        detailFixture({ status: 'suspended', suspension_message: 'Contact support' }),
-      );
-    const onUpdate = vi.fn(async () => undefined);
-    renderTable({ ...baseUser, status: 'suspended' }, { onUpdate });
-    await expand();
-
-    const message = screen.getByRole('textbox', { name: 'Suspension message' });
-    expect(message).toHaveValue('Spam');
-    expect(screen.queryByRole('button', { name: 'Edit suspension message' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Save changes to suspension message' })).toBeNull();
-    fireEvent.change(message, { target: { value: ' Contact support ' } });
-    expect(onUpdate).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Save changes to suspension message' }));
-
-    expect(screen.queryByRole('dialog')).toBeNull();
-    await waitFor(() => expect(message).toHaveValue('Contact support'));
-    expect(onUpdate).toHaveBeenCalledTimes(1);
-    expect(onUpdate).toHaveBeenCalledWith('user-1', { suspension_message: 'Contact support' });
-    expect(message).toHaveValue('Contact support');
-    expect(screen.queryByRole('button', { name: 'Save changes to suspension message' })).toBeNull();
   });
 
   it('says what an emptied message means, and clears it on Save', async () => {

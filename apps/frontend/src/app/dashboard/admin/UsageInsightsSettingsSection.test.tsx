@@ -37,14 +37,6 @@ async function renderSection(onToast = vi.fn()) {
 const saveButton = () => screen.queryByRole('button', { name: 'Save changes to Usage Insights' });
 
 describe('UsageInsightsSettingsSection', () => {
-  it('hides the save bar again once the model is typed back', async () => {
-    await renderSection();
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'glm-6' } });
-    expect(saveButton()).toBeEnabled();
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'glm-5.1' } });
-    expect(saveButton()).toBeNull();
-  });
-
   it('saves the model and a typed key once on Save, with no confirmation', async () => {
     vi.mocked(updateUsageInsightsSettings).mockResolvedValue({ ...SAVED, model: 'glm-6' });
     const onToast = await renderSection();

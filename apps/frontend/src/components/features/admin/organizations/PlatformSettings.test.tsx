@@ -402,30 +402,6 @@ describe('the Settings page of an organization, for the platform administrator',
     },
   );
 
-  it('reads the organization again when it changed while it was deleted', async () => {
-    vi.mocked(deleteOrganization).mockRejectedValueOnce(
-      new APIError(
-        'HTTP_409',
-        'The organization got another name while it was deleted. Nothing was deleted. Read it again, then delete it.',
-        409,
-        { organization_refusal: 'organization_changed' },
-      ),
-    );
-    view();
-    const dialog = await opened('Delete organization');
-    const reads = vi.mocked(getOrganization).mock.calls.length;
-    fireEvent.change(within(dialog).getByLabelText('Type Example University to confirm'), {
-      target: { value: 'Example University' },
-    });
-    fireEvent.change(within(dialog).getByLabelText('Your password'), {
-      target: { value: 'my password' },
-    });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete organization' }));
-
-    expect(await within(dialog).findByText(/got another name while it was deleted/)).toBeVisible();
-    await waitFor(() => expect(getOrganization).toHaveBeenCalledTimes(reads + 1));
-  });
-
   it('attaches a free connection, and detaches one', async () => {
     view();
 

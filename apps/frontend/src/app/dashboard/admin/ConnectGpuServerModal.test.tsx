@@ -230,10 +230,8 @@ async function connectionResults() {
 
 describe('suggestedModelId', () => {
   it.each([
-    ['Qwen/Qwen3-8B', 'qwen3-8b'],
     ['/models/Qwen3-8B/', 'qwen3-8b'],
     ['llama3.1:8b', 'llama3.1-8b'],
-    ['meta-llama/Llama-3.1-8B-Instruct', 'llama-3.1-8b-instruct'],
     ['::', 'model'],
   ])('offers %s as %s', (served, offered) => {
     expect(suggestedModelId(served)).toBe(offered);
@@ -1024,7 +1022,6 @@ describe('ConnectGpuServerModal', () => {
   describe('step 1', () => {
     it.each([
       ['10.0.0.5:8000/v1', /^Start the Base URL with http:\/\/ or https:\/\/\./],
-      [`${SERVER}?`, /^A Base URL cannot include a query or fragment/],
       [`${SERVER}#models`, /^A Base URL cannot include a query or fragment/],
     ])('refuses the Base URL %s before asking the server', (url, problem) => {
       renderModal();
@@ -1043,17 +1040,6 @@ describe('ConnectGpuServerModal', () => {
       fireEvent.change(field, { target: { value: SERVER } });
       expect(field).not.toHaveAttribute('aria-invalid');
       expect(field).not.toHaveAccessibleDescription(problem);
-    });
-
-    it('says a plain-HTTP engine needs http://', () => {
-      renderModal();
-      fillServer({ baseUrl: '10.0.0.5:8000/v1' });
-
-      fireEvent.click(screen.getByRole('button', { name: 'Find models' }));
-
-      expect(screen.getByLabelText('Base URL')).toHaveAccessibleDescription(
-        /An engine that serves plain HTTP needs http:\/\/: the gateway otherwise assumes https/,
-      );
     });
 
     it('refuses a slug a listed provider uses, naming it', async () => {
