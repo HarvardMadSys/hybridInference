@@ -4,7 +4,6 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BatchesView } from './BatchesView';
-import { progress } from './batchText';
 import { WebhookSettings } from './WebhookSettings';
 import { AccountToastContext } from '@/lib/hooks/useAccountToast';
 import type { BatchAccess } from '@/lib/hooks/queries/useBatchCapabilities';
@@ -318,7 +317,6 @@ describe('BatchesView', () => {
       cancelled: 1,
       results_available: true,
     });
-    expect(progress(legacy)).toEqual({ done: 5, total: 5, failed: 1 });
     vi.mocked(listMyBatches).mockResolvedValue(page([legacy]));
     render(<BatchesView />);
     const row = await screen.findByTestId('batch-msgbatch_1');

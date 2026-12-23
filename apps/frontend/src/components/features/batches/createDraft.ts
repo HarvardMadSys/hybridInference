@@ -54,6 +54,17 @@ export function draftTarget(
   return report?.detected.type ?? (report?.detected.needs_type_choice ? draft.typeChoice : null);
 }
 
+/** Whether the file's own model can run it: every line names the one model, and it may be used. */
+export function fileModelUsable({ detected }: PreflightReport): boolean {
+  return (
+    detected.models.length > 0 &&
+    detected.model_unset_rows === 0 &&
+    detected.models_other_rows === 0 &&
+    detected.models.every((model) => model.available) &&
+    new Set(detected.models.map((model) => model.canonical)).size === 1
+  );
+}
+
 /** The endpoint to send with a preflight: only a choice the file needs. */
 export function choiceEndpoint(draft: CreateDraft, report: PreflightReport | null): string | null {
   if (!report?.detected.needs_type_choice || !draft.typeChoice) return null;

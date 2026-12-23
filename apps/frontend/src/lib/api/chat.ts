@@ -49,7 +49,6 @@ export interface RagSource {
 
 interface StreamRagChatOptions {
   messages: ChatMessage[];
-  topK?: number;
   signal?: AbortSignal;
   onSources?: (sources: RagSource[]) => void;
   onToken?: (delta: string) => void;
@@ -102,7 +101,6 @@ export async function streamRagChat(opts: StreamRagChatOptions): Promise<void> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       messages: turnsToSend(opts.messages),
-      top_k: opts.topK,
       stream: true,
     }),
     signal: opts.signal,

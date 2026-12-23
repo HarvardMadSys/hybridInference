@@ -32,6 +32,7 @@ import {
   draftOverrides,
   draftTarget,
   emptyDraft,
+  fileModelUsable,
   loadDraft,
   saveDraft,
   type CreateDraft,
@@ -439,24 +440,18 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
     // Only the current file's identification (see `identified`).
     if (!identified || identified.source.id !== draft.source?.id) return;
     const fileModel = identified.detected.models[0]?.canonical ?? null;
-    setDraft((current) => {
-      const usable =
-        identified.detected.models.length > 0 &&
-        identified.detected.model_unset_rows === 0 &&
-        identified.detected.models.every((model) => model.available) &&
-        new Set(identified.detected.models.map((model) => model.canonical)).size === 1;
-      return {
-        ...current,
-        modelMode: current.modelMode === 'override' || !usable ? 'override' : 'file',
-        name:
-          current.nameEdited || current.name
-            ? current.name
-            : defaultName(
-                current.source?.filename ?? null,
-                current.modelMode === 'override' ? current.model : fileModel,
-              ),
-      };
-    });
+    const usable = fileModelUsable(identified);
+    setDraft((current) => ({
+      ...current,
+      modelMode: current.modelMode === 'override' || !usable ? 'override' : 'file',
+      name:
+        current.nameEdited || current.name
+          ? current.name
+          : defaultName(
+              current.source?.filename ?? null,
+              current.modelMode === 'override' ? current.model : fileModel,
+            ),
+    }));
     setStep(2);
   }
 
