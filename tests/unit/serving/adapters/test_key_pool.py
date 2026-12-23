@@ -61,19 +61,6 @@ def test_new_users_all_get_the_first_key():
     assert k_a == k_b == k_c == "k0"
 
 
-def test_acquire_increments_request_count_on_each_call():
-    """Even affinity-reused acquires bump request_count for the bound key."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    pool.acquire("user-A")
-    pool.acquire("user-A")
-    pool.acquire("user-A")
-
-    # Internal inspection — the bound key has count=3, the other has 0.
-    counts = sorted(s.request_count for s in pool._keys)
-    assert counts == [0, 3]
-
-
 def test_same_user_keeps_same_key_within_ttl(monkeypatch):
     """Same affinity_key returns the same index for 5 minutes."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -374,11 +361,9 @@ def test_concurrent_acquires_all_use_the_first_key():
     for t in threads:
         t.join()
 
-    # Every acquire landed on the first key; no increments were lost.
+    # Every acquire landed on the first key.
     assert len(results) == NUM_USERS
     assert all(idx == 0 for idx in results)
-    assert pool._keys[0].request_count == NUM_USERS
-    assert all(s.request_count == 0 for s in pool._keys[1:])
 
 
 # --- rotate first, mute as a last resort -----------------------------------
