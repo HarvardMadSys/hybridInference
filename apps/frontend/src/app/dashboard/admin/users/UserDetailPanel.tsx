@@ -11,6 +11,7 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { useMoney } from '@/lib/hooks/useMoney';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { relTime } from '@/lib/utils/formatTime';
 import { hasRole } from '@/components/providers/AuthProvider';
@@ -913,7 +914,7 @@ function ServiceAccountKey({
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   const [issued, setIssued] = useState<{ apiKey: string; oldPrefix: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
   const account = detail.login_name || detail.email || detail.id;
 
   const request = () => {
@@ -944,7 +945,7 @@ function ServiceAccountKey({
           }),
         );
         password.current = '';
-        setCopied(false);
+        setCopied(null);
         setIssued({ apiKey: result.api_key, oldPrefix: result.old_key_prefix });
         await onRotated?.();
       },
@@ -984,19 +985,16 @@ function ServiceAccountKey({
           <div className="flex items-center gap-2">
             <code
               aria-label="New API key"
-              className="min-w-0 flex-1 truncate rounded bg-white px-2 py-1.5 font-mono text-[12px] text-gray-900"
+              className="min-w-0 flex-1 select-all break-all rounded bg-white px-2 py-1.5 font-mono text-[12px] text-gray-900"
             >
               {issued.apiKey}
             </code>
             <button
               type="button"
               className={`${BUTTON_SECONDARY} shrink-0`}
-              onClick={() => {
-                void navigator.clipboard.writeText(issued.apiKey);
-                setCopied(true);
-              }}
+              onClick={() => void copyToClipboard(issued.apiKey).then(setCopied)}
             >
-              {copied ? 'Copied' : 'Copy'}
+              {copied === null ? 'Copy' : copied ? 'Copied' : 'Copy failed'}
             </button>
             <button
               type="button"

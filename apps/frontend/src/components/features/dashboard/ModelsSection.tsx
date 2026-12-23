@@ -6,6 +6,7 @@ import { useModels } from '@/lib/hooks';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 import { CopyIcon } from '@/components/ui/icons';
 
@@ -77,9 +78,17 @@ export function ModelsSection(): JSX.Element {
   const t = useT();
   const fmt = useFormatter();
 
-  const copyModelId = (modelId: string): void => {
-    void navigator.clipboard.writeText(modelId);
-    toast.success(t('dashboard.models.copied_toast', 'Model ID copied to clipboard'));
+  const copyModelId = async (modelId: string): Promise<void> => {
+    if (await copyToClipboard(modelId)) {
+      toast.success(t('dashboard.models.copied_toast', 'Model ID copied to clipboard'));
+    } else {
+      toast.error(
+        t(
+          'dashboard.models.copy_failed',
+          'Could not copy the model ID. Select it and copy it instead.',
+        ),
+      );
+    }
   };
 
   return (
@@ -145,7 +154,7 @@ export function ModelsSection(): JSX.Element {
                       </span>
                       <button
                         type="button"
-                        onClick={() => copyModelId(model.id)}
+                        onClick={() => void copyModelId(model.id)}
                         aria-label={t('dashboard.models.copy', 'Copy model ID')}
                         title={t('dashboard.models.copy', 'Copy model ID')}
                         className="-my-1.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"

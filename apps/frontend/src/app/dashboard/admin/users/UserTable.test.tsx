@@ -991,6 +991,14 @@ describe('UserDetailPanel service account key', () => {
     // The detail is read again, so the panel names the new prefix.
     await waitFor(() => expect(getUserDetail).toHaveBeenCalledTimes(2));
 
+    // It says "Copied" only once the key was.
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(null);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy failed' }));
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(writeText).toHaveBeenLastCalledWith('hyi-newsecretvalue');
+
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByLabelText('New API key')).not.toBeInTheDocument();
   });
