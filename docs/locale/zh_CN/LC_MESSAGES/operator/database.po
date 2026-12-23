@@ -886,8 +886,9 @@ msgstr ""
 #: ../operator/database.md:207
 msgid ""
 "By hand, use `pg_dump` in custom format, and never add `-t` to `docker "
-"exec` (a TTY corrupts the binary stream):"
-msgstr "手动操作时使用自定义格式的 `pg_dump`，绝不要给 `docker exec` 加 `-t`（分配 TTY 会损坏二进制数据流）："
+"exec` (a TTY corrupts the binary stream). The `umask` keeps the dump, and"
+" the secrets in it, from other accounts on the host:"
+msgstr "手动操作时使用自定义格式的 `pg_dump`，绝不要给 `docker exec` 加 `-t`（分配 TTY 会损坏二进制数据流）。`umask` 让主机上的其他账号无法读取转储文件及其中的密钥："
 
 #: ../operator/database.md:215
 msgid ""
@@ -952,11 +953,11 @@ msgstr ""
 msgid ""
 "The console serves it at `/pgadmin/`; its `pgadmin` network reaches only "
 "the console and the database. The Compose file pins "
-"`dpage/pgadmin4:9.19`; a volume that ran `dpage/pgadmin4:8` is upgraded "
+"`dpage/pgadmin4:9.20`; a volume that ran `dpage/pgadmin4:8` is upgraded "
 "on first start and can't go back."
 msgstr ""
 "控制台在 `/pgadmin/` 提供 pgAdmin；它的 `pgadmin` 网络只连通控制台和数据库。Compose 文件固定使用 "
-"`dpage/pgadmin4:9.19`；运行过 `dpage/pgadmin4:8` 的卷会在首次启动时升级，之后无法退回。"
+"`dpage/pgadmin4:9.20`；运行过 `dpage/pgadmin4:8` 的卷会在首次启动时升级，之后无法退回。"
 
 #: ../operator/database.md:261
 msgid "Authentication"

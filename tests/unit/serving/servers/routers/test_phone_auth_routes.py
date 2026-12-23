@@ -1,5 +1,6 @@
 """Phone route policy, identity compatibility, and external-send failure boundaries."""
 
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,6 +21,7 @@ from serving.servers.deps import get_current_user
 from serving.servers.routers import auth_routes, phone_auth_routes as routes, reauth, user_routes
 from serving.setup_state import init_setup_state
 from serving.storage.phone_auth import UNRESOLVED_IP
+from serving.utils import login_rate_limit
 from serving.utils.jwt import create_access_token, verify_access_token
 from serving.utils.phone_auth import hash_phone_code
 from tests.fixtures import browser_sessions
@@ -665,6 +667,27 @@ async def test_rate_limit_or_wrong_otp_never_creates_session(enabled):
             )
         assert exc.value.status_code == status
     store.create_phone_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_address_is_recorded_once_a_minute(enabled, monkeypatch):
+    monkeypatch.setattr(login_rate_limit, "_refusals_recorded", OrderedDict())
+    store = Store(user())
+    store.consume_phone_code.return_value = "rate_limited"
+    for client in ("8.8.8.8", "8.8.8.8", "1.1.1.1"):
+        with pytest.raises(HTTPException) as exc:
+            await routes.phone_login(
+                request(client=client),
+                Response(),
+                PhoneVerifyRequest(phone=PHONE, code="123456"),
+                store,
+            )
+        assert exc.value.status_code == 429
+    recorded = [call.kwargs for call in store.record_phone_login_event.await_args_list]
+    assert [(r["ip"], r["failure_reason"]) for r in recorded] == [
+        ("8.8.8.8", "rate_limited"),
+        ("1.1.1.1", "rate_limited"),
+    ]
 
 
 @pytest.mark.asyncio

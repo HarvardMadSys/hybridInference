@@ -97,7 +97,8 @@ sign-in, including SSO, sessions end and API keys are revoked. Usage history
 stays. Restoring reactivates the account, but the member has to create new
 keys.
 
-You can restore only members your organization removed. If the operator
+You can restore only members your organization removed, and never a platform
+administrator. If the operator
 suspended the account, only the operator can reactivate it, and a member the
 operator reactivates shows as active to you too. An account can't be
 suspended twice: to take over the suspension of a member you removed, the

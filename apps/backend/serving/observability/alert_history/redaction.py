@@ -43,9 +43,12 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1: [redacted]",
     ),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=:-]{6,}"), r"\1 [redacted]"),
+    # Starts at the name's last word, not at its beginning: a prefix pattern
+    # before it would be scanned again from every hyphen, which costs quadratic
+    # time on text an outside service wrote. What precedes it is kept anyway.
     (
         re.compile(
-            r"(?i)\b([a-z0-9_-]*(?:api[_-]?key|token|secret|passw(?:or)?d|passwd|pwd|"
+            r"(?i)((?:api[_-]?key|token|secret|passw(?:or)?d|passwd|pwd|"
             r"access[_-]?key|private[_-]?key|signature|sig|auth|key))(\s*[=:]\s*)"
             r"(\"[^\"]*\"|'[^']*'|[^\s&,;\"']+)"
         ),
@@ -62,7 +65,11 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         r"\1://\2/[redacted]",
     ),
-    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[redacted:email]"),
+    (
+        # One attempt per run of address characters, for the same reason.
+        re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        "[redacted:email]",
+    ),
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[redacted:ip]"),
     (re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b"), "[redacted:ip]"),
     (re.compile(r"[A-Za-z0-9_+/=-]{40,}"), "[redacted:opaque]"),

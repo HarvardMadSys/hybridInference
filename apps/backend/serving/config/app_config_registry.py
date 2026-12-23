@@ -839,7 +839,7 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
     _setting(
         "sms_otp_verify_per_phone_15min",
         "phone",
-        "Verification attempts for one phone per fifteen minutes.",
+        "Guesses at the codes sent to one phone per fifteen minutes.",
         "int",
         minimum=1,
     ),

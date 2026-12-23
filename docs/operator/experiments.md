@@ -208,6 +208,8 @@ audited as `experiments.create`, `.update`, `.stop`, `.delete` and
 `.settings`, and starting or widening an experiment, turning experiments on
 and raising limits are also reported as
 [dangerous administrator actions](deployment.md#administrator-activity).
+Reading a sample's text is audited as `experiments.sample.read` against the
+account whose request it is.
 
 Experiments and the three settings are in the configuration backup; restoring
 them is a security-relevant change, and a restored running experiment must end

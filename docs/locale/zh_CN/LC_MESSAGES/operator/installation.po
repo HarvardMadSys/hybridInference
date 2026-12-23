@@ -85,8 +85,8 @@ msgid "On a fresh standalone installation, `make up` starts PostgreSQL and gener
 msgstr "全新独立部署时，`make up` 会启动 PostgreSQL，并将随机生成的密码保存在 Docker 卷 `hybridinference_postgres_login` 中。启动过程不会创建 `.env` 文件。网页管理员账号在控制台单独创建。"
 
 #: ../operator/installation.md
-msgid "Keep the login volume with your database. If you already use an `.env` file or a distribution, keep its existing connection settings. For a custom login, set `DB_NAME`, `DB_USER` and `DB_PASSWORD` in the environment before the first start and supply the same values on subsequent runs."
-msgstr "请保留数据库及其凭证卷。已经使用 `.env` 文件或发行版的部署应沿用原连接配置。要自定义连接信息，请在首次启动前设置环境变量 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`，后续运行时继续提供相同的值。"
+msgid "Keep the login volume with your database. You can add an `.env` file later for ports, bind addresses or `ADMIN_TWO_FACTOR_REQUIRED`: while it names none of `DB_NAME`, `DB_USER` and `DB_PASSWORD`, the generated login stays in use. If you already use an `.env` file or a distribution, keep its existing connection settings. For a custom login, set all three in the environment before the first start and supply the same values on subsequent runs."
+msgstr "请保留数据库及其凭证卷。之后可以添加 `.env` 文件来设置端口、绑定地址或 `ADMIN_TWO_FACTOR_REQUIRED`：只要其中没有 `DB_NAME`、`DB_USER` 和 `DB_PASSWORD`，就会继续使用自动生成的凭证。已经使用 `.env` 文件或发行版的部署应沿用原连接配置。要自定义连接信息，请在首次启动前在环境变量中设置这三项，后续运行时继续提供相同的值。"
 
 #: ../operator/installation.md:35
 msgid ""

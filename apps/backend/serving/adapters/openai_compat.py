@@ -2054,7 +2054,7 @@ class OpenAICompatAdapter(BaseAdapter):
                             if formatted:
                                 yield formatted
 
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         logger.warning(f"[OpenAICompat] Failed to parse chunk: {data_str[:100]}")
 
             if not saw_done and not saw_terminal_finish_reason:

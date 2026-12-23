@@ -20,8 +20,10 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
-from serving.servers.deps import AppServices, verify_admin_access
+from serving.audit import AuditActor, AuditTarget
+from serving.servers.deps import AppServices, get_admin_audit_actor, verify_admin_access
 from serving.servers.routers import admin
+from serving.storage.base import OperationalStore
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -42,7 +44,7 @@ def _make_db_pools_with_capture() -> tuple[Any, dict[str, list[Any]]]:
         if "COUNT(*)" in query:
             return {"total": 0}
         # /content endpoint shape
-        if "SELECT prompt, response FROM api_logs" in query:
+        if "SELECT prompt, response, user_id FROM api_logs" in query:
             # Default: not found; tests override per-call via side_effect when
             # they need a row to come back.
             return None
@@ -88,8 +90,11 @@ def admin_app_with_capture() -> tuple[FastAPI, dict[str, list[Any]], Any]:
     logger, calls = _make_db_pools_with_capture()
     router = FixedRouter()
     app = FastAPI(title="Admin Recent Requests Perf Test")
-    app.state.services = AppServices(router=router, db_pools=logger)  # type: ignore[attr-defined]
+    app.state.services = AppServices(  # type: ignore[attr-defined]
+        router=router, db_pools=logger, operational_store=MagicMock(spec=OperationalStore)
+    )
     app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
+    app.dependency_overrides[get_admin_audit_actor] = lambda: AuditActor.admin("admin-1", None)
     app.include_router(admin.router)
     return app, calls, logger
 
@@ -332,20 +337,39 @@ async def test_list_response_omits_prompt_and_response(admin_client_capture):
 
 
 @pytest.mark.asyncio
-async def test_content_returns_prompt_and_response(admin_client_capture):
+@pytest.mark.parametrize("stored", [True, False])
+async def test_content_is_returned_with_an_audit_row(
+    admin_client_capture, admin_app_with_capture, stored
+):
     client, _calls, logger = admin_client_capture
+    audit = admin_app_with_capture[0].state.services.operational_store.log_admin_action
     conn = await logger.pool.acquire().__aenter__()
 
     async def _fake_fetchrow(query: str, *_args: Any) -> Any:
-        if "SELECT prompt, response FROM api_logs" in query:
-            return {"prompt": "hello", "response": "world"}
+        if "SELECT prompt, response, user_id FROM api_logs" in query:
+            content = {"prompt": "hello", "response": "world"}
+            return (content if stored else dict.fromkeys(content)) | {"user_id": "u-1"}
         return None
 
     conn.fetchrow = AsyncMock(side_effect=_fake_fetchrow)
 
     resp = await client.get("/admin/recent-requests/req-abc/content")
     assert resp.status_code == 200, resp.text
+    if not stored:
+        assert resp.json()["prompt"] is None
+        audit.assert_not_awaited()
+        return
     assert resp.json() == {"prompt": "hello", "response": "world", "reasoning_content": None}
+    audit.assert_awaited_once()
+    row = audit.await_args.kwargs
+    assert row["action"] == "recent_requests.content.read"
+    assert row["target"] == AuditTarget.user("u-1")
+    assert row["details"] == {"request_id": "req-abc"}
+
+    # Content whose read cannot be recorded is not returned.
+    audit.side_effect = RuntimeError("audit log unavailable")
+    with pytest.raises(RuntimeError, match="audit log unavailable"):
+        await client.get("/admin/recent-requests/req-abc/content")
 
 
 @pytest.mark.asyncio

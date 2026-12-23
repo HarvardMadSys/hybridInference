@@ -157,8 +157,58 @@ async def test_unresolved_verifications_are_not_counted_per_address(phone_store)
 
 
 async def test_an_unresolved_verification_keeps_the_numbers_own_window(phone_store):
-    results = [await _consume(phone_store, ip=None, phone_limit=3) for _ in range(5)]
-    assert results == ["invalid"] * 3 + ["rate_limited"] * 2
+    """The window bounds the guesses at the number's codes, a later code's included."""
+    await _issue(phone_store)
+    for _ in range(3):
+        assert await _consume(phone_store, ip=None, phone_limit=3, code_hash="wrong") == "invalid"
+    # Full: not even the right code is compared, for this code or the next.
+    assert await _consume(phone_store, ip=None, phone_limit=3) == "invalid"
+    await _issue(phone_store, cooldown=0)
+    assert await _consume(phone_store, ip=None, phone_limit=3) == "invalid"
+    async with phone_store._pool.acquire() as conn:
+        assert await conn.fetchval("SELECT attempts FROM phone_auth_codes") == 0
+    assert await _consume(phone_store, ip=None, phone_limit=4) == "ok"
+
+
+async def test_attempts_without_a_code_leave_the_numbers_window_to_its_owner(phone_store):
+    for i in range(6):
+        attempt = await _consume(phone_store, ip=f"192.0.2.{i}", phone_limit=3, code_hash="wrong")
+        assert attempt == "invalid"
+
+    await _issue(phone_store)
+
+    assert await _consume(phone_store, ip="198.51.100.7", phone_limit=3) == "ok"
+
+
+async def test_verifying_does_not_tell_which_numbers_get_codes(phone_store):
+    """A login code is kept for a number with an account, and dropped for any other."""
+
+    async def answers(phone: str, *, registered: bool) -> list[str]:
+        seen = []
+        for _ in range(3):
+            retry, challenge = await _reserve(phone_store, phone=phone, cooldown=0)
+            assert retry == 0
+            if registered:
+                assert await phone_store.activate_phone_code(challenge)
+            else:
+                await phone_store.invalidate_phone_code(challenge)
+            for _ in range(5):
+                seen.append(
+                    await _consume(
+                        phone_store,
+                        phone=phone,
+                        ip=f"addr-{registered}",
+                        code_hash="wrong",
+                        phone_limit=10,
+                        ip_limit=12,
+                    )
+                )
+        return seen
+
+    known = await answers("+8613800138001", registered=True)
+    unknown = await answers("+8613800138002", registered=False)
+
+    assert known == unknown == ["invalid"] * 12 + ["rate_limited"] * 3
 
 
 async def test_unresolved_sends_share_their_own_budget_apart_from_any_address(phone_store):

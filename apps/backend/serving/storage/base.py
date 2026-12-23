@@ -834,6 +834,10 @@ class OperationalStore(ABC):
 
         - ``api_keys`` (by ``account_id`` or ``user_id``)
         - ``auth_sessions``
+        - ``login_events`` (by ``user_id``, and rows with none that name the
+          account's current email, login name or phone)
+        - ``agent_grants``
+        - ``identity_auth_codes``
         - ``email_verification_tokens``
         - ``password_reset_tokens``
         - ``user_daily_cost``

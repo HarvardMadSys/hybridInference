@@ -12,8 +12,9 @@ import aiohttp
 from serving.stream import new_completion_id
 from serving.utils.token_utils import optional_token_count
 from serving.utils.tokens import estimate_prompt_tokens_bounded, estimate_text_tokens
+from serving.utils.tool_json import loads_tool_json
 
-from .base import BaseAdapter, UsageInfo
+from .base import BaseAdapter, UsageInfo, converts_client_body
 from .dispatch_watch import report_usage
 from .openai_compat import (
     _INCOMPLETE_STREAM_ERROR,
@@ -73,6 +74,7 @@ class GeminiAdapter(BaseAdapter):
     400 Bad Request errors from the Gemini endpoints.
     """
 
+    @converts_client_body
     def _convert_messages_to_gemini(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         """Convert OpenAI-style messages into Gemini request body.
 
@@ -167,7 +169,7 @@ class GeminiAdapter(BaseAdapter):
                         args_obj = raw_args
                     else:
                         try:
-                            args_obj = json.loads(raw_args) if raw_args else {}
+                            args_obj = loads_tool_json(raw_args) if raw_args else {}
                         except Exception:
                             args_obj = {}
                     if not isinstance(args_obj, dict):
@@ -195,7 +197,7 @@ class GeminiAdapter(BaseAdapter):
                     )
                 else:
                     try:
-                        response_payload = json.loads(raw_content or "{}")
+                        response_payload = loads_tool_json(raw_content or "{}")
                     except Exception:
                         response_payload = str(raw_content) if raw_content is not None else ""
                 # FunctionResponse.response is a Struct: Gemini refuses an array
@@ -260,6 +262,7 @@ class GeminiAdapter(BaseAdapter):
 
         return config
 
+    @converts_client_body
     def _convert_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Convert OpenAI tool definitions to Gemini functionDeclarations.
 
@@ -344,6 +347,7 @@ class GeminiAdapter(BaseAdapter):
 
         return [{"functionDeclarations": declarations}] if declarations else []
 
+    @converts_client_body
     def _apply_tool_config(self, params: dict[str, Any]) -> dict[str, Any]:
         """Translate OpenAI tool_choice to Gemini toolConfig when applicable."""
         tool_choice = params.get("tool_choice")

@@ -189,6 +189,11 @@ async def test_instance_concurrent_writers_and_rollback(monkeypatch, tmp_path, d
                 == 6
             )
 
+            edited = await pool.fetchval(
+                "SELECT details FROM admin_audit_log WHERE action = 'nimbus.edit'"
+            )
+            assert json.loads(edited)["target_changed"] is False
+
             # Static lease legs also support a model-level opt-in, with no runtime
             # engines. Fixed removes the overlay and leaves the cloud marker intact.
             catalog["models"][0]["route"].append(

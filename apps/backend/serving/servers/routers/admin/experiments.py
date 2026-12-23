@@ -374,15 +374,25 @@ async def list_experiment_pairs(
 async def get_experiment_pair(
     experiment_id: str,
     shadow_request_id: str = Query(..., min_length=1, max_length=256),
-    _admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
     services=Depends(get_services),
     op_store=Depends(get_operational_store),
 ) -> ExperimentSample:
     """One sample of an experiment, by its shadow's request id, with its text if any was kept.
 
     The ``experiment`` entry of the user's request in the request log names it.
+    A read that returns text is audited against the account whose request it is.
     """
     control.require_db(op_store)
-    return await control.get_pair(
+    sample = await control.get_pair(
         services, op_store, experiment_id, shadow_request_id=shadow_request_id
     )
+    if sample.text is not None:
+        await log_admin_action(
+            op_store,
+            action="experiments.sample.read",
+            actor=actor,
+            target=AuditTarget.user(sample.user_id) if sample.user_id else None,
+            details={"experiment_id": experiment_id, "shadow_request_id": shadow_request_id},
+        )
+    return sample

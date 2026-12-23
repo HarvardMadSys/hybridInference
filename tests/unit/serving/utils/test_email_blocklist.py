@@ -9,7 +9,9 @@ another domain. The disposable domains are a copy of a community list, which
 
 import re
 
+import idna
 import pytest
+from pydantic import validate_email
 
 from ops.dev import update_disposable_email_domains as update
 from serving.utils.email_blocklist import (
@@ -44,6 +46,15 @@ def test_every_listed_domain_blocks_its_subdomains():
     for domain in BLOCKED_EMAIL_DOMAINS:
         assert is_email_domain_blocked(f"a@{domain}"), domain
         assert is_email_domain_blocked(f"a@mail.{domain}"), domain
+
+
+def test_an_internationalized_listed_domain_is_blocked_as_validation_writes_it():
+    """``EmailStr`` turns ``xn--`` labels into Unicode before the check sees them."""
+    written = [f"a@{idna.decode('xn--5nx')}.cc", f"a@mail.{idna.decode('xn--5nx')}.cc"]
+
+    assert "xn--5nx.cc" in BLOCKED_EMAIL_DOMAINS
+    assert validate_email("a@xn--5nx.cc")[1] == written[0]
+    assert all(is_email_domain_blocked(email) for email in written)
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,11 @@ PHONE_LAST_SIGN_IN = "last_sign_in"
 #: nor ``"unknown"``, which an earlier release counted as one client's address.
 UNRESOLVED_IP = "unresolved"
 
+#: The ``phone_auth_attempts.phone`` of a verification that was not a guess at
+#: a code: the number had none to guess, or its window was full. Such an
+#: attempt counts for the client's address, never against the number.
+NO_LIVE_CODE = ""
+
 
 async def _lock(conn: Any, phone: str, ip: str | None, kind: str) -> None:
     # Global ordering prevents deadlocks when requests share one quota key.
@@ -261,6 +266,15 @@ class PostgresPhoneAuthMixin:
         *ip* is the client's address bucket, or None when it could not be
         resolved: the attempt is then limited by the number's window and the
         code's attempts alone, and recorded under :data:`UNRESOLVED_IP`.
+
+        The number's window (*phone_limit* per 15 minutes) counts guesses at a
+        code sent to it and still good. Any other attempt could not succeed,
+        so it takes nothing from the number: its owner's next code still
+        works. Past the window a code is not compared, and the answer is
+        ``"invalid"``, as for a number without a code. Saying
+        ``"rate_limited"`` there would tell which numbers codes are sent to,
+        that is, which have an account; only the address's limit says it, and
+        that counts every attempt alike.
         """
         ip_key = ip if ip is not None else UNRESOLVED_IP
         async with self._pool.acquire() as conn, conn.transaction():
@@ -288,15 +302,8 @@ class PostgresPhoneAuthMixin:
                 phone,
                 ip,
             )
-            if stats["phone_count"] >= phone_limit or (
-                ip is not None and stats["ip_count"] >= ip_limit
-            ):
+            if ip is not None and stats["ip_count"] >= ip_limit:
                 return "rate_limited"
-            await conn.execute(
-                "INSERT INTO phone_auth_attempts(phone, ip, kind) VALUES ($1, $2, 'verify')",
-                phone,
-                ip_key,
-            )
             row = await conn.fetchrow(
                 "SELECT *, expires_at > NOW() AS unexpired FROM phone_auth_codes "
                 "WHERE phone = $1 AND purpose = $2 AND user_id = $3 FOR UPDATE",
@@ -304,13 +311,20 @@ class PostgresPhoneAuthMixin:
                 purpose,
                 user_id or "",
             )
-            if (
-                not row
-                or not row["active"]
-                or not row["unexpired"]
-                or row["consumed_at"]
-                or row["attempts"] >= max_attempts
-            ):
+            guess = (
+                row
+                and row["active"]
+                and row["unexpired"]
+                and not row["consumed_at"]
+                and row["attempts"] < max_attempts
+                and stats["phone_count"] < phone_limit
+            )
+            await conn.execute(
+                "INSERT INTO phone_auth_attempts(phone, ip, kind) VALUES ($1, $2, 'verify')",
+                phone if guess else NO_LIVE_CODE,
+                ip_key,
+            )
+            if not guess:
                 return "invalid"
             valid = hmac.compare_digest(row["code_hash"], code_hash)
             await conn.execute(

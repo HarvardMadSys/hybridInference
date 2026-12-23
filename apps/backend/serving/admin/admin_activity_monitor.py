@@ -161,6 +161,13 @@ DANGEROUS_ACTIONS: dict[str, str] = {
 _MODEL_CREATE = "routing.provider_routes.model.create"
 _ROUTE_EDIT = "routing.provider_routes.candidate.update"
 _CATALOG_ROUTE_EDIT = "routing.provider_routes.update"
+#: The Nimbus saves that can do the same, by what each one points elsewhere.
+#: Their audit rows say ``target_changed`` too, by the rule that decides
+#: whether the save is confirmed.
+_NIMBUS_EDITS = {
+    "nimbus.model.update": "pointed a model's Nimbus routes at a new target",
+    "nimbus.edit": "pointed a Nimbus engine's KV event feed at a new address",
+}
 
 #: Experiment saves and global setting changes, dangerous when they run more of
 #: users' requests in shadow (``serving.servers.routers.admin.experiments``).
@@ -355,6 +362,8 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     # edit from a new target, so it is reported.
     if action == _CATALOG_ROUTE_EDIT and details.get("target_changed") is not False:
         return "pointed a catalog route at a new target"
+    if action in _NIMBUS_EDITS and details.get("target_changed") is not False:
+        return _NIMBUS_EDITS[action]
     if action in _EXPERIMENT_SAVES:
         # A save that runs more of users' requests in shadow, or runs something
         # new; one that narrows an experiment, or edits a stopped one, is routine.

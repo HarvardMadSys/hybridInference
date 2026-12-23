@@ -652,11 +652,12 @@ msgstr "`DELETE /admin/login-events?user_id=...` 清除某个用户的登录事�
 #, python-brace-format
 msgid ""
 "`POST /admin/users/{user_id}/hard-delete` deletes the user and their "
-"`api_logs` rows once permanent deletion is on (see [Secrets for deleting "
-"accounts](database.md#secrets-for-deleting-accounts));"
+"`api_logs` and `login_events` rows once permanent deletion is on (see "
+"[Secrets for deleting accounts](database.md#secrets-for-deleting-"
+"accounts));"
 msgstr ""
-"`POST /admin/users/{user_id}/hard-delete` 在开启永久删除后删除该用户及其 `api_logs` "
-"行（见[删除账号所用的密钥](database.md#secrets-for-deleting-accounts)）；"
+"`POST /admin/users/{user_id}/hard-delete` 在开启永久删除后删除该用户及其 `api_logs` 和 "
+"`login_events` 行（见[删除账号所用的密钥](database.md#secrets-for-deleting-accounts)）；"
 
 #: ../operator/trusted-proxies-and-client-ips.md:267
 msgid "`POST /admin/recent-requests/clear-errors` drops recent error rows."

@@ -145,6 +145,23 @@ def test_explicit_shell_login_is_kept(tmp_path, fresh_clone):
     assert not (tmp_path / ".env").exists()
 
 
+def test_a_dotenv_without_a_login_keeps_the_managed_one(tmp_path, fresh_clone):
+    """Hardening an install through ``.env`` must not cut it off from its database."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("# DB_PASSWORD=unset\nADMIN_TWO_FACTOR_REQUIRED=true\nFRONTEND_PORT=13001\n")
+    output = fresh_clone("up")
+    assert STANDALONE in output and "--env-file .env" in output
+    assert "http://localhost:13001" in output
+    assert (tmp_path / "defaults").read_text() == (
+        f"{dotenv} hybridinference hybridinference  " * 3
+    )
+    # A login named in either place is the operator's own.
+    assert STANDALONE not in fresh_clone("-n", "up", DB_PASSWORD="test-only")
+    for line in ("DB_USER=me", "export DB_PASSWORD=test-only"):
+        dotenv.write_text(f"{line}\n")
+        assert STANDALONE not in fresh_clone("-n", "up")
+
+
 def test_existing_login_and_overlays_do_not_switch_to_the_managed_volume(tmp_path, fresh_clone):
     dotenv = tmp_path / ".env"
     dotenv.write_text("DB_NAME=mydb\nDB_USER=myuser\nDB_PASSWORD=test-only\n")

@@ -307,25 +307,30 @@ def _deliver_smtp(message: EmailMessage) -> EmailDelivery:
     except Exception as e:
         logger.error(f"Failed to send email to {to_email}: {e}")
         return EmailDelivery(
-            False, _smtp_failure(e, stage, where, str(config["from_email"])), _smtp_failure_kind(e)
+            False,
+            _smtp_failure(e, stage, where, str(config["from_email"])),
+            _smtp_failure_kind(e, stage, str(config["from_email"])),
         )
 
 
-def _smtp_failure_kind(error: Exception) -> DeliveryFailure:
+def _smtp_failure_kind(error: Exception, stage: str, sender: str) -> DeliveryFailure:
     """Whose failure an SMTP error is: this recipient's, the settings', or the transport's.
 
     Only an answer that no retry changes counts against the settings: the
-    server refused the login or the sender, or does not offer what the port
-    implies. A host that cannot be found, a timeout or a failed handshake may
-    pass, so they count against the transport.
+    server refused the login or the sender for good (5xx), or does not offer
+    what the port implies. A temporary refusal (4xx), a host that cannot be
+    found, a timeout or a failed handshake may pass, so they count against the
+    transport. A server that supports no internationalized addresses says so
+    only once it is given one. With an ASCII *sender* that is the recipient's
+    failure: anyone can sign up with such an address, and it must not read as
+    mail being down.
     """
     if isinstance(error, smtplib.SMTPRecipientsRefused):
         return "recipient"
-    if isinstance(
-        error,
-        smtplib.SMTPAuthenticationError | smtplib.SMTPSenderRefused | smtplib.SMTPNotSupportedError,
-    ):
-        return "settings"
+    if isinstance(error, smtplib.SMTPNotSupportedError):
+        return "recipient" if stage == "send" and sender.isascii() else "settings"
+    if isinstance(error, smtplib.SMTPAuthenticationError | smtplib.SMTPSenderRefused):
+        return "settings" if error.smtp_code >= 500 else "transport"
     return "transport"
 
 
@@ -341,6 +346,12 @@ def _smtp_failure(error: Exception, stage: str, where: str, sender: str) -> str:
             return (
                 f"The SMTP server {where} does not offer STARTTLS. Use port 465 if it expects "
                 "TLS from the first byte, or a port that offers STARTTLS, such as 587."
+            )
+        if stage == "send":
+            whose = "the recipient's" if sender.isascii() else f"the sender address {sender}"
+            return (
+                f"The SMTP server {where} does not support internationalized email addresses, "
+                f"such as {whose}."
             )
         return f"The SMTP server {where} does not accept a login on this connection."
     if isinstance(error, smtplib.SMTPSenderRefused):

@@ -27,9 +27,11 @@ a random password in the Docker volume `hybridinference_postgres_login`. It
 never creates an `.env` file. The web administrator account is created
 separately in the console.
 
-Keep the login volume with your database. If you already use an `.env` file or
-a distribution, keep its existing connection settings. For a custom login, set
-`DB_NAME`, `DB_USER` and `DB_PASSWORD` in the environment before the first
+Keep the login volume with your database. You can add an `.env` file later for
+ports, bind addresses or `ADMIN_TWO_FACTOR_REQUIRED`: while it names none of
+`DB_NAME`, `DB_USER` and `DB_PASSWORD`, the generated login stays in use. If
+you already use an `.env` file or a distribution, keep its existing connection
+settings. For a custom login, set all three in the environment before the first
 start and supply the same values on subsequent runs.
 
 ```bash

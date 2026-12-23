@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from serving.observability.rejection_log import (
-    INFERENCE_PATH_PREFIXES,
+    _is_inference_path,
     capture_rejected_prompt,
     extract_prompt_from_body,
     log_rejection,
@@ -65,20 +65,24 @@ def runtime_off():
     return rs
 
 
-@pytest.mark.asyncio
-async def test_inference_prefixes_set():
-    """The path-filter list covers every inference route.
-
-    Both Anthropic Messages aliases must be present: the handler is
-    registered at ``/v1/messages`` and ``/anthropic/v1/messages``, so
-    omitting either drops rejections on that route.
-    """
-    assert "/v1/chat/completions" in INFERENCE_PATH_PREFIXES
-    assert "/v1/completions" in INFERENCE_PATH_PREFIXES
-    assert "/v1/embeddings" in INFERENCE_PATH_PREFIXES
-    assert "/completion" in INFERENCE_PATH_PREFIXES
-    assert "/v1/messages" in INFERENCE_PATH_PREFIXES
-    assert "/anthropic/v1/messages" in INFERENCE_PATH_PREFIXES
+@pytest.mark.parametrize(
+    ("path", "logged"),
+    [
+        ("/v1/chat/completions", True),
+        ("/v1/completions", True),
+        ("/v1/embeddings", True),
+        ("/completion", True),
+        # One handler under both aliases: a missing one drops its rejections.
+        ("/v1/messages", True),
+        ("/anthropic/v1/messages", True),
+        ("/v1/responses", True),
+        # A stored response read back is no inference request.
+        ("/v1/responses/resp_1", False),
+        ("/v1/models", False),
+    ],
+)
+def test_rejections_are_logged_on_every_inference_route(path, logged):
+    assert _is_inference_path(path) is logged
 
 
 @pytest.mark.asyncio

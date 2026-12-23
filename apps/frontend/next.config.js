@@ -20,6 +20,10 @@ console.log(`[site-ui] compiling in the ${siteUi.kind} Site UI${siteUiName}, API
 const nextConfig = {
   reactStrictMode: true,
   output: 'standalone',
+  // No page uses `next/image`: runtime branding assets render as plain `<img>`.
+  // Left at its default, `/_next/image` would still resize any same-origin
+  // image for anyone, spending CPU and a new cache file on each distinct URL.
+  images: { unoptimized: true },
   // Point Webpack at the module the resolution chose, and at the generated
   // tsconfig that describes it. Both are needed: an alias alone leaves `tsc`
   // checking the neutral UI while the build ships a distribution's, which is

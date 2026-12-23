@@ -262,7 +262,8 @@ def jsonl_download(
     body: AsyncIterator[bytes],
     *,
     headers: dict[str, str],
-    owner: str | None = None,
+    owner: str,
+    upload: bool = False,
 ) -> StreamingResponse:
     """A JSONL download, marked as the long-lived stream it is.
 
@@ -271,35 +272,30 @@ def jsonl_download(
     stop short behind a ``200``. Marked as streaming, a download gets the
     stream cap (``STREAM_REQUEST_TIMEOUT_SECONDS``) instead, as SSE does.
 
-    A body rendered from a batch's rows names its *owner*: it then takes one
-    of this process's download slots while it runs (see
-    :data:`serving.batch.delivery.MAX_DOWNLOADS`), and with none free the
-    download is refused 429 before anything is read. The response closes its
-    body however it ends, which gives the slot back, and it ends once its
-    client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``, or reads
-    it more slowly than ``DOWNLOAD_MIN_BYTES_PER_SECOND`` on average once it is
-    ``DOWNLOAD_RATE_GRACE_SECONDS`` behind that pace.
+    While it runs, a download takes one of this process's slots for its
+    *owner*, the user downloading: those of
+    :data:`serving.batch.delivery.MAX_DOWNLOADS`, or, for an *upload* sent
+    back as stored, of :data:`~serving.batch.delivery.MAX_UPLOAD_DOWNLOADS`.
+    With none free it is refused 429 before anything is read. The response
+    closes its body however it ends, which gives the slot back, and it ends
+    once its client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``,
+    or reads it more slowly than ``DOWNLOAD_MIN_BYTES_PER_SECOND`` on average
+    once it is ``DOWNLOAD_RATE_GRACE_SECONDS`` behind that pace.
     """
-    send_timeout = None
-    min_send_rate = None
-    if owner is not None:
-        held = hold_download(body, owner)
-        if held is None:
-            raise HTTPException(
-                429,
-                "Too many batch downloads at once; wait for one to finish and try again",
-                headers={"Retry-After": str(DOWNLOAD_RETRY_AFTER_SECONDS)},
-            )
-        body = held
-        send_timeout = DOWNLOAD_SEND_TIMEOUT_SECONDS
-        min_send_rate = DOWNLOAD_MIN_BYTES_PER_SECOND or None
+    held = hold_download(body, owner, upload=upload)
+    if held is None:
+        raise HTTPException(
+            429,
+            "Too many batch downloads at once; wait for one to finish and try again",
+            headers={"Retry-After": str(DOWNLOAD_RETRY_AFTER_SECONDS)},
+        )
     request.scope.setdefault("state", {})[STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
     return ClosingStreamingResponse(
-        body,
+        held,
         media_type="application/jsonl",
         headers=headers,
-        send_timeout=send_timeout,
-        min_send_rate=min_send_rate,
+        send_timeout=DOWNLOAD_SEND_TIMEOUT_SECONDS,
+        min_send_rate=DOWNLOAD_MIN_BYTES_PER_SECOND or None,
         send_rate_grace=DOWNLOAD_RATE_GRACE_SECONDS,
     )
 
@@ -582,7 +578,8 @@ async def file_content(
     }
     if row.get("sha256"):
         headers["etag"] = f'"{row["sha256"]}"'
-    if row.get("kind") == "upload":
+    upload = row.get("kind") == "upload"
+    if upload:
         body = stream_upload(store=store, file_store=file_store, file_id=file_id)
     else:
         batch_id = row.get("batch_id")
@@ -597,8 +594,7 @@ async def file_content(
                 expected=row,
             )
         )
-        return jsonl_download(request, body, headers=headers, owner=_owner(user_ctx))
-    return jsonl_download(request, body, headers=headers)
+    return jsonl_download(request, body, headers=headers, owner=_owner(user_ctx), upload=upload)
 
 
 async def _guarded(stream: Any) -> Any:

@@ -16,7 +16,9 @@ import json
 from contextlib import suppress
 from typing import Any
 
-from .base import UsageInfo
+from serving.utils.tool_json import loads_tool_json
+
+from .base import UsageInfo, converts_client_body
 
 # ---------------------------------------------------------------------------
 # Image constants
@@ -137,6 +139,7 @@ def convert_content_blocks(content: str | list[Any] | Any) -> list[dict[str, Any
     return [{"type": "text", "text": str(content)}]
 
 
+@converts_client_body
 def extract_system(messages: list[dict[str, Any]]) -> str | None:
     """Extract system text from input messages if present."""
     parts: list[str] = []
@@ -160,6 +163,7 @@ def extract_system(messages: list[dict[str, Any]]) -> str | None:
     return joined if joined else None
 
 
+@converts_client_body
 def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI tool format to Claude tool format."""
     claude_tools = []
@@ -177,6 +181,7 @@ def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return claude_tools
 
 
+@converts_client_body
 def convert_tool_choice(tool_choice: str | dict[str, Any] | None, payload: dict[str, Any]) -> None:
     """Convert OpenAI tool_choice to Claude format, mutating payload in place.
 
@@ -196,6 +201,7 @@ def convert_tool_choice(tool_choice: str | dict[str, Any] | None, payload: dict[
             payload["tool_choice"] = {"type": "tool", "name": func_name}
 
 
+@converts_client_body
 def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI-format messages to Claude format.
 
@@ -239,7 +245,7 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     name = func.get("name")
                     args_raw = func.get("arguments") or "{}"
                     try:
-                        args_obj = json.loads(args_raw)
+                        args_obj = loads_tool_json(args_raw)
                     except Exception:
                         args_obj = {}
                     tool_id = tc.get("id")

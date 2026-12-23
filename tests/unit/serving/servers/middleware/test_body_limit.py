@@ -429,6 +429,7 @@ async def test_routes_that_read_after_authentication_keep_the_general_limit(path
         ("/internal/playground/chat", None),
         ("/internal/playground/responses", None),
         ("/internal/playground/messages", None),
+        ("/internal/openinfra/ingest", None),
         ("/internal/playground/models", CONTROL_MAX_BODY_BYTES),
     ],
 )
