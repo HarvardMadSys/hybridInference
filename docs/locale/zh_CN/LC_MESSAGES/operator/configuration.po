@@ -263,15 +263,12 @@ msgstr "从读取 YAML 文件的版本升级时："
 
 #: ../operator/configuration.md:67
 msgid ""
-"The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` "
-"and `ROUTING_POLICY`, unless an administrator has already saved them, and"
-" moves embedded credentials into secret settings (`CATALOG_SECRET_*`). A "
-"catalog the old release couldn't run registers no model; Admin and the "
-"log say why."
-msgstr ""
-"升级迁移会把 `route_catalog` 中的行复制到 `MODEL_CATALOG` 和 "
-"`ROUTING_POLICY`（除非管理员已经保存过它们），并把内嵌的凭据移到秘密设置项中（`CATALOG_SECRET_*`）。旧版本无法运行的目录不会注册任何模型；Admin"
-" 和日志会给出原因。"
+"The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and "
+"`ROUTING_POLICY`, unless an administrator has already saved them, and moves "
+"embedded credentials into secret settings (`CATALOG_SECRET_*`). An invalid "
+"model is skipped, and a catalog that's invalid as a whole registers no "
+"model; Admin and the log say why."
+msgstr "升级迁移会把 `route_catalog` 中的行复制到 `MODEL_CATALOG` 和 `ROUTING_POLICY`（除非管理员已经保存过它们），并把内嵌的凭据移到秘密设置项中（`CATALOG_SECRET_*`）。无效的模型会被跳过；整体无效的目录不会注册任何模型。Admin 和日志会给出原因。"
 
 #: ../operator/configuration.md:71
 msgid ""

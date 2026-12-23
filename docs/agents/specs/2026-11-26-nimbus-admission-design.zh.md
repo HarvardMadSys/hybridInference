@@ -2,6 +2,7 @@
 
 - 日期：2026-11-26
 - 协议更新（2026-12-20）：网关使用 `llm-nimbus` 0.3.0 的租约协议。原有 HTTP 代理接法已移除。配置与迁移步骤见[路由指南](../../operator/routing.md#nimbus-admission)。
+- 前序设计：[可组合的 Hybrid Routing 设计](2026-09-14-composable-hybrid-routing-design.zh.md)。
 
 ## 1. 结论
 
