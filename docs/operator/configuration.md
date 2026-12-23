@@ -434,8 +434,10 @@ the reason in the console, and broadcasts record it per recipient.
 
 Cancelling a broadcast that is already sending stops it before its next batch;
 mail already sent stays sent. If the gateway is killed during a broadcast, the
-broadcast stays `sending` and nothing resumes it: cancel it, then send a new one
-to the recipients still pending.
+broadcast stays `sending` and nothing resumes it: cancel it under **Send
+History**. Recipients still marked `pending` were not reached, except that up to
+50 of them, the batch being sent, may have got the mail. A new broadcast goes to
+everyone its roles and statuses select; it can't be limited to those pending.
 
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,

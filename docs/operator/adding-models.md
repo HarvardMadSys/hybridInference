@@ -320,7 +320,7 @@ are in [Route configuration](#route-configuration).
 
 Token prices are numbers, 0 or more; Admin refuses to save a model with any
 other price, because its requests would go uncharged. A cache price that is
-absent, `null` or empty bills those tokens at the `prompt` price.
+absent, `null`, empty or `0` bills those tokens at the `prompt` price.
 
 A request is charged its route's `pricing`: one price per kind of token,
 regardless of what the request asks for. `input_cache_writes` is a five-minute

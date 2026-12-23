@@ -10,7 +10,7 @@ Portraits are built from a random sample of the account's user turns, sent to an
 
 ## When an account is portrayed
 
-Every 10 minutes one replica sweeps the current and previous UTC day. An account gets one portrait a day once that day's spend reaches **Daily spend** (USD, default `1.00`, from `user_daily_cost`). At most **Accounts per day** accounts are portrayed daily, biggest spenders first, at most 20 per sweep and three at a time. An account that got its portrait keeps its place in the count, so one that overtakes it later in the day gets none once the places are taken.
+Every 10 minutes one replica sweeps the current and previous UTC day. An account gets one portrait a day once that day's spend reaches **Daily spend** (USD, default `1.00`, from `user_daily_cost`). At most **Accounts per day** accounts are portrayed daily, biggest spenders first, at most 20 per sweep and three at a time. Every account tried that day keeps its place in the count, also when the portrait failed or there was no content to describe, so one that overtakes it later in the day gets none once the places are taken.
 
 For each account the sweep:
 
