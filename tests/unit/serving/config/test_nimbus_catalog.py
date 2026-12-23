@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from llm_nimbus.manager.contract import lease_path
 
 from routing.endpoints import route_id_for_adapter
 from routing.routers import FixedRouter
@@ -17,7 +18,6 @@ from serving.config import app_config, nimbus_catalog as catalog
 from serving.config.app_config_store import ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
 from serving.config.route_states import RouteState, RouteStateResolver
-from serving.nimbus_manager.contract import lease_path
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import FakeAppConfigStore

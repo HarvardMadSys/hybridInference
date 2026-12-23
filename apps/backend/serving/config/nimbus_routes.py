@@ -10,11 +10,11 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
+from llm_nimbus.manager.contract import lease_path, managed_id, normalize_engine_url
 from pydantic import BaseModel, ConfigDict, Field
 from yarl import URL
 
 from serving.adapters.base import validate_admission_lease_socket
-from serving.nimbus_manager.contract import lease_path, managed_id, normalize_engine_url
 
 SETTING_KEY = "nimbus_model_routes"
 

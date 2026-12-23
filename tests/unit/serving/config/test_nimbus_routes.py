@@ -8,9 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from llm_nimbus.manager.contract import lease_path
 
 from serving.config import nimbus_routes as routes
-from serving.nimbus_manager.contract import lease_path
 from tests.fixtures.nimbus import nimbus_backup_setting
 
 EMPTY = {"instances": {}}

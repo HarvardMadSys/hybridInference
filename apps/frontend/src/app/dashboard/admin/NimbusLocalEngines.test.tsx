@@ -293,6 +293,23 @@ describe('Nimbus management', () => {
     expect(body()).toMatchObject({ strategy: 'fixed', engines: [{ ...ext, disabled: true }] });
   });
 
+  it('explains loopback addresses without rewriting the engine URL', async () => {
+    snapshot.instances = [];
+    snapshot.model.engines = [];
+    show();
+    await screen.findByText('No local routes configured.');
+    fireEvent.click(button('Add local engine'));
+    for (const host of ['localhost', '127.0.0.1', '[::1]']) {
+      const url = `http://${host}:30000`;
+      change('SGLang Engine URL', url);
+      expect(screen.getByLabelText('SGLang Engine URL')).toHaveValue(url);
+      expect(screen.getByText(/host\.docker\.internal/)).toBeVisible();
+    }
+    change('SGLang Engine URL', 'http://localhost.example.org:30000');
+    expect(screen.queryByText(/host\.docker\.internal/)).toBeNull();
+    expect(writes()).toHaveLength(0);
+  });
+
   it('adds an external engine without creating a managed process or changing policy', async () => {
     snapshot.instances = [];
     snapshot.model.engines = [];
