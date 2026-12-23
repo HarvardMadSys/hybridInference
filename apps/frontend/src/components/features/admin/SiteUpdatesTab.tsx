@@ -18,6 +18,7 @@ import {
   updateSiteUpdate,
 } from '@/lib/api/admin';
 import { gatewayValidationFields } from '@/lib/api/detail';
+import { useLeaveGuard } from '@/app/dashboard/admin/useLeaveGuard';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { AdminEmptyState, AdminLoading, AdminSection, AdminSpinner } from './AdminPrimitives';
 import {
@@ -280,6 +281,7 @@ export function SiteUpdatesTab() {
   const unsaved =
     !editingGone &&
     (Object.keys(EMPTY_FORM) as (keyof SiteUpdateInput)[]).some((key) => form[key] !== saved[key]);
+  useLeaveGuard(unsaved ? 1 : 0);
 
   function switchTo(u: SiteUpdateItem) {
     setEditingId(u.id);

@@ -347,16 +347,19 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
         setStep(1);
       } else if (error.code === 'invalid_file' && error.report) {
         const { draft: now, identified: report } = latest.current;
-        setCheckedState({ key: configKey(now, report), report: error.report });
-        setStep(3);
-      } else if (
-        error.code === 'credential_changed' ||
-        error.code === 'no_worker_credential' ||
-        error.code === 'model_resolution_changed'
-      ) {
+        // The review draws only for an identified file: a submission recovered
+        // before its file was read again leaves the page where it is.
+        if (report?.source.id === error.report.source.id) {
+          setCheckedState({ key: configKey(now, report), report: error.report });
+          setStep(3);
+        }
+      } else if (error.code === 'no_worker_credential') {
+        // What was checked still stands; the review says how to get a key.
+        void refreshContext();
+      } else if (error.code === 'credential_changed' || error.code === 'model_resolution_changed') {
         void refreshContext();
         setCheckedState(null);
-        setStep(error.code === 'no_worker_credential' ? 3 : 2);
+        setStep(2);
       }
       setNotice(refusalText(error, t));
       submission.reset();
@@ -651,7 +654,12 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
               onPick={(file) => {
                 newSelection();
                 setIdentified(null);
-                setDraft((current) => ({ ...current, source: file, typeChoice: null }));
+                setDraft((current) => ({
+                  ...current,
+                  source: file,
+                  typeChoice: null,
+                  name: current.nameEdited ? current.name : '',
+                }));
                 void identify(file);
               }}
               onDeleted={(fileId) => {

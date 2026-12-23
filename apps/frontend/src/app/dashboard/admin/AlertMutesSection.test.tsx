@@ -3,7 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { chooseOption } from '@/test-utils/select';
+import { chooseOption, openOptions, optionLabels } from '@/test-utils/select';
 
 import { AlertMutesSection } from './AlertMutesSection';
 
@@ -79,6 +79,22 @@ describe('AlertMutesSection', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('offers a capped type only the durations it allows on a phone too', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      vi.mocked(listAlertMutes).mockResolvedValue({ types: [dangerous] });
+      render(<AlertMutesSection onToast={vi.fn()} />);
+      openOptions(await screen.findByRole('combobox'));
+      expect(optionLabels()).toEqual(['1 hour', '24 hours']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('mutes a type for the chosen duration', async () => {

@@ -261,6 +261,41 @@ async def test_token_usage_24h_happy_path(pool):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_token_usage_order_counts_cached_and_reasoning_tokens_once(pool):
+    """Reasoning counts when it is reported beside the output, not inside it."""
+    bucket = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+    for model_id, input_tokens, cached, reasoning in (
+        ("cache-heavy", 1_000, 900, 100),
+        ("larger", 1_100, 0, 0),
+        ("thinking", 1_000, 0, 5_000),
+    ):
+        await _seed(
+            pool,
+            provider="p1",
+            model_id=model_id,
+            bucket=bucket,
+            input_tokens=input_tokens,
+            output_tokens=100,
+            cached=cached,
+            reasoning=reasoning,
+            cost=0.001,
+        )
+
+    app = provider_stats.app(pool)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/admin/api/provider-token-usage", params={"range": "24h"})
+
+    assert resp.status_code == 200, resp.text
+    assert [row["model_id"] for row in resp.json()["rows"]] == [
+        "thinking",
+        "larger",
+        "cache-heavy",
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_token_usage_empty_window_returns_zero_totals(pool):
     """No rows in window -> 200 with rows=[] and zero totals."""
 

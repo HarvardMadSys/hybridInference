@@ -105,6 +105,7 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
 const NimbusDecisionsPanel = dynamic(
@@ -2306,6 +2307,10 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     [],
   );
   const panelOpen = panelEditing.offload || editingEngine;
+  // An engine being edited guards itself (NimbusInstanceEditor).
+  useLeaveGuard(
+    inlineChanged || panelEditing.offload || editingRoute !== null || createFormOpen ? 1 : 0,
+  );
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.

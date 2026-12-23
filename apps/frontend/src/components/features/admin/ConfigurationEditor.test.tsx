@@ -2693,6 +2693,21 @@ describe('an administrator who confirms through single sign-on', () => {
     expect(settle).toHaveBeenCalledWith();
   });
 
+  it('adds a variable without a password, and spends the confirmation', async () => {
+    const settle = confirmedSso();
+    await renderTab();
+    fireEvent.click(screen.getByRole('button', { name: 'Add variable' }));
+    const form = screen.getByRole('form', { name: 'Add variable' });
+    expect(within(form).queryByLabelText('Your password')).not.toBeInTheDocument();
+    fireEvent.change(within(form).getByLabelText('Name'), { target: { value: 'MY_REGION' } });
+    fireEvent.change(within(form).getByLabelText('Value'), { target: { value: 'eu' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Add variable' }));
+
+    await waitFor(() => expect(patchConfig).toHaveBeenCalledTimes(1));
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(settle).toHaveBeenCalledWith();
+  });
+
   it('sends nothing when one save would need it twice: two resets, or a reset and a change', async () => {
     const settle = confirmedSso();
     await renderTab(guardedConfig());

@@ -11,6 +11,13 @@ import { APIError } from '@/lib/utils/errors';
 import { UserTable } from './UserTable';
 import type { UserRow } from './types';
 
+/** Whether the page asks before it is left. */
+function guarded(): boolean {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
 const cnyConfig = { ...buildTimeSiteConfig, accounting: { currency: 'CNY' as const } };
 
 vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
@@ -607,8 +614,10 @@ describe('UserTable admin note', () => {
     fireEvent.change(textarea, { target: { value: '  old note ' } });
     expect(screen.queryByRole('button', { name: 'Save changes to admin note' })).toBeNull();
 
+    expect(guarded()).toBe(false);
     fireEvent.change(textarea, { target: { value: 'new note' } });
     expect(screen.getByText('1 unsaved change')).toBeVisible();
+    expect(guarded()).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Discard changes to admin note' }));
     expect(textarea).toHaveValue('old note');
     expect(screen.queryByRole('button', { name: 'Save changes to admin note' })).toBeNull();
@@ -990,6 +999,15 @@ describe('UserDetailPanel service account key', () => {
     });
     // The detail is read again, so the panel names the new prefix.
     await waitFor(() => expect(getUserDetail).toHaveBeenCalledTimes(2));
+
+    // It says "Copied" only once the key was.
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(null);
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy failed' }));
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+    expect(writeText).toHaveBeenLastCalledWith('hyi-newsecretvalue');
 
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByLabelText('New API key')).not.toBeInTheDocument();
