@@ -22,6 +22,7 @@ import {
   previewBroadcast,
   sendTestBroadcastEmail,
 } from '@/lib/api/admin';
+import { gatewayValidationFields } from '@/lib/api/detail';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { relTime } from '@/lib/utils/formatTime';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -67,6 +68,19 @@ const STATUS_LABELS: Record<string, string> = {
   pending_approval: 'Pending approval',
   rejected: 'Rejected',
 };
+
+/**
+ * The filters that need a choice, in form order, and what to do about an empty
+ * one: the gateway refuses it, as it would match nobody.
+ */
+const AUDIENCE_ERRORS = {
+  target_roles: 'Choose at least one role.',
+  target_statuses: 'Choose at least one status.',
+} as const;
+
+type AudienceField = keyof typeof AUDIENCE_ERRORS;
+
+const AUDIENCE_FIELDS = Object.keys(AUDIENCE_ERRORS) as AudienceField[];
 
 /** A recipient preview, with the request it was computed for. */
 type CountedPreview = BroadcastPreviewResponse & { key: string };
@@ -126,6 +140,24 @@ export function BroadcastsTab() {
   };
   const [bcTargetRoles, setBcTargetRoles] = useState<string[]>([...BROADCAST_ROLES]);
   const [bcTargetStatuses, setBcTargetStatuses] = useState<string[]>(['active']);
+  // The filters that were refused, each until it is changed. A refusal moves
+  // focus to the first of them.
+  const [refusedAudience, setRefusedAudience] = useState<readonly AudienceField[]>([]);
+  const focusRefused = useRef(false);
+  const audienceRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!focusRefused.current) return;
+    focusRefused.current = false;
+    audienceRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [refusedAudience]);
+
+  const refuseAudience = (fields: readonly AudienceField[]) => {
+    focusRefused.current = fields.length > 0;
+    setRefusedAudience(fields);
+  };
+  const acceptAudience = (field: AudienceField) =>
+    setRefusedAudience((prev) => prev.filter((f) => f !== field));
   // Optional spend gate: only email users who have spent more than this many
   // accounting currency today (UTC). Empty string means no spend filter.
   const [bcMinSpendToday, setBcMinSpendToday] = useState('');
@@ -181,10 +213,30 @@ export function BroadcastsTab() {
 
   const fieldId = (name: string) => `${baseId}-${name}`;
 
+  /** Whether every filter has a choice; if not, says so on the empty ones. */
+  function checkAudience(request: BroadcastPreviewRequest): boolean {
+    const empty = AUDIENCE_FIELDS.filter((field) => request[field].length === 0);
+    refuseAudience(empty);
+    return empty.length === 0;
+  }
+
+  /**
+   * Show why a request failed. The gateway's 422 names the fields it refused
+   * ("Invalid request: body.target_roles"): a filter gets its own message, and
+   * only what no filter can show is a notification.
+   */
+  function showFailure(message: string) {
+    const refused = gatewayValidationFields(message) ?? [];
+    const shown = AUDIENCE_FIELDS.filter((field) => refused.includes(field));
+    refuseAudience(shown);
+    if (shown.length === 0 || shown.length < refused.length) toast.error(message);
+  }
+
   async function countRecipients(
     request: BroadcastPreviewRequest,
     key: string,
   ): Promise<CountedPreview | null> {
+    if (!checkAudience(request)) return null;
     setBcPreviewLoading(true);
     try {
       const res = await previewBroadcast(request);
@@ -192,7 +244,7 @@ export function BroadcastsTab() {
       setBcPreview(counted);
       return counted;
     } catch (err) {
-      toast.error(getErrorMessage(err));
+      showFailure(getErrorMessage(err));
       return null;
     } finally {
       setBcPreviewLoading(false);
@@ -269,6 +321,7 @@ export function BroadcastsTab() {
   async function sendTest() {
     if (busy || isSpendInvalid) return;
     const request = previewRequest;
+    if (!checkAudience(request)) return;
     const failure = await confirmation.perform({
       key: TEST_SEND,
       run: async () => {
@@ -276,7 +329,7 @@ export function BroadcastsTab() {
         toast.success('Test email sent to your address');
       },
     });
-    if (failure) toast.error(failure);
+    if (failure) showFailure(failure);
   }
 
   function confirmCancel(bc: BroadcastListItem) {
@@ -547,8 +600,12 @@ export function BroadcastsTab() {
                 <h3 className={FIELD_LABEL}>Audience &amp; delivery</h3>
 
                 {/* Recipient filters */}
-                <div className="grid grid-cols-2 gap-6">
-                  <fieldset>
+                <div ref={audienceRef} className="grid grid-cols-2 gap-6">
+                  <fieldset
+                    aria-describedby={
+                      refusedAudience.includes('target_roles') ? fieldId('roles-error') : undefined
+                    }
+                  >
                     <legend className={FORM_LABEL}>Roles</legend>
                     <div className="mt-1 space-y-1">
                       {BROADCAST_ROLES.map((role) => (
@@ -560,18 +617,35 @@ export function BroadcastsTab() {
                             type="checkbox"
                             className={CHECKBOX}
                             checked={bcTargetRoles.includes(role)}
-                            onChange={(e) =>
+                            aria-invalid={refusedAudience.includes('target_roles') || undefined}
+                            onChange={(e) => {
                               setBcTargetRoles((prev) =>
                                 e.target.checked ? [...prev, role] : prev.filter((r) => r !== role),
-                              )
-                            }
+                              );
+                              acceptAudience('target_roles');
+                            }}
                           />
                           {ROLE_LABELS[role] ?? role}
                         </label>
                       ))}
                     </div>
+                    {refusedAudience.includes('target_roles') ? (
+                      <p
+                        id={fieldId('roles-error')}
+                        className="mt-1 text-[11px] text-red-600"
+                        role="alert"
+                      >
+                        {AUDIENCE_ERRORS.target_roles}
+                      </p>
+                    ) : null}
                   </fieldset>
-                  <fieldset>
+                  <fieldset
+                    aria-describedby={
+                      refusedAudience.includes('target_statuses')
+                        ? fieldId('statuses-error')
+                        : undefined
+                    }
+                  >
                     <legend className={FORM_LABEL}>Statuses</legend>
                     <div className="mt-1 space-y-1">
                       {['active', 'suspended', 'pending_approval', 'rejected'].map((status) => (
@@ -583,18 +657,29 @@ export function BroadcastsTab() {
                             type="checkbox"
                             className={CHECKBOX}
                             checked={bcTargetStatuses.includes(status)}
-                            onChange={(e) =>
+                            aria-invalid={refusedAudience.includes('target_statuses') || undefined}
+                            onChange={(e) => {
                               setBcTargetStatuses((prev) =>
                                 e.target.checked
                                   ? [...prev, status]
                                   : prev.filter((s) => s !== status),
-                              )
-                            }
+                              );
+                              acceptAudience('target_statuses');
+                            }}
                           />
                           {STATUS_LABELS[status] ?? status}
                         </label>
                       ))}
                     </div>
+                    {refusedAudience.includes('target_statuses') ? (
+                      <p
+                        id={fieldId('statuses-error')}
+                        className="mt-1 text-[11px] text-red-600"
+                        role="alert"
+                      >
+                        {AUDIENCE_ERRORS.target_statuses}
+                      </p>
+                    ) : null}
                   </fieldset>
                 </div>
 

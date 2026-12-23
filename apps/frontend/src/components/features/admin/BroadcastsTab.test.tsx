@@ -266,6 +266,75 @@ describe('BroadcastsTab', () => {
     expectNoWrites();
   });
 
+  describe('an audience with an empty filter', () => {
+    const untick = (...names: string[]) =>
+      names.forEach((name) => fireEvent.click(screen.getByRole('checkbox', { name })));
+
+    it.each(['Preview and count', 'Send test to me', 'Send now'])(
+      'says on Roles to choose one, and sends nothing, on %s',
+      async (button) => {
+        await renderComposed();
+        untick('Free', 'Pro', 'Internal', 'Admin');
+        fireEvent.click(screen.getByRole('button', { name: button }));
+
+        const roles = screen.getByRole('group', { name: 'Roles' });
+        expect(within(roles).getByRole('alert')).toHaveTextContent('Choose at least one role.');
+        expect(roles).toHaveAccessibleDescription('Choose at least one role.');
+        expect(screen.getByRole('checkbox', { name: 'Free' })).toBeInvalid();
+        expect(screen.getByRole('checkbox', { name: 'Free' })).toHaveFocus();
+        expect(previewBroadcast).not.toHaveBeenCalled();
+        expect(toast.error).not.toHaveBeenCalled();
+        expectNoWrites();
+      },
+    );
+
+    it('marks both empty filters, and clears each as it is changed', async () => {
+      await renderComposed();
+      untick('Free', 'Pro', 'Internal', 'Admin', 'Active');
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      expect(screen.getAllByRole('alert').map((alert) => alert.textContent)).toEqual([
+        'Choose at least one role.',
+        'Choose at least one status.',
+      ]);
+
+      const pro = screen.getByRole('checkbox', { name: 'Pro' });
+      pro.focus();
+      fireEvent.click(pro);
+      expect(screen.getByRole('alert')).toHaveTextContent('Choose at least one status.');
+      expect(screen.getByRole('group', { name: 'Statuses' })).toHaveAccessibleDescription(
+        'Choose at least one status.',
+      );
+      // The other refusal is still there, but takes no focus from the choice being made.
+      expect(pro).toHaveFocus();
+
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Active' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      await screen.findByText(/match your filters/);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('puts a filter the gateway refuses on that filter, and the rest in a notification', async () => {
+      vi.mocked(previewBroadcast).mockRejectedValueOnce(
+        new Error('Invalid request: body.target_statuses'),
+      );
+      vi.mocked(sendTestBroadcastEmail).mockRejectedValueOnce(
+        new Error('Invalid request: body.target_roles, body.template_vars'),
+      );
+      await renderComposed();
+      fireEvent.click(screen.getByRole('button', { name: 'Preview and count' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('Choose at least one status.');
+      expect(toast.error).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send test to me' }));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          'Invalid request: body.target_roles, body.template_vars',
+        ),
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent('Choose at least one role.');
+    });
+  });
+
   describe('send now', () => {
     it('confirms with the previewed count and timing; Cancel writes nothing; Confirm sends once', async () => {
       vi.mocked(createBroadcast).mockResolvedValue(CREATED);
