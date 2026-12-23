@@ -196,7 +196,7 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
     normalized["messages"] = kept
     if hoisted:
         existing = body.get("system")
-        if isinstance(existing, str):
+        if isinstance(existing, str) and existing:
             hoisted.insert(0, {"type": "text", "text": existing})
         elif isinstance(existing, list):
             hoisted[:0] = existing
