@@ -82,6 +82,7 @@ from datetime import UTC, date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from serving.storage.utils import command_tag_count
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -1091,10 +1092,7 @@ async def purge_user(conn: asyncpg.Connection, user_id: str) -> int:
     """
     await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
     status = await conn.execute("DELETE FROM user_usage_daily WHERE user_id = $1", user_id)
-    try:
-        return int(status.rsplit(" ", 1)[-1])
-    except (ValueError, IndexError):
-        return 0
+    return command_tag_count(status)
 
 
 async def hourly_job(pool: asyncpg.Pool) -> None:

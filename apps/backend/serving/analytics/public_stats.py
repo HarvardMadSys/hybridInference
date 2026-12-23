@@ -1292,11 +1292,7 @@ async def write_retained_facts(conn: Any, retention: RetentionWrite) -> None:
 
 
 async def purge_retained_account(conn: Any, user_id: str) -> int:
-    """Delete retained language and client rows for one account.
-
-    Raises ``asyncpg.UndefinedTableError`` when the stats job has not created
-    the tables yet. Callers that purge an account should ignore that.
-    """
+    """Delete retained language and client rows for one account."""
     key = account_key(user_id)
     if not key:
         return 0

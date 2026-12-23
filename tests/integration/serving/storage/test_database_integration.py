@@ -521,7 +521,8 @@ async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_valu
     log_store: PostgresLogStore,
     store_full_content: bool,
 ):
-    await log_store.log_request(
+    store = PostgresLogStore(log_store.pool, store_full_prompts=store_full_content)
+    await store.log_request(
         request_id="req-routewise-inf",
         model_id="minimax-fast",
         provider="minimax",
@@ -544,7 +545,6 @@ async def test_postgres_log_store_accepts_routewise_metadata_with_nonfinite_valu
         },
         pricing={"prompt": "0.15", "completion": "1.25"},
         request_payload={"threshold": float("inf")},
-        store_full_content=store_full_content,
     )
 
     async with log_store.pool.acquire() as conn:

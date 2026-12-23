@@ -1219,26 +1219,7 @@ class CachedOperationalStore(OperationalStore):
 
     # -- tokens (pass-through) -----------------------------------------------
 
-    async def create_verification_token(
-        self,
-        *,
-        token_hash: str,
-        user_id: str,
-        expires_at: datetime,
-        pending_email: str | None = None,
-    ) -> None:
-        """Delegate to wrapped store."""
-        if pending_email is not None:
-            return await self._store.create_verification_token(
-                token_hash=token_hash,
-                user_id=user_id,
-                expires_at=expires_at,
-                pending_email=pending_email,
-            )
-        return await self._store.create_verification_token(
-            token_hash=token_hash, user_id=user_id, expires_at=expires_at
-        )
-
+    create_verification_token = _forward(OperationalStore.create_verification_token)
     get_verification_token = _forward(OperationalStore.get_verification_token)
     mark_verification_used = _forward(OperationalStore.mark_verification_used)
 

@@ -82,6 +82,7 @@ from serving.storage.user_tags import (
     tag_daily_caps,
     user_tags_join,
 )
+from serving.storage.utils import command_tag_count as _parse_command_tag_count
 from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import mask_provider_key
@@ -96,6 +97,17 @@ if TYPE_CHECKING:
     from serving.storage.base import PromotionTrigger
 
 logger = get_logger(__name__)
+
+#: What the users summary and the user list call an anomaly: a day's spend of at
+#: least this many USD and this many times the average of the last 7 days, of
+#: which at least this many had any.
+ANOMALY_MIN_TODAY_USD = Decimal("1.00")
+ANOMALY_MULTIPLIER = Decimal("5.0")
+ANOMALY_MIN_HISTORY_DAYS = 3
+#: The share of the daily quota from which an account is near it.
+NEAR_QUOTA_SHARE = Decimal("0.80")
+#: Accounts each card of the users summary names.
+SUMMARY_TOP_N = 5
 
 # Adds a batch of cost increments to the account counters and the key counters
 # in one statement, so both are written or neither, and returns the
@@ -487,17 +499,6 @@ def _require_link_token_hash(token_hash: str) -> None:
     """
     if not isinstance(token_hash, str) or not _LINK_TOKEN_HASH.fullmatch(token_hash):
         raise ValueError("a link is stored by the SHA-256 of its token, in lowercase hex")
-
-
-def _parse_command_tag_count(command_tag: str) -> int:
-    """Extract the affected row count from an asyncpg command tag."""
-    parts = command_tag.split()
-    if not parts:
-        return 0
-    try:
-        return int(parts[-1])
-    except ValueError:
-        return 0
 
 
 def _parse_admin_emails(raw: str) -> list[str]:
@@ -2007,13 +2008,6 @@ class PostgresOperationalStore(
         """
         audit = audit_columns(actor=actor, target=AuditTarget.user(user_id))
 
-        def _row_count(status: str) -> int:
-            # asyncpg execute() returns "DELETE <n>" / "UPDATE <n>" — parse n
-            try:
-                return int(status.rsplit(" ", 1)[-1])
-            except (ValueError, IndexError):
-                return 0
-
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, user_id)
             user_row = await conn.fetchrow(
@@ -2115,18 +2109,18 @@ class PostgresOperationalStore(
             user_status = await conn.execute("DELETE FROM users WHERE id = $1", user_id)
 
             counts = {
-                "api_keys": _row_count(keys_status),
-                "auth_sessions": _row_count(sessions_status),
-                "login_events": _row_count(login_events_status),
-                "agent_grants": _row_count(grants_status),
-                "identity_auth_codes": _row_count(identity_codes_status),
-                "email_verification_tokens": _row_count(verif_status),
-                "password_reset_tokens": _row_count(reset_status),
-                "user_daily_cost": _row_count(cost_status),
-                "api_key_daily_cost": _row_count(key_cost_status),
-                "spend_reservations": _row_count(reservations_status),
-                "admin_audit_log": _row_count(audit_status),
-                "users": _row_count(user_status),
+                "api_keys": _parse_command_tag_count(keys_status),
+                "auth_sessions": _parse_command_tag_count(sessions_status),
+                "login_events": _parse_command_tag_count(login_events_status),
+                "agent_grants": _parse_command_tag_count(grants_status),
+                "identity_auth_codes": _parse_command_tag_count(identity_codes_status),
+                "email_verification_tokens": _parse_command_tag_count(verif_status),
+                "password_reset_tokens": _parse_command_tag_count(reset_status),
+                "user_daily_cost": _parse_command_tag_count(cost_status),
+                "api_key_daily_cost": _parse_command_tag_count(key_cost_status),
+                "spend_reservations": _parse_command_tag_count(reservations_status),
+                "admin_audit_log": _parse_command_tag_count(audit_status),
+                "users": _parse_command_tag_count(user_status),
             }
 
             # Insert NEW audit row for the hard-delete itself.  The prior
@@ -2260,12 +2254,8 @@ class PostgresOperationalStore(
         # query so total/rows are guaranteed consistent.
         # ──────────────────────────────────────────────────────────────────
         from datetime import datetime, timedelta
-        from decimal import Decimal as _Decimal
 
-        anomaly_multiplier = _Decimal("5.0")
         policy = get_accounting_policy()
-        anomaly_min_today = policy.from_usd("1.00")
-        anomaly_min_history_days = 3
         today_str = datetime.now(UTC).date().isoformat()
         prior_7d_start = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
         prior_7d_end = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
@@ -2376,7 +2366,7 @@ class PostgresOperationalStore(
             # The quota is the one the gate holds the account to: a tag's when
             # it is lower than the account's, or than the default that an unset
             # one stands for.
-            threshold = "0.80" if quota_state == "near" else "1.00"
+            threshold = NEAR_QUOTA_SHARE if quota_state == "near" else 1
             async with self._pool.acquire() as conn:
                 tag_names, tag_caps = await tag_daily_caps(conn)
             tags_idx = len(filter_params) + 1
@@ -2438,9 +2428,9 @@ class PostgresOperationalStore(
                     today_str,
                     prior_7d_start,
                     prior_7d_end,
-                    anomaly_min_today,
-                    anomaly_min_history_days,
-                    anomaly_multiplier,
+                    policy.from_usd(ANOMALY_MIN_TODAY_USD),
+                    ANOMALY_MIN_HISTORY_DAYS,
+                    ANOMALY_MULTIPLIER,
                 ]
             )
 
@@ -3191,7 +3181,6 @@ class PostgresOperationalStore(
             assignments.append(f"{name} = ${len(values) + 2}::{_COLUMN_CASTS[name]}")
         if not assignments:
             return await self.get_project(user_id, project_id)
-        assignments.append("archived_at = archived_at")
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(
                 f"UPDATE projects SET {', '.join(assignments)} "
@@ -3816,7 +3805,7 @@ class PostgresOperationalStore(
                 user_id,
                 except_sid,
             )
-        return int(result.split()[-1])
+        return _parse_command_tag_count(result)
 
     async def revoke_session_by_sid(self, user_id: str, sid: str) -> bool:
         """Revoke *user_id*'s session *sid*, found through the account's sessions."""
@@ -3827,7 +3816,7 @@ class PostgresOperationalStore(
                 user_id,
                 sid,
             )
-        return int(result.split()[-1]) > 0
+        return _parse_command_tag_count(result) > 0
 
     # -- browser sessions ----------------------------------------------------
 
@@ -4097,19 +4086,13 @@ class PostgresOperationalStore(
                 "WHERE created_at < NOW() - ($1::int || ' days')::interval",
                 days,
             )
-        try:
-            return int(status.rsplit(" ", 1)[-1])
-        except (ValueError, IndexError):
-            return 0
+        return _parse_command_tag_count(status)
 
     async def purge_login_events_for_user(self, user_id: str) -> int:
         """Delete all rows for ``user_id``. Returns the deleted count."""
         async with self._pool.acquire() as conn:
             status = await conn.execute("DELETE FROM login_events WHERE user_id = $1", user_id)
-        try:
-            return int(status.rsplit(" ", 1)[-1])
-        except (ValueError, IndexError):
-            return 0
+        return _parse_command_tag_count(status)
 
     async def _link_match(self, conn: Any, table: str) -> str:
         """The condition that finds a link in *table* by the hash of its token ($1).
@@ -4142,24 +4125,14 @@ class PostgresOperationalStore(
         """Insert a new email verification link, by the hash of its token."""
         _require_link_token_hash(token_hash)
         async with self._pool.acquire() as conn:
-            if pending_email is not None:
-                await conn.execute(
-                    "INSERT INTO email_verification_tokens "
-                    "(token, user_id, expires_at, pending_email) "
-                    "VALUES ($1, $2, $3, $4)",
-                    token_hash,
-                    user_id,
-                    expires_at,
-                    pending_email,
-                )
-            else:
-                await conn.execute(
-                    "INSERT INTO email_verification_tokens (token, user_id, expires_at) "
-                    "VALUES ($1, $2, $3)",
-                    token_hash,
-                    user_id,
-                    expires_at,
-                )
+            await conn.execute(
+                "INSERT INTO email_verification_tokens "
+                "(token, user_id, expires_at, pending_email) VALUES ($1, $2, $3, $4)",
+                token_hash,
+                user_id,
+                expires_at,
+                pending_email,
+            )
             # Every request the mail limiter lets through mints a link, so dead
             # ones are swept here, as identity codes are, rather than by a
             # scheduled job. For a week they still answer "expired" or
@@ -6089,24 +6062,11 @@ class PostgresOperationalStore(
         :func:`serving.user_tags.tighten_identity` applies it at the gate.
 
         **The predicate is the enforcer's** — ``spend +
-        ESTIMATED_REQUEST_COST_USD > quota`` — but read carefully *whose*
-        constants those are, because there are two doors and only one of them
-        shares them:
-
-        * The **grant door** (:mod:`serving.grant_auth`, cloud-agent tokens)
-          calls :func:`serving.quota.first_refusal` and :func:`serving.quota.resolve_quota`,
-          so it and this query move together by construction: retune
-          ``serving.quota`` and both follow.
-        * The **API-key door** (``verify_api_key`` in
-          :mod:`serving.servers.auth`) is the dominant path, and it does *not*
-          import :mod:`serving.quota` for the gate. It hardcodes its own
-          ``estimated_cost = 0.01`` and its own ``1000.0`` NULL fallback inline.
-
-        The two sets of numbers are equal today, so today the alert and the 429
-        do flip on the same request. That is a coincidence being maintained by
-        hand, not a guarantee: tune either side alone and this query and the
-        API-key gate silently disagree about who is out of quota. Change one,
-        change the other.
+        ESTIMATED_REQUEST_COST_USD > quota``, on the constants of
+        :mod:`serving.quota`. Both doors, a grant and an API key, count the
+        same estimate; ``verify_api_key`` keeps its own copy of the default an
+        unset quota stands for, which must stay equal to
+        :data:`serving.quota.DEFAULT_DAILY_QUOTA_USD`.
 
         Note also that a user can appear here *just under* their cap (19.991
         against 20.00): that is not an off-by-one, it is the optimistic
@@ -6301,35 +6261,25 @@ class PostgresOperationalStore(
             )
         return out
 
-    async def get_users_summary(
-        self,
-        *,
-        top_n: int = 5,
-        anomaly_multiplier: float = 5.0,
-        anomaly_min_today: Decimal | None = None,
-        anomaly_min_history_days: int = 3,
-        near_quota_pct: float = 0.80,
-    ) -> Row:
+    async def get_users_summary(self) -> Row:
         """Aggregate stats for the 4 dashboard summary cards.
 
         Returns a dict with keys: pending, top_spenders_today, anomalies,
         near_quota. Each value is {"count": int, "top": [SummaryUserItem-like]}.
 
-        Anomaly rule: status='active' AND days_with_history>=N
-            AND today_cost >= floor AND today_cost >= multiplier*avg_prior_7d.
+        Anomaly rule: status='active' AND days_with_history >=
+        :data:`ANOMALY_MIN_HISTORY_DAYS` AND today_cost >=
+        :data:`ANOMALY_MIN_TODAY_USD` AND today_cost >=
+        :data:`ANOMALY_MULTIPLIER` * avg_prior_7d.
 
-        Near quota: any active user whose today_cost >= near_quota_pct
+        Near quota: any active user whose today_cost >= :data:`NEAR_QUOTA_SHARE`
         of the daily quota they are held to: their key's, or a lower one of
         their tags. Users without quota set are excluded.
         """
         from datetime import datetime, timedelta
-        from decimal import Decimal as _Decimal
-
-        if anomaly_min_today is None:
-            anomaly_min_today = _Decimal("1.00")
 
         policy = get_accounting_policy()
-        anomaly_min_amount = policy.from_usd(anomaly_min_today)
+        anomaly_min_amount = policy.from_usd(ANOMALY_MIN_TODAY_USD)
 
         today_str = datetime.now(UTC).date().isoformat()
         prior_7d_start = (datetime.now(UTC).date() - timedelta(days=7)).isoformat()
@@ -6343,7 +6293,7 @@ class PostgresOperationalStore(
                 f"SELECT {identity}, created_at "
                 "FROM users WHERE status = 'pending_approval' "
                 "ORDER BY created_at DESC LIMIT $1",
-                top_n,
+                SUMMARY_TOP_N,
             )
             pending_count_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS c FROM users WHERE status = 'pending_approval'"
@@ -6402,10 +6352,10 @@ class PostgresOperationalStore(
             for usage_row in usage_rows:
                 r = dict(usage_row)
                 tighten_identity(r)
-                today = _Decimal(str(r["today_cost"] or 0))
-                prior = _Decimal(str(r["prior_7d_total"] or 0))
+                today = Decimal(str(r["today_cost"] or 0))
+                prior = Decimal(str(r["prior_7d_total"] or 0))
                 days = int(r["days_with_history"] or 0)
-                avg_7d = (prior / days) if days > 0 else _Decimal("0")
+                avg_7d = (prior / days) if days > 0 else Decimal("0")
                 quota = r["quota_daily_cost_usd"]
                 today_amount = r.get("today_cost_amount")
                 if today_amount is None:
@@ -6413,7 +6363,7 @@ class PostgresOperationalStore(
                 prior_amount = r.get("prior_7d_total_amount")
                 if prior_amount is None:
                     prior_amount = policy.from_usd(prior)
-                avg_amount = prior_amount / days if days > 0 else _Decimal("0")
+                avg_amount = prior_amount / days if days > 0 else Decimal("0")
                 quota_amount = r.get("quota_daily_cost_amount")
                 if quota_amount is None and quota is not None:
                     quota_amount = policy.from_usd(quota)
@@ -6440,10 +6390,10 @@ class PostgresOperationalStore(
 
                 # Anomaly
                 if (
-                    days >= anomaly_min_history_days
+                    days >= ANOMALY_MIN_HISTORY_DAYS
                     and today_amount >= anomaly_min_amount
                     and avg_amount > 0
-                    and today_amount >= _Decimal(str(anomaly_multiplier)) * avg_amount
+                    and today_amount >= ANOMALY_MULTIPLIER * avg_amount
                 ):
                     multiplier = float(today_amount / avg_amount) if avg_amount > 0 else None
                     anomaly_item = dict(base_item)
@@ -6453,7 +6403,7 @@ class PostgresOperationalStore(
                 # Near / over quota
                 if quota_amount is not None and quota_amount > 0:
                     pct = today_amount / quota_amount
-                    if pct >= _Decimal(str(near_quota_pct)):
+                    if pct >= NEAR_QUOTA_SHARE:
                         near_quota.append(dict(base_item))
 
             top_spenders.sort(key=lambda x: x["today_cost_amount"], reverse=True)
@@ -6478,8 +6428,8 @@ class PostgresOperationalStore(
                         "phone": r.get("phone"),
                         "user_name": r["user_name"],
                         "role": r["role"] or "free",
-                        "today_cost_usd": _Decimal("0"),
-                        "avg_prior_7d_usd": _Decimal("0"),
+                        "today_cost_usd": Decimal("0"),
+                        "avg_prior_7d_usd": Decimal("0"),
                         "quota_daily_usd": None,
                         "multiplier": None,
                     }
@@ -6488,15 +6438,15 @@ class PostgresOperationalStore(
             },
             "top_spenders_today": {
                 "count": len(top_spenders),
-                "top": top_spenders[:top_n],
+                "top": top_spenders[:SUMMARY_TOP_N],
             },
             "anomalies": {
                 "count": len(anomalies),
-                "top": anomalies[:top_n],
+                "top": anomalies[:SUMMARY_TOP_N],
             },
             "near_quota": {
                 "count": len(near_quota),
-                "top": near_quota[:top_n],
+                "top": near_quota[:SUMMARY_TOP_N],
             },
         }
 

@@ -62,7 +62,6 @@ def mock_stores():
     op_store.get_user_tag_memberships = AsyncMock(return_value=[])
 
     log_store = MagicMock()
-    log_store.get_batch_usage = AsyncMock(return_value={})
     log_store.hard_delete_user_data = AsyncMock(return_value={})
     log_store.account_has_erasure_fence = AsyncMock(return_value=False)
 

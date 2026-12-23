@@ -43,7 +43,7 @@ from typing import Any
 from serving.experiments import isolation
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
-from serving.storage.utils import replace_refused_text
+from serving.storage.utils import command_tag_count, replace_refused_text
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -237,55 +237,15 @@ class ResponseStore:
             return None
         return row["messages"], int(row["messages_bytes"])
 
-    async def get(self, response_id: str) -> dict[str, Any] | None:
-        """Fetch a stored response row by id, whoever owns it, decoded whole.
-
-        Returns a dict with keys ``id``, ``user_id``, ``response``,
-        ``messages``, ``previous_response_id``, ``model`` and ``messages_bytes``
-        -- or ``None`` if not found. JSON columns are decoded to Python objects;
-        ``messages_bytes`` is the size of the stored conversation as JSON text.
-        The request paths read through :meth:`get_response` and
-        :meth:`get_conversation`, which match the owner and read less.
-        """
+    async def delete(self, response_id: str, *, user_id: str) -> bool:
+        """Delete *user_id*'s stored response; True when a row was removed."""
         async with self._connection() as conn:
-            row = await conn.fetchrow(
-                "SELECT id, user_id, response, messages, previous_response_id, model "
-                "FROM openai_responses WHERE id = $1",
+            result = await conn.execute(
+                "DELETE FROM openai_responses WHERE id = $1 AND user_id = $2",
                 response_id,
+                user_id,
             )
-        if row is None:
-            return None
-        return {
-            "id": row["id"],
-            "user_id": row["user_id"],
-            "response": _load_json(row["response"]),
-            "messages": _load_json(row["messages"]) or [],
-            "previous_response_id": row["previous_response_id"],
-            "model": row["model"],
-            "messages_bytes": _json_bytes(row["messages"]),
-        }
-
-    async def delete(self, response_id: str, *, user_id: str | None = None) -> bool:
-        """Delete a stored response. Returns True when a row was removed.
-
-        When ``user_id`` is given the delete is scoped to that owner so one
-        user cannot delete another's response.
-        """
-        async with self._connection() as conn:
-            if user_id is None:
-                result = await conn.execute(
-                    "DELETE FROM openai_responses WHERE id = $1", response_id
-                )
-            else:
-                result = await conn.execute(
-                    "DELETE FROM openai_responses WHERE id = $1 AND user_id = $2",
-                    response_id,
-                    user_id,
-                )
-        try:
-            return int(result.rsplit(" ", 1)[-1]) > 0
-        except (ValueError, AttributeError):
-            return False
+        return command_tag_count(result) > 0
 
     async def delete_user_responses(self, user_id: str) -> int:
         """Delete every stored response owned by a user; return the row count.
@@ -296,10 +256,7 @@ class ResponseStore:
         """
         async with self._pool.acquire() as conn:
             result = await conn.execute("DELETE FROM openai_responses WHERE user_id = $1", user_id)
-        try:
-            return int(result.rsplit(" ", 1)[-1])
-        except (ValueError, AttributeError):
-            return 0
+        return command_tag_count(result)
 
 
 async def purge_expired(
@@ -313,7 +270,7 @@ async def purge_expired(
     purged = 0
     while True:
         async with pool.acquire() as conn:
-            deleted = _rowcount(await conn.execute(_PURGE_SQL, retention_days, batch))
+            deleted = command_tag_count(await conn.execute(_PURGE_SQL, retention_days, batch))
         purged += deleted
         if deleted < batch:
             return purged
@@ -353,22 +310,6 @@ def register_retention_job(scheduler: Any, pool: Any) -> None:
         max_instances=1,
     )
     logger.info("responses_retention: registered on scheduler (cron minute=%d)", _PURGE_MINUTE)
-
-
-def _rowcount(status: Any) -> int:
-    try:
-        return int(str(status).rsplit(" ", 1)[-1])
-    except ValueError:
-        return 0
-
-
-def _json_bytes(value: Any) -> int:
-    """The size of a JSON column as UTF-8 text, however asyncpg handed it back."""
-    if isinstance(value, bytes):
-        return len(value)
-    if isinstance(value, str):
-        return len(value.encode())
-    return len(json.dumps(value).encode()) if value is not None else 0
 
 
 def _json_text(value: Any) -> bytes:

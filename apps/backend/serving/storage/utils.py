@@ -701,6 +701,14 @@ def strip_null_bytes(value: Any, _depth: int = 0) -> Any:
     return value
 
 
+def command_tag_count(status: Any) -> int:
+    """The rows a statement affected, from its command tag (``DELETE 3``); 0 for no such tag."""
+    try:
+        return int(str(status).rsplit(" ", 1)[-1])
+    except ValueError:
+        return 0
+
+
 def coerce_json_object(value: Any) -> dict[str, Any] | None:
     """Return a JSON object from decoded JSON/JSONB values, or None for non-objects."""
     if isinstance(value, dict):

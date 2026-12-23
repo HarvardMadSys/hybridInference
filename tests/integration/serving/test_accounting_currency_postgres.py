@@ -425,10 +425,6 @@ async def test_role_quota_one_cny_and_batch_native_usage_keep_precision():
                 assert await store.get_batch_usage_amount(["user"], period) == {
                     "user": Decimal("0.00000003")
                 }
-                assert await logs.get_batch_usage_amount(["user"], period) == {
-                    "user": Decimal("0.00000003")
-                }
-                assert await logs.get_batch_usage(["user"], period) == {"user": 0.0}
             # The dashboard's windowed usage carries the exact native amount.
             detail = await logs.get_user_usage_detail("user")
             assert detail["today"]["cost_amount"] == Decimal("0.00000003")

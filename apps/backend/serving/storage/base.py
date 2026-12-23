@@ -2263,15 +2263,7 @@ class OperationalStore(ABC):
         """Return daily cost histories grouped by user ID."""
 
     @abstractmethod
-    async def get_users_summary(
-        self,
-        *,
-        top_n: int = 5,
-        anomaly_multiplier: float = 5.0,
-        anomaly_min_today: Decimal | None = None,
-        anomaly_min_history_days: int = 3,
-        near_quota_pct: float = 0.80,
-    ) -> Row:
+    async def get_users_summary(self) -> Row:
         """Summarize pending users, top spenders, spending anomalies and users near quota."""
 
     @abstractmethod
@@ -2301,16 +2293,7 @@ class OperationalStore(ABC):
         request the gate starts refusing, not one earlier or later. Take the
         two numbers from :mod:`serving.quota`
         (:data:`~serving.quota.ESTIMATED_REQUEST_COST_USD` and the NULL
-        fallback :data:`~serving.quota.DEFAULT_DAILY_QUOTA_USD`), which is what
-        the cloud-agent *grant* door uses via :func:`serving.quota.first_refusal`.
-
-        Be aware that this is not a guarantee across both doors. The API-key
-        door — ``verify_api_key`` in :mod:`serving.servers.auth`, and the path
-        nearly all traffic takes — does not import :mod:`serving.quota` for its
-        gate; it hardcodes the same ``0.01`` estimate and the same ``1000.0``
-        fallback inline. The values coincide today, so today the alert and the
-        429 agree. Tune one side without the other and they desynchronise, with
-        nothing to catch it.
+        fallback :data:`~serving.quota.DEFAULT_DAILY_QUOTA_USD`).
 
         Args:
             limit: Most rows to return. Implementations log when the result is
@@ -3158,7 +3141,6 @@ class LogStore(ABC):
         params: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         ttft_ms: int | None = None,
-        store_full_content: bool | None = None,
         pricing: dict[str, str] | None = None,
         upstream_cost_usd: float | None = None,
         request_payload: dict[str, Any] | None = None,
@@ -3168,18 +3150,6 @@ class LogStore(ABC):
         """Insert a single request log row. Idempotent (ON CONFLICT DO NOTHING)."""
 
     # -- usage / cost queries ------------------------------------------------
-
-    @abstractmethod
-    async def get_user_cost_today(self, user_id: str) -> float:
-        """Return total cost_usd for *user_id* since UTC midnight today."""
-
-    @abstractmethod
-    async def get_user_cost_period(
-        self,
-        user_id: str,
-        period: Literal["today", "month"],
-    ) -> float:
-        """Return total cost_usd for *user_id* within the given period."""
 
     @abstractmethod
     async def get_user_usage_detail(
@@ -3232,23 +3202,6 @@ class LogStore(ABC):
         implementation may answer from a cache a minute old.
         """
         raise NotImplementedError
-
-    async def get_batch_usage_amount(
-        self, user_ids: list[str], period: Literal["today", "month"]
-    ) -> dict[str, Decimal]:
-        """Return native monetary totals for a batch of users."""
-        raise NotImplementedError
-
-    @abstractmethod
-    async def get_batch_usage(
-        self,
-        user_ids: list[str],
-        period: Literal["today", "month"],
-    ) -> dict[str, float]:
-        """Return ``{user_id: cost_usd}`` for a batch of users within the period.
-
-        Used by admin list endpoints to avoid N+1 queries.
-        """
 
     @abstractmethod
     async def get_agent_grant_usage(
