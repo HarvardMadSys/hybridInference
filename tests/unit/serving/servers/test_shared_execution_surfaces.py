@@ -128,13 +128,13 @@ async def test_a_responses_request_takes_one_slot_and_is_billed_logged_and_obser
 
     monkeypatch.setattr(limiter, "try_acquire", counting_acquire)
     charges: list[dict[str, Any]] = []
-    real_charge = CostTracker.schedule_increment
+    real_charge = CostTracker.charge
 
-    async def counting_charge(self, **kwargs):
+    def counting_charge(self, **kwargs):
         charges.append(kwargs)
-        return await real_charge(self, **kwargs)
+        return real_charge(self, **kwargs)
 
-    monkeypatch.setattr(CostTracker, "schedule_increment", counting_charge)
+    monkeypatch.setattr(CostTracker, "charge", counting_charge)
     observed: list[str] = []
     real_observe = CompletionsLogger.record_routing_observation
 
@@ -903,13 +903,13 @@ async def test_a_primed_stream_the_client_left_is_still_finalized(
 
     monkeypatch.setattr(adapter, "stream_chat_completion", held_stream)
     charges: list[Any] = []
-    real_charge = CostTracker.schedule_increment
+    real_charge = CostTracker.charge
 
-    async def counting_charge(self, **kwargs):
+    def counting_charge(self, **kwargs):
         charges.append(kwargs)
-        return await real_charge(self, **kwargs)
+        return real_charge(self, **kwargs)
 
-    monkeypatch.setattr(CostTracker, "schedule_increment", counting_charge)
+    monkeypatch.setattr(CostTracker, "charge", counting_charge)
     payload = json.dumps(body).encode()
     scope = {
         "type": "http",

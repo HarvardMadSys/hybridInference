@@ -809,7 +809,7 @@ async def test_a_quote_that_fails_leaves_the_stream_and_its_charge_alone(caplog)
     assert out[-1] == "data: [DONE]\n\n"
     usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
     assert "cost_usd" not in usage
-    session._cost_tracker.schedule_increment.assert_awaited_once()
+    session._cost_tracker.charge.assert_called_once()
     assert any(record.__dict__.get("event") == "usage_billing_failed" for record in caplog.records)
 
 
@@ -860,7 +860,7 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
     assert _CountingLedger.reads == 1
     # The last usage chunk's is the one the stream is charged for.
     last_quote = session._cost_tracker.quote.call_args.kwargs["usage"]
-    charged = session._cost_tracker.schedule_increment.await_args.kwargs
+    charged = session._cost_tracker.charge.call_args.kwargs
     assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
     assert (last_quote["prompt_tokens"], last_quote["completion_tokens"]) == (7, 3)
 

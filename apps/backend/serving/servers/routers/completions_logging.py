@@ -150,7 +150,7 @@ class CompletionsLogger:
     Accounting boundary (issue #133 discussion): ``api_logs`` rows written
     here feed reports and analytics (billing, usage, and task/grant cost),
     not the quota-authoritative ledger. Quota enforcement reads
-    ``user_daily_cost``. ``CostTracker.schedule_increment`` (chat), the
+    ``user_daily_cost``. ``CostTracker.charge`` (chat), the
     embeddings surface's ``_schedule_cost_increment``, and the Anthropic
     messages path schedule those increments as separate background
     ``tracked_task`` writes on the request path, never through this queue.

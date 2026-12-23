@@ -90,6 +90,9 @@ def _exception(**attributes: object) -> Exception:
         pytest.param(
             _exception(status_code="bad", status=408), 408, id="non-int-status-code-falls-through"
         ),
+        pytest.param(_exception(status_code="502"), 502, id="numeric-string"),
+        # A provider's own error number is no HTTP status.
+        pytest.param(_exception(code="1113"), 500, id="provider-error-code"),
     ],
 )
 def test_status_code_from_exception(exc: Exception, status: int):

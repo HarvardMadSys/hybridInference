@@ -541,15 +541,15 @@ async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatc
     upstream.config.pricing = PRICING
     from serving.servers.routers import completions_cost
 
-    original = completions_cost.CostTracker.schedule_increment
+    original = completions_cost.CostTracker.charge
 
-    async def unpriced(self, **kwargs):
+    def unpriced(self, **kwargs):
         from serving.batch.attempts import observe_billing
 
         observe_billing(cost_usd=None)
         return kwargs["routing"]
 
-    monkeypatch.setattr(completions_cost.CostTracker, "schedule_increment", unpriced)
+    monkeypatch.setattr(completions_cost.CostTracker, "charge", unpriced)
     try:
         result = await dispatch_item(
             app=app,
@@ -560,7 +560,7 @@ async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatc
             target="chat",
         )
     finally:
-        monkeypatch.setattr(completions_cost.CostTracker, "schedule_increment", original)
+        monkeypatch.setattr(completions_cost.CostTracker, "charge", original)
     assert result.error is None
     assert (result.cost_status, result.cost_usd) == ("unknown", None)
 

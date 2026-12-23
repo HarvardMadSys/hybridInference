@@ -32,11 +32,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
-from routing.routers import (
-    AllCircuitsOpenError,
-    TargetUnavailableError,
-    UnsupportedInputModalityError,
-)
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -44,14 +39,13 @@ from serving.adapters.dispatch_watch import (
     OutputFloor,
     hidden_reasoning_rate,
 )
-from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
-from serving.adapters.upstream_limiter import EngineDeclined
 from serving.exceptions import UpstreamModelQueued, scrub_error_for_user
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_chunk
 from serving.servers.routers.completions_cost import charge_kwargs
 from serving.servers.routers.routing_info import (
     RoutingInfo,
     _provider_for_error,
+    _status_code_from_exception,
     merge_adapter_routing,
 )
 from serving.servers.routers.routing_refusal import RoutingRefusal, routing_refusal
@@ -95,57 +89,6 @@ logger = get_logger(__name__)
 # drop the connection during long upstream pauses (e.g., reasoning).
 _KEEPALIVE_INTERVAL = 15
 _SENTINEL: Any = object()
-
-
-def _extract_exception_status_code(exc: BaseException, default: int = 500) -> int:
-    """Return the HTTP status carried by common upstream exception shapes."""
-    # No enabled route takes the request's media: the request's to change, and
-    # never a 503 a client retries. A ValueError, so it is read before anything
-    # that would answer a status-less exception 500.
-    if isinstance(exc, UnsupportedInputModalityError):
-        return 400
-
-    # A decline by an engine's admission process that nothing carried to the
-    # cloud: the request reached no engine, and the decline has no status.
-    if isinstance(exc, (AllCircuitsOpenError, TargetUnavailableError, EngineDeclined)):
-        return 503
-
-    # A route whose key pool holds no key at all: it has nothing to send, and
-    # no wait fixes that, so the route is unavailable until it holds a key
-    # again, not rate-limited. Asked before the 429 below, which it subclasses.
-    if isinstance(exc, KeyPoolEmpty):
-        return 503
-
-    # Key-pool exhaustion raised before anything was sent: a local
-    # precondition (every key muted, typically the tail of a provider 429
-    # storm, or reserved above the caller's tier), not an internal error.
-    # Answer 429 so clients back off for the mute window instead of hammering
-    # immediate retries — the same mapping the anthropic surface already
-    # applies (issue #1440).
-    if isinstance(exc, KeyPoolExhausted):
-        return 429
-
-    status_code = None
-
-    if hasattr(exc, "status_code") and exc.status_code is not None:
-        status_code = exc.status_code
-    elif hasattr(exc, "response") and exc.response is not None:
-        if hasattr(exc.response, "status_code"):
-            status_code = exc.response.status_code
-        elif hasattr(exc.response, "status"):
-            status_code = exc.response.status
-    elif hasattr(exc, "status") and exc.status is not None:
-        status_code = exc.status
-    elif hasattr(exc, "code") and exc.code is not None:
-        status_code = exc.code
-
-    if status_code is None:
-        return default
-
-    try:
-        return int(status_code)
-    except (TypeError, ValueError):
-        return default
 
 
 def _is_empty_completion(response_for_db: dict[str, Any]) -> bool:
@@ -845,7 +788,7 @@ class StreamSession:
             exc_status_code = (
                 self._refusal.status
                 if self._refusal is not None
-                else _extract_exception_status_code(exc)
+                else _status_code_from_exception(exc)
             )
             # A routing refusal names its own status: 400 for media no enabled
             # route takes, 503 when one exists but cannot take it now.
@@ -1216,7 +1159,7 @@ class StreamSession:
         # The usage chunk already told the client this charge
         # (``_quoted_charge``): the same usage, on the same routing.
         if self._upstream_named:
-            self._routing = await self._cost_tracker.schedule_increment(
+            self._routing = self._cost_tracker.charge(
                 user_id=self._user_id,
                 api_key_id=self._metadata.get("api_key_id"),
                 routing=self._routing,
@@ -1328,7 +1271,7 @@ class StreamSession:
         # a publish here would read as a fix while, on most paths, doing nothing.
         self._error_provider = provider_for_error
         self._model_queued = isinstance(exc, UpstreamModelQueued)
-        exc_status_code = _extract_exception_status_code(exc)
+        exc_status_code = _status_code_from_exception(exc)
 
         if self._log_store and not self._suppress_synthetic_logging:
             metadata_for_error = self._metadata

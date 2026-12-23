@@ -608,7 +608,6 @@ def test_a_refusal_reads_everywhere_as_the_callers_400():
     from routing.endpoint_health import _is_client_error
     from serving.exceptions import scrub_error_for_user
     from serving.servers.routers.anthropic_messages import _map_upstream_status
-    from serving.servers.routers.completions_stream import _extract_exception_status_code
     from serving.servers.routers.routing_info import _status_code_from_exception
 
     refused = RemoteMediaRefused(
@@ -618,7 +617,6 @@ def test_a_refusal_reads_everywhere_as_the_callers_400():
     assert _is_client_error(refused)
     assert isinstance(refused, aiohttp.ClientResponseError)
     assert _status_code_from_exception(refused) == 400
-    assert _extract_exception_status_code(refused) == 400
     assert _map_upstream_status(refused.status) == (400, "invalid_request_error")
     assert scrub_error_for_user(refused, "rid", 400) == (
         "messages[0].content[1].image_url could not be fetched (HTTP 404). (request_id: rid)"
