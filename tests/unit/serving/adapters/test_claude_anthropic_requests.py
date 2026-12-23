@@ -159,10 +159,11 @@ TOOLS = [
 # --- the request ---------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("stop", ["END", ["END"]], ids=["string", "list"])
 @pytest.mark.parametrize(("kind", "mode"), PATHS)
-async def test_sampling_parameters_reach_the_upstream_clamped(upstream, kind, mode):
+async def test_sampling_parameters_reach_the_upstream_clamped(upstream, kind, mode, stop):
     await _send(
-        kind, mode, upstream, USER, max_tokens=99_999, temperature=3.5, top_p=1.5, stop=["END"]
+        kind, mode, upstream, USER, max_tokens=99_999, temperature=3.5, top_p=1.5, stop=stop
     )
 
     sent = upstream.sent
@@ -382,7 +383,26 @@ async def test_an_anthropic_stream_refused_upfront_raises_with_the_status(upstre
             pass
 
     assert caught.value.status == 429
-    assert "rate_limit_error" in caught.value.message
+    assert "rate_limit_error" in caught.value.error_body
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages"])
+async def test_an_anthropic_stream_refused_upfront_is_classified_like_a_reply(upstream, surface):
+    """Undecodable media is the caller's fault, whatever status the engine gave it."""
+    upstream.status = 500
+    upstream.reply = {"error": {"message": "x" * 600 + " cannot identify image file"}}
+    adapter = _adapter("anthropic", upstream)
+    if surface == "chat":
+        stream = adapter.stream_chat_completion(USER)
+    else:
+        stream = adapter.stream_messages({"messages": USER, "max_tokens": 5}, request_id="r")
+
+    with pytest.raises(aiohttp.ClientResponseError) as caught:
+        async for _ in stream:
+            pass
+
+    assert caught.value.status == 400
+    assert "cannot identify image file" in caught.value.error_body
 
 
 def _data_chunks(chunks: list[str]) -> list[dict[str, Any]]:
@@ -496,3 +516,85 @@ async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reaso
     chunks = [c async for c in _adapter("anthropic", upstream).stream_chat_completion(USER)]
 
     assert _data_chunks(chunks)[-1]["choices"][0]["finish_reason"] == finish_reason
+
+
+# --- usage --------------------------------------------------------------------------------
+
+
+def _late_usage_events() -> list[dict[str, Any]]:
+    """A stream whose prompt counts are known only when it ends."""
+    events = _text_events()
+    events[0]["message"]["usage"] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": None,
+    }
+    events[-2]["usage"] = {"input_tokens": 1200, "output_tokens": 7, "cache_read_input_tokens": 300}
+    return events
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_chat_stream_counts_input_reported_at_its_end(upstream, kind):
+    upstream.sse = _late_usage_events()
+
+    chunks = [c async for c in _adapter(kind, upstream).stream_chat_completion(USER)]
+
+    assert _data_chunks(chunks)[-1]["usage"] == {
+        "prompt_tokens": 1500,
+        "completion_tokens": 7,
+        "total_tokens": 1507,
+        "cache_read_tokens": 300,
+    }
+
+
+@pytest.mark.parametrize("late", [True, False], ids=["reported-at-end", "zero-at-end"])
+async def test_a_messages_stream_counts_input_reported_at_its_end(upstream, late):
+    events = _late_usage_events()
+    if not late:
+        events[0]["message"]["usage"] = {"input_tokens": 1200, "cache_read_input_tokens": 300}
+        events[-2]["usage"] = {
+            "input_tokens": 0,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": None,
+        }
+    upstream.sse = events
+    sink: dict[str, Any] = {}
+
+    stream = _adapter("anthropic", upstream).stream_messages(
+        {"messages": USER, "max_tokens": 5}, request_id="r", usage_sink=sink
+    )
+    async for _ in stream:
+        pass
+
+    assert sink == {"input_tokens": 1200, "output_tokens": 7, "cache_read_input_tokens": 300}
+
+
+@pytest.mark.parametrize("kind", ["claude", "anthropic"])
+async def test_a_reply_with_null_usage_is_still_an_answer(upstream, kind):
+    upstream.reply = _message_reply(usage=None)
+
+    out = await _adapter(kind, upstream).chat_completion(USER)
+
+    assert out["choices"][0]["message"]["content"] == "ok"
+
+
+@pytest.mark.parametrize("tool", [True, False], ids=["tool", "text"])
+async def test_a_whole_vertex_message_finishes_once_and_counts_a_cached_prompt(upstream, tool):
+    """Vertex may answer a stream with one whole message; its prompt may be all cached."""
+    content = [{"type": "text", "text": "ok"}]
+    if tool:
+        content.append({"type": "tool_use", "id": "t1", "name": "weather", "input": {}})
+    upstream.sse = [
+        _message_reply(
+            content=content,
+            usage={"input_tokens": 0, "output_tokens": 2, "cache_read_input_tokens": 5000},
+        )
+    ]
+
+    chunks = [c async for c in _adapter("claude", upstream).stream_chat_completion(USER)]
+
+    data = _data_chunks(chunks)
+    finishes = [reason for c in data if (reason := c["choices"][0]["finish_reason"])]
+    assert finishes == ["tool_calls" if tool else "stop"]
+    assert data[-1]["usage"]["prompt_tokens"] == 5000

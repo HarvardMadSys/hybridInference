@@ -73,7 +73,7 @@ def _dump_json(payload: Any) -> str:
     return text
 
 
-def _upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseError:
+def upstream_status_error(resp: Any, error_body: str) -> aiohttp.ClientResponseError:
     """Build the ``ClientResponseError`` raised for an upstream error response.
 
     The upstream body rides along as ``error_body`` so the provider's own message
@@ -665,7 +665,7 @@ class AsyncHTTPClient:
                 error_body = ""
                 with suppress(Exception):
                     error_body = await read_error_text(resp)
-                raise _upstream_status_error(resp, error_body)
+                raise upstream_status_error(resp, error_body)
             from typing import cast
 
             body = await read_body(resp, max_body_bytes)
@@ -692,7 +692,7 @@ class AsyncHTTPClient:
                 error_body = ""
                 with suppress(Exception):
                     error_body = await read_error_text(resp)
-                raise _upstream_status_error(resp, error_body)
+                raise upstream_status_error(resp, error_body)
             from typing import cast
 
             body = await read_body(resp, max_body_bytes)
@@ -861,7 +861,7 @@ class AsyncHTTPClient:
             with suppress(Exception):
                 error_body = await read_error_text(resp)
 
-            raise _upstream_status_error(resp, error_body)
+            raise upstream_status_error(resp, error_body)
 
         # Detect content type for streaming mode if requested
         content_type = str(resp.headers.get("Content-Type", "")).lower()

@@ -112,8 +112,19 @@ def test_a_result_that_trails_the_next_assistant_turn_joins_its_siblings():
         ("{not json", "ok", {}, "ok"),
         ('{"q": 1}', None, {"q": 1}, '""'),
         ('{"q": 1}', {"rows": 2}, {"q": 1}, '{"rows": 2}'),
+        # Anthropic takes only an object as a tool's input.
+        ("null", "ok", {}, "ok"),
+        ("[1]", "ok", {}, "ok"),
+        ({"q": 1}, "ok", {"q": 1}, "ok"),
     ],
-    ids=["bad-arguments", "empty-result", "object-result"],
+    ids=[
+        "bad-arguments",
+        "empty-result",
+        "object-result",
+        "null-arguments",
+        "array-arguments",
+        "decoded-arguments",
+    ],
 )
 def test_odd_tool_payloads_still_convert(arguments, content, expected_input, expected_text):
     converted = fmt.convert_messages(
@@ -172,6 +183,8 @@ def test_function_tools_become_claude_tools_and_others_are_dropped():
                 "function": {"name": "f", "description": "d", "parameters": {"type": "object"}},
             },
             {"type": "function", "function": {"name": "bare"}},
+            {"type": "function", "function": {"name": "null", "parameters": None}},
+            {"type": "function", "function": {"name": "untyped", "parameters": {"required": []}}},
             {"type": "function", "function": {"description": "nameless"}},
             {"type": "retrieval"},
         ]
@@ -179,7 +192,14 @@ def test_function_tools_become_claude_tools_and_others_are_dropped():
 
     assert tools == [
         {"name": "f", "description": "d", "input_schema": {"type": "object"}},
-        {"name": "bare", "description": "", "input_schema": {}},
+        # Anthropic refuses a tool whose schema is not an object's.
+        {"name": "bare", "description": "", "input_schema": {"type": "object", "properties": {}}},
+        {"name": "null", "description": "", "input_schema": {"type": "object", "properties": {}}},
+        {
+            "name": "untyped",
+            "description": "",
+            "input_schema": {"type": "object", "required": []},
+        },
     ]
 
 
@@ -227,3 +247,15 @@ def test_tool_use_blocks_come_back_as_indexed_openai_tool_calls():
 
 
 # --- data URLs ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "finish_reason"),
+    [
+        ("end_turn", "stop"),
+        ("refusal", "content_filter"),
+        ("model_context_window_exceeded", "length"),
+    ],
+)
+def test_stop_reasons_keep_a_refusal_and_a_truncation_apart(stop_reason, finish_reason):
+    assert fmt.map_stop_reason(stop_reason) == finish_reason

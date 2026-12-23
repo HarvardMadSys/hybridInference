@@ -16,8 +16,9 @@ import json
 from contextlib import suppress
 from typing import Any
 
-from serving.utils.tool_json import loads_tool_json
+from serving.utils.token_utils import optional_token_count
 
+from .anthropic_translator import _normalize_tool_input
 from .base import UsageInfo, converts_client_body
 
 # ---------------------------------------------------------------------------
@@ -163,6 +164,23 @@ def extract_system(messages: list[dict[str, Any]]) -> str | None:
     return joined if joined else None
 
 
+def _input_schema(parameters: Any) -> dict[str, Any]:
+    """Return a tool's ``input_schema``, which Anthropic requires to be an object schema.
+
+    OpenAI lets a function without arguments leave ``parameters`` out.
+    """
+    if not parameters:
+        return {"type": "object", "properties": {}}
+    if isinstance(parameters, dict) and "type" not in parameters:
+        return {"type": "object", **parameters}
+    return parameters
+
+
+def stop_sequences(stop: Any) -> Any:
+    """Return OpenAI's ``stop`` as Anthropic's ``stop_sequences``, which is always a list."""
+    return [stop] if isinstance(stop, str) else stop
+
+
 @converts_client_body
 def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI tool format to Claude tool format."""
@@ -175,7 +193,7 @@ def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     {
                         "name": func.get("name"),
                         "description": func.get("description", ""),
-                        "input_schema": func.get("parameters", {}),
+                        "input_schema": _input_schema(func.get("parameters")),
                     }
                 )
     return claude_tools
@@ -243,18 +261,13 @@ def convert_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 for tc in tool_calls:
                     func = (tc or {}).get("function", {})
                     name = func.get("name")
-                    args_raw = func.get("arguments") or "{}"
-                    try:
-                        args_obj = loads_tool_json(args_raw)
-                    except Exception:
-                        args_obj = {}
                     tool_id = tc.get("id")
                     tool_use_blocks.append(
                         {
                             "type": "tool_use",
                             "id": tool_id,
                             "name": name,
-                            "input": args_obj,
+                            "input": _normalize_tool_input(func.get("arguments")),
                         }
                     )
                     if tool_id:
@@ -437,8 +450,9 @@ def parse_response_content(
     return text, tool_calls
 
 
-def parse_usage(usage_data: dict[str, Any]) -> UsageInfo:
+def parse_usage(usage_data: dict[str, Any] | None) -> UsageInfo:
     """Parse Claude usage dict into UsageInfo with cache token separation."""
+    usage_data = usage_data or {}
     input_tokens = int(usage_data.get("input_tokens", 0) or 0)
     cache_read = int(usage_data.get("cache_read_input_tokens", 0) or 0)
     cache_write = int(usage_data.get("cache_creation_input_tokens", 0) or 0)
@@ -456,7 +470,7 @@ def parse_usage(usage_data: dict[str, Any]) -> UsageInfo:
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         reasoning_tokens=thinking_tokens,
-        cache_read_reported="cache_read_input_tokens" in usage_data,
+        cache_read_reported=usage_data.get("cache_read_input_tokens") is not None,
         reasoning_reported=usage_data.get("thinking_tokens") is not None,
     )
 
@@ -466,6 +480,8 @@ def map_stop_reason(claude_stop_reason: str) -> str:
     mapping = {
         "end_turn": "stop",
         "max_tokens": "length",
+        "model_context_window_exceeded": "length",
+        "refusal": "content_filter",
         "stop_sequence": "stop",
         "tool_use": "tool_calls",
     }
@@ -550,6 +566,26 @@ def is_output_event(event: dict[str, Any]) -> bool:
     return event.get("type") in ("content_block_start", "content_block_delta")
 
 
+def _event_usage(usage: Any) -> dict[str, Any]:
+    """Return the :class:`StreamEventResult` counts in one event's ``usage``.
+
+    ``message_start`` and ``message_delta`` are read alike: the counts in a
+    delta are cumulative, and some Anthropic-compatible servers know the
+    prompt's size only by then. A count not reported is 0, which the adapters
+    never let replace an earlier one.
+    """
+    if not isinstance(usage, dict):
+        return {}
+    cache_read = optional_token_count(usage.get("cache_read_input_tokens"))
+    return {
+        "input_tokens": optional_token_count(usage.get("input_tokens")) or 0,
+        "output_tokens": optional_token_count(usage.get("output_tokens")) or 0,
+        "cache_read_tokens": cache_read or 0,
+        "cache_write_tokens": optional_token_count(usage.get("cache_creation_input_tokens")) or 0,
+        "cache_read_reported": cache_read is not None,
+    }
+
+
 def handle_stream_event(
     event: dict[str, Any],
     accumulator: ToolCallAccumulator,
@@ -571,17 +607,7 @@ def handle_stream_event(
     event_type = event.get("type")
 
     if event_type == "message_start":
-        message = event.get("message", {})
-        usage_data = message.get("usage", {})
-        input_tokens = int(usage_data.get("input_tokens", 0) or 0)
-        cache_read = int(usage_data.get("cache_read_input_tokens", 0) or 0)
-        cache_write = int(usage_data.get("cache_creation_input_tokens", 0) or 0)
-        return StreamEventResult(
-            input_tokens=input_tokens,
-            cache_read_tokens=cache_read,
-            cache_write_tokens=cache_write,
-            cache_read_reported="cache_read_input_tokens" in usage_data,
-        )
+        return StreamEventResult(**_event_usage(event.get("message", {}).get("usage")))
 
     if event_type == "content_block_start":
         block = event.get("content_block", {})
@@ -613,11 +639,9 @@ def handle_stream_event(
         return StreamEventResult()
 
     if event_type == "message_delta":
-        usage_delta = event.get("usage", {})
-        output_tokens = int(usage_delta.get("output_tokens", 0) or 0)
         stop_reason = event.get("delta", {}).get("stop_reason")
         finish_reason = map_stop_reason(stop_reason) if stop_reason else None
-        return StreamEventResult(output_tokens=output_tokens, finish_reason=finish_reason)
+        return StreamEventResult(**_event_usage(event.get("usage")), finish_reason=finish_reason)
 
     if event_type == "message_stop":
         return StreamEventResult(is_done=True)
