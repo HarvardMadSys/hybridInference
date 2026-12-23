@@ -439,6 +439,15 @@ msgstr ""
 
 #: ../developer/contributing.md:243
 msgid ""
+"A test that needs a database to itself takes a copy of a migrated one from "
+"`tests/fixtures/migrations.py` (`migrated_database()`). Only a test of a "
+"migration runs the migrations, on a `scratch_database()`."
+msgstr ""
+"需要独占一个数据库的测试，用 `tests/fixtures/migrations.py` 里的 `migrated_database()` "
+"取一份已迁移好的副本。只有测试迁移本身时，才在 `scratch_database()` 上运行迁移。"
+
+#: ../developer/contributing.md:247
+msgid ""
 "`make test` runs files in parallel. Debug a single failure serially, but "
 "leaks between files show up only under `-n auto`."
 msgstr "`make test` 并行运行各个文件。单个失败请串行调试，但文件之间的泄漏只会在 `-n auto` 下显现。"

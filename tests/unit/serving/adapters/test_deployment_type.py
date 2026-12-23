@@ -10,7 +10,6 @@ from serving.adapters import (
     GeminiAdapter,
     ModelConfig,
     OpenAICompatAdapter,
-    OpenRouterAdapter,
 )
 from serving.adapters.dispatch_watch import report_first_token
 from serving.adapters.upstream_limiter import (
@@ -25,7 +24,6 @@ from serving.utils import context as req_ctx
     ("adapter_class", "method"),
     [
         (OpenAICompatAdapter, "acquire"),
-        (OpenRouterAdapter, "acquire"),
         (ClaudeAdapter, "acquire"),
         (ClaudeAdapter, "guard"),
         (GeminiAdapter, "acquire"),

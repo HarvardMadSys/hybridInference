@@ -140,11 +140,7 @@ export default function SetupPage() {
                 key={step.kind}
                 aria-current={state === 'current' ? 'step' : undefined}
                 className={`flex items-center gap-2 ${
-                  state === 'current'
-                    ? 'font-semibold text-gray-900'
-                    : state === 'done'
-                      ? 'text-gray-500'
-                      : 'text-gray-500'
+                  state === 'current' ? 'font-semibold text-gray-900' : 'text-gray-500'
                 }`}
               >
                 <span

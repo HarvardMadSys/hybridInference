@@ -92,114 +92,33 @@ and the [routing guide](docs/operator/routing.md#routewise) explains them.
 
 ## Enable Nimbus
 
-With `router: nimbus`, the gateway requests a lease over a Unix socket.
-If Nimbus admits the request, the gateway streams directly from SGLang.
-A decline sends the request to the model's cloud routes.
+With `router: nimbus`, the gateway asks an admission process beside your SGLang
+engine for a lease on each request. If Nimbus grants it, the gateway streams
+directly from SGLang; if it declines, the request goes to the model's cloud
+routes. [Nimbus](https://github.com/HarvardMadSys/Nimbus) decides from a timing
+profile of your engine: see the
+[calibration guide](https://harvardmadsys.github.io/Nimbus/guide/sglang/) to
+build one and the [paper](https://arxiv.org/abs/2612.26123) for the algorithm.
 
-For live changes, open **Admin → Routing → Routes**, select a model with a
-working cloud route and choose **Nimbus** under **Routing policy**. Add a
-local engine, enter the cloud timing estimates and save the policy. See
-[Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin)
-for managed processes and external sockets. The steps below cover a static
-catalog configuration.
+There are two ways to run it:
 
-### 1. Start Nimbus on the gateway host
+- **From the console, without a restart:** follow
+  [Managing Nimbus in Admin](docs/operator/routing.md#managing-nimbus-in-admin).
+- **Your own process:** install the MIT-licensed
+  [`llm-nimbus[server]==0.3.0`](https://pypi.org/project/llm-nimbus/) on the
+  gateway host, and start it with your engine's profile and a socket directory
+  the gateway can access:
 
-The example below uses an **external socket**. To run Nimbus yourself,
-install `llm-nimbus[server]==0.3.0` in the server environment. Use the
-profile for your SGLang engine and a socket directory the gateway can access.
+  ```sh
+  python -m llm_nimbus.server --engine sglang \
+    --engine-url http://127.0.0.1:30000 --profile /path/to/profile.json \
+    --lease-socket /run/nimbus/lease.sock
+  ```
 
-```sh
-python -m llm_nimbus.server --engine sglang \
-  --engine-url http://127.0.0.1:30000 --profile /path/to/profile.json \
-  --lease-socket /run/nimbus/lease.sock
-```
+  Then add the model's routes as
+  [Nimbus admission](docs/operator/routing.md#nimbus-admission) shows, and
+  restart the backend.
 
-All workers serving the same engine must share one Nimbus process, including
-during rolling updates. SGLang can run remotely. The
-[routing guide](docs/operator/routing.md#nimbus-admission) covers cache
-events, the Nimbus management endpoint and changes to `--policy` in 0.3.0.
-
-### 2. Give the model `router: nimbus`
-
-In **Admin → Routing → Models**, configure the SGLang route and a cloud
-route for the same model. Store the cloud key as a
-[secret setting](docs/operator/configuration.md).
-
-**Upgrading from the HTTP proxy?** The gateway now requires leases. In one
-catalog edit, replace the proxy `base_url` with SGLang's `/v1` URL and set
-`admission_lease_socket` to the matching Nimbus socket path. There is no
-automatic migration.
-
-```json
-{
-  "models": [
-    {
-      "id": "<model-id>",
-      "provider": "sglang",
-      "router": "nimbus",
-      "router_params": {
-        "cloud_ttft": {"fixed_ms": 800, "per_input_token_ms": 0.04}
-      },
-      "route": [
-        {
-          "kind": "sglang",
-          "base_url": "http://127.0.0.1:30000/v1",
-          "deployment_type": "self_hosted",
-          "admission": "nimbus",
-          "admission_lease_socket": "/run/nimbus/lease.sock"
-        },
-        {
-          "kind": "openai_compat",
-          "base_url": "https://api.your-provider.example/v1",
-          "api_key": "${YOUR_PROVIDER_API_KEY}",
-          "deployment_type": "provider_api"
-        }
-      ]
-    }
-  ]
-}
-```
-
-[Nimbus](https://github.com/HarvardMadSys/Nimbus) estimates local latency
-from a timing profile of your engine. The MIT-licensed
-[`llm-nimbus` package](https://pypi.org/project/llm-nimbus/) includes a
-Python library and a standalone server. See the
-[calibration guide](https://harvardmadsys.github.io/Nimbus/guide/sglang/)
-to build a profile for SGLang and the [paper](https://arxiv.org/abs/2612.26123)
-for the scheduling algorithm.
-
-The process derives each request's cutoff from `cloud_ttft` (required).
-For an uncached prompt, the estimated cloud first-token time is `fixed_ms`
-plus `per_input_token_ms` for each prompt token. The optional
-`cloud_max_input_tokens` keeps longer prompts off the cloud routes. If the
-process declines one anyway, the request gets a 503.
-
-The model editor's **Remote router** setting controls `router_params.routewise`.
-
-- **Fixed** is the default. Omit the key as above or set it to `null`.
-  `FixedCloudBackend` uses the shared `FixedRouter` to split traffic by
-  weight among `on_demand` cloud routes. It creates no RouteWise instance.
-- To enable **RouteWise**, set the key to `{}` for defaults or supply settings
-  such as `{"budget_alpha": 0.4}`. `RouteWiseCloudBackend` also supports `quota`
-  and `concurrency` cloud routes, hedging, probes and RouteWise settings in Admin.
-
-### 3. Restart the backend
-
-Catalog changes apply after a backend restart. Check the model before restarting.
-
-- Configure at least one route with `admission: "nimbus"` and one cloud route.
-- Each admission route must serve text-only chat with `provider_type: on_demand`,
-  `deployment_type: self_hosted`, `kind: sglang` or `kind: openai_compat`,
-  and an absolute path in `admission_lease_socket`.
-- All other routes must be cloud routes with addresses distinct from the
-  admission routes.
-
-Some requests skip the engine and go straight to the cloud routes: a
-`tool_choice` that forces a call, `parallel_tool_calls: false`, the legacy
-`functions` and `function_call` fields, and a `response_format` other than text
-that the route doesn't take. JSON formats, structured output and
-`/v1/messages` are covered in the
-[routing guide](docs/operator/routing.md#nimbus-admission), and the design is
-in the
-[Nimbus admission design record](docs/agents/specs/2026-11-26-nimbus-admission-design.zh.md).
+That page also covers the route requirements, the choice of a Fixed or
+RouteWise cloud pool, requests that skip the engine, and upgrading from the
+HTTP proxy.

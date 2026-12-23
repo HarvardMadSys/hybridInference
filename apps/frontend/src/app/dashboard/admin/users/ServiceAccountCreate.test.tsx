@@ -101,6 +101,23 @@ describe('ServiceAccountCreate', () => {
     expect(await screen.findByText('hyi-secret-key')).toBeVisible();
   });
 
+  it('says the key was copied only once it was', async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(null);
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    twoFactor.status = { enabled: true };
+    open();
+    submit();
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy' }));
+    expect(await screen.findByRole('button', { name: 'Copy failed' })).toBeVisible();
+    // It is shown once, so all of it can be selected by hand.
+    expect(screen.getByText('hyi-secret-key')).toHaveClass('select-all', 'break-all');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy failed' }));
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeVisible();
+    expect(writeText).toHaveBeenLastCalledWith('hyi-secret-key');
+  });
+
   it('asks an administrator who has an authenticator app for no password', async () => {
     twoFactor.status = { enabled: true };
     const onCreated = open();

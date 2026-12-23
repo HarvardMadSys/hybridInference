@@ -96,11 +96,6 @@ def new_shadow_request_id() -> str:
     return f"{SHADOW_REQUEST_PREFIX}{secrets.token_hex(12)}"
 
 
-def is_shadow_request_id(request_id: object) -> bool:
-    """Whether *request_id* names a shadow rather than a user's request."""
-    return isinstance(request_id, str) and request_id.startswith(SHADOW_REQUEST_PREFIX)
-
-
 def namespaced(experiment_id: str, value: str | None) -> str | None:
     """*value* in the experiment's own namespace, or None when there is none.
 

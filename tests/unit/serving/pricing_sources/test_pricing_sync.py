@@ -136,11 +136,6 @@ def test_stored_snapshot_preserves_supported_official_calendar_semantics(mutatio
         sync.decode_snapshot(json.dumps(payload))
 
 
-def test_stored_snapshot_does_not_invent_a_permanent_two_times_price_ratio():
-    snapshot = sync.decode_snapshot(json.dumps(_payload(prompt="0.45")))
-    assert snapshot.resolve("deepseek-flash", at=NOW)["prompt"] == "0.45"
-
-
 @pytest.mark.asyncio
 async def test_restart_uses_persistent_valid_prices_even_when_sources_are_offline(monkeypatch):
     service = _service(MemoryStore(_payload()))

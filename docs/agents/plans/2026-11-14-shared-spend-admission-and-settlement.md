@@ -392,6 +392,9 @@ Nothing here is done. Before any deployment switches the row:
    in flight and probes again every 30 s. With reservations left by a killed
    process that lasts until they are reconciled, and the batch looks in progress
    meanwhile. The stranded alert is what tells an operator.
+7. Add an organization scope. Until then the shared mode checks an organization's
+   monthly limit against the counter the gate read, without the requests other
+   processes have in flight.
 
 ## 8. Tests that guard it
 

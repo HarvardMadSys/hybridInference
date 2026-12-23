@@ -41,7 +41,6 @@ async def test_a_batch_rows_job_lands_in_its_own_column():
             "project_id": "project-1",
         },
         pricing={"prompt": "1.0", "completion": "1.0"},
-        store_full_content=False,
     )
 
     # args[0] is the SQL, so args[N] holds the value of $N.

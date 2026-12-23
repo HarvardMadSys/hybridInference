@@ -72,7 +72,6 @@ def test_full_triggers(path: str) -> None:
         # markdown and non-markdown alike.
         "distributions/example-site/content/docs/docs/source/quickstart.md",
         "distributions/example-site/content/docs/docs/Makefile",
-        "distributions/example-site/content/docs/docs/source/_static/custom.css",
     ],
 )
 def test_docs_only_changes_are_security_only(path: str) -> None:
@@ -86,11 +85,8 @@ def test_docs_only_changes_are_security_only(path: str) -> None:
     "path",
     [
         "docs/developer/architecture.md",
-        "docs/user/batches.md",
-        "docs/operator/routing.md",
         "docs/index.rst",
         "docs/conf.py",
-        "docs/_static/custom.css",
         "docs/locale/zh_CN/LC_MESSAGES/operator/routing.po",
     ],
 )

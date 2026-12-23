@@ -8,7 +8,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr
 from typing import Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 from markdown_it import MarkdownIt
 
@@ -397,6 +397,23 @@ def _smtp_failure(error: Exception, stage: str, where: str, sender: str) -> str:
     return f"The message could not be sent through SMTP {during} ({type(error).__name__})."
 
 
+def _mail_html(content: str) -> str:
+    """*content*, HTML already escaped, in the page every account mail shares."""
+    return f"""
+    <html>
+    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
+        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">{content}</div>
+    </body>
+    </html>
+    """
+
+
+def _contact() -> str:
+    """Whom a security notice tells its reader to contact, as plain text."""
+    support_email = get_site_identity().support_email
+    return f"contact {support_email}" if support_email else "contact the administrator"
+
+
 def render_test_email(transport: str) -> tuple[str, str, str]:
     """Return the subject, HTML and text of the admin console's test email.
 
@@ -413,21 +430,15 @@ def render_test_email(transport: str) -> tuple[str, str, str]:
         "No action is needed.",
     )
     paragraphs = "".join(f"<p>{html_lib.escape(line)}</p>" for line in lines)
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #111827;">Email delivery works</h2>
             {paragraphs}
-        </div>
-    </body>
-    </html>
-    """
+        """)
     text_body = "Email delivery works\n\n" + "\n\n".join(lines) + "\n"
     return subject, html_body, text_body
 
 
-def send_verification_email(to_email: str, verification_token: str, base_url: str) -> bool:
+def send_verification_email(to_email: str, verification_token: str) -> bool:
     """Mail the link that verifies the address an account signed up with.
 
     Whoever signs up types the address, so the mail says that someone signed
@@ -439,7 +450,6 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
     Args:
         to_email: Recipient email address.
         verification_token: Verification token.
-        base_url: Backend base URL or request origin. Used for basic validation and logging.
 
     Behavior:
         - The verification link embedded in the email targets the frontend URL configured
@@ -450,24 +460,9 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
         True if email sent successfully, False otherwise.
 
     Security:
-        - base_url is validated and warns on insecure http in non-local environments
         - Token is URL-safe and cryptographically random
         - Link expires after 24 hours
     """
-    # Validate base_url format
-    parsed = urlparse(base_url)
-    if not parsed.scheme or not parsed.netloc:
-        logger.error(f"Invalid base_url format: {base_url}")
-        return False
-
-    # Warn if using http in production (should use https)
-    if (
-        parsed.scheme == "http"
-        and "localhost" not in parsed.netloc
-        and "127.0.0.1" not in parsed.netloc
-    ):
-        logger.warning(f"Using insecure http protocol for verification email: {base_url}")
-
     # Link to the console page (not the backend API), which names the address
     # and verifies it when its reader asks.
     verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
@@ -483,10 +478,7 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
     ignore = "If it was not you, ignore this email and do not verify the address."
     safe_url = html_lib.escape(verification_url)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #2563eb;">Verify your email address</h2>
             <p>{html_lib.escape(asked)}</p>
             <p style="margin: 30px 0;">
@@ -505,10 +497,7 @@ def send_verification_email(to_email: str, verification_token: str, base_url: st
             </p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
             <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Verify your email address
@@ -569,7 +558,6 @@ def _requester_phrase(requester: BindRequester | None) -> str:
 def send_bind_email_verification(
     to_email: str,
     verification_token: str,
-    base_url: str,
     *,
     account_email: str | None = None,
     account_login_name: str | None = None,
@@ -591,8 +579,6 @@ def send_bind_email_verification(
     Args:
         to_email: The address the account asked for.
         verification_token: The token of the link.
-        base_url: Backend base URL or request origin, validated as for
-            :func:`send_verification_email`.
         account_email: The email the account signs in with now, if any.
         account_login_name: The account's login name, if it has one.
         account_phone: The account's phone, only when it is verified.
@@ -600,17 +586,6 @@ def send_bind_email_verification(
     Returns:
         True if email sent successfully, False otherwise.
     """
-    parsed = urlparse(base_url)
-    if not parsed.scheme or not parsed.netloc:
-        logger.error(f"Invalid base_url format: {base_url}")
-        return False
-    if (
-        parsed.scheme == "http"
-        and "localhost" not in parsed.netloc
-        and "127.0.0.1" not in parsed.netloc
-    ):
-        logger.warning(f"Using insecure http protocol for email binding: {base_url}")
-
     verification_url = f"{settings.frontend_url}/verify-email?token={verification_token}"
     site_name = get_site_identity().name
     subject = f"Confirm adding this address to an existing {site_name} account"
@@ -632,10 +607,7 @@ def send_bind_email_verification(
     )
     safe_url = html_lib.escape(verification_url)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #2563eb;">Add this address to an account?</h2>
             <p>{html_lib.escape(asked)}</p>
             <p>{html_lib.escape(confirm)}</p>
@@ -655,10 +627,7 @@ def send_bind_email_verification(
             </p>
             <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
             <p style="color: #999; font-size: 12px;">{html_lib.escape(ignore)}</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Add this address to an account?
@@ -684,13 +653,12 @@ This link will expire in 24 hours.
     )
 
 
-def send_password_reset_email(to_email: str, reset_token: str, base_url: str) -> bool:
+def send_password_reset_email(to_email: str, reset_token: str) -> bool:
     """Send password reset link to user.
 
     Args:
         to_email: Recipient email address.
         reset_token: Password reset token.
-        base_url: Backend base URL or request origin. Used for basic validation and logging.
 
     Behavior:
         - The reset link embedded in the email targets the frontend URL configured
@@ -701,34 +669,16 @@ def send_password_reset_email(to_email: str, reset_token: str, base_url: str) ->
         True if email sent successfully, False otherwise.
 
     Security:
-        - base_url is validated and warns on insecure http in non-local environments
         - Token is URL-safe and cryptographically random
         - Link expires after 1 hour
     """
-    # Validate base_url format
-    parsed = urlparse(base_url)
-    if not parsed.scheme or not parsed.netloc:
-        logger.error(f"Invalid base_url format: {base_url}")
-        return False
-
-    # Warn if using http in production
-    if (
-        parsed.scheme == "http"
-        and "localhost" not in parsed.netloc
-        and "127.0.0.1" not in parsed.netloc
-    ):
-        logger.warning(f"Using insecure http protocol for password reset email: {base_url}")
-
     # Link to frontend page (not backend API)
     reset_url = f"{settings.frontend_url}/reset-password?token={reset_token}"
 
     site_name = get_site_identity().name
     subject = f"Reset your {site_name} password"
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #2563eb;">Password Reset Request</h2>
             <p>We received a request to reset your password. Click the link below to set a new password:</p>
             <p style="margin: 30px 0;">
@@ -749,10 +699,7 @@ def send_password_reset_email(to_email: str, reset_token: str, base_url: str) ->
             <p style="color: #999; font-size: 12px;">
                 If you didn't request a password reset, you can safely ignore this email.
             </p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Password Reset Request
@@ -790,10 +737,7 @@ def send_approval_email(to_email: str) -> bool:
     site_name = get_site_identity().name
     subject = f"Your {site_name} account has been approved"
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #10b981;">Account Approved</h2>
             <p>Your {site_name} account has been approved by an administrator.</p>
             <p>You can now log in and start using the API.</p>
@@ -808,10 +752,7 @@ def send_approval_email(to_email: str) -> bool:
             <p style="color: #999; font-size: 12px;">
                 If you did not register for {site_name}, please ignore this email.
             </p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Account Approved
@@ -851,10 +792,7 @@ def send_rejection_email(to_email: str, reason: str) -> bool:
     # template transport escapes its own variables, so it gets the raw reason.
     safe_reason = html_lib.escape(reason)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #ef4444;">Registration Not Approved</h2>
             <p>Unfortunately, your {site_name} registration was not approved at this time.</p>
             <div style="background: #fef2f2; border-left: 4px solid #ef4444; padding: 12px 16px;
@@ -866,10 +804,7 @@ def send_rejection_email(to_email: str, reason: str) -> bool:
             <p style="color: #999; font-size: 12px;">
                 If you did not register for {site_name}, please ignore this email.
             </p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Registration Not Approved
@@ -902,29 +837,18 @@ def send_account_deleted_email(to_email: str) -> bool:
     Returns:
         True if email sent successfully, False otherwise.
     """
-    identity = get_site_identity()
-    site_name = identity.name
+    site_name = get_site_identity().name
     subject = f"Your {site_name} account has been deleted"
-    contact = (
-        f"contact {identity.support_email}"
-        if identity.support_email
-        else "contact the administrator"
-    )
+    contact = _contact()
     safe_email = html_lib.escape(to_email)
     safe_contact = html_lib.escape(contact)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #ef4444;">Account Deleted</h2>
             <p>The {site_name} account {safe_email} was deleted from its account settings.
                Its API keys were revoked and it was signed out everywhere.</p>
             <p>If you did not do this, please {safe_contact} right away.</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Account Deleted
@@ -951,30 +875,19 @@ def send_email_changed_email(old_email: str, new_email: str) -> bool:
     Returns:
         True if email sent successfully, False otherwise.
     """
-    identity = get_site_identity()
-    site_name = identity.name
+    site_name = get_site_identity().name
     subject = f"Your {site_name} sign-in email was changed"
-    contact = (
-        f"contact {identity.support_email}"
-        if identity.support_email
-        else "contact the administrator"
-    )
+    contact = _contact()
     safe_old = html_lib.escape(old_email)
     safe_new = html_lib.escape(new_email)
     safe_contact = html_lib.escape(contact)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #ef4444;">Sign-in Email Changed</h2>
             <p>The {site_name} account that used {safe_old} now signs in with {safe_new}.
                This address will no longer receive its password resets.</p>
             <p>If you did not do this, please {safe_contact} right away.</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Sign-in Email Changed
@@ -1001,32 +914,21 @@ def send_password_changed_email(to_email: str, *, first_password: bool = False) 
     Returns:
         True if email sent successfully, False otherwise.
     """
-    identity = get_site_identity()
-    site_name = identity.name
+    site_name = get_site_identity().name
     verb = "set" if first_password else "changed"
     subject = f"Your {site_name} password was {verb}"
-    contact = (
-        f"contact {identity.support_email}"
-        if identity.support_email
-        else "contact the administrator"
-    )
+    contact = _contact()
     reset_url = f"{settings.frontend_url}/forgot-password"
     safe_contact = html_lib.escape(contact)
     safe_reset_url = html_lib.escape(reset_url)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #ef4444;">Password {verb.capitalize()}</h2>
             <p>The password of your {site_name} account was {verb}.
                Every other device signed in to it has been signed out.</p>
             <p>If you did not do this, <a href="{safe_reset_url}">reset your password</a>
                and {safe_contact} right away.</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Password {verb.capitalize()}
@@ -1061,33 +963,22 @@ def send_phone_bound_email(to_email: str, phone: str) -> bool:
     Returns:
         True if email sent successfully, False otherwise.
     """
-    identity = get_site_identity()
-    site_name = identity.name
+    site_name = get_site_identity().name
     subject = f"A mobile number was added to your {site_name} account"
-    contact = (
-        f"contact {identity.support_email}"
-        if identity.support_email
-        else "contact the administrator"
-    )
+    contact = _contact()
     ending = _phone_ending(phone)
     settings_url = f"{settings.frontend_url}/dashboard/settings"
     safe_contact = html_lib.escape(contact)
     safe_settings_url = html_lib.escape(settings_url)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #ef4444;">Mobile Number Added</h2>
             <p>The mobile number ending in {ending} was added to your {site_name} account.
                It can now sign in to the account with a code sent to it.</p>
             <p>If you did not do this, remove it in your
                <a href="{safe_settings_url}">account settings</a>
                and {safe_contact} right away.</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Mobile Number Added
@@ -1121,10 +1012,7 @@ def send_sso_sign_in_email(to_email: str, organization_name: str) -> bool:
     safe_organization = html_lib.escape(organization_name)
     safe_login_url = html_lib.escape(login_url)
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #2563eb;">Sign in through single sign-on</h2>
             <p>Someone asked to reset the password of your {site_name} account.</p>
             <p>This account belongs to {safe_organization} and has no password.
@@ -1132,10 +1020,7 @@ def send_sso_sign_in_email(to_email: str, organization_name: str) -> bool:
             <p>Open <a href="{safe_login_url}">the sign-in page</a>, choose
                <strong>Log in with SSO</strong> and enter this email address.</p>
             <p>If you did not ask for this, you can ignore this email.</p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 Sign in through single sign-on
@@ -1204,10 +1089,7 @@ def send_new_registration_admin_email(
     site_name = get_site_identity().name
     subject = f"[{site_name}] New registration pending approval: {user_email}"
 
-    html_body = f"""
-    <html>
-    <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
-        <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+    html_body = _mail_html(f"""
             <h2 style="color: #f59e0b;">New Registration Pending Approval</h2>
             <p>A new user has registered and is waiting for approval:</p>
             <table style="border-collapse: collapse; margin: 20px 0;">
@@ -1236,10 +1118,7 @@ def send_new_registration_admin_email(
                     Review in Admin Panel
                 </a>
             </p>
-        </div>
-    </body>
-    </html>
-    """
+        """)
 
     text_body = f"""
 New Registration Pending Approval

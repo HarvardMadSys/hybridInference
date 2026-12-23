@@ -1,4 +1,4 @@
-// Mirrors the server-side regex in serving/servers/routers/admin.py.
+// Mirrors the server-side regex in serving/servers/routers/admin/signup_domains.py.
 // Keeping the two in sync is intentional: the server is authoritative,
 // the client just gives faster feedback. Each label must start and end
 // with an alphanumeric character (no leading/trailing hyphens).

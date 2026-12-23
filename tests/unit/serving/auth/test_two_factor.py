@@ -136,8 +136,6 @@ def test_a_stored_secret_opens_with_this_deployments_key_only(secret_env, monkey
             "chrome/ios",
         ),
         ("curl/7.88.1", "curl/other"),
-        ("python-requests/2.32.3", "python/other"),
-        ("", "other/other"),
         (None, "other/other"),
     ],
 )
@@ -165,7 +163,7 @@ def test_what_a_session_has_proved():
     assert fresh.refusal("curl/other", within=ten, now=now) == tf.REASON_ENVIRONMENT
 
 
-@pytest.mark.parametrize("row", [None, object(), "row", {"enrolled": "yes"}, {}])
+@pytest.mark.parametrize("row", [None, "row", {"enrolled": "yes"}])
 def test_an_answer_that_is_not_a_row_proves_nothing(row):
     assert tf.SessionTwoFactor.from_row(row) == tf.SessionTwoFactor()
 

@@ -38,11 +38,9 @@ msgstr "设置项"
 #: ../operator/batches.md:7
 msgid ""
 "These settings, and the [limits](../user/batches.md#limits) on the user "
-"page, are under **Settings → Batch** in the admin console. None needs a "
+"page, are under **Settings → Batches** in the admin console. None needs a "
 "restart."
-msgstr ""
-"这些设置项以及用户页面上的[限制](../user/batches.md#limits)位于管理控制台的 **Settings → Batch**"
-" 下，都不需要重启。"
+msgstr "这些设置项以及用户页面上的[限制](../user/batches.md#limits)位于管理控制台的 **Settings → Batches** 下，都不需要重启。"
 
 #: ../operator/batches.md
 msgid "Setting"

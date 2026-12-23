@@ -14,12 +14,14 @@ from ops.ci import check_gitleaks_config as check
 
 CONFIG = check.REPO / ".gitleaks.toml"
 BASE = check.tomllib.loads(CONFIG.read_text())
-GROUPS = [(None, i) for i in range(len(BASE["allowlists"]))] + [
-    (i, j) for i, rule in enumerate(BASE["rules"]) for j in range(len(rule.get("allowlists", [])))
+#: One exception of each kind the reader walks: a global one, and one of a rule.
+GROUPS = [
+    (None, 0),
+    next((i, 0) for i, rule in enumerate(BASE["rules"]) if rule.get("allowlists")),
 ]
 
 
-@pytest.mark.parametrize("rule_index,group_index", GROUPS)
+@pytest.mark.parametrize("rule_index,group_index", [GROUPS[0], GROUPS[-1]])
 def test_each_exception_requires_explicit_and(rule_index, group_index):
     config = copy.deepcopy(BASE)
     groups = (

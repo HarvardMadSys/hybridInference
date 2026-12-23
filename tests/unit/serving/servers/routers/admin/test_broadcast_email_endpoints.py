@@ -259,12 +259,10 @@ async def test_list_clamps_limit_and_offset(admin_client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("found", "answer"), [({"status": "sending"}, 409), ({"status": "sent"}, 409), (None, 404)]
+    ("found", "answer"), [({"status": "sent"}, 409), ({"status": "cancelled"}, 409), (None, 404)]
 )
-async def test_cancel_refuses_a_broadcast_that_is_not_scheduled(
-    admin_client, monkeypatch, found, answer
-):
-    """No row is changed: the send claimed it first, or it does not exist."""
+async def test_cancel_refuses_a_broadcast_that_has_ended(admin_client, monkeypatch, found, answer):
+    """No row is changed: it ended first, or it does not exist."""
     client, conn, log_action = admin_client
     conn.fetchrow.side_effect = [None, found]
 
@@ -300,8 +298,8 @@ async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypa
 
     [update] = conn.fetchrow.await_args_list
     assert "status = 'cancelled'" in update.args[0]
-    # Only a broadcast no send has claimed.
-    assert "AND status = 'scheduled'" in update.args[0]
+    # Only a broadcast that has not ended.
+    assert "AND status IN ('scheduled', 'sending')" in update.args[0]
     log_action.assert_awaited_once()
     assert log_action.await_args.kwargs["action"] == "broadcast_email_cancel"
     assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", "some-id")

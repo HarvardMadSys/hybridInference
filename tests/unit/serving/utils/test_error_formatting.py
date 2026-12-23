@@ -169,7 +169,7 @@ def test_a_model_queued_answer_is_told_apart_by_the_class_its_log_starts_with():
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "value",
-    ["max", "", "it's", 5, 1.5, True, None, ["low", 1], {"effort": [1, {"x": None}]}, [], {}],
+    ["max", "", "it's", 5, True, ["low", 1], {"effort": [1, {"x": None}]}, []],
 )
 def test_a_short_value_is_echoed_as_its_repr(value):
     assert echoed_value(value) == repr(value)

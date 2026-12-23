@@ -254,7 +254,6 @@ class BatchScheduler:
         store: Any,
         limits: Any,
         load: InteractiveLoad | None = None,
-        shared_load: SharedInteractiveLoad | None = None,
         share_interactive_load: bool = False,
         file_store: Any = None,
         webhook_store: Any = None,
@@ -273,10 +272,9 @@ class BatchScheduler:
                 (:class:`~serving.batch.model_limits.BatchModelLimits`).
             load: Interactive requests in flight per model; the process's own
                 count by default.
-            shared_load: The deployment-wide interactive load view, or None to
-                yield to this process's own load only.
-            share_interactive_load: Build that view over *store*, under this
-                worker's id, when ``shared_load`` is not given.
+            share_interactive_load: Yield to the whole deployment's interactive
+                load, shared through *store* under this worker's id, rather
+                than to this process's own load only.
             file_store: The batch file store, for validation and collection.
             webhook_store: The webhook store, for deliveries.
             decrypt_secret: Decrypts a stored webhook signing secret.
@@ -293,12 +291,12 @@ class BatchScheduler:
         # the interactive one (see the module docstring).
         self._role_slots = UserConcurrencyLimiter(_role_quota)
         self._load = load if load is not None else INTERACTIVE_LOAD
-        self._shared_load = shared_load
+        self._shared_load: SharedInteractiveLoad | None = None
         self._file_store = file_store
         self._webhook_store = webhook_store
         self._decrypt_secret = decrypt_secret
         self._worker_id = worker_id or _default_worker_id()
-        if shared_load is None and share_interactive_load:
+        if share_interactive_load:
             from serving.batch.interactive_load import SharedInteractiveLoad
 
             self._shared_load = SharedInteractiveLoad(

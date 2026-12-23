@@ -82,7 +82,6 @@ _RATE_LIMITED = "Too many failed exchanges from this address. Try again later."
 
 #: A response that carries a code or a key must never be stored on the way.
 NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
-_NO_STORE = NO_STORE_HEADERS
 
 
 def _error(status_code: int, error_type: str, message: str) -> HTTPException:
@@ -102,9 +101,6 @@ def oauth_token_error(
         detail={"error": error, "error_description": description},
         headers={**NO_STORE_HEADERS, **(headers or {})},
     )
-
-
-_exchange_error = oauth_token_error
 
 
 def _key_limit_message() -> str:
@@ -253,7 +249,7 @@ async def create_key_authorization_code(
         code_challenge=body.code_challenge,
         expires_at=expires_at(seconds=CODE_TTL_SECONDS),
     )
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE_HEADERS)
     return {
         "code": code,
         "redirect_url": with_parameter(callback.url, "code", code),
@@ -302,11 +298,11 @@ async def exchange_key_authorization_code(
     # deployment with the feature switched off must not burn codes that would
     # work again once it is switched back on.
     if store is None or not is_configured():
-        raise _exchange_error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
+        raise oauth_token_error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
 
     client = get_client_ip_info(request)
     if await exchange_refused(client):
-        raise _exchange_error(
+        raise oauth_token_error(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "rate_limited",
             _RATE_LIMITED,
@@ -319,19 +315,19 @@ async def exchange_key_authorization_code(
     code, verifier = body.code, body.code_verifier
     if method != CHALLENGE_METHOD or not code or verifier is None or not valid_verifier(verifier):
         await record_exchange_failure(client)
-        raise _exchange_error(status.HTTP_400_BAD_REQUEST, "invalid_request", _INVALID_EXCHANGE)
+        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_request", _INVALID_EXCHANGE)
 
     claim = await store.consume_api_key_authorization_code(hash_code(code))
     # One answer for every way a claimed code can fail: which part of a guess
     # was right is an oracle.
     if claim is None:
         await record_exchange_failure(client)
-        raise _exchange_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
+        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
     # A callback taken off the allowlist since the code was issued stops it too.
     callback = allowed_callback(claim["callback_url"])
     if callback is None or not verify_pkce(verifier=verifier, challenge=claim["code_challenge"]):
         await record_exchange_failure(client)
-        raise _exchange_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
+        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
 
     # Read again now: a suspension since the approval takes effect before a
     # key exists, not after. So does a suspension of the account's
@@ -344,7 +340,7 @@ async def exchange_key_authorization_code(
         or account_refusal(user) is not None
         or not await organizations.account_available(store, user, fresh=True)
     ):
-        raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE)
+        raise oauth_token_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE)
 
     name = callback.host[:API_KEY_NAME_MAX_LENGTH]
     try:
@@ -357,18 +353,18 @@ async def exchange_key_authorization_code(
             metadata=key_metadata(callback),
         )
     except APIKeyLimitReachedError as exc:
-        raise _exchange_error(
+        raise oauth_token_error(
             status.HTTP_409_CONFLICT, "key_limit_reached", _key_limit_message()
         ) from exc
     except ProjectNotFoundError as exc:
         # The account's Default project is provisioned on demand, so this is
         # an account that went away mid-exchange.
-        raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
+        raise oauth_token_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
     except (KeyOwnerSuspendedError, AccountKeysExpiredError) as exc:
         # Suspended after the read above (a delete of its organization held
         # the key lock), or an administrator suspended the account's keys
         # since the approval, or their expiry has passed since then.
-        raise _exchange_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
+        raise oauth_token_error(status.HTTP_403_FORBIDDEN, "access_denied", _UNAVAILABLE) from exc
 
     logger.info(
         f"API key created by API key authorization for {callback.host}",
@@ -388,5 +384,5 @@ async def exchange_key_authorization_code(
         actor=AuditActor.user(user["id"], get_client_ip(request)),
         target=AuditTarget.user(user["id"]),
     )
-    response.headers.update(_NO_STORE)
+    response.headers.update(NO_STORE_HEADERS)
     return {"key": issued.api_key, "user_id": user["id"]}

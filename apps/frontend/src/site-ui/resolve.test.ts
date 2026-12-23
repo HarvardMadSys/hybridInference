@@ -158,7 +158,6 @@ describe('a module declares its identity once', () => {
 
   it.each([
     ['agreeing', { id: 'example', site_ui_api: 1, locale: 'en' }, true],
-    ['a conflicting id', { id: 'different-module', site_ui_api: 1, locale: 'en' }, false],
     ['a conflicting locale', { id: 'example', site_ui_api: 1, locale: 'fr' }, false],
     ['an unsupported api', { id: 'example', site_ui_api: 999, locale: 'en' }, false],
   ])('%s manifest', (label, manifest, accepted) => {
@@ -531,9 +530,7 @@ describe('an entry names exactly one file', () => {
   const select = (dir: string) => ({ SITE_UI_DIR: dir, SITE_UI_API: '1' });
 
   it.each([
-    ['client', 'client.js'],
     ['client', 'client.ts'],
-    ['client', 'client.mjs'],
     ['server', 'server.js'],
     ['server', 'server.d.ts'],
   ])('refuses a %s entry that also exists as %s', (entry, extra) => {

@@ -129,6 +129,28 @@ async def test_health_does_not_call_a_failed_database_unconfigured(
     assert body["database_connected"] is False
 
 
+@pytest.mark.parametrize("wanted", [True, False])
+async def test_readiness_and_the_deep_check_tell_a_failed_database_from_none(
+    test_client, app_services, monkeypatch, wanted
+):
+    """A release accepts a new process on ``/health/ready``: one without its database is not."""
+    monkeypatch.setenv("DB_ENABLED", "true" if wanted else "false")
+    app_services.operational_store = None
+    app_services.log_store = None
+
+    ready = await test_client.get("/health/ready", headers=ADMIN)
+    deep = await test_client.get("/health/deep", headers=ADMIN)
+
+    if wanted:
+        assert (ready.status_code, ready.json()["status"]) == (503, "not_ready")
+        assert ready.json()["reason"] == "database_unavailable_at_startup"
+        assert (deep.status_code, deep.json()["status"]) == (503, "unhealthy")
+        assert deep.json()["database_connected"] is False
+    else:
+        assert (ready.status_code, ready.json()["status"]) == (200, "ready")
+        assert (deep.status_code, deep.json()["status"]) == (200, "healthy")
+
+
 @pytest.mark.parametrize(
     ("op_ok", "log_ok", "status_code", "status"),
     [
