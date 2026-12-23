@@ -1163,6 +1163,16 @@ msgstr ""
 
 #: ../operator/configuration.md:433
 msgid ""
+"Cancelling a broadcast that is already sending stops it before its next "
+"batch; mail already sent stays sent. If the gateway is killed during a "
+"broadcast, the broadcast stays `sending` and nothing resumes it: cancel "
+"it, then send a new one to the recipients still pending."
+msgstr ""
+"取消正在发送的群发，会让它在下一批之前停止；已经发出的邮件不受影响。如果网关在群发过程中被强制终止，该群发会一直停留在 "
+"`sending`，不会自动恢复：请取消它，再向仍为待发送的收件人发起新的群发。"
+
+#: ../operator/configuration.md:433
+msgid ""
 "`SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile "
 "number once an SMS provider is configured. A bound number signs in with a"
 " code alone, so binding or removing one needs the password (or a fresh "

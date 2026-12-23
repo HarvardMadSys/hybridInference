@@ -431,6 +431,11 @@ loaded is an error: delivery never falls back to another. Set up mail in
 **Admin → Settings → Email**, then use **Send test email**. Failed sends show
 the reason in the console, and broadcasts record it per recipient.
 
+Cancelling a broadcast that is already sending stops it before its next batch;
+mail already sent stays sent. If the gateway is killed during a broadcast, the
+broadcast stays `sending` and nothing resumes it: cancel it, then send a new one
+to the recipients still pending.
+
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,
 so binding or removing one needs the password (or a fresh identity-provider
