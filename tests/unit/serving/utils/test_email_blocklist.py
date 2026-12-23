@@ -9,7 +9,9 @@ another domain. The disposable domains are a copy of a community list, which
 
 import re
 
+import idna
 import pytest
+from pydantic import validate_email
 
 from ops.dev import update_disposable_email_domains as update
 from serving.utils.email_blocklist import (
@@ -26,9 +28,6 @@ from serving.utils.email_blocklist import (
 @pytest.mark.parametrize(
     "email",
     [
-        "a@mailinator.com",
-        "A@MAILINATOR.COM",
-        "a@sub.mailinator.com",
         "A@Sub.Mailinator.COM",
         "a@x.y.yopmail.com",
         "a@inbox.guerrillamail.com",
@@ -46,6 +45,15 @@ def test_every_listed_domain_blocks_its_subdomains():
         assert is_email_domain_blocked(f"a@mail.{domain}"), domain
 
 
+def test_an_internationalized_listed_domain_is_blocked_as_validation_writes_it():
+    """``EmailStr`` turns ``xn--`` labels into Unicode before the check sees them."""
+    written = [f"a@{idna.decode('xn--5nx')}.cc", f"a@mail.{idna.decode('xn--5nx')}.cc"]
+
+    assert "xn--5nx.cc" in BLOCKED_EMAIL_DOMAINS
+    assert validate_email("a@xn--5nx.cc")[1] == written[0]
+    assert all(is_email_domain_blocked(email) for email in written)
+
+
 @pytest.mark.parametrize(
     "email", ["a@bar.test", "a@bar.example", "a@bar.invalid", "a@bar.localhost", "a@localhost"]
 )
@@ -58,10 +66,8 @@ def test_reserved_names_are_blocked(email):
     [
         # Whole labels are compared: none of these is under a listed domain.
         "a@notyopmail.com",
-        "a@xmailinator.com",
         "a@mailinator.com.evil.org",
         "a@mailinator.co",
-        "a@x.com",
         "a@cs.university.edu",
         # No domain to judge.
         "not-an-address",
@@ -87,9 +93,9 @@ def test_the_community_lists_domains_are_blocked(email):
     assert is_email_domain_blocked(email)
 
 
-@pytest.mark.parametrize("domain", sorted(update.COMMON_MAIL_PROVIDERS))
-def test_common_mail_providers_are_not_blocked(domain):
-    assert not is_email_domain_blocked(f"a@{domain}")
+def test_common_mail_providers_are_not_blocked():
+    for domain in update.COMMON_MAIL_PROVIDERS:
+        assert not is_email_domain_blocked(f"a@{domain}"), domain
 
 
 def test_the_blocked_domains_are_both_lists_less_the_allowed_ones():

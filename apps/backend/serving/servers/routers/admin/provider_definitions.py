@@ -976,7 +976,10 @@ async def _probe_openai_compat(
                         first_event_ttft_ms = (time.perf_counter() - started) * 1000
                     try:
                         event = json.loads(data)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
+                        # Not JSON, not UTF-8, or past what the parser takes.
+                        continue
+                    if not isinstance(event, dict):
                         continue
                     choices = event.get("choices")
                     if not isinstance(choices, list) or not choices:

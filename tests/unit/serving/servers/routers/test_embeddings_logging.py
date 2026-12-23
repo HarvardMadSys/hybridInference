@@ -441,6 +441,33 @@ async def test_embeddings_input_rejection_is_answered_with_the_upstream_reason(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "level", "message"),
+    [
+        (400, logging.INFO, "Embedding request refused for model=emb-model: 400 Refused"),
+        (422, logging.INFO, "Embedding request refused for model=emb-model: 422 Refused"),
+        (401, logging.ERROR, "Embedding request failed for model=emb-model: 401 Refused"),
+        (404, logging.ERROR, "Embedding request failed for model=emb-model: 404 Refused"),
+        (500, logging.ERROR, "Embedding request failed for model=emb-model: 500 Refused"),
+    ],
+)
+async def test_embeddings_only_an_input_rejection_is_not_logged_as_an_error(
+    caplog, status, level, message
+):
+    """The caller's own input is not an operator's error; a refused key is (#2173)."""
+    app = _build_app(
+        _route("primary", raises=_upstream_answer(status, "Refused", "{}")), _CapturingLogger()
+    )
+
+    with caplog.at_level(logging.INFO, logger=embeddings.logger.name):
+        resp = await _post(app, {"model": "emb-model", "input": "hello"})
+
+    assert resp.status_code == status
+    records = [r for r in caplog.records if r.getMessage().startswith("Embedding request")]
+    assert [(r.levelno, r.getMessage()) for r in records] == [(level, message)]
+
+
+@pytest.mark.asyncio
 async def test_embeddings_input_rejection_log_row_keeps_a_bounded_upstream_body():
     body = '{"error": {"message": "' + "x" * 10_000 + '"}}'
     primary = _route("primary", raises=_upstream_answer(400, "Bad Request", body))

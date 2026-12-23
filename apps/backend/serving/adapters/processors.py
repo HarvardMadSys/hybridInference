@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from serving.utils.logging import get_logger
+from serving.utils.tool_json import loads_tool_json
 
 logger = get_logger(__name__)
 
@@ -303,7 +304,7 @@ class GLMProcessor(BaseProcessor):
                     if (v.startswith("[") and v.endswith("]")) or (
                         v.startswith("{") and v.endswith("}")
                     ):
-                        args[k] = json.loads(v)
+                        args[k] = loads_tool_json(v)
                     else:
                         args[k] = v
                 except Exception:
@@ -554,8 +555,8 @@ class QwenCoderProcessor(BaseProcessor):
                     param_value.startswith("{") and param_value.endswith("}")
                 ):
                     try:
-                        args[param_name] = json.loads(param_value)
-                    except (json.JSONDecodeError, ValueError):
+                        args[param_name] = loads_tool_json(param_value)
+                    except ValueError:
                         args[param_name] = param_value
                 else:
                     args[param_name] = param_value

@@ -1054,7 +1054,7 @@ class ResponsesStreamTranslator:
                 continue
             try:
                 obj = json.loads(data)
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             yield from self._process_obj(obj)
 

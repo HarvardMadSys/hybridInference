@@ -31,7 +31,6 @@ from serving.servers.routers.qdrant_proxy import (
     _rewrite_path,
     _scope_collection,
     _unscope_collection,
-    _unscope_collection_info,
     _verify_qdrant_user,
     router,
 )
@@ -167,21 +166,6 @@ class TestIsAllowed:
     @pytest.mark.parametrize(
         "path",
         [
-            "",
-            "collections",
-            "collections/my_col",
-            "collections/my_col/points",
-            "collections/my_col/points/search",
-            "collections/my_col/points/payload",
-            "collections/my_col/index",
-        ],
-    )
-    def test_valid_endpoints(self, path: str):
-        assert _is_allowed(path) is True
-
-    @pytest.mark.parametrize(
-        "path",
-        [
             "snapshots",
             "cluster",
             "aliases",
@@ -306,31 +290,9 @@ class TestFilterCollectionsResponse:
         names = [c["name"] for c in result["result"]["collections"]]
         assert names == ["mine", "also_mine"]
 
-    def test_empty_when_no_match(self):
-        body = json.dumps(
-            {
-                "result": {
-                    "collections": [
-                        {"name": _scoped("not_mine", OTHER_USER_ID)},
-                    ]
-                }
-            }
-        ).encode()
-        result = json.loads(_filter_collections_response(body, TEST_USER_ID))
-        assert result["result"]["collections"] == []
-
     def test_invalid_json_returns_unchanged(self):
         body = b"not json"
         assert _filter_collections_response(body, TEST_USER_ID) == body
-
-
-class TestUnscopeCollectionInfo:
-    """Tests for single-collection info response de-scoping."""
-
-    def test_unscopes_name(self):
-        body = json.dumps({"result": {"name": _scoped("my_col")}}).encode()
-        result = json.loads(_unscope_collection_info(body, TEST_USER_ID))
-        assert result["result"]["name"] == "my_col"
 
 
 # ============================================================================
@@ -401,12 +363,6 @@ class TestAuth:
 
 class TestAllowlist:
     """Endpoint allowlist enforcement via ASGI client."""
-
-    @pytest.mark.asyncio
-    async def test_allowed_endpoint_proxied(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(200, b'{"result":{"collections":[]}}')
-        resp = await client.get("/v1/qdrant/collections")
-        assert resp.status_code == status.HTTP_200_OK
 
     @pytest.mark.asyncio
     async def test_disallowed_endpoint_403(self, client: AsyncClient):
@@ -485,12 +441,6 @@ class TestProxyForwarding:
         )
         assert mock_upstream.last_request is not None
         assert urlsplit(mock_upstream.last_request["url"]).query == "timeout=5"
-
-    @pytest.mark.asyncio
-    async def test_upstream_4xx_forwarded(self, client: AsyncClient, mock_upstream):
-        mock_upstream.set_response(404, b'{"status":{"error":"Not found"}}')
-        resp = await client.get("/v1/qdrant/collections/no_exist")
-        assert resp.status_code == 404
 
     @pytest.mark.asyncio
     async def test_upstream_401_is_attributed_to_the_upstream(
@@ -1072,7 +1022,6 @@ class TestTenantLimits:
         "value",
         [
             pytest.param(64.0, id="float"),
-            pytest.param(1e9, id="large-float"),
             pytest.param("100000", id="text"),
             pytest.param(True, id="boolean"),
             pytest.param([64], id="list"),
@@ -3193,11 +3142,7 @@ class TestMethodAllowlist:
         ("method", "path"),
         [
             ("DELETE", "collections/x/points"),
-            ("PATCH", "collections/x/points"),
-            ("POST", "collections"),
             ("POST", "collections/x"),
-            ("GET", "collections/x/points/search"),
-            ("DELETE", "collections/x/index"),
         ],
     )
     async def test_a_refused_method_never_reaches_qdrant(

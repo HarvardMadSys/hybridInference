@@ -526,8 +526,11 @@ msgstr "在那里，你以机构的身份、按机构的规则操作："
 #: ../operator/organizations.md:182
 msgid ""
 "A member action can't target an organization administrator or a platform "
-"administrator."
-msgstr "成员操作不能针对机构管理员或平台管理员。"
+"administrator. To restore a member whose role is above `free`, reactivate "
+"it in **Admin → Users** instead, which asks you to confirm."
+msgstr ""
+"成员操作不能针对机构管理员或平台管理员。要恢复角色高于 `free` 的成员，请改在 **Admin → Users** "
+"中重新启用它，那里会要求你确认。"
 
 #: ../operator/organizations.md:184
 #, python-brace-format

@@ -2025,8 +2025,25 @@ class PostgresOperationalStore(
             )
             await self._forget_browser_session_account(conn, user_id)
             await self._forget_phone_challenges(conn, user_id, erase_attempts=True)
+            # A refused sign-in may be recorded under the name typed alone (a
+            # rate limit refuses before the account is looked up). Such a row
+            # goes when that name is this account's email, login name or phone,
+            # compared as sign-in compares them; a row naming another account
+            # stays.
             login_events_status = await conn.execute(
-                "DELETE FROM login_events WHERE user_id = $1", user_id
+                "DELETE FROM login_events e USING users u WHERE u.id = $1 AND ("
+                "e.user_id = u.id OR (e.user_id IS NULL AND ("
+                "lower(e.email) IN (u.email, u.login_name) OR e.phone = u.phone)))",
+                user_id,
+            )
+            # Whole rows, whose usage reports go too: the api_logs rows they
+            # sum are erased, so a report would say the job cost nothing. An
+            # unknown grant is refused as an expired one, and answers 404.
+            grants_status = await conn.execute(
+                "DELETE FROM agent_grants WHERE user_id = $1", user_id
+            )
+            identity_codes_status = await conn.execute(
+                "DELETE FROM identity_auth_codes WHERE user_id = $1", user_id
             )
             verif_status = await conn.execute(
                 "DELETE FROM email_verification_tokens WHERE user_id = $1", user_id
@@ -2080,6 +2097,8 @@ class PostgresOperationalStore(
                 "api_keys": _row_count(keys_status),
                 "auth_sessions": _row_count(sessions_status),
                 "login_events": _row_count(login_events_status),
+                "agent_grants": _row_count(grants_status),
+                "identity_auth_codes": _row_count(identity_codes_status),
                 "email_verification_tokens": _row_count(verif_status),
                 "password_reset_tokens": _row_count(reset_status),
                 "user_daily_cost": _row_count(cost_status),
@@ -4155,15 +4174,6 @@ class PostgresOperationalStore(
                 token_hash,
             )
         return dict(row) if row else None
-
-    async def mark_reset_used(self, token_hash: str) -> None:
-        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
-        async with self._pool.acquire() as conn:
-            match = await self._link_match(conn, "password_reset_tokens")
-            await conn.execute(
-                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {match}",
-                token_hash,
-            )
 
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""

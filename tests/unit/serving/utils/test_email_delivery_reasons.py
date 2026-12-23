@@ -89,6 +89,11 @@ WHERE = "smtp.example.org:587"
         (smtplib.SMTPNotSupportedError("no"), "starttls", "does not offer STARTTLS"),
         (smtplib.SMTPNotSupportedError("no"), "login", "does not accept a login"),
         (
+            smtplib.SMTPNotSupportedError("no"),
+            "send",
+            "does not support internationalized email addresses",
+        ),
+        (
             smtplib.SMTPSenderRefused(553, b"no", "noreply@localhost"),
             "send",
             "refused the sender address noreply@localhost (SMTP 553)",
@@ -118,26 +123,38 @@ def test_each_smtp_failure_is_explained_by_what_failed(error, stage, expected):
 
 
 @pytest.mark.parametrize(
-    "error,kind",
+    "error,stage,kind",
     [
         # No retry changes these: an administrator has to.
-        (smtplib.SMTPAuthenticationError(535, b"no"), "settings"),
-        (smtplib.SMTPSenderRefused(553, b"no", "noreply@localhost"), "settings"),
-        (smtplib.SMTPNotSupportedError("no"), "settings"),
-        # This address alone.
-        (smtplib.SMTPRecipientsRefused({}), "recipient"),
+        (smtplib.SMTPAuthenticationError(535, b"no"), "send", "settings"),
+        (smtplib.SMTPSenderRefused(553, b"no", "noreply@localhost"), "send", "settings"),
+        (smtplib.SMTPNotSupportedError("no"), "starttls", "settings"),
+        (smtplib.SMTPNotSupportedError("no"), "login", "settings"),
+        # This address alone, the second one a non-ASCII address the server cannot take.
+        (smtplib.SMTPRecipientsRefused({}), "send", "recipient"),
+        (smtplib.SMTPNotSupportedError("no"), "send", "recipient"),
         # These may pass on their own.
-        (smtplib.SMTPServerDisconnected("gone"), "transport"),
-        (smtplib.SMTPDataError(554, b"no"), "transport"),
-        (ssl.SSLError(1, "wrong version number"), "transport"),
-        (socket.gaierror(-2, "Name or service not known"), "transport"),
-        (TimeoutError("timed out"), "transport"),
-        (ConnectionRefusedError(111, "refused"), "transport"),
-        (ValueError("odd"), "transport"),
+        (smtplib.SMTPAuthenticationError(454, b"no"), "login", "transport"),
+        (smtplib.SMTPSenderRefused(451, b"no", "noreply@localhost"), "send", "transport"),
+        (smtplib.SMTPServerDisconnected("gone"), "send", "transport"),
+        (smtplib.SMTPDataError(554, b"no"), "send", "transport"),
+        (ssl.SSLError(1, "wrong version number"), "send", "transport"),
+        (socket.gaierror(-2, "Name or service not known"), "send", "transport"),
+        (TimeoutError("timed out"), "send", "transport"),
+        (ConnectionRefusedError(111, "refused"), "send", "transport"),
+        (ValueError("odd"), "send", "transport"),
     ],
 )
-def test_each_smtp_failure_says_whose_it_is(error, kind):
-    assert email._smtp_failure_kind(error) == kind
+def test_each_smtp_failure_says_whose_it_is(error, stage, kind):
+    assert email._smtp_failure_kind(error, stage, "noreply@localhost") == kind
+
+
+def test_a_sender_the_server_cannot_take_is_the_settings_failure():
+    """No message leaves with it, so it must alert though a recipient's does not."""
+    error, sender = smtplib.SMTPNotSupportedError("no"), "noreply@例え.jp"
+
+    assert email._smtp_failure_kind(error, "send", sender) == "settings"
+    assert sender in email._smtp_failure(error, "send", WHERE, sender)
 
 
 def _delivery_records(caplog) -> list:

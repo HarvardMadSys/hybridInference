@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, TypeVar
@@ -233,7 +234,7 @@ class _KeyState:
     consecutive_failures: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class _Affinity:
     key_index: int
     expires_at: float  # monotonic timestamp
@@ -283,6 +284,7 @@ class KeyPool:
     # held out of service for minutes afterwards.
     MUTE_SECONDS: float = 20.0
     SWEEP_THRESHOLD: int = 1000
+    MAX_AFFINITY_ENTRIES: int = 50_000
     # Sole-remaining-key backoff for key-specific failures (429/401/402/403):
     # tolerate this many consecutive failures with no mute at all, then start
     # muting at BASE_SECONDS and double on each further consecutive failure,
@@ -315,7 +317,7 @@ class KeyPool:
         self._keys: list[_KeyState] = [
             _KeyState(key=k, min_role=normalize_min_role(roles.get(k))) for k in deduped
         ]
-        self._affinity: dict[str, _Affinity] = {}
+        self._affinity: OrderedDict[str, _Affinity] = OrderedDict()
         self._lock = threading.Lock()
         self._provider_label = provider_label
 
@@ -507,8 +509,8 @@ class KeyPool:
                 ``KeyPoolRoleRestricted``: the caller had keys and watched the
                 endpoint fail on every one of them.
         """
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self._maybe_sweep_locked(now)
 
             # ``None`` is an explicit non-sticky caller. Do not use it as a
@@ -581,11 +583,7 @@ class KeyPool:
                 )
 
             if affinity_key is not None:
-                self._affinity[affinity_key] = _Affinity(
-                    key_index=idx,
-                    expires_at=now + self.AFFINITY_TTL_SECONDS,
-                    role=role,
-                )
+                self._record_affinity_locked(affinity_key, idx, now, role)
             self._keys[idx].request_count += 1
             return self._keys[idx].key, Lease(idx, affinity_key, role)
 
@@ -612,8 +610,8 @@ class KeyPool:
         nothing changed, when no usable key admits; :meth:`acquire` then chooses
         the key to wait on.
         """
-        now = time.monotonic()
         with self._lock:
+            now = time.monotonic()
             self._maybe_sweep_locked(now)
             existing = self._affinity.get(affinity_key) if affinity_key is not None else None
             bound: int | None = None
@@ -636,11 +634,7 @@ class KeyPool:
                 if admitted is None:
                     continue
                 if affinity_key is not None and bound is None:
-                    self._affinity[affinity_key] = _Affinity(
-                        key_index=idx,
-                        expires_at=now + self.AFFINITY_TTL_SECONDS,
-                        role=role,
-                    )
+                    self._record_affinity_locked(affinity_key, idx, now, role)
                 self._keys[idx].request_count += 1
                 return self._keys[idx].key, Lease(idx, affinity_key, role), admitted
             return None
@@ -690,13 +684,34 @@ class KeyPool:
             return None
         return min(candidates)[1]
 
+    def _record_affinity_locked(
+        self,
+        affinity_key: str,
+        key_index: int,
+        now: float,
+        role: str | None,
+    ) -> None:
+        """Bind *affinity_key* at the tail and enforce the memory ceiling.
+
+        ``acquire`` never renews an existing binding's TTL on hit, so moving
+        every fresh write to the tail keeps ``_affinity`` ordered by expiry.
+        """
+        self._affinity[affinity_key] = _Affinity(
+            key_index=key_index,
+            expires_at=now + self.AFFINITY_TTL_SECONDS,
+            role=role,
+        )
+        self._affinity.move_to_end(affinity_key)
+        while len(self._affinity) > self.MAX_AFFINITY_ENTRIES:
+            self._affinity.popitem(last=False)
+
     def _maybe_sweep_locked(self, now: float) -> None:
-        """Drop expired affinity entries when the dict grows past threshold."""
-        if len(self._affinity) <= self.SWEEP_THRESHOLD:
-            return
-        expired = [k for k, a in self._affinity.items() if a.expires_at < now]
-        for k in expired:
-            del self._affinity[k]
+        """Drop expired affinity entries from the oldest end of the table."""
+        while self._affinity:
+            _, oldest = next(iter(self._affinity.items()))
+            if oldest.expires_at > now:
+                break
+            self._affinity.popitem(last=False)
 
     def release(
         self, lease: Lease, *, status_code: int | None, tried: Collection[int] = ()

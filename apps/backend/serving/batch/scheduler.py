@@ -227,6 +227,10 @@ class _InFlight:
     # It was handed back to wait (deferred): its end frees no capacity worth
     # waking the loop for.
     deferred: bool = False
+    # Whether other items of its model were queued right after its claim, sent to
+    # an on-demand route with its attempt (``req_ctx.BATCH_MORE_QUEUED``); None
+    # when the store could not say.
+    more_queued: bool | None = None
 
 
 def _default_worker_id() -> str:
@@ -861,12 +865,14 @@ class BatchScheduler:
         if not items:
             return
         logger.debug("batch: claimed %d item(s) of model %s", len(items), model_id)
+        more_queued = await self._more_queued(model_id)
         for item in items:
             running = self._in_flight.get(int(item["id"]))
             if running is not None and not running.settled:
                 await self._adopt(running, item)
                 continue
             entry = self._track(item)
+            entry.more_queued = more_queued
             if self._stopping or self._paused:
                 # Stopping, or paused, while the claim was in flight: hand them
                 # straight back, unstarted, for another process to run.
@@ -922,6 +928,25 @@ class BatchScheduler:
                 entry.item_id,
                 exc_info=True,
             )
+
+    async def _more_queued(self, model_id: str) -> bool | None:
+        """Whether *model_id* has queued items besides those just claimed.
+
+        Each attempt of the claim carries the answer to an on-demand route, whose
+        proxy stops the model's GPU job once its batch work has run out. None, and
+        no header, when the store cannot say: the proxy then keeps its own idle
+        rule.
+        """
+        try:
+            return await self._store.has_queued_items(model_id)
+        except Exception:
+            logger.warning(
+                "batch: could not tell whether model %s has items queued",
+                model_id,
+                extra={"event": "batch_queued_check_failed", "model": model_id},
+                exc_info=True,
+            )
+            return None
 
     def _canonical(self, model_id: str) -> str:
         """Return the canonical id interactive load is counted under for *model_id*."""
@@ -1450,6 +1475,7 @@ class BatchScheduler:
                 attempt=entry.attempt,
                 protocol_profile=item.get("protocol_profile"),
                 timeout_s=self._timings.attempt_timeout_seconds,
+                more_queued=entry.more_queued,
                 **shared,
             )
         finally:

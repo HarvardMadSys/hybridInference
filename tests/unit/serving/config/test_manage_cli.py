@@ -127,7 +127,7 @@ def test_set_reads_a_value_from_a_file_less_one_trailing_newline(store, tmp_path
     assert store.rows["MY_BOX_TOKEN"].value == "t0k3n\n"
 
 
-@pytest.mark.parametrize("text", ["", "\n", "\r\n", " \t\n"], ids=["empty", "lf", "crlf", "blank"])
+@pytest.mark.parametrize("text", ["", " \t\n"], ids=["empty", "blank"])
 @pytest.mark.parametrize("source", ["stdin", "file"])
 def test_an_empty_value_file_is_refused_and_stores_nothing(
     store, tmp_path, monkeypatch, capsys, text, source

@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from serving.accounting import get_accounting_policy
 from serving.accounting_api import primary_amounts
 from serving.config.runtime_settings import get_runtime_settings_instance
-from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.quota import native_limit
 
@@ -25,6 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from serving import organizations
 from serving.audit import AuditTarget
 from serving.auth import research_consent, sso_accounts
+from serving.auth.browser_sessions import email_verification_required
 from serving.auth.signup_policy import research_consent_required
 from serving.exceptions import (
     AccountKeysExpiredError,
@@ -729,12 +729,7 @@ async def create_api_key(
         raise HTTPException(status_code=500, detail="Database not available")
 
     # Check if email is verified
-    require_verification = get_settings().signup_require_email_verification
-    try:
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if (
         require_verification
         and current_user.get("email")

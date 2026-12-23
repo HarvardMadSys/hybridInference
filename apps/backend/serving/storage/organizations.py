@@ -1328,13 +1328,21 @@ class PostgresOrganizationsMixin:
         return UPDATED
 
     async def restore_organization_member(
-        self, organization_id: str, user_id: str, *, actor: AuditActor
+        self,
+        organization_id: str,
+        user_id: str,
+        *,
+        actor: AuditActor,
+        refuse: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> str:
         """Make a member the organization removed active again.
 
         Only a removal is undone: an account a platform administrator
         suspended is theirs to restore (``"not_removed"``). The revoked keys
-        stay revoked.
+        stay revoked. Not for a platform administrator, whose role would come
+        back with the account, nor for an account *refuse* is true of: its
+        ``users`` row (id, role, email, login name, phone), read under the
+        lock the restore is made under (``"protected"``).
         """
         audit = audit_columns(
             actor=actor,
@@ -1343,7 +1351,7 @@ class PostgresOrganizationsMixin:
         )
         async with self._pool.acquire() as conn, conn.transaction():
             member = await conn.fetchrow(
-                "SELECT m.removed_at, u.status, u.email "
+                "SELECT m.removed_at, u.id, u.status, u.role, u.email, u.login_name, u.phone "
                 "FROM org_memberships m JOIN users u ON u.id = m.user_id "
                 "WHERE m.user_id = $1 AND m.organization_id = $2 FOR UPDATE OF m, u",
                 user_id,
@@ -1353,6 +1361,8 @@ class PostgresOrganizationsMixin:
                 return NOT_FOUND
             if member["removed_at"] is None or member["status"] != "suspended":
                 return NOT_REMOVED
+            if member["role"] == "admin" or (refuse is not None and refuse(member)):
+                return PROTECTED
             await conn.execute(
                 "UPDATE users SET status = 'active', suspension_message = NULL WHERE id = $1",
                 user_id,

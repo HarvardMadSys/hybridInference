@@ -89,12 +89,12 @@ def app(op_store: MagicMock, monkeypatch) -> FastAPI:
         ("login_rate_limit_per_15min", 5),
         ("login_account_rate_limit_per_15min", 50),
         ("login_rate_limit_per_hour_per_ip", 20),
-        ("signup_require_email_verification", False),
         ("refresh_token_cookie_name", "refresh_token"),
         ("cookie_secure", True),
         ("cookie_samesite", "lax"),
     ):
         monkeypatch.setattr(settings, name, value)
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     return app
 
 

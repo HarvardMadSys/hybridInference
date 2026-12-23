@@ -115,7 +115,7 @@ def setup(monkeypatch):
     secret = "test-secret-for-owner-change-routes-long-enough"
     monkeypatch.setattr(get_settings(), "jwt_secret_key", secret)
     monkeypatch.setattr(phone_auth_routes.settings, "jwt_secret_key", secret)
-    monkeypatch.setattr(phone_auth_routes.settings, "signup_require_email_verification", False)
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     monkeypatch.setattr(reauth, "check_and_record_login", AsyncMock(return_value=(True, None)))
     monkeypatch.setattr(reauth, "is_sms_enabled", lambda: True)
     monkeypatch.setattr(auth_routes, "is_email_enabled", lambda: True)

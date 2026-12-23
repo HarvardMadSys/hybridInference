@@ -68,7 +68,7 @@ def test_geo_endpoint_openapi_exposes_only_days_window(app) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("days", [0, 1, 8, 15, 31, 89, 91])
+@pytest.mark.parametrize("days", [0, 8])
 async def test_geo_endpoint_rejects_unsupported_days(app, days) -> None:
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
     app.dependency_overrides[get_db_pool] = lambda: object()

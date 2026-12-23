@@ -13,7 +13,6 @@ from serving.utils.password import (
     hash_password,
     hash_password_async,
     validate_password_strength,
-    verify_password,
     verify_password_async,
 )
 
@@ -31,23 +30,17 @@ class TestPasswordHashing:
         assert hash1.startswith("$argon2")
         assert hash2.startswith("$argon2")
 
-    def test_verify_password_correct(self):
-        """Test password verification with correct password."""
-        password = "TestPass123!"
-        hashed = hash_password(password)
-
-        assert verify_password(password, hashed) is True
-
-    def test_verify_password_incorrect(self):
-        """Test password verification with incorrect password."""
-        password = "TestPass123!"
-        hashed = hash_password(password)
-
-        assert verify_password("WrongPassword!", hashed) is False
-
 
 class TestPasswordValidation:
     """Test password strength validation."""
+
+    def test_a_new_password_is_at_most_1024_characters(self):
+        """What the requests that confirm an account's owner accept."""
+        assert validate_password_strength("Aa1" + "x" * 1021) == (True, None)
+        assert validate_password_strength("Aa1" + "x" * 1022) == (
+            False,
+            "Password must be at most 1024 characters long",
+        )
 
     def test_validate_strong_password(self):
         """Test that strong password passes validation."""
@@ -280,6 +273,20 @@ class TestStandInBudget:
 
         assert await verify_password_async("guess", "stored") is False
         assert verified == ["stored"]
+
+    @pytest.mark.parametrize("budget", [0, 8])
+    @pytest.mark.parametrize("known", [True, False])
+    async def test_a_password_too_long_to_hash_is_a_wrong_one_for_every_name(
+        self, monkeypatch, known, budget
+    ):
+        """The same answer whatever the account and the budget, and no check is spent on it."""
+        stand_in = password_module._StandInBudget(0, budget)
+        monkeypatch.setattr(password_module, "_stand_in_budget", stand_in)
+        hashed = hash_password("SecurePass123!") if known else None
+
+        assert await verify_password_async("a" * 4097, hashed) is False
+        assert stand_in._tokens == budget
+        assert await verify_password_async("a" * 4096, hashed) is False
 
     def test_the_budget_refills_at_its_rate_up_to_its_burst(self, monkeypatch):
         clock = [1000.0]

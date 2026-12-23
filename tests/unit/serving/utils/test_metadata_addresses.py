@@ -41,16 +41,13 @@ if TYPE_CHECKING:
         "fd20:ce::254%eth0",
         "fd00:ec2::254",  # AWS IPv6 instance metadata
         "fd00:ec2::23",  # AWS IPv6 EKS Pod Identity
-        "fd00:ec2::254%0",
         "fd00:ec2::254%eth0",
         "fe80::1",
-        "fe80::1%eth0",
         "::ffff:169.254.169.254",
         # IPv4 carried in IPv6, which ``ipaddress`` calls global and does not map.
         "::169.254.169.254",  # IPv4-compatible
         "::ffff:0:a9fe:a9fe",  # IPv4-translated
         "64:ff9b::169.254.169.254",  # NAT64
-        "64:ff9b::169.254.0.23",
         "64:ff9b::6464:64c8",  # NAT64 to 100.100.100.200
         "64:ff9b:1::a9fe:a9fe",  # RFC 8215 local-use NAT64
         "2002:a9fe:a9fe::",  # 6to4

@@ -297,19 +297,24 @@ endif
 # precedence. Public runnable examples deliberately need no secret file, so do
 # not hand Compose a path that is absent on a fresh clone.
 LOCAL_ENV_ARGS := $(if $(wildcard .env),--env-file .env,)
+# Whether the operator supplies the database login. A `.env` that names no part
+# of one, such as one written to set FRONTEND_HOST or ADMIN_TWO_FACTOR_REQUIRED,
+# leaves a standalone install on the login it generated.
+_DB_LOGIN_SUPPLIED := $(if $(LOCAL_ENV_ARGS),$(DB_NAME)$(DB_USER)$(DB_PASSWORD)$(shell grep -Eq '^[[:space:]]*(export[[:space:]]+)?DB_(NAME|USER|PASSWORD)[[:space:]]*=' .env && echo yes),)
 # The example is deterministic even in an operator checkout that already has a
 # deployment .env. Shell variables still outrank every --env-file in Compose,
 # which is the explicit escape hatch documented for a real upstream.
 ifeq ($(_IS_EXAMPLE),yes)
 LOCAL_ENV_ARGS :=
-else ifeq ($(strip $(LOCAL_ENV_ARGS)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_FILES)$(BACKEND_ENV_FILE)),)
-# A standalone install has no backend env file. Keep the defaults scoped to
-# Compose targets so tests and source checkouts retain their own environment.
+else ifeq ($(strip $(_DB_LOGIN_SUPPLIED)$(DISTRIBUTION_ENV_FILES)$(COMPOSE_EXTRA_ENV_FILES)$(BACKEND_ENV_FILE)),)
+# A standalone install needs no backend env file; the backend reads `.env` when
+# there is one. Keep the defaults scoped to Compose targets so tests and source
+# checkouts retain their own environment.
 COMPOSE_FILE_ARGS += -f deploy/docker/docker-compose.standalone.yml
 DB_LOGIN_VOLUME := hybridinference_postgres_login
 _STANDALONE := yes
 _STACK_TARGETS := up build migrate down restart ps logs doctor deploy rollback backup restore-check smoke
-$(_STACK_TARGETS): export BACKEND_ENV_FILE := /dev/null
+$(_STACK_TARGETS): export BACKEND_ENV_FILE := $(if $(LOCAL_ENV_ARGS),$(CURDIR)/.env,/dev/null)
 $(_STACK_TARGETS): export DB_NAME ?= hybridinference
 $(_STACK_TARGETS): export DB_USER ?= hybridinference
 $(_STACK_TARGETS): export DB_PASSWORD ?=
@@ -416,8 +421,9 @@ migrate: docker-volumes  ## Apply the schema migrations with the backend image (
 # also the file Compose reads to publish it. Deriving the smoke URL from the
 # same place means editing the distribution — the thing this repository teaches
 # people to do — cannot leave `make smoke` probing a port nobody published. A
-# shell override still outranks both, and Compose honours it too.
-_DIST_ENV_FILES := $(if $(DISTRIBUTION_PATH),$(wildcard $(DISTRIBUTION_PATH)/deploy/*.env),)
+# shell override still outranks both, and Compose honours it too. A standalone
+# install has no such file and may publish other ports in its `.env`.
+_DIST_ENV_FILES := $(if $(DISTRIBUTION_PATH),$(wildcard $(DISTRIBUTION_PATH)/deploy/*.env),$(if $(_STANDALONE),$(wildcard .env),))
 _DIST_BACKEND_PORT := $(if $(_DIST_ENV_FILES),$(shell sed -n 's/^BACKEND_PORT=//p' $(_DIST_ENV_FILES) | tail -n 1),)
 _DIST_FRONTEND_PORT := $(if $(_DIST_ENV_FILES),$(shell sed -n 's/^FRONTEND_PORT=//p' $(_DIST_ENV_FILES) | tail -n 1),)
 _DIST_DEMO_PROVIDER_SERVICE := $(if $(_DIST_ENV_FILES),$(shell sed -n 's/^DEMO_PROVIDER_SERVICE=//p' $(_DIST_ENV_FILES) | tail -n 1),)

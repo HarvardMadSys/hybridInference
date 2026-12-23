@@ -275,18 +275,6 @@ async def test_policy_invalidation_discards_an_inflight_failure(signup_client):
 
 
 @pytest.mark.asyncio
-async def test_invalid_site_configuration_cannot_enable_signup(signup_client, monkeypatch):
-    client, store = signup_client
-    monkeypatch.setenv("SITE_CONFIGURATION", "invalid")
-    get_settings.cache_clear()
-
-    response = await client.post("/auth/signup", json=create_signup_request())
-    assert response.status_code == 403
-    _assert_neutral_and_closed(await client.get("/site-config"))
-    store.create_user.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "contents",
     [

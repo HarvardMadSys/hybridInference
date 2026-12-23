@@ -61,7 +61,7 @@ jobs:
       # A dispatch runs the chosen ref's code, reviewed or not, with this
       # workflow's packages: write token, on a fresh hosted runner.
       - name: Keep the registry login in this job's own Docker config
-        # See "Credentials" above publish-backend-precheck in ci.yml.
+        # See "Credentials" above publish-backend-arm64 in ci.yml.
         run: |
           set -euo pipefail
           plugins="${DOCKER_CONFIG:-${HOME}/.docker}/cli-plugins"

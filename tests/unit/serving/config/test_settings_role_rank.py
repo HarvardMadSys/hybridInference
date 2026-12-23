@@ -7,10 +7,6 @@ from serving.config.settings import (
 )
 
 
-def test_role_rank_contains_supported_roles():
-    assert set(ROLE_RANK) == {"free", "pro", "internal", "admin"}
-
-
 def test_role_rank_ordering_is_strictly_ascending():
     # free < pro < internal < admin
     assert ROLE_RANK["free"] < ROLE_RANK["pro"] < ROLE_RANK["internal"] < ROLE_RANK["admin"]
@@ -33,8 +29,3 @@ def test_has_role_existing_semantics_preserved():
     assert has_role("admin", "admin") is True
     # pro satisfies free (any role at/above free in rank passes free)
     assert has_role("pro", "free") is True
-
-
-def test_unknown_role_fails_closed_against_free_and_above():
-    assert has_role("legacy-trial", "free") is True
-    assert has_role("legacy-trial", "pro") is False

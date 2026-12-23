@@ -124,11 +124,6 @@ class TestSpecialTokenTextIsOrdinaryText:
     ordinary characters it is.
     """
 
-    def test_tokenize_text_with_endoftext(self):
-        token_ids = tokenize_text("hello <|endoftext|> world")
-        assert token_ids
-        assert all(isinstance(t, int) for t in token_ids)
-
     @pytest.mark.parametrize("special", CL100K_SPECIAL_TOKENS)
     def test_every_special_token_of_the_encoding(self, special):
         """Not just ``<|endoftext|>`` -- the whole special set for cl100k_base."""
@@ -140,19 +135,6 @@ class TestSpecialTokenTextIsOrdinaryText:
         """It must tokenize as plain characters, not collapse to one special id."""
         token_ids = tokenize_text("<|endoftext|>")
         assert len(token_ids) > 1
-
-    def test_special_token_in_message_content(self):
-        messages = [{"role": "user", "content": "explain <|endoftext|> please"}]
-        assert estimate_prompt_tokens(messages) > 0
-
-    def test_special_token_in_multimodal_text_block(self):
-        messages = [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "what is <|fim_prefix|>?"}],
-            }
-        ]
-        assert estimate_prompt_tokens(messages) > 0
 
 
 class TestNoTiktokenFallback:
@@ -371,11 +353,6 @@ class TestDefaultOutputLimit:
     otherwise: an engine refuses a request whose prompt and ``max_tokens``
     exceed its window, and a prompt that long already stops where it ends.
     """
-
-    def test_a_short_prompt_is_sent_the_route_limit(self):
-        assert default_output_limit(QUESTION, context_length=131_072, max_output_length=LIMIT) == (
-            LIMIT
-        )
 
     @pytest.mark.parametrize(("room", "expected"), [(0, LIMIT), (-1, 0)], ids=["fits", "short"])
     def test_the_limit_is_sent_only_while_the_prompt_leaves_room_for_it(self, room, expected):

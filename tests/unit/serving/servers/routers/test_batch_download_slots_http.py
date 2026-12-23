@@ -1,4 +1,4 @@
-"""Rendered batch downloads are refused, not queued, when the process has no slot free (M27).
+"""Batch downloads are refused, not queued, when the process has no slot free (M27).
 
 A download holding a slot is ended once its client reads nothing of it for a
 while, or reads it more slowly than a minimum rate: a client that stopped
@@ -20,7 +20,7 @@ from starlette.requests import Request
 from serving.batch import config as batch_config_module, delivery
 from serving.servers.auth import verify_batch_management_identity
 from serving.servers.deps import AppServices, get_current_user
-from serving.servers.routers import batch_console, batches, files
+from serving.servers.routers import batch_console, batch_console_create, batches, files
 from serving.servers.streaming_response import SEND_PART_BYTES
 from tests.fixtures.batch_downloads import OWNER, SlowBatchStore, SlowFileStore
 
@@ -29,6 +29,7 @@ RENDERED = [
     "/user/batches/batch_1/results",
     "/user/batches/batch_1/requests",
 ]
+UPLOADS = ["/v1/files/file-1/content", "/user/batch-files/file-1/content"]
 
 
 class _OutputFiles(SlowFileStore):
@@ -45,7 +46,9 @@ class _OutputFiles(SlowFileStore):
 def app(monkeypatch) -> FastAPI:
     monkeypatch.setattr(batch_config_module, "config_value", lambda key, default=None: default)
     monkeypatch.setattr(delivery, "_downloads", delivery.Counter())
+    monkeypatch.setattr(delivery, "_upload_downloads", delivery.Counter())
     monkeypatch.setattr(delivery, "MAX_DOWNLOADS_PER_OWNER", 1)
+    monkeypatch.setattr(delivery, "MAX_UPLOAD_DOWNLOADS_PER_OWNER", 2)
     application = FastAPI()
     application.state.services = AppServices(
         router=None, batch_store=SlowBatchStore(), batch_file_store=_OutputFiles()
@@ -56,7 +59,7 @@ def app(monkeypatch) -> FastAPI:
 
     application.dependency_overrides[verify_batch_management_identity] = identity
     application.dependency_overrides[get_current_user] = identity
-    for module in (batches, files, batch_console):
+    for module in (batches, files, batch_console, batch_console_create):
         application.include_router(module.router)
     return application
 
@@ -86,7 +89,7 @@ async def test_a_download_past_the_owners_slots_is_a_429_with_retry_after(app):
             assert "Too many batch downloads" in refused.json()["detail"]
         # A refused download read nothing: it took no read lease.
         assert leases == []
-        # An upload is sent as stored, not rendered: it takes no slot.
+        # An upload is sent as stored, not rendered: it takes none of these slots.
         upload = await client.get("/v1/files/file-1/content", headers={"Authorization": "Bearer k"})
         assert upload.status_code == 200
 
@@ -98,6 +101,69 @@ async def test_a_download_past_the_owners_slots_is_a_429_with_retry_after(app):
     assert len([lease for lease in leases if lease.get("batch_id")]) == len(RENDERED)
     # Every download gave its slot back as its response ended.
     assert dict(delivery._downloads) == {}
+
+
+@pytest.mark.asyncio
+async def test_downloads_of_uploads_have_slots_of_their_own(app):
+    """Each stalled reader of an upload held four chunks, and nothing limited how many."""
+    held = [delivery.hold_download(_never(), OWNER, upload=True) for _ in range(2)]
+    headers = {"Authorization": "Bearer k"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for path in UPLOADS:
+            refused = await client.get(path, headers=headers)
+            assert refused.status_code == 429, path
+            assert refused.headers["retry-after"] == str(delivery.DOWNLOAD_RETRY_AFTER_SECONDS)
+        # Results have theirs.
+        assert (await client.get(RENDERED[0], headers=headers)).status_code == 200
+
+        # With one free, the API and the console both serve.
+        await held[0].aclose()
+        for path in UPLOADS:
+            served = await client.get(path, headers=headers)
+            assert served.status_code == 200, path
+            assert len(served.content) == int(served.headers["content-length"])
+        await held[1].aclose()
+    assert dict(delivery._upload_downloads) == {}
+
+
+@pytest.mark.parametrize("path", UPLOADS)
+@pytest.mark.asyncio
+async def test_a_client_that_stops_reading_an_upload_ends_its_download(
+    app, monkeypatch, caplog, path
+):
+    monkeypatch.setattr(files, "DOWNLOAD_SEND_TIMEOUT_SECONDS", 0.05)
+    scope = {
+        **_scope(),
+        "http_version": "1.1",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "server": ("test", 80),
+        "client": ("127.0.0.1", 1),
+        "headers": [(b"authorization", b"Bearer k")],
+    }
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(app(scope, _connected, send), timeout=5)
+
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert events.count("stream_send_timeout") == 1
+    assert dict(delivery._upload_downloads) == {}
+
+
+@pytest.mark.parametrize("surface", ["/v1/files", "/v1/batches"])
+@pytest.mark.asyncio
+async def test_both_surfaces_refuse_on_behalf_of_without_the_identity_dependency(app, surface):
+    """The app here replaces the identity dependency, which refuses the header too."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        refused = await client.get(surface, headers={"X-On-Behalf-Of": "bob"})
+    assert refused.status_code == 400
+    assert f"not supported on {surface}:" in refused.json()["detail"]
 
 
 def _scope() -> dict[str, Any]:

@@ -97,6 +97,6 @@ def test_sse_parser_fast_paths_preserve_field_and_cr_semantics():
         SSEMessage(data="\nsecond"),
         SSEMessage(data="", event="meta"),
     ]
-    assert SSEParser._parse_frame("event: e\r\ndata: d1\r\ndata: d2\r") == SSEMessage(
-        data="d1\nd2", event="e"
-    )
+    assert parser.feed(b"event: e\r\ndata: d1\r\ndata: d2\r\n\r\n") == [
+        SSEMessage(data="d1\nd2", event="e")
+    ]

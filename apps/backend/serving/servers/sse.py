@@ -286,35 +286,3 @@ class SSEParser:
         else:
             data = ""
         return SSEMessage(data=data, event=event, id=msg_id)
-
-    @staticmethod
-    def _parse_frame(frame: str) -> SSEMessage:
-        if "\r" not in frame:
-            return SSEParser._parse_normalized_frame(frame)
-        data_first: str | None = None
-        data_lines: list[str] | None = None
-        event: str | None = None
-        msg_id: str | None = None
-        for raw_line in frame.split("\n"):
-            line = raw_line.rstrip("\r")
-            if not line or line[0] == ":":
-                continue
-            if line.startswith("data:"):
-                value = line[5:].lstrip()
-                if data_first is None:
-                    data_first = value
-                elif data_lines is None:
-                    data_lines = [data_first, value]
-                else:
-                    data_lines.append(value)
-            elif line.startswith("event:"):
-                event = line[6:].lstrip()
-            elif line.startswith("id:"):
-                msg_id = line[3:].lstrip()
-        if data_lines is not None:
-            data = "\n".join(data_lines)
-        elif data_first is not None:
-            data = data_first
-        else:
-            data = ""
-        return SSEMessage(data=data, event=event, id=msg_id)

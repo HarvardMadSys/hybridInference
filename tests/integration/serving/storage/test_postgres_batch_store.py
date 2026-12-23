@@ -709,6 +709,25 @@ async def test_active_batches_are_counted_per_user(store):
 # -- claiming ------------------------------------------------------------------
 
 
+async def test_queued_items_are_told_apart_from_claimed_and_finished_ones(store):
+    """has_queued_items, read right after a claim, says whether the model has batch
+    work left besides what was claimed: the on-demand proxy stops a GPU job on it."""
+    model, other = _model(), _model()
+    await _create(store, _items(model, 3))
+    await _create(store, _items(other, 1))
+
+    first = await _claim(store, model, limit=2)
+    assert len(first) == 2
+    assert await store.has_queued_items(model) is True
+
+    last = await _claim(store, model, limit=2)
+    assert len(last) == 1
+    assert await store.has_queued_items(model) is False
+    # Another model's queue is its own, and a model with no items has none.
+    assert await store.has_queued_items(other) is True
+    assert await store.has_queued_items(_model()) is False
+
+
 async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
     model = _model()
     created = await _create(store, _items(model, 2), key_hash="hash-of-key")

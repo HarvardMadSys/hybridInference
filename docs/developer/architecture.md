@@ -499,7 +499,7 @@ There's no Prometheus exporter. The gateway reports through:
 | API key description | `GET /v1/key` | API key |
 | Health | `GET /health`, `/health/ready`, `/health/deep` | None; upstream addresses for admins only |
 | Public routing disclosure | `GET /routing` | None; upstream addresses for admins only |
-| Admin | `GET /admin/routing`, `/admin/stats` and the rest of `/admin/*` | Admin |
+| Admin | `GET /admin/routing` and the rest of `/admin/*` | Admin |
 | Accounts and console APIs | `/auth/*`, `/user/*`, `/site-config` | Mixed |
 
 - `BATCH_ENABLED` off makes every batch, file and webhook route return `404`

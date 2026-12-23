@@ -115,7 +115,7 @@ can't be expired by the gateway; current browsers refuse both under a
 `__Host-` isn't allowed. Its entries are signed, so a planted copy can't make a
 browser recognized, but it can replace the browser's own entries and put its
 other accounts under the shared sign-in limits. Single sign-on cookies take the
-session cookie's prefix (step 6 of [Connect a provider](sso.md#connect-a-provider)).
+session cookie's prefix (step 5 of [Connect a provider](sso.md#connect-a-provider)).
 
 ### Sign-in requests from other pages
 
@@ -872,7 +872,7 @@ make ps
 
 | Message | Fix |
 |---|---|
-| `required variable DB_NAME is missing a value: DB_NAME must be set in .env file` | Compose stopped before starting anything. Set `DB_NAME`, `DB_USER` and `DB_PASSWORD` in `.env` |
+| `required variable DB_NAME is missing a value: DB_NAME must be set in .env file` | Compose stopped before starting anything. Set `DB_NAME`, `DB_USER` and `DB_PASSWORD` in `.env`; on a standalone install with a generated login, remove all three instead |
 | Port already in use | Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env` |
 | Database connection failed | Check the `postgres` health in `make ps` |
 | `The database records no schema version` or `The database is at revision …, behind this code's …` | Run `make migrate` (or [your deployment's step](#applying-schema-migrations)), then start the backend |

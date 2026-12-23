@@ -65,3 +65,9 @@ describe('security headers', () => {
     }
   });
 });
+
+describe('image optimizer', () => {
+  it('is off, so nobody can have the console resize images', () => {
+    expect(config.images).toEqual({ unoptimized: true });
+  });
+});

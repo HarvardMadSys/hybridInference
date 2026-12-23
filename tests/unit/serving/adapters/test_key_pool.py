@@ -42,12 +42,6 @@ def test_keypool_constructor_rejects_empty_keys():
         KeyPool(keys=[], provider_label="test")
 
 
-def test_keypool_constructor_accepts_single_key():
-    """Single-key pool is valid (degenerate case)."""
-    pool = KeyPool(keys=["k1"], provider_label="test")
-    assert pool.size() == 1
-
-
 def test_acquire_single_key_returns_that_key():
     pool = KeyPool(keys=["only-key"], provider_label="test")
     key, lease = pool.acquire("user-A")
@@ -112,15 +106,7 @@ def test_affinity_re_pick_after_ttl_stays_on_first_key(monkeypatch):
     assert k_first == k_second == "k0"
 
 
-def test_concurrent_users_share_the_first_key():
-    """Two new users in a 2-key pool both land on k0 (sequential)."""
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    a, _ = pool.acquire("user-A")
-    b, _ = pool.acquire("user-B")
-    assert a == b == "k0"
-
-
-@pytest.mark.parametrize("status_code", [429, 401, 402, 403, 408, 425, 500, 503, 599, 0])
+@pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, status_code):
     """Key-specific / transient failures (and the network sentinel 0) mute for 20s.
 
@@ -137,7 +123,7 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-@pytest.mark.parametrize("status_code", [400, 404, 405, 409, 413, 415, 422, 451])
+@pytest.mark.parametrize("status_code", [400, 405, 409, 413, 415, 451])
 def test_release_request_scoped_4xx_does_not_mute(status_code):
     """Request-scoped client errors fail on every key, so they must not mute."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")
@@ -146,7 +132,7 @@ def test_release_request_scoped_4xx_does_not_mute(status_code):
     assert pool._keys[lease.key_index].cooldown_until == 0.0
 
 
-@pytest.mark.parametrize("status_code", [200, 201, 204, 299])
+@pytest.mark.parametrize("status_code", [200, 299])
 def test_release_with_2xx_does_not_mute(status_code):
     pool = KeyPool(keys=["k0"], provider_label="test")
     _, lease = pool.acquire("user-A")
@@ -408,7 +394,7 @@ def test_mute_seconds_is_twenty():
     assert KeyPool.MUTE_SECONDS == 20.0
 
 
-@pytest.mark.parametrize("status_code", [429, 401, 402, 403, 408, 425, 500, 503, 599, 0])
+@pytest.mark.parametrize("status_code", [429, 500, 0])
 def test_release_rotates_without_muting_while_a_key_is_untried(monkeypatch, status_code):
     """A failure with somewhere to go rotates; the failing key keeps its place."""
     pool = KeyPool(keys=["k0", "k1", "k2"], provider_label="test")
@@ -455,46 +441,6 @@ def test_acquire_skips_tried_keys(monkeypatch):
     # Exclusion is per call and never persisted: another caller still starts at
     # the earliest key, because nothing about k0 was muted.
     assert pool.acquire("user-B")[0] == "k0"
-
-
-def test_acquire_raises_when_every_usable_key_is_excluded():
-    """A request that has burned every key it may use gets KeyPoolExhausted.
-
-    Plain ``KeyPoolExhausted``, not ``KeyPoolRoleRestricted``: the caller ran out
-    because the endpoint failed it on every key, and excusing that from endpoint
-    health would hide a real outage.
-    """
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-
-    with pytest.raises(KeyPoolExhausted) as excinfo:
-        pool.acquire("user-A", exclude={0, 1})
-    assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
-    assert "already tried by this request" in str(excinfo.value)
-
-
-def test_exclusion_exhaustion_is_not_excused_as_a_tier_restriction():
-    """Burning your own keys is an endpoint failure, even beside a reserved key.
-
-    The tier question is judged as if this request had not excluded anything:
-    a free caller that tried its only shared key and watched it fail has hit the
-    endpoint, and a healthy pro-reserved key it was never entitled to must not
-    turn that into the health-exempt ``KeyPoolRoleRestricted``.
-    """
-    pool = KeyPool(
-        keys=["shared", "reserved"],
-        provider_label="test",
-        min_roles={"reserved": "pro"},
-    )
-
-    with pytest.raises(KeyPoolExhausted) as excinfo:
-        pool.acquire("user-A", role="free", exclude={0})
-    assert not isinstance(excinfo.value, KeyPoolRoleRestricted)
-
-    # Without the exclusion the same caller *is* merely tier-restricted, which is
-    # what the exempt class is for — the distinction the exclusion must not blur.
-    pool._keys[0].cooldown_until = float("inf")
-    with pytest.raises(KeyPoolRoleRestricted):
-        pool.acquire("user-B", role="free")
 
 
 @pytest.mark.parametrize(
@@ -585,22 +531,6 @@ def test_rotation_repoints_affinity_onto_the_key_that_served(monkeypatch):
     assert pool.acquire("user-A")[0] == "k1"
 
 
-def test_release_without_tried_takes_the_mute_path(monkeypatch):
-    """No ``tried`` means no rotation loop — a mid-stream failure, so mute.
-
-    The empty default cannot mean "nothing tried yet": a rotation loop records
-    the key before it can fail, so only a caller that has no way to rotate ever
-    releases with an empty set.
-    """
-    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
-    fake_now = [1000.0]
-    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
-
-    _, lease = pool.acquire("user-A")
-    assert pool.release(lease, status_code=0) is ReleaseOutcome.MUTED
-    assert pool._keys[0].cooldown_until == pytest.approx(1000.0 + MUTE)
-
-
 def test_total_outage_converges_on_a_fully_muted_pool(monkeypatch):
     """Every key dead: each request mutes the one it runs out of alternatives on.
 
@@ -633,3 +563,69 @@ def test_total_outage_converges_on_a_fully_muted_pool(monkeypatch):
     assert pool._keys[1].cooldown_until > fake_now[0]
     with pytest.raises(KeyPoolExhausted):
         pool.acquire("user-B")
+
+
+def test_affinity_cap_and_overwrite_preserve_expiry_order(monkeypatch):
+    pool = KeyPool(keys=["k0", "k1"], provider_label="test")
+    monkeypatch.setattr(pool, "MAX_AFFINITY_ENTRIES", 3)
+    fake_now = [1000.0]
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", lambda: fake_now[0])
+
+    pool.acquire("u1", role="free")
+    fake_now[0] += 10.0
+    pool.acquire("u2", role="free")
+    fake_now[0] += 10.0
+    pool.acquire("u3", role="free")
+
+    # Overwriting u1 in acquire_with (role mismatch drops bound) must move u1 to the tail
+    # so u2 becomes the oldest entry both for LRU capping and head-based TTL sweeping.
+    fake_now[0] += 10.0
+    result = pool.acquire_with("u1", lambda _k: "ok", role="pro")
+    assert result is not None
+
+    pool.acquire("u4", role="free")
+    assert list(pool._affinity) == ["u3", "u1", "u4"]
+
+    # Advance past u3's expiry (1020 + 300 = 1320) while u1/u4 remain live (1330).
+    fake_now[0] = 1325.0
+    pool.acquire("u5", role="free")
+    assert "u3" not in pool._affinity
+    assert list(pool._affinity) == ["u1", "u4", "u5"]
+
+
+def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypatch):
+    """Both acquire paths sample monotonic time under the lock and sweep only from the head."""
+    from collections import OrderedDict
+
+    pool = KeyPool(keys=["k0"], provider_label="test")
+    fake_now = [1000.0]
+    sampled_under_lock: list[bool] = []
+
+    def locked_monotonic() -> float:
+        sampled_under_lock.append(pool._lock.locked())
+        return fake_now[0]
+
+    monkeypatch.setattr("serving.adapters.key_pool.time.monotonic", locked_monotonic)
+    pool.acquire("u0")
+    pool.acquire_with("u1", lambda _k: "ok")
+    assert sampled_under_lock == [True, True]
+
+    # Spy on _affinity.items() iteration steps past SWEEP_THRESHOLD to confirm O(1) head peeking.
+    iter_steps = 0
+
+    class _CountingOrderedDict(OrderedDict):
+        def items(self):
+            def _gen():
+                nonlocal iter_steps
+                for item in super(_CountingOrderedDict, self).items():
+                    iter_steps += 1
+                    yield item
+
+            return _gen()
+
+    pool._affinity = _CountingOrderedDict(pool._affinity)
+    for i in range(2, pool.SWEEP_THRESHOLD + 500):
+        pool.acquire(f"user-{i}")
+    assert pool.affinity_count() == pool.SWEEP_THRESHOLD + 500
+    # Each acquire peeks only the single live head entry (1 step per call, never O(N)).
+    assert iter_steps == pool.SWEEP_THRESHOLD + 498

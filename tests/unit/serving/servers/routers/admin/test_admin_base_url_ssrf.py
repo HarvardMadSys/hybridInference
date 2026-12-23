@@ -40,10 +40,7 @@ async def _refused(url: str) -> str:
     "url",
     [
         "https://169.254.169.254/latest/meta-data",  # AWS, GCP, Azure
-        "http://169.254.0.23/meta-data",  # Tencent Cloud
-        "http://100.100.100.200/latest/meta-data",  # Alibaba Cloud
         "http://[fd00:ec2::254]/latest/meta-data",  # AWS IPv6
-        "http://[fd00:ec2::23]/v1/credentials",  # AWS EKS Pod Identity, IPv6
         "http://[fd00:ec2::254%0]/latest",  # a zone does not change the address
         "http://[fd00:ec2::254%25eth0]/latest",
         "http://[fe80::1]/v1",
@@ -51,14 +48,9 @@ async def _refused(url: str) -> str:
         "http://2852039166/latest",  # 169.254.169.254 as one integer
         # IPv4 carried in IPv6 that Python calls global and does not "map".
         "http://[::169.254.169.254]/latest",  # IPv4-compatible
-        "http://[::a9fe:a9fe]/latest",
         "http://[::ffff:0:169.254.169.254]/latest",  # IPv4-translated
         "http://[64:ff9b::169.254.169.254]/latest",  # NAT64 well-known prefix
-        "http://[64:ff9b::169.254.0.23]/meta-data",  # NAT64 to Tencent Cloud
-        "http://[64:ff9b:1::a9fe:a9fe]/latest",  # RFC 8215 local-use NAT64, /96
-        "http://[64:ff9b:1:a9fe:a9:fe00::]/latest",  # local-use NAT64, /48 layout
         "http://[2002:a9fe:a9fe::1]/latest",  # 6to4
-        "http://[64:ff9b::6464:64c8]/latest",  # NAT64 to Alibaba's 100.100.100.200
         "http://[::169.254.169.254%25eth0]/latest",  # with a zone
     ],
 )

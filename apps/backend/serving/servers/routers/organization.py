@@ -265,13 +265,25 @@ async def restore_member(
 
     The revoked API keys stay revoked: the member makes new ones.
 
+    An account comes back with its role. Admin asks the signed-in
+    administrator to confirm that for a role above ``free``, and this does not
+    ask, so a platform administrator restores such an account there.
+
     Raises:
         HTTPException: 404 when the account is not a member of the
             organization; 409 when the organization did not remove it (an
-            account a platform administrator suspended is theirs to restore).
+            account a platform administrator suspended is theirs to restore),
+            for a platform administrator, and from a platform administrator
+            for any account whose return needs confirming.
     """
+    # Imported here: the ``admin`` package serves this module's routes.
+    from serving.servers.routers.admin.users import restoring_needs_confirmation
+
     outcome = await op_store.restore_organization_member(
-        admin.organization_id, user_id, actor=admin.actor
+        admin.organization_id,
+        user_id,
+        actor=admin.actor,
+        refuse=restoring_needs_confirmation if admin.for_platform else None,
     )
     if outcome == org_store.NOT_FOUND:
         raise HTTPException(404, _NOT_A_MEMBER)
@@ -280,6 +292,14 @@ async def restore_member(
             409,
             "This member was not removed by the organization. A platform administrator "
             "restores an account they suspended.",
+        )
+    if outcome == org_store.PROTECTED:
+        raise HTTPException(
+            409,
+            "This account comes back with a role that needs your confirmation. "
+            "Reactivate it in Admin → Users."
+            if admin.for_platform
+            else "This account is a platform administrator. A platform administrator restores it.",
         )
     return OrganizationMessageResponse(message="Member restored.")
 

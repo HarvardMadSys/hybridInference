@@ -1251,7 +1251,6 @@ class CachedOperationalStore(OperationalStore):
     delete_user_verification_tokens = _forward(OperationalStore.delete_user_verification_tokens)
     create_reset_token = _forward(OperationalStore.create_reset_token)
     get_reset_token = _forward(OperationalStore.get_reset_token)
-    mark_reset_used = _forward(OperationalStore.mark_reset_used)
     delete_user_reset_tokens = _forward(OperationalStore.delete_user_reset_tokens)
 
     async def set_user_password(

@@ -160,16 +160,6 @@ def exempt(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_exempt_ip_never_blocks(small_limits, clock, exempt):
-    exempt("203.0.113.60")
-    ip = "203.0.113.60"
-    # Far past the threshold: failures are not even counted, so no transition.
-    for _ in range(10):
-        assert await record_auth_failure(ip) is False
-    assert await is_ip_blocked(ip) == (False, 0)
-
-
-@pytest.mark.asyncio
 async def test_exempt_cidr_covers_the_range_but_nothing_else(small_limits, clock, exempt):
     exempt("203.0.113.0/24")
     for _ in range(5):

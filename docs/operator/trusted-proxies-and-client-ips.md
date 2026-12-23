@@ -262,7 +262,7 @@ addresses forever, set one and run it with these calls:
 - `DELETE /admin/login-events?older_than_days=N` purges `login_events` by age;
 - `DELETE /admin/login-events?user_id=...` purges one user's login events;
 - `POST /admin/users/{user_id}/hard-delete` deletes the user and their
-  `api_logs` rows once permanent deletion is on (see
+  `api_logs` and `login_events` rows once permanent deletion is on (see
   [Secrets for deleting accounts](database.md#secrets-for-deleting-accounts));
 - `POST /admin/recent-requests/clear-errors` drops recent error rows.
 

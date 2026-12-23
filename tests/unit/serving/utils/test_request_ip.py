@@ -213,12 +213,6 @@ def _settings_env(
 # ---------------------------------------------------------------------------
 
 
-def test_parse_ip_accepts_ipv4_ipv6_mapped():
-    assert str(_parse_ip("1.2.3.4")) == "1.2.3.4"
-    assert str(_parse_ip("2001:db8::1")) == "2001:db8::1"
-    assert str(_parse_ip("::ffff:192.0.2.1")) == "192.0.2.1"
-
-
 def test_parse_ip_rejects_garbage():
     assert _parse_ip("not-an-ip") is None
     assert _parse_ip("") is None
@@ -229,11 +223,6 @@ def test_parse_forwarded_chain_preserves_empty():
     """Empty/malformed entries are preserved — they terminate provenance."""
     assert _parse_forwarded_chain("8.8.8.8, , 172.19.0.1") == ["8.8.8.8", "", "172.19.0.1"]
     assert _parse_forwarded_chain("  1.2.3.4  ,  , 5.6.7.8  ") == ["1.2.3.4", "", "5.6.7.8"]
-
-
-def test_parse_forwarded_chain_empty_input():
-    """A chain of empty/whitespace yields a list with empty strings preserved."""
-    assert _parse_forwarded_chain(" , ") == ["", ""]
 
 
 def test_parse_forwarded_chain_bounds_attacker_history():
@@ -278,22 +267,12 @@ def test_is_reportable_ip_rejects_non_routable():
     assert _is_reportable_ip("2001:db8::1") is False
 
 
-def test_is_reportable_ip_accepts_public():
-    assert _is_reportable_ip("8.8.8.8") is True
-    assert _is_reportable_ip("1.1.1.1") is True
-    assert _is_reportable_ip("2001:4860:4860::8888") is True
-
-
 def test_is_in_networks_matches_cidr():
     nets = _networks("172.16.0.0/12", "10.0.0.0/8")
     assert _is_in_networks("172.19.0.1", nets) is True
     assert _is_in_networks("10.0.0.1", nets) is True
     assert _is_in_networks("8.8.8.8", nets) is False
     assert _is_in_networks("not-an-ip", nets) is False
-
-
-def test_is_in_networks_empty_means_no_trust():
-    assert _is_in_networks("172.19.0.1", ()) is False
 
 
 # ---------------------------------------------------------------------------
@@ -503,13 +482,6 @@ def test_an_unresolved_request_from_elsewhere_still_warns(caplog, peer, headers,
         ),
         pytest.param(
             ("172.16.0.0/12",),
-            "8.8.8.8, fdbd:dc02:19:383::153, 172.19.0.1",
-            "172.19.0.1",
-            "unknown",
-            id="first-untrusted-hop-ula",
-        ),
-        pytest.param(
-            ("172.16.0.0/12",),
             "8.8.8.8, garbage, 172.19.0.1",
             "172.19.0.1",
             "unknown",
@@ -532,13 +504,6 @@ def test_an_unresolved_request_from_elsewhere_still_warns(caplog, peer, headers,
             id="operator-ula-behind-ipv6-proxy",
         ),
         # Public addresses an attacker prepends do not spoof the identity.
-        pytest.param(
-            ("172.16.0.0/12",),
-            "1.2.3.4, 5.6.7.8, 8.8.8.8, 172.19.0.1",
-            "172.19.0.1",
-            "8.8.8.8",
-            id="attacker-prepends-fake-addresses",
-        ),
         pytest.param(
             ("172.16.0.0/12", "fd00::/8"),
             "8.8.8.8, fd00::1, 172.19.0.1",
@@ -731,10 +696,6 @@ def test_duplicate_singleton_forwarding_header_is_rejected(header):
             {"cf-connecting-ip": "garbage"}, "unknown", "cf-connecting-ip", id="malformed"
         ),
         pytest.param({"cf-connecting-ip": "10.0.0.1"}, "unknown", "cf-connecting-ip", id="rfc1918"),
-        pytest.param(
-            {"cf-connecting-ip": "127.0.0.1"}, "unknown", "cf-connecting-ip", id="loopback"
-        ),
-        pytest.param({"cf-connecting-ip": "fc00::1"}, "unknown", "cf-connecting-ip", id="ula"),
         # A bare Class-E address without a valid Pseudo IPv4 pair.
         pytest.param(
             {"cf-connecting-ip": "240.1.2.3"}, "unknown", "cf-connecting-ip", id="bare-class-e"

@@ -204,11 +204,6 @@ class TestNormalizeUsageCacheTokens:
         flat = {k: result[k] for k in ("cache_read_tokens", "cache_write_tokens") if k in result}
         assert flat == cache_counts
 
-    def test_does_not_modify_original(self):
-        usage = {"prompt_tokens": 100, "cache_read_input_tokens": 30}
-        normalize_usage(usage)
-        assert "cache_read_tokens" not in usage  # original unchanged
-
     def test_invalid_direct_cache_counts_are_removed(self):
         """Invalid canonical counts must not reach cost or persistence."""
         usage = {

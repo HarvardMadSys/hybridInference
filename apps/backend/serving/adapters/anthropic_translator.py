@@ -26,6 +26,7 @@ from serving.utils.token_utils import (
     optional_token_count,
     usage_count,
 )
+from serving.utils.tool_json import loads_tool_json
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 
 
 class UntranslatableRequest(aiohttp.ClientResponseError):
-    """An Anthropic request the translation cannot read. A 400, raised before any upstream I/O.
+    """A request the translation cannot read. A 400, raised before any upstream I/O.
 
     :func:`anthropic_request_to_openai` reads nothing but the client's body, so
     an error it raises is about that body and never about the endpoint the
@@ -48,15 +49,19 @@ class UntranslatableRequest(aiohttp.ClientResponseError):
     400, as ``ReasoningEffortRefused`` is, so every caller handles it as the
     upstream 400 it stands in for: the breaker exempts it as a client error, and
     ``/v1/messages`` answers ``invalid_request_error``. The error it replaces is
-    its ``__cause__``.
+    its ``__cause__``. The conversions of a chat request raise it too, through
+    :func:`serving.adapters.base.converts_client_body`.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        message: str = "Invalid request: a message or system block has an unsupported shape",
+    ) -> None:
         super().__init__(
             request_info=None,  # type: ignore[arg-type]
             history=(),
             status=400,
-            message="Invalid request: a message or system block has an unsupported shape",
+            message=message,
         )
 
     def __str__(self) -> str:
@@ -105,7 +110,7 @@ def anthropic_request_to_openai(
         for msg in body.get("messages", []):
             if isinstance(msg, dict):
                 messages.extend(_translate_message(msg, tool_images=tool_images))
-    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
         raise UntranslatableRequest() from exc
     messages = _place_tool_images(messages)
 
@@ -281,8 +286,8 @@ def _normalize_tool_input(raw: Any) -> dict[str, Any]:
         return raw
     if isinstance(raw, str):
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
+            parsed = loads_tool_json(raw)
+        except ValueError:
             return {}
         if isinstance(parsed, dict):
             return parsed
@@ -661,8 +666,8 @@ def _parse_tool_arguments(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
     try:
-        parsed = json.loads(raw or "{}")
-    except (json.JSONDecodeError, TypeError):
+        parsed = loads_tool_json(raw or "{}")
+    except (ValueError, TypeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -898,7 +903,7 @@ def _is_json_object(text: str) -> bool:
     """
     try:
         parsed = json.loads(text)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
     return isinstance(parsed, dict)
 
@@ -1211,7 +1216,7 @@ class OpenAIToAnthropicStreamTranslator:
                 continue
             try:
                 obj = json.loads(payload)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             yield from self._handle_chunk(obj)
 
@@ -1634,33 +1639,3 @@ def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int
         for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             if k in delta_usage:
                 usage[k] = int(delta_usage[k])
-
-
-def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
-    """Best-effort parse of Anthropic SSE frames to extract usage counters.
-
-    Mutates ``usage`` in-place. Never raises -- failures are silently ignored
-    so the forwarded stream is never affected.
-
-    Anthropic sends cumulative values, not per-event deltas:
-      message_start.message.usage.input_tokens     -- total input tokens
-      message_delta.usage.output_tokens             -- total output tokens so far
-    """
-    try:
-        text = raw.decode("utf-8", errors="replace")
-        for line in text.split("\n"):
-            if not line.startswith("data: "):
-                continue
-            payload = line[len("data: ") :].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                extract_anthropic_usage_from_event(obj, usage)
-    except Exception:
-        # Best-effort: never disturb the streaming pass-through. Failures
-        # here only affect DB-logged usage counts.
-        pass

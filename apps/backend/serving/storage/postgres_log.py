@@ -1,4 +1,4 @@
-"""PostgreSQL implementation of LogStore (api_logs + api_stats_hourly)."""
+"""PostgreSQL implementation of LogStore (api_logs)."""
 
 from __future__ import annotations
 
@@ -1224,30 +1224,6 @@ class PostgresLogStore(LogStore):
                 }
             )
         return normalized
-
-    async def get_stats(
-        self,
-        *,
-        model_id: str | None = None,
-        provider: str | None = None,
-        hours: int = 24,
-    ) -> list[Row]:
-        """Fetch aggregated hourly stats."""
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT * FROM api_stats_hourly
-                WHERE hour >= NOW() - ($1 || ' hours')::interval
-                AND ($2::text IS NULL OR model_id = $2)
-                AND ($3::text IS NULL OR provider = $3)
-                ORDER BY hour DESC
-                LIMIT 1000
-                """,
-                str(hours),
-                model_id,
-                provider,
-            )
-        return [dict(r) for r in rows]
 
     # -- admin: bulk delete --------------------------------------------------
 

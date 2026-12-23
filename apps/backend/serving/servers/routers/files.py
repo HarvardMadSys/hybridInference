@@ -72,7 +72,7 @@ from serving.utils.logging import get_logger
 from serving.utils.request_ip import get_client_ip
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
 logger = get_logger(__name__)
 
@@ -87,35 +87,43 @@ def _require_surface(
         raise HTTPException(404, _UNAVAILABLE)
 
 
-def _reject_on_behalf_of(request: Request) -> None:
-    """Refuse ``X-On-Behalf-Of`` (the identity dependency does too; this holds without it).
+def reject_on_behalf_of(surface: str) -> Callable[[Request], None]:
+    """A dependency of *surface*'s routes that refuses ``X-On-Behalf-Of``.
 
-    Work stored here runs later under the key that created it, re-checked
-    before each request. A service key acting for an end user would store work
-    owned by one identity and authorised by another.
+    The identity dependency does too; this holds without it. Work stored here
+    runs later under the key that created it, re-checked before each request.
+    A service key acting for an end user would store work owned by one
+    identity and authorised by another.
     """
-    if request.headers.get("x-on-behalf-of"):
-        raise HTTPException(
-            400,
-            "X-On-Behalf-Of is not supported on /v1/files: "
-            "a batch belongs to the key that creates it",
-        )
+
+    def reject(request: Request) -> None:
+        if request.headers.get("x-on-behalf-of"):
+            raise HTTPException(
+                400,
+                f"X-On-Behalf-Of is not supported on {surface}: "
+                "a batch belongs to the key that creates it",
+            )
+
+    return reject
 
 
-router = APIRouter(dependencies=[Depends(_require_surface), Depends(_reject_on_behalf_of)])
+router = APIRouter(
+    dependencies=[Depends(_require_surface), Depends(reject_on_behalf_of("/v1/files"))]
+)
 
 
-def _owner(user_ctx: dict[str, Any]) -> str:
+def caller_id(user_ctx: dict[str, Any]) -> str:
+    """Return the caller's user id; anonymous callers share one stable identity."""
     return user_ctx.get("user_id") or "anonymous"
 
 
-def _lookup_scope(user_ctx: dict[str, Any]) -> str | None:
+def lookup_scope(user_ctx: dict[str, Any]) -> str | None:
     """Return the owner a lookup is restricted to: the caller, or none for an admin.
 
     An administrator who authenticated as one, that is: the anonymous caller of
     an auth-disabled gateway holds the admin role too (:func:`reads_every_owner`).
     """
-    return None if reads_every_owner(user_ctx) else _owner(user_ctx)
+    return None if reads_every_owner(user_ctx) else caller_id(user_ctx)
 
 
 def require_prompts_readable(log_store: Any) -> None:
@@ -150,7 +158,7 @@ async def audit_other_owner(
 ) -> None:
     """Audit an administrator's access to another owner's batch or file, against that owner.
 
-    Only the administrator scope (:func:`_lookup_scope`) reaches another
+    Only the administrator scope (:func:`lookup_scope`) reaches another
     owner's work, so a caller's own batches and files are never audited. A
     read is audited before anything is returned: one whose row cannot be
     written is not answered. A change is audited before it is made
@@ -163,7 +171,7 @@ async def audit_other_owner(
             store, so no deployment reaches this today; the guarantee does
             not rest on that.)
     """
-    caller = _owner(user_ctx)
+    caller = caller_id(user_ctx)
     if owner == caller:
         return
     if op_store is None:
@@ -223,7 +231,8 @@ async def audited_change(
         raise
 
 
-def _epoch(value: Any) -> int | None:
+def epoch(value: Any) -> int | None:
+    """*value* in whole seconds since the epoch; None when it is no time."""
     return int(value.timestamp()) if isinstance(value, datetime) else None
 
 
@@ -233,8 +242,8 @@ def file_object(row: dict[str, Any]) -> dict[str, Any]:
         "id": row["id"],
         "object": "file",
         "bytes": int(row.get("bytes") or 0),
-        "created_at": _epoch(row.get("created_at")) or 0,
-        "expires_at": _epoch(row.get("expires_at")),
+        "created_at": epoch(row.get("created_at")) or 0,
+        "expires_at": epoch(row.get("expires_at")),
         "filename": row.get("filename"),
         "purpose": row.get("purpose"),
         "status": "processed",
@@ -262,7 +271,8 @@ def jsonl_download(
     body: AsyncIterator[bytes],
     *,
     headers: dict[str, str],
-    owner: str | None = None,
+    owner: str,
+    upload: bool = False,
 ) -> StreamingResponse:
     """A JSONL download, marked as the long-lived stream it is.
 
@@ -271,35 +281,30 @@ def jsonl_download(
     stop short behind a ``200``. Marked as streaming, a download gets the
     stream cap (``STREAM_REQUEST_TIMEOUT_SECONDS``) instead, as SSE does.
 
-    A body rendered from a batch's rows names its *owner*: it then takes one
-    of this process's download slots while it runs (see
-    :data:`serving.batch.delivery.MAX_DOWNLOADS`), and with none free the
-    download is refused 429 before anything is read. The response closes its
-    body however it ends, which gives the slot back, and it ends once its
-    client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``, or reads
-    it more slowly than ``DOWNLOAD_MIN_BYTES_PER_SECOND`` on average once it is
-    ``DOWNLOAD_RATE_GRACE_SECONDS`` behind that pace.
+    While it runs, a download takes one of this process's slots for its
+    *owner*, the user downloading: those of
+    :data:`serving.batch.delivery.MAX_DOWNLOADS`, or, for an *upload* sent
+    back as stored, of :data:`~serving.batch.delivery.MAX_UPLOAD_DOWNLOADS`.
+    With none free it is refused 429 before anything is read. The response
+    closes its body however it ends, which gives the slot back, and it ends
+    once its client reads nothing of it for ``DOWNLOAD_SEND_TIMEOUT_SECONDS``,
+    or reads it more slowly than ``DOWNLOAD_MIN_BYTES_PER_SECOND`` on average
+    once it is ``DOWNLOAD_RATE_GRACE_SECONDS`` behind that pace.
     """
-    send_timeout = None
-    min_send_rate = None
-    if owner is not None:
-        held = hold_download(body, owner)
-        if held is None:
-            raise HTTPException(
-                429,
-                "Too many batch downloads at once; wait for one to finish and try again",
-                headers={"Retry-After": str(DOWNLOAD_RETRY_AFTER_SECONDS)},
-            )
-        body = held
-        send_timeout = DOWNLOAD_SEND_TIMEOUT_SECONDS
-        min_send_rate = DOWNLOAD_MIN_BYTES_PER_SECOND or None
+    held = hold_download(body, owner, upload=upload)
+    if held is None:
+        raise HTTPException(
+            429,
+            "Too many batch downloads at once; wait for one to finish and try again",
+            headers={"Retry-After": str(DOWNLOAD_RETRY_AFTER_SECONDS)},
+        )
     request.scope.setdefault("state", {})[STREAMING_RESPONSE_SCOPE_STATE_KEY] = True
     return ClosingStreamingResponse(
-        body,
+        held,
         media_type="application/jsonl",
         headers=headers,
-        send_timeout=send_timeout,
-        min_send_rate=min_send_rate,
+        send_timeout=DOWNLOAD_SEND_TIMEOUT_SECONDS,
+        min_send_rate=DOWNLOAD_MIN_BYTES_PER_SECOND or None,
         send_rate_grace=DOWNLOAD_RATE_GRACE_SECONDS,
     )
 
@@ -376,7 +381,7 @@ async def upload_file(
     row = await store_upload(
         request,
         file_store=file_store,
-        owner=_owner(user_ctx),
+        owner=caller_id(user_ctx),
         check_owner=bool(user_ctx.get("authenticated")),
         config=config,
     )
@@ -509,7 +514,7 @@ async def list_files(
 ) -> JSONResponse:
     """List the caller's batch files."""
     rows = await file_store.list_files(
-        user_id=_owner(user_ctx),
+        user_id=caller_id(user_ctx),
         limit=limit + 1,
         after=after,
         purpose=purpose,
@@ -536,7 +541,7 @@ async def retrieve_file(
     op_store=Depends(get_operational_store),
 ) -> JSONResponse:
     """Return a file object."""
-    row = await file_store.get_file(file_id, user_id=_lookup_scope(user_ctx))
+    row = await file_store.get_file(file_id, user_id=lookup_scope(user_ctx))
     if row is None or row.get("status") != "ready":
         raise _not_found(file_id)
     await audit_other_owner(
@@ -561,10 +566,10 @@ async def file_content(
     log_store=Depends(get_log_store),
 ) -> StreamingResponse:
     """Download a file's bytes: an upload as stored, an output rendered from its batch."""
-    row = await file_store.get_file(file_id, user_id=_lookup_scope(user_ctx))
+    row = await file_store.get_file(file_id, user_id=lookup_scope(user_ctx))
     if row is None or row.get("status") != "ready":
         raise _not_found(file_id)
-    if row.get("kind") == "upload" and row["user_id"] != _owner(user_ctx):
+    if row.get("kind") == "upload" and row["user_id"] != caller_id(user_ctx):
         # Another owner's upload is their requests, prompts and all; its
         # results and errors are readable either way.
         require_prompts_readable(log_store)
@@ -582,7 +587,8 @@ async def file_content(
     }
     if row.get("sha256"):
         headers["etag"] = f'"{row["sha256"]}"'
-    if row.get("kind") == "upload":
+    upload = row.get("kind") == "upload"
+    if upload:
         body = stream_upload(store=store, file_store=file_store, file_id=file_id)
     else:
         batch_id = row.get("batch_id")
@@ -597,8 +603,7 @@ async def file_content(
                 expected=row,
             )
         )
-        return jsonl_download(request, body, headers=headers, owner=_owner(user_ctx))
-    return jsonl_download(request, body, headers=headers)
+    return jsonl_download(request, body, headers=headers, owner=caller_id(user_ctx), upload=upload)
 
 
 async def _guarded(stream: Any) -> Any:
@@ -624,8 +629,8 @@ async def delete_file(
 
     Another owner's file is audited before it is deleted (:func:`audited_change`).
     """
-    scope = _lookup_scope(user_ctx)
-    owner, kind = _owner(user_ctx), None
+    scope = lookup_scope(user_ctx)
+    owner, kind = caller_id(user_ctx), None
     if scope is None:
         # An administrator: whose file it is, read with the delete's own filter
         # (an expired file is deleted too), so the row names its owner.

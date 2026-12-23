@@ -654,3 +654,82 @@ async def test_saturation_does_not_count_against_endpoint_health():
         )
 
     assert registry.allow_request(endpoint_id)
+
+
+async def test_waiter_queue_cancels_in_linear_time_and_preserves_fifo():
+    """Mid-queue cancellations must stay O(1) per waiter and preserve FIFO order."""
+    from collections import OrderedDict
+
+    from routing.routewise.router import _ProbeConcurrencyGate
+    from serving.adapters.upstream_limiter import _Bucket, _EngineGate, _WaiterQueue
+
+    loop = asyncio.get_running_loop()
+    bucket = _Bucket(
+        provider=PROVIDER,
+        fingerprint="fp",
+        limit=1,
+        max_limit=1,
+        probe_success_interval=10,
+        in_flight=1,
+        loop=loop,
+    )
+    assert isinstance(bucket.waiters, _WaiterQueue)
+    waiters = [loop.create_future() for _ in range(5000)]
+    for w in waiters:
+        bucket.waiters.append(w)
+
+    # Abandon every odd waiter from tail to head (worst case for linear deque.remove).
+    for i in range(len(waiters) - 1, 0, -2):
+        waiters[i].cancel()
+        bucket.abandon(waiters[i])
+
+    assert len(bucket.waiters) == 2500
+
+    # Surviving even waiters wake in strict FIFO order.
+    woken: list[int] = []
+    for idx in range(0, 20, 2):
+        bucket.complete(200)
+        assert waiters[idx].done() and not waiters[idx].cancelled()
+        woken.append(idx)
+    assert woken == list(range(0, 20, 2))
+    assert not waiters[20].done()
+
+    # _EngineGate uses the same O(1) waiter queue.
+    gate = _EngineGate(address="http://local:12003", limit=1, pending=1, loop=loop)
+    assert isinstance(gate.waiters, _WaiterQueue)
+    g_waiters = [loop.create_future() for _ in range(3)]
+    for w in g_waiters:
+        gate.waiters.append(w)
+    g_waiters[1].cancel()
+    gate.abandon(g_waiters[1])
+    gate.give_back(gate.epoch)
+    assert g_waiters[0].done() and not g_waiters[2].done()
+    gate.give_back(gate.epoch)
+    assert g_waiters[2].done()
+
+    # _ProbeConcurrencyGate uses OrderedDict for O(1) mid-queue cancel and preserves FIFO.
+    gate_probe = _ProbeConcurrencyGate()
+    assert isinstance(gate_probe._waiters, OrderedDict)
+    order: list[int] = []
+    release_first = asyncio.Event()
+
+    async def hold_slot(idx: int, *, wait_event: asyncio.Event | None = None) -> None:
+        async with gate_probe.slot():
+            order.append(idx)
+            if wait_event is not None:
+                await wait_event.wait()
+
+    t0 = asyncio.create_task(hold_slot(0, wait_event=release_first))
+    await asyncio.sleep(0)
+    t1 = asyncio.create_task(hold_slot(1))
+    t2 = asyncio.create_task(hold_slot(2))
+    t3 = asyncio.create_task(hold_slot(3))
+    await asyncio.sleep(0)
+
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+    release_first.set()
+    await asyncio.gather(t0, t1, t3)
+    assert order == [0, 1, 3]
+    assert gate_probe.active == 0

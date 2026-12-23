@@ -335,6 +335,9 @@ class _Writer:
                     "force": force,
                     "policy": spec.get("policy"),
                     "engine_changed": moved,
+                    "kv_events_endpoint": spec.get("kv_events_endpoint"),
+                    "target_changed": action == "edit"
+                    and old.get("kv_events_endpoint") != spec.get("kv_events_endpoint"),
                 },
             )
         # The write is durable even if a worker or the manager is restarting.
@@ -505,7 +508,8 @@ async def save_model(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     await require_stopped(before, before["instances"].keys() - doc["instances"].keys())
-    if await _check_destinations(model, old_model, doc, before):
+    target_changed = await _check_destinations(model, old_model, doc, before)
+    if target_changed:
         await ask_then_confirm_administrator(
             writer.request, writer.store, payload.password, action="Changing a Nimbus destination"
         )
@@ -552,7 +556,16 @@ async def save_model(
                     "revision": doc["revision"],
                     "strategy": payload.strategy,
                     "remote_strategy": payload.remote_strategy,
-                    "route_ids": [e["route_id"] for e in model["engines"]],
+                    "target_changed": target_changed,
+                    "engines": [
+                        {k: e[k] for k in ("route_id", "instance_id", "base_url", "api_key_id")}
+                        | {
+                            "kv_events_endpoint": doc["instances"]
+                            .get(e["instance_id"], {})
+                            .get("kv_events_endpoint")
+                        }
+                        for e in model["engines"]
+                    ],
                 },
             )
     state = await manager_state(doc)

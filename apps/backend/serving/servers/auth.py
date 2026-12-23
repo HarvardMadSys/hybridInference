@@ -1548,7 +1548,7 @@ async def verify_api_key(
     on_behalf_of = x_on_behalf_of if isinstance(x_on_behalf_of, str) else None
     on_behalf_route = _on_behalf_route(request, on_behalf_of)
     # Agent-sandbox capability tokens (issue #1041) are a distinct credential
-    # namespace (``ajt.`` vs ``hyi-``) resolved against the job fence rather
+    # namespace (``agr.`` vs ``hyi-``) resolved against their grant rather
     # than the api_keys table, so the sandbox never needs a second credential
     # and revocation is automatic. Checked before the auth-disabled shortcut:
     # a job's budget and cost attribution are cost controls, not authn, and
@@ -1571,12 +1571,9 @@ async def verify_api_key(
                 },
             )
         try:
-            if grants.looks_like_grant_token(presented_key):
-                # The grant path meters against the account's quotas, which
-                # the legacy branch below this return never reached.
-                return publish_caller_role(
-                    await authenticate_grant_model_call(presented_key, op_store=op_store)
-                )
+            return publish_caller_role(
+                await authenticate_grant_model_call(presented_key, op_store=op_store)
+            )
         except AgentQuotaExceeded as exc:
             # Same body and headers as the direct path's 429, from the same
             # builder: a caller must not be able to tell which door it used.

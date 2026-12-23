@@ -66,7 +66,7 @@ from serving.stream import (
     stamp_completion_id,
 )
 from serving.utils import context as req_ctx
-from serving.utils.errors import format_exception_for_db
+from serving.utils.errors import format_exception_for_db, is_caller_error_status
 from serving.utils.logging import get_logger
 from serving.utils.token_utils import (
     normalize_usage,
@@ -146,19 +146,6 @@ def _extract_exception_status_code(exc: BaseException, default: int = 500) -> in
         return int(status_code)
     except (TypeError, ValueError):
         return default
-
-
-#: The statuses with which an upstream refuses a request for the request's own
-#: fault: malformed (400), too large (413), or unprocessable (422). Not 401,
-#: 402, 403 or 404: from an upstream those reject the gateway's own key,
-#: account or configured model id, an outage for every caller. Not 408 or 429:
-#: the service could not take the request now. Both are the operator's to see.
-_CALLER_ERROR_STATUSES = frozenset({400, 413, 422})
-
-
-def _is_caller_error(status_code: int) -> bool:
-    """Whether a failed stream's status says the request was at fault, not the gateway."""
-    return status_code in _CALLER_ERROR_STATUSES
 
 
 def _is_empty_completion(response_for_db: dict[str, Any]) -> bool:
@@ -862,7 +849,7 @@ class StreamSession:
             )
             # A routing refusal names its own status: 400 for media no enabled
             # route takes, 503 when one exists but cannot take it now.
-            callers_fault = _is_caller_error(exc_status_code)
+            callers_fault = is_caller_error_status(exc_status_code)
             if callers_fault:
                 # The request's own fault, answered with the 4xx it earned: a
                 # routing refusal (#2076: media no enabled route takes) or an

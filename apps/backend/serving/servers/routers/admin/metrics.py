@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from serving.accounting_api import primary_amounts
+from serving.audit import AuditTarget
 from serving.schemas_admin import (
     AdminClearErrorRequestsResponse,
     AdminMetricDistribution,
@@ -53,6 +54,7 @@ from serving.servers.routers.admin._common import (
     _escape_ilike_substring_term,
     _round_or_none,
     request_source_is_batch,
+    require_audited_pool,
     require_db_pool,
     resolve_request_outcome_filter,
     resolve_request_source_filter,
@@ -2114,27 +2116,38 @@ async def admin_recent_requests_performance_trend(
 )
 async def admin_get_recent_request_content(
     request_id: str,
-    _admin_id: str = Depends(verify_admin_access),
+    actor: AuditActor = Depends(get_admin_audit_actor),
     pool: asyncpg.Pool | None = Depends(get_db_pool),
+    op_store=Depends(get_operational_store),
 ) -> AdminRecentRequestContentResponse:
     """Return prompt + response for a single api_logs row.
 
     Used to lazy-load the expanded view in the admin Recent Requests panel so
     the list endpoint doesn't have to ship those potentially large columns
-    for rows the admin never expands.
+    for rows the admin never expands. A read that returns content is recorded
+    in the admin audit log against the account whose request it is.
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
     """
-    pool = require_db_pool(pool)
+    pool = require_audited_pool(pool, op_store)
 
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "SELECT prompt, response FROM api_logs WHERE request_id = $1 LIMIT 1",
+            "SELECT prompt, response, user_id FROM api_logs WHERE request_id = $1 LIMIT 1",
             request_id,
         )
 
     if row is None:
         raise HTTPException(404, "Request not found")
+
+    if row["prompt"] is not None or row["response"] is not None:
+        await log_admin_action(
+            op_store,
+            action="recent_requests.content.read",
+            details={"request_id": request_id},
+            actor=actor,
+            target=AuditTarget.user(row["user_id"]) if row["user_id"] else None,
+        )
 
     return AdminRecentRequestContentResponse(
         prompt=row["prompt"],

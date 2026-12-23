@@ -36,7 +36,6 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -80,6 +79,7 @@ from serving.servers.deps import (
 from serving.servers.routers.batch_console import COPYABLE_TARGETS, batch_detail
 from serving.servers.routers.files import (
     content_disposition,
+    epoch,
     file_object,
     jsonl_download,
     store_upload,
@@ -243,10 +243,6 @@ def _credential_view(credential: dict[str, Any] | None) -> dict[str, Any] | None
         "key_prefix": credential["key_prefix"],
         "revision": credential_revision(credential["key_id"], credential["key_hash"]),
     }
-
-
-def _epoch(value: Any) -> int | None:
-    return int(value.timestamp()) if isinstance(value, datetime) else None
 
 
 async def _own_source(file_store: Any, file_id: str, owner: str) -> dict[str, Any]:
@@ -455,7 +451,8 @@ async def download_source(
 ) -> StreamingResponse:
     """Download one of the user's uploads (a source, or a batch's stored-request copy) as stored."""
     store, file_store, _config = _surface(store, file_store)
-    row = await _owned_upload(file_store, file_id, current_user["user_id"])
+    owner = current_user["user_id"]
+    row = await _owned_upload(file_store, file_id, owner)
     return jsonl_download(
         request,
         stream_upload(store=store, file_store=file_store, file_id=file_id),
@@ -464,6 +461,8 @@ async def download_source(
             "content-disposition": content_disposition(row.get("filename") or file_id),
             "cache-control": "no-store",
         },
+        owner=owner,
+        upload=True,
     )
 
 
@@ -549,7 +548,7 @@ async def preflight(
     except (ScanBusy, ScanTimeout, SourceUnavailable) as exc:
         raise _scan_error(exc) from None
     report = scan.report()
-    report["source"]["expires_at"] = _epoch(source.get("expires_at"))
+    report["source"]["expires_at"] = epoch(source.get("expires_at"))
     return report
 
 
@@ -746,7 +745,7 @@ async def create_console_batch(
             429,
             code,
             message,
-            reset_at=_epoch(exc.reset_at),
+            reset_at=epoch(exc.reset_at),
             scope=exc.scope,
             window=exc.window,
         ) from None

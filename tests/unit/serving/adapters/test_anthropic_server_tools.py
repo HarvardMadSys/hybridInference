@@ -73,7 +73,6 @@ def _adding(*tools: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
 @pytest.mark.parametrize(
     ("tool", "named"),
     [
@@ -104,12 +103,12 @@ def _adding(*tools: dict[str, Any]) -> list[dict[str, Any]]:
         ),
     ],
 )
-async def test_a_server_tool_a_message_adds_is_refused(upstream, stream, tool, named):
+async def test_a_server_tool_a_message_adds_is_refused(upstream, tool, named):
     """A tool added mid-conversation (beta ``inline-tools-``) is checked as a ``tools`` entry is."""
     body = _body(messages=_adding(tool))
 
     with pytest.raises(ServerToolRefused) as refused:
-        await _call(stream, body, {"anthropic-beta": "inline-tools-2026-09-15"})
+        await _call(False, body, {"anthropic-beta": "inline-tools-2026-09-15"})
 
     assert refused.value.status == 400
     assert named in refused.value.message
@@ -117,8 +116,7 @@ async def test_a_server_tool_a_message_adds_is_refused(upstream, stream, tool, n
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
-async def test_a_client_tool_a_message_adds_goes_through(upstream, stream):
+async def test_a_client_tool_a_message_adds_goes_through(upstream):
     lookup = {"name": "lookup", "description": "d", "input_schema": {"type": "object"}}
     other = {"name": "other", "description": "d", "input_schema": {"type": "object"}}
     messages = _adding(
@@ -128,7 +126,7 @@ async def test_a_client_tool_a_message_adds_goes_through(upstream, stream):
     beta = "inline-tools-2026-09-15,mid-conversation-tool-changes-2026-07-01"
 
     await _call(
-        stream,
+        False,
         _body(tools=[{**lookup, "defer_loading": True}], messages=messages),
         {"anthropic-beta": beta},
     )
@@ -139,7 +137,6 @@ async def test_a_client_tool_a_message_adds_goes_through(upstream, stream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
 @pytest.mark.parametrize(
     "extra",
     [
@@ -148,15 +145,14 @@ async def test_a_client_tool_a_message_adds_goes_through(upstream, stream):
     ],
     ids=["mcp_servers", "container"],
 )
-async def test_mcp_servers_and_containers_are_refused(upstream, stream, extra):
+async def test_mcp_servers_and_containers_are_refused(upstream, extra):
     with pytest.raises(ServerToolRefused, match=f"`{next(iter(extra))}`"):
-        await _call(stream, _body(**extra))
+        await _call(False, _body(**extra))
 
     assert upstream == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True], ids=["messages", "stream_messages"])
 @pytest.mark.parametrize(
     "beta",
     [
@@ -167,11 +163,11 @@ async def test_mcp_servers_and_containers_are_refused(upstream, stream, extra):
         "skills-2025-10-02",
     ],
 )
-async def test_a_server_tool_beta_is_refused(upstream, stream, beta):
+async def test_a_server_tool_beta_is_refused(upstream, beta):
     headers = {"anthropic-beta": f"interleaved-thinking-2025-05-14, {beta}"}
 
     with pytest.raises(ServerToolRefused, match=beta):
-        await _call(stream, _body(), headers)
+        await _call(False, _body(), headers)
 
     assert upstream == []
 

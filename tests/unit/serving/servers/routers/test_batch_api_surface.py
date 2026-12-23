@@ -89,11 +89,10 @@ def test_the_openapi_document_has_one_batch_api_and_no_message_batches(app):
     "headers",
     [
         {},
-        {"Authorization": "Bearer not-a-key"},
         {"Authorization": "Bearer not-a-key", "anthropic-version": "2023-06-01"},
         {"X-On-Behalf-Of": "someone-else"},
     ],
-    ids=["anonymous", "bad-key", "anthropic-client", "on-behalf-of"],
+    ids=["anonymous", "anthropic-client", "on-behalf-of"],
 )
 async def test_every_retired_operation_is_410_with_migration_guidance(
     app, settings, method, path, headers

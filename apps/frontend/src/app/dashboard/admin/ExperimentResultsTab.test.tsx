@@ -168,11 +168,13 @@ describe('ExperimentResultsTab', () => {
     expect(screen.getByText('Engine')).toBeInTheDocument();
     expect(windowButton('24h')).toHaveAttribute('aria-pressed', 'true');
     expect(await screen.findByRole('region', { name: 'Comparison' })).toBeInTheDocument();
-    expect(getExperimentSummary).toHaveBeenCalledWith('router-lab', {
-      hours: 24,
-      version: null,
-      refresh: false,
-    });
+    await waitFor(() =>
+      expect(getExperimentSummary).toHaveBeenCalledWith('router-lab', {
+        hours: 24,
+        version: null,
+        refresh: false,
+      }),
+    );
     await waitFor(() =>
       expect(listExperimentPairs).toHaveBeenCalledWith(
         'router-lab',
@@ -193,11 +195,13 @@ describe('ExperimentResultsTab', () => {
     expect(
       await screen.findByRole('heading', { name: 'Results: GLM candidate engine' }),
     ).toBeInTheDocument();
-    expect(getExperimentSummary).toHaveBeenCalledWith('glm-candidate', {
-      hours: 168,
-      version: 2,
-      refresh: false,
-    });
+    await waitFor(() =>
+      expect(getExperimentSummary).toHaveBeenCalledWith('glm-candidate', {
+        hours: 168,
+        version: 2,
+        refresh: false,
+      }),
+    );
     await waitFor(() =>
       expect(listExperimentPairs).toHaveBeenCalledWith(
         'glm-candidate',

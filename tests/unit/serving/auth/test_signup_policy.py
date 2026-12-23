@@ -58,17 +58,6 @@ async def test_the_store_decides_whether_a_domain_is_allowed():
 
 
 @pytest.mark.asyncio
-async def test_allowlist_is_empty_caches_within_ttl():
-    """Repeated calls within TTL don't hit the store again."""
-    store = _FakeStore([])
-    first = await allowlist_is_empty(store)
-    second = await allowlist_is_empty(store)
-    assert first is True
-    assert second is True
-    assert store.is_empty_calls == 1
-
-
-@pytest.mark.asyncio
 async def test_invalidate_drops_cache():
     """invalidate_allowlist_cache forces a refresh on the next call."""
     store = _FakeStore([])

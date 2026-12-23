@@ -25,6 +25,7 @@ dependencies = [
     "openai>=1.0.0",
     "passlib[argon2]>=1.7.4",
     "pydantic[email]>=2.0.0",
+    "idna>=3.7",
     "pydantic-settings>=2.14.2",
     "PyJWT>=2.14.0",
     "python-dotenv>=1.1.1",

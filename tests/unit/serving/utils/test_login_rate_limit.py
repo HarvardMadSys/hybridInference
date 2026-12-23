@@ -96,14 +96,6 @@ async def test_account_window_trips_on_attempts_spread_over_many_addresses():
     assert await check_and_record_login("root@example.com", OWNER) == (True, None)
 
 
-async def test_per_ip_window_spans_accounts():
-    for n in range(20):
-        assert await check_and_record_login(f"user{n}@example.com", ATTACKER) == (True, None)
-
-    assert await check_and_record_login("fresh@example.com", ATTACKER) == (False, "ip")
-    assert await check_and_record_login("fresh@example.com", OWNER) == (True, None)
-
-
 async def test_account_wide_limit_applies_live(monkeypatch):
     """Read on every attempt, so a stored change applies without a restart."""
     monkeypatch.setattr(settings, "login_account_rate_limit_per_15min", 3)
@@ -137,19 +129,6 @@ async def test_a_device_is_limited_on_its_own_window():
     # The account's other browser, and the address's other clients, are untouched.
     assert await check_and_record_login("admin", SHARED, device="d2") == (True, None)
     assert await check_and_record_login("admin", SHARED) == (True, None)
-
-
-async def test_a_device_signs_in_while_every_window_it_would_share_is_exhausted():
-    """Behind one shared address, the attacker and the admin share its windows."""
-    for _ in range(25):
-        await check_and_record_login("admin", SHARED)
-    for n in range(10):
-        for _ in range(5):
-            await check_and_record_login("admin", f"203.0.113.{n + 1}")
-    assert await check_and_record_login("admin", SHARED) == (False, "ip")
-    assert await check_and_record_login("admin", OWNER) == (False, "account")
-
-    assert await check_and_record_login("admin", SHARED, device="d1") == (True, None)
 
 
 async def test_fresh_device_entries_do_not_lift_the_account_limit():

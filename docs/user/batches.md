@@ -323,7 +323,7 @@ Downloads built from batch results or stored requests (result files, `GET /v1/ba
 
 - At most 8 per gateway process and 2 per user; beyond that you get `429` with `Retry-After`.
 - A download ends if the client reads nothing for 60 seconds, or falls a minute behind an average of 16 KiB/s. The file arrives truncated, so save a large file to disk before processing it slowly.
-- Uploaded input files take no slot.
+- Uploaded input files have slots of their own, 32 per gateway process and 8 per user, under the same rules.
 
 With the OpenAI Python SDK:
 

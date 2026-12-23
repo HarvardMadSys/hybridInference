@@ -52,7 +52,6 @@ logger = get_logger(__name__)
 SETTING_ENGINE = "usage_insights_engine"
 SETTING_AGENT = "usage_insights_agent"
 SETTING_AGENT_MODEL = "usage_insights_agent_model"
-ENGINES = ("gateway", "agent")
 
 #: Where the host's agent bridge copies its ``url`` and ``token`` (relative
 #: to the backend's directory, ``/app`` in the container).

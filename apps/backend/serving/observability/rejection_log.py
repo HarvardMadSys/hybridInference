@@ -135,17 +135,21 @@ INFERENCE_PATH_PREFIXES: tuple[str, ...] = (
     "/anthropic/v1/messages",
 )
 
+#: Matched exactly: reading or deleting a stored response, one path level
+#: down, is not an inference request.
+_RESPONSES_PATH = "/v1/responses"
+
 
 def _is_inference_path(path: str) -> bool:
-    return any(path.startswith(prefix) for prefix in INFERENCE_PATH_PREFIXES)
+    return path.rstrip("/") == _RESPONSES_PATH or path.startswith(INFERENCE_PATH_PREFIXES)
 
 
 def extract_prompt_from_body(body: Any) -> list[dict[str, Any]] | str:
     """Best-effort pull of the prompt content from a parsed request body.
 
-    Handles the three inference shapes the gateway accepts: chat/messages
+    Handles the inference shapes the gateway accepts: chat/messages
     (``messages``, used by both OpenAI chat completions and Anthropic
-    Messages), embeddings (``input``), and legacy completions (``prompt``).
+    Messages), embeddings and Responses (``input``), and legacy completions (``prompt``).
     Returns ``""`` for anything unrecognized so callers can pass the result
     straight through to ``log_request`` without branching.
     """

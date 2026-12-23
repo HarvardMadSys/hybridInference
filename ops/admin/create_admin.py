@@ -29,7 +29,7 @@ import asyncpg
 from dotenv import load_dotenv
 
 from serving.utils.jwt import generate_ulid
-from serving.utils.password import hash_password
+from serving.utils.password import MAX_NEW_PASSWORD_LENGTH, hash_password
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -165,6 +165,13 @@ async def _run(
                 if getpass.getpass("Confirm password: ") != password:
                     print("Error: passwords do not match", file=sys.stderr)
                     sys.exit(1)
+
+            if len(password) > MAX_NEW_PASSWORD_LENGTH:
+                print(
+                    f"Error: password must be at most {MAX_NEW_PASSWORD_LENGTH} characters long",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
             user_id = generate_ulid()
             password_hash = hash_password(password)

@@ -145,7 +145,9 @@ admin-only model, because embedding models try routes in order and ignore
 - Let levels through: list `reasoning_effort` in `supported_params` and the
   levels in `reasoning_efforts`, or give the route a `reasoning_effort_map`.
   With neither, the level is silently dropped. On a route without a map,
-  `/v1/messages` also drops levels `reasoning_efforts` doesn't list.
+  `/v1/messages` also drops levels `reasoning_efforts` doesn't list, except
+  `xhigh`: when every route that may serve the request lists `high`, it sends
+  `high` and records both levels in the `api_logs` metadata.
 - Pin each route and send `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
   `max`, a made-up level and no level through `/v1/chat/completions`, which
   passes any level on while the route has no map. Record which are accepted and

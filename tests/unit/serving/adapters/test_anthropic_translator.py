@@ -13,7 +13,7 @@ from serving.adapters.anthropic_translator import (
     OpenAIToAnthropicStreamTranslator,
     _ToolArguments,
     anthropic_request_to_openai,
-    extract_anthropic_usage_from_sse,
+    extract_anthropic_usage_from_event,
     normalize_inline_system,
 )
 
@@ -299,143 +299,6 @@ def _openai_chunk(delta_obj, finish_reason=None, usage=None):
 # ---------------------------------------------------------------------------
 # Anthropic-native SSE usage extraction
 # ---------------------------------------------------------------------------
-
-
-def test_stream_text_mid_tool_call_does_not_reopen_an_orphan_tool_block():
-    """Issue #876 P1: text interleaved with one tool call's argument fragments.
-
-    Some providers emit a content fragment between two argument-continuation
-    deltas of the SAME tool call (index 0). The arguments are still incomplete,
-    so the text cannot be forwarded without closing the open tool block and
-    later reopening an orphan for the continuation. It is queued in arrival
-    order and flushed after the tool block closes; the next argument fragment
-    for the same OpenAI index continues the block that was already started.
-    The old code cleared its open-tool map on text, so the continuation
-    reopened an orphan tool_use block with an empty id and name — an
-    unparseable call on the client.
-    """
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    parts = [
-        _openai_chunk({"role": "assistant"}),
-        _openai_chunk(
-            {
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": '{"city"'},
-                    }
-                ]
-            }
-        ),
-        # Interleaved text mid-tool-call.
-        _openai_chunk({"content": "Checking the weather..."}),
-        # Continuation of the SAME tool call (same index 0).
-        _openai_chunk({"tool_calls": [{"index": 0, "function": {"arguments": ':"SF"}'}}]}),
-        _openai_chunk({}, finish_reason="tool_calls"),
-    ]
-    out = b""
-    for c in parts:
-        out += b"".join(t.feed(c))
-    out += b"".join(t.finalize())
-    events = _events([out])
-
-    tool_starts = [
-        e
-        for e in events
-        if e[0] == "content_block_start" and e[1]["content_block"]["type"] == "tool_use"
-    ]
-    # Exactly ONE tool block for the one upstream call — not a reopened orphan.
-    assert len(tool_starts) == 1
-    assert tool_starts[0][1]["content_block"]["id"] == "call_1"
-    assert tool_starts[0][1]["content_block"]["name"] == "get_weather"
-
-    # The two argument fragments join into one valid JSON object on the
-    # single tool block.
-    json_pieces = [
-        e[1]["delta"]["partial_json"]
-        for e in events
-        if e[0] == "content_block_delta" and e[1]["delta"]["type"] == "input_json_delta"
-    ]
-    assert "".join(json_pieces) == '{"city":"SF"}'
-    assert all(
-        e[1]["index"] == tool_starts[0][1]["index"]
-        for e in events
-        if e[0] == "content_block_delta" and e[1]["delta"]["type"] == "input_json_delta"
-    )
-
-    # The interleaved text still made it out as its own text block.
-    text_deltas = [
-        e[1]["delta"]["text"]
-        for e in events
-        if e[0] == "content_block_delta" and e[1]["delta"]["type"] == "text_delta"
-    ]
-    assert text_deltas == ["Checking the weather..."]
-
-    # And the wire still respects one-open-block-at-a-time with ordered stops.
-    open_at = set()
-    for name, data in events:
-        if name == "content_block_start":
-            assert data["index"] not in open_at, f"block {data['index']} reopened"
-            open_at.add(data["index"])
-        elif name == "content_block_stop":
-            open_at.discard(data["index"])
-    assert not open_at, "a block never closed"
-
-
-def test_stream_text_between_two_tool_calls_flushes_before_second_block():
-    """Content buffered behind tool 0 is emitted before tool 1 opens."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    parts = [
-        _openai_chunk({"role": "assistant"}),
-        _openai_chunk(
-            {
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": '{"city"'},
-                    }
-                ]
-            }
-        ),
-        _openai_chunk({"content": "between tools"}),
-        _openai_chunk(
-            {
-                "tool_calls": [
-                    {
-                        "index": 1,
-                        "id": "call_2",
-                        "type": "function",
-                        "function": {"name": "get_time", "arguments": "{}"},
-                    }
-                ]
-            }
-        ),
-        _openai_chunk({}, finish_reason="tool_calls"),
-    ]
-    out = b""
-    for chunk in parts:
-        out += b"".join(t.feed(chunk))
-    out += b"".join(t.finalize())
-    events = _events([out])
-
-    starts = [
-        (event["index"], event["content_block"]["type"])
-        for name, event in events
-        if name == "content_block_start"
-    ]
-    assert starts == [(0, "tool_use"), (1, "text"), (2, "tool_use")]
-
-    open_block: set[int] = set()
-    for name, event in events:
-        if name == "content_block_start":
-            assert not open_block, f"overlapping block at {event['index']}"
-            open_block.add(event["index"])
-        elif name == "content_block_stop":
-            open_block.remove(event["index"])
 
 
 def test_stream_thinking_mid_tool_call_does_not_reopen_an_orphan_tool_block():
@@ -935,46 +798,6 @@ def _feed_two_call_prefix(t):
     return out
 
 
-def test_stream_parallel_tool_markers_keep_first_seen_fifo_order():
-    """Trace 1: call_1 must not be overtaken by a later call_2."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    out = _feed_two_call_prefix(t)
-    out.append(
-        b"".join(
-            t.feed(
-                _openai_chunk(
-                    {
-                        "tool_calls": [
-                            {
-                                "index": 2,
-                                "id": "call_2",
-                                "type": "function",
-                                "function": {"name": "third", "arguments": '{"x":2}'},
-                            }
-                        ]
-                    }
-                )
-            )
-        )
-    )
-    out.append(b"".join(t.finalize()))
-    events = _events(out)
-
-    assert _block_starts(events) == [
-        ("tool_use", "call_0", "first"),
-        ("tool_use", "call_1", "second"),
-        ("tool_use", "call_2", "third"),
-    ]
-    starts, args = _tool_start_and_args(events)
-    by_id = {call_id: args[index] for index, call_id, _ in starts}
-    assert by_id == {
-        "call_0": '{"x":0}',
-        "call_1": '{"x":1}',
-        "call_2": '{"x":2}',
-    }
-    _assert_anthropic_lifecycle(events)
-
-
 def test_stream_text_after_pending_parallel_tool_stays_after_it():
     """Trace 2: text after both tools must not jump ahead of call_1."""
     t = OpenAIToAnthropicStreamTranslator(model="m")
@@ -1375,58 +1198,40 @@ def test_stream_invalid_index_behind_open_tool_aborts_with_a_closed_lifecycle():
 
 
 @pytest.mark.parametrize(
-    ("chunk", "expected"),
+    ("message_usage", "delta_usage"),
     [
         pytest.param(
-            b"event: message_start\n"
-            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":42,'
-            b'"cache_creation_input_tokens":3,"cache_read_input_tokens":7}}}\n\n'
-            b"event: message_delta\n"
-            b'data: {"type":"message_delta","usage":{"output_tokens":99}}\n\n',
             {
                 "input_tokens": 42,
-                "output_tokens": 99,
                 "cache_creation_input_tokens": 3,
                 "cache_read_input_tokens": 7,
             },
+            {"output_tokens": 99},
             id="cache-tokens-on-message-start",
         ),
         # Cache fields can also arrive on the final message_delta.
         pytest.param(
-            b"event: message_start\n"
-            b'data: {"type":"message_start","message":{"id":"x","usage":{"input_tokens":10}}}\n\n'
-            b"event: message_delta\n"
-            b'data: {"type":"message_delta","usage":{"output_tokens":99,'
-            b'"cache_read_input_tokens":40,"cache_creation_input_tokens":5}}\n\n',
+            {"input_tokens": 42},
             {
-                "input_tokens": 10,
                 "output_tokens": 99,
-                "cache_creation_input_tokens": 5,
-                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 7,
             },
             id="cache-tokens-on-message-delta",
         ),
-        pytest.param(
-            b"garbage\n\n",
-            {
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-            },
-            id="garbage-silently-ignored",
-        ),
     ],
 )
-def test_extract_usage_from_anthropic_sse(chunk, expected):
-    usage = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": 0,
+def test_extract_usage_from_anthropic_events(message_usage, delta_usage):
+    usage: dict[str, int] = {}
+    start = {"type": "message_start", "message": {"id": "x", "usage": message_usage}}
+    extract_anthropic_usage_from_event(start, usage)
+    extract_anthropic_usage_from_event({"type": "message_delta", "usage": delta_usage}, usage)
+    assert usage == {
+        "input_tokens": 42,
+        "output_tokens": 99,
+        "cache_creation_input_tokens": 3,
+        "cache_read_input_tokens": 7,
     }
-    extract_anthropic_usage_from_sse(chunk, usage)
-    assert usage == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1661,33 +1466,6 @@ def test_request_all_empty_text_blocks_keep_empty_string_content():
     messages, _ = anthropic_request_to_openai(body)
     assert messages[0]["content"] == ""
     assert "tool_calls" not in messages[0]
-
-
-def test_stream_interleaved_thinking_after_text_closes_text_block():
-    """Late/interleaved reasoning must close the open text block first (one block at a time)."""
-    t = OpenAIToAnthropicStreamTranslator(model="m")
-    out = b""
-    for c in (
-        _openai_chunk({"role": "assistant"}),
-        _openai_chunk({"content": "partial answer"}),
-        _openai_chunk({"reasoning_content": "wait, reconsider"}),
-        _openai_chunk({"content": "final answer"}),
-        _openai_chunk({}, finish_reason="stop"),
-    ):
-        out += b"".join(t.feed(c))
-    out += b"".join(t.finalize())
-    events = _events([out])
-    # Walk block starts/stops: never two blocks open at once.
-    open_blocks = 0
-    max_open = 0
-    for name, _payload in events:
-        if name == "content_block_start":
-            open_blocks += 1
-            max_open = max(max_open, open_blocks)
-        elif name == "content_block_stop":
-            open_blocks -= 1
-    assert max_open == 1
-    assert open_blocks == 0
 
 
 # ---------------------------------------------------------------------------

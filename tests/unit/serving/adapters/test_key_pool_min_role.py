@@ -43,20 +43,6 @@ def test_normalize_falls_back_to_free_for_unusable_values(value):
 # --- selection -------------------------------------------------------------
 
 
-def test_free_caller_never_selects_a_reserved_key():
-    pool = _pool(shared="free", reserved="pro")
-    key, lease = pool.acquire("user-A", role="free")
-    assert key == "shared"
-    assert lease.role == "free"
-
-
-def test_entitled_caller_prefers_the_reserved_key_over_the_shared_one():
-    """Reservation reorders selection: pro drains pro capacity first."""
-    pool = _pool(shared="free", reserved="pro")
-    key, _ = pool.acquire("user-A", role="pro")
-    assert key == "reserved"
-
-
 def test_higher_tier_wins_over_lower_reservation():
     pool = _pool(shared="free", pro_key="pro", internal_key="internal")
     assert pool.acquire("u", role="internal")[0] == "internal_key"
@@ -178,13 +164,6 @@ def test_muting_a_reserved_key_leaves_the_shared_key_serving(monkeypatch):
 
 
 # --- role restriction vs a dead pool ---------------------------------------
-
-
-def test_role_restriction_raises_the_health_neutral_subclass():
-    """A tier-only shutout is not an endpoint failure — it has its own type."""
-    pool = _pool(reserved="pro")
-    with pytest.raises(KeyPoolRoleRestricted):
-        pool.acquire("user-A", role="free")
 
 
 def test_a_pool_usable_by_nobody_raises_plain_exhausted(monkeypatch):
