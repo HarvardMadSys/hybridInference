@@ -4042,10 +4042,13 @@ async def _prepare_route_update(
                 detail="quota_limit can only be set for quota routes",
             )
         if route_provider == upstream_provider:
-            raise HTTPException(
-                status_code=400,
-                detail="quota_limit is only supported when using an override provider",
-            )
+            if not restoring:
+                raise HTTPException(
+                    status_code=400,
+                    detail="quota_limit is only supported when using an override provider",
+                )
+            # Rows saved by an earlier release hold one. The catalog owns it here.
+            quota_limit_override = None
     if concurrency_limit_override is not None and route_type != "concurrency":
         raise HTTPException(
             status_code=400,
@@ -4121,6 +4124,8 @@ async def _prepare_route_update(
     cfg["openrouter_sort"] = openrouter_sort
     # An ownership-only edit keeps route identities and their in-flight accounting.
     cfg["endpoint_id"] = _edited_endpoint_id(model_id, target, current_adapter, cleaned_base_url)
+    if route_type == "quota" and route_provider == upstream_provider:
+        cfg["quota"] = getattr(catalog_config, "quota", None)
     if quota_limit_override is not None:
         quota = dict(cfg.get("quota") or {})
         quota["limit"] = quota_limit_override
@@ -7592,7 +7597,10 @@ async def update_provider_route(
             "base_url": update.base_url,
             "api_key_id": update.api_key_id,
             "provider_model_id": update.provider_model_id,
-            "quota_limit": update.quota_limit,
+            # On the route's own provider the catalog owns the limit.
+            "quota_limit": (
+                None if update.upstream_provider == context.route_provider else update.quota_limit
+            ),
             "concurrency_limit": update.concurrency_limit,
             "deployment_type": (
                 update.deployment_type_declaration

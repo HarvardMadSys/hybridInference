@@ -1530,7 +1530,7 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
         "https://llm.chutes.ai/v1",
         None,
         "MiniMaxAI/MiniMax-M2.5-TEE",
-        8000,
+        None,
         None,
         "admin-token",
         deployment_type="provider_api",
@@ -1538,6 +1538,7 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
     )
     retargeted_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert retargeted_adapter.config.provider == "chutes"
+    assert retargeted_adapter.config.quota == {"limit": 5000}
     assert retargeted_adapter.config.pricing == {
         "prompt": "0",
         "completion": "0",
@@ -1607,6 +1608,32 @@ async def test_a_route_moved_off_an_openrouter_pin_is_billed_at_its_catalog_pric
     live = route_table.routes["minimax-fast"].raw_adapters[0][0]
     assert live.config.pricing == catalog_price
     assert "pricing_source" not in live.config.route_metadata
+
+
+@pytest.mark.parametrize("saved_by", ["this release", "an earlier release"])
+async def test_a_quota_route_edit_on_its_own_provider_survives_a_restart(admin_client, saved_by):
+    client, op_store, route_table, _, _ = admin_client
+    op_store.list_provider_keys_full.return_value = ["example-key-1234567890"]
+    edited = await client.put(
+        _CATALOG_ROUTE_URL,
+        json=_CHUTES_CATALOG_TARGET | {"provider_model_id": "example/new-model"},
+        headers=AUTH,
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["quota_limit"] == 5000
+    row = _stored_override_row(op_store)
+    if saved_by == "an earlier release":
+        row["quota_limit"] = 5000
+
+    services = client.app.state.services
+    route = route_table.routes["minimax-fast"]
+    provider_routes._install_route_restore(services, route, "minimax-fast:chutes-api")
+    op_store.list_all_provider_route_configs.return_value = [row]
+    await apply_persisted_provider_route_configs(services, op_store)
+
+    live = route.raw_adapters[0][0]
+    assert live.config.provider_model_id == "example/new-model"
+    assert live.config.quota == {"limit": 5000}
 
 
 async def test_a_failed_price_listing_keeps_the_price_of_an_unmoved_pin(admin_client, monkeypatch):
@@ -8264,14 +8291,12 @@ async def test_restore_refuses_a_saved_edit_on_a_private_address_with_the_switch
 @pytest.mark.parametrize(
     "fault",
     [
-        # Chutes's own route takes no quota of its own.
-        {"quota_limit": 5},
         # A quota route takes no concurrency limit.
         {"concurrency_limit": 3},
         # Only an OpenRouter route takes a sort.
         {"openrouter_sort": "price"},
     ],
-    ids=["quota_limit", "concurrency_limit", "openrouter_sort"],
+    ids=["concurrency_limit", "openrouter_sort"],
 )
 @pytest.mark.parametrize(
     ("base_url", "restored"),
