@@ -485,7 +485,3 @@ def bound_log_payload(log_data: dict[str, Any]) -> dict[str, Any]:
     if cut:
         out["metadata"] = {**(out.get("metadata") or {}), "payload_truncated": True}
     return out
-
-
-#: The name this function had while only refused requests were bounded.
-bound_rejected_log_payload = bound_log_payload

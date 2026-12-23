@@ -78,37 +78,6 @@ def _count_with_tiktoken(text: str) -> int:
         return max(1, len(text) // 4)
 
 
-def tokenize_text(text: str) -> list[int]:
-    """Tokenize text into token IDs using tiktoken.
-
-    Falls back to character-based chunking if tiktoken is not available.
-
-    Args:
-        text: Input string to tokenize.
-
-    Returns:
-        List of token IDs. If tiktoken is unavailable, returns character codes
-        grouped by 4 (simulating tokens).
-    """
-    if not text:
-        return []
-
-    encoding = _get_tiktoken_encoding()
-    if encoding:
-        return encoding.encode(text, disallowed_special=_DISALLOWED_SPECIAL)
-    else:
-        # Fallback: use character codes grouped by 4 as pseudo-tokens
-        # This ensures consistent behavior even without tiktoken
-        chars = text.encode("utf-8")
-        tokens = []
-        for i in range(0, len(chars), 4):
-            # Combine 4 bytes into a single "token" ID
-            chunk = chars[i : i + 4]
-            token_id = int.from_bytes(chunk, byteorder="big", signed=False)
-            tokens.append(token_id)
-        return tokens
-
-
 def token_limit(value: Any) -> int:
     """A configured token count, or one a client asked for, as a non-negative int (0: none)."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
@@ -576,5 +545,4 @@ __all__ = [
     "estimate_text_tokens",
     "estimate_texts_tokens_bounded",
     "run_tokenization",
-    "tokenize_text",
 ]

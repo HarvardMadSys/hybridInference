@@ -150,7 +150,7 @@ from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
-from serving.storage.bounded_log import bound_rejected_log_payload
+from serving.storage.bounded_log import bound_log_payload
 from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -1751,7 +1751,7 @@ def _schedule_log_store_task(
         # member of app services and must not be used by request handlers.
         async def _log() -> None:
             try:
-                await log_store.log_request(**bound_rejected_log_payload(log_payload))
+                await log_store.log_request(**bound_log_payload(log_payload))
             except Exception:
                 from serving.observability.rejection_log import record_lost_row
 

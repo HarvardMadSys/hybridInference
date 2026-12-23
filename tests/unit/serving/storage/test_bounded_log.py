@@ -19,7 +19,6 @@ from serving.storage.bounded_log import (
     REJECTED_LOG_MAX_CHARS,
     bound_log_payload,
     bound_payload_leftovers,
-    bound_rejected_log_payload,
     bounded_json,
     elide_middle,
     json_size_within,
@@ -111,7 +110,7 @@ def test_a_refused_row_is_stored_as_a_bounded_summary() -> None:
     row = _row(404)
     original = copy.deepcopy(row)
 
-    stored = bound_rejected_log_payload(row)
+    stored = bound_log_payload(row)
 
     assert stored["prompt"][0] == row["prompt"][0]
     assert stored["prompt"][-1]["content"].startswith(row["prompt"][-1]["content"][:100])
@@ -134,7 +133,7 @@ def test_a_refused_row_is_stored_as_a_bounded_summary() -> None:
 @pytest.mark.parametrize("status", [200, 499, 500])
 def test_rows_that_are_not_refusals_are_stored_whole(status: int) -> None:
     row = _row(status)
-    assert bound_rejected_log_payload(row) is row
+    assert bound_log_payload(row) is row
 
 
 # --- every other row: the conversation kept, the rest bounded -----------------
@@ -274,10 +273,6 @@ def test_measuring_refuses_nesting_past_what_a_summary_follows() -> None:
         deep = [deep]
     assert json_size_within(deep, LOGGED_CONTENT_MAX_CHARS) is None
     assert json_size_within([[["x"]]], 100) == 2 + 1 + 2 + 1 + 2 + 1 + 3
-
-
-def test_the_old_name_is_the_same_function() -> None:
-    assert bound_rejected_log_payload is bound_log_payload
 
 
 # --- what a stored body repeats of the prompt column -------------------------

@@ -30,7 +30,6 @@ from serving.utils.tokens import (
     estimate_text_tokens,
     output_allowance,
     requested_token_count,
-    tokenize_text,
 )
 
 # Every special token of the encoding this module uses (cl100k_base).
@@ -129,12 +128,10 @@ class TestSpecialTokenTextIsOrdinaryText:
         """Not just ``<|endoftext|>`` -- the whole special set for cl100k_base."""
         text = f"prefix {special} suffix"
         assert estimate_text_tokens(text) > 0
-        assert tokenize_text(text)
 
     def test_special_token_text_is_not_encoded_as_a_special_id(self):
         """It must tokenize as plain characters, not collapse to one special id."""
-        token_ids = tokenize_text("<|endoftext|>")
-        assert len(token_ids) > 1
+        assert estimate_text_tokens("<|endoftext|>") > 1
 
 
 class TestNoTiktokenFallback:
@@ -144,17 +141,8 @@ class TestNoTiktokenFallback:
     def no_encoding(self, monkeypatch):
         monkeypatch.setattr(tokens_mod, "_get_tiktoken_encoding", lambda: None)
 
-    def test_tokenize_text_uses_byte_chunks(self, no_encoding):
-        token_ids = tokenize_text("abcdefgh")
-        assert token_ids == [
-            int.from_bytes(b"abcd", byteorder="big"),
-            int.from_bytes(b"efgh", byteorder="big"),
-        ]
-        assert tokenize_text("") == []
-
     def test_special_token_text_is_fine_in_the_fallback_too(self, no_encoding):
         assert estimate_text_tokens("<|endoftext|>") > 0
-        assert tokenize_text("<|endoftext|>")
 
 
 class TestUnsplittableRunsEncodeInLinearTime:
@@ -181,7 +169,6 @@ class TestUnsplittableRunsEncodeInLinearTime:
     def test_estimate_stays_fast(self, text):
         start = time.perf_counter()
         assert estimate_text_tokens(text) > 0
-        assert tokenize_text(text)
         elapsed = time.perf_counter() - start
         # Tens of ms on tiktoken 0.13+; 7-60 s on 0.12. The bound leaves slow CI room.
         assert elapsed < 2.0, f"encoding took {elapsed:.1f}s; is tiktoken older than 0.13?"
