@@ -155,7 +155,7 @@ from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
 from serving.storage.utils import calculate_cost, json_safe
-from serving.stream import StreamQueue, StreamText, pump_stream
+from serving.stream import ReusableTimeout, StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import is_caller_error_status
@@ -3925,44 +3925,51 @@ async def execute_messages(
                     )
                 idle_seconds = 0.0
                 saw_upstream_frame = False
+                keepalive_timer = ReusableTimeout()
                 try:
                     while True:
-                        try:
-                            item = await asyncio.wait_for(
-                                chunk_queue.get(), timeout=_KEEPALIVE_INTERVAL
-                            )
-                        except TimeoutError:
-                            idle_seconds += _KEEPALIVE_INTERVAL
-                            # Prefill before the first frame, decode after it.
-                            idle_ceiling = (
-                                _MAX_STREAM_IDLE if saw_upstream_frame else _MAX_FIRST_FRAME_IDLE
-                            )
-                            if idle_seconds >= idle_ceiling:
-                                stream_failed = True
-                                stream_status_code = 504
-                                stream_error_message = f"Upstream sent no data for {idle_ceiling}s"
-                                stream_error_operator = stream_error_message
-                                logger.warning(
-                                    f"[{request_id}] Stream idle timeout after "
-                                    f"{idle_ceiling}s "
-                                    f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
-                                    "; aborting"
+                        if not chunk_queue.empty():
+                            item = chunk_queue.get_nowait()
+                        else:
+                            try:
+                                with keepalive_timer.arm(_KEEPALIVE_INTERVAL):
+                                    item = await chunk_queue.get()
+                            except TimeoutError:
+                                idle_seconds += _KEEPALIVE_INTERVAL
+                                # Prefill before the first frame, decode after it.
+                                idle_ceiling = (
+                                    _MAX_STREAM_IDLE
+                                    if saw_upstream_frame
+                                    else _MAX_FIRST_FRAME_IDLE
                                 )
-                                # An upstream that went silent for the whole
-                                # ceiling is a genuine fault, even though it
-                                # arrives as a timer rather than an exception.
-                                # No ``exc``: there is no HTTP status, so the
-                                # registry's client-error exemption is moot.
-                                _record_dispatch_failure(
-                                    dispatch_endpoint_id,
-                                    reason="messages_stream_idle",
-                                    detail=stream_error_operator,
-                                )
-                                yield _error_frame("api_error", stream_error_message)
-                                break
-                            # Heartbeat so a slow stream isn't dropped by the client.
-                            yield b": keepalive\n\n"
-                            continue
+                                if idle_seconds >= idle_ceiling:
+                                    stream_failed = True
+                                    stream_status_code = 504
+                                    stream_error_message = (
+                                        f"Upstream sent no data for {idle_ceiling}s"
+                                    )
+                                    stream_error_operator = stream_error_message
+                                    logger.warning(
+                                        f"[{request_id}] Stream idle timeout after "
+                                        f"{idle_ceiling}s "
+                                        f"({'mid-stream' if saw_upstream_frame else 'before first frame'})"
+                                        "; aborting"
+                                    )
+                                    # An upstream that went silent for the whole
+                                    # ceiling is a genuine fault, even though it
+                                    # arrives as a timer rather than an exception.
+                                    # No ``exc``: there is no HTTP status, so the
+                                    # registry's client-error exemption is moot.
+                                    _record_dispatch_failure(
+                                        dispatch_endpoint_id,
+                                        reason="messages_stream_idle",
+                                        detail=stream_error_operator,
+                                    )
+                                    yield _error_frame("api_error", stream_error_message)
+                                    break
+                                # Heartbeat so a slow stream isn't dropped by the client.
+                                yield b": keepalive\n\n"
+                                continue
                         idle_seconds = 0.0
                         # Anything off the queue -- a frame, the sentinel, an
                         # upstream exception -- proves the upstream got past
@@ -4046,6 +4053,7 @@ async def execute_messages(
                             # or an idle timeout with an error event of its own.
                             break
                 finally:
+                    keepalive_timer.close()
                     reader_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await reader_task

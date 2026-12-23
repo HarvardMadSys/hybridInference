@@ -18,7 +18,13 @@ from serving.exceptions import UpstreamStreamIdleError
 from serving.http import MAX_RESPONSE_BODY_BYTES
 from serving.protocols.openai_chat_serializer import MATCHED_STOP_KEY
 from serving.protocols.structured_output import requested_format, with_instruction
-from serving.stream import StreamChunk, StreamText, done_sentinel, new_completion_id
+from serving.stream import (
+    ReusableTimeout,
+    StreamChunk,
+    StreamText,
+    done_sentinel,
+    new_completion_id,
+)
 from serving.utils.logging import get_logger
 from serving.utils.messages import (
     flatten_text_content,
@@ -335,7 +341,7 @@ async def _iter_with_idle_timeout(
     ``yield``, outside the timed await, so a slow *reader* can never be mistaken
     for a silent *writer*.
 
-    ``wait_for`` cancels the pending ``__anext__`` on expiry, which throws
+    ``ReusableTimeout`` cancels the pending ``__anext__`` on expiry, which throws
     ``CancelledError`` into ``stream_post`` at its read and unwinds its
     ``__aexit__`` -- so the wedged connection is torn down rather than left
     hanging on a backend that will never answer. A cancellation arriving from
@@ -348,17 +354,23 @@ async def _iter_with_idle_timeout(
         return
 
     frames = frames_already_seen
-    while True:
-        try:
-            item = await asyncio.wait_for(source.__anext__(), idle_timeout)
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise UpstreamStreamIdleError(
-                idle_timeout, endpoint_id=endpoint_id, frames=frames
-            ) from exc
-        frames += 1
-        yield item
+    timer = ReusableTimeout()
+    next_item = source.__anext__
+    try:
+        while True:
+            try:
+                with timer.arm(idle_timeout):
+                    item = await next_item()
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise UpstreamStreamIdleError(
+                    idle_timeout, endpoint_id=endpoint_id, frames=frames
+                ) from exc
+            frames += 1
+            yield item
+    finally:
+        timer.close()
 
 
 async def idle_bounded(

@@ -336,3 +336,127 @@ async def test_connections_are_judged_by_the_request_each_carries(monkeypatch):
         "control": 2,
         "other": 2,
     }
+
+
+@pytest.mark.asyncio
+async def test_idle_watch_reuses_single_timer_handle_across_many_touches(monkeypatch):
+    """Streaming frames advance ``_touched_at`` without rebuilding the TimerHandle."""
+    loop = asyncio.get_running_loop()
+    call_at_count = 0
+    real_call_at = loop.call_at
+
+    def counting_call_at(*args, **kwargs):
+        nonlocal call_at_count
+        call_at_count += 1
+        return real_call_at(*args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_at", counting_call_at)
+    transport = _Transport()
+    watch = IdleWatch(transport, lambda: 600.0, lambda: "peer", lambda: True)
+    try:
+        for _ in range(200):
+            watch.touch()
+            await asyncio.sleep(0)
+        assert call_at_count == 1
+        assert not transport.closed
+    finally:
+        watch.cancel()
+
+
+@pytest.mark.asyncio
+async def test_idle_watch_handles_dynamic_timeout_increase_decrease_and_disable():
+    """Raising postpones close; lowering re-arms eagerly; disabling cancels the timer."""
+    limit = [0.05]
+    transport = _Transport()
+    watch = IdleWatch(transport, lambda: limit[0], lambda: "peer", lambda: True)
+    try:
+        watch.touch()
+        # Raise timeout before the initial 0.05s handle fires: _fire must reschedule, not close.
+        limit[0] = 0.25
+        watch.touch()
+        await asyncio.sleep(0.10)
+        assert not transport.closed
+
+        # Disable timeout: cancels handle cleanly.
+        limit[0] = 0.0
+        watch.touch()
+        assert watch._handle is None
+
+        # Re-arm long, then shorten eagerly.
+        limit[0] = 600.0
+        watch.touch()
+        limit[0] = 0.04
+        watch.touch()
+        await asyncio.sleep(0.12)
+        assert transport.closed
+    finally:
+        watch.cancel()
+
+
+@pytest.mark.asyncio
+async def test_silent_connection_still_closes_if_timeout_disabled_before_fire():
+    """Disabling the idle timeout while a connection is silent must not orphan its armed timer."""
+    limit = [0.06]
+    transport = _Transport()
+    watch = IdleWatch(transport, lambda: limit[0], lambda: "peer", lambda: False)
+    try:
+        watch.touch()
+        await asyncio.sleep(0.02)
+        # Disable before the already-armed timer fires, with no new bytes arriving.
+        limit[0] = 0.0
+        await asyncio.sleep(0.08)
+        assert transport.closed
+        # Restoring a positive limit later must not leave an unmonitored connection behind.
+        limit[0] = 0.06
+        assert watch._handle is None
+    finally:
+        watch.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("http_impl", ["h11", "httptools"])
+async def test_uvicorn_closes_silent_partial_request_even_if_timeout_disabled_before_fire(
+    monkeypatch, http_impl
+):
+    """Real h11/httptools connections with partial headers close when their armed timer fires."""
+    import uvicorn
+
+    limit = [0.15]
+    monkeypatch.setattr("serving.servers.idle_connection.idle_timeout_seconds", lambda: limit[0])
+    install_idle_connection_timeout()
+
+    async def app(scope, receive, send):
+        await asyncio.Event().wait()
+
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=0,
+        http=http_impl,
+        lifespan="off",
+        log_level="error",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    try:
+        for _ in range(50):
+            if server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert server.started
+        port = server.servers[0].sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n")
+        await writer.drain()
+
+        # Flip timeout to 0 before the armed 0.15s timer expires; connection stays silent.
+        await asyncio.sleep(0.04)
+        limit[0] = 0.0
+
+        # Original armed timer must still close the silent connection instead of orphaning it.
+        data = await asyncio.wait_for(reader.read(64), 1.5)
+        assert data == b""
+        limit[0] = 0.15
+        writer.close()
+    finally:
+        await _stop_server(server, task)

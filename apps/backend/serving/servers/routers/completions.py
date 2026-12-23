@@ -96,7 +96,13 @@ from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
 from serving.storage.bounded_log import served_chat_body
 from serving.storage.utils import json_safe
-from serving.stream import StreamChunk, StreamQueue, format_sse_frame, pump_stream
+from serving.stream import (
+    ReusableTimeout,
+    StreamChunk,
+    StreamQueue,
+    format_sse_frame,
+    pump_stream,
+)
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
 from serving.utils.errors import format_exception_for_db, summarize_validation_error
@@ -285,17 +291,20 @@ async def _streaming_response_with_keepalive(
     # ``pump_stream``).
     chunk_queue = StreamQueue()
     reader_task = asyncio.create_task(pump_stream(stream_chunks, chunk_queue, end=None))
+    keepalive_timer = ReusableTimeout()
     try:
         while True:
-            try:
-                chunk = await asyncio.wait_for(
-                    chunk_queue.get(), timeout=_FORCE_STREAMING_KEEPALIVE_S
-                )
-            except TimeoutError:
-                yield b" "
-                yielded_any = True
-                last_client_byte = time.monotonic()
-                continue
+            if not chunk_queue.empty():
+                chunk = chunk_queue.get_nowait()
+            else:
+                try:
+                    with keepalive_timer.arm(_FORCE_STREAMING_KEEPALIVE_S):
+                        chunk = await chunk_queue.get()
+                except TimeoutError:
+                    yield b" "
+                    yielded_any = True
+                    last_client_byte = time.monotonic()
+                    continue
 
             if chunk is None:
                 break
@@ -340,7 +349,7 @@ async def _streaming_response_with_keepalive(
                 raise HTTPException(status_code=status_code, detail=detail)
 
             # Inner traffic (buffered content chunks, SSE keepalive comments)
-            # re-arms the wait_for timer above without sending the client a
+            # advances the keepalive timer above without sending the client a
             # single byte -- the JSON body is only emitted at the end. Track
             # the last client-visible byte ourselves and emit a keepalive
             # whenever the client has been idle a full interval, or proxies
@@ -380,6 +389,7 @@ async def _streaming_response_with_keepalive(
             if isinstance(logprobs, dict) and isinstance(logprobs.get("content"), list):
                 logprob_tokens.extend(logprobs["content"])
     finally:
+        keepalive_timer.close()
         reader_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await reader_task
