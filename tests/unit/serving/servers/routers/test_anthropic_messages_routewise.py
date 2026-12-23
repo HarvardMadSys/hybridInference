@@ -1089,3 +1089,85 @@ async def test_routed_dispatcher_reports_a_stop_sequence_hit(stream: bool) -> No
         out = await dispatcher.messages(body, request_id="r1")
 
     assert (out["stop_reason"], out["stop_sequence"]) == ("stop_sequence", "END")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("other_route", "sent"),
+    [
+        pytest.param({"reasoning_efforts": ["high", "max"]}, "high", id="declares-high"),
+        # Its adapter would answer 400 to a request that runs without a level.
+        pytest.param({"reasoning_effort_map": {"low": "low"}}, None, id="map-without-high"),
+        pytest.param({"reasoning_efforts": ["low"]}, None, id="lacks-high"),
+        pytest.param({"reasoning_efforts": None}, None, id="declares-nothing"),
+    ],
+)
+async def test_messages_routewise_lowers_xhigh_only_where_every_route_takes_high(
+    monkeypatch, stream: bool, other_route: dict[str, Any], sent: str | None
+) -> None:
+    """RouteWise may pick either route, so ``xhigh`` becomes ``high`` only if both deliver it."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    first, _ = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:first",
+        pin="first-sub",
+        prompt_price="10.0",
+        completion_price="20.0",
+        served_subprovider="First",
+        upstream_cost=0.0019,
+        reply_text="from-first",
+    )
+    other, _ = _make_or_adapter(
+        endpoint_id=f"{MODEL}:openrouter:other",
+        pin="other-sub",
+        prompt_price="0.5",
+        completion_price="1.0",
+        served_subprovider="Other",
+        upstream_cost=0.000081,
+        reply_text="from-other",
+    )
+    first.config.reasoning_efforts = ["low", "high", "max"]
+    for adapter in (first, other):
+        adapter.config.supported_params.append("reasoning_effort")
+    for field, value in other_route.items():
+        setattr(other.config, field, value)
+    table = FixedRouter()
+    table.register_route(MODEL, [(first, 1.0), (other, 1.0)])
+    registry = ModelRouterRegistry(
+        {MODEL: {"router": "routewise", "router_params": {"budget_alpha": 0.0}}},
+        shared_fixed_router=table,
+    )
+    dispatched: list[dict[str, Any]] = []
+    prepare = anthropic_messages._RoutedMessagesDispatcher._prepare_openai_call
+
+    def capture(self, body, **kwargs):
+        messages, params = prepare(self, body, **kwargs)
+        dispatched.append(params)
+        return messages, params
+
+    monkeypatch.setattr(
+        anthropic_messages._RoutedMessagesDispatcher, "_prepare_openai_call", capture
+    )
+    app, comp_logger, _tracker = _build_messages_app(
+        table=table, registry=registry, log_store=AsyncMock(), op_store=AsyncMock()
+    )
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/v1/messages",
+                json={
+                    "model": MODEL,
+                    "max_tokens": 64,
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "output_config": {"effort": "xhigh"},
+                },
+            )
+    finally:
+        await comp_logger.stop()
+
+    assert resp.status_code == 200, resp.text
+    assert "from-other" in resp.text
+    [params] = dispatched
+    assert params.get("reasoning_effort") == sent
