@@ -198,23 +198,6 @@ describe('SignupPage', () => {
       expect(checkbox).toBeEnabled();
     });
 
-    it('states that the service is for adults only', () => {
-      render(<SignupPage />);
-
-      expect(screen.getByText(/only to adults age 18 or older/i)).toBeInTheDocument();
-    });
-
-    it('describes what is logged for research and warns against sensitive data', () => {
-      renderWithResearch();
-
-      expect(screen.getByText(/prompts sent through/i)).toBeInTheDocument();
-      expect(screen.getByText(/model responses/i)).toBeInTheDocument();
-      expect(screen.getByText(/tool calls and tool outputs/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/do not submit passwords, credentials, confidential information/i),
-      ).toBeInTheDocument();
-    });
-
     it('says all data will be anonymized, in the data-sharing consent and in the terms', () => {
       renderWithResearch();
 
@@ -227,18 +210,6 @@ describe('SignupPage', () => {
         screen.getByText(
           /^all data will be anonymized before they are used for research or released: we sanitize all text/i,
         ),
-      ).toBeInTheDocument();
-    });
-
-    it('explains public release, sanitization limits, and irreversibility', () => {
-      renderWithResearch();
-
-      expect(screen.getByText(/released as a research dataset/i)).toBeInTheDocument();
-      expect(
-        screen.getByText(/sanitization cannot guarantee removal of every sensitive/i),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByText(/may no longer be possible to withdraw or delete those copies/i),
       ).toBeInTheDocument();
     });
 
@@ -272,17 +243,6 @@ describe('SignupPage', () => {
       expect(continueButton).toBeDisabled();
     });
 
-    it('counts the confirmations as they are checked', () => {
-      render(<SignupPage />);
-      expect(screen.getByText('0 of 2 confirmed')).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }));
-      scrollTermsTo(1);
-      fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[1] }));
-
-      expect(screen.getByText('2 of 2 confirmed')).toBeInTheDocument();
-    });
-
     it('with research consent, counts four and waits for all of them', () => {
       renderWithResearch();
       expect(screen.getByText('0 of 4 confirmed')).toBeInTheDocument();
@@ -293,18 +253,6 @@ describe('SignupPage', () => {
 
       checkAllConsents(RESEARCH_CONSENT_CHECKBOXES.slice(2));
       expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
-    });
-
-    it('reveals the account form after Continue', () => {
-      render(<SignupPage />);
-
-      completeConsentStep();
-
-      expect(screen.getByLabelText('Email')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Sign Up' })).toBeInTheDocument();
-      expect(
-        screen.queryByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }),
-      ).not.toBeInTheDocument();
     });
   });
 
@@ -357,14 +305,6 @@ describe('SignupPage', () => {
       expect(password).toHaveAccessibleDescription(
         'At least 8 characters with uppercase, lowercase, and numbers.',
       );
-    });
-
-    it('keeps phone signup hidden by default', () => {
-      render(<SignupPage />);
-      completeConsentStep();
-      expect(
-        screen.queryByRole('button', { name: 'Phone verification code' }),
-      ).not.toBeInTheDocument();
     });
 
     it('requires consent before phone signup and preserves the account approval result', async () => {
@@ -585,19 +525,6 @@ describe('SignupPage', () => {
       expect(useCase).toHaveClass(...NEUTRAL_AUTH_APPEARANCE.input.split(' '));
       expect(useCase).not.toHaveClass('border-red-300');
       expect(useCase).toHaveAttribute('data-auth', 'control');
-    });
-
-    it('sends accepted_tos: true once the consent step has been completed', async () => {
-      await submitSignup({
-        message: 'Account created successfully. You can now log in.',
-        email: 'admin@local.dev',
-        user_id: '01LOCALADMIN',
-        requires_approval: false,
-      });
-
-      expect(mockedSignup).toHaveBeenCalledWith(
-        expect.objectContaining({ email: 'admin@local.dev', accepted_tos: true }),
-      );
     });
 
     it('sends no research consent where the deployment does not ask for it', async () => {

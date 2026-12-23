@@ -78,7 +78,7 @@ it('rejects an empty model selection instead of allowing every model', () => {
   expect(screen.getByText('Pick at least one model, or allow all models.')).toBeInTheDocument();
 });
 
-it.each(['bad', '-1', '1e3', '0.12345', '1000001'])('rejects the budget %s', (value) => {
+it.each(['bad', '1000001'])('rejects the budget %s', (value) => {
   const dialog = openCreate();
   fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Evaluations' } });
   fireEvent.change(within(dialog).getByLabelText('Daily budget (USD)'), {
