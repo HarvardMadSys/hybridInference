@@ -1017,8 +1017,8 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "idna", specifier = ">=3.7" },
     { name = "jsonschema", specifier = ">=4.18" },
-    { name = "llm-nimbus", extras = ["client"], url = "https://github.com/HarvardMadSys/Nimbus/archive/cebf228f20ae34cbf5fd39d3aefc3e0bcbf3703a075a8d21b0574bb49811bc78.tar.gz" },
-    { name = "llm-nimbus", extras = ["manager"], marker = "extra == 'nimbus-manager'", url = "https://github.com/HarvardMadSys/Nimbus/archive/cebf228f20ae34cbf5fd39d3aefc3e0bcbf3703a075a8d21b0574bb49811bc78.tar.gz" },
+    { name = "llm-nimbus", extras = ["client"], specifier = ">=0.4.0,<0.5" },
+    { name = "llm-nimbus", extras = ["manager"], marker = "extra == 'nimbus-manager'", specifier = ">=0.4.0,<0.5" },
     { name = "llm-routewise", specifier = ">=0.2.0" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },
     { name = "maxminddb", specifier = ">=3.1.1" },
@@ -1200,8 +1200,10 @@ wheels = [
 [[package]]
 name = "llm-nimbus"
 version = "0.4.0"
-source = { url = "https://github.com/HarvardMadSys/Nimbus/archive/cebf228f20ae34cbf5fd39d3aefc3e0bcbf3703a075a8d21b0574bb49811bc78.tar.gz" }
-sdist = { url = "https://github.com/HarvardMadSys/Nimbus/archive/cebf228f20ae34cbf5fd39d3aefc3e0bcbf3703a075a8d21b0574bb49811bc78.tar.gz", hash = "sha256:84f2fbda862d964767f37d13228a78c6547e03048a0628ee00885818cc021a8b" }
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/06/7f118ea5e42c6b46220764b09c4968be8cfe8f72ba364abdd778f1a58fee/llm_nimbus-0.4.0-py3-none-any.whl", hash = "sha256:dd4f5aa2b9e2acc775859308439fb4708da01254647cce2e4c675ccff26867b4", size = 154468, upload-time = "2026-12-23T04:55:22.112Z" },
+]
 
 [package.optional-dependencies]
 client = [
@@ -1224,30 +1226,6 @@ manager = [
     { name = "uvicorn" },
     { name = "yarl" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", marker = "extra == 'client'", specifier = ">=3.10" },
-    { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115" },
-    { name = "h11", marker = "extra == 'server'", specifier = ">=0.16" },
-    { name = "httpx", marker = "extra == 'server'", specifier = ">=0.27" },
-    { name = "jinja2", marker = "extra == 'server'", specifier = ">=3.1" },
-    { name = "llm-nimbus", extras = ["client", "server"], marker = "extra == 'manager'" },
-    { name = "msgspec", marker = "extra == 'client'", specifier = ">=0.18" },
-    { name = "msgspec", marker = "extra == 'server'", specifier = ">=0.18" },
-    { name = "msgspec", marker = "extra == 'sglang'", specifier = ">=0.18" },
-    { name = "numpy", marker = "extra == 'calibrate'", specifier = ">=1.26" },
-    { name = "numpy", marker = "extra == 'server'", specifier = ">=1.26" },
-    { name = "numpy", marker = "extra == 'sglang'", specifier = ">=1.26" },
-    { name = "orjson", marker = "extra == 'calibrate'", specifier = ">=3.10" },
-    { name = "orjson", marker = "extra == 'server'", specifier = ">=3.10" },
-    { name = "pyzmq", marker = "extra == 'server'", specifier = ">=26" },
-    { name = "pyzmq", marker = "extra == 'sglang'", specifier = ">=26" },
-    { name = "transformers", marker = "extra == 'server'", specifier = ">=4.45" },
-    { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
-    { name = "yarl", marker = "extra == 'client'", specifier = ">=1.9" },
-]
-provides-extras = ["client", "manager", "sglang", "calibrate", "server"]
 
 [[package]]
 name = "llm-routewise"
