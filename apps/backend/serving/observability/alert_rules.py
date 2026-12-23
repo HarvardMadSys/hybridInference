@@ -1823,6 +1823,10 @@ class UserCostOverrunJob:
         return held
 
 
+#: How many past hours the hourly-spend job keeps while the database cannot be read.
+_SPEND_HOURS_KEPT = 24
+
+
 class ProviderHourlySpendJob:
     """Periodic job 9: per-provider hourly spend over budget."""
 
@@ -1831,36 +1835,40 @@ class ProviderHourlySpendJob:
     def __init__(self, cfg: ProviderHourlySpend, log_store: Any) -> None:
         self._cfg = cfg
         self._log_store = log_store
-        #: The hour the last run checked, and the providers already over budget in it.
-        self._hour: dt.datetime | None = None
-        self._over: set[str] = set()
+        #: The hours still to judge, oldest first, each with the providers already
+        #: reported in it: the current one, and past ones whose last check failed.
+        self._pending: dict[dt.datetime, set[str]] = {}
 
     async def run(self) -> None:
         """Query per-provider hourly spend and emit alerts when budgets are exceeded."""
         if not self._cfg.enabled or self._log_store is None:
             return
         hour = dt.datetime.now(dt.UTC).replace(minute=0, second=0, microsecond=0)
-        last, over = self._hour, self._over
-        if last is not None and last != hour:
-            # The last run saw that hour unfinished: what was spent after it
-            # is judged now, or never. Providers it reported are not repeated.
-            await self._check(last, skip=over)
-            self._over = set()
-        self._hour = hour
+        # The last run saw a past hour unfinished: what was spent after it is
+        # judged once more, and the hour kept until a query for it succeeds.
+        # Providers it reported are not repeated.
+        for past in [pending for pending in self._pending if pending != hour]:
+            if await self._check(past, skip=self._pending[past]):
+                del self._pending[past]
+        # Of a long outage the last day is enough, and bounds the queries.
+        for past in list(self._pending)[:-_SPEND_HOURS_KEPT]:
+            del self._pending[past]
+        self._pending.setdefault(hour, set())
         await self._check(hour)
 
-    async def _check(self, hour: dt.datetime, skip: Collection[str] = ()) -> None:
+    async def _check(self, hour: dt.datetime, skip: Collection[str] = ()) -> bool:
+        """Report the providers over budget in *hour*; False when it could not be read."""
         hour_iso = hour.isoformat()
         try:
             spends = await self._log_store.query_provider_hourly_spend(hour_iso)
         except Exception:
             log.exception("provider_hourly_spend query failed")
-            return
+            return False
         for provider, spend in spends.items():
             budget = self._cfg.budgets.get(provider)
             if budget is None or spend < budget or provider in skip:
                 continue
-            self._over.add(provider)
+            self._pending[hour].add(provider)
             # As with the daily cost job: the key embeds the hour, so the stale
             # sweep is the only thing that can ever close this incident and the
             # tracker has to know about it.
@@ -1878,6 +1886,7 @@ class ProviderHourlySpendJob:
                 cooldown_sec=self._cfg.cooldown_sec,
                 stale_after=self._cfg.check_interval_sec * _STALE_WINDOW_FACTOR,
             )
+        return True
 
 
 class AlertEngine:
