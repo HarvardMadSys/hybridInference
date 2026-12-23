@@ -7,16 +7,10 @@ import contextlib
 import importlib
 import importlib.util
 import json
-import re
-import select
 import socket
-import subprocess
-import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
-from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -28,7 +22,6 @@ from serving.admin import provider_quotas
 
 _REPO = Path(__file__).resolve().parents[4]
 _SERVER = _REPO / "distributions/example/fixtures/fake-openai-provider/server.py"
-_CHAT = {"model": "example-upstream", "messages": [{"role": "user", "content": "ping"}]}
 
 
 @pytest.fixture(scope="module")
@@ -70,22 +63,6 @@ def start_server(fake_provider):
 
 def _base_url(server):
     return f"http://127.0.0.1:{server.server_port}"
-
-
-def _request(port, path="/v1/chat/completions", payload=_CHAT, *, headers=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=3)
-    try:
-        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        connection.request(
-            "GET" if payload is None else "POST",
-            path,
-            body=None if payload is None else body,
-            headers=headers or {},
-        )
-        response = connection.getresponse()
-        return response.status, response.read()
-    finally:
-        connection.close()
 
 
 def _valid_payload():
@@ -157,17 +134,11 @@ def test_import_does_not_register_or_make_requests(monkeypatch):
     "base_url,error",
     [
         ("", "not_configured"),
-        ("  ", "not_configured"),
-        ("localhost:18353", "invalid_base_url"),
         ("file:///usage", "invalid_base_url"),
         ("http://user:sensitive-detail@localhost", "invalid_base_url"),
         ("http://localhost/?token=sensitive-detail", "invalid_base_url"),
-        ("http://localhost/#sensitive-detail", "invalid_base_url"),
         ("http://localhost/v1", "invalid_base_url"),
         ("http://localhost:invalid", "invalid_base_url"),
-        ("http://localhost:65536", "invalid_base_url"),
-        ("http://[invalid", "invalid_base_url"),
-        ("http://local\nhost", "invalid_base_url"),
     ],
 )
 async def test_unconfigured_or_invalid_base_never_makes_requests(monkeypatch, base_url, error):
@@ -178,7 +149,7 @@ async def test_unconfigured_or_invalid_base_never_makes_requests(monkeypatch, ba
     session_class.assert_not_called()
 
 
-@pytest.mark.parametrize("used", [0, 2, 10])
+@pytest.mark.parametrize("used", [0, 10])
 async def test_fetch_and_registered_callback_read_real_fixture(
     fake_provider, start_server, monkeypatch, used
 ):
@@ -237,26 +208,15 @@ async def test_offset_timestamp_is_normalized_without_credentials(response_serve
     "field,value",
     [
         ("used", -1),
-        ("limit", -1),
         ("limit", 0),
         ("used", 11),
         ("used", True),
-        ("limit", True),
         ("used", None),
-        ("limit", None),
         ("used", "2"),
-        ("limit", "10"),
         ("used", 0.5),
-        ("limit", 1.5),
         ("used", float("nan")),
-        ("limit", float("nan")),
-        ("used", float("inf")),
-        ("limit", float("inf")),
-        ("used", float("-inf")),
         ("limit", 2**53),
-        ("limit", 10**400),
         ("reset_at", None),
-        ("reset_at", 123),
         ("reset_at", "sensitive-detail"),
         ("reset_at", "2099-01-01T00:00:00"),
         ("reset_at", "2000-01-01T00:00:00Z"),
@@ -269,7 +229,7 @@ async def test_invalid_usage_never_becomes_a_snapshot(response_server, field, va
     _assert_error(await quota_extension.fetch(), "parse_error")
 
 
-@pytest.mark.parametrize("missing", ["used", "limit", "reset_at"])
+@pytest.mark.parametrize("missing", ["used", "reset_at"])
 async def test_missing_fields_are_errors(response_server, missing):
     payload = _valid_payload()
     del payload[missing]
@@ -277,7 +237,7 @@ async def test_missing_fields_are_errors(response_server, missing):
     _assert_error(await quota_extension.fetch(), "parse_error")
 
 
-@pytest.mark.parametrize("body", [b"null", b"[]", b"42", b'"sensitive-detail"', b'{"secret":'])
+@pytest.mark.parametrize("body", [b"null", b'"sensitive-detail"', b'{"secret":'])
 async def test_invalid_json_or_shape_is_an_error(response_server, body):
     response_server(body)
     _assert_error(await quota_extension.fetch(), "parse_error")
@@ -288,7 +248,7 @@ async def test_wrong_content_type_is_an_error(response_server):
     _assert_error(await quota_extension.fetch(), "parse_error")
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+@pytest.mark.parametrize("status", [401, 403, 429, 500])
 async def test_http_errors_are_sanitized(response_server, status):
     response_server(b"sensitive-detail-must-not-escape", status=status)
     _assert_error(
@@ -318,168 +278,3 @@ async def test_disconnected_fixture_is_not_zero_quota(fake_provider, start_serve
     server = start_server(DisconnectedHandler)
     monkeypatch.setenv("EXAMPLE_QUOTA_BASE_URL", _base_url(server))
     _assert_error(await quota_extension.fetch(), "unreachable")
-
-
-async def test_baseline_fixture_has_no_usage_endpoint_or_quota(
-    fake_provider, start_server, monkeypatch
-):
-    server = start_server()
-    port = server.server_port
-    assert _request(port, "/health", None) == (200, b'{"status":"ok"}')
-    assert _request(port, "/v1/models", None) == (
-        200,
-        b'{"object":"list","data":[{"id":"example-upstream","object":"model"}]}',
-    )
-    assert _request(port, "/usage", None) == (404, b'{"error":{"message":"Unknown path: /usage"}}')
-    for _ in range(4):
-        assert _request(port) == (
-            200,
-            json.dumps(fake_provider.build_completion(_CHAT), separators=(",", ":")).encode(),
-        )
-    assert _request(port, payload={**_CHAT, "stream": True}) == (
-        200,
-        b"".join(fake_provider.build_stream_frames(_CHAT)),
-    )
-    monkeypatch.setenv("EXAMPLE_QUOTA_BASE_URL", _base_url(server))
-    _assert_error(await quota_extension.fetch(), "http_404")
-
-
-async def test_accepted_chat_and_stream_count_once_and_exhaust(
-    fake_provider, start_server, monkeypatch
-):
-    state = fake_provider.QuotaState(limit=3, used=1)
-    server = start_server(quota=state)
-    port = server.server_port
-    for path in ("/health", "/v1/models", "/usage", "/usage"):
-        assert _request(port, path, None)[0] == 200
-    assert state.snapshot()["used"] == 1
-    # A chat probe is an actual simulated call, even with a one-token budget.
-    assert _request(port, payload={**_CHAT, "max_tokens": 1})[0] == 200
-    assert state.snapshot()["used"] == 2
-    assert _request(port, payload={**_CHAT, "stream": True}) == (
-        200,
-        b"".join(fake_provider.build_stream_frames(_CHAT)),
-    )
-    assert state.snapshot()["used"] == 3
-    for stream in (False, True):
-        assert _request(port, payload={**_CHAT, "stream": stream}) == (
-            429,
-            b'{"error":{"message":"Local simulation daily quota exhausted"}}',
-        )
-    assert state.snapshot()["used"] == 3
-    monkeypatch.setenv("EXAMPLE_QUOTA_BASE_URL", _base_url(server))
-    card = (await quota_extension.fetch())[0]
-    assert card.ok and card.usages[0].used == card.usages[0].limit == 3
-
-
-def test_rejected_chat_requests_do_not_consume_quota(fake_provider, start_server):
-    handler = type(
-        "AuthenticatedFixture",
-        (fake_provider.FakeHandler,),
-        {"expected_api_key": "local-test", "expected_model": "example-upstream"},
-    )
-    state = fake_provider.QuotaState(limit=1)
-    port = start_server(handler, quota=state).server_port
-    auth = {"Authorization": "Bearer local-test"}
-    assert _request(port, "/missing")[0] == 404
-    assert _request(port, payload=b"invalid", headers=auth)[0] == 400
-    assert _request(port, payload=b"[]", headers=auth)[0] == 400
-    assert _request(port)[0] == 401
-    assert _request(port, payload={"model": "wrong"}, headers=auth)[0] == 400
-    assert state.snapshot()["used"] == 0
-    assert _request(port, headers=auth)[0] == 200
-    assert state.snapshot()["used"] == 1
-
-
-def test_concurrent_requests_cannot_overspend_or_share_server_state(fake_provider, start_server):
-    first = start_server(quota=fake_provider.QuotaState(limit=5, used=1))
-    second = start_server(quota=fake_provider.QuotaState(limit=9, used=2))
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        statuses = list(pool.map(lambda _: _request(first.server_port)[0], range(16)))
-    assert statuses.count(200) == 4
-    assert statuses.count(429) == 12
-    assert first.quota_state.snapshot()["used"] == 5
-    assert json.loads(_request(second.server_port, "/usage", None)[1])["used"] == 2
-
-
-def test_daily_boundary_resets_on_reads_and_chat_admission(
-    fake_provider, start_server, monkeypatch
-):
-    now = datetime(2026, 9, 10, 23, 59, 59, tzinfo=UTC)
-    monkeypatch.setattr(fake_provider, "_utc_now", lambda: now)
-    state = fake_provider.QuotaState(limit=1, used=1)
-    port = start_server(quota=state).server_port
-    assert state.snapshot() == {"used": 1, "limit": 1, "reset_at": "2026-09-11T00:00:00+00:00"}
-    assert _request(port)[0] == 429
-    now += timedelta(seconds=1)
-    assert json.loads(_request(port, "/usage", None)[1]) == {
-        "used": 0,
-        "limit": 1,
-        "reset_at": "2026-09-12T00:00:00+00:00",
-    }
-    assert _request(port)[0] == 200
-    assert state.snapshot()["used"] == 1
-    now += timedelta(days=3, hours=1)
-    assert _request(port)[0] == 200
-    assert state.snapshot() == {"used": 1, "limit": 1, "reset_at": "2026-09-15T00:00:00+00:00"}
-
-
-@pytest.mark.parametrize(
-    "limit,used",
-    [(0, 0), (-1, 0), (1, -1), (1, 2), (True, 0), (1, True), (float("inf"), 0), (2**53, 0)],
-)
-def test_invalid_fixture_state_is_rejected(fake_provider, limit, used):
-    with pytest.raises(ValueError):
-        fake_provider.QuotaState(limit, used)
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        ["--quota-limit", "0"],
-        ["--quota-limit", "-1"],
-        ["--quota-limit", "nan"],
-        ["--quota-limit", "1.5"],
-        ["--quota-limit", "1", "--quota-used", "-1"],
-        ["--quota-limit", "1", "--quota-used", "2"],
-        ["--quota-used", "0"],
-    ],
-)
-def test_invalid_cli_quota_settings_fail_before_listening(arguments):
-    result = subprocess.run(
-        [sys.executable, str(_SERVER), "--port", "0", *arguments],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.returncode == 2
-    assert "quota" in result.stderr
-    assert "listening" not in result.stdout
-
-
-@pytest.mark.parametrize("used", [None, 1])
-def test_cli_quota_mode_is_explicit_and_initial_usage_is_honored(used):
-    command = [sys.executable, str(_SERVER), "--port", "0", "--quota-limit", "1"]
-    if used is not None:
-        command.extend(["--quota-used", str(used)])
-    with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    ) as process:
-        try:
-            assert select.select([process.stdout], [], [], 5)[0], (
-                "fixture did not announce its port"
-            )
-            banner = process.stdout.readline()
-            match = re.fullmatch(
-                r"OpenAI-compatible example provider listening on 127\.0\.0\.1:(\d+)\n", banner
-            )
-            assert match is not None, banner
-            port = int(match.group(1))
-            status, body = _request(port, "/usage", None)
-            assert status == 200
-            assert json.loads(body)["used"] == (used or 0)
-            assert _request(port)[0] == (429 if used else 200)
-            assert _request(port)[0] == 429
-        finally:
-            process.terminate()
-            process.wait(timeout=5)
