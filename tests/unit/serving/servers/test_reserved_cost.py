@@ -371,8 +371,9 @@ def test_the_messages_translation_forwards_max_tokens_alone():
 
 def test_every_batch_target_is_an_api_the_estimate_knows():
     """A batch item is estimated as the API its target names (``BatchScheduler._estimated_cost``)."""
-    targets = {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES}
+    from serving.batch.targets import TARGET_URLS
 
-    # Text completions are online only, so the estimate knows one API more.
-    assert targets <= set(OUTPUT_LIMIT_FIELDS)
-    assert set(OUTPUT_LIMIT_FIELDS) - targets == {"completions"}
+    assert set(TARGET_URLS.values()) == set(OUTPUT_LIMIT_FIELDS)
+    assert {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES} < set(
+        TARGET_URLS.values()
+    )

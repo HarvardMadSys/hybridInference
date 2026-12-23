@@ -12,8 +12,8 @@ shadow costs them only the work of handling it in the same process
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
 `/completion`, `/v1/responses` and `/v1/messages`, and of chat and Responses
-batch items. `/v1/completions` is not shadowed: its prompt reaches the engine
-untemplated, which no chat shadow reproduces. The
+batch items. Neither `/v1/completions` nor its batch items are shadowed: their
+prompt reaches the engine untemplated, which no chat shadow reproduces. The
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 explains why, and what may follow.
 ```

@@ -110,7 +110,8 @@ print(response.choices[0].text)
   completion, so `n` and `best_of` must be 1; send one request per prompt.
 - `top_k`, `min_p` and `logprob_token_ids` work where the model's listing
   includes them, as on chat.
-- Batches do not accept `/v1/completions` yet.
+- Batches accept `/v1/completions` too, with the same body; see
+  [Text completions in a batch](batches.md#text-completions-in-a-batch).
 
 ## Stream the answer
 

@@ -320,6 +320,8 @@ async def test_a_batch_item_is_copied_around_its_execution():
 async def test_only_chat_and_responses_items_naming_a_model_are_copied():
     runner = _Runner()
     assert await _item(runner, target="embeddings") is None
+    # A text completion is sent untemplated, which no chat shadow reproduces.
+    assert await _item(runner, target="completions") is None
     assert await _item(runner, body={"messages": []}) is None
     assert runner.captures == []
     assert runner.ended == []

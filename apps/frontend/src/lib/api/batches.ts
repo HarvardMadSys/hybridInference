@@ -26,7 +26,7 @@ export type BatchCategory = 'processing' | 'completed' | 'issues' | 'cancelled';
 export const BATCH_CATEGORIES: BatchCategory[] = ['processing', 'completed', 'issues', 'cancelled'];
 
 /** What a batch runs: the endpoint each of its requests targets. */
-export type BatchTarget = 'chat' | 'embeddings' | 'messages' | 'responses';
+export type BatchTarget = 'chat' | 'completions' | 'embeddings' | 'messages' | 'responses';
 
 /** How a batch's requests arrived: directly in the create call, or as a JSONL file. */
 export type BatchInput = 'inline' | 'file';

@@ -61,6 +61,20 @@ msgid "A chat completion request"
 msgstr "一个 Chat Completions 请求"
 
 #: ../user/batches.md
+msgid "Text completions"
+msgstr "文本补全"
+
+#: ../user/batches.md
+msgid "`/v1/completions`"
+msgstr ""
+
+#: ../user/batches.md
+msgid ""
+"A text completion request, for models on self-hosted engines (see [Text "
+"completions in a batch](#text-completions-in-a-batch))"
+msgstr "一个文本补全请求，适用于部署在自托管引擎上的模型（参见[批次中的文本补全](#text-completions-in-a-batch)）"
+
+#: ../user/batches.md
 msgid "Embeddings"
 msgstr "Embeddings"
 
@@ -144,14 +158,15 @@ msgstr "一个输出文件和一个错误文件，从 `/v1/files` 下载"
 #: ../user/batches.md:21
 msgid ""
 "Both produce the same batch object. The shapes follow OpenAI's Batch API,"
-" so the OpenAI SDKs work with the file flow for the chat, embeddings and "
-"Responses targets: set the base URL to `https://your-gateway.example/v1` "
-"and pass your API key ([Calling the API](api.md)). Call the rest over "
-"HTTP. Anthropic's Message Batches API isn't served; see [Moving from "
-"Message Batches](#moving-from-message-batches)."
+" so the OpenAI SDKs work with the file flow for the chat, text "
+"completions, embeddings and Responses targets: set the base URL to `https"
+"://your-gateway.example/v1` and pass your API key ([Calling the "
+"API](api.md)). Call the rest over HTTP. Anthropic's Message Batches API "
+"isn't served; see [Moving from Message Batches](#moving-from-message-"
+"batches)."
 msgstr ""
 "两种方式得到的批次对象相同。数据格式遵循 OpenAI 的 Batch API，因此 OpenAI SDK 可以通过文件方式使用 "
-"Chat、Embeddings 和 Responses 目标：把 base URL 设为 `https://your-"
+"Chat、文本补全、Embeddings 和 Responses 目标：把 base URL 设为 `https://your-"
 "gateway.example/v1`，并传入你的 API 密钥（[调用 API](api.md)）。其余操作请通过 HTTP 调用。网关不提供 "
 "Anthropic 的 Message Batches API；参见[从 Message Batches 迁移](#moving-from-"
 "message-batches)。"
@@ -1073,6 +1088,42 @@ msgstr ""
 " `previous_response_id`、`conversation`、`background` 和 "
 "`stream`。托管工具、文件输入以及网关会丢弃的任何字段都会被拒绝。`metadata` 与 `/v1/responses` 相同：最多 16"
 " 对字符串，键最长 64 个字符，值最长 512 个字符。"
+
+#: ../user/batches.md:410
+msgid "Text completions in a batch"
+msgstr "批次中的文本补全"
+
+#: ../user/batches.md:412
+msgid ""
+"A `/v1/completions` batch holds the same requests as [Complete raw "
+"text](api.md#complete-raw-text), inline or from a file:"
+msgstr "`/v1/completions` 批次以内联或文件方式提交，其中的请求与[补全原始文本](api.md#complete-raw-text)相同："
+
+#: ../user/batches.md:414
+msgid ""
+"Only models with a self-hosted engine (vLLM or SGLang) that batch work "
+"may use accept them. A request for any other model rejects the whole "
+"batch, like any invalid request; send it in a chat completions batch "
+"instead."
+msgstr "只有部署在批量任务可以使用的自托管引擎（vLLM 或 SGLang）上的模型才接受这类请求。请求其他模型时，和任何无效请求一样，整个批次都会被拒绝；请改用 Chat Completions 批次发送。"
+
+#: ../user/batches.md:415
+msgid ""
+"Each request holds one prompt, a string or one list of token ids, and "
+"returns one completion: `n` and `best_of` must be 1, and `stream` must "
+"not be `true`."
+msgstr "每个请求只包含一个提示词（一个字符串或一个 token id 列表），只返回一个补全：`n` 和 `best_of` 必须为 1，`stream` 不能为 `true`。"
+
+#: ../user/batches.md:416
+msgid "`max_tokens` defaults to 16, as on OpenAI, so set it for longer answers."
+msgstr "`max_tokens` 默认为 16，与 OpenAI 相同；需要更长的回答时请设置它。"
+
+#: ../user/batches.md:418
+msgid ""
+"Each result's `response.body` is a `text_completion` object: the answer "
+"is in `choices[0].text`, with `logprobs` in the completions shape if you "
+"asked for them."
+msgstr "每条结果的 `response.body` 是一个 `text_completion` 对象：回答在 `choices[0].text` 中；如果请求了 `logprobs`，它们采用补全格式。"
 
 #: ../user/batches.md:409
 msgid "Submitting safely twice"

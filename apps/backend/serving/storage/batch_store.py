@@ -15,8 +15,8 @@ items from here, so whatever coordinates the processes lives in SQL:
 - **Kinds and phases.** A batch has an ``api_surface`` -- how its requests
   arrived: ``openai_inline`` (a ``requests`` array) or ``openai_file`` (an
   uploaded JSONL file); ``anthropic`` only on batches the retired Message
-  Batches API stored -- a ``target`` (``chat``, ``embeddings``, ``messages``,
-  ``responses``) and a ``schema_version``. A worker only touches
+  Batches API stored -- a ``target`` (``chat``, ``completions``,
+  ``embeddings``, ``messages``, ``responses``) and a ``schema_version``. A worker only touches
   the kinds it knows (:data:`SUPPORTED_JOB_KINDS`): the claim, the list of
   models with work and the sweep all share one predicate
   (``_CLAIMABLE_JOB``), so a batch a newer worker created is never run, settled
@@ -229,6 +229,9 @@ SURFACE_ANTHROPIC = "anthropic"
 _KEY_SHARING_SURFACES = (SURFACE_OPENAI_INLINE, SURFACE_OPENAI_FILE)
 
 TARGET_CHAT = "chat"
+#: OpenAI's text completions (``/v1/completions``): the prompt goes to the
+#: engine untemplated (``serving.protocols.text_completions``).
+TARGET_COMPLETIONS = "completions"
 TARGET_EMBEDDINGS = "embeddings"
 TARGET_MESSAGES = "messages"
 
@@ -249,16 +252,19 @@ SCHEMA_VERSION = 2
 
 #: The (surface, target) pairs this worker can run, at :data:`SCHEMA_VERSION`
 #: or below. Claims, the list of models with work and every sweep step are
-#: restricted to them. Messages through ``/v1/batches`` (inline or from a file)
-#: are pairs a worker of an earlier version does not list, so during a rolling
-#: upgrade only this version runs, validates, seals or expires them.
+#: restricted to them. Messages and text completions through ``/v1/batches``
+#: (inline or from a file) are pairs a worker of an earlier version does not
+#: list, so during a rolling upgrade only this version runs, validates, seals or
+#: expires them.
 SUPPORTED_JOB_KINDS: frozenset[tuple[str, str]] = frozenset(
     {
         (SURFACE_OPENAI_INLINE, TARGET_CHAT),
+        (SURFACE_OPENAI_INLINE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_INLINE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_INLINE, TARGET_RESPONSES),
         (SURFACE_OPENAI_INLINE, TARGET_MESSAGES),
         (SURFACE_OPENAI_FILE, TARGET_CHAT),
+        (SURFACE_OPENAI_FILE, TARGET_COMPLETIONS),
         (SURFACE_OPENAI_FILE, TARGET_EMBEDDINGS),
         (SURFACE_OPENAI_FILE, TARGET_RESPONSES),
         (SURFACE_OPENAI_FILE, TARGET_MESSAGES),
@@ -599,7 +605,8 @@ _FAILED_ITEM_COPY_COLUMNS = (
 # items, and none at a room of 0: the claimant's own count of the user's
 # running cap. Anyone else may get up to the claim's limit ($2). Items the
 # claimant names as its own running ones ($5) are never candidates, even with
-# their lease run out. Read without locks; the claim re-checks.
+# their lease run out. Batches of the targets the claimant leaves out ($6) are
+# skipped. Read without locks; the claim re-checks.
 _CLAIM_CANDIDATES_SQL = f"""
     WITH rooms AS (
         SELECT t.user_id, t.room FROM unnest($3::text[], $4::int[]) AS t(user_id, room)
@@ -613,6 +620,7 @@ _CLAIM_CANDIDATES_SQL = f"""
         WHERE {_claimable_job_sql("j")}
           AND j.model_ids ? $1
           AND COALESCE(r.room, $2) > 0
+          AND j.target <> ALL($6::text[])
     ),
     candidates AS (
         SELECT jobs.user_id, jobs.user_seq, jobs.user_room, jobs.id AS batch_id, i.id,
@@ -1111,7 +1119,8 @@ class BatchStore:
                 stays null and the batch never expires).
             api_surface: ``openai_inline`` or ``openai_file`` (``anthropic`` only
                 for a batch stored the way the retired Message Batches API stored them).
-            target: ``chat``, ``embeddings``, ``messages`` or ``responses``.
+            target: ``chat``, ``completions``, ``embeddings``, ``messages`` or
+                ``responses``.
             protocol_profile: The protocol version the batch was created under
                 (the ``anthropic-version`` of a Messages batch).
             phase: ``runnable``, or ``validating`` for a file batch whose items
@@ -2371,6 +2380,7 @@ class BatchStore:
         lease_seconds: int,
         user_rooms: dict[str, int] | None = None,
         exclude_ids: list[int] | None = None,
+        exclude_targets: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Claim up to *limit* items of one model for *worker_id*.
 
@@ -2387,6 +2397,9 @@ class BatchStore:
         ``exclude_ids`` are items the claimant is running itself: never claimed,
         not even once their lease has run out, so a worker whose heartbeat
         lapsed never starts a second run of an item it is still running.
+
+        ``exclude_targets`` are targets whose batches give nothing: those the
+        claimant could only hand back, their routes paused.
 
         A claimed item becomes ``running`` under a lease of *lease_seconds*,
         with its attempt counted and an attempt record opened; an item taken
@@ -2427,6 +2440,7 @@ class BatchStore:
                 list(rooms),
                 [max(0, int(value)) for value in rooms.values()],
                 [int(item_id) for item_id in exclude_ids or ()],
+                list(exclude_targets or ()),
             )
             if not candidates:
                 return []

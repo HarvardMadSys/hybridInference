@@ -9,6 +9,7 @@ batch at submission, and a queued item fails with the same reason.
 
 from __future__ import annotations
 
+import json
 import types
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -28,6 +29,7 @@ from serving.config.batch_routes import (
     batch_route_available,
     batch_route_refusal,
 )
+from serving.protocols.text_completions import TEXT_COMPLETION_PARAM
 from serving.servers.deps import AppServices
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.utils import context as req_ctx
@@ -518,3 +520,131 @@ async def test_a_batch_for_a_paused_model_is_accepted_at_submission():
     router.batch_route_resolver = _lab_resolver(on=False, choices={(MODEL, LAB_ID): False})
     _model, problem = await targets.check_item("chat", _BODIES["chat"], _admission(router))
     assert problem is not None and problem.code == BATCH_ROUTE_UNAVAILABLE
+
+
+# -- text completions (/v1/completions): only the routes that serve one count -----------
+
+
+class _TextRoute(_Route):
+    """An engine route: it serves a text completion as well as chat."""
+
+    serves_text_completions = True
+
+    async def chat_completion(self, messages: list[dict[str, Any]], **params: Any) -> dict:
+        self.calls += 1
+        self.text = params.get(TEXT_COMPLETION_PARAM)
+        return self.format_response(content=self.config.name, model=MODEL)
+
+
+def _text_local() -> _TextRoute:
+    return _TextRoute("local", "http://host.docker.internal:8010", endpoint_id=LOCAL_ID)
+
+
+def _text_lab() -> _TextRoute:
+    route = _TextRoute("lab", "https://lab.example.test/v1", endpoint_id=LAB_ID)
+    route.config.route_metadata = {"lab_machine": "lab-a"}
+    return route
+
+
+_TEXT_BODY = {"model": MODEL, "prompt": "Once upon", "max_tokens": 8}
+
+
+async def _dispatch_text(app: FastAPI, services: AppServices):
+    return await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_OWNER,
+        body=_TEXT_BODY,
+        batch_id="b",
+        target="completions",
+        item_id=1,
+        attempt=1,
+    )
+
+
+async def test_a_text_completion_item_runs_on_a_batch_route_that_serves_one():
+    local, cloud = _text_local(), _cloud()
+    app, services = _services(_router((local, 1.0), (cloud, 1.0)))
+
+    result = await _dispatch_text(app, services)
+
+    assert result.error is None, result
+    assert (local.calls, cloud.calls) == (1, 0)
+    assert local.text.prompt == "Once upon"
+    body = json.loads(result.response.text)
+    assert body["object"] == "text_completion"
+    assert body["choices"][0]["text"] == "local"
+
+
+async def test_a_text_completion_item_with_no_route_that_serves_one_fails_for_good():
+    local = _local()
+    app, services = _services(_router((local, 1.0)))
+
+    result = await _dispatch_text(app, services)
+
+    assert local.calls == 0
+    assert result.status_code == 400
+    assert result.retryable is False
+    assert "does not support /v1/completions" in result.error["message"]
+
+
+async def test_a_text_completion_waits_for_its_switched_off_lab_route_beside_a_chat_only_one():
+    """The chat-only route batch work may use does not make a text completion fail for good."""
+    from serving.config.batch_routes import (
+        BATCH_ROUTE_PAUSED,
+        batch_route_available,
+        batch_route_paused,
+    )
+
+    local, lab = _local(), _text_lab()
+    app, services = _services(_router((local, 1.0), (lab, 1.0), resolver=_lab_resolver(on=False)))
+
+    # Chat runs on the local route; a text completion has only the lab route.
+    assert batch_route_available(services, MODEL) is True
+    assert batch_route_paused(services, MODEL) is False
+    assert batch_route_available(services, MODEL, text=True) is False
+    assert batch_route_paused(services, MODEL, text=True) is True
+
+    result = await _dispatch_text(app, services)
+
+    assert (local.calls, lab.calls) == (0, 0)
+    assert result.paused is True
+    assert result.retryable is True
+    assert result.error["code"] == BATCH_ROUTE_PAUSED
+
+
+async def test_a_text_completion_batch_needs_a_route_that_serves_one_at_submission():
+    accepted = _router((_text_local(), 1.0), (_cloud(), 1.0))
+    model, problem = await targets.check_item("completions", _TEXT_BODY, _admission(accepted))
+    assert (model, problem) == (MODEL, None)
+
+    # A switched-off lab route that serves one is waited for, as for chat.
+    paused = _router((_local(), 1.0), (_text_lab(), 1.0), resolver=_lab_resolver(on=False))
+    model, problem = await targets.check_item("completions", _TEXT_BODY, _admission(paused))
+    assert (model, problem) == (MODEL, None)
+
+    chat_only = _router((_local(), 1.0))
+    _model, problem = await targets.check_item("completions", _TEXT_BODY, _admission(chat_only))
+    assert problem is not None and problem.code == BATCH_ROUTE_UNAVAILABLE
+    assert "does not support /v1/completions" in problem.message
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"n": 2}, "n and best_of must be 1"),
+        ({"stream": True}, "stream must not be true in a batch"),
+        ({"prompt": ["one", "two"]}, "one prompt per request"),
+        ({"logprobs": True}, "logprobs"),
+        ({"logprob_token_ids": [3]}, "does not support logprob_token_ids"),
+    ],
+    ids=["n", "stream", "two-prompts", "bool-logprobs", "undeclared-ids"],
+)
+async def test_a_text_completion_the_route_would_refuse_refuses_the_batch(change, message):
+    router = _router((_text_local(), 1.0))
+
+    _model, problem = await targets.check_item(
+        "completions", {**_TEXT_BODY, **change}, _admission(router)
+    )
+
+    assert problem is not None and message in problem.message
