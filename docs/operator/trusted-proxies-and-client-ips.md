@@ -31,9 +31,9 @@ page. Every launch configuration in this repository
 passes `--no-proxy-headers`, and a test enforces it. Pass it under your own
 process manager too; leaving out `--proxy-headers` isn't enough. As a result
 `peer_ip` is always the real TCP peer and `request.url.scheme` is `http` behind
-a TLS-terminating proxy, so set `BASE_URL` (**General** tab of
-**Admin → Settings**) to get the right scheme in signup and password-reset
-links.
+a TLS-terminating proxy. Set `BASE_URL` and `FRONTEND_URL` (**General** tab of
+**Admin → Settings**) to the public `https` addresses: links in emails start
+with `FRONTEND_URL`.
 
 ## Behind the console
 

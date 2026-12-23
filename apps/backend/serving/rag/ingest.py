@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from itertools import zip_longest
 from pathlib import Path
 
@@ -283,21 +284,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    settings = RagSettings(
+    settings = replace(
+        defaults,
         corpus_dir=args.corpus,
         index_path=args.out,
         embedder_mode=args.embedder,
         embed_model=args.embed_model,
-        chat_model=defaults.chat_model,
-        top_k=defaults.top_k,
-        chunk_max_chars=defaults.chunk_max_chars,
-        chunk_overlap_chars=defaults.chunk_overlap_chars,
-        max_tokens=defaults.max_tokens,
-        temperature=defaults.temperature,
-        api_base_url=defaults.api_base_url,
-        api_key=defaults.api_key,
-        gateway_base_url=defaults.gateway_base_url,
-        gateway_api_key=defaults.gateway_api_key,
     )
 
     if args.check:

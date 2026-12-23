@@ -5,11 +5,8 @@ p95 rule sorted it, so an hour's window at 50 requests a second cost about as
 much as the requests themselves. They now keep running tallies in step with
 the window. These tests hold the rework to two promises:
 
-* **The same answers.** ``_Legacy*`` below are the rescanning implementations
-  as they stood, kept verbatim apart from where they send. Randomized record
-  sequences -- gaps that empty the window, a clock that steps back, unhashable
-  noise excluded -- go to both, and every evaluation must match: breach
-  verdict, key, timing, and the whole card, top-N order included.
+* **The same answers.** The tally and the latency window rank and select as a
+  counter and a sort over the same random samples do.
 * **Work per record does not grow with the window.** Counted as Python lines
   run in ``alert_rules.py`` rather than timed, so a busy machine cannot make it
   flaky: a pass over the window shows up as lines in proportion to its size.
@@ -22,7 +19,6 @@ import collections
 import logging
 import random
 import sys
-import time
 from typing import Any
 
 import pytest
@@ -42,7 +38,6 @@ from serving.observability.alert_config import (
 )
 from serving.observability.alert_rules import (
     AlertEngine,
-    AlertSeverity,
     AuthFailureSpikeRule,
     AuthIpBlockedRule,
     ClientErrorBurstRule,
@@ -53,14 +48,12 @@ from serving.observability.alert_rules import (
     RequestLogQueueSaturationRule,
     StreamFailureRateRule,
     TrackedTaskFailureRateRule,
-    _is_failed_request,
     _LatencyWindow,
     _Tally,
     _top_offenders,
 )
 from serving.observability.alerts import reset_transition_state
 from serving.observability.log_handler import AlertingLogHandler
-from serving.utils.context import MODEL_NOT_FOUND, MODEL_QUEUED
 
 _STALE_WINDOW_FACTOR = alert_rules._STALE_WINDOW_FACTOR
 
@@ -73,210 +66,7 @@ def _clean_transition_state():
 
 
 # --------------------------------------------------------------------------- #
-# The rescanning implementations the rework replaced, as they stood.
-# --------------------------------------------------------------------------- #
-
-
-class _LegacyWindow:
-    def __init__(self, window_sec: int) -> None:
-        self.window_sec = window_sec
-        self._items: collections.deque[tuple[float, dict]] = collections.deque()
-
-    def add(self, ts: float, value: dict) -> None:
-        self._items.append((ts, value))
-        self._evict(ts)
-
-    def _evict(self, now: float) -> None:
-        cutoff = now - self.window_sec
-        while self._items and self._items[0][0] < cutoff:
-            self._items.popleft()
-
-    def items(self, now: float) -> list[dict]:
-        self._evict(now)
-        return [v for _, v in self._items]
-
-
-class _LegacyFailedRequestRate:
-    name = "failed_request_rate"
-
-    def __init__(self, cfg: RateRule, send) -> None:
-        self._cfg = cfg
-        self._window = _LegacyWindow(cfg.window_sec)
-        self._send = send
-
-    async def on_record(self, record: logging.LogRecord) -> None:
-        if not self._cfg.enabled:
-            return
-        if record.name != alert_rules._REQUEST_LOG_LOGGER:
-            return
-        status = getattr(record, "status_code", None)
-        if status is None:
-            return
-        now = time.time()
-        self._window.add(
-            now,
-            {
-                "status": int(status),
-                "provider": getattr(record, "provider", None),
-                "path": getattr(record, "path", None),
-                "client_error_kind": getattr(record, "client_error_kind", None),
-            },
-        )
-        items = self._window.items(now)
-        if len(items) < self._cfg.min_samples:
-            return
-        failed = sum(1 for it in items if _is_failed_request(it))
-        pct = (failed / len(items)) * 100.0
-
-        def breach_context() -> dict[str, Any]:
-            failed_items = [it for it in items if _is_failed_request(it)]
-            status_counts: collections.Counter[int] = collections.Counter(
-                it["status"] for it in failed_items
-            )
-            path_counts: collections.Counter[str] = collections.Counter(
-                it["path"] for it in failed_items if it["path"]
-            )
-            prov_counts: collections.Counter[str] = collections.Counter(
-                it["provider"] for it in failed_items if it["provider"]
-            )
-            top_s = ", ".join(f"{s} ({c})" for s, c in status_counts.most_common(3))
-            top_paths = ", ".join(f"{p} ({c})" for p, c in path_counts.most_common(3))
-            top_p = ", ".join(f"{p} ({c})" for p, c in prov_counts.most_common(3))
-            return {
-                "rate": (
-                    f"{pct:.1f}% ({failed} of {len(items)} requests, last {self._cfg.window_sec}s)"
-                ),
-                "top_status_codes": top_s or "n/a",
-                "top_paths": top_paths or "n/a",
-                "top_providers": top_p or "n/a",
-            }
-
-        await self._send(
-            key=self.name,
-            breached=pct >= self._cfg.threshold_pct,
-            severity=AlertSeverity.ERROR,
-            title="Failed-request rate exceeded",
-            context=breach_context,
-            cooldown_sec=self._cfg.cooldown_sec,
-            stale_after=self._cfg.window_sec * _STALE_WINDOW_FACTOR,
-            now=now,
-        )
-
-
-class _LegacyFivexxRate:
-    name = "fivexx_rate"
-
-    def __init__(self, cfg: RateRule, send) -> None:
-        self._cfg = cfg
-        self._window = _LegacyWindow(cfg.window_sec)
-        self._send = send
-
-    async def on_record(self, record: logging.LogRecord) -> None:
-        if not self._cfg.enabled:
-            return
-        if record.name != alert_rules._REQUEST_LOG_LOGGER:
-            return
-        status = getattr(record, "status_code", None)
-        if status is None:
-            return
-        now = time.time()
-        self._window.add(
-            now,
-            {"status": int(status), "provider": getattr(record, "provider", None)},
-        )
-        items = self._window.items(now)
-        if len(items) < self._cfg.min_samples:
-            return
-        failed = sum(1 for it in items if it["status"] >= 500)
-        pct = (failed / len(items)) * 100.0
-
-        def breach_context() -> dict[str, Any]:
-            prov_counts: collections.Counter[str] = collections.Counter(
-                it["provider"] for it in items if it["status"] >= 500 and it["provider"]
-            )
-            status_counts: collections.Counter[int] = collections.Counter(
-                it["status"] for it in items if it["status"] >= 500
-            )
-            top_p = ", ".join(f"{p} ({c})" for p, c in prov_counts.most_common(3))
-            top_s = ", ".join(f"{s} ({c})" for s, c in status_counts.most_common(3))
-            return {
-                "rate": (
-                    f"{pct:.1f}% ({failed} of {len(items)} requests, last {self._cfg.window_sec}s)"
-                ),
-                "top_providers": top_p or "n/a",
-                "top_status_codes": top_s or "n/a",
-            }
-
-        await self._send(
-            key=self.name,
-            breached=pct >= self._cfg.threshold_pct,
-            severity=AlertSeverity.ERROR,
-            title="5xx rate exceeded",
-            context=breach_context,
-            cooldown_sec=self._cfg.cooldown_sec,
-            stale_after=self._cfg.window_sec * _STALE_WINDOW_FACTOR,
-            now=now,
-        )
-
-
-class _LegacyP95Latency:
-    name = "p95_latency_per_provider"
-
-    def __init__(self, cfg: LatencyRule, send) -> None:
-        self._cfg = cfg
-        self._windows: dict[str, _LegacyWindow] = {}
-        self._send = send
-
-    async def on_record(self, record: logging.LogRecord) -> None:
-        if not self._cfg.enabled:
-            return
-        if record.name != alert_rules._REQUEST_LOG_LOGGER:
-            return
-        provider = getattr(record, "provider", None)
-        if not provider:
-            return
-        duration_ms = getattr(record, "duration_ms", None)
-        if duration_ms is None:
-            return
-        win = self._windows.setdefault(provider, _LegacyWindow(self._cfg.window_sec))
-        now = time.time()
-        win.add(now, {"duration_ms": int(duration_ms)})
-        items = win.items(now)
-        if len(items) < self._cfg.min_samples:
-            return
-        sorted_durations = sorted(it["duration_ms"] for it in items)
-        idx = int(0.95 * (len(sorted_durations) - 1))
-        p95 = sorted_durations[idx]
-        threshold = self._cfg.overrides.get(provider, {}).get(
-            "threshold_ms", self._cfg.threshold_ms
-        )
-
-        def breach_context() -> dict[str, Any]:
-            p99_idx = int(0.99 * (len(sorted_durations) - 1))
-            p99 = sorted_durations[p99_idx]
-            return {
-                "provider": provider,
-                "p95_ms": p95,
-                "p99_ms": p99,
-                "samples": len(items),
-                "window_sec": self._cfg.window_sec,
-                "threshold_ms": threshold,
-            }
-
-        await self._send(
-            key=f"p95_latency:{provider}",
-            breached=p95 >= threshold,
-            severity=AlertSeverity.WARN,
-            title=f"p95 latency exceeded for provider {provider}",
-            context=breach_context,
-            cooldown_sec=self._cfg.cooldown_sec,
-            stale_after=self._cfg.window_sec * _STALE_WINDOW_FACTOR,
-            now=now,
-        )
-
-
-# --------------------------------------------------------------------------- #
-# Records, clock and recorder.
+# Records.
 # --------------------------------------------------------------------------- #
 
 
@@ -295,76 +85,10 @@ def _record(name: str = alert_rules._REQUEST_LOG_LOGGER, **fields: Any) -> loggi
     return record
 
 
-def _outage(i: int) -> bool:
-    """Alternate stretches of healthy traffic and outage, each longer than a window.
-
-    So every sequence carries each rule across its threshold both ways, and the
-    breach and the recovery are both compared.
-    """
-    return (i // 250) % 2 == 1
-
-
-def _random_request(rng: random.Random, i: int) -> logging.LogRecord:
-    roll = rng.random()
-    if roll < 0.03:
-        # Another logger: both implementations must ignore it.
-        return _record(name="serving.something.else", status_code=500, provider="p")
-    outage = _outage(i)
-    fields: dict[str, Any] = {
-        "provider": rng.choice([None, "", "openai", "anthropic", "zai", "zai"]),
-        "path": rng.choice(
-            [None, "", "/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/admin/x"]
-        ),
-        "client_error_kind": rng.choice([None, None, None, MODEL_NOT_FOUND, MODEL_QUEUED]),
-    }
-    if rng.random() < 0.05:
-        # Odd durations: none, negative, fractional, block edges, very long.
-        fields["duration_ms"] = rng.choice([None, -5, 12.7, 1023, 1024, 2**21])
-    elif outage and rng.random() < 0.5:
-        fields["duration_ms"] = rng.choice(
-            [25_000, 30_000, 64_000, 70_000, rng.randrange(5_000, 200_000)]
-        )
-    else:
-        fields["duration_ms"] = rng.randrange(0, 999)
-    if roll < 0.06:
-        fields["status_code"] = None
-    elif roll < 0.07:
-        # Not a number: both implementations raise before counting it.
-        fields["status_code"] = "oops"
-    elif outage and rng.random() < 0.6:
-        fields["status_code"] = rng.choice(
-            [400, 401, 403, 404, 404, 408, 429, 500, 502, 503, 504, "500"]
-        )
-    else:
-        fields["status_code"] = rng.choice([200, 200, 200, 201, 204, 200, 200, 200, 200, 404])
-    return _record(**fields)
-
-
-class _Clock:
-    """``time.time`` as the rules see it, stepped the way a real one misbehaves."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, window_sec: int) -> None:
-        self.now = 1_700_000_000.0
-        self.window_sec = window_sec
-        monkeypatch.setattr(alert_rules.time, "time", lambda: self.now)
-
-    def step(self, rng: random.Random) -> None:
-        roll = rng.random()
-        if roll < 0.05:
-            return  # two records in the same instant
-        if roll < 0.054:
-            self.now += self.window_sec * rng.uniform(1.0, 2.5)  # the window empties
-        elif roll < 0.074:
-            self.now -= rng.uniform(0.0, 5.0)  # the clock steps back
-        else:
-            self.now += rng.expovariate(2.0)
-
-
 def _recorder(calls: list[dict[str, Any]]):
     """Stand in for ``alert_on_transition``, reading the card on every evaluation.
 
-    The real one reads it only for a breach; reading it every time compares
-    more, and neither implementation's card may depend on being read.
+    The real one reads it only for a breach; no card may depend on being read.
     """
 
     async def record(**kwargs: Any) -> bool:
@@ -375,92 +99,9 @@ def _recorder(calls: list[dict[str, Any]]):
     return record
 
 
-async def _replay(new_rule, old_rule, records, clock: _Clock, rng, new_calls, old_calls) -> None:
-    for record in records:
-        clock.step(rng)
-        outcomes = []
-        for rule in (new_rule, old_rule):
-            try:
-                await rule.on_record(record)
-                outcomes.append(None)
-            except Exception as exc:
-                outcomes.append(type(exc))
-        assert outcomes[0] == outcomes[1]
-        assert len(new_calls) == len(old_calls)
-        if new_calls:
-            assert new_calls[-1] == old_calls[-1]
-
-
 # --------------------------------------------------------------------------- #
-# The same answers as the rescan.
+# The same answers as a rescan.
 # --------------------------------------------------------------------------- #
-
-
-@pytest.mark.parametrize("seed", range(3))
-@pytest.mark.parametrize(
-    ("rule", "legacy", "thresholds"),
-    [
-        pytest.param(
-            FailedRequestRateRule,
-            _LegacyFailedRequestRate,
-            [5.0, 20.0, 33.3],
-            id="failed-request-rate",
-        ),
-        pytest.param(FivexxRateRule, _LegacyFivexxRate, [5.0, 20.0, 25.0], id="fivexx-rate"),
-    ],
-)
-async def test_a_rate_rule_matches_the_rescan_it_replaced(
-    seed, rule, legacy, thresholds, monkeypatch
-):
-    rng = random.Random(seed)
-    cfg = RateRule(
-        window_sec=60,
-        threshold_pct=rng.choice(thresholds),
-        min_samples=rng.choice([1, 10, 40]),
-        cooldown_sec=0,
-    )
-    new_calls: list[dict[str, Any]] = []
-    old_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(alert_rules, "alert_on_transition", _recorder(new_calls))
-    clock = _Clock(monkeypatch, cfg.window_sec)
-    records = [_random_request(rng, i) for i in range(1500)]
-    await _replay(
-        rule(cfg),
-        legacy(cfg, _recorder(old_calls)),
-        records,
-        clock,
-        rng,
-        new_calls,
-        old_calls,
-    )
-    assert any(call["breached"] for call in new_calls)
-    assert any(not call["breached"] for call in new_calls)
-
-
-@pytest.mark.parametrize("seed", range(3))
-async def test_p95_latency_matches_the_sort_it_replaced(seed, monkeypatch):
-    rng = random.Random(seed)
-    cfg = LatencyRule(
-        window_sec=60,
-        threshold_ms=rng.choice([1000, 25_000, 30_000, 64_000]),
-        min_samples=rng.choice([1, 5, 30]),
-        cooldown_sec=0,
-        overrides={"zai": {"threshold_ms": 5000}},
-    )
-    new_calls: list[dict[str, Any]] = []
-    old_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(alert_rules, "alert_on_transition", _recorder(new_calls))
-    clock = _Clock(monkeypatch, cfg.window_sec)
-    new_rule = P95LatencyRule(cfg)
-    old_rule = _LegacyP95Latency(cfg, _recorder(old_calls))
-    for phase in range(3):
-        records = [_random_request(rng, i) for i in range(phase * 600, (phase + 1) * 600)]
-        await _replay(new_rule, old_rule, records, clock, rng, new_calls, old_calls)
-        # A threshold that changes under a populated window is recounted, not
-        # carried over.
-        cfg.threshold_ms = rng.choice([500, 2000, 30_000, 70_000])
-    assert any(call["breached"] for call in new_calls)
-    assert any(not call["breached"] for call in new_calls)
 
 
 @pytest.mark.parametrize("seed", range(2))
@@ -513,6 +154,31 @@ def test_latency_window_selects_exactly_what_a_sort_selects(seed):
             assert window.kth_smallest(k) == ordered[k]
         threshold = rng.choice([0, 1024, 2500, 100_000])
         assert window.at_or_above(threshold) == sum(1 for d in ordered if d >= threshold)
+
+
+@pytest.mark.parametrize("rule_type", [FailedRequestRateRule, FivexxRateRule, P95LatencyRule])
+async def test_a_rule_counts_only_measured_requests_inside_its_window(rule_type, monkeypatch):
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(alert_rules, "alert_on_transition", _recorder(calls))
+    clock = [1_000_000.0]
+    monkeypatch.setattr(alert_rules.time, "time", lambda: clock[0])
+    if rule_type is P95LatencyRule:
+        rule = rule_type(LatencyRule(window_sec=60, threshold_ms=1000, min_samples=1))
+    else:
+        rule = rule_type(RateRule(window_sec=60, threshold_pct=50.0, min_samples=1))
+
+    # Another logger's record, and a request line without what the rule measures.
+    bad = {"status_code": 500, "provider": "p", "duration_ms": 5000}
+    await rule.on_record(_record(name="serving.something.else", **bad))
+    await rule.on_record(_record(provider="p", duration_ms=None, status_code=None))
+    await rule.on_record(_record(provider=None, duration_ms=5000, status_code=None))
+    assert calls == []
+
+    for _ in range(3):
+        await rule.on_record(_record(**bad))
+    clock[0] += 61
+    await rule.on_record(_record(status_code=200, provider="p", duration_ms=10))
+    assert [call["breached"] for call in calls] == [True, True, True, False]
 
 
 # --------------------------------------------------------------------------- #

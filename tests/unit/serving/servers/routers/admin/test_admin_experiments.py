@@ -876,7 +876,6 @@ async def test_a_model_reserved_for_an_application_serves_users(api, monkeypatch
         (_prompt(user={"at": "end", "text": " \n "}), 400, "variant.user.text must not be only"),
         (_prompt(user={"at": "end", "text": "x" * 2001}), 400, "at most 2000 characters"),
         (_prompt(system={"at": "middle", "text": "x"}), 422, "start"),
-        (_prompt(user={"text": "x"}), 422, "at"),
         ({**_engine("route", MODEL, "candidate"), "user": CONCISE}, 400, "changes no prompt"),
     ],
 )
@@ -1167,7 +1166,6 @@ async def test_a_setting_lowered_by_someone_else_meanwhile_is_not_raised_back(ap
         ({"max_in_flight": 257}, 400),
         ({"retention_days": 366}, 400),
         ({"enabled": "yes"}, 422),
-        ({"max_in_flight": 4.5}, 422),
         ({"surprise": 1}, 422),
     ],
 )

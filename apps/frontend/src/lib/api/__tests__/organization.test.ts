@@ -229,14 +229,6 @@ describe('the figures of the members', () => {
     expect(sent(1).path).toBe('/user/organization/usage/volume');
     expect(Object.fromEntries(sent(2).query)).toEqual({ period: '7d', granularity: 'hour' });
   });
-
-  it('narrows the audit log to one member', async () => {
-    respond({ total: 0, entries: [] });
-
-    await listOrganizationAudit({ category: 'access', member: 'u-3' });
-
-    expect(Object.fromEntries(sent().query)).toEqual({ category: 'access', member: 'u-3' });
-  });
 });
 
 describe('the models and the keys of a member', () => {

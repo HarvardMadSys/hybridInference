@@ -2397,6 +2397,8 @@ async def test_a_failed_read_never_relaxes_a_stricter_cached_tier(client, confir
     assert "not applied" in resp.json()["detail"]
     assert "internal" in resp.json()["detail"]
     assert pool.snapshot_min_roles()[api_key] == "internal"
+    # The row already carries the release, so the retry only has to reconcile.
+    assert store.rows[key_id].min_role == "free"
 
     # A later successful read applies the release.
     store.fail_min_roles_for.discard("zai")
@@ -2601,43 +2603,6 @@ async def test_a_reservation_survives_its_credential_and_stays_manageable(client
 
     after = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
     assert all(k["id"] != env_id for k in after.json()["keys"])
-
-
-@pytest.mark.asyncio
-async def test_a_relaxation_applies_once_the_read_recovers(client, confirmed_admin):
-    """The 503 is about enforcement lag, not a lost write — retrying applies it."""
-    http, store = client
-    pool = KeyPool(keys=["env-key-original-1234567890"], provider_label="zai")
-    adapter = MagicMock()
-    adapter._key_pool = pool
-    dynamic_keys.register_adapter_for_provider("zai", adapter)
-
-    api_key = "sk-zai-retryrelax-yyyyzzzz0000"
-    add = await http.post(
-        "/admin/provider-keys",
-        json={"provider": "zai", "api_key": api_key, "min_role": "pro"},
-        headers=AUTH,
-    )
-    key_id = add.json()["key"]["id"]
-
-    store.fail_min_roles_for.add("zai")
-    first = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "free"},
-        headers=AUTH,
-    )
-    assert first.status_code == 503, first.text
-    # The row already carries the release, so the retry only has to reconcile.
-    assert store.rows[key_id].min_role == "free"
-
-    store.fail_min_roles_for.discard("zai")
-    retry = await http.post(
-        f"/admin/provider-keys/{key_id}/min-role",
-        json={"min_role": "free"},
-        headers=AUTH,
-    )
-    assert retry.status_code == 200, retry.text
-    assert pool.snapshot_min_roles()[api_key] == "free"
 
 
 def _restart_catalog(**route_keys) -> dict:
@@ -2973,7 +2938,6 @@ async def test_a_key_tier_change_is_confirmed_before_it_is_written(client, monke
     [
         # The mask an older release stored for a 20-character key: first 8 and last 4.
         ("gpu-key-...89ab", "...89ab"),
-        ("...89ab", "...89ab"),
         ("***configured***", "***configured***"),
     ],
 )

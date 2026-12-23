@@ -25,8 +25,12 @@ from serving.config.batch_routes import BatchRouteResolver
 from serving.config.disabled_providers import DisabledProviderResolver
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.routing_runtime import (
+    provider_specs as runtime_provider_specs,
+    snapshot as runtime_snapshot,
+)
 from serving.servers.deps import AppServices
-from serving.servers.routers.admin import provider_definitions, provider_routes
+from serving.servers.routers.admin import provider_routes
 from serving.servers.routewise_compat import EnvelopeNotCalibratedError
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
@@ -66,10 +70,10 @@ def _stub_steps(monkeypatch, reconcile):
     providers = AsyncMock()
     monkeypatch.setattr(dynamic_keys, "reconcile_db_keys", keys)
     monkeypatch.setattr(provider_registry, "apply_provider_definitions_at_boot", providers)
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {})
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(provider_routes, "reconcile_model_from_store", reconcile)
     monkeypatch.setattr(
-        provider_routes, "read_stored_model_routes", AsyncMock(return_value={"one": "rows"})
+        runtime_snapshot, "read_stored_model_routes", AsyncMock(return_value={"one": "rows"})
     )
     return keys, providers
 
@@ -93,6 +97,8 @@ async def test_refresh_only_reconciles_changed_models_and_retries_failure(monkey
         pool,
         applied={"one": 1, "two": 1},
         version=revisions.SourceVersion("same", 1),
+        reconcile_model=reconcile,
+        reload_resolvers=AsyncMock(),
     )
     mark = dynamic_keys.keyless_registration_mark()
     await sync.refresh()
@@ -133,9 +139,15 @@ async def test_credentials_judge_only_keyless_routes_registered_before_the_snaps
         model_router_transition_locks={},
     )
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
-    keys, _providers = _stub_steps(monkeypatch, AsyncMock())
+    reconcile = AsyncMock()
+    keys, _providers = _stub_steps(monkeypatch, reconcile)
     sync = RoutingSynchronizer(
-        services, pool, applied={"one": 1}, version=revisions.SourceVersion("same", 1)
+        services,
+        pool,
+        applied={"one": 1},
+        version=revisions.SourceVersion("same", 1),
+        reconcile_model=reconcile,
+        reload_resolvers=AsyncMock(),
     )
     before = dynamic_keys.keyless_registration_mark()
 
@@ -163,6 +175,8 @@ async def test_new_epoch_reconciles_equal_counters_and_models_removed_by_restore
         SimpleNamespace(acquire=lambda: Context(conn)),
         applied={"one": 1},
         version=revisions.SourceVersion("original", 1),
+        reconcile_model=reconcile,
+        reload_resolvers=AsyncMock(),
     )
     await sync.refresh()
     assert sync.state == "applied" and sync.version.epoch == "restored"
@@ -177,6 +191,28 @@ async def test_missing_source_version_is_not_acknowledged(monkeypatch):
     sync = RoutingSynchronizer(SimpleNamespace(), SimpleNamespace(acquire=lambda: Context(conn)))
     assert not await sync.refresh(model_id="one")
     assert sync.state == "failed" and sync.version is None
+
+
+async def test_unconfigured_reconciler_fails_explicitly_without_delaying_revocation(monkeypatch):
+    conn = _snapshot_connection({"one": 2})
+    pool = SimpleNamespace(acquire=lambda: Context(conn))
+    services = SimpleNamespace(
+        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        model_router_transition_locks={},
+    )
+    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
+    keys, _providers = _stub_steps(monkeypatch, AsyncMock())
+    sync = RoutingSynchronizer(
+        services,
+        pool,
+        applied={"one": 1},
+        version=revisions.SourceVersion("same", 1),
+    )
+    assert not await sync.refresh(model_id="one")
+    assert sync.state == "failed"
+    assert sync.failed == {"one"}
+    # Model reconciler absence must never delay or skip credential revocation.
+    keys.assert_awaited_once()
 
 
 # --- A backend process against the routing tables -------------------------------------
@@ -367,7 +403,7 @@ async def world(monkeypatch):
     dynamic_keys.reset()
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", lambda: {})
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", lambda: {})
     monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
     db = Database()
     router = FixedRouter()
@@ -403,11 +439,11 @@ async def world(monkeypatch):
 async def _restore(world) -> None:
     """Restore the stored state as bootstrap does."""
     services, store = world.services, world.services.operational_store
-    specs = provider_definitions._configured_provider_specs()
+    specs = runtime_provider_specs.configured_provider_specs()
     await provider_registry.apply_provider_definitions_at_boot(
         store,
-        reserved_providers=provider_definitions._config_managed_provider_names(specs),
-        config_label_providers=provider_definitions.config_route_provider_labels(specs),
+        reserved_providers=runtime_provider_specs.config_managed_provider_names(specs),
+        config_label_providers=runtime_provider_specs.config_route_provider_labels(specs),
     )
     await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
     await provider_routes.apply_persisted_provider_route_candidates(services, store)
@@ -417,10 +453,18 @@ async def _restore(world) -> None:
         await managed.start()
 
 
+def _reconcile_via_provider_routes(services, op_store, model_id, stored):
+    return provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+
+
 async def _boot(world) -> RoutingSynchronizer:
     """Restore the stored state as bootstrap does, then start the synchronizer."""
     await _restore(world)
-    sync = RoutingSynchronizer(world.services, Pool(world.db))
+    sync = RoutingSynchronizer(
+        world.services,
+        Pool(world.db),
+        reconcile_model=_reconcile_via_provider_routes,
+    )
     await sync.start()
     await sync.stop()
     return sync
@@ -565,7 +609,11 @@ async def test_routes_pinning_a_disabled_key_are_restored_without_serving_it(wor
     assert _urls(world, "cfg-model") == ["http://127.0.0.1:7002/v1"]
     assert _keys(_adapters(world, "rt-model")[1]) == []
     assert _keys(_adapters(world, "cfg-model")[0]) == []
-    sync = RoutingSynchronizer(world.services, Pool(db))
+    sync = RoutingSynchronizer(
+        world.services,
+        Pool(db),
+        reconcile_model=_reconcile_via_provider_routes,
+    )
     await sync.refresh()
     assert sync.state == "applied"
     assert _keys(_adapters(world, "rt-model")[1]) == []
@@ -883,7 +931,7 @@ GPU_BOX = "gpu-box"
 
 # The model catalog's providers as bootstrap and the refresh read them; the
 # world fixture replaces this reading with an empty catalog.
-_catalog_provider_specs = provider_definitions._configured_provider_specs
+_catalog_provider_specs = runtime_provider_specs.configured_provider_specs
 
 # A model catalog route that draws on gpu-box's key pool. The registry pools a
 # catalog route's keys under the provider its route_metadata.key_provider names;
@@ -971,7 +1019,9 @@ async def test_a_provider_a_catalog_route_pools_keys_under_stays_known_without_i
     monkeypatch.setenv("GPU_BOX_CATALOG_KEY", "gpu-box-catalog-key-1234567890")
     seed_models(monkeypatch, catalog_file)
     # A name only a route's route_metadata names is not reserved: gpu-box loads.
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", _catalog_provider_specs)
+    monkeypatch.setattr(
+        runtime_provider_specs, "configured_provider_specs", _catalog_provider_specs
+    )
     register_models_file(world.router, catalog_file)
     catalog = _adapters(world, "box-model")[0]
     db = world.db
@@ -1260,6 +1310,7 @@ async def test_a_refresh_applies_a_model_only_with_the_route_states_it_was_chang
         SimpleNamespace(acquire=lambda: Context(conn)),
         applied={"one": 1},
         version=revisions.SourceVersion("same", 1),
+        reconcile_model=reconcile,
     )
 
     await sync.refresh()

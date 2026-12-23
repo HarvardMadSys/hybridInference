@@ -1,21 +1,9 @@
 """Unit tests for ``PostgresOperationalStore.query_users_at_daily_quota``.
 
-These mock the asyncpg pool, so what they can check is the *shape* of the
-query — that it asks the gate's question, binding ``serving.quota``'s constants
-rather than copies of them, through the same join
-``get_quota_context_for_user`` uses — plus the row mapping and the truncation
-warning. See ``test_binds_the_enforcers_constants_rather_than_literals`` for
-the limit of that: it ties this query to the cloud-agent *grant* door, and
-cannot speak for the API-key door, which hardcodes its own copies of the same
-two numbers.
-
-Whether the predicate selects the right rows is a question only a real
-database can answer; that test lives in
-``tests/integration/serving/storage/test_users_at_daily_quota_postgres.py`` (marked
-``dbtest``, and never yet executed in this environment — see its module
-docstring). These two are meant to be read together: a change that drifts the
-join away from ``get_quota_context_for_user`` fails here without needing a
-database, and a change that breaks the boundary fails there.
+These mock the asyncpg pool, so what they check is the row mapping and the
+truncation warning. Whether the predicate selects the right rows is a question
+only a real database can answer; that is
+``tests/integration/serving/storage/test_users_at_daily_quota_postgres.py``.
 """
 
 from __future__ import annotations

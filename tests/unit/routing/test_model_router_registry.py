@@ -213,27 +213,6 @@ class TestModelRouterRegistry:
         assert routewise._health_registry is health_registry
         assert routewise._health_registry is shared_fixed._health_registry
 
-    def test_fixed_router_validation_does_not_build_throwaway(self, monkeypatch):
-        from unittest.mock import MagicMock
-
-        import routing.model_router_registry as registry_module
-        from routing.model_router_registry import ModelRouterRegistry
-        from routing.routers import FixedRouter
-
-        validate = MagicMock()
-        build = MagicMock(side_effect=AssertionError("fixed router must not be built"))
-        monkeypatch.setattr(registry_module, "validate_router_config", validate)
-        monkeypatch.setattr(registry_module, "build_router", build)
-        shared_fixed = FixedRouter()
-        reg = ModelRouterRegistry(
-            models_config={"model": {"router": "fixed"}},
-            shared_fixed_router=shared_fixed,
-        )
-
-        assert reg.get_router("model") is shared_fixed
-        validate.assert_called_once_with("fixed", {}, dependencies=None)
-        build.assert_not_called()
-
     def test_get_without_shared_router_raises_and_caches_nothing(self):
         from routing.model_router_registry import ModelRouterRegistry
 
@@ -499,7 +478,7 @@ class TestModelRouterRegistry:
 
         router = reg.get_router("routed-by-routewise")
 
-        assert set(router.classified) == {"routed-by-routewise"}
+        assert set(router.route_candidates) == {"routed-by-routewise"}
         assert set(router._endpoint_adapter) == {"routed-by-routewise:api"}
         assert router._probe_lease_key() == "routewise-probe:routed-by-routewise"
 

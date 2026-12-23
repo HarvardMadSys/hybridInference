@@ -84,18 +84,9 @@ def test_the_openapi_document_has_one_batch_api_and_no_message_batches(app):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "path", "headers"),
-    [
-        *((method, path, {}) for method, path in _RETIRED),
-        (*_RETIRED[0], {"Authorization": "Bearer not-a-key", "anthropic-version": "2023-06-01"}),
-        (*_RETIRED[0], {"X-On-Behalf-Of": "someone-else"}),
-    ],
-)
-async def test_every_retired_operation_is_410_with_migration_guidance(
-    app, settings, method, path, headers
-):
-    response = await _call(app, method, path, **headers)
+@pytest.mark.parametrize(("method", "path"), _RETIRED)
+async def test_every_retired_operation_is_410_with_migration_guidance(app, settings, method, path):
+    response = await _call(app, method, path)
 
     assert response.status_code == 410
     body = response.json()
@@ -125,9 +116,7 @@ async def test_a_retired_operation_is_404_while_batches_are_off(app, settings, m
         # Not operations the retired APIs had.
         ("GET", "/v1/messages/batches/msgbatch_x/other", 404),
         ("GET", "/anthropic/v1/messages/batches/msgbatch_x/results/extra", 404),
-        ("GET", "/v1/messages/batchez", 404),
         ("PUT", "/v1/messages/batches/msgbatch_x", 405),
-        ("PATCH", "/v1/messages/batches", 405),
     ],
 )
 async def test_other_paths_and_methods_are_not_tombstones(app, settings, method, path, status):

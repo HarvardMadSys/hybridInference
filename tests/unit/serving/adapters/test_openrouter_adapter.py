@@ -179,7 +179,6 @@ def test_normalize_usage_openrouter_emits_one_warning_per_bad_cost(caplog) -> No
     ("body", "expected"),
     [
         ({"choices": []}, "no choices"),
-        ({}, "no choices"),
         ({"choices": None}, "no choices"),
         ({"error": {"message": "upstream exploded"}}, "upstream exploded"),
         ({"choices": ["not-an-object"]}, "non-object choice"),

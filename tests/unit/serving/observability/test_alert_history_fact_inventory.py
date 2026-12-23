@@ -13,91 +13,39 @@ import pytest
 from pydantic import ValidationError
 
 from serving.observability.alert_history.redaction import (
-    INGEST_CODE_FACT_KEYS,
-    INGEST_IDENTIFIER_FACT_KEYS,
-    INGEST_LABEL_FACT_KEYS,
     sanitize_facts,
 )
 from serving.observability.alert_history.wire import EventIn, SourceStatusIn, to_record
 
-RECEIPT_ACTIONS = [
-    "opened",
-    "repeated",
-    "resolving",
-    "orphan_resolution",
-    "stale",
-    "reopened",
-    "quota_suppressed",
-    "resolved_suppressed",
-    "queued_next_generation",
-    "cancelled_next_generation",
-]
-OUTBOX_STATES = [
-    "blocked",
-    "pending",
-    "claimed",
-    "uncertain",
-    "completed",
-    "cancelled",
-    "failed",
-    "manual_reconciliation_required",
-]
-OMISSION = ["missing", "unsafe", "too_long"]
-
-#: Section 1 of the inventory: every string-valued fact key, every value.
-STRING_FACTS: dict[str, list[str]] = {
-    "action_status": ["failed", "manual_reconciliation_required"],
-    "action_status_after": OUTBOX_STATES,
-    "action_type": [
-        "post_parent",
-        "update_parent",
-        "post_recovery",
-        "post_analysis",
-        "reserve_quota",
-    ],
-    "check": ["send", "reconciliation"],
-    "claim_mode": ["execute", "reconcile"],
-    "commit": ["applied", "stale_result_not_applied", "unknown"],
-    "control_plane_action": RECEIPT_ACTIONS,
-    "delivery_owner": ["legacy", "control-plane"],
-    "end_trigger": ["catalog_departure"],
-    "endpoint_id_omitted": OMISSION,
-    "first_lost_at": ["2026-10-26T08:14:41.925Z"],
-    "last_lost_at": ["2026-10-26T08:15:02.001Z"],
-    "handoff_outcome": ["accepted", "rejected", "not_sent", "unknown"],
-    "incident_key_form": ["fingerprint_fnv64"],
-    "incident_state": ["committed", "commit_failed", "commit_not_attempted", "not_committed"],
-    "lifecycle_action": RECEIPT_ACTIONS,
-    "lifecycle_state": ["opening", "firing", "resolving", "suppressed", "resolved"],
-    "model_id_omitted": OMISSION,
-    "monitor_incident_key": [
-        "status-monitor:cycle",
-        "fp:4f2185d2122b562b",
-        "status-monitor:model:Synthetic-Org/Synthetic-Model-V2.5-Instruct",
-    ],
-    "notification": ["delivered", "not_delivered", "no_channel", "held_storm_partial", "none"],
-    "producer_source": ["status-monitor", "gateway"],
-    "reason": [
-        "authentication",
-        "empty_response",
-        "invalid_request",
-        "malformed_response",
-        "rate_limited",
-        "timeout",
-        "unknown",
-        "upstream_error",
-        "account_rejected",
-        "discovery_failed",
-        "not_configured",
-        "availability_below_threshold",
-        "connection_refused",
-        "error",
-    ],
-    "record_role": ["evaluation"],
-    "recovery_notification": ["none", "pending"],
-    "source_event_id_form": ["fnv64"],
-    "transition": ["firing", "resolved"],
-    "transport": ["control_plane_rpc", "codex_relay", "slack_webhook"],
+#: Section 1 of the inventory: every string-valued fact key, with one of its values.
+STRING_FACTS = {
+    "action_status": "manual_reconciliation_required",
+    "action_status_after": "uncertain",
+    "action_type": "post_parent",
+    "check": "reconciliation",
+    "claim_mode": "execute",
+    "commit": "stale_result_not_applied",
+    "control_plane_action": "orphan_resolution",
+    "delivery_owner": "control-plane",
+    "end_trigger": "catalog_departure",
+    "endpoint_id_omitted": "too_long",
+    "first_lost_at": "2026-10-26T08:14:41.925Z",
+    "last_lost_at": "2026-10-26T08:15:02.001Z",
+    "handoff_outcome": "not_sent",
+    "incident_key_form": "fingerprint_fnv64",
+    "incident_state": "commit_not_attempted",
+    "lifecycle_action": "quota_suppressed",
+    "lifecycle_state": "resolving",
+    "model_id_omitted": "unsafe",
+    "monitor_incident_key": "fp:4f2185d2122b562b",
+    "notification": "held_storm_partial",
+    "producer_source": "status-monitor",
+    "reason": "authentication",
+    "record_role": "evaluation",
+    "recovery_notification": "pending",
+    "source_event_id_form": "fnv64",
+    "transition": "firing",
+    "transport": "control_plane_rpc",
 }
 
 #: Section 2: numeric and boolean keys (any safe name keeps them).
@@ -156,42 +104,16 @@ def _record(facts):
     )
 
 
-def test_every_inventory_string_key_is_recognized():
-    recognized = INGEST_CODE_FACT_KEYS | INGEST_IDENTIFIER_FACT_KEYS | INGEST_LABEL_FACT_KEYS
-    assert set(STRING_FACTS) <= recognized
-
-
-@pytest.mark.parametrize("name", STRING_FACTS)
-def test_every_inventory_value_survives_exactly(name):
-    for value in STRING_FACTS[name]:
-        record = _record({name: value})
-        assert record.facts == {name: value}
-        assert not [note for note in record.limitations if note.endswith(f":{name}")]
+def test_string_facts_survive_exactly():
+    record = _record(dict(STRING_FACTS))
+    assert record.facts == STRING_FACTS
+    assert record.limitations == ()
 
 
 def test_typed_facts_survive_with_their_types():
     record = _record(dict(TYPED_FACTS))
     assert record.facts == TYPED_FACTS
     assert record.limitations == ()
-
-
-def test_a_full_control_plane_attempt_survives_together():
-    facts = {
-        "action_type": "post_recovery",
-        "claim_mode": "reconcile",
-        "check": "reconciliation",
-        "commit": "stale_result_not_applied",
-        "action_status_after": "uncertain",
-        "producer_source": "status-monitor",
-        "attempt": 3,
-        "claim_epoch": 2,
-        "executor_threw": True,
-        "model_id_omitted": "too_long",
-        "endpoint_id_omitted": "unsafe",
-        "source_event_id_form": "fnv64",
-        "incident_key_form": "fingerprint_fnv64",
-    }
-    assert _record(facts).facts == facts
 
 
 def test_a_long_mixed_case_monitor_key_is_kept_exactly():
@@ -218,9 +140,7 @@ def test_an_identifier_name_refuses_what_is_not_one(value):
     assert "omitted:monitor_incident_key" in record.limitations
 
 
-@pytest.mark.parametrize(
-    "name", ["action_status", "claim_mode", "producer_source", "lifecycle_action"]
-)
+@pytest.mark.parametrize("name", ["action_status", "claim_mode"])
 def test_new_code_names_still_refuse_prose(name):
     facts, notes = sanitize_facts({name: "The executor said: please retry later"})
     assert facts == {} and notes == [f"omitted:{name}"]

@@ -53,7 +53,7 @@ def _short_wait(monkeypatch):
 @pytest.mark.parametrize(
     ("call", "args", "kwargs"),
     [
-        ("get", ("resp_1",), {}),
+        ("get_response", ("resp_1",), {"user_id": "u1"}),
         ("delete", ("resp_1",), {"user_id": "u1"}),
         (
             "save",

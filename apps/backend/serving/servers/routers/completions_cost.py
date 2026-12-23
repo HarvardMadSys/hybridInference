@@ -6,10 +6,9 @@ Replaces two duplicated concerns from the prior monolithic completions.py:
   scattered across the streaming success / streaming error / non-streaming /
   non-streaming-cost paths. Now a single ``PricingLookup.for_routing`` call
   cached by ``endpoint_id`` (fallback ``(provider, base_url)``).
-- ``_schedule_cost_increment`` — moved into ``CostTracker.schedule_increment``
-  with a typed ``Pricing`` input and byte-for-byte cost-math parity vs.
-  ``serving.storage.utils.calculate_cost`` (covered by an explicit
-  parametric equivalence test).
+- ``_schedule_cost_increment`` — moved into ``CostTracker.charge`` with a typed
+  ``Pricing`` input. Its arithmetic is ``serving.storage.utils.price_tokens``,
+  which ``calculate_cost`` prices the log row with too.
 
 The handler keeps a single source of truth for the raw adapter pricing dict
 (needed by ``LogStore.log_request`` for the api_logs row) by way of
@@ -25,7 +24,7 @@ from serving.batch.attempts import observe_billing
 from serving.pricing import effective_pricing, has_scheduled_pricing
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.spend_ledger import ledger_for
-from serving.storage.utils import billable_output_tokens
+from serving.storage.utils import price_tokens
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -241,10 +240,9 @@ class CostTracker:
     """Compute upstream cost from token usage and record it in the spend ledger.
 
     Replaces the module-level ``_schedule_cost_increment`` helper from
-    completions.py. The cost-math is centralized in ``_compute_cost`` and
-    is byte-for-byte equivalent to ``serving.storage.utils.calculate_cost``
-    given the same usage and the typed :class:`Pricing` parsed from the
-    same adapter dict.
+    completions.py. ``_compute_cost`` and ``serving.storage.utils.calculate_cost``
+    price the same usage alike, given the typed :class:`Pricing` parsed from the
+    same adapter dict: both use ``price_tokens``.
     """
 
     def __init__(self, *, op_store: Any, pricing: PricingLookup) -> None:
@@ -261,36 +259,6 @@ class CostTracker:
         self._op_store = op_store
         self._pricing = pricing
         self._background_tasks: set[asyncio.Task[Any]] = set()
-
-    async def schedule_increment(
-        self,
-        *,
-        user_id: str,
-        routing: RoutingInfo,
-        prompt_tokens: int,
-        completion_tokens: int,
-        total_tokens: int | None = None,
-        cache_read_tokens: int | None = 0,
-        cache_write_tokens: int | None = 0,
-        reasoning_tokens: int = 0,
-        api_key_id: int | None = None,
-    ) -> RoutingInfo:
-        """Compute cost, schedule the DB increment, return enriched routing.
-
-        The awaitable form of :meth:`charge`, which does the work: nothing here
-        suspends.
-        """
-        return self.charge(
-            user_id=user_id,
-            routing=routing,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            cache_read_tokens=cache_read_tokens,
-            cache_write_tokens=cache_write_tokens,
-            reasoning_tokens=reasoning_tokens,
-            api_key_id=api_key_id,
-        )
 
     def charge(
         self,
@@ -411,12 +379,7 @@ class CostTracker:
         cache_write_tokens: int | None = 0,
         reasoning_tokens: int = 0,
     ) -> Money | None:
-        """Mirror :func:`serving.storage.utils.calculate_cost` byte-for-byte.
-
-        Cache-read / cache-write tokens are subtracted from the billable
-        prompt total only when the adapter configures a non-zero cache
-        rate (otherwise they fall through to the regular prompt rate, the
-        same behavior as the dict-based path).
+        """Price the token counts with :func:`serving.storage.utils.price_tokens`.
 
         ``cache_read_tokens`` / ``cache_write_tokens`` may be ``None`` when the
         provider did not report cache usage. This function uses those values
@@ -425,38 +388,17 @@ class CostTracker:
         the measurement state into ``api_logs``.
         """
         try:
-            prompt = float(prompt_tokens or 0)
-            completion = float(completion_tokens or 0)
-            reasoning = float(reasoning_tokens or 0)
-            total = float(total_tokens) if total_tokens is not None else None
-            cache_r = float(cache_read_tokens or 0)
-            cache_w = float(cache_write_tokens or 0)
-
-            number = get_accounting_policy().number
-            prompt_p = number(pricing.prompt_price)
-            completion_p = number(pricing.completion_price)
-            cache_r_p = number(pricing.cache_read_price)
-            cache_w_p = number(pricing.cache_write_price)
-
-            billable_prompt = prompt
-            if cache_r_p > 0:
-                billable_prompt -= cache_r
-            if cache_w_p > 0:
-                billable_prompt -= cache_w
-            billable_prompt = max(billable_prompt, 0.0)
-
-            output = billable_output_tokens(
-                prompt_tokens=prompt,
-                completion_tokens=completion,
-                reasoning_tokens=reasoning,
-                total_tokens=total,
-            )
-
-            return (
-                (number(billable_prompt) * prompt_p / 1_000_000)
-                + (number(output) * completion_p / 1_000_000)
-                + (number(cache_r) * cache_r_p / 1_000_000)
-                + (number(cache_w) * cache_w_p / 1_000_000)
+            return price_tokens(
+                prompt_tokens=float(prompt_tokens or 0),
+                completion_tokens=float(completion_tokens or 0),
+                reasoning_tokens=float(reasoning_tokens or 0),
+                total_tokens=float(total_tokens) if total_tokens is not None else None,
+                cache_read_tokens=float(cache_read_tokens or 0),
+                cache_write_tokens=float(cache_write_tokens or 0),
+                prompt_price=pricing.prompt_price,
+                completion_price=pricing.completion_price,
+                cache_read_price=pricing.cache_read_price,
+                cache_write_price=pricing.cache_write_price,
             )
         except (ValueError, TypeError, ArithmeticError):
             return None

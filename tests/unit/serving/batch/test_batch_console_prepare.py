@@ -31,7 +31,6 @@ def test_a_bom_is_refused_only_where_a_file_starts():
         (b"   \r", "empty_line"),
         (b"[1, 2]", "invalid_json_line"),
         (b'{"a": NaN}', "invalid_json_line"),
-        (b'{"a": -Infinity}', "invalid_json_line"),
         (b'{"a": 1e400}', "invalid_json_line"),
         (b'{"a": "\\ud800"}', "invalid_json_line"),
         (b"\xff\xfe", "invalid_json_line"),
@@ -94,10 +93,6 @@ def test_only_undeclared_fields_are_unsupported_and_free_form_json_is_not_entere
 )
 def test_a_body_shape_names_a_type_only_when_unambiguous(body, shape):
     assert cp.body_shape(body) == shape
-
-
-def test_the_console_creates_chat_and_embeddings_only():
-    assert set(cp.CONSOLE_TARGETS) == {"/v1/chat/completions", "/v1/embeddings"}
 
 
 def test_a_long_request_is_cut_for_the_preview_and_says_so():

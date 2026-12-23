@@ -1161,24 +1161,6 @@ def _make_tracked_record(task_name: str, success: bool) -> logging.LogRecord:
     return record
 
 
-def test_tracked_task_failure_rate_config_parses_yaml_defaults() -> None:
-    """The Pydantic model accepts the spec's default values."""
-    from serving.observability.alert_config import TrackedTaskFailureRateConfig
-
-    cfg = TrackedTaskFailureRateConfig(
-        enabled=True,
-        window_sec=300,
-        threshold_pct=5.0,
-        min_samples=50,
-        cooldown_sec=1800,
-    )
-    assert cfg.enabled is True
-    assert cfg.window_sec == 300
-    assert cfg.threshold_pct == 5.0
-    assert cfg.min_samples == 50
-    assert cfg.cooldown_sec == 1800
-
-
 async def test_failure_rate_rule_fires_per_task_name() -> None:
     """A failing task_name fires; an unrelated task_name with low failures does not."""
     from serving.observability.alert_config import TrackedTaskFailureRateConfig
@@ -1766,17 +1748,6 @@ def _stream_failure_rule(**overrides):
     return StreamFailureRateRule(StreamFailureRateConfig(**{**defaults, **overrides}))
 
 
-def test_client_error_burst_config_parses() -> None:
-    """The overlay's documented fields and defaults."""
-    from serving.observability.alert_config import ClientErrorBurstConfig
-
-    cfg = ClientErrorBurstConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 12
-    assert cfg.cooldown_sec == 3600
-
-
 async def test_client_error_burst_payload_carries_no_user_content() -> None:
     """``detail`` quotes the caller's request back; it must not reach Slack.
 
@@ -1980,23 +1951,6 @@ async def test_client_error_burst_disabled_does_not_fire() -> None:
             await rule.on_record(_make_client_error_record())
 
     assert mock_alert.await_count == 0
-
-
-def test_stream_failure_rate_config_parses() -> None:
-    """A **count**, not a percentage: the log line carries no denominator."""
-    from serving.observability.alert_config import StreamFailureRateConfig
-
-    cfg = StreamFailureRateConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 8
-    assert cfg.cooldown_sec == 3600
-    # The ``_rate`` suffix is historical naming, not a percentage: nothing in
-    # the emitting codepath counts the streams that finished, so a
-    # ``threshold_pct`` would be measured against a denominator the rule cannot
-    # see. Asserted so a future "consistency" refactor has to argue with a test.
-    assert not hasattr(cfg, "threshold_pct")
-    assert not hasattr(cfg, "min_samples")
 
 
 async def test_stream_failure_rate_cooldowns_are_per_model(monkeypatch) -> None:

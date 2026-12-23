@@ -1,3 +1,5 @@
+const WIDTH = 60;
+const HEIGHT = 16;
 /** Room around the line, inside the box. */
 const PADDING = 5;
 
@@ -5,10 +7,10 @@ const PADDING = 5;
  * The line's path. A null is a gap, and a day with none beside it is still a
  * dot: the zero-length segment is drawn by the round line cap.
  */
-function linePath(values: Array<number | null>, width: number, height: number): string {
+function linePath(values: Array<number | null>): string {
   const max = Math.max(0, ...values.map((value) => value ?? 0));
-  const innerWidth = width - 2 * PADDING;
-  const innerHeight = height - 2 * PADDING;
+  const innerWidth = WIDTH - 2 * PADDING;
+  const innerHeight = HEIGHT - 2 * PADDING;
   // One value, or nothing but zeros, has no scale of its own: it goes in the middle.
   const x = (index: number) =>
     PADDING + innerWidth * (values.length > 1 ? index / (values.length - 1) : 0.5);
@@ -30,16 +32,10 @@ function linePath(values: Array<number | null>, width: number, height: number): 
 export function Sparkline({
   values,
   label,
-  width = 60,
-  height = 16,
-  color = '#9ca3af', // neutral grey-400
 }: {
   values: Array<number | null>;
   /** What the line shows, for a screen reader. */
   label: string;
-  width?: number;
-  height?: number;
-  color?: string;
 }) {
   if (!values || values.length === 0) {
     return <span className="text-xs text-gray-300">—</span>;
@@ -48,15 +44,15 @@ export function Sparkline({
     <svg
       role="img"
       aria-label={label}
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
+      width={WIDTH}
+      height={HEIGHT}
+      viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
       className="block"
     >
       <path
-        d={linePath(values, width, height)}
+        d={linePath(values)}
         fill="none"
-        stroke={color}
+        stroke="#9ca3af" // neutral grey-400
         strokeWidth={1.5}
         strokeLinecap="round"
         strokeLinejoin="round"

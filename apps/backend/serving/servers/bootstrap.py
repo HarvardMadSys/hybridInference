@@ -13,7 +13,6 @@ import contextlib
 import datetime as dt
 import functools
 import random
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
@@ -53,6 +52,12 @@ from serving.http import AsyncHTTPClient
 from serving.observability import alert_runtime
 from serving.observability.alert_history import runtime as alert_history_runtime
 from serving.observability.alerts import flush_settling, redact_webhook_urls
+from serving.routing_runtime.refresh import (
+    EffectiveRouteRefreshState as _EffectiveRouteRefreshState,
+    effective_refresh_state as _effective_refresh_state,
+    reload_effective_route_resolvers as _runtime_reload_effective_route_resolvers,
+    reload_effective_route_state as _runtime_reload_effective_route_state,
+)
 from serving.servers.routewise_compat import (
     ROUTEWISE_AVAILABLE,
     EnvelopeNotCalibratedError,
@@ -129,53 +134,26 @@ class _RouteWiseRouterTypeError(TypeError):
     """Signal that a declared RouteWise strategy returned the wrong type."""
 
 
-@dataclass(slots=True)
-class _EffectiveRouteRefreshState:
-    """Serialize snapshot publication and remember a failed RouteWise rebuild."""
-
-    rebuild_pending: bool = False
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
-def _effective_refresh_state(resolver: Any) -> _EffectiveRouteRefreshState:
-    """Share one lock and rebuild flag across periodic and admin reloads."""
-    state = getattr(resolver, "_effective_refresh_state", None)
-    if state is None:
-        state = _EffectiveRouteRefreshState()
-        resolver._effective_refresh_state = state
-    return state
-
-
 async def _reload_effective_route_state(
     resolver: Any,
     model_router_registry: ModelRouterRegistry | None,
     refresh_state: _EffectiveRouteRefreshState | None = None,
 ) -> bool:
     """Reload one resolver snapshot and apply any pending RouteWise rebuild."""
-    if refresh_state is None:
-        refresh_state = _effective_refresh_state(resolver)
-    # Concurrent reads can publish an older snapshot over a newer one or make
-    # the weight resolver discard the newer read as a concurrent admin write.
-    async with refresh_state.lock:
-        if await resolver.load_all():
-            refresh_state.rebuild_pending = True
-        if not refresh_state.rebuild_pending:
-            return False
-        rebuild_cached_routewise_routers(model_router_registry)
-        refresh_state.rebuild_pending = False
-        return True
+    return await _runtime_reload_effective_route_state(
+        resolver,
+        model_router_registry,
+        refresh_state,
+        rebuild_fn=rebuild_cached_routewise_routers,
+    )
 
 
 async def reload_effective_route_resolvers(services: Any) -> None:
     """Apply committed weights and exclusions before publishing new route tables."""
-    registry = getattr(services, "model_router_registry", None)
-    offload = getattr(services, "offload_route_resolver", None)
-    if offload is not None:
-        await offload.load_all()
-    for attr in ("weight_override_resolver", "route_state_resolver", "disabled_provider_resolver"):
-        resolver = getattr(services, attr, None)
-        if callable(getattr(resolver, "load_all", None)):
-            await _reload_effective_route_state(resolver, registry)
+    await _runtime_reload_effective_route_resolvers(
+        services,
+        rebuild_fn=rebuild_cached_routewise_routers,
+    )
 
 
 def _collect_routewise_routers(
@@ -1519,11 +1497,11 @@ async def initialize() -> AppServices:
     # Routing manager (optional)
     routing_manager = _apply_routing_manager(router)
 
-    # Per-model router registry — config-driven from models.yaml.
+    # Per-model router registry — config-driven from the model catalog.
     # Each model's `router:` field selects a strategy from the registry in
     # routing.strategies; `router_params:` is validated by the strategy's
     # Pydantic model.  Models that omit `router:` fall back to
-    # routing.yaml's `default_router`.
+    # the routing policy's `default_router`.
     settings = get_settings()
     models_config: dict[str, dict[str, Any]] = {}
     # alias -> canonical model_id.  Without this, ModelRouterRegistry cannot
@@ -1546,9 +1524,8 @@ async def initialize() -> AppServices:
             models_config[alias] = entry
             alias_to_model[alias] = info.model_id
 
-    # Load routing.yaml to read `default_router`.  RoutingManager loads the
-    # same file internally for weight assignment but does not expose its
-    # parsed RoutingConfig; we re-load here cheaply (small YAML).
+    # Read on its own, not from RoutingManager: weights that fail to apply
+    # there must not change the default router.
     default_router_name = "fixed"
     try:
         from routing.config import routing_config_from_data
@@ -1752,7 +1729,7 @@ async def initialize() -> AppServices:
     # webhook/relay env vars and not on ALERTS_ENABLED. Their policy therefore
     # has to be applied outside the alert-engine block below, or every knob in
     # ``state_changes`` would be ignored by exactly the deployments still being
-    # paged. Best-effort: a deployment with no alerts.yaml keeps the defaults
+    # paged. Best-effort: a deployment with no alert rules keeps the defaults
     # (page once per outage, 300s apart).
     from serving.observability.alert_config import (
         AlertConfig as _AlertConfig,
@@ -1833,17 +1810,17 @@ async def initialize() -> AppServices:
     if operational_store is not None:
         try:
             from serving.adapters.provider_registry import apply_provider_definitions_at_boot
-            from serving.servers.routers.admin.provider_definitions import (
-                _config_managed_provider_names,
-                _configured_provider_specs,
+            from serving.routing_runtime.provider_specs import (
+                config_managed_provider_names,
                 config_route_provider_labels,
+                configured_provider_specs,
                 warn_of_custom_providers_under_reserved_names,
             )
 
-            config_specs = _configured_provider_specs()
+            config_specs = configured_provider_specs()
             await apply_provider_definitions_at_boot(
                 operational_store,
-                reserved_providers=_config_managed_provider_names(config_specs),
+                reserved_providers=config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
             )
             warn_of_custom_providers_under_reserved_names()
@@ -1909,7 +1886,7 @@ async def initialize() -> AppServices:
                 operational_store,
             )
             # After the routes above, so every route an override names is in
-            # place: models.yaml routes, restored runtime routes and their
+            # place: catalog routes, restored runtime routes and their
             # target overrides. Before the removals, so a deleted config route
             # still counts as served; restoring it re-applies its override.
             await sync_route_capability_overrides(
@@ -1925,7 +1902,7 @@ async def initialize() -> AppServices:
             logger.warning(f"Failed to apply DB-backed provider route configs at boot: {exc}")
 
         # Restoring the routes above can make a provider known for the first time —
-        # a built-in provider with no YAML route and no provider-definition row is
+        # a built-in provider with no catalog route and no provider-definition row is
         # reached only through its persisted route. Key tier reservations were
         # loaded before that, so load them again now or every key on such a route
         # would serve every tier until the next restart (and then again). The call
@@ -2158,7 +2135,7 @@ async def initialize() -> AppServices:
     # Per-user concurrency limiter — reads live caps from RuntimeSettings so
     # operators can tune them at runtime. Falls back to registry defaults
     # when runtime_settings is unavailable (e.g., DB not configured).
-    from serving.servers.concurrency import static_limits_provider
+    from serving.servers.concurrency import _FALLBACK_LIMITS, static_limits_provider
 
     if runtime_settings is not None:
         rt = runtime_settings  # capture for closure
@@ -2180,9 +2157,7 @@ async def initialize() -> AppServices:
         user_concurrency_limiter = UserConcurrencyLimiter(_read_concurrency_limits)
         logger.info("User concurrency limiter initialized (runtime-tunable)")
     else:
-        user_concurrency_limiter = UserConcurrencyLimiter(
-            static_limits_provider({"free": 3, "pro": 3, "internal": 10, "admin": 0})
-        )
+        user_concurrency_limiter = UserConcurrencyLimiter(static_limits_provider(_FALLBACK_LIMITS))
         logger.warning(
             "User concurrency limiter initialized with static defaults "
             "(runtime_settings unavailable)"
@@ -2318,8 +2293,14 @@ async def initialize() -> AppServices:
     )
     if operational_store is not None and pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
+        from serving.servers.routers.admin.provider_routes import reconcile_model_from_store
 
-        services.routing_sync = RoutingSynchronizer(services, pool)
+        services.routing_sync = RoutingSynchronizer(
+            services,
+            pool,
+            reconcile_model=reconcile_model_from_store,
+            reload_resolvers=reload_effective_route_resolvers,
+        )
         await services.routing_sync.start()
     await _start_experiments(services)
     if operational_store is not None:

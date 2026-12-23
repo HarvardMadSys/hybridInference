@@ -32,6 +32,7 @@ import {
   draftOverrides,
   draftTarget,
   emptyDraft,
+  fileModelUsable,
   loadDraft,
   saveDraft,
   type CreateDraft,
@@ -347,16 +348,19 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
         setStep(1);
       } else if (error.code === 'invalid_file' && error.report) {
         const { draft: now, identified: report } = latest.current;
-        setCheckedState({ key: configKey(now, report), report: error.report });
-        setStep(3);
-      } else if (
-        error.code === 'credential_changed' ||
-        error.code === 'no_worker_credential' ||
-        error.code === 'model_resolution_changed'
-      ) {
+        // The review draws only for an identified file: a submission recovered
+        // before its file was read again leaves the page where it is.
+        if (report?.source.id === error.report.source.id) {
+          setCheckedState({ key: configKey(now, report), report: error.report });
+          setStep(3);
+        }
+      } else if (error.code === 'no_worker_credential') {
+        // What was checked still stands; the review says how to get a key.
+        void refreshContext();
+      } else if (error.code === 'credential_changed' || error.code === 'model_resolution_changed') {
         void refreshContext();
         setCheckedState(null);
-        setStep(error.code === 'no_worker_credential' ? 3 : 2);
+        setStep(2);
       }
       setNotice(refusalText(error, t));
       submission.reset();
@@ -436,24 +440,18 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
     // Only the current file's identification (see `identified`).
     if (!identified || identified.source.id !== draft.source?.id) return;
     const fileModel = identified.detected.models[0]?.canonical ?? null;
-    setDraft((current) => {
-      const usable =
-        identified.detected.models.length > 0 &&
-        identified.detected.model_unset_rows === 0 &&
-        identified.detected.models.every((model) => model.available) &&
-        new Set(identified.detected.models.map((model) => model.canonical)).size === 1;
-      return {
-        ...current,
-        modelMode: current.modelMode === 'override' || !usable ? 'override' : 'file',
-        name:
-          current.nameEdited || current.name
-            ? current.name
-            : defaultName(
-                current.source?.filename ?? null,
-                current.modelMode === 'override' ? current.model : fileModel,
-              ),
-      };
-    });
+    const usable = fileModelUsable(identified);
+    setDraft((current) => ({
+      ...current,
+      modelMode: current.modelMode === 'override' || !usable ? 'override' : 'file',
+      name:
+        current.nameEdited || current.name
+          ? current.name
+          : defaultName(
+              current.source?.filename ?? null,
+              current.modelMode === 'override' ? current.model : fileModel,
+            ),
+    }));
     setStep(2);
   }
 
@@ -651,7 +649,12 @@ export function CreateBatchView({ copyFrom }: { copyFrom: string | null }) {
               onPick={(file) => {
                 newSelection();
                 setIdentified(null);
-                setDraft((current) => ({ ...current, source: file, typeChoice: null }));
+                setDraft((current) => ({
+                  ...current,
+                  source: file,
+                  typeChoice: null,
+                  name: current.nameEdited ? current.name : '',
+                }));
                 void identify(file);
               }}
               onDeleted={(fileId) => {

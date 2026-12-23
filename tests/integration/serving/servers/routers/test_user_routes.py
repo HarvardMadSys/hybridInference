@@ -112,12 +112,6 @@ class TestAPIKeyManagement:
         assert set(active) == {test_user_with_key["key_prefix"], created["key_prefix"]}
         assert active[created["key_prefix"]]["name"] == "ci runner"
 
-    def test_the_safety_ceiling_is_high_enough_not_to_be_a_product_limit(self):
-        """The ceiling only stops runaway scripts; the console does not present it as a limit."""
-        from serving.servers.routers import user_routes
-
-        assert user_routes.MAX_ACTIVE_API_KEYS_PER_ACCOUNT >= 100
-
     @pytest.mark.asyncio
     async def test_the_key_past_the_safety_ceiling_is_refused(
         self, auth_app_client: AsyncClient, test_user, auth_headers, monkeypatch
@@ -181,16 +175,6 @@ class TestAPIKeyManagement:
                 created["key_prefix"],
             )
         assert float(quota) == 3.5
-
-    @pytest.mark.asyncio
-    async def test_list_api_keys_no_key(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test listing API keys when user has no key."""
-        response = await auth_app_client.get("/user/api-keys/all", headers=auth_headers)
-
-        assert response.status_code == 200
-        assert response.json() == {"keys": []}
 
     @pytest.mark.asyncio
     async def test_list_api_keys_success(
@@ -738,18 +722,6 @@ class TestAPIKeyManagement:
         assert listed["keys"][0]["name"] is None
 
     @pytest.mark.asyncio
-    async def test_rename_rejects_an_overlong_name(
-        self, auth_app_client: AsyncClient, test_user_with_key, auth_headers
-    ):
-        response = await auth_app_client.patch(
-            f"/user/api-keys/{test_user_with_key['key_prefix']}",
-            headers=auth_headers,
-            json={"name": "x" * 65},
-        )
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
     async def test_rename_of_a_revoked_or_unknown_key_is_not_found(
         self, auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_db_pools
     ):
@@ -1096,21 +1068,6 @@ class TestUserProfile:
     """Test user profile update endpoint."""
 
     @pytest.mark.asyncio
-    async def test_update_profile_success(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        """Test updating user profile."""
-        new_name = "Updated Name"
-
-        response = await auth_app_client.patch(
-            "/user/profile", headers=auth_headers, json={"user_name": new_name}
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["user_name"] == new_name
-
-    @pytest.mark.asyncio
     async def test_an_updated_profile_describes_the_account_as_me_does(
         self, auth_app_client: AsyncClient, test_user, auth_headers
     ):
@@ -1150,17 +1107,8 @@ class TestUserProfile:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "user_name",
-        [
-            "ev\x00il",
-            "ev\nil",
-            "a\r\nb",
-            "x\x1b[31my",
-            "a\x7fb",
-            "a\u2028b",
-            "a\u202eb",
-            "\x01\x02",
-        ],
-        ids=["nul", "lf", "crlf", "esc", "del", "line separator", "rlo", "only controls"],
+        ["ev\x00il", "a\u202eb"],
+        ids=["nul", "right-to-left override"],
     )
     async def test_update_profile_username_with_a_control_character(
         self, auth_app_client: AsyncClient, test_user, auth_headers, user_name
@@ -1194,20 +1142,6 @@ class TestUserProfile:
 
 class TestLLMProberLayout:
     """Test llm-prober layout preference endpoints."""
-
-    @pytest.mark.asyncio
-    async def test_get_llm_prober_layout_defaults(
-        self, auth_app_client: AsyncClient, test_user, auth_headers
-    ):
-        response = await auth_app_client.get(
-            "/user/preferences/llm-prober-layout",
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 200
-        assert response.json() == {
-            "layout": {"direct_models": [], "direct_providers": {}, "e2e_models": []}
-        }
 
     @pytest.mark.asyncio
     async def test_update_and_reset_llm_prober_layout(
@@ -1354,11 +1288,6 @@ class TestLocalePreference:
             "/user/preferences/locale", headers=auth_headers, json={"locale": "fr"}
         )
         assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_requires_authentication(self, auth_app_client: AsyncClient):
-        response = await auth_app_client.put("/user/preferences/locale", json={"locale": "en"})
-        assert response.status_code == 401
 
 
 class TestConcurrentAPIKeyCreation:

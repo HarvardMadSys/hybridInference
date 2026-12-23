@@ -47,10 +47,6 @@ class Embedder(Protocol):
         """Embed a batch of documents."""
         ...
 
-    def embed_query(self, text: str) -> list[float]:
-        """Embed a single query string."""
-        ...
-
 
 class HashEmbedder:
     """Deterministic hashing bag-of-words embedder (dev/CI fallback).
@@ -121,10 +117,6 @@ class GatewayHTTPEmbedder:
         if vectors:
             self.dim = len(vectors[0])
         return vectors
-
-    def embed_query(self, text: str) -> list[float]:
-        """Embed a single query through the gateway embeddings endpoint."""
-        return self.embed_texts([text])[0]
 
 
 def build_ingest_embedder(

@@ -101,22 +101,9 @@ class WeightOverrideResolver:
             self._cache.pop(model_id, None)
             self._versions[model_id] = self._versions.get(model_id, 0) + 1
 
-    def invalidate_model(self, model_id: str) -> None:
-        """Drop the cached override entry for a single model."""
-        with self._lock:
-            self._cache.pop(model_id, None)
-            self._versions[model_id] = self._versions.get(model_id, 0) + 1
-
     def clear_model(self, model_id: str) -> None:
         """Remove every cached and synchronous override for one model."""
         with self._lock:
             self._cache.pop(model_id, None)
             self._snapshots.pop(model_id, None)
             self._versions[model_id] = self._versions.get(model_id, 0) + 1
-
-    def invalidate_cache(self) -> None:
-        """Clear all cached route weight overrides."""
-        with self._lock:
-            self._cache.clear()
-            for model_id in self._versions:
-                self._versions[model_id] += 1

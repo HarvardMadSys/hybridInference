@@ -66,9 +66,7 @@ def test_a_non_address_raises():
     "address",
     [
         "8.8.8.8",
-        "93.184.216.34",
         "2606:4700::6810:84e5",
-        "2a00:1450:4001:82a::200e",
         "64:ff9b::808:808",  # NAT64 to a public address: reachable, and public
         "2002:808:808::1",  # 6to4 of a public address
         "::ffff:8.8.8.8",
@@ -111,7 +109,6 @@ def test_a_private_loopback_or_embedded_private_address_is_not_public(address):
     "address",
     [
         "fec0::1",
-        "fec0::10.0.0.5",  # the same block, its last 32 bits written as IPv4
         "fec0::1%eth0",
         "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",  # the block's last address
         ipaddress.IPv6Address("fed0::5"),

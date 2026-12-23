@@ -247,11 +247,6 @@ class RoutingBackendBase:
         return self._router
 
     @property
-    def manages_lifecycle(self) -> bool:
-        """Return whether this backend may start and stop the wrapped router."""
-        return self._manage_lifecycle
-
-    @property
     def is_local(self) -> bool:
         """Return whether this backend is the local execution domain."""
         return False

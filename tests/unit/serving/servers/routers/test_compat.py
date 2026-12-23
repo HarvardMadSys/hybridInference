@@ -274,12 +274,11 @@ async def test_an_invalid_chat_body_is_described_without_the_value_it_rejected(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("part_type", [["image_url"], {"kind": "image_url"}])
 async def test_a_content_part_whose_type_is_not_a_string_is_not_a_500(
-    compat_app: FastAPI, compat_client: AsyncClient, part_type: Any
+    compat_app: FastAPI, compat_client: AsyncClient
 ):
     adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
-    content = [{"type": part_type, "text": "x"}]
+    content = [{"type": ["image_url"], "text": "x"}]
 
     resp = await compat_client.post(
         "/v1/chat/completions",

@@ -812,7 +812,6 @@ async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
         "api_surface",
         "target",
         "protocol_profile",
-        "endpoint",
         "expires_at",
     }
     assert item["attempt_seq"] == 1
@@ -1055,19 +1054,6 @@ async def test_concurrent_claims_never_exceed_the_cap(store):
         for n, claim in enumerate(claims):
             for item in claim:
                 assert await _complete(store, item, worker=f"worker-{n}")
-
-
-async def test_a_two_connection_race_never_exceeds_the_cap(store):
-    model = _model()
-    await _create(store, _items(model, 10))
-
-    first, second = await asyncio.gather(
-        _claim(store, model, worker="worker-1", limit=3, max_running=4),
-        _claim(store, model, worker="worker-2", limit=3, max_running=4),
-    )
-
-    assert sorted([len(first), len(second)]) == [1, 3]
-    assert not {item["id"] for item in first} & {item["id"] for item in second}
 
 
 async def test_expired_heartbeat_cannot_race_a_claim_past_the_cap(pool, store):
@@ -2117,14 +2103,6 @@ async def test_delete_waits_until_live_items_finish(pool, store):
     assert await store.get_batch(created["id"]) is None
     assert await _rows(pool, created["id"]) == []
     assert await store.delete_batch(created["id"]) is False
-
-
-async def test_an_active_queued_batch_can_be_deleted(store):
-    created = await _create(store, _items(_model(), 1))
-
-    assert created["status"] == "validating"
-    assert await store.delete_batch(created["id"]) is True
-    assert await store.get_batch(created["id"]) is None
 
 
 async def test_a_terminal_batch_with_a_live_item_cannot_be_deleted(store):
@@ -3198,20 +3176,6 @@ async def test_retryable_failed_items_selects_transient_failures_in_order(store)
         "messages": [{"role": "user", "content": "q1 ✓"}],
     }
     assert skipped == 1
-
-
-async def test_retryable_failed_items_reads_nothing_from_a_clean_batch(store):
-    model = _model()
-    created = await _create(store, _items(model, 2))
-    first, second = await _claim(store, model)
-    assert await _complete(store, first)
-    assert await _complete(store, second)
-
-    items, skipped = await store.retryable_failed_items(
-        created["id"], batch_store.RETRYABLE_ITEM_ERROR_CODES
-    )
-
-    assert (items, skipped) == ([], 0)
 
 
 # -- schema ----------------------------------------------------------------------

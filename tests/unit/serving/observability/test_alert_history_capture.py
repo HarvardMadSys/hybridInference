@@ -229,6 +229,20 @@ async def test_buckets_do_not_overlap(history):
         assert end <= start
 
 
+async def test_a_late_decision_for_an_ended_episode_is_recorded_on_its_own(history):
+    capture, records, _posts = history
+    capture.on_breach("k", severity="error", title="t", kind="metric", context={})
+    ended = capture.on_end("k", basis="recovered")
+
+    for _ in range(2):
+        capture.decision("k", episode_id=ended, reason="cooldown")
+    capture.flush_buckets(force=True)
+
+    late = kinds(records, kind="notification_decision")
+    assert [record.episode_id for record in late] == [ended, ended]
+    assert kinds(records, kind="suppression_summary") == []
+
+
 async def test_failed_recovery_rearm_then_rebreach_opens_a_new_episode(history):
     capture, records, posts = history
     key = "db_disconnect:pg"

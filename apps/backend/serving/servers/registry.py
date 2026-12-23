@@ -1335,7 +1335,7 @@ def register_from_models_document(
                 return resolve_reference(var) if var is not None else val
 
             # Build primary config
-            # Only carry keys the YAML actually sets: `m.get(k)` would inject
+            # Only carry keys the entry actually sets: `m.get(k)` would inject
             # None for absent optional fields, and that None overwrites the
             # ModelConfig dataclass default downstream (an omitted
             # `quantization` became None and made GET /v1/models fail schema
@@ -1735,7 +1735,7 @@ def register_from_models_document(
                 # pair as an override provider and switch to local quota state.
                 #
                 # setdefault, not assignment: an explicit route_metadata in the
-                # YAML is the operator declaring the upstream themselves, which
+                # catalog is the operator declaring the upstream themselves, which
                 # is how the override-provider quota pattern is configured
                 # (route_provider != upstream_provider). Overwriting it here
                 # would silently undo that declaration.
@@ -1896,7 +1896,7 @@ def register_from_models_document(
 
             if model_type == "embedding" and embedding_adapters is not None:
                 # Embedding models bypass the weighted FixedRouter. Register
-                # the routes (in YAML order) as an ordered fallback chain: the
+                # the routes (in catalog order) as an ordered fallback chain: the
                 # /v1/embeddings endpoint tries the primary first and falls
                 # through to later routes (e.g. a staging canary) only when an
                 # earlier one fails. A single-route model keeps using its plain

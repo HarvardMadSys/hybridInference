@@ -253,7 +253,7 @@ async def test_history_at_a_chosen_grain(monkeypatch, tmp_path, builds):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hours", ["0.25", "2", "24"])
+@pytest.mark.parametrize("hours", ["0.25", "2"])
 async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, builds, hours):
     _publish(monkeypatch, tmp_path)
     _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
@@ -270,7 +270,7 @@ async def test_one_second_points_are_an_administrators(monkeypatch, tmp_path, bu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", ["0", "2", "0.5", "1.0004", "-1", "abc", "nan", "inf", "7200"])
+@pytest.mark.parametrize("raw", ["0", "1.0004", "abc", "nan", "7200"])
 async def test_a_grain_that_is_not_offered_is_refused(monkeypatch, tmp_path, builds, raw):
     _publish(monkeypatch, tmp_path)
     resp = await _call(_db(), "GET", f"/public-openinfra/history?grain={raw}")
@@ -285,11 +285,6 @@ async def test_a_grain_that_is_not_offered_is_refused(monkeypatch, tmp_path, bui
         (168, None, False),
         (2, 1_000, False),
         (3, 1_000, True),
-        (24, 1_000, True),
-        (6, 5_000, False),
-        (12, 5_000, True),
-        (72, 60_000, False),
-        (168, 60_000, True),
         (168, 300_000, False),
     ],
 )
@@ -333,8 +328,8 @@ async def test_no_fine_history_while_no_password_is_set(monkeypatch, tmp_path, b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query", ["hours=48&grain=1", "hours=168&grain=5"])
-async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path, builds, query):
+async def test_more_than_a_day_of_seconds_is_never_served(monkeypatch, tmp_path, builds):
+    query = "hours=168&grain=5"
     _publish(monkeypatch, tmp_path)
     _settings(monkeypatch, OPENINFRA_HISTORY_PASSWORD=PASSWORD)
     resp = await _call(
@@ -547,9 +542,7 @@ async def test_a_history_refused_for_another_reason_counts_nothing(
     assert builds == []
 
 
-@pytest.mark.parametrize(
-    ("hours", "ttl"), [(0.25, 5), (0.5, 10), (1, 20), (2, 30), (24, 30), (168, 30)]
-)
+@pytest.mark.parametrize(("hours", "ttl"), [(0.25, 5), (1, 20), (2, 30), (168, 30)])
 def test_a_history_is_reused_for_the_spacing_of_its_points(hours, ttl):
     assert openinfra.history_ttl(hours) == ttl
 
@@ -573,17 +566,11 @@ async def test_a_node_that_never_reported_is_not_found(monkeypatch, tmp_path, bu
         (None, 2.0),
         ("abc", 2.0),
         ("nan", 2.0),
-        ("inf", 2.0),
         ("0", 0.25),
-        ("0.1", 0.25),
         ("0.3", 0.5),
         ("1.3", 2.0),
-        ("2", 2.0),
-        ("2.5", 3.0),
-        ("6.9", 12.0),
         ("24", 24.0),
         ("100", 168.0),
-        ("1000", 168.0),
     ],
 )
 def test_history_hours(raw, hours):

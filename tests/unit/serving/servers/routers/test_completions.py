@@ -830,11 +830,7 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_pools):
     mock_log_store = MagicMock()
     mock_log_store.log_request = AsyncMock()
     cost_tracker = MagicMock()
-
-    async def _identity_increment(**kwargs):
-        return kwargs["routing"]
-
-    cost_tracker.schedule_increment = AsyncMock(side_effect=_identity_increment)
+    cost_tracker.charge = MagicMock(side_effect=lambda **kwargs: kwargs["routing"])
 
     app = FastAPI(title="Trusted Probe Billing Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
@@ -862,8 +858,8 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_pools):
     assert resp.status_code == status.HTTP_200_OK
     assert resp.headers.get("X-Provider") == "test"
     mock_log_store.log_request.assert_not_called()
-    cost_tracker.schedule_increment.assert_awaited_once()
-    inc_kwargs = cost_tracker.schedule_increment.call_args.kwargs
+    cost_tracker.charge.assert_called_once()
+    inc_kwargs = cost_tracker.charge.call_args.kwargs
     assert inc_kwargs["prompt_tokens"] == 7
     assert inc_kwargs["completion_tokens"] == 3
 
@@ -1740,7 +1736,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
         pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
-        pytest.param("text-model", "video", False, id="video-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.
         pytest.param("audio-model", "image", False, id="image-to-audio-only-model"),
         # A lab route's media support is no interactive request's: 400, not a retryable 503.

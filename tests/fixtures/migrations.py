@@ -162,6 +162,18 @@ async def ensure_api_logs_tables(conn: Any) -> None:
         await conn.execute(statement)
 
 
+async def copy_hard_delete_tables(conn: Any) -> None:
+    """Add to :func:`ensure_api_logs_tables` the others a hard delete of an account's data purges."""
+    for table in (
+        "alert_history_events",
+        "experiment_results",
+        "api_log_retained_language",
+        "api_log_retained_client",
+        "email_broadcast_recipients",
+    ):
+        await conn.execute(f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL)")
+
+
 async def prepare_current_schema(conn: Any) -> None:
     """Build the current schema in a fixture's private search path.
 

@@ -105,11 +105,6 @@ def _make_session(
         completions_logger = MagicMock(spec=CompletionsLogger)
     if cost_tracker is None:
         cost_tracker = MagicMock(spec=CostTracker)
-
-        async def _identity_increment(**kwargs):
-            return kwargs["routing"]
-
-        cost_tracker.schedule_increment = AsyncMock(side_effect=_identity_increment)
         cost_tracker.charge = MagicMock(side_effect=lambda **kwargs: kwargs["routing"])
     if pricing_lookup is None:
         pricing_lookup = MagicMock(spec=PricingLookup)

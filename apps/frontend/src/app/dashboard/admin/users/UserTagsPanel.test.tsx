@@ -101,6 +101,31 @@ describe('the draft', () => {
   });
 });
 
+describe('a tag whose amounts could not be converted', () => {
+  // A set quota reads 0 and an unset one is empty.
+  const flagged = draftOf({ ...lab, quota_daily_cost: 0, amounts_need_review: true });
+  const both = { ...flagged, quotaMonthly: '0' };
+
+  it('sends both quotas once either was entered again', () => {
+    expect(draftWrite({ ...flagged, quotaDaily: '12' }, flagged, 'USD', true)).toEqual({
+      quota_daily_cost: 12,
+      quota_monthly_cost: null,
+      currency: 'USD',
+    });
+    expect(draftWrite({ ...flagged, description: 'x' }, flagged, 'USD', true)).toEqual({
+      description: 'x',
+    });
+  });
+
+  it('refuses to save a quota left at its unread 0', () => {
+    expect(draftError({ ...flagged, quotaDaily: '12' }, false, flagged)).toBeNull();
+    expect(draftError({ ...both, quotaDaily: '12' }, false, both)).toMatch(/monthly quota again/);
+    expect(draftError({ ...both, quotaDaily: '12', quotaMonthly: '0.00' }, false, both)).toBeNull();
+    expect(draftError({ ...both, quotaDaily: '12', quotaMonthly: '' }, false, both)).toBeNull();
+    expect(draftError({ ...both, description: 'x' }, false, both)).toBeNull();
+  });
+});
+
 it('lists the tags with their members, and a tag shows its members in the table', async () => {
   vi.mocked(listUserTags).mockResolvedValue({ tags: [unattended, lab], currency: 'USD' });
   const onShowMembers = renderPanel();

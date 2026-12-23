@@ -593,8 +593,6 @@ class RouteWiseRouter:
         self.reference_api_price = self._parse_reference_api_price(config.reference_api_price)
         self.route_candidates: dict[str, list[RouteProviderCandidate]] = {}
         self._model_routewise_pools: dict[str, str] = {}
-        self.classified: dict[str, list[tuple[Any, float, ProviderType]]] = {}
-        self._adapter_provider_type: dict[int, ProviderType] = {}
         self._endpoint_adapter: dict[str, Any] = {}
         self._endpoint_models: dict[str, set[str]] = {}
         # Canonical model ids with at least one quota route. The envelope is
@@ -762,10 +760,8 @@ class RouteWiseRouter:
     def _rebuild_from_route_table(self) -> None:
         existing_latency_profiles = self._latency_profiles
         existing_latency_history_priors_ms = self._latency_history_priors_ms
-        self.classified = {}
         self.route_candidates = {}
         self._model_routewise_pools = {}
-        self._adapter_provider_type = {}
         self._endpoint_adapter = {}
         self._endpoint_models = {}
         self._quota_bearing_models = set()
@@ -779,7 +775,6 @@ class RouteWiseRouter:
                 self._quota_bearing_models.add(model_id)
             for candidate in candidates:
                 adapter = candidate.adapter
-                self._adapter_provider_type[id(adapter)] = candidate.provider_type
                 endpoint_id = candidate.endpoint_id
                 self._endpoint_adapter[endpoint_id] = adapter
                 self._endpoint_models.setdefault(endpoint_id, set()).add(model_id)
@@ -799,10 +794,8 @@ class RouteWiseRouter:
     def refresh_route_table(self) -> None:
         """Rebuild under the decision lock, preserving prior valid state if validation fails."""
         with self._route_commit_lock:
-            prev_classified = self.classified
             prev_route_candidates = self.route_candidates
             prev_model_pools = self._model_routewise_pools
-            prev_adapter_provider_type = self._adapter_provider_type
             prev_endpoint_adapter = self._endpoint_adapter
             prev_endpoint_models = self._endpoint_models
             prev_quota_bearing_models = self._quota_bearing_models
@@ -824,10 +817,8 @@ class RouteWiseRouter:
             try:
                 self._rebuild_from_route_table()
             except Exception:
-                self.classified = prev_classified
                 self.route_candidates = prev_route_candidates
                 self._model_routewise_pools = prev_model_pools
-                self._adapter_provider_type = prev_adapter_provider_type
                 self._endpoint_adapter = prev_endpoint_adapter
                 self._endpoint_models = prev_endpoint_models
                 self._quota_bearing_models = prev_quota_bearing_models
@@ -1351,10 +1342,6 @@ class RouteWiseRouter:
             candidates = build_provider_candidates(model_id, effective_route.adapters)
             self._warn_on_route_weights(model_id, candidates)
             self.route_candidates[model_id] = candidates
-            self.classified[model_id] = [
-                (candidate.adapter, candidate.weight, candidate.provider_type)
-                for candidate in candidates
-            ]
             pools = {candidate.routewise_pool for candidate in candidates}
             if len(pools) == 1:
                 self._model_routewise_pools[model_id] = next(iter(pools))
@@ -1378,7 +1365,7 @@ class RouteWiseRouter:
         0 is a full candidate, so a route weighted for a small share -- a staging
         canary, a last-resort fallback -- can take all of the traffic. The
         admin switch to RouteWise refuses such a weighting; one that arrives
-        another way (``models.yaml``, a weight override, an added route) is
+        another way (the model catalog, a weight override, an added route) is
         logged here instead, once for each weighting seen.
         """
         weights = {candidate.weight for candidate in candidates}
@@ -2569,7 +2556,7 @@ class RouteWiseRouter:
         """Say *why* the solve came back empty, in the terms the client needs.
 
         A bare ValueError here maps to a 500 and reads, to an operator, as a
-        models.yaml mistake -- which is right only when the model genuinely has
+        catalog mistake -- which is right only when the model genuinely has
         no usable route. A provider recovery produces the same empty solve for a
         wholly transient reason: every endpoint is open, or one is being probed
         and this caller is not the prober. That is the condition FixedRouter
@@ -2641,7 +2628,7 @@ class RouteWiseRouter:
     ) -> str:
         """Return each endpoint the latest solve passed over, with its reason.
 
-        Listed in route order, the order an operator reads ``models.yaml`` in;
+        Listed in route order, the order the model catalog lists them in;
         an endpoint a route refresh has since removed sorts after the rest.
         """
         order = {
@@ -2682,7 +2669,7 @@ class RouteWiseRouter:
             trace.request_id = str(request_id)
 
         with self._route_commit_lock:
-            if model_id not in self.classified:
+            if model_id not in self.route_candidates:
                 if self._model_scope is not None and model_id in self._model_scope:
                     return None
                 raise ValueError(f"RouteWiseRouter has no route for model '{model_id}'")

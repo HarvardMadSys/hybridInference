@@ -7,7 +7,6 @@ test and avoids hidden global state.
 
 from __future__ import annotations
 
-import asyncio
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -17,15 +16,17 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from serving import organizations
 from serving.audit import AuditActor
-from serving.auth.browser_sessions import email_verification_required
+from serving.auth.browser_sessions import email_verification_required, identity_unverified
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
+from serving.routing_runtime.refresh import (
+    model_router_transition_lock as _runtime_model_router_transition_lock,
+)
 from serving.user_tags import tag_context
 from serving.utils import shared_secrets
 from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
-from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip
 
 logger = get_logger(__name__)
@@ -67,6 +68,7 @@ def auth_database_detail() -> str:
 
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Mapping
 
     import asyncpg
@@ -179,10 +181,7 @@ def model_router_transition_lock(
     canonical_model_id: str,
 ) -> asyncio.Lock:
     """Return the process-local mutation lock for one canonical model."""
-    return services.model_router_transition_locks.setdefault(
-        canonical_model_id,
-        asyncio.Lock(),
-    )
+    return _runtime_model_router_transition_lock(services, canonical_model_id)
 
 
 async def get_services(request: Request) -> AppServices:
@@ -233,7 +232,7 @@ async def get_response_store(
 async def get_batch_store(
     services: AppServices = Depends(get_services),
 ) -> BatchStore | None:
-    """Dependency to obtain the batch job store (if configured)."""
+    """Dependency to obtain the batch job store, whatever ``BATCH_ENABLED`` says."""
     return getattr(services, "batch_store", None)
 
 
@@ -249,13 +248,6 @@ async def get_batch_webhook_store(
 ) -> BatchWebhookStore | None:
     """Dependency to obtain the batch webhook store (if configured)."""
     return getattr(services, "batch_webhook_store", None)
-
-
-async def get_batch_store_for_purge(
-    services: AppServices = Depends(get_services),
-) -> BatchStore | None:
-    """Dependency to obtain the batch store an erasure must purge, whatever ``BATCH_ENABLED`` says."""
-    return getattr(services, "batch_store", None)
 
 
 async def get_batch_model_limits(
@@ -516,10 +508,7 @@ async def _session_account(
             await organizations.suspended_organization_of(op_store, user_id), plain=True
         )
 
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user_row.get("email") and not user_row["email_verified"]
-    ) or phone_identity_unverified(user_row):
+    if identity_unverified(user_row, require_verification=await email_verification_required()):
         raise HTTPException(
             status_code=403,
             detail="Email not verified. Please check your email for the verification link.",
@@ -613,10 +602,7 @@ async def admit_admin_session(request: Request, op_store: Any, payload: dict[str
     user_row = await op_store.get_user_by_id(user_id)
     if not user_row or user_row["status"] != "active":
         raise HTTPException(status_code=403, detail="Admin account is no longer active.")
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user_row.get("email") and not user_row["email_verified"]
-    ) or phone_identity_unverified(user_row):
+    if identity_unverified(user_row, require_verification=await email_verification_required()):
         raise HTTPException(
             status_code=403,
             detail="Email not verified. Please verify your email to continue.",

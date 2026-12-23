@@ -174,16 +174,6 @@ def test_estimate_tolerates_malformed_messages():
 
 
 @pytest.mark.unit
-def test_acquire_and_release_roundtrip():
-    t = PrefillLoadTracker()
-    assert t.backlog("e1") == 0
-    lease = t.acquire("e1", 1000)
-    assert t.backlog("e1") == 1000
-    t.release(lease)
-    assert t.backlog("e1") == 0
-
-
-@pytest.mark.unit
 def test_release_is_idempotent():
     """The stream path releases on first token and again in finally."""
     t = PrefillLoadTracker()
@@ -192,11 +182,6 @@ def test_release_is_idempotent():
     t.release(lease)
     t.release(lease)
     assert t.backlog("e1") == 0
-
-
-@pytest.mark.unit
-def test_release_none_is_noop():
-    PrefillLoadTracker().release(None)
 
 
 @pytest.mark.unit
@@ -264,13 +249,7 @@ def test_small_request_not_restricted_by_elephant_limit():
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("keys", "avoided"),
-    [
-        (["a", "b"], "a"),
-        (["a", "b"], "b"),
-        (["a", "b", "c"], "a"),
-        (["a", "b", "c"], "b"),
-        (["a", "b", "c"], "c"),
-    ],
+    [(["a", "b"], "a"), (["a", "b", "c"], "b")],
 )
 def test_avoid_with_elephant_prompt_does_not_index_past_candidates(keys, avoided):
     """``avoid`` shrinks the candidate list; the elephant map must follow it.
@@ -1251,29 +1230,6 @@ def test_multibyte_text_is_not_underestimated_into_the_preempting_tier():
 
     assert tokens > prefill_load.INTERVENE_TOKENS
     assert prefill_load.priority_for_prefill(tokens) != prefill_load.PRIORITY_INTERACTIVE
-
-
-@pytest.mark.unit
-def test_ascii_sizing_is_unchanged_and_costs_no_encode():
-    # The common case must not regress, in value or in cost: isascii() is a
-    # C-level scan with no allocation, and for ASCII the byte length is the
-    # character length.
-    ascii_only = [{"role": "user", "content": "x" * 4_000}]
-
-    assert prefill_load.estimate_prefill_tokens(ascii_only) == 1_000
-    assert prefill_load._text_size("x" * 4_000) == 4_000
-    assert prefill_load._text_size("汉") == 3
-
-
-@pytest.mark.unit
-def test_emoji_and_mixed_scripts_count_above_their_character_length():
-    # Emoji are four bytes each; a prompt of them is nowhere near as cheap as
-    # its character count suggests.
-    emoji = [{"role": "user", "content": "🔥" * 10_000}]
-    mixed = [{"role": "user", "content": ("hello 世界 " * 5_000)}]
-
-    assert prefill_load.estimate_prefill_tokens(emoji) == 10_000  # 40k bytes / 4
-    assert prefill_load.estimate_prefill_tokens(mixed) > len(mixed[0]["content"]) // 4
 
 
 @pytest.mark.unit

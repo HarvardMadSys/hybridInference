@@ -102,11 +102,6 @@ log = logging.getLogger(__name__)
 
 _REQUEST_LOG_LOGGER = "serving.servers.middleware.request_log"
 
-#: How often to look for breaches nothing is evaluating any more. Well under the
-#: tracker's own staleness threshold so a stale incident closes promptly rather
-#: than at the next multiple of a long interval.
-_STALE_SWEEP_INTERVAL_SEC = 60
-
 # 429 covers quota-exceeded and concurrency-limit rejections — expected user-facing
 # rate limiting, not service failures, so excluded from the failure-rate alert.
 #
@@ -2009,7 +2004,7 @@ class AlertEngine:
         # would leave incidents open forever. This sweep is what closes them.
         scheduled = self._scheduler.add_job(
             self._sweep_stale_breaches,
-            trigger=IntervalTrigger(seconds=_STALE_SWEEP_INTERVAL_SEC),
+            trigger=IntervalTrigger(seconds=_alerts._STALE_SWEEP_INTERVAL_SEC),
             id="alert_stale_breach_sweep",
             replace_existing=True,
         )
@@ -2023,7 +2018,7 @@ class AlertEngine:
         """Run the stale-breach sweep without an external scheduler."""
         while True:
             try:
-                await asyncio.sleep(_STALE_SWEEP_INTERVAL_SEC)
+                await asyncio.sleep(_alerts._STALE_SWEEP_INTERVAL_SEC)
                 await sweep_stale_breaches()
             except asyncio.CancelledError:
                 raise

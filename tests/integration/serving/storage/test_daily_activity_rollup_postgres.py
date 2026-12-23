@@ -103,6 +103,7 @@ async def db():
     try:
         async with pool.acquire() as conn:
             await mig.ensure_api_logs_tables(conn)
+            await mig.copy_hard_delete_tables(conn)
             settled = await conn.fetchval(f"SELECT {user_usage_rollup.SETTLED_DAY_SQL}")
             today = await conn.fetchval("SELECT (NOW() AT TIME ZONE 'UTC')::date")
         yield pool, PostgresLogStore(pool, fence_secret=_FENCE_SECRET), settled, today

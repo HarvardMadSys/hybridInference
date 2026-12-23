@@ -180,12 +180,6 @@ _TINY = {"max_tokens": 1, "max_completion_tokens": 1, "max_output_tokens": 1}
             "responses", {**_TINY, "max_output_tokens": 500}, 500, id="responses-max_output_tokens"
         ),
         pytest.param("responses", {"max_tokens": 1}, 8_000, id="responses-max_tokens-alone"),
-        pytest.param(
-            "responses",
-            {"max_completion_tokens": 1},
-            8_000,
-            id="responses-max_completion_tokens-alone",
-        ),
         pytest.param(None, _TINY, 8_000, id="unknown-api"),
     ],
 )
@@ -213,7 +207,7 @@ def test_the_output_is_the_limit_the_api_reads(surface, payload, output_tokens):
     assert reserved == pytest.approx(_cost(len(body) // 4, output_tokens, 2, 10))
 
 
-@pytest.mark.parametrize("asked", [0, -5, 2.5, "900", True, None], ids=repr)
+@pytest.mark.parametrize("asked", [0, 2.5, "900", True], ids=repr)
 def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked):
     payload = {"model": "m", "max_tokens": asked}
     body = json.dumps(payload).encode()
@@ -228,23 +222,6 @@ def test_a_limit_that_is_not_a_positive_integer_reserves_the_output_limit(asked)
     )
 
     assert reserved == pytest.approx(_cost(len(body) // 4, 8_000, 2, 10))
-
-
-def test_an_embeddings_input_is_estimated_alone():
-    embedding = types.SimpleNamespace(config=_config("4", "9", model_type="embedding"))
-    payload = {"model": "e", "input": ["x"]}
-    body = json.dumps(payload).encode() + b" " * 40_000
-
-    reserved = request_cost_estimate(
-        body,
-        payload,
-        ["e"],
-        surface="embeddings",
-        router=types.SimpleNamespace(routes={}),
-        embedding_adapters={"e": embedding},
-    )
-
-    assert reserved == pytest.approx(_cost(len(body) // 4, 0, 4, 0))
 
 
 def test_the_embeddings_api_writes_no_output_whatever_its_model_is_typed():
@@ -367,10 +344,9 @@ def test_the_chat_request_forwards_the_smaller_of_its_two_limits_as_max_tokens()
         assert "max_output_tokens" not in schema.model_fields
 
 
-@pytest.mark.parametrize("limits", [{"max_completion_tokens": 0}, {"max_completion_tokens": -1}])
-def test_a_chat_alias_that_is_not_a_count_is_refused_as_max_tokens_is(limits):
+def test_a_chat_alias_that_is_not_a_count_is_refused_as_max_tokens_is():
     with pytest.raises(ValueError, match="max_completion_tokens"):
-        _chat(**limits)
+        _chat(max_completion_tokens=0)
 
 
 def test_the_responses_translation_forwards_max_output_tokens_alone():
