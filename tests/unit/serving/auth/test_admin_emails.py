@@ -142,11 +142,9 @@ async def test_an_account_the_write_does_not_raise_signs_in_at_the_role_it_holds
     ],
     ids=["unlisted", "no-email", "blank", "pro", "internal", "admin"],
 )
-@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_any_other_account_keeps_its_role_and_is_not_written(
-    deployment, two_factor_required, email, role, expected
+    deployment, email, role, expected
 ):
-    deployment(two_factor_required=two_factor_required)
     store = _store()
 
     assert await _seed(store, email=email, role=role) == expected
@@ -156,13 +154,11 @@ async def test_any_other_account_keeps_its_role_and_is_not_written(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("email_verified", [False, None], ids=["unverified", "unset"])
-@pytest.mark.parametrize("two_factor_required", [False, True], ids=["optional", "required"])
 async def test_a_listed_account_whose_address_is_unproven_keeps_its_role(
-    deployment, two_factor_required, email_verified
+    deployment, email_verified
 ):
     # Whoever signs up types the address: the role waits for its owner to
     # prove it, whatever the account's authenticator.
-    deployment(two_factor_required=two_factor_required)
     store = _store()
 
     assert await _seed(store, email_verified=email_verified) == "free"

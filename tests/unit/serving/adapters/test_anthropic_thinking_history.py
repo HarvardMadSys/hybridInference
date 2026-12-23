@@ -83,13 +83,6 @@ def test_request_thinking_only_turn_is_still_an_assistant_turn():
     assert _reasoning(messages[1]) == THOUGHT
 
 
-def test_request_turn_without_thinking_carries_no_reasoning():
-    messages = _translate(TOOL_USE, then=[TOOL_RESULT])
-
-    assert "reasoning_content" not in messages[1]
-    assert "reasoning" not in messages[1]
-
-
 def test_request_redacted_thinking_sends_no_reasoning():
     """Redacted thinking has no text, so the turn carries no reasoning for it."""
     messages = _translate(

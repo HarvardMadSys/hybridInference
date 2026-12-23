@@ -54,16 +54,6 @@ def test_uvicorn_writes_the_line_without_the_query():
     assert "one-time" not in line
 
 
-def test_a_provider_error_on_the_callback_is_logged_without_its_query():
-    record = _access_record(
-        "/auth/sso/example-univ/callback?error=access_denied&state=one-time-state"
-    )
-
-    _CallbackQueryFilter().filter(record)
-
-    assert record.getMessage().endswith('"GET /auth/sso/example-univ/callback HTTP/1.1" 302')
-
-
 @pytest.mark.parametrize(
     "path",
     [

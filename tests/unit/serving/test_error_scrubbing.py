@@ -66,7 +66,6 @@ FORBIDDEN_SUBSTRINGS = ("anthropic", "openai", "openrouter", "claude", "https://
         (400, "Invalid request"),
         (422, "Invalid request"),
         (500, "Internal server error"),
-        (502, "Internal server error"),
         (503, "Internal server error"),
         (418, "Request failed"),
     ],

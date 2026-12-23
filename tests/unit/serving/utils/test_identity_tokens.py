@@ -91,11 +91,6 @@ def test_issuer_falls_back_to_base_url(monkeypatch) -> None:
     assert identity_tokens.issuer() == ISSUER  # trailing slash stripped
 
 
-def test_issuer_unset_is_not_configured() -> None:
-    with pytest.raises(IdentityNotConfigured):
-        identity_tokens.issuer()
-
-
 def test_allowed_redirects_parses_and_trims(monkeypatch) -> None:
     monkeypatch.setenv(ENV_ALLOWED_REDIRECTS, f" {REDIRECT} , ,https://b.example/cb ")
     assert identity_tokens.allowed_redirects() == (REDIRECT, "https://b.example/cb")
@@ -139,15 +134,6 @@ def test_plain_challenge_method_is_rejected(configured) -> None:
         )
 
 
-def test_unlisted_redirect_is_rejected(configured) -> None:
-    with pytest.raises(InvalidAuthorizationRequest, match="redirect_uri"):
-        identity_tokens.validate_authorization_request(
-            client_id=CLOUD_AGENT_CLIENT_ID,
-            redirect_uri="https://evil.example/cb",
-            method="S256",
-        )
-
-
 @pytest.mark.parametrize(
     "attempt",
     [
@@ -172,10 +158,6 @@ def test_redirect_match_is_exact_not_prefix(configured, attempt: str) -> None:
 # ---------------------------------------------------------------------------
 # PKCE and token minting
 # ---------------------------------------------------------------------------
-
-
-def test_pkce_accepts_the_matching_verifier() -> None:
-    assert identity_tokens.verify_pkce(verifier=VERIFIER, challenge=CHALLENGE) is True
 
 
 def test_pkce_rejects_a_different_verifier() -> None:

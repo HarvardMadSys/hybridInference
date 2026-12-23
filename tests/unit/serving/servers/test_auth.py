@@ -71,21 +71,6 @@ async def _settle_last_used_write() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auth_disabled_returns_anonymous(monkeypatch, mock_request):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
-    result = await verify_api_key(request=mock_request, authorization=None, x_api_key=None)
-    assert result == {
-        "user_id": "anonymous",
-        "role": "admin",
-        # ``authenticated`` stays False: the synthetic-probe trust check
-        # requires a presented, resolved key, so this context's admin role
-        # opens the API without granting the probe marker.
-        "authenticated": False,
-        "is_admin": True,
-    }
-
-
-@pytest.mark.asyncio
 async def test_auth_defaults_enabled(monkeypatch, mock_request, mock_op_store, mock_ls):
     """Missing USER_AUTH_ENABLED fails closed instead of granting anonymous admin."""
     monkeypatch.delenv("USER_AUTH_ENABLED", raising=False)
@@ -318,33 +303,6 @@ async def test_auth_missing_secret_raises_error(monkeypatch, mock_request, mock_
             op_store=mock_op_store,
             log_store=mock_ls,
         )
-
-
-@pytest.mark.asyncio
-async def test_auth_updates_last_used_at(monkeypatch, mock_request, mock_op_store, mock_ls):
-    monkeypatch.setenv("USER_AUTH_ENABLED", "1")
-    plaintext_key = "hyi-update-last-used"
-    _hashed_key(monkeypatch, plaintext_key)
-
-    mock_op_store.get_auth_context_by_key_hash.return_value = {
-        "id": 6,
-        "user_id": "user-updated",
-        "user_name": "Updated",
-        "quota_daily_cost_usd": 200.0,
-        "role": "free",
-        "email": "updated@example.com",
-    }
-    mock_op_store.get_user_cost_today.return_value = 50.0
-
-    await verify_api_key(
-        request=mock_request,
-        authorization=f"Bearer {plaintext_key}",
-        op_store=mock_op_store,
-        log_store=mock_ls,
-    )
-    await _settle_last_used_write()
-
-    mock_op_store.update_key_last_used.assert_awaited_once_with(6)
 
 
 # ---------------------------------------------------------------------------

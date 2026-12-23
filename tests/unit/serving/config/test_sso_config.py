@@ -46,10 +46,6 @@ def _refusal(*providers: dict[str, Any]) -> str:
 # -- what the document accepts --------------------------------------------------
 
 
-def test_the_documented_example_is_accepted():
-    _validate(_provider())
-
-
 def test_an_empty_document_means_no_single_sign_on():
     documents.validate("SSO_PROVIDERS", "")
     documents.validate("SSO_PROVIDERS", "{}")

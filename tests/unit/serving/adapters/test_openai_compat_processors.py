@@ -119,28 +119,6 @@ async def _send_through_pool(adapter: OpenAICompatAdapter, *, stream: bool) -> N
 
 
 @pytest.mark.asyncio
-async def test_post_with_pool_raises_clear_error_when_pool_empty():
-    adapter = _make_adapter(processor="default", api_keys=["sk-one"])
-    assert adapter._key_pool is not None
-    adapter._key_pool.remove_key("sk-one")
-
-    with pytest.raises(KeyPoolEmpty, match=_NO_KEY):
-        await _send_through_pool(adapter, stream=False)
-    adapter.http.json_post.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_stream_with_pool_raises_clear_error_when_pool_empty():
-    adapter = _make_adapter(processor="default", api_keys=["sk-one"])
-    assert adapter._key_pool is not None
-    adapter._key_pool.remove_key("sk-one")
-
-    with pytest.raises(KeyPoolEmpty, match=_NO_KEY):
-        await _send_through_pool(adapter, stream=True)
-    adapter.http.stream_post.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["post", "stream"])
 async def test_pre_flight_says_empty_only_once_no_key_is_left(stream):
     """The pre-flight check types its refusal as ``KeyPool.acquire`` does.

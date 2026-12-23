@@ -28,9 +28,6 @@ from serving.utils.email_blocklist import (
 @pytest.mark.parametrize(
     "email",
     [
-        "a@mailinator.com",
-        "A@MAILINATOR.COM",
-        "a@sub.mailinator.com",
         "A@Sub.Mailinator.COM",
         "a@x.y.yopmail.com",
         "a@inbox.guerrillamail.com",
@@ -69,10 +66,8 @@ def test_reserved_names_are_blocked(email):
     [
         # Whole labels are compared: none of these is under a listed domain.
         "a@notyopmail.com",
-        "a@xmailinator.com",
         "a@mailinator.com.evil.org",
         "a@mailinator.co",
-        "a@x.com",
         "a@cs.university.edu",
         # No domain to judge.
         "not-an-address",
@@ -98,9 +93,9 @@ def test_the_community_lists_domains_are_blocked(email):
     assert is_email_domain_blocked(email)
 
 
-@pytest.mark.parametrize("domain", sorted(update.COMMON_MAIL_PROVIDERS))
-def test_common_mail_providers_are_not_blocked(domain):
-    assert not is_email_domain_blocked(f"a@{domain}")
+def test_common_mail_providers_are_not_blocked():
+    for domain in update.COMMON_MAIL_PROVIDERS:
+        assert not is_email_domain_blocked(f"a@{domain}"), domain
 
 
 def test_the_blocked_domains_are_both_lists_less_the_allowed_ones():

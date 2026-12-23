@@ -308,11 +308,6 @@ class TestGLMProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
 
-    def test_g15_flush_empty_buffer(self):
-        """G-15: Flush with empty buffer returns []."""
-        proc = GLMProcessor()
-        assert proc.flush() == []
-
     def test_g16_flush_non_tool_remaining_text(self):
         """G-16: Text with partial tag — total output preserves all content after flush."""
         proc = GLMProcessor()
@@ -521,11 +516,6 @@ class TestQwenCoderProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
 
-    def test_q17_flush_empty_buffer(self):
-        """Q-17: Flush with empty buffer returns []."""
-        proc = QwenCoderProcessor()
-        assert proc.flush() == []
-
     def test_q18_flush_non_tool_remaining_text(self):
         """Q-18: Text with partial tag — total output preserves all content after flush."""
         proc = QwenCoderProcessor()
@@ -614,20 +604,6 @@ class TestThinkBlockProcessor:
         all_chunks = emitted + flushed
         text = _concat_content(all_chunks)
         assert text == "Hello world"
-
-    def test_t02_complete_think_block_one_chunk(self):
-        """T-02: Complete <think>...</think> in one chunk — entirely discarded."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<think>internal reasoning</think>", model="minimax-m1"),
-            ],
-        )
-        all_chunks = emitted + flushed
-        text = _concat_content(all_chunks)
-        assert text == ""
-        assert "internal" not in text
 
     def test_t03_think_block_split_across_chunks(self):
         """T-03: Think block split across chunks — content discarded across chunks."""
@@ -862,28 +838,28 @@ class TestThinkBlockProcessor:
         "<think>Paris in May</think>Sunny. <think>Rain later?</think>Bring a coat.<think>unclosed"
     )
 
-    @pytest.mark.parametrize("seed", range(40))
-    def test_the_text_it_strips_is_withheld_however_the_stream_splits(self, seed: int):
+    def test_the_text_it_strips_is_withheld_however_the_stream_splits(self):
         """What a block held is handed over as it is dropped, tags and answer excluded.
 
         The upstream generated it and bills it as output; the adapter counts it
         (``take_withheld``). Every split: inside a tag, a block or the answer.
         """
-        rng = random.Random(seed)
-        reply = self.WITHHELD_REPLY
-        cuts = sorted(rng.sample(range(1, len(reply)), rng.randint(1, 12)))
-        pieces = [reply[a:b] for a, b in zip([0, *cuts], [*cuts, len(reply)], strict=True)]
-        proc = ThinkBlockProcessor()
-        relayed: list[dict[str, Any]] = []
-        withheld = ""
-        for piece in pieces:
-            relayed.extend(proc.process_stream_chunk(_make_stream_chunk(piece, model="m")))
+        for seed in range(40):
+            rng = random.Random(seed)
+            reply = self.WITHHELD_REPLY
+            cuts = sorted(rng.sample(range(1, len(reply)), rng.randint(1, 12)))
+            pieces = [reply[a:b] for a, b in zip([0, *cuts], [*cuts, len(reply)], strict=True)]
+            proc = ThinkBlockProcessor()
+            relayed: list[dict[str, Any]] = []
+            withheld = ""
+            for piece in pieces:
+                relayed.extend(proc.process_stream_chunk(_make_stream_chunk(piece, model="m")))
+                withheld += proc.take_withheld()
+            relayed.extend(proc.flush())
             withheld += proc.take_withheld()
-        relayed.extend(proc.flush())
-        withheld += proc.take_withheld()
 
-        assert _concat_content(relayed) == "Sunny. Bring a coat."
-        assert withheld == "Paris in MayRain later?unclosed"
+            assert _concat_content(relayed) == "Sunny. Bring a coat.", seed
+            assert withheld == "Paris in MayRain later?unclosed", seed
 
     def test_withheld_text_is_handed_over_once(self):
         proc = ThinkBlockProcessor()

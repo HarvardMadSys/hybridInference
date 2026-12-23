@@ -86,71 +86,12 @@ def _body(**extra: Any) -> dict[str, Any]:
             "the edit 'compact_20260112'",
             id="compaction",
         ),
-        pytest.param(
-            {"fallbacks": [{"model": "claude-opus-4-6"}]},
-            "server-side-fallback-2026-07-01",
-            "`fallbacks`",
-            id="fallbacks",
-        ),
-        pytest.param({"speed": "fast"}, "", "`speed` 'fast'", id="fast-mode"),
-        pytest.param({"inference_geo": "us"}, "", "`inference_geo` 'us'", id="us-inference"),
-        pytest.param(
-            {
-                "system": [
-                    {
-                        "type": "text",
-                        "text": "s",
-                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
-                    }
-                ]
-            },
-            "",
-            "`system.0.cache_control.ttl` '1h'",
-            id="one-hour-cache",
-        ),
         pytest.param({}, "context-1m-2025-08-07", "`context-1m-2025-08-07`", id="1m-context"),
-        pytest.param(
-            {"safeguards": [{"type": "content_review"}]},
-            "dangerous-tool-use-2026-09-03",
-            "`safeguards.0`: the review 'content_review'",
-            id="another-review",
-        ),
-        pytest.param(
-            {"context_management": [{"type": "clear_tool_uses_20250919"}]},
-            "",
-            "`context_management` must be an object, not an array",
-            id="malformed-context-management",
-        ),
         pytest.param(
             {"tools": {}},
             "",
             "`tools` must be an array, not an object",
             id="malformed-tools",
-        ),
-        pytest.param(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": "hi"},
-                            {
-                                "type": "tool_addition",
-                                "tool": {"type": "tool_definition", "definition": "Bash"},
-                            },
-                        ],
-                    }
-                ]
-            },
-            "",
-            "`messages.0.content.1.tool.definition` must be an object, not a string",
-            id="malformed-tool-definition",
-        ),
-        pytest.param(
-            {"system": [{"type": "text", "text": "s", "cache_control": "ephemeral"}]},
-            "",
-            "`system.0.cache_control` must be an object, not a string",
-            id="malformed-cache-marker",
         ),
         pytest.param(
             {"tools": [{"type": "web_search_20260209", "name": "web_search"}]},

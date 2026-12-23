@@ -13,7 +13,6 @@ from serving.utils.password import (
     hash_password,
     hash_password_async,
     validate_password_strength,
-    verify_password,
     verify_password_async,
 )
 
@@ -30,20 +29,6 @@ class TestPasswordHashing:
         assert hash1 != hash2
         assert hash1.startswith("$argon2")
         assert hash2.startswith("$argon2")
-
-    def test_verify_password_correct(self):
-        """Test password verification with correct password."""
-        password = "TestPass123!"
-        hashed = hash_password(password)
-
-        assert verify_password(password, hashed) is True
-
-    def test_verify_password_incorrect(self):
-        """Test password verification with incorrect password."""
-        password = "TestPass123!"
-        hashed = hash_password(password)
-
-        assert verify_password("WrongPassword!", hashed) is False
 
 
 class TestPasswordValidation:

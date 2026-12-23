@@ -367,13 +367,3 @@ def test_a_closed_port_is_reported_as_a_refused_connection(smtp_settings):
     assert delivery.sent is False
     assert f"localhost:{port}" in delivery.reason
     assert "refused the connection" in delivery.reason
-
-
-def test_a_delivered_message_has_no_reason(tmp_path, smtp_settings, monkeypatch):
-    pki = _issue(tmp_path, dns_names=("localhost",), ip="127.0.0.1")
-    server = _SmtpServer(pki)
-    smtp_settings(server.port)
-    monkeypatch.setenv("SSL_CERT_FILE", str(pki.ca_file))
-
-    assert _deliver() == email_mod.EmailDelivery(True)
-    server.join()

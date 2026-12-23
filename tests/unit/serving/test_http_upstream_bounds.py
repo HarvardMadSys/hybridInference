@@ -87,13 +87,17 @@ _TOKENS = [
 ]
 
 
-@pytest.mark.parametrize("seed", range(300))
-def test_the_incremental_parser_frames_every_stream_as_before(seed):
+def test_the_incremental_parser_frames_every_stream_as_before():
     """Same frames, in the same reads, as the parser it replaces.
 
     Random token streams cut at random byte offsets: blank lines and CRLF pairs
     straddling reads, multibyte characters split, frames of every length.
     """
+    for seed in range(300):
+        _frames_as_before(seed)
+
+
+def _frames_as_before(seed):
     rng = random.Random(seed)
     body = b"".join(rng.choice(_TOKENS) for _ in range(rng.randint(0, 80)))
     cuts = sorted(rng.sample(range(len(body) + 1), k=min(len(body) + 1, rng.randint(0, 12))))
@@ -101,8 +105,8 @@ def test_the_incremental_parser_frames_every_stream_as_before(seed):
 
     new, old = SSEParser(), _ReferenceParser()
     for piece in pieces:
-        assert new.feed(piece) == old.feed(piece)
-    assert new.flush() == old.flush()
+        assert new.feed(piece) == old.feed(piece), seed
+    assert new.flush() == old.flush(), seed
 
 
 def test_a_frame_over_the_limit_is_refused():
