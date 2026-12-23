@@ -16,6 +16,8 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildTimeSiteConfig } from '@/config/site-config';
+import type { Locale } from '@/lib/i18n/locales';
+import { catalogTranslator } from '@/lib/i18n/translate';
 import { META_MESSAGE_KEYS } from './contract';
 
 /**
@@ -23,11 +25,16 @@ import { META_MESSAGE_KEYS } from './contract';
  * public routes, and nothing else.
  */
 
-// `/team` renders on the server in the request's language; there is no request
-// here, so it renders in English, the source.
-vi.mock('@/lib/i18n/request.server', () => ({
-  requestTranslator: async () => (_slot: string, fallback: string) => fallback,
-}));
+// There is no request here, so the reader's language is this one: English, the
+// source, unless a test says otherwise.
+const reader = vi.hoisted(() => ({ locale: 'en' as Locale }));
+vi.mock('@/lib/i18n/request.server', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/i18n/request.server')>();
+  return {
+    ...actual,
+    requestTranslator: async () => catalogTranslator(actual.catalogFor(reader.locale)),
+  };
+});
 
 vi.mock('@/config/site-config.server', () => ({
   loadRuntimeSiteConfig: async () => ({
@@ -46,9 +53,9 @@ type GenerateMetadata = () => Promise<Metadata>;
  * on a loaded CI runner takes longer than the default 5s; the suite below that
  * calls it gets the same 60s allowance as this file's type-check tests.
  */
-async function metadataWith(metaMessages: unknown) {
+async function metadataWith(metaMessages: unknown, locale = 'fr') {
   vi.resetModules();
-  vi.doMock('@site-ui/server', () => ({ locale: 'fr', metaMessages }));
+  vi.doMock('@site-ui/server', () => ({ locale, metaMessages }));
   const pages: Record<string, () => Promise<{ generateMetadata: GenerateMetadata }>> = {
     '/': () => import('@/app/page'),
     '/login': () => import('@/app/login/layout'),
@@ -68,6 +75,7 @@ async function metadataWith(metaMessages: unknown) {
 
 afterEach(() => {
   vi.doUnmock('@site-ui/server');
+  reader.locale = 'en';
 });
 
 describe('public page titles', { timeout: 60_000 }, () => {
@@ -89,7 +97,10 @@ describe('public page titles', { timeout: 60_000 }, () => {
       description: 'La page d’accueil de Runtime Console.',
     });
     expect(metadata['/login']).toEqual({ title: 'Connexion | Runtime Console' });
-    expect(metadata['/signup']).toEqual({ description: 'Créer un compte sur Runtime Console.' });
+    expect(metadata['/signup']).toEqual({
+      title: 'Sign Up | Runtime Console',
+      description: 'Créer un compte sur Runtime Console.',
+    });
     expect(metadata['/forgot-password']).toEqual({
       title: 'Mot de passe oublié | Runtime Console',
     });
@@ -125,8 +136,8 @@ describe('public page titles', { timeout: 60_000 }, () => {
       toString: 'not a key',
     });
 
-    expect(metadata['/login']).toEqual({});
-    expect(metadata['/signup']).toEqual({});
+    expect(metadata['/login']).toEqual({ title: 'Log In | Runtime Console' });
+    expect(metadata['/signup']).toEqual({ title: 'Sign Up | Runtime Console' });
   });
 
   it.each([
@@ -135,22 +146,33 @@ describe('public page titles', { timeout: 60_000 }, () => {
   ])('are the console’s when the module %s', async (_case, wording) => {
     const metadata = await metadataWith(wording);
 
-    // Unchanged from a build with no module: the terms page's own title, and
-    // the site's title and description — the root layout's — everywhere else.
-    expect(metadata['/terms']).toEqual({
-      title: 'Terms of Service | Runtime Console',
-      description: 'Terms of Service for Runtime Console.',
+    // The home page's title, and every description but the terms page's, are
+    // the site's: the root layout's.
+    expect(metadata).toEqual({
+      '/': {},
+      '/login': { title: 'Log In | Runtime Console' },
+      '/signup': { title: 'Sign Up | Runtime Console' },
+      '/forgot-password': { title: 'Forgot Password | Runtime Console' },
+      '/reset-password': { title: 'Reset Password | Runtime Console' },
+      '/verify-email': { title: 'Verify Email | Runtime Console' },
+      '/terms': {
+        title: 'Terms of Service | Runtime Console',
+        description: 'Terms of Service for Runtime Console.',
+      },
+      '/team': expect.anything(),
     });
-    for (const path of [
-      '/',
-      '/login',
-      '/signup',
-      '/forgot-password',
-      '/reset-password',
-      '/verify-email',
-    ]) {
-      expect(metadata[path], path).toEqual({});
-    }
+  });
+
+  it.each([
+    ['the reader’s language, with no fixed one', '', 'zh-CN', '登录 | Runtime Console'],
+    ['the module’s fixed language', 'zh-TW', 'en', '登录 | Runtime Console'],
+    ['English, for a fixed one with no catalog', 'fr', 'zh-CN', 'Log In | Runtime Console'],
+  ] as const)('the console words are in %s', async (_case, moduleLocale, readerLocale, title) => {
+    reader.locale = readerLocale;
+
+    const metadata = await metadataWith({}, moduleLocale);
+
+    expect(metadata['/login']).toEqual({ title });
   });
 
   it('are declared for exactly the pages that read them', () => {

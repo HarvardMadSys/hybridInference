@@ -3,7 +3,7 @@ import { publicPageMetadata } from '@/site-ui/meta';
 
 // The page is a client component, and a client component cannot export
 // `generateMetadata`. This segment gives it a title and description: the
-// module's `meta.signup.*` wording when it has some, the site's own otherwise.
+// module's `meta.signup.*` wording when it has some, the console's otherwise.
 export function generateMetadata(): Promise<Metadata> {
   return publicPageMetadata('signup');
 }
