@@ -65,31 +65,40 @@ class RouteStateResolver:
             return self._load_state != "failed"
 
     async def load_all(self) -> bool:
-        """Reload every route state and return whether the snapshot changed."""
-        with self._lock:
-            generation = self._generation
-        try:
-            rows = await self._store.list_all_provider_route_states()
-        except Exception:
+        """Reload every route state and return whether the snapshot changed.
+
+        A local write during the read makes the rows stale, so they are read
+        again: returning would hide a change another process made.
+
+        Raises:
+            RuntimeError: If local writes overlapped every read.
+        """
+        for _attempt in range(3):
             with self._lock:
-                if self._load_state == "never":
-                    self._load_state = "failed"
-            raise
-        states = {
-            (str(row["model_id"]), str(row["route_id"])): RouteState(
-                disabled=bool(row["disabled"]),
-                removed=bool(row["removed"]),
-            )
-            for row in rows
-            if row["disabled"] or row["removed"]
-        }
-        with self._lock:
-            if generation != self._generation:
-                return False
-            changed = states != self._states
-            self._states = states
-            self._load_state = "loaded"
-            return changed
+                generation = self._generation
+            try:
+                rows = await self._store.list_all_provider_route_states()
+            except Exception:
+                with self._lock:
+                    if self._load_state == "never":
+                        self._load_state = "failed"
+                raise
+            states = {
+                (str(row["model_id"]), str(row["route_id"])): RouteState(
+                    disabled=bool(row["disabled"]),
+                    removed=bool(row["removed"]),
+                )
+                for row in rows
+                if row["disabled"] or row["removed"]
+            }
+            with self._lock:
+                if generation != self._generation:
+                    continue
+                changed = states != self._states
+                self._states = states
+                self._load_state = "loaded"
+                return changed
+        raise RuntimeError("local writes kept overlapping the read of the route states")
 
     def get(self, model_id: str, route_id: str) -> RouteState:
         """Return a route's state (enabled when it has none)."""

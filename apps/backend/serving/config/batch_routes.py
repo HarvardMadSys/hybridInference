@@ -118,26 +118,36 @@ class BatchRouteResolver:
             return self._load_state != "failed"
 
     async def load_all(self) -> bool:
-        """Reload every stored choice and return whether the snapshot changed."""
-        with self._lock:
-            generation = self._generation
-        try:
-            rows = await self._store.list_all_provider_route_batch_policies()
-        except Exception:
+        """Reload every stored choice and return whether the snapshot changed.
+
+        A local write during the read makes the rows stale, so they are read
+        again: returning would hide a change another process made.
+
+        Raises:
+            RuntimeError: If local writes overlapped every read.
+        """
+        for _attempt in range(3):
             with self._lock:
-                if self._load_state == "never":
-                    self._load_state = "failed"
-            raise
-        choices = {
-            (str(row["model_id"]), str(row["route_id"])): bool(row["batch_allowed"]) for row in rows
-        }
-        with self._lock:
-            if generation != self._generation:
-                return False
-            changed = choices != self._choices
-            self._choices = choices
-            self._load_state = "loaded"
-            return changed
+                generation = self._generation
+            try:
+                rows = await self._store.list_all_provider_route_batch_policies()
+            except Exception:
+                with self._lock:
+                    if self._load_state == "never":
+                        self._load_state = "failed"
+                raise
+            choices = {
+                (str(row["model_id"]), str(row["route_id"])): bool(row["batch_allowed"])
+                for row in rows
+            }
+            with self._lock:
+                if generation != self._generation:
+                    continue
+                changed = choices != self._choices
+                self._choices = choices
+                self._load_state = "loaded"
+                return changed
+        raise RuntimeError("local writes kept overlapping the read of the batch route choices")
 
     def choice(self, model_id: str, route_id: str) -> bool | None:
         """Return the stored choice for a route, or None when it follows its locality."""
