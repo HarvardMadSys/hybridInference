@@ -230,6 +230,9 @@ describe('HomePage', () => {
           name: 'FreeInference for open-source, research and education',
         }),
       ).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: 'Dashboard' })).toHaveAttribute('href', '/dashboard');
+      expect(screen.queryByRole('link', { name: 'Sign up free' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
       expect(screen.queryByText('Your models')).not.toBeInTheDocument();
       expect(screen.queryByRole('link', { name: 'Admin Console' })).not.toBeInTheDocument();
     },
