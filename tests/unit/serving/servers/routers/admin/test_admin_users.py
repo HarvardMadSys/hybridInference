@@ -1460,6 +1460,19 @@ async def test_an_empty_patch_is_refused(admin_client):
 
 
 @pytest.mark.asyncio
+async def test_a_concurrency_cap_the_column_cannot_hold_is_refused(admin_client):
+    client, op_store, _log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+
+    resp = await client.patch(
+        "/admin/users/u1", headers=AUTH, json={"max_concurrent_requests": 9_999_999_999}
+    )
+
+    assert resp.status_code == 422
+    op_store.update_user_fields.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_a_quota_needs_a_live_key_and_is_written_to_it(admin_client):
     client, op_store, _log_store, _log = admin_client
     op_store.get_user_by_id.return_value = _user_row()
