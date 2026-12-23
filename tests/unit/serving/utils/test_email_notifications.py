@@ -192,7 +192,6 @@ def test_a_bind_link_names_an_account_without_an_email_by_its_username(smtp):
     assert email_mod.send_bind_email_verification(
         "new@example.com",
         "tok-1",
-        "https://api.acme.test",
         account_login_name="admin",
         account_phone="+8613812345678",
     )
@@ -205,7 +204,7 @@ def test_a_bind_link_names_an_account_without_an_email_by_its_username(smtp):
 
 def test_a_bind_link_names_a_phone_account_by_its_last_four_digits(smtp):
     assert email_mod.send_bind_email_verification(
-        "new@example.com", "tok-1", "https://api.acme.test", account_phone="+8613812345678"
+        "new@example.com", "tok-1", account_phone="+8613812345678"
     )
 
     _, parts = _only_message(smtp)
@@ -221,7 +220,7 @@ def test_a_bind_link_names_a_phone_account_by_its_last_four_digits(smtp):
         lambda: email_mod.send_email_changed_email(HOSTILE, "new@example.com"),
         lambda: email_mod.send_account_deleted_email(HOSTILE),
         lambda: email_mod.send_bind_email_verification(
-            "new@example.com", "tok-1", "https://api.acme.test", account_email=HOSTILE
+            "new@example.com", "tok-1", account_email=HOSTILE
         ),
     ],
     ids=["new-address", "old-address", "deleted-address", "binding-account"],

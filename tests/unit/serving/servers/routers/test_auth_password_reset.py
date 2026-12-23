@@ -345,7 +345,7 @@ def _capture_reset_mail(monkeypatch) -> list[tuple[str, str]]:
     monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
     monkeypatch.setattr(
         "serving.utils.email.send_password_reset_email",
-        lambda email, token, base_url: sent.append((email, token)),
+        lambda email, token: sent.append((email, token)),
     )
     return sent
 
@@ -355,7 +355,7 @@ def _capture_verification_mail(monkeypatch) -> list[tuple[str, str]]:
     monkeypatch.setattr("serving.servers.routers.auth_routes.is_email_enabled", lambda: True)
     monkeypatch.setattr(
         "serving.servers.routers.auth_routes.send_verification_email",
-        lambda email, token, base_url: sent.append((email, token)),
+        lambda email, token: sent.append((email, token)),
     )
     return sent
 

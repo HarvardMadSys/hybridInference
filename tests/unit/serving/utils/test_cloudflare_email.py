@@ -201,7 +201,7 @@ def smtp(monkeypatch):
 
 def test_the_selected_cloudflare_transport_carries_account_mail(configured, post, smtp):
     assert email.is_email_enabled()
-    assert email.send_verification_email("user@example.org", "token", "https://api.example.org")
+    assert email.send_verification_email("user@example.org", "token")
 
     smtp.assert_not_called()
     body = post.call_args.kwargs["json"]

@@ -40,6 +40,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from serving.agent_access import AgentAccessPolicyUnavailable, resolve_agent_access_permissions
+from serving.auth import research_consent
 from serving.auth.admin_emails import seed_admin_role
 from serving.auth.cookies import (
     HOST_PREFIX,
@@ -53,11 +54,12 @@ from serving.auth.cookies import (
     session_cookie_name,
 )
 from serving.config.settings import get_settings
-from serving.schemas_auth import AccountSummary, UserInfo
+from serving.schemas_auth import AccountSummary, LoginResponse, UserInfo
 from serving.utils.jwt import (
     create_access_token,
     create_refresh_token,
     generate_ulid,
+    get_access_token_expire_minutes,
     get_refresh_token_expire_days,
 )
 from serving.utils.logging import get_logger
@@ -235,6 +237,32 @@ def identity_unverified(account: dict[str, Any], *, require_verification: bool) 
     return bool(
         require_verification and account.get("email") and not account.get("email_verified")
     ) or phone_identity_unverified(account)
+
+
+async def login_response(
+    op_store: Any, account: dict[str, Any], *, access_token: str, role: str
+) -> LoginResponse:
+    """What a sign-in answers: the token, and the account it is for, signed in now as *role*."""
+    return LoginResponse(
+        access_token=access_token,
+        expires_in=get_access_token_expire_minutes() * 60,
+        user=UserInfo(
+            id=account["id"],
+            email=account.get("email"),
+            login_name=account.get("login_name"),
+            phone=account.get("phone"),
+            phone_verified=account.get("phone_verified", False),
+            has_password=bool(account.get("password_hash")),
+            user_name=account.get("user_name"),
+            role=role,
+            status=account["status"],
+            email_verified=account.get("email_verified", False),
+            is_admin=role == "admin",
+            created_at=account["created_at"],
+            last_login_at=datetime.now(UTC),
+            research_consent_required=await research_consent.consent_pending(op_store, account),
+        ),
+    )
 
 
 def session_live(account: dict[str, Any], *, now: datetime | None = None) -> bool:

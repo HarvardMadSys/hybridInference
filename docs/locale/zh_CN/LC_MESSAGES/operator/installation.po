@@ -254,12 +254,12 @@ msgstr ""
 
 #: ../operator/installation.md:66
 msgid ""
-"Public origin used in signup and password-reset links. Set it behind a "
-"TLS proxy: the server ignores `X-Forwarded-*`, so a blank value builds "
-"`http://…` links"
+"Public origin of this API: trusted for sign-in requests, the default "
+"issuer of identity tokens, and what alerts infer their environment from. "
+"Emails link to `FRONTEND_URL`"
 msgstr ""
-"公开源地址，用于注册和重置密码邮件中的链接。在 TLS 代理之后一定要设置：服务器不解析 `X-Forwarded-*`，留空会生成 "
-"`http://…` 链接"
+"此 API 的公开源地址：登录请求信任该来源，身份令牌默认以它为签发者，告警据此推断环境名称。邮件中的链接使用 "
+"`FRONTEND_URL`"
 
 #: ../operator/installation.md:66
 msgid "`FRONTEND_URL`"

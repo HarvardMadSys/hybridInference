@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from serving.config.settings import get_settings
 from serving.servers.deps import AppServices
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import admin as admin_router, auth_routes, user_routes
@@ -245,7 +246,7 @@ class TestLogin:
         assert seen == ["admin"]
 
     async def test_refresh_works_without_an_email(self, client, op_store, monkeypatch):
-        monkeypatch.setattr(auth_routes.settings, "admin_emails", "someone@example.com")
+        monkeypatch.setattr(get_settings(), "admin_emails", "someone@example.com")
         expires_at = datetime(2099, 1, 1, tzinfo=UTC)
         browsers = op_store.browser_sessions
         browsers.remember_session(

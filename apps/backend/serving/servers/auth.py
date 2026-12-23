@@ -18,6 +18,7 @@ from serving import grants, organizations, quota
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditActor, AuditTarget
 from serving.auth import on_behalf
+from serving.auth.browser_sessions import identity_unverified
 from serving.config.app_config import config_value
 from serving.config.settings import get_settings, has_role
 from serving.config.site_identity import get_site_identity
@@ -67,14 +68,9 @@ from serving.utils import context as req_ctx
 from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
 from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
-from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip_info
 
 logger = get_logger(__name__)
-
-# Quota of a key whose ``quota_daily_cost_usd`` is NULL (rows from before the
-# column existed).
-_DEFAULT_DAILY_QUOTA_USD = 1000.0
 
 #: Seconds after one ``last_used_at`` write for a key during which this process
 #: writes no other. The store's UPDATE carries the same window as a guard, so a
@@ -500,16 +496,7 @@ async def _verification_pending(user: dict[str, Any]) -> bool:
             "RuntimeSettings lookup for signup_require_email_verification failed; "
             f"falling back to env: {exc}"
         )
-    return bool(
-        (require_verification and user.get("email") and not user.get("email_verified"))
-        or phone_identity_unverified(user)
-    )
-
-
-def _daily_quota_usd(identity: dict[str, Any]) -> float:
-    """Return the identity's daily cost quota, the default when the row has none."""
-    quota = identity.get("quota_daily_cost_usd")
-    return _DEFAULT_DAILY_QUOTA_USD if quota is None else float(quota)
+    return identity_unverified(user, require_verification=require_verification)
 
 
 def _key_label(identity: dict[str, Any]) -> str | None:
@@ -769,7 +756,7 @@ async def _gate(
         cost_spent = (
             spent_usd if spent_usd is not None else await op_store.get_user_cost_today(user_id)
         )
-    quota_daily_cost_usd = _daily_quota_usd(identity)
+    quota_daily_cost_usd = quota.resolve_quota(identity.get("quota_daily_cost_usd"))
     check = await _spend_check(
         identity,
         api_key_id=api_key_id,
@@ -1328,7 +1315,7 @@ async def _account_quotas(
     (:meth:`~serving.storage.base.OperationalStore.get_account_quota`):
     losing its keys never lifts a limit an administrator set. A daily quota
     the record leaves NULL is read as its keys read it, the store's default
-    (``_DEFAULT_DAILY_QUOTA_USD``, $1000 a day), while the account holds key
+    (``quota.DEFAULT_DAILY_QUOTA_USD``, $1000 a day), while the account holds key
     rows, revoked ones included: a key added now would carry NULL too. Only
     an account with no daily quota recorded and no key rows -- none ever
     created, or every one deleted outright -- gets what its first key would:
@@ -1778,7 +1765,7 @@ async def authenticate_stored_key(
             op_store, user["user_id"], user, spent_usd=spend_today
         )
         if not policy.native:
-            quota_daily_cost_usd = _daily_quota_usd(user)
+            quota_daily_cost_usd = quota.resolve_quota(user.get("quota_daily_cost_usd"))
             cost_spent = spend_today or 0.0
         else:
             quota_daily_cost_usd = float(policy.to_usd(limit_amount))
@@ -1952,7 +1939,7 @@ async def verify_api_key_for_balance(
     policy = get_accounting_policy()
 
     if not policy.native:
-        quota_daily_cost_usd = _daily_quota_usd(user)
+        quota_daily_cost_usd = quota.resolve_quota(user.get("quota_daily_cost_usd"))
         cost_spent = caller_spend
     else:
         quota_daily_cost_usd = float(policy.to_usd(limit_amount))
@@ -1994,7 +1981,7 @@ async def read_balance_limits(
         user,
         api_key_id=user.get("id"),
         op_store=op_store,
-        quota_daily_cost_usd=_daily_quota_usd(user),
+        quota_daily_cost_usd=quota.resolve_quota(user.get("quota_daily_cost_usd")),
         spent_today_usd=float(cost_spent or 0.0),
     )
     limits["user_id"] = user["user_id"]
@@ -2051,20 +2038,7 @@ async def optional_verify_api_key(
     # is refused, here as on every other route that takes a key.
     _refuse_suspended_organization(request, row)
 
-    require_verification = get_settings().signup_require_email_verification
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-    except Exception as exc:
-        logger.warning(
-            "RuntimeSettings lookup for signup_require_email_verification failed; "
-            f"falling back to env: {exc}"
-        )
-    if (
-        require_verification and row["email"] and not row["email_verified"]
-    ) or phone_identity_unverified(row):
+    if await _verification_pending(row):
         return None
 
     user_role = row["role"] or "free"
