@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const replace = vi.fn();
@@ -437,6 +437,66 @@ describe('AuditTab', () => {
     expect(await screen.findByText('No entries match these filters.')).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole('button', { name: 'Clear filters' })[0]);
     expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log', { scroll: false });
+  });
+
+  describe('typing a user ID', () => {
+    const pause = () => act(async () => void vi.advanceTimersByTime(300));
+    const box = () => screen.getByLabelText('Filter by affected user ID');
+    const type = (value: string) => fireEvent.change(box(), { target: { value } });
+
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('keeps every key and searches once, after a pause', async () => {
+      search = new URLSearchParams('offset=50');
+      render(<AuditTab />);
+      await act(async () => {});
+
+      for (const typed of ['a', 'ab', 'abc']) {
+        type(typed);
+        expect(box()).toHaveValue(typed);
+      }
+      expect(replace).not.toHaveBeenCalled();
+
+      await pause();
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenCalledWith('/dashboard/admin/log?user_id=abc', { scroll: false });
+    });
+
+    it('follows the URL without undoing what is still being typed', async () => {
+      const { rerender } = render(<AuditTab />);
+      await act(async () => {});
+      /** The URL takes a new value: this tab's own update, or one from elsewhere. */
+      const arrive = async (query: string) => {
+        search = new URLSearchParams(query);
+        rerender(<AuditTab />);
+        await act(async () => {});
+      };
+
+      type('abc');
+      await pause();
+      // More is typed before the first search reaches the URL.
+      type('abcd');
+      await arrive('user_id=abc');
+      expect(box()).toHaveValue('abcd');
+      await pause();
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?user_id=abcd', {
+        scroll: false,
+      });
+      await arrive('user_id=abcd');
+      expect(box()).toHaveValue('abcd');
+
+      // The back button.
+      await arrive('user_id=earlier');
+      expect(box()).toHaveValue('earlier');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log', { scroll: false });
+      await arrive('');
+      expect(box()).toHaveValue('');
+      await pause();
+      expect(replace).toHaveBeenCalledTimes(3);
+    });
   });
 
   it('goes straight to a typed page through the URL', async () => {
