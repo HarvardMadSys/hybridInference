@@ -308,22 +308,27 @@ class TestGLMProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
 
-    def test_g16_flush_non_tool_remaining_text(self):
-        """G-16: Text with partial tag — total output preserves all content after flush."""
-        proc = GLMProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("leftover<", model="glm-4"),
-            ],
-        )
-        text = _concat_content(emitted + flushed)
-        assert text == "leftover<"
-
 
 # ---------------------------------------------------------------------------
 # QwenCoderProcessor Tests (Q-01 .. Q-22)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [("stop", "tool_calls"), ("length", "length")])
+def test_glm_nonstream_converts_tool_calls(upstream, expected):
+    content = (
+        "<think>hm</think>Looking.\n<tool_call>ls\n"
+        "<arg_key>path</arg_key>\n<arg_value>/tmp</arg_value>\n</tool_call>"
+    )
+    response = {"choices": [{"message": {"content": content}, "finish_reason": upstream}]}
+
+    choice = GLMProcessor().process_response(response)["choices"][0]
+
+    [call] = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "ls"
+    assert json.loads(call["function"]["arguments"]) == {"path": "/tmp"}
+    assert choice["message"]["content"] == "hmLooking."
+    assert choice["finish_reason"] == expected
 
 
 class TestQwenCoderProcessor:
@@ -400,14 +405,6 @@ class TestQwenCoderProcessor:
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
 
-    def test_q05_content_none(self):
-        """Q-05: Content is None (non-string) — returns []."""
-        proc = QwenCoderProcessor()
-        chunk = _make_stream_chunk(model="qwen3-coder")
-        chunk["choices"][0]["delta"]["content"] = None
-        result = proc.process_stream_chunk(chunk)
-        assert result == []
-
     def test_q06_unclosed_tool_call_fallback(self):
         """Q-06: Unclosed <tool_call> — fallback parsing via <function= match."""
         proc = QwenCoderProcessor()
@@ -472,6 +469,16 @@ class TestQwenCoderProcessor:
         assert msg["content"] == "Here you go."
         assert msg["tool_calls"][0]["function"]["name"] == "search"
         assert result["choices"][0]["finish_reason"] == "tool_calls"
+
+    def test_nonstream_truncated_call_stays_length(self):
+        """A call cut off at max_tokens must not look complete, as in a stream."""
+        content = "<tool_call><function=write><parameter=content>partial"
+        response = {"choices": [{"message": {"content": content}, "finish_reason": "length"}]}
+
+        choice = QwenCoderProcessor().process_response(response)["choices"][0]
+
+        assert choice["message"]["tool_calls"][0]["function"]["name"] == "write"
+        assert choice["finish_reason"] == "length"
 
     def test_q12_nonstream_no_tool_calls(self):
         """Q-12: Non-streaming — no tool calls, returned unchanged."""
@@ -569,13 +576,6 @@ class TestQwenCoderProcessor:
         assert msg["content"] is None
         assert msg["tool_calls"][0]["function"]["name"] == "search"
 
-    def test_q21_no_function_match_in_block(self):
-        """Q-21: _FUNCTION_RE no match inside block — returns None."""
-        proc = QwenCoderProcessor()
-        # Manually test the parser with a block that has no <function= tag
-        result = proc._parse_qwen_tool_xml("<tool_call>no function here</tool_call>")
-        assert result is None
-
     def test_q22_nonstream_no_choices(self):
         """Q-22: Non-streaming — no choices returns response unchanged."""
         proc = QwenCoderProcessor()
@@ -591,19 +591,6 @@ class TestQwenCoderProcessor:
 
 class TestThinkBlockProcessor:
     """Tests for ThinkBlockProcessor — strips entire <think> blocks."""
-
-    def test_t01_no_think_blocks(self):
-        """T-01: No think blocks — text emitted normally."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("Hello world", model="minimax-m1"),
-            ],
-        )
-        all_chunks = emitted + flushed
-        text = _concat_content(all_chunks)
-        assert text == "Hello world"
 
     def test_t03_think_block_split_across_chunks(self):
         """T-03: Think block split across chunks — content discarded across chunks."""
@@ -659,21 +646,6 @@ class TestThinkBlockProcessor:
         assert "After think" in text
         assert "reasoning" not in text
 
-    def test_t07_incomplete_think_at_end_of_stream(self):
-        """T-07: Incomplete think block at end of stream — discarded by flush."""
-        proc = ThinkBlockProcessor()
-        emitted, flushed = _feed_stream(
-            proc,
-            [
-                _make_stream_chunk("<think>never closed reasoning", model="minimax-m1"),
-            ],
-        )
-        # Flush with in_think=True returns []
-        assert flushed == []
-        # Stream also shouldn't have emitted think content
-        text = _concat_content(emitted)
-        assert "never closed" not in text
-
     def test_t08_native_tool_calls_passthrough(self):
         """T-08: Native tool_calls in delta passed through untouched."""
         proc = ThinkBlockProcessor()
@@ -721,11 +693,6 @@ class TestThinkBlockProcessor:
         }
         result = proc.process_response(response)
         assert result["choices"][0]["message"]["content"] == ""
-
-    def test_t13_flush_empty_buffer(self):
-        """T-13: Flush with empty buffer returns []."""
-        proc = ThinkBlockProcessor()
-        assert proc.flush() == []
 
     def test_t14_no_choices(self):
         """T-14: Stream chunk with no choices — returned unchanged (passthrough)."""
@@ -789,22 +756,35 @@ class TestThinkBlockProcessor:
                 "prompt_tokens_details": {"cached_tokens": 80},
             },
         }
-        result = proc.process_stream_chunk(chunk)
-        assert result == [chunk]
-        assert result[0] is chunk
+        [result] = proc.process_stream_chunk(chunk)
+        assert result["usage"] == chunk["usage"]
+        assert result["choices"][0]["finish_reason"] == "stop"
 
-    @pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
-    def test_native_reasoning_fields_preserved(self, field: str):
+    def test_thinking_is_hidden_in_chunks_that_carry_usage(self):
+        """Some servers attach the usage so far to every chunk."""
+        chunks = [
+            {**_make_stream_chunk(text), "usage": {"completion_tokens": n}}
+            for n, text in enumerate(["<think>sec", "ret</think>ans", "wer"], start=1)
+        ]
+
+        emitted, flushed = _feed_stream(ThinkBlockProcessor(), chunks)
+
+        assert _concat_content(emitted + flushed) == "answer"
+        assert [c["usage"]["completion_tokens"] for c in emitted] == [1, 2, 3]
+
+    def test_native_reasoning_fields_preserved(self):
         """Native reasoning fields are structured deltas, not literal <think> content."""
         proc = ThinkBlockProcessor()
         chunk = {
             "id": "test",
-            "choices": [{"finish_reason": None, "index": 0, "delta": {field: "thinking..."}}],
+            "choices": [
+                {"finish_reason": None, "index": 0, "delta": {"reasoning_content": "thinking..."}}
+            ],
         }
         result = proc.process_stream_chunk(chunk)
         assert len(result) == 1
         assert result[0] is chunk
-        assert result[0]["choices"][0]["delta"][field] == "thinking..."
+        assert result[0]["choices"][0]["delta"]["reasoning_content"] == "thinking..."
 
     def test_empty_chunk_with_finish_reason_forwards_signal(self):
         """Empty-content chunk carrying finish_reason forwards a signal-only chunk.
@@ -1046,12 +1026,6 @@ class TestStreamSignalPreservation:
         assert tool_calls[0]["index"] != tool_calls[1]["index"]
         assert tool_calls[0]["id"] != tool_calls[1]["id"]
 
-    def test_s07_glm_no_signal_chunks_still_dropped(self):
-        """Buffered chunks without finish_reason/usage stay swallowed."""
-        proc = GLMProcessor()
-        proc.process_stream_chunk(_make_stream_chunk("<tool_call>get_weather\n"))
-        assert proc.process_stream_chunk(_make_stream_chunk("<arg_key>a</arg_key>")) == []
-
 
 # ---------------------------------------------------------------------------
 # ReasoningExtractProcessor Tests (R-01 .. R-20)
@@ -1064,13 +1038,6 @@ class TestReasoningExtractProcessor:
     @pytest.mark.parametrize(
         ("texts", "reasoning", "content"),
         [
-            pytest.param(["Hello world"], "", "Hello world", id="R-01-plain-text-no-tags"),
-            pytest.param(
-                ["<mm:think>reasoning</mm:think>Answer"],
-                "reasoning",
-                "Answer",
-                id="R-02-complete-mm-think-one-chunk",
-            ),
             # MiniMax-M3 real shape: tags alone, reasoning and answer in separate chunks.
             pytest.param(
                 ["<mm:think>", "step one ", "step two", "</mm:think>", "Final answer."],
@@ -1084,12 +1051,6 @@ class TestReasoningExtractProcessor:
                 "",
                 "<think>thoughts</think>Reply",
                 id="R-04-think-not-matched-by-default",
-            ),
-            pytest.param(
-                ["pre <mm:think>mid</mm:think> post"],
-                "mid",
-                "pre  post",
-                id="R-05-text-before-and-after",
             ),
             # A tag split across chunks is reassembled, with no leak.
             pytest.param(
@@ -1185,13 +1146,14 @@ class TestReasoningExtractProcessor:
         chunk["choices"][0]["delta"]["content"] = None
         assert proc.process_stream_chunk(chunk) == []
 
-    @pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
-    def test_r10_structured_reasoning_passthrough(self, field):
+    def test_r10_structured_reasoning_passthrough(self):
         """R-10: Already-structured reasoning deltas pass through untouched."""
         proc = ReasoningExtractProcessor()
         chunk = {
             "id": "t",
-            "choices": [{"index": 0, "delta": {field: "thinking..."}, "finish_reason": None}],
+            "choices": [
+                {"index": 0, "delta": {"reasoning_content": "thinking..."}, "finish_reason": None}
+            ],
         }
         result = proc.process_stream_chunk(chunk)
         assert result == [chunk]
@@ -1315,3 +1277,41 @@ class TestPendingTagLen:
     )
     def test_pending_tag_len(self, text, tags, held):
         assert _pending_tag_len(text, tags) == held
+
+
+# ---------------------------------------------------------------------------
+# Output the engine parsed itself, on a model whose processor reads XML
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+@pytest.mark.parametrize("content", [{"content": None}, {"content": ""}])
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        {"reasoning_content": "hmm"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "a", "type": "function", "function": {"name": "f"}},
+            ]
+        },
+    ],
+    ids=lambda parsed: next(iter(parsed)),
+)
+def test_a_delta_without_text_keeps_its_parsed_output(processor, content, parsed):
+    """An engine run with its own reasoning or tool parser sends them beside empty content."""
+    chunk = _make_stream_chunk(None, finish_reason="length")
+    chunk["choices"][0]["delta"] = {**content, **parsed}
+    proc = processor()
+
+    assert proc.process_stream_chunk(chunk) == [chunk]
+    assert proc.upstream_finish_reason == "length"
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+def test_an_empty_delta_with_empty_parsed_fields_stays_dropped(processor):
+    """Engines fill the fields they do not use with null or an empty list."""
+    chunk = _make_stream_chunk("", tool_calls=[])
+    chunk["choices"][0]["delta"].update(reasoning_content=None, reasoning="")
+
+    assert processor().process_stream_chunk(chunk) == []

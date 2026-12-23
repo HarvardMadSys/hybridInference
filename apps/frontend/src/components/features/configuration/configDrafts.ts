@@ -411,7 +411,7 @@ export function catalogWithheld(entry: ConfigEntry): boolean {
 }
 
 /**
- * Whether "Mark as secret" applies: a variable from a configuration file, a
+ * Whether "Mark as secret" applies: a variable from the model catalog, a
  * numbered provider key or a custom one (a built-in setting's flag is fixed)
  * that is not secret yet, is not locked, and has a row in the database — a
  * value or a reset — for the flag to stay on.

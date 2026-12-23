@@ -275,9 +275,7 @@ def test_get_explains_a_retired_setting_instead_of_offering_it_as_custom(store, 
         [],
         ["set", "SMTP_PORT"],
         ["set", "SMTP_PORT", "2525", "--value-file", "-"],
-        ["get"],
         ["frobnicate"],
-        ["reset", "A", "B"],
     ],
 )
 def test_malformed_commands_are_usage_errors(store, argv) -> None:

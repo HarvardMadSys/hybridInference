@@ -20,11 +20,20 @@ from serving.servers.routers import admin as admin_router
 from tests.fixtures.audit import ADMIN_ACTOR
 
 
+def _fetchval(*, lock_free: bool = True, swept: date | None = None):
+    """Answer the sweep lock, and the day of an unfinished run."""
+
+    async def _answer(sql, *args):
+        return lock_free if "pg_try_advisory_lock" in sql else swept
+
+    return _answer
+
+
 @pytest.fixture
 def admin_app(mock_db_pools):
     conn = mock_db_pools.pool.acquire.return_value.__aenter__.return_value
     conn.fetch = AsyncMock(return_value=[])
-    conn.fetchval = AsyncMock(return_value=None)
+    conn.fetchval = AsyncMock(side_effect=_fetchval())
     conn.execute = AsyncMock()
     app = FastAPI()
     services = AppServices(router=MagicMock(), db_pools=mock_db_pools, routing_manager=None)
@@ -121,7 +130,7 @@ async def test_a_second_run_is_refused_while_one_runs(admin_app):
         return []
 
     conn.fetch = AsyncMock(side_effect=_fetch)
-    conn.fetchval = AsyncMock(return_value=date(2026, 12, 1))
+    conn.fetchval = AsyncMock(side_effect=_fetchval(lock_free=False, swept=date(2026, 12, 1)))
     resp = await _call(app, "POST", "/admin/user-portraits/run", json={})
     assert resp.status_code == 409
     assert "2026-12-01" in resp.json()["detail"]

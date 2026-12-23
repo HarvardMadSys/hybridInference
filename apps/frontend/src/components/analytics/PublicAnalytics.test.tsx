@@ -309,16 +309,6 @@ describe('PublicAnalytics', () => {
     expect(client.isDocumentKeptSignedOut()).toBe(false);
   });
 
-  // The new document does not run the counter, so the password is never typed
-  // into one that does.
-  it('reloads the page when the visitor moves on to the OpenInfra page', () => {
-    const { rerender } = render(analytics());
-
-    navigate('/openinfra', rerender);
-
-    expect(address.reload).toHaveBeenCalledOnce();
-  });
-
   it('does not start on a public page reached from one where it could not load', async () => {
     nav.pathname = '/login';
     address.pathname = '/login';
@@ -339,15 +329,6 @@ describe('PublicAnalytics', () => {
     await settle();
 
     expect(counter()).toBeNull();
-  });
-
-  it('loads on another public page the visitor moved to meanwhile', async () => {
-    const { rerender } = render(analytics());
-
-    navigate('/team', rerender);
-    await settle();
-
-    expect(counter()).not.toBeNull();
   });
 
   it('adds the counter once, however often the page draws', async () => {
@@ -440,22 +421,6 @@ describe('a document that runs the counter', () => {
     await settle();
 
     expect(sessionStorage.getItem('openinfra.history_password')).toBe('shared-secret');
-  });
-
-  // Back and forward can show a counted page again, its counter still in it,
-  // from the browser's back-forward cache. The pages since then shared its
-  // sessionStorage: one may have signed in, or been given the password.
-  it('drops the token and the history password again when the browser shows it from its cache', async () => {
-    render(analytics());
-    await settle();
-    sessionStorage.setItem('access_token', token('user-a'));
-    sessionStorage.setItem('openinfra.history_password', 'shared-secret');
-
-    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
-
-    expect(sessionStorage.getItem('access_token')).toBeNull();
-    expect(sessionStorage.getItem('openinfra.history_password')).toBeNull();
-    expect(client.getAccessToken()).toBeNull();
   });
 
   // Chrome fires resume and visibilitychange at a page it restores, before

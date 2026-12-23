@@ -162,6 +162,10 @@ describe('the audit log of the organization', () => {
       ],
       ['System', 'Member joined', 'lei.wang@example.edu', 'Signed in through example-univ'],
     ]);
+    // Only a member narrows the log to its own rows.
+    for (const name of ['Platform administrator', 'System', 'Example University']) {
+      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
+    }
   });
 
   it('shows a dash for a row with nothing to add, and an action it does not know as it is', () => {
@@ -289,16 +293,6 @@ describe('the audit log of the organization', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show every member' }));
     expect(asked()).toMatchObject({ member: undefined });
     expect(screen.queryByText(/^Only the events of/)).not.toBeInTheDocument();
-  });
-
-  it('gives no such control for the platform administrator, the system or the organization', () => {
-    answer({ total: 4, entries: ENTRIES });
-
-    render(<AuditLogView />);
-
-    for (const name of ['Platform administrator', 'System', 'Example University']) {
-      expect(screen.queryByRole('button', { name })).not.toBeInTheDocument();
-    }
   });
 
   it('narrows to a kind of event, from the first page', () => {

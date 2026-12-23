@@ -76,6 +76,19 @@ from serving.observability.alert_types import (
     ADMIN_ACTIVITY_ALERT_TYPES,
     ADMIN_ACTIVITY_MAX_MUTE_SECONDS,
 )
+from serving.routing_runtime.errors import RoutingRuntimeError
+from serving.routing_runtime.provider_specs import (
+    config_managed_provider_names as _config_managed_provider_names,
+    config_route_provider_labels,
+    configured_provider_specs as _configured_provider_specs,
+    warn_of_custom_providers_under_reserved_names,
+)
+from serving.routing_runtime.snapshot import (
+    MODEL_REQUIRED_ROLE_SETTING_PREFIX,
+    MODEL_ROUTER_STRATEGIES,
+    MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
+    normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
+)
 from serving.schemas_admin import PROVIDER_DISPLAY_NAME_MAX_LENGTH
 from serving.schemas_config import (
     ConfigBackupAppConfigRow,
@@ -114,21 +127,11 @@ from serving.servers.routers.admin.nimbus import (
     require_stopped as require_nimbus_stopped,
     validate_upstreams as validate_nimbus_upstreams,
 )
-from serving.servers.routers.admin.provider_definitions import (
-    PROVIDER_SLUG_RE,
-    _config_managed_provider_names,
-    _configured_provider_specs,
-    config_route_provider_labels,
-    warn_of_custom_providers_under_reserved_names,
-)
+from serving.servers.routers.admin.provider_definitions import PROVIDER_SLUG_RE
 from serving.servers.routers.admin.provider_routes import (
-    MODEL_REQUIRED_ROLE_SETTING_PREFIX,
-    MODEL_ROUTER_STRATEGIES,
-    MODEL_ROUTER_STRATEGY_SETTING_PREFIX,
     _BaseUrlNotResolved,
     _catalog_route_destination,
     _normalize_runtime_model_capabilities,
-    _normalize_runtime_model_pricing,
     _PrivateUpstreamRefused,
     _same_route_destination,
     _validate_base_url,
@@ -1472,7 +1475,6 @@ async def _apply_operational_and_batch_stores(
         # in step 3 so deleting and recreating a pinned SGLang key does not fail
         # the pinned-key deletion guard mid-restore.
         deferred_nimbus_routes = target_settings.pop(nimbus_routes.SETTING_KEY, None)
-        kept_nimbus_routes = previous.get(nimbus_routes.SETTING_KEY)
         for row in current_settings:
             existing_key = str(row["key"])
             if existing_key in _EXCLUDED_SITE_SETTING_KEYS:
@@ -1531,24 +1533,14 @@ async def _apply_operational_and_batch_stores(
 
         if deferred_nimbus_routes is not None:
             nimbus_val, nimbus_vtype = deferred_nimbus_routes
-            if nimbus_val is not None:
-                await _call_store(
-                    op_store,
-                    "set_setting",
-                    nimbus_routes.SETTING_KEY,
-                    nimbus_val,
-                    nimbus_vtype,
-                    admin_id,
-                )
-            elif kept_nimbus_routes is not None:
-                await _call_store(
-                    op_store,
-                    "set_setting",
-                    nimbus_routes.SETTING_KEY,
-                    kept_nimbus_routes,
-                    "json",
-                    admin_id,
-                )
+            await _call_store(
+                op_store,
+                "set_setting",
+                nimbus_routes.SETTING_KEY,
+                nimbus_val,
+                nimbus_vtype,
+                admin_id,
+            )
 
         # 3b. The providers the backup records as serving without a key, now
         # that the keys are what it leaves; the store marks one only while it
@@ -2264,6 +2256,8 @@ async def restore_config_backup(
         )
     except app_config.ConfigUpdateError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    except RoutingRuntimeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     except nimbus_routes.NimbusRouteConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

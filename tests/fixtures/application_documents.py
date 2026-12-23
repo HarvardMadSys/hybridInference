@@ -6,15 +6,48 @@ the JSON settings, and the no-file-fallback tests cover that boundary directly.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from typing import Any
 
 import yaml
+
+from serving.config.documents import _REFERENCE, _is_credential_key
+
+
+def separate_secrets(
+    value: dict[str, Any], namespace: str
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Replace legacy embedded credentials with stable secret-setting references.
+
+    Names depend only on the document and field path, never on secret contents.
+    """
+    secrets: dict[str, str] = {}
+
+    def visit(item: Any, path: str, credential: bool = False) -> Any:
+        if isinstance(item, dict):
+            return {
+                key: visit(
+                    val,
+                    f"{path}/{key}",
+                    credential or _is_credential_key(key),
+                )
+                for key, val in item.items()
+            }
+        if isinstance(item, list):
+            return [visit(val, f"{path}/{index}", credential) for index, val in enumerate(item)]
+        if credential and isinstance(item, str) and item and not _REFERENCE.fullmatch(item):
+            suffix = hashlib.sha256(f"{namespace}:{path}".encode()).hexdigest()[:20].upper()
+            name = f"CATALOG_SECRET_{suffix}"
+            secrets[name] = item
+            return "${" + name + "}"
+        return item
+
+    return visit(value, ""), secrets
 
 
 def seed_models(monkeypatch, path):
     """Seed a catalog from a fixture file before starting a test gateway."""
-    from serving.config.documents import separate_secrets
-
     document, secrets = separate_secrets(yaml.safe_load(path.read_text()) or {}, "test")
     for key, value in secrets.items():
         monkeypatch.setenv(key, value)

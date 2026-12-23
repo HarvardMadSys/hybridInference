@@ -18,16 +18,9 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import is_canonical_model
 
 router = APIRouter(prefix="/admin")
-
-
-def _is_canonical_model(model_id: str, route) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
 
 
 def _canonical_embedding_ids(services) -> list[str]:
@@ -56,7 +49,7 @@ async def list_model_concurrency(
 
     for model_id in sorted(services.router.routes):
         route = services.router.routes[model_id]
-        if not _is_canonical_model(model_id, route):
+        if not is_canonical_model(model_id, route):
             continue
 
         models.append(
@@ -90,7 +83,7 @@ async def update_model_concurrency(
 
     async with model_router_transition_lock(services, model_id):
         route = services.router.routes.get(model_id)
-        is_chat = route is not None and _is_canonical_model(model_id, route)
+        is_chat = route is not None and is_canonical_model(model_id, route)
         is_embedding = model_id in set(_canonical_embedding_ids(services))
         if not (is_chat or is_embedding):
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")

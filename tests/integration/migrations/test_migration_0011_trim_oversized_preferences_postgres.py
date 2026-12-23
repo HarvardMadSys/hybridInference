@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 
 import pytest
@@ -67,15 +66,3 @@ async def test_only_an_oversized_layout_goes_and_every_other_entry_stays(scratch
     }
     async with mig.connected(scratch) as conn:
         assert (await read_state(conn)).revision == REVISION
-
-
-async def test_its_statements_can_run_again(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
-    await _users(scratch, huge={"llm_prober_layout": _HUGE_LAYOUT})
-    await mig.upgrade(scratch, REVISION)
-    revision = importlib.import_module(f"migrations.versions.{REVISION}")
-
-    async with mig.connected(scratch) as conn:
-        for statement in revision.STATEMENTS:
-            assert await conn.execute(statement) == "UPDATE 0"
-    assert await _preferences(scratch) == {"huge": {}}

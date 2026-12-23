@@ -721,6 +721,11 @@ class HedgedAdapter(BaseAdapter):
                     except StopAsyncIteration:
                         primary_done = True
                         primary_next_task = None
+                        # No checkpoint starts a backup once the primary is
+                        # done, so waiting for one would only delay the finish.
+                        if not backup_started:
+                            _cancel_task(hedge_timer_task)
+                            hedge_timer_task = None
                     except Exception as e:
                         primary_error = e
                         primary_done = True

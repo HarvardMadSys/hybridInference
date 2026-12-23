@@ -14,7 +14,8 @@ import { NOTICE_ACTION, PANEL, TABLE_HEAD_CELL } from '@/components/features/adm
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
   ReauthPassword,
-  useConfirmsWithoutPassword,
+  SSO_ONE_CHANGE,
+  useConfirmMode,
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
@@ -55,7 +56,8 @@ export function ModelReservationSection({
   const queryClient = useQueryClient();
   const writes = useConfirmAction();
   const password = useRef('');
-  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const withoutPassword = confirmMode !== 'password';
   const spendSso = useSpendAdminSso();
   const [models, setModels] = useState<AdminModelVisibilityItem[]>([]);
   const [apps, setApps] = useState<ReservationApplication[]>([]);
@@ -108,7 +110,13 @@ export function ModelReservationSection({
 
   const save = () => {
     if (changed.length === 0) return;
+    if (confirmMode === 'sso' && changed.length > 1) {
+      setSaveError(SSO_ONE_CHANGE);
+      return;
+    }
     const pending = changed.map((model) => ({ model, apps: drafts[model.model_id] }));
+    // Written already: a retry from the same confirmation skips them.
+    const written = new Set<string>();
     setSaveError(null);
     password.current = '';
     writes.request({
@@ -136,9 +144,11 @@ export function ModelReservationSection({
             pending,
             ({ model }) => model.model_id,
             async ({ model, apps }) => {
+              if (written.has(model.model_id)) return;
               const updated = await spendSso(() =>
                 updateModelReservation(model.model_id, apps, given || undefined),
               );
+              written.add(model.model_id);
               setModels((prev) =>
                 prev.map((item) => (item.model_id === model.model_id ? updated : item)),
               );

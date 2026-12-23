@@ -7,11 +7,12 @@ import { useArchiveProject, useCreateProject, useUpdateProject } from '@/lib/hoo
 import { getErrorMessage } from '@/lib/utils/errors';
 import { InputField } from '@/components/ui/InputField';
 import { ConfirmDialog } from '@/components/features/configuration/ConfirmDialog';
+import { parseBudget } from './keyLimits';
 import { ModelPicker } from './ModelPicker';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { useMoney } from '@/lib/hooks/useMoney';
-import { formatMoney, moneyAmount, moneyCurrency } from '@/lib/utils/money';
+import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { fill } from '@/lib/utils/interpolate';
 
 /** Which project dialog is open: a new project, one project's limits, or archiving one. */
@@ -43,11 +44,8 @@ export function projectHasLimits(project: Project): boolean {
  * Amounts are the project's own: its native ledger amounts with its `currency`
  * when it has them, else its USD fields. `money` adds the console's locale.
  */
-export function projectSummary(project: Project, t: Translate, money?: Money): string {
-  const amount = (field: string) =>
-    money
-      ? money.value(project, field)
-      : formatMoney(moneyAmount(project, field), moneyCurrency(project));
+export function projectSummary(project: Project, t: Translate, money: Money): string {
+  const amount = (field: string) => money.value(project, field);
   const today =
     moneyAmount(project, 'budget_daily') == null
       ? fill(t('dashboard.projects.spend_today', '{amount} today'), {
@@ -82,13 +80,6 @@ export function projectSummary(project: Project, t: Translate, money?: Money): s
     );
   }
   return parts.join(' · ');
-}
-
-function parseBudget(value: string): number | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function budgetText(value: number | null): string {
@@ -148,21 +139,36 @@ function ProjectEditDialog({
       daily: creating || !native || form.daily !== initial.daily,
       monthly: creating || !native || form.monthly !== initial.monthly,
     };
-    const invalidBudget = (['daily', 'monthly'] as const).some((field) => {
-      const value = form[field];
-      return (
-        changed[field] && value.trim() && (!Number.isFinite(Number(value)) || Number(value) < 0)
-      );
-    });
+    // Budgets are typed and sent in the ledger currency: the native amount,
+    // with its currency so the server refuses a stale page, on a non-USD
+    // ledger; the `*_usd` field on a USD one. The server bounds a native
+    // budget by its USD equivalent, unknown here.
+    const budgets: ProjectUpdate = {};
+    for (const field of ['daily', 'monthly'] as const) {
+      if (!changed[field]) continue;
+      const budget = parseBudget(form[field], native ? Infinity : undefined);
+      if (budget === undefined) {
+        setFormError(
+          fill(
+            t(
+              'dashboard.key_detail.budget_invalid',
+              'Enter an amount in {currency}, such as 5 or 12.50, or leave it blank.',
+            ),
+            { currency },
+          ),
+        );
+        return;
+      }
+      const key: keyof ProjectUpdate = native ? `budget_${field}` : `budget_${field}_usd`;
+      budgets[key] = budget;
+    }
+    if (native && Object.keys(budgets).length > 0) budgets.currency = currency;
     const concurrency = form.concurrency.trim() ? Number(form.concurrency) : null;
-    if (
-      invalidBudget ||
-      (concurrency !== null && (!Number.isInteger(concurrency) || concurrency < 1))
-    ) {
+    if (concurrency !== null && (!Number.isInteger(concurrency) || concurrency < 1)) {
       setFormError(
         t(
           'dashboard.projects.invalid_limits',
-          'Enter non-negative budgets and a positive whole concurrency limit.',
+          'Enter a positive whole concurrency limit, or leave it blank.',
         ),
       );
       return;
@@ -185,16 +191,6 @@ function ProjectEditDialog({
       );
       return;
     }
-    // Budgets are typed and sent in the ledger currency: the native amount,
-    // with its currency so the server refuses a stale page, on a non-USD
-    // ledger; the `*_usd` field on a USD one.
-    const budgets: ProjectUpdate = {};
-    for (const field of ['daily', 'monthly'] as const) {
-      if (!changed[field]) continue;
-      const key: keyof ProjectUpdate = native ? `budget_${field}` : `budget_${field}_usd`;
-      budgets[key] = parseBudget(form[field]);
-    }
-    if (native && Object.keys(budgets).length > 0) budgets.currency = currency;
     const changes: ProjectUpdate = {
       name,
       ...budgets,

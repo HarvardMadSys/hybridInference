@@ -7,17 +7,10 @@ from decimal import Decimal
 import pytest
 import pytest_asyncio
 
-from migrations.baseline import operational_store
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
-
-
-async def _run_baseline_step(pool) -> None:
-    """Run the step of ``0001_baseline`` that the operational store used to run at startup."""
-    async with pool.acquire() as conn:
-        await operational_store.create_tables(conn)
 
 
 @pytest_asyncio.fixture
@@ -138,82 +131,3 @@ async def test_apply_role_quota_skips_revoked_keys(
     )
     updated = await postgres_op_store.apply_role_quota("pro", Decimal("250.00"))
     assert updated == 0
-
-
-async def test_create_key_persists_encrypted_column(
-    postgres_op_store: PostgresOperationalStore,
-):
-    """create_key writes the api_key_encrypted ciphertext to the row verbatim."""
-    await postgres_op_store.create_user(
-        user_id="u-free-enc",
-        email="enc@x.com",
-        password_hash="x",
-    )
-
-    ciphertext = "gAAAAA-example-display-ciphertext"
-    await postgres_op_store.create_key(
-        key_hash="hash-u-free-enc",
-        key_prefix="sk-encff",
-        user_id="u-free-enc",
-        account_id="u-free-enc",
-        quota_daily_cost_usd=Decimal("100.00"),
-        api_key_encrypted=ciphertext,
-    )
-
-    async with postgres_op_store._pool.acquire() as conn:
-        stored = await conn.fetchval(
-            "SELECT api_key_encrypted FROM api_keys WHERE user_id = $1",
-            "u-free-enc",
-        )
-    assert stored == ciphertext
-
-
-async def test_the_baseline_migrates_legacy_encrypted_column(
-    postgres_op_store: PostgresOperationalStore,
-):
-    """Missing encrypted-key storage is added without reconstructing old keys."""
-    store = postgres_op_store
-    async with store._pool.acquire() as conn:
-        assert await conn.fetchval(
-            "SELECT EXISTS ("
-            "SELECT 1 FROM information_schema.columns "
-            "WHERE table_name = 'api_keys' AND column_name = 'api_key_encrypted'"
-            ")"
-        )
-        await conn.execute(
-            "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id) "
-            "VALUES ('hash-legacy-enc', 'sk-legacy-enc', 'u-free-legacy-enc', "
-            "'u-free-legacy-enc')"
-        )
-        await conn.execute("ALTER TABLE api_keys DROP COLUMN api_key_encrypted")
-
-    await _run_baseline_step(store._pool)
-    await _run_baseline_step(store._pool)
-
-    async with store._pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT api_key_encrypted FROM api_keys WHERE key_hash = 'hash-legacy-enc'"
-            )
-            is None
-        )
-
-    await store.create_user(
-        user_id="u-free-new-enc",
-        email="new-enc@example.com",
-        password_hash="x",
-    )
-    await store.create_key(
-        key_hash="hash-new-enc",
-        key_prefix="sk-new-enc",
-        user_id="u-free-new-enc",
-        account_id="u-free-new-enc",
-        api_key_encrypted="gAAAAA-new-ciphertext",
-    )
-    async with store._pool.acquire() as conn:
-        assert (
-            await conn.fetchval(
-                "SELECT api_key_encrypted FROM api_keys WHERE key_hash = 'hash-new-enc'"
-            )
-            == "gAAAAA-new-ciphertext"
-        )

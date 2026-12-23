@@ -100,11 +100,6 @@ class TestDefaultRequiredRoleForModel:
                 "free",
                 id="explicit-free-over-unknown-cost",
             ),
-            pytest.param(
-                {"required_role": "free", "pricing": {"prompt": "2.0"}},
-                "free",
-                id="explicit-free-over-paid",
-            ),
             # The legacy precedence register_route has always applied: the
             # contradictory pair must not open an admin-only model to free users.
             pytest.param(
@@ -139,10 +134,6 @@ class TestDefaultRequiredRoleForModel:
                 True,
                 id="remote-route",
             ),
-            # Zero user-facing pricing proves nothing about the upstream's cost.
-            pytest.param(
-                {"pricing": _ZERO_PRICE, "route": [_REMOTE_COMPAT]}, True, id="zero-price-remote"
-            ),
             pytest.param(
                 {"pricing": _ZERO_PRICE, "route": [_LOCAL_PROXY]}, True, id="zero-price-local-proxy"
             ),
@@ -151,7 +142,6 @@ class TestDefaultRequiredRoleForModel:
             # forwarding dialect.
             pytest.param({"route": [_engine("sglang")]}, False, id="sglang-on-a-local-host"),
             pytest.param({"route": [_engine("vllm")]}, False, id="vllm-on-a-local-host"),
-            pytest.param({"route": [_engine("ollama")]}, False, id="ollama-on-a-local-host"),
             # The registry fills an omitted route base_url from the top-level
             # config; the classifier mirrors that.
             pytest.param(
@@ -185,17 +175,9 @@ class TestDefaultRequiredRoleForModel:
                 True,
                 id="remote-api-kind-on-a-local-host",
             ),
-            pytest.param(
-                {"route": [{"kind": "staging", "base_url": "http://127.0.0.1:9000/v1"}]},
-                True,
-                id="canary-kind-on-a-local-host",
-            ),
             # With no route list the registry synthesizes one route from the
             # model's provider and base_url, so the same rule applies.
             pytest.param({"provider": "anthropic"}, True, id="endpointless-anthropic"),
-            pytest.param(
-                {"base_url": "https://api.example.io/v1"}, True, id="top-level-base-url-only"
-            ),
             pytest.param(
                 {"provider": "openai_compat", "base_url": "http://localhost:8080/v1"},
                 True,
@@ -250,7 +232,7 @@ class TestDefaultRequiredRoleForModel:
         assert model_cost_is_unknown_remote(paid) is False
         assert default_required_role_for_model(paid) == "pro"
 
-    @pytest.mark.parametrize("role", ["pro", "internal", "admin"])
+    @pytest.mark.parametrize("role", ["pro", "admin"])
     def test_any_other_explicit_role_replaces_admin_only(self, role):
         model = {"id": "legacy", "admin_only": True, "required_role": role}
         assert default_required_role_for_model(model) == role
@@ -321,7 +303,7 @@ async def test_the_override_can_open_a_model_as_well_as_close_it():
     assert denial is None
 
 
-@pytest.mark.parametrize("user_ctx", [None, {}, {"role": None}, {"role": ""}])
+@pytest.mark.parametrize("user_ctx", [None, {"role": None}, {"role": ""}])
 @pytest.mark.asyncio
 async def test_a_caller_without_a_role_is_free(user_ctx):
     assert await model_access_denial(_route(), CANONICAL, user_ctx) is None

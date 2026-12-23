@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 from serving.servers import handoff
 from serving.servers.deps import get_services
+from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
 
 router = APIRouter(prefix=handoff.HANDOFF_PATH, include_in_schema=False)
@@ -61,7 +62,7 @@ async def require_release(authorization: str | None = Header(None)) -> None:
     token = _token()
     if token is None:
         raise HTTPException(status_code=404, detail="Not Found")
-    given = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
+    given = bearer_token(authorization) or ""
     if not given or not hmac.compare_digest(given.encode(), token.encode()):
         raise HTTPException(status_code=401, detail="Invalid handoff credential")
 

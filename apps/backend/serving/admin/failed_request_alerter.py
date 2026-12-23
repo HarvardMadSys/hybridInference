@@ -112,6 +112,12 @@ ALERT_KEY = "failed_request_rate_db"
 # for as long as the queue lasts. ``format_exception_for_db`` prefixes the class
 # name, so the anchored match drops exactly those rows
 # (``serving.exceptions.UpstreamModelQueued``); any other 503 still counts.
+#
+# So are the gateway's own refusals of a chat request, streamed or not: a
+# provider pin it cannot honour, or media no enabled route accepts
+# (``routing.routers.ProviderPinError``, ``UnsupportedInputModalityError``).
+# Each is the caller's to change and is matched by its class name too; an
+# upstream's 400 carries another class and still counts.
 FAILURE_PREDICATE_SQL = (
     "((status_code >= 500 OR (error IS NOT NULL "
     "AND status_code IS DISTINCT FROM 429 "
@@ -119,7 +125,9 @@ FAILURE_PREDICATE_SQL = (
     "AND error NOT ILIKE 'Model ''%'' not found' "
     "AND error NOT ILIKE 'Embedding model ''%'' not found' "
     "AND error <> 'model_not_found')) "
-    "AND (error IS NULL OR error NOT LIKE 'UpstreamModelQueued:%'))"
+    "AND (error IS NULL OR (error NOT LIKE 'UpstreamModelQueued:%' "
+    "AND error NOT LIKE 'ProviderPinError:%' "
+    "AND error NOT LIKE 'UnsupportedInputModalityError:%')))"
 )
 
 # The rows the detector reads: requests callers made directly. A batch item's

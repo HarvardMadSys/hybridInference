@@ -47,7 +47,11 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import DECISIONS_RANGE_SECONDS, require_db_pool
+from serving.servers.routers.admin._common import (
+    DECISIONS_RANGE_SECONDS,
+    require_db_pool,
+    require_runtime_settings,
+)
 from serving.servers.routewise_compat import RouteWiseRouter, routewise_router_for
 from serving.utils.logging import get_logger
 
@@ -73,13 +77,6 @@ SERVED_PROVIDER_TYPE_SQL = (
     "metadata->'routewise'->>'final_provider_type') "
     "ELSE metadata->'routewise'->>'final_provider_type' END"
 )
-
-
-def _require_runtime_settings(rt: RuntimeSettings | None) -> RuntimeSettings:
-    """Return the singleton or raise 503 if the app hasn't initialized it yet."""
-    if rt is None:
-        raise HTTPException(status_code=503, detail="Runtime settings not initialized")
-    return rt
 
 
 def _serialize_existing_value(raw: str | None, expected_type: str) -> Any:
@@ -279,7 +276,7 @@ async def list_routewise_settings_endpoint(
     """List the curated Routewise runtime settings."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
 
     items_by_key = {item["key"]: item for item in await rt.list_all()}
     return ListRoutewiseSettingsResponse(
@@ -311,7 +308,7 @@ async def update_routewise_setting_endpoint(
     """Update a single curated Routewise runtime setting by key."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
 
     value = payload.value
     entry = _validate_routewise_setting_value(key, value)
@@ -371,7 +368,7 @@ async def list_model_routewise_settings_endpoint(
     """List effective RouteWise settings for one known canonical model."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     resolver = await _routewise_settings_resolver(services, op_store, rt)
     canonical_model_id = _canonical_model_id_or_404(resolver, model_id)
     async with model_router_transition_lock(services, canonical_model_id):
@@ -400,7 +397,7 @@ async def update_model_routewise_setting_endpoint(
     """Set a persisted RouteWise override owned by one canonical model."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     value = payload.value
     entry = _validate_routewise_setting_value(key, value)
     resolver = await _routewise_settings_resolver(services, op_store, rt)
@@ -479,7 +476,7 @@ async def reset_model_routewise_setting_endpoint(
     """Idempotently remove a model override and return its inherited value."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     _routewise_setting_entry(key)
     resolver = await _routewise_settings_resolver(services, op_store, rt)
     registry = services.model_router_registry

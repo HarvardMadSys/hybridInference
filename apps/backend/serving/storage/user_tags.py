@@ -27,9 +27,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from serving.user_tags import ledger_amount
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
+    from decimal import Decimal
 
 #: A tag row's columns, in select order (alias ``t``).
 TAG_COLUMNS = (
@@ -93,6 +96,39 @@ def user_tags_join(user: str) -> str:
         "  JOIN user_tags t ON t.name = tm.tag "
         f"  WHERE tm.user_id = {user} AND tm.source IN ('manual', 'auto')"
         ") ut ON TRUE "
+    )
+
+
+async def tag_daily_caps(conn: Any) -> tuple[list[str], list[Decimal]]:
+    """The tags that set a daily quota, and each one's quota in the ledger currency.
+
+    The two arrays :func:`tag_daily_cap_sql` reads, for a query that filters or
+    orders many accounts by the quota they are held to. The conversion is
+    :func:`serving.user_tags.ledger_amount`'s, as at the gate.
+    """
+    rows = await conn.fetch(
+        "SELECT name, quota_daily_cost, accounting_currency FROM user_tags "
+        "WHERE quota_daily_cost IS NOT NULL"
+    )
+    caps = {
+        row["name"]: cap
+        for row in rows
+        if (cap := ledger_amount(row["quota_daily_cost"], row["accounting_currency"])) is not None
+    }
+    return list(caps), list(caps.values())
+
+
+def tag_daily_cap_sql(user: str, names_param: int, caps_param: int) -> str:
+    """The least daily quota among account *user*'s tags; NULL when none sets one.
+
+    A scalar subquery over the arrays of :func:`tag_daily_caps`, bound as the
+    parameters of these numbers.
+    """
+    return (
+        "(SELECT MIN(c.cap) FROM user_tag_members tm "
+        f"JOIN unnest(${names_param}::text[], ${caps_param}::numeric[]) AS c(tag, cap) "
+        "ON c.tag = tm.tag "
+        f"WHERE tm.user_id = {user} AND tm.source IN ('manual', 'auto'))"
     )
 
 

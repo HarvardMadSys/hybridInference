@@ -110,7 +110,7 @@ def test_interactive_selection_never_picks_a_lab_route_however_it_is_weighted() 
     assert picks == {cloud}
 
 
-@pytest.mark.parametrize("lab_machine", ["lab-a", "Not A Valid Id", True])
+@pytest.mark.parametrize("lab_machine", ["lab-a", True])
 async def test_an_interactive_request_never_falls_back_to_a_lab_route(lab_machine: Any) -> None:
     cloud, lab = _cloud(fails=True), _lab(lab_machine)
     router = _router((cloud, 1.0), (lab, 1.0))

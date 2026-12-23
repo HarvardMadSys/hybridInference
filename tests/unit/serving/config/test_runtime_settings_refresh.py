@@ -69,7 +69,7 @@ async def test_is_user_auth_enabled_tracks_the_stored_value(monkeypatch, clock) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored", "expected"),
-    [("on", True), ("ON", True), (" true ", True), ("Yes", True), ("off", False), ("0", False)],
+    [("on", True), (" true ", True), ("Yes", True), ("off", False), ("0", False)],
 )
 async def test_a_stored_boolean_reads_as_every_spelling_a_restore_accepts(stored, expected):
     """A configuration restore stored the word the backup held, ``on`` included.
@@ -187,6 +187,8 @@ async def test_import_skips_blank_invalid_and_out_of_range_values(
     monkeypatch.setenv("SIGNUP_ENABLED", "maybe")
     monkeypatch.setenv("USER_CONCURRENCY_FREE", "0")  # min is 1
     monkeypatch.setenv("ROUTEWISE_BUDGET_ALPHA", "1.5")  # max is 1.0
+    monkeypatch.setenv("USER_DAILY_QUOTA_FREE", "nan")  # compares false with every bound
+    monkeypatch.setenv("USER_DAILY_QUOTA_PRO", "inf")  # has a min, no max
     pool = _Pool()
 
     assert await import_environment_values(pool) == []

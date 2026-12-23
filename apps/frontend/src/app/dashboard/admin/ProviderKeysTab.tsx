@@ -2,10 +2,13 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
+import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
+import { NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
   ReauthPassword,
-  useConfirmsWithoutPassword,
+  SSO_ONE_CHANGE,
+  useConfirmMode,
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
@@ -29,6 +32,7 @@ import {
   verifyProviderKey,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { relTime } from '@/lib/utils/formatTime';
 import { Select } from '@/components/ui/Select';
 
 import { useLeaveGuard } from './useLeaveGuard';
@@ -80,18 +84,6 @@ function keyName(key: ProviderApiKeyItem): string {
   return key.label ? `${key.key_prefix} (${key.label})` : key.key_prefix;
 }
 
-function formatRelative(s: string | null): string {
-  if (!s) return '—';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
-}
-
 export function ProviderKeysTab({
   refreshKey = 0,
   initialProvider = '',
@@ -105,13 +97,19 @@ export function ProviderKeysTab({
   const confirmation = useConfirmAction();
   // A key's tier decides which accounts spend it: the administrator confirms a change.
   const tierPassword = useRef('');
-  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const withoutPassword = confirmMode !== 'password';
   const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<string[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider);
-  const [keys, setKeys] = useState<ProviderApiKeyItem[]>([]);
+  // The keys last read, with the provider they belong to: they are shown under no other.
+  const [loaded, setLoaded] = useState<{ provider: string; keys: ProviderApiKeyItem[] } | null>(
+    null,
+  );
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadId = useRef(0);
   // The listed providers that serve without a key: connected without one.
   const [keyless, setKeyless] = useState<string[]>([]);
 
@@ -153,18 +151,19 @@ export function ProviderKeysTab({
 
   const loadKeys = useCallback(
     async (provider: string) => {
-      if (!provider) {
-        setKeys([]);
-        return;
-      }
+      const id = ++loadId.current;
       setLoading(true);
+      setLoadError(null);
       try {
         const resp = await listProviderKeys(provider);
-        setKeys(resp.keys);
+        if (id === loadId.current) setLoaded({ provider, keys: resp.keys });
       } catch (err) {
-        toast.error(`Failed to load keys: ${getErrorMessage(err)}`);
+        if (id !== loadId.current) return;
+        const message = `Failed to load keys: ${getErrorMessage(err)}`;
+        setLoadError(message);
+        toast.error(message);
       } finally {
-        setLoading(false);
+        if (id === loadId.current) setLoading(false);
       }
     },
     [toast],
@@ -359,8 +358,11 @@ export function ProviderKeysTab({
   };
 
   const sortedKeys = useMemo(
-    () => [...keys].sort((a, b) => (a.source === b.source ? 0 : a.source === 'db' ? -1 : 1)),
-    [keys],
+    () =>
+      (loaded?.provider === selectedProvider ? [...loaded.keys] : []).sort((a, b) =>
+        a.source === b.source ? 0 : a.source === 'db' ? -1 : 1,
+      ),
+    [loaded, selectedProvider],
   );
 
   const tiersTarget = `${selectedProvider} key tiers`;
@@ -411,6 +413,10 @@ export function ProviderKeysTab({
 
   const saveTiers = () => {
     if (changedTiers.length === 0) return;
+    if (confirmMode === 'sso' && changedTiers.length > 1) {
+      setTierSaveError(SSO_ONE_CHANGE);
+      return;
+    }
     const provider = selectedProvider;
     const pending = changedTiers.map((key) => ({ key, minRole: tierDrafts[draftId(key)] }));
     // Written already: a retry from the same confirmation skips them.
@@ -645,6 +651,23 @@ export function ProviderKeysTab({
           <div className="flex justify-center py-12">
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
           </div>
+        ) : loadError && loaded?.provider !== selectedProvider ? (
+          <div className="mt-3">
+            <AdminNotice
+              role="alert"
+              action={
+                <button
+                  type="button"
+                  onClick={() => void loadKeys(selectedProvider)}
+                  className={NOTICE_ACTION}
+                >
+                  Retry
+                </button>
+              }
+            >
+              {loadError}
+            </AdminNotice>
+          </div>
         ) : sortedKeys.length === 0 ? (
           <>
             <p className="mt-3 text-[13px] text-gray-500">No keys configured for this provider.</p>
@@ -702,7 +725,7 @@ export function ProviderKeysTab({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[12px] text-gray-500">
-                      Created {formatRelative(k.created_at)}
+                      Created {relTime(k.created_at, { emptyLabel: '—', includeYear: true })}
                     </span>
                     <div className="flex flex-wrap justify-end gap-1">{renderKeyActions(k)}</div>
                   </div>
@@ -767,7 +790,9 @@ export function ProviderKeysTab({
                         </span>
                       </td>
                       <td className="px-3 py-2">{renderTierControl(k)}</td>
-                      <td className="px-3 py-2 text-gray-500">{formatRelative(k.created_at)}</td>
+                      <td className="px-3 py-2 text-gray-500">
+                        {relTime(k.created_at, { emptyLabel: '—', includeYear: true })}
+                      </td>
                       <td className="px-3 py-2 text-right">
                         <div className="flex justify-end gap-1">{renderKeyActions(k)}</div>
                       </td>

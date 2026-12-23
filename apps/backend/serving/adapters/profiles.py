@@ -322,13 +322,6 @@ def _enforce_minimax_tool_adjacency(messages: list[dict[str, Any]]) -> list[dict
     return normalized
 
 
-def resolve_tool_choice_for_profile(profile: ProviderProfile, tool_choice: Any) -> Any:
-    """Resolve provider-specific tool choice defaults."""
-    if tool_choice is not None:
-        return tool_choice
-    return None
-
-
 # Seconds an upstream may go silent *mid-stream* -- between two data-bearing SSE
 # frames -- before the gateway declares it stalled. On by default: a detector
 # that has to be switched on per deployment is a detector that is off everywhere
@@ -365,7 +358,7 @@ def _positive_timeout_env(name: str, default: float | None) -> float | None:
     return value if value > 0 else None
 
 
-def get_stream_idle_timeout_seconds(profile: ProviderProfile) -> float | None:
+def get_stream_idle_timeout_seconds() -> float | None:
     """Return the mid-stream idle timeout in seconds.
 
     This is the *inter-chunk* budget and nothing else: it starts only once the
@@ -376,11 +369,10 @@ def get_stream_idle_timeout_seconds(profile: ProviderProfile) -> float | None:
     ``STREAM_IDLE_TIMEOUT_SECONDS`` overrides the default; a non-positive value
     disables the detector entirely.
     """
-    del profile
     return _positive_timeout_env("STREAM_IDLE_TIMEOUT_SECONDS", _DEFAULT_STREAM_IDLE_TIMEOUT_S)
 
 
-def get_stream_first_byte_timeout_seconds(profile: ProviderProfile) -> float | None:
+def get_stream_first_byte_timeout_seconds() -> float | None:
     """Return the connect-to-first-frame timeout in seconds, if configured.
 
     Unbounded by default, and deliberately so. This budget covers prefill, and
@@ -393,14 +385,11 @@ def get_stream_first_byte_timeout_seconds(profile: ProviderProfile) -> float | N
 
     Set ``STREAM_FIRST_BYTE_TIMEOUT_SECONDS`` to opt a deployment in.
     """
-    del profile
     return _positive_timeout_env("STREAM_FIRST_BYTE_TIMEOUT_SECONDS", None)
 
 
-def extract_tool_calls_for_profile(
-    profile: ProviderProfile, message: dict[str, Any]
-) -> list[dict[str, Any]] | None:
-    """Extract or normalize tool calls from a response message."""
+def extract_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Return a response message's tool calls, or None without any."""
     tool_calls = message.get("tool_calls")
     if isinstance(tool_calls, list) and tool_calls:
         return tool_calls

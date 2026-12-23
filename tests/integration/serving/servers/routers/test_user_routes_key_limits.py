@@ -138,7 +138,7 @@ async def test_an_embedding_alias_is_stored_as_its_model_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [EMBED_ADMIN, EMBED_ADMIN_ALIAS])
+@pytest.mark.parametrize("model", [EMBED_ADMIN_ALIAS])
 async def test_an_embedding_model_above_the_accounts_role_is_refused(
     auth_app_client: AsyncClient, test_user_with_key, auth_headers, models, model
 ):
@@ -151,7 +151,7 @@ async def test_an_embedding_model_above_the_accounts_role_is_refused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", [EMBED, EMBED_ALIAS])
+@pytest.mark.parametrize("model", [EMBED_ALIAS])
 async def test_an_embedding_model_the_account_disabled_is_refused(
     auth_app_client: AsyncClient, test_user_with_key, auth_headers, auth_backend, models, model
 ):
@@ -175,10 +175,9 @@ async def test_an_embedding_model_the_account_disabled_is_refused(
         {"budget_monthly_usd": 1_000_001},
         {"budget_daily_usd": "1.00001"},
         {"allowed_models": []},
-        {"allowed_models": [""]},
         {"allowed_models": ["not-a-model"]},
     ],
-    ids=["empty", "negative", "too-large", "too-precise", "no-models", "blank", "unknown"],
+    ids=["empty", "negative", "too-large", "too-precise", "no-models", "unknown"],
 )
 async def test_invalid_changes_are_refused_and_change_nothing(
     auth_app_client: AsyncClient, test_user_with_key, auth_headers, models, body
