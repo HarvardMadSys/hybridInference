@@ -358,7 +358,7 @@ async def test_status_counts_only_live_reconciled_instances(pool, store) -> None
             "UPDATE config_instances SET heartbeat_at = NOW() - interval '120 seconds' "
             "WHERE instance_id = 'stale'"
         )
-    status = await live_control.fetch_status(store, this_instance="a")
+    status = await live_control.fetch_status(store)
     group = status["groups"][0]
     coverage = group["coverage"]
     assert coverage["registered"] == 5
@@ -368,9 +368,6 @@ async def test_status_counts_only_live_reconciled_instances(pool, store) -> None
     # A lost heartbeat is unknown, never success.
     assert coverage["unknown"] == 1
     assert coverage["verified"] is False
-    assert [row["this_process"] for row in group["instances"] if row["instance_id"] == "a"] == [
-        True
-    ]
 
 
 @pytest.mark.asyncio
