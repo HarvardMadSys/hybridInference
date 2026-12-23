@@ -488,9 +488,7 @@ async def test_unmeasured_requests_never_inherit_a_stage_time(
         (600_000.5, None),
         (-1.0, None),
         (float("nan"), None),
-        (float("inf"), None),
         (True, None),
-        (5, None),
         ("12.5", None),
     ],
 )

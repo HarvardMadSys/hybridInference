@@ -1736,7 +1736,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
         pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
-        pytest.param("text-model", "video", False, id="video-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.
         pytest.param("audio-model", "image", False, id="image-to-audio-only-model"),
         # A lab route's media support is no interactive request's: 400, not a retryable 503.

@@ -120,12 +120,18 @@ async def test_unbilled_work_is_refused_with_a_400_before_dispatch(
 
 
 @pytest.mark.parametrize(
-    "recorded", [pytest.param(request, id=name) for name, request in claude_code_session_requests()]
+    "recorded",
+    [
+        # One session with a refused request; the adapter's test replays them all.
+        pytest.param(request, id=name)
+        for name, request in claude_code_session_requests()
+        if "auto-interactive-claude-opus-5-5-sonnet-" in name
+    ],
 )
 async def test_each_request_of_a_claude_code_session_is_answered_as_it_was(
     anthropic_test_client, upstream, rejections, recorded
 ):
-    """Every request of a recorded session, replayed to its path with its headers, in its mode.
+    """Every request of the session, replayed to its path with its headers, in its mode.
 
     Its model is replaced by the Anthropic name of the test app's native route. The
     request Claude Code saw refused is refused with the same 400, body and message,

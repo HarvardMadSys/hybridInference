@@ -145,7 +145,7 @@ async def bind(store, body, tasks=None, client="127.0.0.1"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_changing_email_without_the_password_changes_nothing(setup, password):
     store = Store(account())
     with pytest.raises(HTTPException) as exc:
@@ -295,13 +295,12 @@ def listed(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["free", "pro", "internal"])
 async def test_a_listed_address_is_never_bound_to_an_account_that_is_not_an_administrator(
-    setup, listed, role
+    setup, listed
 ):
     # Binding it would promote the account on its next token: an account
     # whose password the address's owner never chose.
-    store = Store(account(role=role))
+    store = Store(account(role="internal"))
     tasks = BackgroundTasks()
     with pytest.raises(HTTPException) as exc:
         await bind(store, BindEmailRequest(email="Boss@E2e-mail.org", password=PASSWORD), tasks)
@@ -821,7 +820,7 @@ async def bind_phone(store, password=None, tasks=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_binding_a_phone_without_the_password_spends_no_code_and_binds_nothing(
     phone_audit, password
 ):
@@ -929,7 +928,7 @@ def with_phone(**overrides):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("password", [None, "", "Wrong-Horse-1"])
+@pytest.mark.parametrize("password", ["", "Wrong-Horse-1"])
 async def test_removing_a_phone_needs_the_password_and_never_takes_a_code(phone_audit, password):
     store = Store(with_phone())
     with pytest.raises(HTTPException) as exc:

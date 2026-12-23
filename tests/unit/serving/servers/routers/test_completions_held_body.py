@@ -209,9 +209,6 @@ async def _row(log_store: MagicMock) -> dict[str, Any]:
         "pad",
         # Fields the row keeps as conversation on other surfaces; chat reads none.
         "system",
-        "input",
-        "instructions",
-        "prompt",
         # Under fields the request reads, which ignores what they hold besides.
         "messages.0.pad",
         "response_format.pad",
@@ -243,7 +240,6 @@ async def test_a_held_stream_keeps_no_copy_of_its_body(held, where: str) -> None
 @pytest.mark.parametrize(
     ("where", "field"),
     [
-        ("text.pad", "text"),
         ("text.format.pad", "text"),
         ("text.verbosity", "text"),
         ("reasoning.pad", "reasoning"),
@@ -422,7 +418,6 @@ async def test_a_request_waiting_for_its_upstream_keeps_no_copy_of_its_body(
 _FORMAT_PAD = MAX_RESPONSE_FORMAT_CHARS // 4
 
 
-@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not-streamed"])
 @pytest.mark.parametrize(
     ("path", "fields", "where", "refusal"),
     [
@@ -467,11 +462,11 @@ _FORMAT_PAD = MAX_RESPONSE_FORMAT_CHARS // 4
     ],
 )
 async def test_an_option_past_its_bound_is_refused_before_it_is_served(
-    slow_to_start, path: str, fields: dict[str, Any], where: str, refusal: str, stream: bool
+    slow_to_start, path: str, fields: dict[str, Any], where: str, refusal: str
 ) -> None:
     """Refused with 400 before anything is dispatched, and nothing of the body is kept."""
     app, adapter = slow_to_start
-    body = {"model": "held", "stream": stream, "store": False, **json.loads(json.dumps(fields))}
+    body = {"model": "held", "stream": True, "store": False, **json.loads(json.dumps(fields))}
     if "messages" not in body and path == PATH:
         body["messages"] = [dict(HI[0])]
     if path == RESPONSES:

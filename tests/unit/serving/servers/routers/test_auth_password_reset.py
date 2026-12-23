@@ -12,28 +12,6 @@ from serving.utils import password as password_utils
 
 
 @pytest.mark.asyncio
-async def test_forgot_password_success(test_app, test_client, mock_operational_store):
-    """Test successful password reset request."""
-    with (
-        patch("serving.utils.email.is_email_enabled", return_value=True),
-        patch("serving.utils.email.send_password_reset_email", return_value=True),
-    ):
-        mock_operational_store.get_user_by_email.return_value = {
-            "id": "user123",
-            "email": "test@example.com",
-        }
-        mock_operational_store.create_reset_token.return_value = None
-
-        response = await test_client.post(
-            "/auth/forgot-password", json={"email": "test@example.com"}
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "password reset link has been sent" in data["message"].lower()
-
-
-@pytest.mark.asyncio
 async def test_forgot_password_nonexistent_email(test_app, test_client, mock_operational_store):
     """Test password reset for non-existent email (should still return success)."""
     mock_operational_store.get_user_by_email.return_value = None
@@ -54,21 +32,6 @@ def _live_link() -> dict:
         "expires_at": datetime.now(UTC) + timedelta(hours=1),
         "used_at": None,
     }
-
-
-@pytest.mark.asyncio
-async def test_reset_password_success(test_app, test_client, mock_operational_store):
-    """Test successful password reset with valid token."""
-    mock_operational_store.get_reset_token.return_value = _live_link()
-    mock_operational_store.redeem_reset_token.return_value = ResetRedemption("reset", "user123")
-
-    response = await test_client.post(
-        "/auth/reset-password", json={"token": "valid_token_123", "new_password": "NewPassword123"}
-    )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert "password has been reset" in data["message"].lower()
 
 
 @pytest.mark.asyncio

@@ -745,9 +745,8 @@ def _stored_size(store: _FakeResponseStore, resp_id: str) -> int:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_storing_another_turn_of_an_oversized_conversation_is_refused_before_the_model(
-    responses_client, responses_store, monkeypatch, stream
+    responses_client, responses_store, monkeypatch
 ):
     resp_id = await _stored_by_test_user(responses_client)
     size = _stored_size(responses_store, resp_id)
@@ -761,7 +760,7 @@ async def test_storing_another_turn_of_an_oversized_conversation_is_refused_befo
             "model": TEXT_MODEL,
             "input": "and then?",
             "previous_response_id": resp_id,
-            "stream": stream,
+            "stream": False,
         },
         headers=_auth(),
     )

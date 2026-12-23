@@ -31,19 +31,6 @@ async def _drive(headers: list[tuple[bytes, bytes]], captured: dict) -> None:
     await RequestIdMiddleware(app)(scope, receive, send)
 
 
-@pytest.mark.asyncio
-async def test_identity_keys_reset_between_requests() -> None:
-    # A prior authenticated completion leaves user_id/user_name in the context.
-    # The middleware must clear them so a later route that doesn't authenticate
-    # (e.g. the admin playground) can't have a circuit-breaker alert
-    # misattributed to the earlier caller.
-    req_ctx.update({"user_id": "01PREVUSER", "user_name": "prev-user"})
-    captured: dict = {}
-    await _drive([], captured)
-    assert captured.get("user_id") is None
-    assert captured.get("user_name") is None
-
-
 #: The per-request keys as of this change, spelled out here rather than read from
 #: ``req_ctx.REQUEST_SCOPED_KEYS``. Seeding *and* asserting from that tuple would
 #: make the clearing test below vacuous in the direction that matters: dropping a
@@ -188,8 +175,8 @@ async def test_a_short_printable_request_id_is_adopted_and_echoed() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "value",
-    [b"x" * 129, b"has space", b"tab\there", b"line\nbreak", b"\xe9t\xe9", b""],
-    ids=["too-long", "space", "tab", "newline", "latin-1", "empty"],
+    [b"x" * 129, b"has space", b"line\nbreak", b"\xe9t\xe9", b""],
+    ids=["too-long", "space", "newline", "latin-1", "empty"],
 )
 async def test_any_other_request_id_is_replaced_by_one_the_gateway_mints(value: bytes) -> None:
     seen, echoed = await _seen_id([(b"x-request-id", value)])

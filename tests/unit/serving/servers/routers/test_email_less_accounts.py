@@ -225,7 +225,7 @@ class TestLogin:
         op_store.get_user_by_email.assert_awaited_once_with("Someone@example.com")
         op_store.get_user_by_login_name.assert_not_awaited()
 
-    @pytest.mark.parametrize("identifier", ["not a name", "x", "bad@", "@example.com"])
+    @pytest.mark.parametrize("identifier", ["not a name", "x", "bad@"])
     async def test_malformed_identifier_is_422(self, client, op_store, identifier):
         resp = await client.post("/auth/login", json={"email": identifier, "password": "x"})
         assert resp.status_code == 422

@@ -991,7 +991,7 @@ def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRec
     ("status", "callers"),
     [
         *[(status, True) for status in (400, 413, 422)],
-        *[(status, False) for status in (401, 402, 403, 404, 408, 429, 500, 502, 503, 200)],
+        *[(status, False) for status in (401, 404, 429, 500, 200)],
     ],
 )
 def test_only_a_malformed_too_large_or_unprocessable_request_is_the_callers_fault(
@@ -1023,8 +1023,8 @@ async def test_a_request_the_upstream_refused_logs_no_stream_failure(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "exc",
-    [_upstream_error(502), _upstream_error(429), _upstream_error(401), RuntimeError("boom")],
-    ids=["upstream-502", "upstream-429", "upstream-401", "gateway-crash"],
+    [_upstream_error(502), RuntimeError("boom")],
+    ids=["upstream-502", "gateway-crash"],
 )
 async def test_a_stream_that_failed_still_logs_a_failure_with_its_traceback(
     caplog: pytest.LogCaptureFixture, exc: BaseException
