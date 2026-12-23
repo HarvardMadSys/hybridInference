@@ -298,11 +298,11 @@ describe('UserTable disabled models editing', () => {
     const modelAccess = await screen.findByTestId('disabled-models-panel');
     expect(screen.getByText('Model access')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(within(modelAccess).getByLabelText('Enable claude-3-5-sonnet')).not.toBeChecked();
-    expect(within(modelAccess).getByLabelText('Disable gpt-4o-mini')).toBeChecked();
+    expect(within(modelAccess).getByLabelText('Allow claude-3-5-sonnet')).not.toBeChecked();
+    expect(within(modelAccess).getByLabelText('Allow gpt-4o-mini')).toBeChecked();
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
 
-    fireEvent.click(within(modelAccess).getByLabelText('Disable gpt-4o-mini'));
+    fireEvent.click(within(modelAccess).getByLabelText('Allow gpt-4o-mini'));
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     expect(onUpdate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
@@ -317,8 +317,8 @@ describe('UserTable disabled models editing', () => {
       disabled_models: ['claude-3-5-sonnet', 'gpt-4o-mini'],
     });
     // The panel shows the refetched, saved values, with no drafts left.
-    expect(within(modelAccess).getByLabelText('Enable claude-3-5-sonnet')).not.toBeChecked();
-    expect(within(modelAccess).getByLabelText('Enable gpt-4o-mini')).not.toBeChecked();
+    expect(within(modelAccess).getByLabelText('Allow claude-3-5-sonnet')).not.toBeChecked();
+    expect(within(modelAccess).getByLabelText('Allow gpt-4o-mini')).not.toBeChecked();
     expect(screen.queryByRole('button', { name: 'Save changes to account settings' })).toBeNull();
     // The table writes only through onUpdate, never a second direct PATCH.
     expect(apiUpdateUser).not.toHaveBeenCalled();
@@ -401,7 +401,7 @@ describe('UserTable disabled models editing', () => {
     expect(within(modelAccess).getByText('requires internal')).toBeInTheDocument();
 
     // Reachable model still togglable.
-    expect(within(modelAccess).getByLabelText('Disable gpt-4o-mini')).toBeChecked();
+    expect(within(modelAccess).getByLabelText('Allow gpt-4o-mini')).toBeChecked();
 
     // Clicking the locked checkbox is a no-op: it must not add the model to the
     // denylist. With no other change there is nothing to save, so no save bar.
@@ -410,7 +410,7 @@ describe('UserTable disabled models editing', () => {
 
     // Toggle a reachable model afterward to force a save call we can inspect,
     // proving the locked model never entered the denylist.
-    fireEvent.click(within(modelAccess).getByLabelText('Disable gpt-4o-mini'));
+    fireEvent.click(within(modelAccess).getByLabelText('Allow gpt-4o-mini'));
     expect(screen.getByText('1 unsaved change')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Save changes to account settings' }));
 

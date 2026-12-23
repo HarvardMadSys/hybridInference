@@ -795,6 +795,65 @@ describe('PlaygroundPage', () => {
     expect(screen.getByText('first answer')).toBeInTheDocument();
   });
 
+  it('labels and finds a History chat by the model that answered, not the one selected later', async () => {
+    const models = {
+      ok: true,
+      json: async () => ({
+        models: [
+          { id: 'glm-4.6', name: 'GLM 4.6', provider: 'zai', providers: [] },
+          { id: 'deepseek-v4', name: 'DeepSeek V4', provider: 'deepseek', providers: [] },
+        ],
+      }),
+    };
+    const chats: unknown[] = [
+      errorResponse('upstream down'),
+      sseResponse([contentFrame('an answer'), 'data: [DONE]\n\n']),
+      errorResponse('upstream down'),
+    ];
+    fetchWithAuth.mockImplementation(async (_base: string, path: string) =>
+      path === '/internal/playground/models' ? models : chats.shift(),
+    );
+    const pickModel = (from: string, to: RegExp) => {
+      fireEvent.click(screen.getByRole('button', { name: `Model: ${from}` }));
+      fireEvent.click(screen.getByRole('option', { name: to }));
+    };
+    const expectLabel = (label: string) => {
+      openHistory();
+      expect(screen.getByRole('button', { name: /^a question/ })).toHaveTextContent(label);
+      fireEvent.click(screen.getByRole('button', { name: 'Close history' }));
+    };
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: DeepSeek V4' });
+
+    // Nothing answered yet: the model that was asked.
+    await sendPrompt('a question');
+    await screen.findByText(/upstream down/);
+    pickModel('DeepSeek V4', /GLM 4.6, glm-4.6/);
+    expectLabel('2 messages · deepseek-v4');
+
+    await sendPrompt('again');
+    await screen.findByText('an answer');
+    pickModel('GLM 4.6', /DeepSeek V4, deepseek-v4/);
+    expectLabel('4 messages · glm-4.6');
+
+    // A model that only failed never answered.
+    await sendPrompt('once more');
+    await waitFor(() => expect(screen.getAllByText(/upstream down/)).toHaveLength(2));
+    expectLabel('6 messages · glm-4.6');
+
+    // The search reads the same label, and an empty chat keeps its selected model.
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    openHistory();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'glm-4.6' } });
+    expect(screen.getByRole('button', { name: /^a question/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^New session/ })).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'deepseek' } });
+    expect(screen.queryByRole('button', { name: /^a question/ })).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /^New session No messages · deepseek-v4/ }),
+    ).toBeInTheDocument();
+  });
+
   it('closes History with Escape and keeps the two mobile drawers mutually exclusive', async () => {
     mockStream([]);
     render(<PlaygroundPage />);
@@ -1257,6 +1316,65 @@ describe('PlaygroundPage', () => {
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'API request code' })).not.toBeInTheDocument(),
     );
+  });
+
+  /** The messages in the open dialog's cURL body, whichever API it is for. */
+  function codeMessages(): unknown {
+    const dialog = screen.getByRole('dialog', { name: 'API request code' });
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'cURL' }));
+    const code = within(dialog).getByRole('tabpanel').textContent ?? '';
+    const body = JSON.parse(code.slice(code.indexOf("-d '") + 4, code.lastIndexOf("'")));
+    return body.messages ?? body.input;
+  }
+
+  it.each([
+    ['Chat Completions', contentFrame('the reply')],
+    ['Responses', frame({ type: 'response.output_text.delta', delta: 'the reply' })],
+    [
+      'Anthropic Messages',
+      frame({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'the reply' },
+      }),
+    ],
+  ])('shows the %s request that was sent, without its reply', async (api, reply) => {
+    const stream = controlledStream();
+    mockChats(stream.response);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    if (api !== 'Chat Completions') chooseOption('API', api);
+    await sendPrompt('hello');
+    stream.push(reply);
+    await screen.findByText('the reply');
+    fireEvent.click(screen.getByRole('button', { name: 'View code' }));
+
+    // Still streaming, then finished: the same request either way.
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+    stream.end();
+    await screen.findByRole('button', { name: 'Send' });
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+  });
+
+  it('shows the request that failed, and adds a typed message after the reply', async () => {
+    mockChats(errorResponse('upstream down'), sseResponse([contentFrame('the reply')]));
+    render(<PlaygroundPage />);
+    await sendPrompt('hello');
+    await screen.findByText(/upstream down/);
+    fireEvent.click(screen.getByRole('button', { name: 'View code' }));
+    expect(screen.getByRole('dialog', { name: 'API request code' })).toHaveTextContent(
+      'The same request against the public API',
+    );
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+
+    await sendPrompt('again');
+    await screen.findByText('the reply');
+    fireEvent.change(screen.getByPlaceholderText(/Type a message/), { target: { value: 'next' } });
+    expect(codeMessages()).toEqual([
+      { role: 'user', content: 'again' },
+      { role: 'assistant', content: 'the reply' },
+      { role: 'user', content: 'next' },
+    ]);
   });
 
   it('highlights the generated code and switches tabs with arrow keys', async () => {
