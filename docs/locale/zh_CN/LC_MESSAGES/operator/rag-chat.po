@@ -135,12 +135,10 @@ msgstr "搭建"
 
 #: ../operator/rag-chat.md:61
 msgid ""
-"In the admin console's **Settings** tab, under **Setup** → "
-"**Integrations**, set `RAG_API_KEY` to the key of an account reserved for"
-" the assistant and `RAG_API_BASE_URL` to the gateway's own address."
-msgstr ""
-"在管理控制台的 **Settings** 标签页中，于 **Setup** → **Integrations** 下，把 "
-"`RAG_API_KEY` 设为专供助手使用的账户的密钥，把 `RAG_API_BASE_URL` 设为网关自己的地址。"
+"In the admin console's **Settings** tab, under **Deployment** → "
+"**Integrations**, set `RAG_API_KEY` to the key of an account reserved for "
+"the assistant and `RAG_API_BASE_URL` to the gateway's own address."
+msgstr "在管理控制台的 **Settings** 标签页中，于 **Deployment** → **Integrations** 下，把 `RAG_API_KEY` 设为专供助手使用的账户的密钥，把 `RAG_API_BASE_URL` 设为网关自己的地址。"
 
 #: ../operator/rag-chat.md:64
 msgid ""

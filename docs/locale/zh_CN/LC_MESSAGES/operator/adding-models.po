@@ -1504,16 +1504,12 @@ msgstr ""
 #: ../operator/adding-models.md:564
 #, python-brace-format
 msgid ""
-"This route calls `https://gateway.example/api/v2/embeddings`; its "
-"fallbacks are unaffected, and `null` or `\"\"` keeps the default. The "
-"field is route-only. Admin refuses a whitespace-only value, a non-string "
-"or a `..` segment. A `${VAR}` value that resolves blank stops the catalog"
-" registering any model, unless the route is `optional: true`, which skips"
-" only that route."
-msgstr ""
-"这条路由会调用 `https://gateway.example/api/v2/embeddings`；它的回退路由不受影响，`null` 或 "
-"`\"\"` 保持默认值。这个字段只能写在路由上。Admin 会拒绝只含空白的值、非字符串或含 `..` 的路径段。`${VAR}` "
-"形式的值解析为空白时，模型目录不会注册任何模型，除非这条路由是 `optional: true`，那样只跳过这条路由。"
+"This route calls `https://gateway.example/api/v2/embeddings`; its fallbacks "
+"are unaffected, and `null` or `\"\"` keeps the default. The field is "
+"route-only. Admin refuses a whitespace-only value, a non-string or a `..` "
+"segment. A `${VAR}` value that resolves blank skips the model and logs why, "
+"unless the route is `optional: true`, which skips only that route."
+msgstr "这条路由会调用 `https://gateway.example/api/v2/embeddings`；它的回退路由不受影响，`null` 或 `\"\"` 保持默认值。这个字段只能写在路由上。Admin 会拒绝只含空白的值、非字符串或含 `..` 的路径段。`${VAR}` 形式的值解析为空白时，网关会跳过这个模型并记录原因，除非这条路由是 `optional: true`，那样只跳过这条路由。"
 
 #: ../operator/adding-models.md:570
 msgid "Supported adapter kinds"
