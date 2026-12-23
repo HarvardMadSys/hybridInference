@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .config import RoutingConfig, RoutingParameter, load_routing_config
+from .config import RoutingConfig, RoutingParameter
 from .health import HealthMonitor
 from .strategies.weight import FixedRatioStrategy
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from serving.adapters.base import BaseAdapter
 
     from .routers import FixedRouter
@@ -19,28 +17,20 @@ if TYPE_CHECKING:
 class RoutingManager:
     """Decision layer for applying routing weights to the executor.
 
-    This manager loads configuration, optionally starts health monitoring,
+    This manager takes a routing policy, optionally starts health monitoring,
     and computes per-adapter weights that are applied to the `FixedRouter`.
     """
 
-    def __init__(self, router: FixedRouter, config_path: Path | None = None) -> None:
+    def __init__(self, router: FixedRouter) -> None:
         self.router = router
-        self.config_path = config_path
         self.conf: RoutingConfig | None = None
         self.health: HealthMonitor | None = None
-
-    def load(self) -> None:
-        """Load routing configuration and start health monitoring if enabled."""
-        if self.config_path is None:
-            raise ValueError("Use Admin Settings to configure the routing policy")
-        self.load_config(load_routing_config(self.config_path))
 
     def load_config(self, conf: RoutingConfig) -> None:
         """Use *conf* and start health monitoring when the config enables it.
 
         Args:
-            conf: A document already loaded from a file or from the database
-                catalog. This does not read ``config_path``.
+            conf: The validated routing policy.
         """
         self.conf = conf
         if self.conf.health_check > 0:
@@ -130,7 +120,7 @@ class RoutingManager:
                 # produces a >1.0 total. FixedRouter's weighted-random walk
                 # then short-circuits on whichever adapter's cumulative weight
                 # first reaches the [0,1) random draw's upper bound, starving
-                # every later adapter (e.g. a model whose routing.yaml listed
+                # every later adapter (e.g. a model whose policy listed
                 # only one of its four providers gave that one weight 1.0 —
                 # its cumulative hit 1.0 on iteration one, so the other three
                 # kept their carried-over weights but were never reached).

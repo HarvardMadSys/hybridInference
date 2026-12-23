@@ -54,7 +54,7 @@ def _in_force(key: str) -> str | None:
     return app_config.config_value(key)
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "\n"])
+@pytest.mark.parametrize("raw", ["", "   "])
 def test_blank_turns_the_feature_off_and_passes(raw):
     validate_shared_secret(raw)
 

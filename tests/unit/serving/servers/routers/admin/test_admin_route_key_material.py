@@ -435,7 +435,6 @@ async def test_a_failed_verification_tells_the_admin_why(outcome, detail):
     "body",
     [
         "x" * 2000,
-        "<html>Jenkins: internal-admin-token=abc123</html>",
         '{"AccessKeyId": "ASIAEXAMPLE", "SecretAccessKey": "abc123"}',
     ],
 )

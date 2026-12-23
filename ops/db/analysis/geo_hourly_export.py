@@ -47,6 +47,7 @@ for _path in (_REPO_ROOT, _BACKEND):
         sys.path.insert(0, str(_path))
 
 from ops.db._common import build_dsn as _dsn, load_env as _load_env
+from serving.analytics.geo_demand import build_hours_index, floor_hour
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3, GeoResolver
 
 BUCKET_COLS = ["c", "cc", "cont", "n", "err", "users", "tin", "tout", "gs", "p50", "p90"]
@@ -128,27 +129,12 @@ def _percentile(sorted_values: list[int], q: float) -> int | None:
     return sorted_values[index]
 
 
-def _floor_hour(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("datetime must include a timezone")
-    return value.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-
-
 def _normalize_window(since: datetime, until: datetime) -> tuple[datetime, datetime]:
-    start = _floor_hour(since)
-    end = _floor_hour(until)
+    start = floor_hour(since)
+    end = floor_hour(until)
     if start >= end:
         raise ValueError("since must be before until after hourly alignment")
     return start, end
-
-
-def _build_hours_index(since: datetime, until: datetime) -> list[datetime]:
-    hours: list[datetime] = []
-    current = since
-    while current < until:
-        hours.append(current)
-        current += timedelta(hours=1)
-    return hours
 
 
 def _finalize_geo_demand(
@@ -266,7 +252,7 @@ async def _aggregate_geo_demand(
             if rows_total % 10_000 == 0:
                 await asyncio.sleep(0)
 
-    hours_index = _build_hours_index(since, until)
+    hours_index = build_hours_index(since, until)
     meta = {
         "source": "api_logs",
         "generated_at": datetime.now(UTC).isoformat(),

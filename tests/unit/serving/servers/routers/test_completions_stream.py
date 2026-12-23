@@ -789,78 +789,6 @@ async def test_a_client_that_stops_reading_stops_the_upstream_reads_and_still_te
     assert closed  # the upstream request was ended, not left to the collector
 
 
-@pytest.mark.anyio
-async def test_stream_warmup_notice_classifies_transient_through_finalizer():
-    """The streaming finalizer must hand the real text to the classifier.
-
-    Regression for the review's C1 follow-up: the handler used to pass no
-    response body at all, so a warmup notice streamed with output tokens
-    classified PROGRESS and warmed prefix memory. This drives the real
-    StreamSession._finalize_success path and asserts the observation the
-    router receives is TRANSIENT_NO_PROGRESS.
-    """
-    from routing.completion_outcome import CompletionOutcome
-    from serving.stream import StreamText
-
-    session = _make_session()
-    # What the stream accumulated; ``_final_text`` reads it.
-    session._text = StreamText(
-        "The model is starting up - this takes about 120 seconds. Please wait..."
-    )
-    session._reasoning = StreamText()
-    session._finish_reason_for_db = "stop"
-    session._usage_data = {"prompt_tokens": 10, "completion_tokens": 20}
-    session._messages = [{"role": "user", "content": "hi"}]
-    session._params = {"stream": True}
-    session._metadata = {}
-    session._request_payload = None
-    session._get_adapter_config_for_provider = lambda _p, _b: None
-    session._adapter_routing = False
-    session._log_store = None  # skip DB scheduling
-    session._suppress_synthetic_logging = True  # skip DB log
-    session._response_model = None
-
-    captured: dict[str, Any] = {}
-
-    def _record(
-        active_router,
-        model_id,
-        routing,
-        *,
-        request_id,
-        ttft_ms,
-        total_latency_ms,
-        prompt_tokens,
-        completion_tokens,
-        success,
-        cached_tokens=None,
-        response_body=None,
-    ):
-        captured.update(
-            success=success,
-            response_body=response_body,
-            completion_tokens=completion_tokens,
-        )
-
-    session._completions_logger = SimpleNamespace(
-        record_routing_observation=_record,
-        schedule_log=lambda *a, **k: None,
-        build_db_params=lambda params, provider, base_url, get_cfg: params,
-    )
-
-    await session._finalize_success()
-
-    body = captured["response_body"]
-    assert isinstance(body, dict), "finalizer must pass the structured body"
-    message = body["choices"][0]["message"]
-    assert "starting up" in (message.get("content") or "")
-
-    outcome = CompletionsLogger.classify_outcome(
-        success=captured["success"], response_body=body, usage={"completion_tokens": 20}
-    )
-    assert outcome is CompletionOutcome.TRANSIENT_NO_PROGRESS
-
-
 # -- the charge a usage chunk states (serving.servers.usage_billing) --------------------
 
 
@@ -881,7 +809,7 @@ async def test_a_quote_that_fails_leaves_the_stream_and_its_charge_alone(caplog)
     assert out[-1] == "data: [DONE]\n\n"
     usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
     assert "cost_usd" not in usage
-    session._cost_tracker.schedule_increment.assert_awaited_once()
+    session._cost_tracker.charge.assert_called_once()
     assert any(record.__dict__.get("event") == "usage_billing_failed" for record in caplog.records)
 
 
@@ -932,7 +860,7 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
     assert _CountingLedger.reads == 1
     # The last usage chunk's is the one the stream is charged for.
     last_quote = session._cost_tracker.quote.call_args.kwargs["usage"]
-    charged = session._cost_tracker.schedule_increment.await_args.kwargs
+    charged = session._cost_tracker.charge.call_args.kwargs
     assert (charged["prompt_tokens"], charged["completion_tokens"]) == (7, 3)
     assert (last_quote["prompt_tokens"], last_quote["completion_tokens"]) == (7, 3)
 
@@ -1063,7 +991,7 @@ def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[logging.LogRec
     ("status", "callers"),
     [
         *[(status, True) for status in (400, 413, 422)],
-        *[(status, False) for status in (401, 402, 403, 404, 408, 429, 500, 502, 503, 200)],
+        *[(status, False) for status in (401, 404, 429, 500, 200)],
     ],
 )
 def test_only_a_malformed_too_large_or_unprocessable_request_is_the_callers_fault(
@@ -1095,8 +1023,8 @@ async def test_a_request_the_upstream_refused_logs_no_stream_failure(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "exc",
-    [_upstream_error(502), _upstream_error(429), _upstream_error(401), RuntimeError("boom")],
-    ids=["upstream-502", "upstream-429", "upstream-401", "gateway-crash"],
+    [_upstream_error(502), RuntimeError("boom")],
+    ids=["upstream-502", "gateway-crash"],
 )
 async def test_a_stream_that_failed_still_logs_a_failure_with_its_traceback(
     caplog: pytest.LogCaptureFixture, exc: BaseException

@@ -206,8 +206,7 @@ async def test_put_rejects_negative_unknown_endpoint_and_all_zero(admin_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("literal", ["NaN", "Infinity"])
-async def test_route_weight_rejects_a_non_finite_number(admin_client, literal):
+async def test_route_weight_rejects_a_non_finite_number(admin_client):
     """NaN passed both checks (its comparisons are all false) and was stored.
 
     The router selects only routes with a weight above 0, so a NaN weight took
@@ -217,7 +216,7 @@ async def test_route_weight_rejects_a_non_finite_number(admin_client, literal):
 
     response = await client.put(
         "/admin/routing/weights/public-model/public-model:remote",
-        content=f'{{"weight": {literal}}}',
+        content='{"weight": NaN}',
         headers={"Authorization": "Bearer test-admin", "Content-Type": "application/json"},
     )
 

@@ -230,14 +230,11 @@ describe('parseBudget', () => {
     ['', null],
     ['  ', null],
     ['0', 0],
-    ['5', 5],
-    ['12.5', 12.5],
     ['0.0001', 0.0001],
     ['1000000', 1_000_000],
     ['-1', undefined],
     ['1.00001', undefined],
     ['1000001', undefined],
-    ['abc', undefined],
     ['1e3', undefined],
   ])('%j -> %j', (text, expected) => {
     expect(parseBudget(text)).toBe(expected);

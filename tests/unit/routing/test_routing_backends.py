@@ -212,7 +212,7 @@ def test_cloud_backend_view_exposes_only_the_declared_cloud_candidates() -> None
     assert isinstance(backend, RoutingBackend)
     assert backend.name == "cloud"
     assert backend.endpoint_scope == frozenset({_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2})
-    assert backend.allowed_endpoints() == frozenset({_CLOUD_ENDPOINT})
+    assert backend.dispatch_scope(_MODEL_ID) == frozenset({_CLOUD_ENDPOINT})
     assert [route.canonical_model_id for route in backend.view.iter_effective_routes()] == [
         _MODEL_ID
     ]
@@ -260,7 +260,7 @@ def test_cloud_backend_refresh_rebuilds_the_projection() -> None:
     # The view stays the same object so the wrapped router keeps reading the
     # source table through it; only its projection cache is dropped.
     assert backend.view is original_view
-    assert backend.allowed_endpoints() == frozenset({_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2})
+    assert backend.dispatch_scope(_MODEL_ID) == frozenset({_CLOUD_ENDPOINT, _CLOUD_ENDPOINT_2})
 
 
 @pytest.mark.unit
@@ -342,7 +342,6 @@ async def test_backend_lifecycle_is_opt_in() -> None:
     cloud = _adapter(_CLOUD_ENDPOINT, provider="zai")
     backend = _cloud_backend(_route_table(cloud), endpoint_scope=frozenset({_CLOUD_ENDPOINT}))
 
-    assert backend.manages_lifecycle is False
     assert await backend.start() is False
     assert await backend.stop() is False
 

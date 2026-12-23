@@ -41,7 +41,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from routing.routers import FixedRouter
 from serving.adapters.anthropic import AnthropicAdapter
 from serving.adapters.base import BaseAdapter, ModelConfig, UsageInfo
-from serving.batch import webhooks
 from serving.batch.interactive_load import INTERACTIVE_LOAD
 from serving.batch.model_limits import BatchModelLimits
 from serving.batch.scheduler import BatchScheduler
@@ -70,6 +69,7 @@ from tests.fixtures.batch_expansion import (
     _PRICING,
     _TIMINGS,
     _until,
+    signed_with,
 )
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -1139,7 +1139,7 @@ async def test_a_webhook_arrives_signed_after_the_results_are_readable(gateway):
         assert event["type"] == "batch.completed" and event["data"] == {"id": batch_id}
         assert sealed_when_sent, "the event must not arrive before the results are readable"
         lowered = {k.lower(): v for k, v in headers.items()}
-        assert webhooks.verify(secret, lowered, payload)
+        assert signed_with(secret, lowered, payload)
 
         # A batch the retired Message Batches API stored, drained by this
         # version, still ends with the event its owner subscribed to.
@@ -1155,7 +1155,7 @@ async def test_a_webhook_arrives_signed_after_the_results_are_readable(gateway):
         event = json.loads(payload)
         assert event["type"] == "message_batch.ended" and event["data"] == {"id": legacy_id}
         assert sealed_when_sent
-        assert webhooks.verify(secret, {k.lower(): v for k, v in headers.items()}, payload)
+        assert signed_with(secret, {k.lower(): v for k, v in headers.items()}, payload)
 
         # The receiver has each request before the gateway has its response, and
         # the event is recorded delivered only after that: a read made as soon as

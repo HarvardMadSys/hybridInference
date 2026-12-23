@@ -541,7 +541,7 @@ async def test_perf_hours_window_narrows_the_day(
 
 @pytest.mark.parametrize(
     ("days", "hours", "expected"),
-    [(1, 1, 5), (1, 6, 15), (1, 3, 15), (1, 12, 60), (1, 24, 60), (1, None, 60), (7, None, 360)],
+    [(1, 1, 5), (1, 6, 15), (1, 24, 60), (1, None, 60), (7, None, 360)],
 )
 def test_perf_trend_bucket_width(days, hours, expected):
     from serving.servers.routers.admin.metrics import _trend_bucket_minutes

@@ -180,3 +180,34 @@ async def test_admin_denylist_keeps_a_listed_embedding_model_and_the_gate_refuse
     resp = await _post_embedding(_embeddings_app(router, adapter, allowed_ctx), "emb-x")
     assert resp.status_code == 200
     assert adapter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_denied_model_missing_just_now_stays_denied(monkeypatch):
+    """Changing another model must not lift the denial of one not in the catalog today."""
+    monkeypatch.setenv("ADMIN_TOKEN", "test-admin")
+    monkeypatch.setattr("serving.servers.routers.admin.users.log_admin_action", AsyncMock())
+    op_store = MagicMock()
+    op_store.get_user_by_id = AsyncMock(
+        return_value={
+            "id": "u1",
+            "email": "u1@example.com",
+            "status": "active",
+            "role": "pro",
+            "preferences": {"disabled_models": ["missing-today"]},
+        }
+    )
+    op_store.set_user_preference = AsyncMock(return_value=True)
+    app = _admin_app(_shared_router(_EmbeddingAdapter()), op_store)
+
+    async def _saved(models: list[str]) -> list[str]:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            resp = await c.patch(
+                "/admin/users/u1", headers=ADMIN_AUTH, json={"disabled_models": models}
+            )
+        assert resp.status_code == 200, resp.text
+        return op_store.set_user_preference.await_args.args[2]
+
+    assert await _saved(["missing-today", "emb-x", "never-known"]) == ["emb-x", "missing-today"]
+    # Left out of the list, it is allowed again.
+    assert await _saved(["emb-x"]) == ["emb-x"]

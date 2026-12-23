@@ -303,6 +303,21 @@ async def test_the_gateway_opens_a_general_and_a_request_pool(created):
     assert (owner.pool, owner.request_pool) == (None, None)
 
 
+async def test_closing_does_not_wait_for_a_connection_that_stays_in_use(created, monkeypatch):
+    """The rest of the shutdown waits behind the close."""
+    monkeypatch.setattr(pools, "CLOSE_TIMEOUT_SEC", 0.01, raising=False)
+    owner = DatabasePools({"host": "db"})
+    await owner.initialize()
+    general, request = (c["pool"] for c in created)
+    general.close = AsyncMock(side_effect=asyncio.Event().wait)
+
+    await asyncio.wait_for(owner.cleanup(), timeout=5)
+
+    general.terminate.assert_called_once_with()
+    request.close.assert_awaited_once()
+    request.terminate.assert_not_called()
+
+
 async def test_a_failed_start_leaves_no_pool_open(created, monkeypatch):
     """Bootstrap retries a failed start with a fresh call; the first one's pools must close."""
 

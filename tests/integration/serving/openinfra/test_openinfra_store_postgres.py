@@ -263,6 +263,33 @@ async def test_served_totals_integrate_rates_over_the_sample_spacing(pool):
     assert served["servers"] == [{"id": "chat-a", "name": "chat-model", "hour": hour, "day": hour}]
 
 
+@pytest.mark.parametrize("spacing", [1_000, 5_000, 20_000])
+async def test_the_hour_counts_nothing_while_an_engine_was_stopped(pool, spacing):
+    # Five minutes of samples, forty minutes stopped, five minutes again, at 60
+    # requests a minute, however often the reporter flushes.
+    count = 5 * MINUTE // spacing
+    async with pool.acquire() as conn:
+        await store.SnapshotWrite(
+            parse_snapshot(body(engines=[engine(req_per_min=60, gen_throughput=100)])), T0
+        ).apply(conn)
+        for start in (T0, T0 + 45 * MINUTE):
+            await conn.execute(
+                "INSERT INTO openinfra_engine_samples "
+                "(engine_id, bucket, ts, req_per_min, gen_throughput) "
+                "SELECT 'chat-a', t / 1000, t, 60, 100 "
+                "FROM generate_series($1::bigint, $2::bigint, $3::bigint) t "
+                "ON CONFLICT DO NOTHING",
+                start,
+                start + (count - 1) * spacing,
+                spacing,
+            )
+        served = await store.load_served(conn, now=T0 + 50 * MINUTE)
+    # Ten minutes, and at most two spacings more where the engine stopped.
+    extra = 2 * spacing / 1_000
+    assert 600 <= served["hour"]["reqs"] <= 600 + extra
+    assert 60_000 <= served["hour"]["decode_tokens"] <= 60_000 + extra * 100
+
+
 async def test_a_sample_without_prefill_tps_is_estimated_from_its_cached_rate(pool):
     await ingest(pool, body(engines=[engine(cached_prefill_tps=30, cache_hit_rate=0.75)]), T0)
     async with pool.acquire() as conn:

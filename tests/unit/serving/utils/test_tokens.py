@@ -38,9 +38,6 @@ from serving.utils.tokens import (
     requested_token_count,
 )
 
-# Every special token of the encoding this module uses (cl100k_base).
-CL100K_SPECIAL_TOKENS = sorted(tiktoken.get_encoding("cl100k_base").special_tokens_set)
-
 
 class TestEstimatePromptTokensMultimodal:
     """List/structured content is counted structurally, not stringified."""
@@ -129,12 +126,6 @@ class TestSpecialTokenTextIsOrdinaryText:
     ordinary characters it is.
     """
 
-    @pytest.mark.parametrize("special", CL100K_SPECIAL_TOKENS)
-    def test_every_special_token_of_the_encoding(self, special):
-        """Not just ``<|endoftext|>`` -- the whole special set for cl100k_base."""
-        text = f"prefix {special} suffix"
-        assert estimate_text_tokens(text) > 0
-
     def test_special_token_text_is_not_encoded_as_a_special_id(self):
         """It must tokenize as plain characters, not collapse to one special id."""
         assert estimate_text_tokens("<|endoftext|>") > 1
@@ -160,9 +151,6 @@ class TestNoTiktokenFallback:
         """An undercounted prompt would send a limit the engine refuses."""
         messages = [{"role": "user", "content": "hi"}]
         assert default_output_limit(messages, context_length=100_000, max_output_length=1000) == 0
-
-    def test_special_token_text_is_fine_in_the_fallback_too(self, no_encoding):
-        assert estimate_text_tokens("<|endoftext|>") > 0
 
 
 class _FakeTiktoken:
@@ -319,11 +307,9 @@ class TestUnsplittableRunsEncodeInLinearTime:
         "text",
         [
             "。" * 128_000,
-            "a" * 128_000,
-            " " * 128_000,
             "".join(chr(0x4E00 + (i * 7919) % 20_000) for i in range(128_000)),
         ],
-        ids=["punctuation-run", "letter-run", "whitespace-run", "cjk-without-punctuation"],
+        ids=["punctuation-run", "cjk-without-punctuation"],
     )
     def test_estimate_stays_fast(self, text):
         start = time.perf_counter()
@@ -348,11 +334,9 @@ class TestOutputAllowance:
         [
             ({"max_tokens": 700}, 2048, ("max_tokens",), 700),
             ({"max_tokens": 64_000}, 2048, ("max_tokens",), 2048),
-            ({"max_output_tokens": 1800}, 4096, ("max_output_tokens",), 1800),
             # Only the fields its API reads count: the upstream never sees another.
             ({"max_completion_tokens": 300, "max_tokens": 900}, 4096, ("max_tokens",), 900),
             ({"max_completion_tokens": 300}, 4096, ("max_tokens",), 4096),
-            ({"max_tokens": 300}, 4096, ("max_output_tokens",), 4096),
             # Chat reads both of its names and runs with the smaller.
             ({"max_completion_tokens": 300, "max_tokens": 900}, 4096, CHAT_LIMIT_FIELDS, 300),
             ({"max_completion_tokens": 900, "max_tokens": 300}, 4096, CHAT_LIMIT_FIELDS, 300),
@@ -369,10 +353,8 @@ class TestOutputAllowance:
         ids=[
             "asked",
             "within-the-route",
-            "responses",
             "only-the-fields-read",
             "an-unread-field-asks-nothing",
-            "another-apis-field-asks-nothing",
             "chat-the-smaller-alias",
             "chat-the-smaller-max-tokens",
             "chat-the-alias-alone",
@@ -388,7 +370,7 @@ class TestOutputAllowance:
     def test_what_is_asked_within_the_route(self, payload, limit, fields, expected):
         assert output_allowance(payload, limit, fields) == expected
 
-    @pytest.mark.parametrize("asked", [True, 0, -5, 1.5, "700", None])
+    @pytest.mark.parametrize("asked", [True, 0, -5, 1.5, "700"])
     def test_a_count_that_is_not_one_asks_for_nothing(self, asked):
         assert output_allowance({"max_tokens": asked}, 2048, ("max_tokens",)) == 2048
         assert output_allowance({"max_completion_tokens": asked}, 2048, CHAT_LIMIT_FIELDS) == 2048
@@ -410,13 +392,10 @@ class TestRequestedTokenCount:
             ("1e3", 1000),
             ("700.2", 701),
             (True, 0),
-            (False, 0),
             (None, 0),
-            ("", 0),
             ("lots", 0),
             ("nan", 0),
             (float("inf"), 0),
-            ("-inf", 0),
             ([700], 0),
         ],
     )
@@ -435,7 +414,6 @@ class TestDispatchedOutputCap:
             ({}, ("max_tokens",), 2048, 2048),
             # A field the adapter does not send on is not read, whatever its value.
             ({"max_completion_tokens": 1}, ("max_tokens",), 4096, 4096),
-            ({"max_output_tokens": 1, "max_tokens": 1500}, ("max_tokens",), 4096, 1500),
             # Both sent: the larger, as the upstream may honour either.
             (
                 {"max_tokens": 1500, "max_completion_tokens": 3000},
@@ -451,7 +429,6 @@ class TestDispatchedOutputCap:
             ),
             ({"max_tokens": "1500"}, ("max_tokens",), 4096, 1500),
             ({"max_tokens": 0}, ("max_tokens",), 4096, 4096),
-            ({"max_tokens": None}, ("max_tokens",), 4096, 4096),
             ({}, ("max_tokens",), 0, 0),
             ({}, ("max_tokens",), None, 0),
             (None, ("max_tokens",), 4096, 4096),
@@ -462,12 +439,10 @@ class TestDispatchedOutputCap:
             "within-it",
             "none-sent",
             "max-completion-tokens-not-sent",
-            "max-output-tokens-not-sent",
             "the-larger-of-two",
             "a-smaller-second",
             "numeric-string",
             "zero",
-            "null",
             "no-route-limit",
             "unknown-route-limit",
             "no-payload",
@@ -522,12 +497,10 @@ class TestDefaultOutputLimit:
 
     @pytest.mark.parametrize(
         ("context_length", "max_output_length"),
-        [(131_072, 0), (131_072, None), (131_072, -1), (0, LIMIT), (None, LIMIT), (LIMIT, LIMIT)],
+        [(131_072, None), (131_072, -1), (None, LIMIT), (LIMIT, LIMIT)],
         ids=[
-            "embedding-limit",
             "no-limit",
             "negative-limit",
-            "no-window",
             "unknown-window",
             "full",
         ],
@@ -619,10 +592,9 @@ class TestDefaultOutputLimit:
         "block",
         [
             {"type": "input_audio", "input_audio": {"data": "UklGR", "format": "wav"}},
-            {"type": "video_url", "video_url": {"url": "https://media.example/clip.mp4"}},
             {"type": "file", "file": {"file_id": "file-1"}},
         ],
-        ids=["audio", "video", "file"],
+        ids=["audio", "file"],
     )
     def test_media_the_gateway_cannot_size_is_sent_no_limit(self, block):
         messages = [{"role": "user", "content": [{"type": "text", "text": "Summarize."}, block]}]

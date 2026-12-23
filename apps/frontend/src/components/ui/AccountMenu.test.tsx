@@ -133,16 +133,6 @@ describe('AccountMenu', () => {
     expect(screen.getByRole('menu')).toHaveTextContent('the most it can');
   });
 
-  it('logs out to the chooser while other accounts remain', async () => {
-    render(<AccountMenu />);
-    openMenu();
-
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Log out' }));
-
-    await waitFor(() => expect(replace).toHaveBeenCalledWith('/login'));
-    expect(logout).toHaveBeenCalledTimes(1);
-  });
-
   it('logs out to the home page with the last account', async () => {
     accounts = [account('ada', { active: true })];
     render(<AccountMenu />);

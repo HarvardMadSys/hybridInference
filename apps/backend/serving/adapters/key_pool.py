@@ -221,7 +221,6 @@ class KeyPoolEmpty(KeyPoolExhausted):
 @dataclass
 class _KeyState:
     key: str
-    request_count: int = 0
     cooldown_until: float = 0.0  # monotonic timestamp
     removed: bool = False
     # Lowest role allowed to use this key. ``"free"`` (the default) means the
@@ -410,7 +409,7 @@ class KeyPool:
             # a slot tombstoned by ``remove_key`` keeps its value, so a re-add can
             # leave two slots for one credential. Updating one of them would leave
             # the other enforcing a tier nobody declared.
-            for _idx, state in enumerate(self._keys):
+            for state in self._keys:
                 if state.key != key or state.removed:
                     continue
                 found = True
@@ -466,7 +465,7 @@ class KeyPool:
         """
         now = time.monotonic()
         with self._lock:
-            for _idx, state in enumerate(self._keys):
+            for state in self._keys:
                 if state.key == key and not state.removed:
                     state.removed = True
                     self._drop_repointed_affinities_locked(now)
@@ -512,42 +511,12 @@ class KeyPool:
             now = time.monotonic()
             self._maybe_sweep_locked(now)
 
-            # ``None`` is an explicit non-sticky caller. Do not use it as a
-            # dictionary key: unresolved anonymous requests have no identity
-            # we can safely share, while internal probes still use their
-            # explicit ``_anon`` sentinel through the normal path.
-            existing = self._affinity.get(affinity_key) if affinity_key is not None else None
-            if existing is not None:
-                bound = self._keys[existing.key_index]
-                # Affinity is honored only when it is still valid AND the bound key
-                # is not cooled down, removed, or reserved above the caller (a role
-                # can change, or the key can be re-tiered, under a live binding) AND
-                # it was created for this same role.
-                #
-                # The role match is what keeps reservation working whenever an
-                # affinity key is shared by callers of different tiers — internal
-                # traffic with no caller identity all lands on the single ``_anon``
-                # entry, and one credential can be issued to users of two roles.
-                # Without it, one free request binds that entry to a shared key and
-                # every later pro request inherits it — entitled traffic keeps
-                # draining shared capacity, and because the entry still records
-                # ``free`` even a re-tier cannot repoint it. The unsafe direction is
-                # already covered by ``_role_may_use`` (a free caller can never
-                # inherit a binding to a reserved key); this is the preference
-                # direction.
-                if (
-                    now < existing.expires_at
-                    and existing.role == role
-                    and not bound.removed
-                    and bound.cooldown_until <= now
-                    and existing.key_index not in exclude
-                    and _role_may_use(role, bound)
-                ):
-                    idx = existing.key_index
-                    self._keys[idx].request_count += 1
-                    return self._keys[idx].key, Lease(idx, affinity_key, role)
+            idx = self._bound_key_locked(affinity_key, now, role, exclude)
+            if idx is not None:
+                return self._keys[idx].key, Lease(idx, affinity_key, role)
+            if affinity_key is not None:
                 # Drop stale or unusable affinity; we'll re-pick below.
-                del self._affinity[affinity_key]
+                self._affinity.pop(affinity_key, None)
 
             idx = self._pick_first_available_locked(now, role, exclude)
             if idx is None:
@@ -583,7 +552,6 @@ class KeyPool:
 
             if affinity_key is not None:
                 self._record_affinity_locked(affinity_key, idx, now, role)
-            self._keys[idx].request_count += 1
             return self._keys[idx].key, Lease(idx, affinity_key, role)
 
     def acquire_with(
@@ -612,19 +580,7 @@ class KeyPool:
         with self._lock:
             now = time.monotonic()
             self._maybe_sweep_locked(now)
-            existing = self._affinity.get(affinity_key) if affinity_key is not None else None
-            bound: int | None = None
-            if existing is not None:
-                state = self._keys[existing.key_index]
-                if (
-                    now < existing.expires_at
-                    and existing.role == role
-                    and not state.removed
-                    and state.cooldown_until <= now
-                    and existing.key_index not in exclude
-                    and _role_may_use(role, state)
-                ):
-                    bound = existing.key_index
+            bound = self._bound_key_locked(affinity_key, now, role, exclude)
             order = self._usable_in_order_locked(now, role, exclude)
             if bound is not None:
                 order = [bound, *(i for i in order if i != bound)]
@@ -634,9 +590,47 @@ class KeyPool:
                     continue
                 if affinity_key is not None and bound is None:
                     self._record_affinity_locked(affinity_key, idx, now, role)
-                self._keys[idx].request_count += 1
                 return self._keys[idx].key, Lease(idx, affinity_key, role), admitted
             return None
+
+    def _bound_key_locked(
+        self, affinity_key: str | None, now: float, role: str | None, exclude: Collection[int]
+    ) -> int | None:
+        """Return the key *affinity_key* is bound to, if this call may still use it.
+
+        The binding must be unexpired, its key not cooled down, removed, excluded
+        or reserved above the caller (a role can change, or the key can be
+        re-tiered, under a live binding), and it must have been created for this
+        same role.
+
+        The role match is what keeps reservation working whenever an affinity key
+        is shared by callers of different tiers — internal traffic with no caller
+        identity all lands on the single ``_anon`` entry, and one credential can
+        be issued to users of two roles. Without it, one free request binds that
+        entry to a shared key and every later pro request inherits it — entitled
+        traffic keeps draining shared capacity, and because the entry still
+        records ``free`` even a re-tier cannot repoint it. The unsafe direction is
+        already covered by ``_role_may_use`` (a free caller can never inherit a
+        binding to a reserved key); this is the preference direction.
+
+        A ``None`` *affinity_key* is an explicit non-sticky caller: unresolved
+        anonymous requests have no identity we can safely share, while internal
+        probes use their explicit ``_anon`` sentinel.
+        """
+        existing = self._affinity.get(affinity_key) if affinity_key is not None else None
+        if existing is None:
+            return None
+        bound = self._keys[existing.key_index]
+        if (
+            now < existing.expires_at
+            and existing.role == role
+            and not bound.removed
+            and bound.cooldown_until <= now
+            and existing.key_index not in exclude
+            and _role_may_use(role, bound)
+        ):
+            return existing.key_index
+        return None
 
     def _usable_in_order_locked(
         self, now: float, role: str | None = None, exclude: Collection[int] = ()
@@ -662,8 +656,7 @@ class KeyPool:
 
         Sequential selection: traffic concentrates on the earliest key that is
         neither removed nor muted, and only advances to a later key once the
-        earlier ones are muted or excluded. ``request_count`` is no longer a
-        selection signal — it is retained purely for telemetry.
+        earlier ones are muted or excluded.
 
         Reservation reorders that scan rather than replacing it: keys reserved
         for the highest tier the caller still qualifies for come first, then
@@ -671,17 +664,7 @@ class KeyPool:
         the capacity set aside for it before falling back to the shared keys the
         lower tiers depend on.
         """
-        candidates = [
-            (-ROLE_RANK.get(state.min_role, 0), i)
-            for i, state in enumerate(self._keys)
-            if not state.removed
-            and state.cooldown_until <= now
-            and i not in exclude
-            and _role_may_use(role, state)
-        ]
-        if not candidates:
-            return None
-        return min(candidates)[1]
+        return next(iter(self._usable_in_order_locked(now, role, exclude)), None)
 
     def _record_affinity_locked(
         self,
@@ -795,9 +778,7 @@ class KeyPool:
             # to use before it can fail, so its ``tried`` always holds at least
             # this lease. Such a caller cannot rotate, and falls straight to the
             # mute path below.
-            if tried and self._has_untried_usable_key_locked(
-                lease.key_index, now, lease.role, tried
-            ):
+            if tried and self._has_other_usable_key_locked(lease.key_index, now, lease.role, tried):
                 return ReleaseOutcome.ROTATED
 
             is_sole_key = not self._has_other_usable_key_locked(lease.key_index, now, lease.role)
@@ -828,45 +809,14 @@ class KeyPool:
             state.cooldown_until = now + self.MUTE_SECONDS
             return ReleaseOutcome.MUTED
 
-    def _has_untried_usable_key_locked(
-        self,
-        exclude_idx: int,
-        now: float,
-        role: str | None,
-        tried: Collection[int],
-    ) -> bool:
-        """Whether the caller has a usable key left that this request has not used.
-
-        The question ``release`` asks before muting anything: is there still
-        somewhere to rotate to? Narrower than ``_has_other_usable_key_locked`` by
-        exactly the keys this request already burned — those are alive for the
-        next caller but useless to this one, which just watched them fail.
-        """
-        for i, state in enumerate(self._keys):
-            if i == exclude_idx or i in tried or state.removed:
-                continue
-            if state.cooldown_until > now:
-                continue
-            if not _role_may_use(role, state):
-                continue
-            return True
-        return False
-
     def _has_other_usable_key_locked(
-        self, exclude_idx: int, now: float, role: str | None = None
+        self, exclude_idx: int, now: float, role: str | None, tried: Collection[int] = ()
     ) -> bool:
         """Whether another key *role* may use is active and not muted.
 
         Judged from the leaseholder's perspective: a key reserved above *role*
         is not somewhere this caller can rotate to, so it must not cancel the
-        sole-key protection that keeps the caller's last key in service.
+        sole-key protection that keeps the caller's last key in service. Keys in
+        *tried* do not count either: this request just watched them fail.
         """
-        for i, state in enumerate(self._keys):
-            if i == exclude_idx or state.removed:
-                continue
-            if state.cooldown_until > now:
-                continue
-            if not _role_may_use(role, state):
-                continue
-            return True
-        return False
+        return bool(self._usable_in_order_locked(now, role, {exclude_idx, *tried}))

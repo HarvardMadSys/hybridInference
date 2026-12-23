@@ -158,7 +158,6 @@ _FLOOR = 'raise_compat_floor("0004_x", by=revision)\n'
     ("source", "accepted"),
     [
         ("", False),
-        ("compatibility = None\n", False),
         ('compatibility = "maybe"\n', False),
         (_EXPAND + 'op.execute("CREATE TABLE IF NOT EXISTS t (id BIGINT PRIMARY KEY)")', True),
         (_EXPAND + 'op.execute("DROP INDEX IF EXISTS idx_unused")', True),

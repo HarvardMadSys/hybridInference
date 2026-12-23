@@ -66,8 +66,9 @@ When you upgrade from a release that read YAML files:
 
 - The upgrade migration copies `route_catalog` rows into `MODEL_CATALOG` and
   `ROUTING_POLICY`, unless an administrator has already saved them, and moves
-  embedded credentials into secret settings (`CATALOG_SECRET_*`). A catalog the
-  old release couldn't run registers no model; Admin and the log say why.
+  embedded credentials into secret settings (`CATALOG_SECRET_*`). An invalid
+  model is skipped, and a catalog that's invalid as a whole
+  registers no model; Admin and the log say why.
 - Migration `0042_drop_legacy_objects` drops the legacy rows. After it runs,
   you can't roll back to a release that read them.
 - Site identity, branding and alert rules in files aren't imported. Until you
@@ -140,6 +141,7 @@ empty for the default), and changes apply after a restart:
 |---|---|
 | `DISTRIBUTION_CONFIG_PATH`, `DISTRIBUTION_CONFIG_MODE`, `MODELS_CONFIG_PATH`, `MODELS_CONFIG`, `ROUTING_CONFIG_PATH`, `ROUTING_CONFIG`, `ALERTS_CONFIG_PATH` | Left from the YAML releases; warned at startup. Remove them and their files |
 | `BATCH_EXPANSION_ENABLED` | Warned at startup. Every batch kind is available while `BATCH_ENABLED` is on |
+| `SIGNUP_DEFAULT_DAILY_QUOTA_USD` | Warned at startup. A new key takes its role's daily quota, `user_daily_quota_<role>` |
 | `routing_parameter.local_fraction` | Applies once at startup, and only without a database; otherwise weights come from Admin Routing |
 | `health_check` | Logged and shown on `GET /routing`; never changes routing |
 | `site.terms_document`, `site.privacy_document` | Legal text comes from the console or a [Site UI module](../developer/site-ui-modules.md) |
@@ -319,7 +321,8 @@ the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
 documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
 
-This isn't a database backup. For accounts, sessions and request history, run
+This isn't a database backup. It leaves out accounts, sessions, request history
+and [user tags](user-tags.md) with their limits; for those, run
 `make backup BACKUP=/private/path/gateway.dump` and check it with
 `make restore-check BACKUP=/private/path/gateway.dump`; see
 [Database](database.md#backup).
@@ -429,6 +432,13 @@ mail transports are `smtp` and `cloudflare`; others come from
 loaded is an error: delivery never falls back to another. Set up mail in
 **Admin → Settings → Email**, then use **Send test email**. Failed sends show
 the reason in the console, and broadcasts record it per recipient.
+
+Cancelling a broadcast that is already sending stops it before its next batch;
+mail already sent stays sent. If the gateway is killed during a broadcast, the
+broadcast stays `sending` and nothing resumes it: cancel it under **Send
+History**. Recipients still marked `pending` were not reached, except that up to
+50 of them, the batch being sent, may have got the mail. A new broadcast goes to
+everyone its roles and statuses select; it can't be limited to those pending.
 
 `SMS_AUTH_ENABLED` turns on sign-up, sign-in and binding with a mobile number
 once an SMS provider is configured. A bound number signs in with a code alone,

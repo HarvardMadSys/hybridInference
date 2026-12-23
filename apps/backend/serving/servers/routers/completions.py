@@ -95,7 +95,7 @@ from serving.servers.surface_http import (
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
 from serving.storage.bounded_log import served_chat_body
-from serving.storage.utils import billable_output_tokens, json_safe
+from serving.storage.utils import json_safe
 from serving.stream import StreamQueue, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
@@ -144,31 +144,6 @@ def invalid_body_detail(body: Any, exc: Exception) -> str:
     if isinstance(exc, ValidationError):
         return f"Invalid request body: {summarize_validation_error(exc, body)}"
     return "Invalid request body"
-
-
-def _token_usage_is_sane(
-    *,
-    prompt_tokens: int,
-    completion_tokens: int,
-    reasoning_tokens: int,
-    total_tokens: int,
-    max_tokens_cap: int = 10_000_000,
-) -> bool:
-    if not (
-        0 <= prompt_tokens < max_tokens_cap
-        and 0 <= completion_tokens < max_tokens_cap
-        and 0 <= reasoning_tokens < max_tokens_cap
-        and 0 <= total_tokens < max_tokens_cap
-    ):
-        return False
-
-    output_tokens = billable_output_tokens(
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        reasoning_tokens=reasoning_tokens,
-        total_tokens=total_tokens,
-    )
-    return total_tokens >= prompt_tokens + output_tokens
 
 
 def _find_unsupported_modality(
@@ -977,7 +952,7 @@ async def _render_chat_stream(
         return ClosingStreamingResponse(
             stream.frames(),
             media_type="application/json",
-            headers=streaming_headers or None,
+            headers=streaming_headers,
         )
 
     try:
@@ -1731,6 +1706,37 @@ async def execute_chat(
     # A batch attempt cut off at its deadline is settled by the batch worker.
     bill_cancellation = ctx.batch is None
 
+    def _log_failure(exc: Exception, status_code: int, provider: str) -> None:
+        """Queue the log row of a request answered with an error."""
+        if not log_store or suppress_synthetic_logging:
+            return
+        exc_routing = getattr(exc, "_routing", None)
+        metadata_for_error = metadata
+        if isinstance(exc_routing, dict):
+            metadata_for_error = {
+                **metadata,
+                **json_safe({k: v for k, v in exc_routing.items() if k != "upstream_cost_usd"}),
+            }
+        completions_logger.schedule_log(
+            request_id,
+            {
+                "request_id": request_id,
+                "model_id": model,
+                "served_model_id": served_model_id,
+                "provider": provider,
+                "prompt": messages,
+                "response": None,
+                "usage": None,
+                "latency_ms": int((time.time() - start_time) * 1000),
+                "status_code": status_code,
+                "error": format_exception_for_db(exc),
+                "params": params,
+                "metadata": metadata_for_error,
+                "pricing": None,  # Error case - no pricing available
+                "request_payload": body,
+            },
+        )
+
     async def _send(call_messages: list[dict[str, Any]]) -> Any:
         return await active_router.chat_completion(model, call_messages, **router_params)
 
@@ -1806,7 +1812,7 @@ async def execute_chat(
         # the charge goes into the spend ledger this reads.
         billing_check = spent_now(spend_check_of(user_ctx))
         if _ns_usage:
-            routing = await cost_tracker.schedule_increment(
+            routing = cost_tracker.charge(
                 user_id=user_id,
                 api_key_id=metadata.get("api_key_id"),
                 routing=routing,
@@ -1847,44 +1853,10 @@ async def execute_chat(
                 },
             )
 
-        # Emit token counters when usage is available, with anomaly checks
-        # Normalize usage to extract reasoning_tokens from nested locations
-        raw_usage = response.get("usage", {}) if isinstance(response, dict) else {}
-        normalized_usage = normalize_usage(raw_usage)
-        usage = normalized_usage if normalized_usage is not None else {}
-        if usage and not is_synthetic_probe:
-            prompt_tokens_raw = usage.get("prompt_tokens")
-            completion_tokens_raw = usage.get("completion_tokens")
-            total_tokens_raw = usage.get("total_tokens")
-            reasoning_tokens_raw = usage.get("reasoning_tokens")
-
-            try:
-                prompt_tokens = int(prompt_tokens_raw or 0)
-                completion_tokens = int(completion_tokens_raw or 0)
-                reasoning_tokens = int(reasoning_tokens_raw or 0)
-                total_tokens = int(
-                    total_tokens_raw or (prompt_tokens + completion_tokens + reasoning_tokens)
-                )
-            except Exception:
-                logger.warning(f"Invalid token usage types for {model}/{provider}: {usage}")
-                prompt_tokens = completion_tokens = reasoning_tokens = total_tokens = 0
-
-            # Basic sanity: non-negative, totals consistent, and not absurdly large.
-            # Providers differ on whether reasoning is already counted inside
-            # completion_tokens, so mirror billing semantics here.
-            sane = _token_usage_is_sane(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
-                total_tokens=total_tokens,
-            )
-            if not sane:
-                logger.warning(f"Token usage anomaly for {model}/{provider}: {usage}")
-
         # Record routing observation for online learning (RouteWise)
         if not is_synthetic_probe:
-            normalized_usage = normalize_usage(raw_usage)
-            ns_usage = normalized_usage if normalized_usage is not None else {}
+            raw_usage = response.get("usage", {}) if isinstance(response, dict) else {}
+            ns_usage = normalize_usage(raw_usage) or {}
             # Authoritative observed cache usage from the provider, through the
             # canonical helper so this path shares one validation rule with
             # cost and persistence. None means "provider did not report" (NOT
@@ -1901,9 +1873,6 @@ async def execute_chat(
                 completion_tokens=int(ns_usage.get("completion_tokens", 0) or 0),
                 success=True,
                 cached_tokens=cached_tokens,
-                # Pass the real response body so a warmup notice is classified
-                # TRANSIENT_NO_PROGRESS instead of PROGRESS.
-                response_body=response if isinstance(response, dict) else None,
             )
 
         provider_header = provider if is_synthetic_probe and provider != "router" else None
@@ -1946,7 +1915,10 @@ async def execute_chat(
             )
         raise
 
+    # The refusals below are logged like any failed request, but recorded as no
+    # routing observation: routing refused before any upstream was tried.
     except ProviderPinError as exc:
+        _log_failure(exc, 400, "router")
         raise HTTPException(
             status_code=400,
             detail=scrub_error_for_user(exc, request_id, 400),
@@ -1956,6 +1928,7 @@ async def execute_chat(
         # No enabled route takes the request's media: a 400 the client must not
         # retry. Caught here because it is a ValueError, which the generic
         # handler below would answer 500.
+        _log_failure(exc, 400, "router")
         raise unsupported_modality_refusal(
             response_model or model, exc.modalities, request_id
         ).http_exception() from exc
@@ -1969,6 +1942,7 @@ async def execute_chat(
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
         # 500 server error, with a message that says so and ``Retry-After``.
+        _log_failure(exc, 503, "router")
         raise no_route_refusal(response_model or model, request_id).http_exception() from exc
 
     except Exception as exc:
@@ -2025,32 +1999,7 @@ async def execute_chat(
             # Not a failure: the failed-request alert leaves it out.
             req_ctx.mark_model_queued()
 
-        if log_store and not suppress_synthetic_logging:
-            metadata_for_error = metadata
-            if isinstance(exc_routing, dict):
-                metadata_for_error = {
-                    **metadata,
-                    **json_safe({k: v for k, v in exc_routing.items() if k != "upstream_cost_usd"}),
-                }
-            completions_logger.schedule_log(
-                request_id,
-                {
-                    "request_id": request_id,
-                    "model_id": model,
-                    "served_model_id": served_model_id,
-                    "provider": provider_for_error,
-                    "prompt": messages,
-                    "response": None,
-                    "usage": None,
-                    "latency_ms": int((time.time() - start_time) * 1000),
-                    "status_code": exc_status_code,
-                    "error": format_exception_for_db(exc),
-                    "params": params,
-                    "metadata": metadata_for_error,
-                    "pricing": None,  # Error case - no pricing available
-                    "request_payload": body,
-                },
-            )
+        _log_failure(exc, exc_status_code, provider_for_error)
         raise HTTPException(
             exc_status_code,
             scrub_error_for_user(exc, request_id, exc_status_code),

@@ -16,13 +16,13 @@ from serving.config.documents import (
     get,
     inline_cookies,
     resolve_credentials,
-    separate_secrets,
     validate,
     withhold_inline_cookies,
 )
 from serving.servers.registry import ADAPTER_FACTORIES, register_from_models_document
 from serving.servers.routers import site_config
 from tests.fixtures.app_config_store import FakeAppConfigStore
+from tests.fixtures.application_documents import separate_secrets
 
 
 @pytest.fixture
@@ -125,17 +125,6 @@ async def test_branding_can_be_configured_without_a_site_document(configuration)
 def test_invalid_documents_are_refused(key, text, reason):
     with pytest.raises(DocumentError, match=reason):
         validate(key, text)
-
-
-def test_import_secret_names_never_depend_on_credential_values():
-    first, first_secrets = separate_secrets(
-        {"headers": {"Authorization": "Bearer first"}}, "models"
-    )
-    second, second_secrets = separate_secrets(
-        {"headers": {"Authorization": "Bearer second"}}, "models"
-    )
-    assert first == second
-    assert list(first_secrets) == list(second_secrets)
 
 
 @pytest.mark.parametrize(
@@ -267,8 +256,6 @@ def _catalog_holding(field: str, value) -> str:
     [
         ("cookie", "sid=inline-session"),
         ("cookies", ["sid=one", "sid=two"]),
-        ("Cookie", "sid=inline-session"),
-        ("session_cookie", "sid=inline-session"),
         ("session_cookies", ["sid=one", "sid=two"]),
         ("X-Session-Cookie", "sid=inline-session"),
     ],
@@ -280,13 +267,14 @@ def test_a_cookie_typed_inline_is_refused_like_any_credential(field_name, value)
         validate("MODEL_CATALOG", _catalog_holding(field_name, value))
 
 
-@pytest.mark.parametrize("field_name", ["session_cookie", "session_cookies", "cookies"])
-def test_a_cookie_referenced_as_a_secret_setting_is_accepted(field_name):
-    validate("MODEL_CATALOG", _catalog_holding(field_name, "${CHAT_SESSION_COOKIE}"))
-    validate("MODEL_CATALOG", _catalog_holding(field_name, ["${ONE_COOKIE}", "${TWO_COOKIE}"]))
+def test_a_cookie_referenced_as_a_secret_setting_is_accepted():
+    validate("MODEL_CATALOG", _catalog_holding("session_cookies", "${CHAT_SESSION_COOKIE}"))
+    validate(
+        "MODEL_CATALOG", _catalog_holding("session_cookies", ["${ONE_COOKIE}", "${TWO_COOKIE}"])
+    )
 
 
-@pytest.mark.parametrize("field_name", ["session_cookie_url", "cookie_name", "cookie_domain"])
+@pytest.mark.parametrize("field_name", ["session_cookie_url", "cookie_name"])
 def test_a_key_that_only_mentions_cookies_is_no_credential(field_name):
     validate("MODEL_CATALOG", _catalog_holding(field_name, "https://example.test/cookies"))
 

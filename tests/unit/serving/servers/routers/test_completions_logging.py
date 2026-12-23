@@ -114,6 +114,25 @@ def test_a_terminal_failure_reports_its_final_attempt_once(cl_logger):
     assert observed == [("m:b", False, False), ("m:a", False, True)]
 
 
+def test_a_failure_that_names_no_route_is_one_observation_of_an_unknown_endpoint(cl_logger):
+    active_router = MagicMock()
+
+    cl_logger.record_routing_observation(
+        active_router,
+        "m",
+        None,
+        request_id="rid",
+        ttft_ms=None,
+        total_latency_ms=0.0,
+        prompt_tokens=20,
+        completion_tokens=0,
+        success=False,
+    )
+
+    (call,) = active_router.record_observation.call_args_list
+    assert (call.args[0].endpoint_id, call.args[0].success) == ("unknown", False)
+
+
 def test_routing_observation_is_keyword_only():
     from routing.routers import RoutingObservation
 

@@ -12,11 +12,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
+from routing.routers import ProviderPinError, UnsupportedInputModalityError
 from serving.admin.failed_request_alerter import (
     count_recent_failures,
     count_recent_failures_and_total,
     fetch_failure_breakdown,
 )
+from serving.utils.errors import format_exception_for_db
 from tests.fixtures import postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
@@ -112,3 +114,21 @@ async def test_batch_attempts_count_neither_as_failures_nor_in_the_total(pool):
     breakdown = await fetch_failure_breakdown(pool, 5)
     assert breakdown["status_codes"] == "500"
     assert breakdown["sample_error_type"] == "KeyError"
+
+
+async def test_the_gateways_own_refusals_are_no_failures(pool):
+    """A pin or media no route can serve is the caller's to change, in either chat mode."""
+    now = datetime.now(UTC)
+    refusals = [
+        ProviderPinError("Requested provider 'nope' is not available for model 'gpt-4o'"),
+        UnsupportedInputModalityError("No route accepts image", model_id="m", modalities={"image"}),
+    ]
+    for i, refusal in enumerate(refusals):
+        await _insert(
+            pool, f"refused-{i}", at=now, status=400, error=format_exception_for_db(refusal)
+        )
+    await _insert(pool, "upstream-400", at=now, status=400, error="ClientResponseError: 400")
+    await _insert(pool, "no-text", at=now, status=500, error=None)
+
+    assert await count_recent_failures_and_total(pool, 5) == (2, 4)
+    assert (await fetch_failure_breakdown(pool, 5))["sample_error_type"] == "ClientResponseError"

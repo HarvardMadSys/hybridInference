@@ -570,11 +570,11 @@ msgstr "用模型命名，绝不用主机、集群或机器命名。"
 #: ../operator/adding-models.md:232
 msgid ""
 "Check ids and aliases against every existing one. A clash serves "
-"whichever model loads last, with at most a warning. Avoid `auto` and "
+"whichever model loads last, with only a warning in the log. Avoid `auto` and "
 "`auto-*`: a name matching an [auto model](routing.md#auto-models) tier "
 "turns auto mode off at the next start."
 msgstr ""
-"把 id 和别名与所有已有的 id 和别名对照。发生冲突时，名称会指向最后加载的模型，最多只记录一条警告。不要使用 `auto` 和 "
+"把 id 和别名与所有已有的 id 和别名对照。发生冲突时，名称会指向最后加载的模型，只在日志中记录一条警告。不要使用 `auto` 和 "
 "`auto-*`：与某个 [Auto 模型](routing.md#auto-models)层级同名的名称会在下次启动时关闭 Auto 模式。"
 
 #: ../operator/adding-models.md:237
@@ -933,14 +933,15 @@ msgstr "自动检测"
 
 #: ../operator/adding-models.md
 msgid ""
-"`OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder` or"
-" `think_block`. `think_block`, the default when the upstream model name "
-"contains `minimax`, removes `<think>` blocks from the answer; their text "
-"is still billed"
+"`OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder`, "
+"`think_block` or `reasoning_extract`. `think_block`, the default when the"
+" upstream model name contains `minimax`, removes `<think>` blocks from "
+"the answer; their text is still billed. `reasoning_extract` moves them to"
+" `reasoning_content`"
 msgstr ""
-"`OpenAICompatAdapter` 的输出处理器：`default`、`glm`、`qwen_coder` 或 "
-"`think_block`。上游模型名包含 `minimax` 时默认使用 `think_block`，它会从回答中删除 `<think>` "
-"块；这些文本仍然计费"
+"`OpenAICompatAdapter` 的输出处理器：`default`、`glm`、`qwen_coder`、`think_block` 或 "
+"`reasoning_extract`。上游模型名包含 `minimax` 时默认使用 `think_block`，它会从回答中删除 `<think>` "
+"块；这些文本仍然计费。`reasoning_extract` 会把这些块移到 `reasoning_content`"
 
 #: ../operator/adding-models.md
 msgid "`extra_body`"
@@ -1050,6 +1051,16 @@ msgid ""
 msgstr ""
 "跟随 provider 公布的价格；见[自动同步 DeepSeek 价格](#automatic-deepseek-prices)。在路由上设为 "
 "`null` 时，该路由使用自己的价格"
+
+#: ../operator/adding-models.md:321
+msgid ""
+"Token prices are numbers, 0 or more; Admin refuses to save a model with "
+"any other price, because its requests would go uncharged. A cache price "
+"that is absent, `null`, empty or `0` bills those tokens at the `prompt` "
+"price."
+msgstr ""
+"token 价格必须是大于等于 0 的数字；价格不符合要求的模型，其请求不会被计费，因此 Admin 拒绝保存。"
+"缓存价格缺失、为 `null`、为空或为 `0` 时，这些 token 按 `prompt` 价格计费。"
 
 #: ../operator/adding-models.md:314
 msgid ""
@@ -1504,16 +1515,12 @@ msgstr ""
 #: ../operator/adding-models.md:564
 #, python-brace-format
 msgid ""
-"This route calls `https://gateway.example/api/v2/embeddings`; its "
-"fallbacks are unaffected, and `null` or `\"\"` keeps the default. The "
-"field is route-only. Admin refuses a whitespace-only value, a non-string "
-"or a `..` segment. A `${VAR}` value that resolves blank stops the catalog"
-" registering any model, unless the route is `optional: true`, which skips"
-" only that route."
-msgstr ""
-"这条路由会调用 `https://gateway.example/api/v2/embeddings`；它的回退路由不受影响，`null` 或 "
-"`\"\"` 保持默认值。这个字段只能写在路由上。Admin 会拒绝只含空白的值、非字符串或含 `..` 的路径段。`${VAR}` "
-"形式的值解析为空白时，模型目录不会注册任何模型，除非这条路由是 `optional: true`，那样只跳过这条路由。"
+"This route calls `https://gateway.example/api/v2/embeddings`; its fallbacks "
+"are unaffected, and `null` or `\"\"` keeps the default. The field is "
+"route-only. Admin refuses a whitespace-only value, a non-string or a `..` "
+"segment. A `${VAR}` value that resolves blank skips the model and logs why, "
+"unless the route is `optional: true`, which skips only that route."
+msgstr "这条路由会调用 `https://gateway.example/api/v2/embeddings`；它的回退路由不受影响，`null` 或 `\"\"` 保持默认值。这个字段只能写在路由上。Admin 会拒绝只含空白的值、非字符串或含 `..` 的路径段。`${VAR}` 形式的值解析为空白时，网关会跳过这个模型并记录原因，除非这条路由是 `optional: true`，那样只跳过这条路由。"
 
 #: ../operator/adding-models.md:570
 msgid "Supported adapter kinds"

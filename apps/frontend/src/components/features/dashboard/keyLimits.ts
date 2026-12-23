@@ -1,6 +1,6 @@
 import type { ApiKeyListItem } from '@/lib/api/user';
 import type { Translate } from '@/components/providers/useT';
-import { formatMoney, moneyAmount, moneyCurrency } from '@/lib/utils/money';
+import { moneyAmount } from '@/lib/utils/money';
 import { fill } from '@/lib/utils/interpolate';
 
 /** Where a key's own page is. */
@@ -27,14 +27,12 @@ function hasBudget(key: ApiKeyListItem, window: 'budget_daily' | 'budget_monthly
 
 /**
  * One line naming a key's own limits, e.g. "$5.00/day · 2 models", or "No limits".
- * Amounts are formatted with *format* (the console's `useMoney().value`), else
- * in the key's own currency.
+ * Amounts are formatted with *format* (the console's `useMoney().value`).
  */
 export function limitsSummary(
   key: ApiKeyListItem,
   t: Translate,
-  format: (source: ApiKeyListItem, field: string) => string = (source, field) =>
-    formatMoney(moneyAmount(source, field), moneyCurrency(source)),
+  format: (source: ApiKeyListItem, field: string) => string,
 ): string {
   const parts: string[] = [];
   if (hasBudget(key, 'budget_daily')) {

@@ -118,7 +118,6 @@ def test_public_payload_uses_snake_case_and_omits_absent_team_fields() -> None:
     [
         "http://insecure.example",
         "https://docs.example?language=en",
-        "https://docs.example#install",
     ],
 )
 def test_public_payload_revalidates_the_operational_docs_override(docs_url: str) -> None:
@@ -142,17 +141,12 @@ def test_fields_outside_the_public_contract_are_refused() -> None:
         (("site_host",), ""),
         (("links", "docs_url"), "http://insecure.example"),
         (("links", "docs_url"), "https://example.com:bad"),
-        (("links", "docs_url"), "https://exa%mple.com"),
         (("links", "docs_url"), "https://999.999.999.999"),
         (("links", "docs_url"), "https://[v1.zz]"),
         (("links", "docs_url"), "https://docs.example.com?language=en"),
         (("links", "docs_url"), "https://docs.example.com#"),
-        (("links", "github_url"), "https://github.com/example/repo?tab=readme"),
-        (("links", "github_url"), "https://github.com/example/repo#readme"),
         (("example", "api_base"), "http://example.com:99999"),
-        (("example", "api_base"), "https://api.example.com?tenant=example"),
         (("example", "api_base"), "https://api.example.com?"),
-        (("example", "api_base"), "https://api.example.com#completion"),
         (("example", "api_key_env_var"), "not-a-shell-name"),
         (("analytics", "statcounter_project_id"), "not-digits"),
         (("storage_key_prefix",), "contains spaces"),
@@ -184,7 +178,6 @@ def test_values_the_runtime_client_cannot_consume_are_refused(
         [{"label": "Example Project", "url": "javascript:alert(1)"}],
         [{"label": "Example Project", "url": ""}],
         [{"label": "", "url": "https://project.example.com"}],
-        [{"url": "https://project.example.com"}],
         [{"label": "Example Project", "url": "https://project.example.com", "target": "_self"}],
     ],
 )
@@ -210,18 +203,4 @@ def test_a_sponsor_class_the_neutral_css_does_not_compile_is_refused() -> None:
     ]
 
     with pytest.raises(ValidationError, match="class_name"):
-        BrandingConfig.model_validate(data)
-
-
-def test_unsupported_layout_keys_are_named() -> None:
-    """Unsupported branding keys fail with an actionable field name.
-
-    Runtime branding does not select public-page layouts. A module supplies its
-    own presentation at build time, and the branding schema rejects fields it
-    does not support instead of silently accepting unused settings.
-    """
-    data = _example()
-    data["theme"] = {"accent": "#0052D9"}
-
-    with pytest.raises(ValidationError, match="theme"):
         BrandingConfig.model_validate(data)

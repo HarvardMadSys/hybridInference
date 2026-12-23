@@ -594,6 +594,13 @@ msgstr ""
 msgid "Days a result is kept (at most 365)"
 msgstr "结果保留的天数（最多 365）"
 
+#: ../operator/experiments.md
+msgid ""
+"A deployment holds at most 50 experiments, stopped and research ones "
+"included, and at most 3 run at once on one source model. A save past either "
+"limit returns `422`: delete or stop another first."
+msgstr "一个部署最多保存 50 个实验（包括已停止的实验和研究实验），同一个源模型最多同时运行 3 个。超出任一上限的保存会返回 `422`：请先删除或停止另一个实验。"
+
 #: ../operator/experiments.md:142
 msgid ""
 "With N processes, in-flight caps allow N times as many shadows. Daily "

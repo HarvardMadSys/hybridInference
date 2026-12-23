@@ -73,25 +73,3 @@ async def test_real_streaming_with_cost() -> None:
     # Final chunk before [DONE] should have _routing with provider info
     joined = "".join(chunks)
     assert '"_routing"' in joined
-
-
-@pytest.mark.asyncio
-async def test_pinned_provider_routes_through() -> None:
-    """When provider.order is set, OpenRouter routes only through that provider.
-
-    Verified by inspecting the upstream response which includes a `provider`
-    field naming the actual upstream that served the request.
-    """
-    adapter = OpenRouterAdapter(_cfg(pinned="deepinfra"))
-    response = await adapter.chat_completion(
-        [{"role": "user", "content": "Say only the word 'pong'."}],
-        max_tokens=8,
-        temperature=0.0,
-    )
-    # OpenRouter exposes the upstream provider name on the response.
-    # The response we get back is the formatted dict — the raw upstream
-    # `provider` field may be on the unwrapped response. Skip strict check
-    # if absent (OpenRouter occasionally omits) but cost should be present.
-    routing = response.get("_routing", {})
-    if routing.get("upstream_cost_usd") is not None:
-        assert routing["upstream_cost_usd"] > 0

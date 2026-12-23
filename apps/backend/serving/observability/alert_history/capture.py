@@ -74,21 +74,24 @@ SAFE_FACT_KEYS = frozenset(
     {
         "alert",
         "all_active_blocks",
+        "amount_held",
         "availability",
         "block_seconds",
         "blocks_in_window",
         "budget",
-        "capacity",
         "consecutive_auth_rejections",
         "consecutive_failures",
         "count",
         "db_kind",
+        "distinct_callers",
         "distinct_ips",
         "dropped_total",
         "endpoint_id",
+        "entries",
         "events_in_window",
-        "evicted_count",
         "gate",
+        "failed_in_a_row",
+        "failing_for_seconds",
         "failure_rate",
         "failures_in_incident",
         "hour",
@@ -96,11 +99,9 @@ SAFE_FACT_KEYS = frozenset(
         "impact",
         "incident_duration_sec",
         "likely_cause",
-        "max_age_sec",
-        "max_idle_sec",
-        "max_pending_count",
         "model",
         "note",
+        "oldest_hours",
         "over_by",
         "p95_ms",
         "p99_ms",
@@ -113,10 +114,12 @@ SAFE_FACT_KEYS = frozenset(
         "rate",
         "rate_threshold",
         "reason",
+        "refused_since_start",
         "remedy",
+        "reservations",
+        "reservations_waiting",
         "role",
         "samples",
-        "size_cap_count",
         "spend",
         "status",
         "store",
@@ -130,7 +133,7 @@ SAFE_FACT_KEYS = frozenset(
         "total",
         "trigger",
         "trip_cause",
-        "ttl_count",
+        "waiting_hours",
         "window_minutes",
         "window_sec",
     }
@@ -139,8 +142,8 @@ SAFE_FACT_KEYS = frozenset(
 #: Alert types whose dedupe key names an account, and the segment it is in.
 _SUBJECT_SEGMENT = {"cost_overrun": 1}
 #: Alert types whose key suffix is a model or an endpoint.
-_MODEL_KEY_TYPES = frozenset({"stream_failure_rate"})
-_ENDPOINT_KEY_TYPES = frozenset({"circuit_open", "upstream_auth"})
+_MODEL_KEY_TYPES = frozenset({"stream_failure_rate", "batch_model_queued"})
+_ENDPOINT_KEY_TYPES = frozenset({"circuit_open", "upstream_auth", "key_pool_exhaustion_burst"})
 
 
 @dataclass(frozen=True)

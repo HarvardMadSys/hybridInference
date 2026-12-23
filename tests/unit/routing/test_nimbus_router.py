@@ -806,6 +806,26 @@ async def test_a_request_the_process_keeps_when_the_cloud_cannot_take_it_is_serv
     assert math.isinf(process.told[0].remote_ttft_ms)
 
 
+@pytest.mark.parametrize("mode", ["stream", "chat"])
+async def test_failed_attempts_are_listed_in_the_order_they_ran(mode):
+    process = _Process(answer_with=_ServerError("engine down"))
+    first = _Cloud(endpoint_id=f"{MODEL}:cloud-1", fail_with=_ServerError("cloud down"))
+    router = await _nimbus(process, first, _Cloud(endpoint_id=f"{MODEL}:cloud-2"))
+    # The draw always lands on the failing cloud route first.
+    router._fixed._weighted_draw = lambda model_id, pool, **_: pool[0][0]
+
+    if mode == "stream":
+        routing = _routing(await _stream(router))
+    else:
+        routing = (await router.chat_completion(MODEL, MESSAGES))["_routing"]
+
+    # The log names the first entry as the failure that started the fallback.
+    assert [a["endpoint_id"] for a in routing["failed_attempts"]] == [
+        PROCESS_ID,
+        f"{MODEL}:cloud-1",
+    ]
+
+
 async def test_a_local_failure_before_output_goes_to_the_cloud_as_a_fallback():
     process, cloud = _Process(answer_with=_ServerError("engine down")), _Cloud()
     router = await _nimbus(process, cloud)
@@ -1099,19 +1119,14 @@ async def test_uncalibrated_quota_only_cloud_pool_does_not_block_local_nimbus_st
 
 
 @pytest.mark.parametrize("metadata_only", [False, True])
-@pytest.mark.parametrize("provider_type", ["quota", "concurrency"])
-async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(
-    provider_type, metadata_only
-):
+async def test_fixed_cloud_rejects_resource_routes_and_excludes_them_after_refresh(metadata_only):
     process = _Process(answer_with=_declined())
-    resource = _Cloud(endpoint_id="limited", provider_type=provider_type)
+    resource = _Cloud(endpoint_id="limited", provider_type="concurrency")
     if metadata_only:
         resource.config.provider_type = ""
-        resource.config.route_metadata = {"provider_type": provider_type}
+        resource.config.route_metadata = {"provider_type": "concurrency"}
 
-    with pytest.raises(
-        NimbusRoutingError, match=rf"limited.*{provider_type}.*router_params.routewise"
-    ):
+    with pytest.raises(NimbusRoutingError, match=r"limited.*concurrency.*router_params.routewise"):
         await _nimbus(process, resource)
 
     cloud = _Cloud()
@@ -1149,19 +1164,10 @@ def test_route_problems_rejects_resource_provider_type_on_admission_route(
         router.attach_route_table(_fixed(process, cloud), model_scope={MODEL})
 
 
-def _nimbus_catalog_example(path: Path) -> dict[str, Any]:
-    """Return the one ``router: nimbus`` JSON example a Markdown page shows."""
-    blocks = re.findall(r"```json\n(.*?)\n```", path.read_text(), flags=re.DOTALL)
+def test_routing_guide_nimbus_example_has_valid_router_params() -> None:
+    guide = Path(__file__).resolve().parents[3] / "docs" / "operator" / "routing.md"
+    blocks = re.findall(r"```json\n(.*?)\n```", guide.read_text(), flags=re.DOTALL)
     examples = [json.loads(b) for b in blocks if '"router": "nimbus"' in b]
-    assert len(examples) == 1, f"{path.name} should show one router: nimbus example"
-    return examples[0]
 
-
-def test_routing_page_nimbus_example_matches_the_routing_guide() -> None:
-    """ROUTING.md repeats the guide's catalog entry; the two must not drift apart."""
-    repo = Path(__file__).resolve().parents[3]
-    page = _nimbus_catalog_example(repo / "ROUTING.md")
-    guide = _nimbus_catalog_example(repo / "docs" / "operator" / "routing.md")
-
-    assert page == guide
-    validate_router_config("nimbus", page["models"][0]["router_params"])
+    assert len(examples) == 1, "the guide should show one router: nimbus example"
+    validate_router_config("nimbus", examples[0]["models"][0]["router_params"])

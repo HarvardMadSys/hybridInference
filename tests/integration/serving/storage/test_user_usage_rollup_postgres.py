@@ -106,6 +106,7 @@ async def db():
             for table in ("users", "api_keys", "user_daily_cost", "orgs", "org_memberships"):
                 await conn.execute(f"CREATE TABLE {table} (LIKE public.{table} INCLUDING ALL)")
             await mig.ensure_api_logs_tables(conn)
+            await mig.copy_hard_delete_tables(conn)
             for i, uid in enumerate(_USERS):
                 await conn.execute(
                     "INSERT INTO users (id, email, password_hash, status, created_at) "
@@ -468,61 +469,6 @@ async def test_token_sums_wait_for_the_fill_rather_than_count_many_days_live(db)
     await _assert_matches_oracle(pool, op_store, token_sums=False)
 
     assert await user_usage_rollup.backfill_missing(pool) == cap + 1
-    await _assert_matches_oracle(pool, op_store)
-
-
-async def _create_first_release_tables(conn, settled) -> None:
-    """The rollup tables as the first release created and filled them, 40 days stored."""
-    await conn.execute("DROP TABLE user_usage_daily, user_usage_daily_coverage")
-    await conn.execute("""
-        CREATE TABLE user_usage_daily (
-            user_id TEXT NOT NULL, day DATE NOT NULL,
-            request_count BIGINT NOT NULL, total_tokens BIGINT NOT NULL,
-            PRIMARY KEY (user_id, day)
-        )
-    """)
-    await conn.execute("""
-        CREATE TABLE user_usage_daily_coverage (
-            day DATE PRIMARY KEY, completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-    """)
-    await conn.execute("""
-        INSERT INTO user_usage_daily
-        SELECT user_id, (timestamp AT TIME ZONE 'UTC')::date, COUNT(*),
-               COALESCE(SUM(total_tokens), 0)
-        FROM api_logs WHERE user_id IS NOT NULL AND timestamp IS NOT NULL
-        GROUP BY 1, 2
-    """)
-    await conn.execute(
-        "INSERT INTO user_usage_daily_coverage (day) "
-        "SELECT generate_series($1::date - 40, $1::date - 1, interval '1 day')::date",
-        settled,
-    )
-
-
-async def test_upgrading_tables_from_before_the_turn_and_ask_columns(db):
-    """Tables the first release created gain the columns, and every day is recounted."""
-    pool, op_store, _, settled = db
-    await _seed(pool, settled)
-    async with pool.acquire() as conn:
-        await _create_first_release_tables(conn, settled)
-
-        await mig.ensure_api_logs_tables(conn)
-        columns = {
-            r["attname"]
-            for r in await conn.fetch(
-                "SELECT attname FROM pg_attribute "
-                "WHERE attrelid = 'user_usage_daily'::regclass AND attnum > 0"
-            )
-        }
-        assert {c for c, _ in user_usage_rollup.METRICS} <= columns
-        # Days the first release stored kept their rows but not a definition.
-        assert await conn.fetchval("SELECT count(*) FROM user_usage_daily_coverage") == 40
-
-    # So none of them reads as stored: they are all counted live, then filled.
-    # The token sums wait for the fill instead.
-    await _assert_matches_oracle(pool, op_store, token_sums=False)
-    assert await user_usage_rollup.backfill_missing(pool) == 40
     await _assert_matches_oracle(pool, op_store)
 
 

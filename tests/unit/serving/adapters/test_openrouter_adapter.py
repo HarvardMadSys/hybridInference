@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from serving.adapters.base import ModelConfig
-from serving.adapters.openai_compat import OpenAICompatAdapter
+from serving.adapters.openai_compat import OpenAICompatAdapter, UpstreamStreamError
 from serving.adapters.openrouter import OpenRouterAdapter
 from serving.adapters.profiles import (
     normalize_usage_openrouter,
@@ -179,7 +179,6 @@ def test_normalize_usage_openrouter_emits_one_warning_per_bad_cost(caplog) -> No
     ("body", "expected"),
     [
         ({"choices": []}, "no choices"),
-        ({}, "no choices"),
         ({"choices": None}, "no choices"),
         ({"error": {"message": "upstream exploded"}}, "upstream exploded"),
         ({"choices": ["not-an-object"]}, "non-object choice"),
@@ -198,10 +197,27 @@ def test_compat_parse_rejects_a_200_that_carries_no_completion(body, expected) -
 
 
 def test_openrouter_parse_rejects_a_200_that_carries_no_completion() -> None:
-    """The OpenRouter override repeats the base parser and needs the same guard."""
     adapter = OpenRouterAdapter(_make_compat_cfg(provider="openrouter"))
     with pytest.raises(ValueError, match="no choices"):
         adapter._parse_completion_response({"choices": [], "error": {"code": 502}})
+
+
+@pytest.mark.parametrize("reason", ["error", "abort"])
+def test_openrouter_parse_rejects_a_generation_that_failed_midway(reason) -> None:
+    adapter = OpenRouterAdapter(_make_compat_cfg(provider="openrouter"))
+    choice = {"message": {"content": "par"}, "finish_reason": reason, "error": {"code": 503}}
+    with pytest.raises(UpstreamStreamError) as caught:
+        adapter._parse_completion_response({"choices": [choice]})
+    assert caught.value.status == 503
+
+
+def test_openrouter_parse_reads_a_reply_as_the_generic_adapter_does() -> None:
+    adapter = OpenRouterAdapter(_make_compat_cfg(provider="openrouter"))
+    call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    choice = {"message": {"content": None, "tool_calls": [call]}, "finish_reason": "stop"}
+    out = adapter._parse_completion_response({"choices": [choice], "usage": None})
+    assert out["choices"][0]["finish_reason"] == "tool_calls"
+    assert out["_routing"]["provider"] == "openrouter"
 
 
 def test_compat_parse_accepts_a_legacy_text_choice() -> None:

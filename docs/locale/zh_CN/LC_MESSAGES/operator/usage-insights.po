@@ -48,8 +48,10 @@ msgid "What runs the analyses"
 msgstr "由什么来运行分析"
 
 #: ../operator/usage-insights.md:11
-msgid "Choose one engine for all three in **Admin → Settings → Usage Insights**:"
-msgstr "在 **Admin → Settings → Usage Insights** 中为这三个功能选择同一个引擎："
+msgid ""
+"Choose one engine for all three under **Usage Insights** in **Admin → "
+"Settings → Analytics**:"
+msgstr "在 **Admin → Settings → Analytics** 的 **Usage Insights** 中为这三个功能选择同一个引擎："
 
 #: ../operator/usage-insights.md:5
 msgid "Engine"

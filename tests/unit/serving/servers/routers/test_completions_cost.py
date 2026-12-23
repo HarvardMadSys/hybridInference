@@ -217,7 +217,7 @@ async def test_cost_tracker_zero_cost_does_not_schedule_increment(op_store, empt
     tracker = CostTracker(op_store=op_store, pricing=empty_lookup)
     pricing = Pricing(prompt_price=0.5, completion_price=1.5)
     routing = RoutingInfo(request_id="rid", model="gpt-4", pricing=pricing)
-    enriched = await tracker.schedule_increment(
+    enriched = tracker.charge(
         user_id="u1",
         routing=routing,
         prompt_tokens=0,
