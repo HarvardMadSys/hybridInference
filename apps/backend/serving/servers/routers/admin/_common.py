@@ -7,6 +7,7 @@ that has only one caller is a smell — move it.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -333,3 +334,30 @@ def nimbus_engine(adapter: Any) -> dict | None:
     metadata = getattr(adapter.config, "route_metadata", None) or {}
     engine = metadata.get("nimbus_engine")
     return engine if isinstance(engine, dict) else None
+
+
+def release_test_slot(
+    not_before: dict[str, float], admin_id: str, previous_deadline: float
+) -> None:
+    """Give back a reservation for a test that was never sent.
+
+    *not_before* is the earliest next test per administrator, on the monotonic
+    clock; each kind of test keeps its own. Restores the administrator's
+    previous deadline rather than clearing it, so a request rejected for a bad
+    URL cannot reset a window that was already running. A deadline in the past
+    is dropped, which also keeps the map from growing with every administrator
+    who ever pressed the button.
+    """
+    if previous_deadline > time.monotonic():
+        not_before[admin_id] = previous_deadline
+    else:
+        not_before.pop(admin_id, None)
+
+
+def security_action(verb: str, keys: list[str]) -> str:
+    """Name what a password confirms: "Changing SMTP_HOST", "Changing A, B and 3 more"."""
+    shown = keys[:3]
+    named = ", ".join(shown)
+    if len(keys) > len(shown):
+        named = f"{named} and {len(keys) - len(shown)} more"
+    return f"{verb} {named}"

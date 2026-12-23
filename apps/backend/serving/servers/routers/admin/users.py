@@ -307,7 +307,6 @@ def _organization_of(row: Any) -> AccountOrganization | None:
 
 @router.get("/users", response_model=ListUsersResponse)
 async def list_users(
-    request: Request,
     status: str | None = None,
     search: str | None = None,
     sort_by: Literal[

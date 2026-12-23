@@ -48,6 +48,7 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import security_action
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
@@ -103,15 +104,6 @@ async def list_runtime_settings_endpoint(
             if i["key"] not in hidden
         ]
     )
-
-
-def _security_action(keys: list[str]) -> str:
-    """Name what a confirmation confirms: "Changing signup_enabled", "Changing A, B and 2 more"."""
-    shown = keys[:3]
-    named = ", ".join(shown)
-    if len(keys) > len(shown):
-        named = f"{named} and {len(keys) - len(shown)} more"
-    return f"Changing {named}"
 
 
 def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[dict[str, Any], Any]:
@@ -204,7 +196,9 @@ async def _confirm_if_guarded(
     """Ask the administrator to confirm before *keys* change, when one of them is guarded."""
     guarded = sorted(key for key in keys if runtime_setting_security_relevant(key))
     if guarded:
-        await confirm_administrator(request, op_store, password, action=_security_action(guarded))
+        await confirm_administrator(
+            request, op_store, password, action=security_action("Changing", guarded)
+        )
 
 
 async def _stored_value(key: str, entry: dict[str, Any], op_store: Any) -> Any:

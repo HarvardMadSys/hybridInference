@@ -394,7 +394,7 @@ async def history_status(
                 credentials=credential_state,
                 sources=sources,
                 targets_truncated=len(ordered) > MAX_TARGETS or observed_truncated,
-                known_gaps=[_public(g) for g in gaps[:MAX_GAPS]],
+                known_gaps=[dict(g) for g in gaps[:MAX_GAPS]],
                 known_gaps_truncated=len(gaps) > MAX_GAPS,
                 known_gaps_window_days=7,
                 known_gaps_continue=(
@@ -407,10 +407,6 @@ async def history_status(
 
 
 # -- events -------------------------------------------------------------------
-
-
-def _public(row: dict[str, Any]) -> dict[str, Any]:
-    return dict(row)
 
 
 @router.get("/events")
@@ -501,11 +497,11 @@ async def history_events(
                 window={"since": start, "until": end, "filtered_on": "occurred_at"},
                 order="recorded_at, record_id",
                 pagination=PAGINATION_NOTE,
-                events=[_public(r) for r in page],
+                events=[dict(r) for r in page],
                 next_cursor=next_cursor,
                 truncated=next_cursor is not None,
                 coverage=coverage,
-                known_gaps=[_public(g) for g in gaps],
+                known_gaps=[dict(g) for g in gaps],
             )
         )
     )
@@ -554,7 +550,7 @@ async def _timeline(
                 order="recorded_at, record_id",
                 pagination=PAGINATION_NOTE,
                 display_order="occurred_at, producer_seq",
-                events=[_public(r) for r in page],
+                events=[dict(r) for r in page],
                 next_cursor=next_cursor,
                 truncated=next_cursor is not None,
                 coverage=coverage,
