@@ -235,6 +235,15 @@ def _restoring(verb: str, user_row: dict, role: str | None = None) -> str | None
     return f"{verb} {label} as an administrator (ADMIN_EMAILS)"
 
 
+def restoring_needs_confirmation(user_row: Any) -> bool:
+    """Whether :func:`_confirm_restoring` would ask before making *user_row* active again.
+
+    For a route that cannot ask: it refuses such an account and leaves it to
+    the ones here.
+    """
+    return _restoring("Restoring", user_row) is not None
+
+
 async def _confirm_restoring(
     request: Request, op_store: Any, user_row: dict, password: str | None, *, verb: str
 ) -> None:

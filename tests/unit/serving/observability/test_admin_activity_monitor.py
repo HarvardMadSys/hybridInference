@@ -353,6 +353,25 @@ def test_running_more_of_users_requests_in_shadow_is_dangerous(
         ),
         ("routing.provider_routes.candidate.update", None, None),
         ("routing.provider_routes.capabilities.update", {"model_id": "m"}, None),
+        (
+            "nimbus.model.update",
+            {"target_changed": True},
+            "pointed a model's Nimbus routes at a new target",
+        ),
+        # A row from before ``target_changed`` cannot tell a timing edit from a new target.
+        (
+            "nimbus.model.update",
+            {"route_ids": ["nimbus-1"]},
+            "pointed a model's Nimbus routes at a new target",
+        ),
+        ("nimbus.model.update", {"target_changed": False}, None),
+        (
+            "nimbus.edit",
+            {"target_changed": True},
+            "pointed a Nimbus engine's KV event feed at a new address",
+        ),
+        ("nimbus.edit", {"target_changed": False}, None),
+        ("nimbus.restart", {"instance_id": "gpu"}, None),
     ],
 )
 def test_sending_a_models_requests_somewhere_new_is_dangerous(action, details, description) -> None:

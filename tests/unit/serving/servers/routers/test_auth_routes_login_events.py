@@ -17,6 +17,7 @@ from serving.servers.middleware.exception_handler import install_exception_handl
 from serving.servers.routers.auth_routes import router as auth_router
 from serving.utils import login_rate_limit
 from serving.utils.device_cookie import device_cookie_name
+from serving.utils.password import hash_password
 from tests.fixtures import browser_sessions
 
 
@@ -101,6 +102,19 @@ async def test_login_records_invalid_password(app, fake_op_store, monkeypatch):
     kw = fake_op_store.record_login_event.await_args.kwargs
     assert kw["failure_reason"] == "invalid_password"
     assert kw["user_id"] == "u1"
+
+
+@pytest.mark.asyncio
+async def test_an_overlong_password_is_refused_alike_for_every_name(app, fake_op_store):
+    answers = []
+    for account in (None, {"id": "u1", "password_hash": hash_password("Correct-pw-1")}):
+        fake_op_store.get_user_by_email.return_value = account
+        resp = await _post_login(app, email="a@b.com", password="a" * 4097)
+        answers.append((resp.status_code, resp.json()))
+
+    assert answers[0][0] == 401
+    assert answers[0] == answers[1]
+    assert fake_op_store.record_login_event.await_count == 2
 
 
 @pytest.mark.asyncio

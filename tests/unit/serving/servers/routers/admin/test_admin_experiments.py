@@ -1440,6 +1440,26 @@ async def test_one_pair_comes_with_its_text(api):
     assert (sample["experiment_version"], sample["variant_kind"]) == (1, "engine")
     assert missing.status_code == 404
     assert api.store.get_sample.call_args.kwargs["since"] == experiment.created_at
+    # The one read that returned text is recorded, against the account it is of.
+    assert _audited(api)["action"] == "experiments.sample.read"
+    assert _audited(api)["target"] == AuditTarget.user(sample["user_id"])
+    assert _audited(api)["details"] == {"experiment_id": "cand", "shadow_request_id": "shd_7"}
+
+
+async def test_a_pair_without_text_is_read_without_an_audit_row(api):
+    api.seed(_experiment())
+    row = _sample_row(7, datetime.now(UTC))
+    row |= dict.fromkeys(("prompt", "primary_response", "shadow_response"))
+    api.store.get_sample.side_effect = None
+    api.store.get_sample.return_value = row
+
+    found = await api.client.get(
+        f"{PATH}/cand/pair", headers=ADMIN_TOKEN, params={"shadow_request_id": "shd_7"}
+    )
+
+    assert found.status_code == 200, found.text
+    assert found.json()["text"] is None
+    api.audit.assert_not_awaited()
 
 
 # -- research experiments -----------------------------------------------------

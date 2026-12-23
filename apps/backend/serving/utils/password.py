@@ -15,6 +15,7 @@ from collections import deque
 import anyio
 from anyio.lowlevel import RunVar
 from passlib.context import CryptContext
+from passlib.utils import MAX_PASSWORD_SIZE
 
 # Configure Argon2id password context
 # Note: passlib's "argon2" scheme uses Argon2id variant by default (since argon2-cffi 18.2.0+)
@@ -49,6 +50,11 @@ HASH_MAX_WAITERS = 16
 #: can send -- cannot take the hashing slots that real accounts need.
 STAND_IN_CHECKS_PER_SEC = 4.0
 STAND_IN_CHECKS_BURST = 8
+
+#: The longest password an account may be given. The requests that confirm an
+#: account's owner accept a password of at most this length, so a longer one
+#: could be set and then never confirmed with.
+MAX_NEW_PASSWORD_LENGTH = 1024
 
 #: Seconds to wait before retrying work refused by HASH_MAX_WAITERS.
 PASSWORD_BUSY_RETRY_AFTER_SEC = 5
@@ -187,9 +193,14 @@ async def verify_password_async(
     :data:`HASH_MAX_WAITERS` others, unless *shed* is False (a signed-in
     session, or a browser the account recognizes). Whether it is refused
     depends on the queue alone, so it is the same for every name.
+
+    A password longer than the hashing library takes is no account's password:
+    the answer is False at once, whatever the account.
     """
     if shed:
         ensure_password_capacity()
+    if len(plain_password) > MAX_PASSWORD_SIZE:
+        return False
     if not hashed_password and not _stand_in_budget.take():
         await anyio.sleep(
             secrets.choice(_recent_check_seconds)
@@ -213,10 +224,14 @@ def reset_password_work_state() -> None:
 
 
 def validate_password_strength(password: str) -> tuple[bool, str | None]:
-    """Validate password meets security requirements.
+    """Validate that a new password meets security requirements.
+
+    For a password being set only. One being checked is not judged by this: an
+    account keeps signing in with a password set under earlier rules.
 
     Requirements:
     - Minimum 8 characters
+    - Maximum :data:`MAX_NEW_PASSWORD_LENGTH` characters
     - At least one uppercase letter
     - At least one lowercase letter
     - At least one number
@@ -230,6 +245,9 @@ def validate_password_strength(password: str) -> tuple[bool, str | None]:
     """
     if len(password) < 8:
         return False, "Password must be at least 8 characters long"
+
+    if len(password) > MAX_NEW_PASSWORD_LENGTH:
+        return False, f"Password must be at most {MAX_NEW_PASSWORD_LENGTH} characters long"
 
     if not re.search(r"[A-Z]", password):
         return False, "Password must contain at least one uppercase letter"

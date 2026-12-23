@@ -174,3 +174,15 @@ async def test_an_administrator_is_left_alone(conn, monkeypatch):
     await _run()
 
     assert conn.executed == []
+
+
+@pytest.mark.asyncio
+async def test_a_password_too_long_to_confirm_with_creates_no_account(conn, capsys):
+    conn.account = None
+
+    with pytest.raises(SystemExit) as refused:
+        await create_admin._run(EMAIL, EMAIL, "Aa1" + "x" * 1022, {})
+
+    assert refused.value.code == 1
+    assert conn.executed == []
+    assert "at most 1024 characters" in capsys.readouterr().err

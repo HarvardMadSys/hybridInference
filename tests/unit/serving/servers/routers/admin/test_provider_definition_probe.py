@@ -140,6 +140,19 @@ async def test_the_preview_is_one_line_of_at_most_160_characters(upstream):
     assert result.preview.startswith("ab c ab c")
 
 
+@pytest.mark.parametrize(
+    "data",
+    [b"[]", b"null", b"1", b'"text"', b"\xff{}", b"[" * 100_000, b"9" * 5000, b"not json"],
+    ids=["array", "null", "number", "string", "not-utf8", "nested", "long-integer", "not-json"],
+)
+async def test_an_event_that_is_no_json_object_is_skipped(upstream, data):
+    upstream.handler = lambda request: web.Response(
+        body=b"data: " + data + b"\n\n" + _sse(_delta("Hello"), "[DONE]")
+    )
+
+    assert (await _probe(upstream)).preview == "Hello"
+
+
 async def test_a_lone_surrogate_is_left_out_of_the_preview(upstream):
     """No UTF-8 answer can carry one: kept, it would turn the probe's answer into a 500."""
     upstream.handler = lambda request: web.Response(body=_sse(_delta("hi\ud800 there"), "[DONE]"))

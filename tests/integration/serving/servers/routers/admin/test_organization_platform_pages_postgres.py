@@ -592,3 +592,29 @@ async def test_what_the_platform_administrator_does_to_a_member_is_in_the_audit_
         {key: value for key, value in entry.items() if not key.startswith("actor_")}
         for entry in for_the_organization.json()["entries"]
     ]
+
+
+@pytest.mark.parametrize("role", ["admin", "internal", "pro"])
+async def test_a_member_whose_role_needs_confirming_is_not_restored_here(
+    app, idp, store, clean_organizations, members_sign_straight_in, role
+):
+    state = await _organization_with_an_administrator(app, idp, store)
+    root, root_headers = state["root"]
+    alice, alice_headers, _ = state["alice"]
+    bob_id = state["bob"][2]
+    restore = f"/admin/organizations/{state['organization_id']}/members/{bob_id}/restore"
+    removed = await alice.post(f"{CONSOLE}/members/{bob_id}/remove", headers=alice_headers)
+    assert removed.status_code == 200, removed.text
+    await store.update_user_fields(bob_id, role=role)
+
+    refused = await root.post(restore, headers=root_headers)
+
+    assert refused.status_code == 409, refused.text
+    assert "Admin → Users" in refused.json()["detail"]
+    assert (await store.get_user_by_id(bob_id))["status"] == "suspended"
+
+    # The organization restores what it removed, but never a platform administrator.
+    by_alice = await alice.post(f"{CONSOLE}/members/{bob_id}/restore", headers=alice_headers)
+    assert by_alice.status_code == (409 if role == "admin" else 200), by_alice.text
+    status = (await store.get_user_by_id(bob_id))["status"]
+    assert status == ("suspended" if role == "admin" else "active")

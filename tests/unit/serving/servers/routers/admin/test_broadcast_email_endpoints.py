@@ -258,9 +258,15 @@ async def test_list_clamps_limit_and_offset(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_cancel_returns_409_when_not_scheduled(admin_client, monkeypatch):
-    client, conn, _log = admin_client
-    conn.fetchrow.return_value = {"status": "sent"}
+@pytest.mark.parametrize(
+    ("found", "answer"), [({"status": "sending"}, 409), ({"status": "sent"}, 409), (None, 404)]
+)
+async def test_cancel_refuses_a_broadcast_that_is_not_scheduled(
+    admin_client, monkeypatch, found, answer
+):
+    """No row is changed: the send claimed it first, or it does not exist."""
+    client, conn, log_action = admin_client
+    conn.fetchrow.side_effect = [None, found]
 
     monkeypatch.setattr(
         "serving.servers.routers.admin.broadcast.cancel_broadcast_job", lambda _bid: None
@@ -270,13 +276,14 @@ async def test_cancel_returns_409_when_not_scheduled(admin_client, monkeypatch):
         "/admin/broadcast-email/some-id",
         headers=_auth_header(),
     )
-    assert resp.status_code == 409
+    assert resp.status_code == answer
+    log_action.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypatch):
     client, conn, log_action = admin_client
-    conn.fetchrow.return_value = {"status": "scheduled"}
+    conn.fetchrow.return_value = {"id": "some-id"}
 
     cancel_calls: list[str] = []
     monkeypatch.setattr(
@@ -291,10 +298,10 @@ async def test_cancel_marks_cancelled_and_calls_scheduler(admin_client, monkeypa
     assert resp.status_code == 200
     assert cancel_calls == ["some-id"]
 
-    update_calls = [
-        c for c in conn.execute.await_args_list if "status = 'cancelled'" in str(c.args[0])
-    ]
-    assert update_calls
+    [update] = conn.fetchrow.await_args_list
+    assert "status = 'cancelled'" in update.args[0]
+    # Only a broadcast no send has claimed.
+    assert "AND status = 'scheduled'" in update.args[0]
     log_action.assert_awaited_once()
     assert log_action.await_args.kwargs["action"] == "broadcast_email_cancel"
     assert log_action.await_args.kwargs["target"] == AuditTarget("broadcast", "some-id")

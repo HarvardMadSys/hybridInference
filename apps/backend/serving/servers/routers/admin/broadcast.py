@@ -394,22 +394,31 @@ async def cancel_broadcast(
     pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
 ):
-    """Cancel a scheduled broadcast. Returns 409 if not in 'scheduled' status."""
+    """Cancel a scheduled broadcast. Returns 409 if not in 'scheduled' status.
+
+    One statement checks and changes the status, as the claim in
+    :func:`serving.utils.email_scheduler.execute_broadcast` does, so of a
+    cancellation and a send only one succeeds.
+    """
     if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
 
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT status FROM email_broadcasts WHERE id = $1", broadcast_id)
-        if not row:
-            raise HTTPException(status_code=404, detail="Broadcast not found")
-        if row["status"] != "scheduled":
+        cancelled = await conn.fetchrow(
+            "UPDATE email_broadcasts SET status = 'cancelled' "
+            "WHERE id = $1 AND status = 'scheduled' RETURNING id",
+            broadcast_id,
+        )
+        if cancelled is None:
+            row = await conn.fetchrow(
+                "SELECT status FROM email_broadcasts WHERE id = $1", broadcast_id
+            )
+            if not row:
+                raise HTTPException(status_code=404, detail="Broadcast not found")
             raise HTTPException(
                 status_code=409,
                 detail=f"Cannot cancel broadcast with status '{row['status']}'",
             )
-        await conn.execute(
-            "UPDATE email_broadcasts SET status = 'cancelled' WHERE id = $1", broadcast_id
-        )
 
     cancel_broadcast_job(broadcast_id)
     await log_admin_action(

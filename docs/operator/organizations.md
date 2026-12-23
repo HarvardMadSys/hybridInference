@@ -180,7 +180,8 @@ curl -s "https://your-gateway.example/admin/organizations/$ORGANIZATION_ID/membe
 There you act as the organization, under its rules:
 
 - A member action can't target an organization administrator or a platform
-  administrator.
+  administrator. To restore a member whose role is above `free`, reactivate it
+  in **Admin → Users** instead, which asks you to confirm.
 - The organization's audit log shows "Platform administrator" as the actor.
   Only your view, at `/admin/organizations/{id}/audit-log`, shows which one.
 - The organization can restore a member you remove there, and the member is

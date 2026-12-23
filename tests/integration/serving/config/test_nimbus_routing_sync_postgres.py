@@ -1,6 +1,7 @@
 """Publish a runtime model to two independent routing synchronizers through PostgreSQL."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
@@ -296,6 +297,17 @@ async def test_only_new_workers_mount_lease_routes_and_refresh_the_effective_par
             assert worker.model_router_registry.get_router_name(MODEL) == "fixed"
             assert [a.config.base_url for a, _ in worker.router.routes[MODEL].adapters] == [CLOUD]
         assert (await nimbus_routes.load(store))[MODEL]["engines"] == body["engines"]
+        saves = [
+            json.loads(row["details"])
+            for row in await pool.fetch(
+                "SELECT details FROM admin_audit_log WHERE action = 'nimbus.model.update' "
+                "ORDER BY id"
+            )
+        ]
+        # A new engine and a new key are new targets; a limit and a strategy are not.
+        assert [save["target_changed"] for save in saves] == [True, False, True, False]
+        assert [save["engines"][0]["base_url"] for save in saves] == [ENGINE] * 4
+        assert [save["engines"][0]["api_key_id"] for save in saves] == [None, None, key, key]
         assert key in await dynamic_keys._list_route_bound_db_key_ids(store)
         with pytest.raises(nimbus_routes.NimbusRouteConflict):
             await store.delete_provider_key(key)

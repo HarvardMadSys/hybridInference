@@ -54,6 +54,7 @@ from serving.utils.jwt import (
     get_refresh_token_expire_days,
 )
 from serving.utils.logging import get_logger
+from serving.utils.login_rate_limit import refusal_worth_recording
 from serving.utils.phone_auth import hash_phone_code, phone_identity_unverified
 from serving.utils.request_ip import get_client_ip, get_client_ip_info, normalize_ip_bucket
 from serving.utils.signup_rate_limit import check_and_record_signup
@@ -118,6 +119,9 @@ async def verify_phone_code(
     request: Request, body: PhoneVerifyRequest, purpose: str, op_store, user_id=None
 ) -> None:
     """Spend one code for *purpose*, raising 429 or 400 when it does not verify.
+
+    429 is for the client's address alone. A number whose own window is full
+    answers 400, as a number with no code does.
 
     An unresolved client is limited by the number's own window and the code's
     attempts alone (``ip=None``): a shared per-address window would let one
@@ -357,7 +361,11 @@ async def phone_login(
     try:
         await verify_phone_code(request, body, "login", op_store, user["id"] if user else None)
     except HTTPException as exc:
-        await record("failure", "rate_limited" if exc.status_code == 429 else "invalid_code")
+        if exc.status_code != 429:
+            await record("failure", "invalid_code")
+        elif refusal_worth_recording(get_client_ip(request), "phone"):
+            # One row a minute per address, as a password sign-in records.
+            await record("failure", "rate_limited")
         raise
     if not user:
         await record("failure", "user_not_found")
