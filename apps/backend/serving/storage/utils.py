@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from typing import Any
 
@@ -64,11 +65,9 @@ _INJECTED_USER_TAGS = frozenset(
     }
 )
 _INJECTED_TAG_ALTERNATION = "|".join(sorted(re.escape(t) for t in _INJECTED_USER_TAGS))
-# A well-formed injected block ``<tag ...>...</tag>`` (non-greedy, spans lines).
-_INJECTED_BLOCK_RE = re.compile(
-    rf"<(?P<tag>{_INJECTED_TAG_ALTERNATION})\b[^>]*>.*?</(?P=tag)>",
-    re.DOTALL | re.IGNORECASE,
-)
+# The two ends of a well-formed injected block ``<tag ...>...</tag>``.
+_INJECTED_OPEN_RE = re.compile(rf"<(?P<tag>{_INJECTED_TAG_ALTERNATION})\b", re.IGNORECASE)
+_INJECTED_CLOSE_RE = re.compile(rf"</(?P<tag>{_INJECTED_TAG_ALTERNATION})>", re.IGNORECASE)
 # A leading injected open tag with no matching close (e.g. a truncated block):
 # treat the whole remainder as injected.
 _INJECTED_OPEN_LEAD_RE = re.compile(
@@ -85,6 +84,47 @@ _INJECTED_LEAD_RES = (
 # ``<system-reminder>`` carrying this exact marker. It is a genuine human turn,
 # so it counts despite the wrapper that would otherwise exclude it.
 _QUEUED_USER_MSG_MARKER = "The user sent the following message:"
+
+
+def _tag_key(name: str) -> str:
+    """Fold a matched tag name as ``re.IGNORECASE`` does, for comparing two of them."""
+    # ``İ`` matches ``i``, but lower() makes it two characters.
+    return name.replace("\u0130", "i").lower()
+
+
+def _strip_injected_blocks(text: str) -> str:
+    """Remove each ``<tag ...>...</tag>`` block of an injected tag, in linear time.
+
+    A block runs from an open tag to the first close of the same tag after it.
+    One regex for the whole block scans to the end of the text for every open
+    tag that is never closed, and this runs on the event loop for every logged
+    request.
+    """
+    closes: dict[str, list[int]] = {}
+    for close in _INJECTED_CLOSE_RE.finditer(text):
+        closes.setdefault(_tag_key(close["tag"]), []).append(close.start())
+    if not closes:
+        return text
+    kept: list[str] = []
+    pos = 0
+    head_end = -1
+    opened = _INJECTED_OPEN_RE.search(text)
+    while opened is not None:
+        # An open tag with no close is text, and its attributes may hold
+        # another open tag: go on right after its name.
+        resume = opened.end()
+        if head_end < resume:
+            head_end = text.find(">", resume)
+            if head_end == -1:
+                break
+        starts = closes.get(_tag_key(opened["tag"]), [])
+        i = bisect_left(starts, head_end + 1)
+        if i < len(starts):
+            kept.append(text[pos : opened.start()])
+            pos = resume = starts[i] + len(opened["tag"]) + len("</>")
+        opened = _INJECTED_OPEN_RE.search(text, resume)
+    kept.append(text[pos:])
+    return "".join(kept)
 
 
 def _is_genuine_user_turn(message: dict[str, Any]) -> bool:
@@ -126,7 +166,7 @@ def _is_genuine_user_turn(message: dict[str, Any]) -> bool:
         return False
     if _QUEUED_USER_MSG_MARKER in text:
         return True
-    stripped = _INJECTED_BLOCK_RE.sub("", text)
+    stripped = _strip_injected_blocks(text)
     lead = stripped.lstrip()
     if any(pat.match(lead) for pat in _INJECTED_LEAD_RES):
         return False
@@ -590,10 +630,57 @@ MAX_STORED_DEPTH = 64
 #: What stands in for a container nested deeper than :data:`MAX_STORED_DEPTH`.
 DEPTH_ELIDED = "…"
 
+#: A surrogate, which PostgreSQL refuses in text. A decoded string holds one only
+#: unpaired: text cut inside a pair, for instance.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+_INT32_MAX = 2**31 - 1
+
+
+def clamp_int32(value: Any) -> int | None:
+    """*value* as an INTEGER column takes it: held to 32 bits, None when it is no number."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(-_INT32_MAX, min(_INT32_MAX, number))
+
+
+def _clean_string(text: str, null_byte: str = "") -> str:
+    """*text* with *null_byte* for each null byte and U+FFFD for each unpaired surrogate."""
+    text = text.replace("\x00", null_byte)
+    if text.isascii():
+        return text
+    # Encoding is several times faster than searching for a surrogate, and
+    # nearly every string holds none.
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return _SURROGATE.sub("\ufffd", text)
+    return text
+
+
+def replace_refused_text(value: Any) -> Any:
+    """A copy of *value*, with U+FFFD for each character JSONB refuses in its strings.
+
+    For a value stored to be served back: unlike :func:`strip_null_bytes` it
+    keeps the length of every string and elides nothing, whatever the nesting.
+    """
+    if isinstance(value, str):
+        return _clean_string(value, "\ufffd")
+    if isinstance(value, dict):
+        return {replace_refused_text(k): replace_refused_text(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [replace_refused_text(v) for v in value]
+    return value
+
 
 def strip_null_bytes(value: Any, _depth: int = 0) -> Any:
-    """Return a copy of *value* without PostgreSQL-incompatible null bytes in its strings.
+    """Return a copy of *value* whose strings PostgreSQL accepts.
 
+    Null bytes are removed and unpaired surrogates replaced by U+FFFD.
     Dict keys are cleaned too, and tuples become lists. The copy is what a row
     stores, so it also stops at :data:`MAX_STORED_DEPTH`: a container nested
     deeper is replaced by :data:`DEPTH_ELIDED`. The recursion is therefore
@@ -601,19 +688,25 @@ def strip_null_bytes(value: Any, _depth: int = 0) -> Any:
     that follows on the copy.
     """
     if isinstance(value, str):
-        return value.replace("\x00", "")
+        return _clean_string(value)
     if isinstance(value, dict | list | tuple):
         if _depth >= MAX_STORED_DEPTH:
             return DEPTH_ELIDED
         if isinstance(value, dict):
             return {
-                (k.replace("\x00", "") if isinstance(k, str) else k): strip_null_bytes(
-                    v, _depth + 1
-                )
+                (_clean_string(k) if isinstance(k, str) else k): strip_null_bytes(v, _depth + 1)
                 for k, v in value.items()
             }
         return [strip_null_bytes(v, _depth + 1) for v in value]
     return value
+
+
+def command_tag_count(status: Any) -> int:
+    """The rows a statement affected, from its command tag (``DELETE 3``); 0 for no such tag."""
+    try:
+        return int(str(status).rsplit(" ", 1)[-1])
+    except ValueError:
+        return 0
 
 
 def coerce_json_object(value: Any) -> dict[str, Any] | None:
@@ -665,11 +758,20 @@ def billable_output_tokens(
     return completion_tokens + reasoning_tokens
 
 
-def calculate_cost(
-    usage: dict[str, Any] | None,
-    pricing: dict[str, str] | None,
-) -> Money | None:
-    """Compute request cost in the supplied pricing table's currency.
+def price_tokens(
+    *,
+    prompt_tokens: float,
+    completion_tokens: float,
+    reasoning_tokens: float,
+    total_tokens: float | None,
+    cache_read_tokens: float,
+    cache_write_tokens: float,
+    prompt_price: Any,
+    completion_price: Any,
+    cache_read_price: Any,
+    cache_write_price: Any,
+) -> Money:
+    """Price token counts at prices per million tokens, the one billing formula.
 
     In the ledger's arithmetic (:meth:`serving.accounting.AccountingPolicy.number`):
     binary floats on a USD ledger, exactly as before other ledgers existed, and
@@ -686,6 +788,45 @@ def calculate_cost(
     they fall back to being billed at the regular prompt rate so models
     that report cache tokens but lack cache-specific pricing aren't
     silently under-billed.
+
+    Raises:
+        ValueError, TypeError, ArithmeticError: A price cannot be read.
+    """
+    number = get_accounting_policy().number
+    prompt_price = number(prompt_price)
+    completion_price = number(completion_price)
+    cache_read_price = number(cache_read_price)
+    cache_write_price = number(cache_write_price)
+
+    billable_prompt_tokens = prompt_tokens
+    if cache_read_price > 0:
+        billable_prompt_tokens -= cache_read_tokens
+    if cache_write_price > 0:
+        billable_prompt_tokens -= cache_write_tokens
+    billable_prompt_tokens = max(billable_prompt_tokens, 0.0)
+
+    output_tokens = billable_output_tokens(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        reasoning_tokens=reasoning_tokens,
+        total_tokens=total_tokens,
+    )
+
+    return (
+        (number(billable_prompt_tokens) * prompt_price / 1_000_000)
+        + (number(output_tokens) * completion_price / 1_000_000)
+        + (number(cache_read_tokens) * cache_read_price / 1_000_000)
+        + (number(cache_write_tokens) * cache_write_price / 1_000_000)
+    )
+
+
+def calculate_cost(
+    usage: dict[str, Any] | None,
+    pricing: dict[str, str] | None,
+) -> Money | None:
+    """Compute request cost in the supplied pricing table's currency (:func:`price_tokens`).
+
+    None when there is no usage or pricing, or a value of either cannot be read.
     """
     if not usage or not pricing:
         return None
@@ -713,31 +854,18 @@ def calculate_cost(
         cache_read_tokens = float(cache_read_raw) if cache_read_raw is not None else 0.0
         cache_write_tokens = float(cache_write_raw) if cache_write_raw is not None else 0.0
 
-        number = get_accounting_policy().number
-        prompt_price = number(pricing.get("prompt", "0"))
-        completion_price = number(pricing.get("completion", "0"))
-        cache_read_price = number(pricing.get("input_cache_reads", "0"))
-        cache_write_price = number(pricing.get("input_cache_writes", "0"))
-
-        billable_prompt_tokens = prompt_tokens
-        if cache_read_price > 0:
-            billable_prompt_tokens -= cache_read_tokens
-        if cache_write_price > 0:
-            billable_prompt_tokens -= cache_write_tokens
-        billable_prompt_tokens = max(billable_prompt_tokens, 0.0)
-
-        output_tokens = billable_output_tokens(
+        return price_tokens(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             reasoning_tokens=reasoning_tokens,
             total_tokens=total_tokens,
-        )
-
-        return (
-            (number(billable_prompt_tokens) * prompt_price / 1_000_000)
-            + (number(output_tokens) * completion_price / 1_000_000)
-            + (number(cache_read_tokens) * cache_read_price / 1_000_000)
-            + (number(cache_write_tokens) * cache_write_price / 1_000_000)
+            cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens,
+            prompt_price=pricing.get("prompt", "0"),
+            completion_price=pricing.get("completion", "0"),
+            # A null or empty cache price means none is set, as on the Chat path.
+            cache_read_price=pricing.get("input_cache_reads") or 0,
+            cache_write_price=pricing.get("input_cache_writes") or 0,
         )
     except (ValueError, TypeError, ArithmeticError):
         return None

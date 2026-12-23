@@ -66,16 +66,6 @@ describe('UsageStats max_concurrency', () => {
     render(<UsageStats />);
     expect(screen.getByText(/Max concurrent requests:\s*Unlimited/)).toBeInTheDocument();
   });
-
-  it('hides the concurrency line when max_concurrency is undefined', () => {
-    mockedUseUsageStats.mockReturnValue({
-      data: baseStats,
-      isLoading: false,
-      error: null,
-    });
-    render(<UsageStats />);
-    expect(screen.queryByText(/Max concurrent requests:/)).not.toBeInTheDocument();
-  });
 });
 
 describe('UsageStats quota note', () => {

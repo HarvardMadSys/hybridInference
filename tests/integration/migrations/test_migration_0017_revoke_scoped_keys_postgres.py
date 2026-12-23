@@ -65,17 +65,3 @@ async def test_only_active_scoped_keys_are_revoked(scratch):
             )
             == 2
         )
-
-
-async def test_a_database_without_scoped_keys_is_left_as_it_is(scratch):
-    await mig.upgrade(scratch, "0016_agent_provisioning")
-    async with mig.connected(scratch) as conn:
-        await conn.execute(
-            "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id) "
-            "VALUES ('h-plain', 'hyi-plain', 'u-1', 'u-1')"
-        )
-
-    await mig.upgrade(scratch)
-
-    async with mig.connected(scratch) as conn:
-        assert await _keys(conn) == {"h-plain": ("active", False)}

@@ -133,6 +133,11 @@ def pytest_configure(config: pytest.Config) -> None:
 
     os.environ["ERASURE_FENCE_SECRET"] = FENCE_SECRET
 
+    # Before any test builds an app: route compilation is shared between apps.
+    from tests.fixtures import route_contexts
+
+    route_contexts.install()
+
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     if hasattr(session.config, "workerinput"):
@@ -142,7 +147,9 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     problem = postgres.configuration_problem()
     if problem:
         pytest.exit(f"Test database: {problem}", returncode=pytest.ExitCode.USAGE_ERROR)
-    if not postgres.database_required():
+    if not postgres.database_required() or "not dbtest" in session.config.option.markexpr:
+        # Deselecting the database tier leaves nothing that may reach one; a
+        # test that does fails on its own (TEST_DB_REQUIRED).
         return
 
     import asyncio
@@ -160,6 +167,12 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     failure = asyncio.run(_reachable())
     if failure:
         pytest.exit(f"Test database: {failure}", returncode=pytest.ExitCode.USAGE_ERROR)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    migrations = sys.modules.get("tests.fixtures.migrations")
+    if migrations is not None:
+        migrations.drop_templates()
 
 
 @pytest.fixture(autouse=True)
@@ -285,6 +298,24 @@ def _reset_provider_registry():
     provider_registry.reset()
     yield
     provider_registry.reset()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def production_password_context():
+    """Hash passwords with Argon2id's smallest cost; answers the production context.
+
+    A hash at the production cost takes 64 MiB and about a tenth of a second,
+    and most tests that make one only need a password that verifies. A hash
+    carries its own parameters, so one made at either cost still verifies.
+    ``tests/unit/serving/utils/test_password.py`` puts the production cost back.
+    """
+    from serving.utils import password
+
+    production = password.pwd_context
+    with pytest.MonkeyPatch.context() as patch:
+        cheap = production.copy(argon2__memory_cost=8, argon2__time_cost=1, argon2__parallelism=1)
+        patch.setattr(password, "pwd_context", cheap)
+        yield production
 
 
 @pytest.fixture(autouse=True)

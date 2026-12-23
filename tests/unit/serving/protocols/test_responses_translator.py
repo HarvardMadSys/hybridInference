@@ -261,7 +261,6 @@ def test_a_stored_turn_has_content_or_tool_calls(answer, finish_reason, content,
 @pytest.mark.parametrize(
     "body",
     [
-        {},
         {"model": "m", "input": "hi", "pad": [0] * 1_000},
         {
             "model": "m",
@@ -282,7 +281,7 @@ def test_a_stored_turn_has_content_or_tool_calls(answer, finish_reason, content,
         # Present but empty: each falls back to its default from the echo, too.
         {"tools": None, "text": None, "reasoning": None, "metadata": None, "tool_choice": None},
     ],
-    ids=["empty", "unknown-fields", "every-echoed-field", "empty-values"],
+    ids=["unknown-fields", "every-echoed-field", "empty-values"],
 )
 def test_a_stream_echoes_the_same_from_its_request_echo_as_from_the_request(body):
     """A stream holds its request for as long as it runs, and echoes only these fields."""

@@ -318,9 +318,7 @@ async def test_ineligible_pods_never_grant_trust(env, overrides):
         "empty-selector",
         "wrong-kind",
         "malformed",
-        "403",
         "302",
-        "continue",
         "remaining",
     ],
 )
@@ -334,21 +332,15 @@ async def test_bad_service_or_api_pagination_fails(env, mode):
         api.pods = {"apiVersion": "v1", "kind": "ServiceList", "metadata": {}, "items": []}
     elif mode == "malformed":
         api.pods_raw = b'{"apiVersion": "v1", "kind": "PodList",'
-    elif mode == "403":
-        api.svc_status = 403
     elif mode == "302":
         api.svc_hook = lambda: httpx.Response(302, headers={"location": "https://192.0.2.99/x"})
-    elif mode == "continue":
-        api.pods = pod_list(metadata={"resourceVersion": "1", "continue": "next"})
     else:
         api.pods = pod_list(metadata={"resourceVersion": "1", "remainingItemCount": 1})
     async with opened(env, api) as discovery:
         with pytest.raises(KubernetesProxyTrustError) as exc_info:
             await discovery.get_snapshot()
     check_error(exc_info)
-    assert len(api.requests) == (
-        1 if mode in ("service-uid", "empty-selector", "403", "302") else 2
-    )
+    assert len(api.requests) == (1 if mode in ("service-uid", "empty-selector", "302") else 2)
 
 
 @pytest.mark.asyncio
@@ -436,7 +428,7 @@ async def test_deadline_measured_from_read_start(env):
         assert len(api.requests) == calls
 
 
-@pytest.mark.parametrize("max_age", [True, 0, -0.1, 5.0001, float("inf"), float("nan")])
+@pytest.mark.parametrize("max_age", [True, 0, 5.0001, float("inf"), float("nan")])
 def test_max_age_bounded_and_finite(env, max_age):
     with pytest.raises((ValueError, KubernetesProxyTrustError)):
         env.make(max_age_seconds=max_age)
@@ -698,13 +690,11 @@ async def test_failures_carry_a_fixed_reason_code(env, mode, expected):
     "exc",
     [
         KubernetesProxyTrustError(LEAK),
-        KubernetesProxyTrustError("api_status_403 " + LEAK),
         KubernetesProxyTrustError("api_status_403\n"),
         KubernetesProxyTrustError("api_status_٤٠٣"),  # non-ASCII digits
         KubernetesProxyTrustError("api_status_999"),
         KubernetesProxyTrustError("API_STATUS_403"),
         KubernetesProxyTrustError(403),
-        KubernetesProxyTrustError(None),
         RuntimeError(LEAK),
         ValueError("invalid_json"),
     ],

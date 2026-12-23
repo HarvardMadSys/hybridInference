@@ -154,14 +154,7 @@ class PairRegistry:
             return
         pending.deadline = min(pending.deadline, self._clock() + grace_s)
 
-    def add_shadow(
-        self,
-        key: str,
-        arm: ShadowOutcome,
-        *,
-        sample: ExperimentResult,
-        prompt_text: str | None = None,
-    ) -> None:
+    def add_shadow(self, key: str, arm: ShadowOutcome, *, sample: ExperimentResult) -> None:
         """Take the shadow's arm, writing its row now or with the user's arm.
 
         Args:
@@ -169,17 +162,11 @@ class PairRegistry:
             arm: How the shadow ended.
             sample: The sample as it was opened, written as it stands if the
                 registry no longer holds it.
-            prompt_text: The prompt, for a sample that keeps text.
         """
         pending = self._pending.get(key)
         if pending is None:
-            row = dataclasses.replace(sample, shadow=arm)
-            if prompt_text is not None:
-                row = dataclasses.replace(row, prompt_text=prompt_text)
-            self._emit(row)
+            self._emit(dataclasses.replace(sample, shadow=arm))
             return
-        if prompt_text is not None:
-            pending.sample = dataclasses.replace(pending.sample, prompt_text=prompt_text)
         pending.shadow = arm
         pending.shadow_settled = True
         if pending.primary is not None:

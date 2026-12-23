@@ -151,11 +151,11 @@ def _capture_upstream(monkeypatch) -> list[str]:
         "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
     }
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         urls.append(url)
         return upstream_resp
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     return urls
 
 

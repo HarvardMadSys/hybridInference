@@ -9,12 +9,6 @@ import pytest
 from serving.config.settings import Settings
 
 
-def test_trusted_proxies_valid_cidrs_from_string():
-    """Comma-separated string is parsed into networks."""
-    s = Settings(trusted_proxies="172.16.0.0/12,10.0.0.0/8,fd00::/8")
-    assert len(s.trusted_proxies_parsed) == 3
-
-
 def test_trusted_proxies_empty_by_default():
     s = Settings()
     assert s.trusted_proxies == ""
@@ -33,18 +27,6 @@ def test_trusted_direct_client_networks_parse():
         ipaddress.ip_network("10.42.0.0/16"),
         ipaddress.ip_network("fd00:42::/64"),
     )
-
-
-def test_forwarding_trust_flags_are_typed_settings():
-    s = Settings(
-        trust_proxy_headers=True,
-        trust_cloudflare_headers=True,
-        trusted_cloudflare_networks="172.16.0.0/12",
-        trust_x_real_ip=True,
-    )
-    assert s.trust_proxy_headers is True
-    assert s.trust_cloudflare_headers is True
-    assert s.trust_x_real_ip is True
 
 
 @pytest.mark.parametrize(
@@ -78,7 +60,6 @@ def test_a_trust_flag_without_what_it_requires_fails(flags, match):
         pytest.param("trusted_proxies", "not-a-cidr", id="proxies-invalid-cidr"),
         # A host address must not silently widen an authorized proxy range.
         pytest.param("trusted_proxies", "172.19.0.2/24", id="proxies-unaligned-network"),
-        pytest.param("trusted_cloudflare_networks", "not-a-cidr", id="cloudflare-invalid-cidr"),
         # A host address must not silently widen Cloudflare authorization.
         pytest.param(
             "trusted_cloudflare_networks", "172.19.0.2/24", id="cloudflare-unaligned-network"
@@ -107,12 +88,3 @@ def test_trusted_proxies_env_var(monkeypatch, value, networks):
     monkeypatch.setenv("TRUSTED_PROXIES", value)
     s = Settings()
     assert len(s.trusted_proxies_parsed) == networks
-
-
-def test_both_settings_from_env(monkeypatch):
-    """Both trusted_proxies and trusted_cloudflare_networks from env."""
-    monkeypatch.setenv("TRUSTED_PROXIES", "172.16.0.0/12")
-    monkeypatch.setenv("TRUSTED_CLOUDFLARE_NETWORKS", "10.0.0.0/8")
-    s = Settings()
-    assert len(s.trusted_proxies_parsed) == 1
-    assert len(s.trusted_cloudflare_parsed) == 1

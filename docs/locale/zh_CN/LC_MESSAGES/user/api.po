@@ -168,14 +168,13 @@ msgstr "`POST /v1/responses` 接受对话模型的 OpenAI Responses 请求："
 #: ../user/api.md:126
 #, python-brace-format
 msgid ""
-"Unless you send `\"store\": false`, the response is stored: pass its `id`"
-" as `previous_response_id` to continue, `GET /v1/responses/{id}` to fetch"
-" it, or `DELETE /v1/responses/{id}` to delete it. Streaming works as for "
-"chat."
-msgstr ""
-"除非你发送 `\"store\": false`，响应会被保存：把它的 `id` 作为 `previous_response_id` "
-"传入可继续对话，用 `GET /v1/responses/{id}` 获取，用 `DELETE /v1/responses/{id}` "
-"删除。流式的用法与对话接口相同。"
+"On a gateway that keeps request content (off by default), the response is "
+"stored unless you send `\"store\": false`: pass its `id` as "
+"`previous_response_id` to continue, `GET /v1/responses/{id}` to fetch it, or "
+"`DELETE /v1/responses/{id}` to delete it. The response's `store` field says "
+"whether it was stored; if it's `false`, those requests get a `404`, so send "
+"the whole conversation in `input` instead. Streaming works as for chat."
+msgstr "如果网关保留请求内容（默认不保留），除非你发送 `\"store\": false`，响应会被保存：把它的 `id` 作为 `previous_response_id` 传入可继续对话，用 `GET /v1/responses/{id}` 获取，用 `DELETE /v1/responses/{id}` 删除。响应中的 `store` 字段说明它是否已保存；如果是 `false`，这些请求会返回 `404`，请改为在 `input` 中发送完整的对话。流式的用法与对话接口相同。"
 
 #: ../user/api.md:130
 msgid "Anthropic's Messages API"

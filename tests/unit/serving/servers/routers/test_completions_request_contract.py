@@ -414,13 +414,13 @@ async def test_a_malformed_usage_block_is_billed_as_read_not_failed(monkeypatch,
     alpha = RecordingAdapter("alpha", usage=usage)
     app = _app(monkeypatch, [alpha])
     increments: list[dict[str, Any]] = []
-    original = CostTracker.schedule_increment
+    original = CostTracker.charge
 
-    async def _record(self, **kwargs):
+    def _record(self, **kwargs):
         increments.append(kwargs)
-        return await original(self, **kwargs)
+        return original(self, **kwargs)
 
-    monkeypatch.setattr(CostTracker, "schedule_increment", _record)
+    monkeypatch.setattr(CostTracker, "charge", _record)
 
     response = await _post(app)
 
@@ -440,13 +440,13 @@ async def test_a_malformed_usage_block_is_billed_as_read_not_failed(monkeypatch,
 
 async def _charged(monkeypatch) -> list[dict[str, Any]]:
     increments: list[dict[str, Any]] = []
-    original = CostTracker.schedule_increment
+    original = CostTracker.charge
 
-    async def _record(self, **kwargs):
+    def _record(self, **kwargs):
         increments.append(kwargs)
-        return await original(self, **kwargs)
+        return original(self, **kwargs)
 
-    monkeypatch.setattr(CostTracker, "schedule_increment", _record)
+    monkeypatch.setattr(CostTracker, "charge", _record)
     return increments
 
 

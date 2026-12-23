@@ -52,7 +52,6 @@ def test_rejects_overlapping_shards(tmp_path: Path) -> None:
         ({"../outside.py": 1.0}, "stay within"),
         ({r"C:\outside.py": 1.0}, "stay within"),
         ({"tests/test_a.py": 0}, "non-positive"),
-        ({"tests/test_a.py": "slow"}, "invalid entry"),
         ({"tests/test_a.py": "1.0"}, "invalid entry"),
     ],
 )

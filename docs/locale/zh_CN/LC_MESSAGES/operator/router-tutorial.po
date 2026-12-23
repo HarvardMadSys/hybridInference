@@ -213,12 +213,10 @@ msgstr ""
 
 #: ../operator/router-tutorial.md:128
 msgid ""
-"The frontend forwards `/v1`, `/auth`, `/user` and `/admin` on port "
-"`13001` to the backend (`apps/frontend/next.config.js`), so you can call "
-"the API there:"
-msgstr ""
-"前端把 `13001` 端口上的 `/v1`、`/auth`、`/user` 和 `/admin` "
-"转发给后端（`apps/frontend/next.config.js`），所以可以在这里调用 API："
+"The frontend forwards `/v1`, `/auth`, `/user` and `/admin` on port `13001` "
+"to the backend (see [the public path "
+"table](../developer/public-path-table.md)), so you can call the API there:"
+msgstr "前端把 `13001` 端口上的 `/v1`、`/auth`、`/user` 和 `/admin` 转发给后端（见[公开路径表](../developer/public-path-table.md)），所以可以在这里调用 API："
 
 #: ../operator/router-tutorial.md:140
 msgid ""

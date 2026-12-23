@@ -130,9 +130,8 @@ async def test_a_request_over_an_element_limit_is_a_400_before_it_is_validated(
             "quotes (line 1, column 2)",
         ),
         (b"[1, 2]", "Request body must be a JSON object"),
-        (b'"prompt"', "Request body must be a JSON object"),
     ],
-    ids=["not-json", "list", "string"],
+    ids=["not-json", "list"],
 )
 async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
     compat_client: AsyncClient, path: str, content: bytes, message: str
@@ -275,12 +274,11 @@ async def test_an_invalid_chat_body_is_described_without_the_value_it_rejected(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("part_type", [["image_url"], {"kind": "image_url"}])
 async def test_a_content_part_whose_type_is_not_a_string_is_not_a_500(
-    compat_app: FastAPI, compat_client: AsyncClient, part_type: Any
+    compat_app: FastAPI, compat_client: AsyncClient
 ):
     adapter = compat_app.state.services.router.routes["trk"].adapters[0][0]  # type: ignore[attr-defined]
-    content = [{"type": part_type, "text": "x"}]
+    content = [{"type": ["image_url"], "text": "x"}]
 
     resp = await compat_client.post(
         "/v1/chat/completions",

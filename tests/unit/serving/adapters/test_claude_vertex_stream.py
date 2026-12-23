@@ -13,9 +13,11 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from aiohttp import web
 
 from serving.adapters.base import ModelConfig
 from serving.adapters.claude import ClaudeAdapter
+from serving.http import AsyncHTTPClient
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -463,3 +465,42 @@ async def test_an_error_event_mid_stream_fails_the_vertex_stream():
     assert raised.value.status == 529
     assert "Partial" in "".join(chunks)
     assert all("[DONE]" not in chunk for chunk in chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminator", ["", "data: [DONE]\n\n"])
+async def test_an_event_stream_answer_is_read_like_json_lines(terminator, caplog):
+    """The shared client hands over SSE events as ``data: {...}`` lines; each was dropped."""
+
+    async def handle(_request: web.Request) -> web.Response:
+        events = _vertex_stream_events(text="Hello world", input_tokens=7, output_tokens=3)
+        frames = "".join(
+            f"event: {json.loads(event)['type']}\ndata: {event}\n\n" for event in events[:-1]
+        )
+        return web.Response(text=frames + terminator, content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/v1:streamRawPredict", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    adapter = ClaudeAdapter(_make_vertex_config(base_url=f"http://127.0.0.1:{port}"))
+    adapter.http = AsyncHTTPClient()
+    try:
+        chunks = [
+            chunk
+            async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "Hi"}])
+        ]
+    finally:
+        await adapter.http.close()
+        await runner.cleanup()
+
+    assert chunks[-1].strip() == "data: [DONE]"
+    payloads = [json.loads(chunk[6:]) for chunk in chunks[:-1]]
+    text = "".join(p["choices"][0]["delta"].get("content", "") for p in payloads)
+    assert text == "Hello world "
+    assert payloads[-1]["usage"]["prompt_tokens"] == 7
+    assert payloads[-1]["usage"]["completion_tokens"] == 3
+    assert "Failed to parse JSON" not in caplog.text

@@ -130,6 +130,9 @@ class GLMProcessor(BaseProcessor):
 
         self.model_id = chunk.get("model", self.model_id)
 
+        if not content and _has_parsed_output(delta):
+            return [chunk]
+
         to_yield = []
 
         if self.in_tool_mode:
@@ -204,15 +207,7 @@ class GLMProcessor(BaseProcessor):
             xml_text = self._tool_text.take()
             tool_calls = self._parse_glm_tool_xml(xml_text)
             if tool_calls:
-                # Emit a chunk with tool_calls.
-                # IMPORTANT: Set finish_reason to "tool_calls" to override
-                # upstream "stop" -- but never mask a truncation: a tool call
-                # cut off at max_tokens must stay "length" so the client sees
-                # truncated arguments rather than a spuriously complete call.
-                if self.upstream_finish_reason in (None, "", "stop"):
-                    finish_reason = "tool_calls"
-                else:
-                    finish_reason = self.upstream_finish_reason
+                finish_reason = _tool_finish_reason(self.upstream_finish_reason)
                 chunk = {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion.chunk",
@@ -322,8 +317,7 @@ class GLMProcessor(BaseProcessor):
         return tool_calls or None
 
     def process_response(self, response: dict[str, Any]) -> dict[str, Any]:
-        """Process non-streaming response."""
-        # Simple cleanup for non-streaming
+        """Strip think tags and turn a tool call's XML into tool_calls, as a stream does."""
         choices = response.get("choices", [])
         if not choices:
             return response
@@ -332,8 +326,16 @@ class GLMProcessor(BaseProcessor):
         content = message.get("content", "")
 
         if content:
+            text, tag, tool_text = content.partition("<tool_call>")
+            tool_calls = None
+            if tag and not message.get("tool_calls"):
+                tool_calls = self._parse_glm_tool_xml(tag + tool_text)
+            if tool_calls:
+                message["tool_calls"] = tool_calls
+                choices[0]["finish_reason"] = _tool_finish_reason(choices[0].get("finish_reason"))
+                content = text
             content = content.replace("<think>", "").replace("</think>", "")
-            message["content"] = content
+            message["content"] = (content.strip() or None) if tool_calls else content
 
         return response
 
@@ -388,6 +390,8 @@ class QwenCoderProcessor(BaseProcessor):
 
         # Pass through native tool_calls untouched (but ignore null/empty)
         if delta.get("tool_calls"):
+            return [chunk]
+        if not delta.get("content") and _has_parsed_output(delta):
             return [chunk]
 
         to_yield = self._process_content(chunk, delta.get("content"))
@@ -467,14 +471,7 @@ class QwenCoderProcessor(BaseProcessor):
             xml_text = self._tool_text.take()
             tool_calls = self._parse_qwen_tool_xml(xml_text)
             if tool_calls:
-                # Report "tool_calls" over an upstream "stop", but never mask a
-                # truncation: a tool call cut off at max_tokens must stay
-                # "length" so the client sees truncated arguments rather than a
-                # spuriously complete call.
-                if self.upstream_finish_reason in (None, "", "stop"):
-                    finish_reason = "tool_calls"
-                else:
-                    finish_reason = self.upstream_finish_reason
+                finish_reason = _tool_finish_reason(self.upstream_finish_reason)
                 chunk = {
                     "id": f"chatcmpl-{int(time.time())}",
                     "object": "chat.completion.chunk",
@@ -592,7 +589,7 @@ class QwenCoderProcessor(BaseProcessor):
                 pre_text = content[:first_tc].strip() if first_tc > 0 else None
                 message["tool_calls"] = tool_calls
                 message["content"] = pre_text
-                choices[0]["finish_reason"] = "tool_calls"
+                choices[0]["finish_reason"] = _tool_finish_reason(choices[0].get("finish_reason"))
 
         return response
 
@@ -643,10 +640,6 @@ class ThinkBlockProcessor(BaseProcessor):
         if delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking"):
             return [chunk]
 
-        # Preserve terminal usage-bearing chunks even when they carry no text.
-        if chunk.get("usage") is not None:
-            return [chunk]
-
         content = delta.get("content")
 
         if not isinstance(content, str):
@@ -654,9 +647,6 @@ class ThinkBlockProcessor(BaseProcessor):
                 # Forward finish_reason/usage even when there is no text.
                 return [_signal_only_chunk(chunk)]
             return []
-
-        if not content and chunk.get("usage"):
-            return [chunk]
 
         # What is left of the held tail and this chunk is ``buffer[pos:]``: the
         # loop moves ``pos`` on instead of re-slicing the rest after each tag,
@@ -740,7 +730,11 @@ class ThinkBlockProcessor(BaseProcessor):
         ]
 
     def process_response(self, response: dict[str, Any]) -> dict[str, Any]:
-        """Strip <think> blocks from non-streaming response content."""
+        """Strip <think> blocks from non-streaming response content.
+
+        An unclosed block, cut off while the model was thinking, goes as well,
+        as :meth:`flush` discards it in a stream.
+        """
         choices = response.get("choices", [])
         if not choices:
             return response
@@ -749,7 +743,8 @@ class ThinkBlockProcessor(BaseProcessor):
         content = message.get("content", "")
 
         if content:
-            message["content"] = _strip_closed_blocks(content, "<think>", "</think>").strip()
+            visible = _strip_closed_blocks(content, "<think>", "</think>")
+            message["content"] = visible.partition("<think>")[0].strip()
 
         return response
 
@@ -989,6 +984,16 @@ class ReasoningExtractProcessor(BaseProcessor):
         }
 
 
+def _tool_finish_reason(upstream: str | None) -> str:
+    """Return the finish reason of a reply whose tool calls were parsed from its text.
+
+    "tool_calls" over an upstream "stop", but never over a truncation: a call
+    cut off at max_tokens must stay "length", so the client sees truncated
+    arguments rather than a spuriously complete call.
+    """
+    return "tool_calls" if upstream in (None, "", "stop") else upstream
+
+
 def _clone_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
     """Deep copy structure of a chunk for modification."""
     new_chunk = chunk.copy()
@@ -998,6 +1003,16 @@ def _clone_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
             if "delta" in c:
                 c["delta"] = c["delta"].copy()
     return new_chunk
+
+
+def _has_parsed_output(delta: dict[str, Any]) -> bool:
+    """True if *delta* carries reasoning or tool calls the upstream already parsed.
+
+    By value, not by key: engines send the unused fields as null or empty.
+    """
+    return any(
+        delta.get(field) for field in ("tool_calls", "reasoning_content", "reasoning", "thinking")
+    )
 
 
 def _has_stream_signals(chunk: dict[str, Any]) -> bool:

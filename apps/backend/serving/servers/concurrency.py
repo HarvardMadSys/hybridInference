@@ -13,7 +13,6 @@ rejection logs stay coherent across role changes.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -78,7 +77,7 @@ _FALLBACK_LIMITS: dict[str, int] = _build_fallback_limits()
 
 
 def static_limits_provider(limits: dict[str, int]) -> LimitsProvider:
-    """Wrap a plain dict in a ``LimitsProvider`` (test helper)."""
+    """Wrap a plain dict in a ``LimitsProvider``."""
     snapshot = dict(limits)
 
     async def _provider() -> dict[str, int]:
@@ -172,7 +171,6 @@ class UserConcurrencyLimiter:
     def __init__(self, limits_provider: LimitsProvider):
         self._provider = limits_provider
         self._slots: dict[str, _UserSlot] = {}
-        self._create_lock = asyncio.Lock()  # guards lazy slot creation
 
     async def _read_limits(self) -> dict[str, int]:
         """Resolve current limits, falling back to defaults on error."""
@@ -231,11 +229,8 @@ class UserConcurrencyLimiter:
 
         slot = self._slots.get(user_id)
         if slot is None:
-            async with self._create_lock:
-                slot = self._slots.get(user_id)
-                if slot is None:
-                    slot = _UserSlot(capacity=target_capacity, role=target_label)
-                    self._slots[user_id] = slot
+            slot = _UserSlot(capacity=target_capacity, role=target_label)
+            self._slots[user_id] = slot
 
         # Lazy resize: only `capacity` is dynamic; role label stays sticky.
         if slot.capacity != target_capacity:

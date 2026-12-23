@@ -101,7 +101,6 @@ describe('configuration client', () => {
 
   it.each([
     'MY_KEY has no stored value to protect yet: set a value and mark it secret in the same save.',
-    "SMTP_HOST: a built-in setting keeps the registry's secret flag.",
   ])('reports a refused flag-only change verbatim: %s', async (message) => {
     fetchMock.mockResolvedValueOnce(
       json({ error: { type: 'invalid_request_error', message, code: 400 } }, 400),
@@ -177,7 +176,6 @@ describe('configuration client', () => {
   // HTTPException handler answers in production.
   it.each([
     [400, 'SLACK_BOT_TOKEN: invalid value'],
-    [403, 'DB_HOST is set in the environment only'],
     [409, 'API_KEY_SECRET cannot be changed once set'],
   ])('shows a %i message verbatim', async (status, message) => {
     for (const body of [

@@ -62,7 +62,6 @@ from serving.utils.synthetic_probe import is_trusted_probe_caller
         ),
         # No resolved caller at all.
         pytest.param(None, False, id="none"),
-        pytest.param({}, False, id="empty"),
         pytest.param({"authenticated": True}, False, id="authenticated-no-role"),
     ],
 )

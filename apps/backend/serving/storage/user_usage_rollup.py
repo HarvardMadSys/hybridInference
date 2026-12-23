@@ -82,10 +82,11 @@ from datetime import UTC, date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
+from serving.storage.utils import command_tag_count
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
 
     import asyncpg
 
@@ -981,36 +982,52 @@ async def fill_days(conn: asyncpg.Connection, days: Iterable[date]) -> int:
 
     Each day is its own transaction under the advisory lock, so the lock is never
     held across more than one day's rows, and each of its statements may take
-    :data:`FILL_DAY_TIMEOUT_SEC`. A day that fails -- one too busy to count in
-    that time, say -- is rolled back, logged and left to be counted live, and
-    the days after it are still filled: one slow day used to stop every fill
-    from reaching the days older than it. It is tried again after a back-off
-    (:data:`FILL_RETRY_FIRST_SEC`). A connection that is gone ends the call.
-    Returns how many days this call wrote.
+    :data:`FILL_DAY_TIMEOUT_SEC`. A day that fails is passed over
+    (:func:`fill_each_day`). Returns how many days this call wrote.
+    """
+    return await fill_each_day(conn, days, _fill_day, _failed_days, job="rollup_user_usage")
+
+
+async def fill_each_day(
+    conn: asyncpg.Connection,
+    days: Iterable[date],
+    fill_day: Callable[[asyncpg.Connection, date], Awaitable[int]],
+    failed_days: dict[date, tuple[int, float]],
+    *,
+    job: str,
+) -> int:
+    """Run *fill_day* for each of *days*, past any that fails; return the sum of its answers.
+
+    For the daily rollups, each with its own *failed_days* and *job* name in
+    the log. A day that fails -- one too busy to count within its timeout, say --
+    is rolled back, logged and left to be counted live, and the days after it
+    are still filled, so one slow day never keeps a fill from the days older
+    than it. It is tried again after a back-off (:data:`FILL_RETRY_FIRST_SEC`).
+    A connection that is gone ends the call.
     """
     written = 0
     for day in days:
-        failure = _failed_days.get(day)
+        failure = failed_days.get(day)
         if failure is not None and time.monotonic() < failure[1]:
             continue
         try:
-            filled = await _fill_day(conn, day)
+            filled = await fill_day(conn, day)
         except Exception as exc:
             if conn.is_closed():
                 raise
             failures = (failure[0] if failure is not None else 0) + 1
             retry_in = min(FILL_RETRY_MAX_SEC, FILL_RETRY_FIRST_SEC * 2 ** (failures - 1))
-            _failed_days[day] = (failures, time.monotonic() + retry_in)
+            failed_days[day] = (failures, time.monotonic() + retry_in)
             logger.warning(
-                "rollup_user_usage: day %s not filled (%s, %d in a row); counted live, "
-                "tried again in %ds",
+                "%s: day %s not filled (%s, %d in a row); counted live, tried again in %ds",
+                job,
                 day,
                 type(exc).__name__,
                 failures,
                 int(retry_in),
             )
             continue
-        _failed_days.pop(day, None)
+        failed_days.pop(day, None)
         written += filled
     return written
 
@@ -1075,10 +1092,7 @@ async def purge_user(conn: asyncpg.Connection, user_id: str) -> int:
     """
     await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
     status = await conn.execute("DELETE FROM user_usage_daily WHERE user_id = $1", user_id)
-    try:
-        return int(status.rsplit(" ", 1)[-1])
-    except (ValueError, IndexError):
-        return 0
+    return command_tag_count(status)
 
 
 async def hourly_job(pool: asyncpg.Pool) -> None:

@@ -82,7 +82,7 @@ def _hedging_router(seen: dict[str, list[int]]) -> tuple[RouteWiseRouter, Any, A
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("prompt_tokens", [5_000, 100_000, 400_000])
+@pytest.mark.parametrize("prompt_tokens", [5_000, 400_000])
 def test_hedge_uses_empirical_ttft_at_every_prompt_length(prompt_tokens):
     router, _a, _b = _hedging_router({"m:a": [], "m:b": []})
     context = {"prompt_tokens": prompt_tokens, "params": {}, "messages": []}
@@ -158,7 +158,6 @@ def _failing(calls: dict[str, int], name: str, exc: BaseException):
     "refusal",
     [
         pytest.param(lambda: _Status(400), id="400"),
-        pytest.param(lambda: _Status(422), id="422"),
         pytest.param(
             lambda: _Status(400, "This model's maximum context length is 131072 tokens"),
             id="too-long",

@@ -172,6 +172,12 @@ class KeyOwnerSuspendedError(UserFacingError):
         super().__init__(self.MESSAGE)
 
 
+class KeyOwnerDeletedError(KeyOwnerSuspendedError):
+    """The account is deleted, so it gets no new API key."""
+
+    MESSAGE = "This account is deleted and cannot be given an API key."
+
+
 class AccountKeysSuspendedError(KeyOwnerSuspendedError):
     """An administrator suspended the account's API keys, so it gets no new one.
 

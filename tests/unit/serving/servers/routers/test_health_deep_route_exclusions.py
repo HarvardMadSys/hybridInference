@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from fastapi import Response
 
 from routing.routers import EXCLUSION_PROVIDER_DISABLED, EXCLUSION_WEIGHT_OVERRIDE, FixedRouter
@@ -54,6 +55,12 @@ def _adapter(provider: str) -> _EchoAdapter:
             endpoint_id=f"{provider}:host:443",
         )
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_database(monkeypatch):
+    """These gateways ask for no database, so the missing stores are no outage."""
+    monkeypatch.setenv("DB_ENABLED", "false")
 
 
 async def test_deep_health_names_the_excluded_routes_and_their_causes():

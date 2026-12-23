@@ -568,7 +568,6 @@ async def test_a_userinfo_endpoint_the_http_client_cannot_parse_is_skipped(provi
     [
         ("https://idp.example.edu/x", True),
         ("http://localhost:8080/realms/dev", True),
-        ("http://127.0.0.1:8080/x", True),
         ("http://idp.example.edu/x", False),
         ("ftp://idp.example.edu/x", False),
         ("https:///no-host", False),

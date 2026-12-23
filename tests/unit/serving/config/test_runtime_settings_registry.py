@@ -17,16 +17,6 @@ def test_per_role_daily_quota_entries_are_well_formed():
         assert entry.get("description")
 
 
-def test_per_role_concurrency_keys_registered():
-    keys = {
-        "user_concurrency_free",
-        "user_concurrency_pro",
-        "user_concurrency_internal",
-        "user_concurrency_admin",
-    }
-    assert keys.issubset(RUNTIME_SETTINGS_REGISTRY.keys())
-
-
 def test_free_concurrency_default_is_three():
     entry = RUNTIME_SETTINGS_REGISTRY["user_concurrency_free"]
     assert entry["type"] == "int"

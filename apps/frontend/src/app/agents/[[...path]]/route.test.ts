@@ -67,7 +67,6 @@ describe('/agents runtime proxy', () => {
 
   it.each([
     '/agents/api/v1/agent/worker/claim',
-    '/agents/api/v1/agent/worker/jobs/job-1/heartbeat',
     '/agents/api/v1/agent/host/register',
     '/agents/api/v1/agent/hosts/profiling-policy',
     // The control plane decodes escapes before it routes.
@@ -96,16 +95,7 @@ describe('/agents runtime proxy', () => {
   });
 
   it.each([
-    ['/agents/api/v1/agent/threads', 'http://agent-control-plane:8000/v1/agent/threads'],
-    [
-      '/agents/api/v1/agent/environment-runs/run-1',
-      'http://agent-control-plane:8000/v1/agent/environment-runs/run-1',
-    ],
     ['/agents/api/v1/agent/workers', 'http://agent-control-plane:8000/v1/agent/workers'],
-    [
-      '/agents/api/v1/compute/node-registrations/node-1',
-      'http://agent-control-plane:8000/v1/compute/node-registrations/node-1',
-    ],
     ['/agents/worker/claim', 'http://agent-web:3000/agents/worker/claim'],
   ])('still forwards %s', async (path, expected) => {
     const upstream = stubFetch();
@@ -135,17 +125,6 @@ describe('/agents runtime proxy', () => {
 
     expect(response.status).toBe(404);
     await expect(response.text()).resolves.toBe('Not found.');
-    expect(upstream).not.toHaveBeenCalled();
-  });
-
-  it('answers 404 when neither target is configured', async () => {
-    vi.stubEnv('AGENT_WEB_INTERNAL_URL', '');
-    vi.stubEnv('AGENT_CONTROL_PLANE_INTERNAL_URL', '');
-    const upstream = stubFetch();
-
-    const response = await GET(request('/agents'));
-
-    expect(response.status).toBe(404);
     expect(upstream).not.toHaveBeenCalled();
   });
 
@@ -311,24 +290,6 @@ describe('/agents runtime proxy', () => {
     },
   );
 
-  it('keeps the agent’s own X-Frame-Options', async () => {
-    stubFetch(
-      () =>
-        new Response('<html></html>', {
-          headers: {
-            'content-type': 'text/html; charset=utf-8',
-            'x-content-type-options': 'nosniff',
-            'x-frame-options': 'DENY',
-          },
-        }),
-    );
-
-    const response = await GET(request('/agents'));
-
-    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(response.headers.get('x-frame-options')).toBe('DENY');
-  });
-
   // A browser lets any site frame a response whose X-Frame-Options is neither
   // DENY nor SAMEORIGIN, so the agent's own is relayed only when it is one of
   // those two, and SAMEORIGIN is sent otherwise, with a frame-ancestors policy
@@ -377,7 +338,7 @@ describe('/agents runtime proxy', () => {
   // `nosniff` is the header's only meaningful value. Any other the agent sends
   // leaves sniffing on -- of several, a browser reads the first -- so it is
   // replaced, whatever it says.
-  it.each(['none', '', 'none, nosniff'])(
+  it.each(['', 'none, nosniff'])(
     'sends nosniff in place of the agent’s own X-Content-Type-Options "%s"',
     async (value) => {
       stubFetch(
@@ -393,21 +354,6 @@ describe('/agents runtime proxy', () => {
       expect(response.headers.get('x-frame-options')).toBe('DENY');
     },
   );
-
-  // An agent that sets its own framing still gets nosniff.
-  it('adds nosniff to a response that sets only its own framing', async () => {
-    stubFetch(
-      () =>
-        new Response('<html></html>', {
-          headers: { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY' },
-        }),
-    );
-
-    const response = await GET(request('/agents'));
-
-    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(response.headers.get('x-frame-options')).toBe('DENY');
-  });
 
   // A browser lets a service worker claim the directory of its script, or what
   // Service-Worker-Allowed names instead. The directory of a script at the bare

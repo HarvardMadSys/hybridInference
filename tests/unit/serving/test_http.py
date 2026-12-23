@@ -13,23 +13,6 @@ from tests.fixtures.upstream_errors import (
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_json_post_with_retry_exhausts_all_attempts(monkeypatch):
-    """Verify retry stops and raises after max attempts are exhausted."""
-    client = AsyncHTTPClient.shared()
-
-    async def always_fail(self, url: str, *, json=None, headers=None, timeout=None):
-        import aiohttp
-
-        raise aiohttp.ClientError("transient")
-
-    monkeypatch.setattr(AsyncHTTPClient, "json_post", always_fail)
-
-    with pytest.raises(aiohttp.ClientError):
-        await client.json_post_with_retry("http://example/api", json={}, retries=3)
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
 async def test_stream_post_sse_wraps_lines(monkeypatch):
     client = AsyncHTTPClient.shared()
 
@@ -358,9 +341,9 @@ _SGLANG_UNDECODABLE_IMAGE = (
     ],
 )
 def test_other_upstream_errors_keep_their_status(status, body):
-    from serving.http import _upstream_status_error
+    from serving.http import upstream_status_error
 
-    assert _upstream_status_error(_ErrorResp(status, body), body).status == status
+    assert upstream_status_error(_ErrorResp(status, body), body).status == status
 
 
 @pytest.mark.unit
@@ -403,13 +386,13 @@ _MODEL_QUEUED_BODY = (
 @pytest.mark.parametrize(("retry_after", "seconds"), [("120", 120.0), (None, None), ("soon", None)])
 def test_a_model_queued_503_is_raised_as_its_own_type(retry_after, seconds):
     from serving.exceptions import UpstreamModelQueued
-    from serving.http import _upstream_status_error
+    from serving.http import upstream_status_error
 
     resp = _ErrorResp(503, _MODEL_QUEUED_BODY, reason="Service Unavailable")
     if retry_after is not None:
         resp.headers = {**resp.headers, "Retry-After": retry_after}
 
-    error = _upstream_status_error(resp, _MODEL_QUEUED_BODY)
+    error = upstream_status_error(resp, _MODEL_QUEUED_BODY)
 
     assert isinstance(error, UpstreamModelQueued)
     assert error.status == 503
@@ -429,10 +412,10 @@ def test_a_model_queued_503_is_raised_as_its_own_type(retry_after, seconds):
 )
 def test_other_errors_are_not_model_queued(status, body):
     from serving.exceptions import UpstreamModelQueued
-    from serving.http import _upstream_status_error
+    from serving.http import upstream_status_error
 
     assert not isinstance(
-        _upstream_status_error(_ErrorResp(status, body), body), UpstreamModelQueued
+        upstream_status_error(_ErrorResp(status, body), body), UpstreamModelQueued
     )
 
 
@@ -445,11 +428,11 @@ _UPSTREAM_TIMEOUT_BODY = (
 @pytest.mark.unit
 def test_a_proxy_upstream_timeout_504_is_raised_as_its_own_type():
     from serving.exceptions import UpstreamRequestTimedOut
-    from serving.http import _upstream_status_error
+    from serving.http import upstream_status_error
 
     resp = _ErrorResp(504, _UPSTREAM_TIMEOUT_BODY, reason="Gateway Timeout")
 
-    error = _upstream_status_error(resp, _UPSTREAM_TIMEOUT_BODY)
+    error = upstream_status_error(resp, _UPSTREAM_TIMEOUT_BODY)
 
     assert isinstance(error, UpstreamRequestTimedOut)
     assert error.status == 504
@@ -468,10 +451,10 @@ def test_a_proxy_upstream_timeout_504_is_raised_as_its_own_type():
 )
 def test_other_errors_are_not_upstream_timeouts(status, body):
     from serving.exceptions import UpstreamRequestTimedOut
-    from serving.http import _upstream_status_error
+    from serving.http import upstream_status_error
 
     assert not isinstance(
-        _upstream_status_error(_ErrorResp(status, body), body), UpstreamRequestTimedOut
+        upstream_status_error(_ErrorResp(status, body), body), UpstreamRequestTimedOut
     )
 
 

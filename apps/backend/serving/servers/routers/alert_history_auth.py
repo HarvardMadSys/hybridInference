@@ -43,6 +43,7 @@ from serving.observability.alert_history.runtime import get_runtime
 from serving.servers.deps import get_operational_store, verify_admin_access
 from serving.servers.routers.internal_auth import error
 from serving.storage.alert_history_store import Scope
+from serving.utils.bearer import bearer_token
 
 READ_SETTING = "ALERT_HISTORY_READ_CREDENTIALS"
 WRITE_SETTING = "ALERT_HISTORY_WRITER_CREDENTIALS"
@@ -203,9 +204,7 @@ def _match(token: str, candidates: tuple[_Credential, ...]) -> _Credential | Non
 
 
 def _bearer(authorization: str | None) -> str:
-    if authorization and authorization.startswith("Bearer "):
-        return authorization[7:].strip()
-    return ""
+    return (bearer_token(authorization) or "").strip()
 
 
 def _expired(credential: _Credential) -> bool:
