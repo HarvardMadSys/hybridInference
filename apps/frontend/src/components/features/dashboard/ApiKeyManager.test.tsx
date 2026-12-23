@@ -207,7 +207,7 @@ describe('ApiKeyManager reveal + copy', () => {
     Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
     let copied: string | undefined;
     document.execCommand = vi.fn(() => {
-      copied = (document.activeElement as HTMLTextAreaElement).value;
+      copied = document.querySelector('textarea')?.value;
       return true;
     });
     onTestFinished(() => {

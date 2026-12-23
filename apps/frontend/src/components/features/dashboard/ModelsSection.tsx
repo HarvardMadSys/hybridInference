@@ -6,9 +6,9 @@ import { useModels } from '@/lib/hooks';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
-import { copyToClipboard } from '@/lib/utils/clipboard';
 import { fill } from '@/lib/utils/interpolate';
 import { CopyIcon } from '@/components/ui/icons';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 
 function formatTokenLimit(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
