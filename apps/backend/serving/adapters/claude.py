@@ -286,9 +286,12 @@ class ClaudeAdapter(BaseAdapter):
                 if not line.strip():
                     continue
 
-                # Parse JSON line
+                # Accept either a raw JSON line or an SSE 'data: ' prefixed one.
+                raw = line.removeprefix("data: ")
+                if raw.strip() == "[DONE]":
+                    break
                 try:
-                    chunk_data = json.loads(line)
+                    chunk_data = json.loads(raw)
                 except json.JSONDecodeError:
                     logger.warning(f"Failed to parse JSON: {line[:100]}")
                     continue
