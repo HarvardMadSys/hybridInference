@@ -1779,7 +1779,8 @@ async def execute_chat(
         raise
     caller_role_for_gate = (user_ctx or {}).get("role") or "free"
     model_role_exempt = bool(is_model_reserved_for(route_model, user_ctx))
-    has_security_gate = getattr(active_router, "dispatch_gate", None) is not None
+    # A composed router delegates to gated leaves without exposing their gate.
+    # Keep the caller's verified role and reservation on the routing options.
     routing_options = (
         RoutingRequestOptions(
             pin_provider=pin_provider,
@@ -1787,15 +1788,17 @@ async def execute_chat(
             endpoint_scope=endpoint_scope,
             affinity=ctx.batch is None and text is None,
             batch=lab_routes,
-            caller_role=caller_role_for_gate if has_security_gate else None,
-            model_role_exempt=model_role_exempt if has_security_gate else False,
+            caller_role=caller_role_for_gate,
+            model_role_exempt=model_role_exempt,
         )
         if (
             pin_provider
             or required_modalities
             or ctx.batch is not None
             or text is not None
-            or has_security_gate
+            or model_role_exempt
+            or bound_bundle is not None
+            or getattr(active_router, "dispatch_gate", None) is not None
         )
         else None
     )

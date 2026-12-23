@@ -422,6 +422,48 @@ async def test_chat_and_messages_sse_draining_and_exclusive_adapter_close() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("authorized", [False, True])
+async def test_reserved_hybrid_model_keeps_application_role_exemption(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, authorized: bool
+) -> None:
+    from routing.hybrid import HybridRouter
+    from serving import reserved_models
+    from serving.servers.hybrid_composition import HybridFixedRouterFactory
+    from serving.utils import context as req_ctx
+
+    services, db, _store, rec = make_default_world()
+    registry = services.model_router_registry
+    registry._configs[MODEL_ID] = {"router": "fixed", "router_params": {"hybrid_composition": True}}
+    local = f"{MODEL_ID}:local"
+    registry.set_hybrid_router_factory(
+        HybridFixedRouterFactory(
+            registry=registry,
+            health_registry=services.router.endpoint_health_registry,
+            local_scope={local},
+        )
+    )
+    seed_cloud_candidate(db, route_id=local, port=9110)
+    seed_cloud_candidate(db, route_id=f"{MODEL_ID}:cloud", port=9111)
+    db.settings[f"model_required_role:{MODEL_ID}"] = "pro"
+    bundle = await rec.reconcile_model(MODEL_ID)
+    assert bundle is not None and isinstance(bundle.router, HybridRouter)
+    monkeypatch.setattr(
+        reserved_models, "reserved_models", lambda: {MODEL_ID: frozenset({"example"})}
+    )
+    application = "example" if authorized else "other"
+    async with completions_client(services, role="free", application=application) as client:
+        with req_ctx.push(**{req_ctx.USER_ROLE: "free"}):
+            response = await client.post(CHAT_PATH, json=chat_request(stream=stream))
+
+    assert response.status_code == (200 if authorized else 404), response.text
+    assert sum(e.adapter.chat_calls + e.adapter.stream_calls for e in bundle.endpoints) == int(
+        authorized
+    )
+    assert bundle.active_leases == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_text_completion_refusal_releases_published_bundle(stream: bool) -> None:
     services, db, _store, rec = make_default_world()
     seed_cloud_candidate(db, route_id=f"{MODEL_ID}:chat-only", port=9101)
