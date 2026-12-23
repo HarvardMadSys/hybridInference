@@ -14,6 +14,7 @@ name.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 
 import idna
@@ -96,10 +97,9 @@ def is_email_domain_blocked(email: str) -> bool:
     if not domain:
         return False
     if not domain.isascii():
-        try:
+        # A name that cannot be encoded reaches nobody: compared as written.
+        with suppress(idna.IDNAError):
             domain = idna.encode(domain, uts46=True).decode("ascii")
-        except idna.IDNAError:
-            pass  # Not a name mail can reach: compared as it was written.
     labels = domain.split(".")
     # The domain itself, then each parent of it that keeps at least two labels.
     if any(".".join(labels[index:]) in BLOCKED_EMAIL_DOMAINS for index in range(len(labels) - 1)):
