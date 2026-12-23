@@ -2994,7 +2994,9 @@ async def execute_messages(
     elif ctx.shadow is not None:
         request_id = ctx.shadow.request_id
     else:
-        request_id = f"amsg_{uuid.uuid4().hex}"
+        # In order of arrival, and unique between processes: a second row under
+        # one id is dropped.
+        request_id = f"amsg_{int(time.time() * 1_000_000)}_{uuid.uuid4().hex[:16]}"
     start = carry.start if carry is not None else time.time()
     # The log row's id, for a batch attempt running this request.
     note_request_id(request_id)
