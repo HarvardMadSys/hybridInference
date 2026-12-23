@@ -77,7 +77,7 @@ async def test_create_project_rejects_a_budget_above_the_account(client, op_stor
 @pytest.mark.asyncio
 async def test_a_concurrency_cap_past_the_limit_is_refused_before_the_database(client, op_store):
     """The column is a 4-byte integer: a larger number used to end in a 500."""
-    body = {"name": "Eval", "max_concurrent_requests": 9_999_999_999}
+    body = {"name": "Eval", "max_concurrent_requests": 2_147_483_648}
 
     created = await client.post("/user/projects", json=body)
     updated = await client.patch("/user/projects/proj_eval", json=body)
@@ -147,6 +147,7 @@ async def test_create_project_returns_it(client, op_store):
             json={
                 "name": "Eval",
                 "description": "Evaluation jobs",
+                "max_concurrent_requests": 2_147_483_647,
                 "budget_daily_usd": 10,
                 "allowed_models": ["m-1"],
             },
@@ -160,6 +161,7 @@ async def test_create_project_returns_it(client, op_store):
     assert kwargs["user_id"] == "user-1"
     assert kwargs["name"] == "Eval"
     assert kwargs["description"] == "Evaluation jobs"
+    assert kwargs["max_concurrent_requests"] == 2_147_483_647
     assert kwargs["allowed_models"] == ["m-1"]
 
 
