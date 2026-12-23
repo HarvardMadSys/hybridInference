@@ -136,7 +136,20 @@ def _model(model_id: str = "held") -> ModelConfig:
 
 
 @pytest.fixture
-async def held(monkeypatch: pytest.MonkeyPatch):
+def only_new_objects():
+    """Have the collector skip every object made before the test: the pads are made in it.
+
+    The whole gateway is in the heap, and walking it takes most of a second. A
+    pad or a request a test finds is itself new, whatever old object holds it.
+    Not for :func:`_texts`, which finds a string only through its holder.
+    """
+    gc.freeze()
+    yield
+    gc.unfreeze()
+
+
+@pytest.fixture
+async def held(only_new_objects, monkeypatch: pytest.MonkeyPatch):
     """The routes, their concurrency gate and log writer, and a model whose stream waits."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     adapter = _HeldStream(_model())
@@ -146,7 +159,7 @@ async def held(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-async def slow_to_start(monkeypatch: pytest.MonkeyPatch):
+async def slow_to_start(only_new_objects, monkeypatch: pytest.MonkeyPatch):
     """The routes, and a model that waits before it answers or starts a stream."""
     monkeypatch.setenv("USER_AUTH_ENABLED", "0")
     adapter = _SlowToStart(_model())
@@ -535,20 +548,35 @@ def _texts(length: int = TEXT_PAD) -> dict[int, str]:
     gc.collect()
     found: dict[int, str] = {}
     seen: set[int] = set()
-    holders = [holder for holder in gc.get_objects() if not _unread(holder)]
-    while holders:
-        for value in gc.get_referents(holders.pop()):
-            if type(value) is str:
+    tracked = gc.get_objects()
+    # Judged by type first: the heap is millions of objects of a few thousand types.
+    unusual = {kind for kind in set(map(type, tracked)) if issubclass(kind, _SOMETIMES_UNREAD)}
+    holders = [value for value in tracked if type(value) not in unusual or not _unread(value)]
+    del tracked
+    # A batch per call: one object at a time took several times as long.
+    start = 0
+    while start < len(holders):
+        batch = holders[start : start + 1_000]
+        start += len(batch)
+        for value in gc.get_referents(*batch):
+            kind = type(value)
+            if kind is str:
                 if len(value) >= length:
                     found[id(value)] = value
-            elif (
-                type(value) in (dict, list, tuple)
-                and not gc.is_tracked(value)
-                and id(value) not in seen
-            ):
+            elif kind in _CONTAINERS and not gc.is_tracked(value) and id(value) not in seen:
                 seen.add(id(value))
                 holders.append(value)
     return found
+
+
+_CONTAINERS = frozenset({dict, list, tuple})
+_SOMETIMES_UNREAD = (
+    types.FrameType,
+    types.ModuleType,
+    types.CoroutineType,
+    types.GeneratorType,
+    types.AsyncGeneratorType,
+)
 
 
 def _unread(holder: object) -> bool:
