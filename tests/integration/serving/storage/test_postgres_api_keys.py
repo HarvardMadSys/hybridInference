@@ -1336,6 +1336,42 @@ async def test_a_hard_delete_erases_the_accounts_key_counters(keys):
     assert (await _counters(pool, uid))[1] == []
 
 
+async def test_a_hard_delete_erases_what_only_the_account_row_holds(keys):
+    # The purge names none of these tables: their foreign keys carry it.
+    store, pool = keys
+    uid, org, tag = "u-admkey-links", "o-admkey-links", "t-admkey-links"
+    await _user(store, uid)
+    tables = ("user_identities", "org_memberships", "user_tag_members")
+    async with pool.acquire() as conn:
+        await conn.execute("INSERT INTO orgs (id, name) VALUES ($1, 'Example')", org)
+        await conn.execute("INSERT INTO user_tags (name) VALUES ($1)", tag)
+        try:
+            await conn.execute(
+                "INSERT INTO user_identities (id, user_id, provider_id, issuer, subject) "
+                "VALUES ('i-admkey-links', $1, 'idp', 'https://idp.example.edu', 'sub')",
+                uid,
+            )
+            await conn.execute(
+                "INSERT INTO org_memberships (user_id, organization_id) VALUES ($1, $2)", uid, org
+            )
+            await conn.execute(
+                "INSERT INTO user_tag_members (user_id, tag, source) VALUES ($1, $2, 'manual')",
+                uid,
+                tag,
+            )
+            await store.delete_user(uid)
+            await store.hard_delete_user(uid, claim_token=await store.begin_hard_delete_user(uid))
+
+            left = {
+                table: await conn.fetchval(f"SELECT COUNT(*) FROM {table} WHERE user_id = $1", uid)
+                for table in tables
+            }
+        finally:
+            await conn.execute("DELETE FROM orgs WHERE id = $1", org)
+            await conn.execute("DELETE FROM user_tags WHERE name = $1", tag)
+    assert left == dict.fromkeys(tables, 0)
+
+
 # --- a key's own limits (P2a) ------------------------------------------------
 
 

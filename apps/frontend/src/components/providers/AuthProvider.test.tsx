@@ -506,6 +506,14 @@ describe('AuthProvider and what a page holds itself', () => {
     expect(screen.getByRole('button', { name: 'Create key' })).toBeInTheDocument();
   });
 
+  it('drops it on logout', async () => {
+    await createKeyAs('first-user');
+
+    await act(() => controller.logout());
+
+    expect(screen.queryByText(/sk-first-full-key/)).toBeNull();
+  });
+
   it('keeps it while the account stays the same', async () => {
     await createKeyAs('first-user');
 

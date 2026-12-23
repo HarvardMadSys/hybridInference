@@ -158,12 +158,7 @@ async def test_bystander_isolation(fence_store):
 
 
 # ---------------------------------------------------------------------------
-# Test 5: Post-fence write is suppressed
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Test 6: Race ordering in both directions (a write after the fence is Test 5)
+# Test 6: Race ordering in both directions (a write after the fence is Test 25)
 # ---------------------------------------------------------------------------
 
 
@@ -187,11 +182,6 @@ async def test_race_log_commits_before_fence_then_purged(fence_store):
     counts = await store.hard_delete_user_data(_OWNER)
     assert counts["api_logs"] == 1
     assert await _count_identifying(pool, _OWNER) == 0
-
-
-# ---------------------------------------------------------------------------
-# Test 7: Hard-delete retry/failure semantics
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------
@@ -388,13 +378,6 @@ def test_resolve_fence_secret_fails_closed(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Test 15: Resume blocked for fenced account
-#
-# After a hard-delete, account_has_erasure_fence returns True.
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # Test 16: Resume-vs-hard-delete race — resume wins
 # ---------------------------------------------------------------------------
 
@@ -535,11 +518,6 @@ async def test_failed_hard_delete_claim_can_be_released(fence_store):
 
 
 # ---------------------------------------------------------------------------
-# Test 17: Multi-key reversed-order deadlock prevention
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
 # Test 18: Secret stability across restart
 # ---------------------------------------------------------------------------
 
@@ -589,11 +567,6 @@ async def test_fingerprint_pins_during_startup_and_rejects_mixed_secret(fence_st
         # live deployment existing tombstones are never removed.
         await conn.execute("DELETE FROM erasure_fence")
         await conn.execute("DELETE FROM erasure_fence_metadata")
-
-
-# ---------------------------------------------------------------------------
-# Test 19: Mixed-version deployment — old workers bypass the fence
-# ---------------------------------------------------------------------------
 
 
 # ---------------------------------------------------------------------------

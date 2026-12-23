@@ -163,7 +163,7 @@ function ProjectEditDialog({
       setFormError(
         t(
           'dashboard.projects.invalid_limits',
-          'Enter non-negative budgets and a positive whole concurrency limit.',
+          'Enter a positive whole concurrency limit, or leave it blank.',
         ),
       );
       return;
