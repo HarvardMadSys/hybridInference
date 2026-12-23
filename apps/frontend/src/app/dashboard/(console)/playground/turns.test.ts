@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeRate, finishNote, requestHistory, type Message } from './turns';
+import { decodeRate, finishNote, lastRequestHistory, requestHistory, type Message } from './turns';
 
 let n = 0;
 const user = (content: string): Message => ({ id: `u${n++}`, role: 'user', content });
@@ -17,6 +17,51 @@ describe('requestHistory', () => {
       reply('a', { reasoningContent: 'thoughts', modelName: 'GLM', durationMs: 5 }),
     ]);
     expect(Object.keys(assistant)).toEqual(['role', 'content']);
+  });
+});
+
+describe('lastRequestHistory', () => {
+  const user = (id: string, content: string): Message => ({ id, role: 'user', content });
+  const reply = (id: string, content: string, extra: Partial<Message> = {}): Message => ({
+    id,
+    role: 'assistant',
+    content,
+    ...extra,
+  });
+
+  it.each<[string, Message]>([
+    ['finished', reply('a2', 'second answer')],
+    ['failed', reply('a2', 'partial', { status: 'error', error: 'boom' })],
+    ['stopped', reply('a2', 'partial', { status: 'aborted' })],
+    ['still empty', reply('a2', '')],
+  ])('ends with the question when the last reply is %s', (_state, last) => {
+    expect(
+      lastRequestHistory([user('u1', 'one'), reply('a1', 'first'), user('u2', 'two'), last]),
+    ).toEqual([
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: 'first' },
+      { role: 'user', content: 'two' },
+    ]);
+  });
+
+  it('keeps the tool results a continuation was sent with', () => {
+    const toolCalls = [
+      { id: 'c1', name: 'lookup', arguments: '{}', status: 'done' as const, result: '42' },
+    ];
+    expect(
+      lastRequestHistory([
+        user('u1', 'one'),
+        reply('a1', '', { toolCalls }),
+        reply('a2', 'It is 42.'),
+      ]),
+    ).toEqual([
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: '', toolCalls },
+    ]);
+  });
+
+  it('is empty before anything is sent', () => {
+    expect(lastRequestHistory([])).toEqual([]);
   });
 });
 

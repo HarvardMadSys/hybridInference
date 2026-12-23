@@ -1259,6 +1259,65 @@ describe('PlaygroundPage', () => {
     );
   });
 
+  /** The messages in the open dialog's cURL body, whichever API it is for. */
+  function codeMessages(): unknown {
+    const dialog = screen.getByRole('dialog', { name: 'API request code' });
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'cURL' }));
+    const code = within(dialog).getByRole('tabpanel').textContent ?? '';
+    const body = JSON.parse(code.slice(code.indexOf("-d '") + 4, code.lastIndexOf("'")));
+    return body.messages ?? body.input;
+  }
+
+  it.each([
+    ['Chat Completions', contentFrame('the reply')],
+    ['Responses', frame({ type: 'response.output_text.delta', delta: 'the reply' })],
+    [
+      'Anthropic Messages',
+      frame({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'the reply' },
+      }),
+    ],
+  ])('shows the %s request that was sent, without its reply', async (api, reply) => {
+    const stream = controlledStream();
+    mockChats(stream.response);
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    if (api !== 'Chat Completions') chooseOption('API', api);
+    await sendPrompt('hello');
+    stream.push(reply);
+    await screen.findByText('the reply');
+    fireEvent.click(screen.getByRole('button', { name: 'View code' }));
+
+    // Still streaming, then finished: the same request either way.
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+    stream.end();
+    await screen.findByRole('button', { name: 'Send' });
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+  });
+
+  it('shows the request that failed, and adds a typed message after the reply', async () => {
+    mockChats(errorResponse('upstream down'), sseResponse([contentFrame('the reply')]));
+    render(<PlaygroundPage />);
+    await sendPrompt('hello');
+    await screen.findByText(/upstream down/);
+    fireEvent.click(screen.getByRole('button', { name: 'View code' }));
+    expect(screen.getByRole('dialog', { name: 'API request code' })).toHaveTextContent(
+      'The same request against the public API',
+    );
+    expect(codeMessages()).toEqual([{ role: 'user', content: 'hello' }]);
+
+    await sendPrompt('again');
+    await screen.findByText('the reply');
+    fireEvent.change(screen.getByPlaceholderText(/Type a message/), { target: { value: 'next' } });
+    expect(codeMessages()).toEqual([
+      { role: 'user', content: 'again' },
+      { role: 'assistant', content: 'the reply' },
+      { role: 'user', content: 'next' },
+    ]);
+  });
+
   it('highlights the generated code and switches tabs with arrow keys', async () => {
     mockStream([]);
     render(<PlaygroundPage />);
