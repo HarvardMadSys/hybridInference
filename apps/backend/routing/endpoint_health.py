@@ -150,8 +150,8 @@ _ACCOUNT_LIMIT_STATUSES = frozenset({429})
 # Upstream statuses that can only mean the *gateway's* configured credential was
 # rejected, whoever the provider is. The client's own credential is validated by
 # serving.servers.auth before routing, so by the time an adapter runs the only
-# credential in play is the one this deployment configured (models.yaml
-# ``api_keys:``). 401 (WWW-Authenticate) and 407 (Proxy-Authenticate) are
+# credential in play is the one this deployment configured (a
+# catalog route's ``api_keys``). 401 (WWW-Authenticate) and 407 (Proxy-Authenticate) are
 # unambiguous credential challenges, so an outage here is 100% fatal for every
 # user until an operator fixes the key — never a per-request client mistake.
 #

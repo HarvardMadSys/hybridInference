@@ -347,7 +347,7 @@ EXCLUSION_WEIGHT_OVERRIDE = "weight_override"
 EXCLUSION_PROVIDER_DISABLED = "provider_disabled"
 #: A ``provider_route_states`` row disabled (or removed) this one route.
 EXCLUSION_ROUTE_DISABLED = "route_disabled"
-#: ``RoutingManager`` reweighted the route from ``routing.yaml``'s local/remote
+#: ``RoutingManager`` reweighted the route from ``ROUTING_POLICY``'s local/remote
 #: split. Only reachable where no weight-override resolver is attached: with one,
 #: selection reads the registration weights and the manager's pass is inert.
 EXCLUSION_ROUTING_YAML = "routing_yaml"
@@ -1791,7 +1791,7 @@ class FixedRouter:
                 elif _shares_differ(baseline_share[index], configured):
                     # Selection's starting weights are not the registry's, and
                     # no runtime override has been applied yet: what rewrote
-                    # them is RoutingManager applying routing.yaml's local/remote
+                    # them is RoutingManager applying ROUTING_POLICY's local/remote
                     # split. Unreachable with a weight resolver attached, where
                     # selection reads the registration weights and the manager's
                     # pass is inert.
@@ -1841,8 +1841,8 @@ class FixedRouter:
         ``provider_weight_overrides`` row is per (model, endpoint) and is undone
         in the admin console's routing-weights view, a ``disabled_providers``
         row is a provider-wide kill switch undone in the providers view, a
-        ``routing.yaml`` split is undone in the overlay's routing file, and a
-        weight of 0 in the model registry is undone in its models file.
+        ``routing_yaml`` split is undone in ``ROUTING_POLICY``, and a weight of
+        0 in the model registry is undone in ``MODEL_CATALOG``.
         Different owners, different fixes.
         """
         return [fact for fact in self.describe_route_weights() if fact["effective_weight"] <= 0]

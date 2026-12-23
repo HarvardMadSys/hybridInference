@@ -120,7 +120,7 @@ class RoutingManager:
                 # produces a >1.0 total. FixedRouter's weighted-random walk
                 # then short-circuits on whichever adapter's cumulative weight
                 # first reaches the [0,1) random draw's upper bound, starving
-                # every later adapter (e.g. a model whose routing.yaml listed
+                # every later adapter (e.g. a model whose policy listed
                 # only one of its four providers gave that one weight 1.0 —
                 # its cumulative hit 1.0 on iteration one, so the other three
                 # kept their carried-over weights but were never reached).

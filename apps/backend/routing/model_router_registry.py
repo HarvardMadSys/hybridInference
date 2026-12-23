@@ -1,14 +1,13 @@
-"""Per-model router registry with YAML-config-driven dispatch.
+"""Per-model router registry driven by the model catalog.
 
-Reads each model's ``router`` and ``router_params`` from the parsed
-``models.yaml`` config. Fixed routing reuses the process-scoped router passed
-at construction; other strategies are constructed through
-``routing.strategies.build_router``. Routers are cached per model_id, so the
-first ``get_router(model_id)`` call pays the construction cost and subsequent
-calls return the same instance.
+Reads each model's ``router`` and ``router_params`` from ``MODEL_CATALOG``.
+Fixed routing reuses the process-scoped router passed at construction; other
+strategies are constructed through ``routing.strategies.build_router``. Routers
+are cached per model_id, so the first ``get_router(model_id)`` call pays the
+construction cost and subsequent calls return the same instance.
 
-When a model omits ``router:``, ``default_router_name`` (typically read
-from ``routing.yaml``'s ``default_router`` field) is used.
+When a model omits ``router``, ``default_router_name`` (read from
+``ROUTING_POLICY``'s ``default_router``) is used.
 """
 
 from __future__ import annotations

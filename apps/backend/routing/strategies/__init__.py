@@ -37,7 +37,7 @@ __all__ = [
 _STRATEGIES: dict[str, tuple[type, type]] = {}
 
 # Strategies whose implementation package is not installed (optional extras).
-# Selecting one in models.yaml must fail configuration validation with an
+# Selecting one in the model catalog must fail configuration validation with an
 # actionable message instead of failing at backend import time.
 _MISSING_STRATEGIES: dict[str, str] = {}
 
@@ -160,11 +160,11 @@ def build_router(
     *,
     dependencies: RouterBuildDependencies | None = None,
 ) -> RouterProtocol:
-    """Construct a router by strategy name + raw params dict from YAML.
+    """Construct a router by strategy name + raw params dict.
 
     Args:
         name: Strategy name (must be registered).
-        params: Raw params dict from ``models.yaml`` (``None`` and ``{}``
+        params: The model's ``router_params`` (``None`` and ``{}``
             both mean "use strategy defaults").
         dependencies: Optional application-scoped dependencies.  When omitted,
             construction retains the standalone factory behavior and each

@@ -1365,7 +1365,7 @@ class RouteWiseRouter:
         0 is a full candidate, so a route weighted for a small share -- a staging
         canary, a last-resort fallback -- can take all of the traffic. The
         admin switch to RouteWise refuses such a weighting; one that arrives
-        another way (``models.yaml``, a weight override, an added route) is
+        another way (the model catalog, a weight override, an added route) is
         logged here instead, once for each weighting seen.
         """
         weights = {candidate.weight for candidate in candidates}
@@ -2556,7 +2556,7 @@ class RouteWiseRouter:
         """Say *why* the solve came back empty, in the terms the client needs.
 
         A bare ValueError here maps to a 500 and reads, to an operator, as a
-        models.yaml mistake -- which is right only when the model genuinely has
+        catalog mistake -- which is right only when the model genuinely has
         no usable route. A provider recovery produces the same empty solve for a
         wholly transient reason: every endpoint is open, or one is being probed
         and this caller is not the prober. That is the condition FixedRouter
@@ -2628,7 +2628,7 @@ class RouteWiseRouter:
     ) -> str:
         """Return each endpoint the latest solve passed over, with its reason.
 
-        Listed in route order, the order an operator reads ``models.yaml`` in;
+        Listed in route order, the order the model catalog lists them in;
         an endpoint a route refresh has since removed sorts after the rest.
         """
         order = {

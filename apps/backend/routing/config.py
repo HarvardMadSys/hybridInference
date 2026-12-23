@@ -105,7 +105,7 @@ class RoutingConfig(BaseModel):  # type: ignore[no-any-unimported]
     """Complete routing configuration schema.
 
     Attributes:
-        default_router: Strategy name used when a model in models.yaml
+        default_router: Strategy name used when a catalog model
             omits its own ``router:`` field.  Defaults to ``"fixed"``.
         timeout: HTTP timeout in seconds for health checks.
         health_check: Health check interval in seconds (0 to disable).
