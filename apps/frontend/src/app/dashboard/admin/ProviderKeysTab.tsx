@@ -2,10 +2,13 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
+import { AdminNotice } from '@/components/features/admin/AdminPrimitives';
+import { NOTICE_ACTION } from '@/components/features/admin/adminStyles';
 import { EditBar } from '@/components/features/admin/confirm/EditBar';
 import {
   ReauthPassword,
-  useConfirmsWithoutPassword,
+  SSO_ONE_CHANGE,
+  useConfirmMode,
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { useConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
@@ -105,13 +108,19 @@ export function ProviderKeysTab({
   const confirmation = useConfirmAction();
   // A key's tier decides which accounts spend it: the administrator confirms a change.
   const tierPassword = useRef('');
-  const withoutPassword = useConfirmsWithoutPassword();
+  const confirmMode = useConfirmMode();
+  const withoutPassword = confirmMode !== 'password';
   const spendSso = useSpendAdminSso();
   const [providers, setProviders] = useState<string[]>([]);
   const [providersLoaded, setProvidersLoaded] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<string>(initialProvider);
-  const [keys, setKeys] = useState<ProviderApiKeyItem[]>([]);
+  // The keys last read, with the provider they belong to: they are shown under no other.
+  const [loaded, setLoaded] = useState<{ provider: string; keys: ProviderApiKeyItem[] } | null>(
+    null,
+  );
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const loadId = useRef(0);
   // The listed providers that serve without a key: connected without one.
   const [keyless, setKeyless] = useState<string[]>([]);
 
@@ -153,18 +162,19 @@ export function ProviderKeysTab({
 
   const loadKeys = useCallback(
     async (provider: string) => {
-      if (!provider) {
-        setKeys([]);
-        return;
-      }
+      const id = ++loadId.current;
       setLoading(true);
+      setLoadError(null);
       try {
         const resp = await listProviderKeys(provider);
-        setKeys(resp.keys);
+        if (id === loadId.current) setLoaded({ provider, keys: resp.keys });
       } catch (err) {
-        toast.error(`Failed to load keys: ${getErrorMessage(err)}`);
+        if (id !== loadId.current) return;
+        const message = `Failed to load keys: ${getErrorMessage(err)}`;
+        setLoadError(message);
+        toast.error(message);
       } finally {
-        setLoading(false);
+        if (id === loadId.current) setLoading(false);
       }
     },
     [toast],
@@ -359,8 +369,11 @@ export function ProviderKeysTab({
   };
 
   const sortedKeys = useMemo(
-    () => [...keys].sort((a, b) => (a.source === b.source ? 0 : a.source === 'db' ? -1 : 1)),
-    [keys],
+    () =>
+      (loaded?.provider === selectedProvider ? [...loaded.keys] : []).sort((a, b) =>
+        a.source === b.source ? 0 : a.source === 'db' ? -1 : 1,
+      ),
+    [loaded, selectedProvider],
   );
 
   const tiersTarget = `${selectedProvider} key tiers`;
@@ -411,6 +424,10 @@ export function ProviderKeysTab({
 
   const saveTiers = () => {
     if (changedTiers.length === 0) return;
+    if (confirmMode === 'sso' && changedTiers.length > 1) {
+      setTierSaveError(SSO_ONE_CHANGE);
+      return;
+    }
     const provider = selectedProvider;
     const pending = changedTiers.map((key) => ({ key, minRole: tierDrafts[draftId(key)] }));
     // Written already: a retry from the same confirmation skips them.
@@ -644,6 +661,23 @@ export function ProviderKeysTab({
         {loading ? (
           <div className="flex justify-center py-12">
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
+          </div>
+        ) : loadError && loaded?.provider !== selectedProvider ? (
+          <div className="mt-3">
+            <AdminNotice
+              role="alert"
+              action={
+                <button
+                  type="button"
+                  onClick={() => void loadKeys(selectedProvider)}
+                  className={NOTICE_ACTION}
+                >
+                  Retry
+                </button>
+              }
+            >
+              {loadError}
+            </AdminNotice>
           </div>
         ) : sortedKeys.length === 0 ? (
           <>

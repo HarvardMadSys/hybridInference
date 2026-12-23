@@ -359,6 +359,29 @@ describe('RequestsTab session labelling', () => {
     expect(clearErrorRequests).toHaveBeenCalledWith(1, 'interactive');
   });
 
+  it("withdraws the rows of the filters before when the new filters' read fails", async () => {
+    render(<RequestsTab />);
+    await screen.findByRole('link', { name: /Ada/ });
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    chooseOption('Filter by outcome', 'Errors');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The requests could not be loaded: read timeout');
+    expect(screen.queryByRole('link', { name: /Ada/ })).toBeNull();
+    expect(screen.queryByText('No requests found')).toBeNull();
+    expect(screen.queryByText(/ entries$/)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('link', { name: /Ada/ })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // The rows of the same filters stay when a Refresh of them fails.
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Ada/ })).toBeInTheDocument();
+  });
+
   it('deletes the past day of errors when that span is chosen', async () => {
     vi.mocked(clearErrorRequests).mockResolvedValue({
       message: 'Deleted 12 error requests.',

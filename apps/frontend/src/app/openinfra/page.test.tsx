@@ -604,6 +604,52 @@ describe('OpenInfraPage', () => {
     expect(api.getOpenInfraHistory).toHaveBeenLastCalledWith(0.25);
   });
 
+  it('shows answers slower than the refresh interval, and asks once at a time', async () => {
+    window.history.replaceState(null, '', '/openinfra?hours=0.25');
+    vi.useFakeTimers();
+    api.getOpenInfraDashboard.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve(ok(dashboard())), 6_000)),
+    );
+    render(<OpenInfraContent />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(screen.getByRole('heading', { name: 'Served' })).toBeInTheDocument();
+    // The next refresh is not held back.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(api.getOpenInfraDashboard).toHaveBeenCalledTimes(2);
+  });
+
+  it('labels the averages with the range they were read over', async () => {
+    render(<OpenInfraContent />);
+    await loaded();
+    api.getOpenInfraHistory.mockResolvedValue({ status: 'error' });
+    fireEvent.click(screen.getByRole('button', { name: '7d' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('show the last history loaded');
+    expect(screen.queryByText(/7d avg/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/^2h avg/).length).toBeGreaterThan(0);
+  });
+
+  it('writes the context memory as unknown, not empty, when no engine reports it', async () => {
+    const data = dashboard();
+    data.sglang = data.sglang.map((s) => ({ ...s, token_usage: null }));
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    const hist = history();
+    hist.sglang = hist.sglang.map((r) => ({ ...r, token_usage: null }));
+    api.getOpenInfraHistory.mockResolvedValue(ok(hist));
+    render(<OpenInfraContent />);
+    await loaded();
+    const tile = screen.getAllByText('Context memory')[0].parentElement!;
+    expect(tile).toHaveTextContent('—');
+    expect(tile).not.toHaveTextContent('0%');
+  });
+
   it('opens a chart larger, saves its CSV, and closes on Escape', async () => {
     render(<OpenInfraContent />);
     await loaded();

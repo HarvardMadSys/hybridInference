@@ -9,6 +9,7 @@ import {
   findSubmission,
   getCreateContext,
   getMyBatch,
+  listSourceFiles,
   preflightSource,
   uploadSourceFile,
   type BatchCreateContext,
@@ -388,6 +389,36 @@ describe('CreateBatchView', () => {
     expect(window.localStorage.getItem('batch-submit:alice')).toBeNull();
   });
 
+  it('keeps the checked submission, and offers a key, when the last key was revoked', async () => {
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.phase === 'identify' ? report() : VALID,
+    );
+    vi.mocked(createConsoleBatch).mockRejectedValue(
+      new BatchConsoleError(409, 'no_worker_credential', 'none'),
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    await uploadAFile();
+    fireEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Check and preview' }));
+    const confirm = await screen.findByRole('button', { name: 'Confirm and submit' });
+    vi.mocked(getCreateContext).mockImplementation(async () => context({ credential: null }));
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('link', { name: 'Create an API key' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Confirm and submit' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Back' })).toBeEnabled();
+  });
+
+  it('stays on the upload step when a recovered submission is refused before its file is read', async () => {
+    window.localStorage.setItem('batch-submit:alice', JSON.stringify(intent('alice', 60_000)));
+    vi.mocked(createConsoleBatch).mockRejectedValue(
+      new BatchConsoleError(422, 'invalid_file', 'invalid', report({ error_count: 1 })),
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await waitFor(() => expect(window.localStorage.getItem('batch-submit:alice')).toBeNull());
+    expect(await screen.findByText('Upload data', { selector: 'h2' })).toBeInTheDocument();
+  });
+
   it('copies a batch onto its source and settings without running anything', async () => {
     vi.mocked(getMyBatch).mockResolvedValue({
       id: 'batch_old',
@@ -701,6 +732,42 @@ describe('CreateBatchView: the upload step', () => {
     expect(screen.getByLabelText(/Use the file's model \(not possible/)).toBeDisabled();
     expect(screen.getByLabelText('Use one model for every request:')).toBeChecked();
     expect(screen.getByRole('button', { name: 'Check and preview' })).toBeDisabled();
+  });
+});
+
+describe('CreateBatchView: a file picked from the uploaded ones', () => {
+  it.each([
+    ['names the batch after it', null, /^b-/],
+    ['keeps a name the user typed', 'my run', /^my run$/],
+  ])('%s', async (_what, typed, expected) => {
+    vi.mocked(listSourceFiles).mockResolvedValue({
+      data: [sourceFile('file-B', 'b.jsonl')],
+      has_more: false,
+      usage: { stored_bytes: 0, uploads_last_hour: 0 },
+      files_max_total_bytes: 1,
+    });
+    vi.mocked(uploadSourceFile).mockResolvedValue(sourceFile('file-A', 'a.jsonl'));
+    vi.mocked(preflightSource).mockImplementation(async (request) =>
+      request.source_file_id === 'file-A'
+        ? reportFor('file-A', 'a.jsonl')
+        : reportFor('file-B', 'b.jsonl'),
+    );
+    render(<CreateBatchView copyFrom={null} />);
+    await screen.findByText('Upload data', { selector: 'h2' });
+    uploadNamed('a.jsonl');
+    const next = async () => {
+      const button = await screen.findByRole('button', { name: 'Next' });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      return screen.findByLabelText<HTMLInputElement>(/^Name/);
+    };
+    const name = await next();
+    expect(name.value).toMatch(/^a-/);
+    if (typed) fireEvent.change(name, { target: { value: typed } });
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(await screen.findByRole('button', { name: /uploaded files/i }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Use this file' }));
+    expect((await next()).value).toMatch(expected);
   });
 });
 

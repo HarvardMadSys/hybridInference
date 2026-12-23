@@ -17,7 +17,7 @@ import { listModelVisibility, updateModelVisibility } from '@/lib/api/admin';
 import type { Role } from '@/lib/api/admin';
 
 /** How the signed-in administrator confirms: switched per test. */
-const confirmMode = vi.hoisted(() => ({ twoFactor: false }));
+const confirmMode = vi.hoisted(() => ({ twoFactor: false, sso: null as unknown }));
 vi.mock('@/components/providers/TwoFactorProvider', () => ({
   useTwoFactor: () => ({
     status: { enabled: confirmMode.twoFactor },
@@ -27,7 +27,7 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
   ADMIN_REAUTH_PURPOSE: 'admin_action',
-  useAdminSsoReauth: () => null,
+  useAdminSsoReauth: () => confirmMode.sso,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
@@ -68,6 +68,7 @@ describe('ModelVisibilitySection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     confirmMode.twoFactor = false;
+    confirmMode.sso = null;
   });
 
   it('loads and renders returned model visibility rows', async () => {
@@ -401,6 +402,28 @@ describe('ModelVisibilitySection', () => {
     await waitFor(() =>
       expect(updateModelVisibility).toHaveBeenCalledWith('gpt-4o-mini', 'pro', undefined),
     );
+  });
+
+  it('sends nothing when one single sign-on would have to confirm two models', async () => {
+    confirmMode.sso = {
+      provider: { id: 'okta', name: 'Okta' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle: vi.fn(),
+      returnTo: '/',
+      userId: 'u-admin',
+    };
+    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
+    await renderSection();
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
+    chooseOption('Runtime override for claude-3-5-sonnet', 'Use default');
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/confirms one change at a time/)).toBeVisible();
+    expect(screen.getByText('2 unsaved changes')).toBeVisible();
+    expect(updateModelVisibility).not.toHaveBeenCalled();
   });
 
   it('writes nothing when the confirmation is cancelled', async () => {
