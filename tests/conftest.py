@@ -147,7 +147,9 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     problem = postgres.configuration_problem()
     if problem:
         pytest.exit(f"Test database: {problem}", returncode=pytest.ExitCode.USAGE_ERROR)
-    if not postgres.database_required():
+    if not postgres.database_required() or "not dbtest" in session.config.option.markexpr:
+        # Deselecting the database tier leaves nothing that may reach one; a
+        # test that does fails on its own (TEST_DB_REQUIRED).
         return
 
     import asyncio
