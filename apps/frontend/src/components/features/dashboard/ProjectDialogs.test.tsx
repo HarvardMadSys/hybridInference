@@ -90,6 +90,26 @@ it('rejects an invalid budget instead of making it unlimited', () => {
   ).toBeInTheDocument();
 });
 
+it('rejects a concurrency limit the gateway does not accept, and takes the highest it does', async () => {
+  const dialog = openCreate();
+  const concurrency = within(dialog).getByLabelText('Max concurrent requests');
+  const create = within(dialog).getByRole('button', { name: 'Create Project' });
+  fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Evaluations' } });
+
+  fireEvent.change(concurrency, { target: { value: '100001' } });
+  fireEvent.click(create);
+  expect(state.create).not.toHaveBeenCalled();
+  expect(screen.getByText('Max concurrent requests can be at most 100,000.')).toBeInTheDocument();
+
+  fireEvent.change(concurrency, { target: { value: '100000' } });
+  fireEvent.click(create);
+  await waitFor(() =>
+    expect(state.create).toHaveBeenCalledWith(
+      expect.objectContaining({ max_concurrent_requests: 100000 }),
+    ),
+  );
+});
+
 it('edits a project starting from its saved limits', async () => {
   render(<ProjectDialogs dialog={{ mode: 'edit', project: CI }} onClose={vi.fn()} />);
   const dialog = screen.getByRole('dialog');

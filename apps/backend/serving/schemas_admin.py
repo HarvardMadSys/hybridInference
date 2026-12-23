@@ -36,7 +36,12 @@ from serving.config.lab_machines import (
 )
 from serving.config.settings import ROUTE_TYPE_ORDER
 from serving.schemas import CONTENT_BLOCK_MODALITY
-from serving.schemas_auth import SsoIdentity, check_display_name, normalize_login_name
+from serving.schemas_auth import (
+    MAX_CONCURRENT_REQUESTS_MAX,
+    SsoIdentity,
+    check_display_name,
+    normalize_login_name,
+)
 from serving.schemas_organization import AccountOrganization
 from serving.storage.base import KEY_APPLICATION_METADATA_FIELDS
 from serving.user_tags import (
@@ -923,7 +928,7 @@ class UpdateUserRequest(MoneyInput):
     quota_daily_cost_usd: Decimal | None = Field(None, ge=0)
     quota_monthly_cost_usd: Decimal | None = Field(None, ge=0)
     disabled_models: list[str] | None = None
-    max_concurrent_requests: int | None = Field(None, ge=1)
+    max_concurrent_requests: int | None = Field(None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
     # Free-text admin-only note. Send "" or null to clear it.
     admin_note: str | None = Field(None, max_length=2000)
     # Admin-authored message shown to the user on login while suspended.
@@ -4960,7 +4965,7 @@ class UserTagWriteFields(BaseModel):
     currency: Currency | None = Field(
         None, description="The currency the amounts were read in; required with an amount"
     )
-    max_concurrent_requests: int | None = Field(None, ge=1, le=100_000)
+    max_concurrent_requests: int | None = Field(None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
     allowed_models: list[str] | None = Field(
         None, min_length=1, max_length=_USER_TAG_MAX_ALLOWED_MODELS
     )

@@ -75,6 +75,23 @@ async def test_create_project_rejects_a_budget_above_the_account(client, op_stor
 
 
 @pytest.mark.asyncio
+async def test_a_concurrency_cap_past_the_limit_is_refused_before_the_database(client, op_store):
+    """The column is a 4-byte integer: a larger number used to end in a 500."""
+    body = {"name": "Eval", "max_concurrent_requests": 9_999_999_999}
+
+    created = await client.post("/user/projects", json=body)
+    updated = await client.patch("/user/projects/proj_eval", json=body)
+
+    for response in (created, updated):
+        assert response.status_code == 422
+        assert [e["loc"] for e in response.json()["detail"]] == [
+            ["body", "max_concurrent_requests"]
+        ]
+    op_store.create_project.assert_not_awaited()
+    op_store.update_project.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_create_project_rejects_a_duplicate_name(client, op_store):
     op_store.list_projects.return_value = [dict(_ROW, name="Eval")]
 

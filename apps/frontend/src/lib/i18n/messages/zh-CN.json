@@ -7731,6 +7731,10 @@
     "source": "Max concurrent requests",
     "text": "最大并发请求数"
   },
+  "dashboard.projects.concurrency_too_high": {
+    "source": "Max concurrent requests can be at most {max}.",
+    "text": "最大并发请求数不能超过 {max}。"
+  },
   "dashboard.projects.create": {
     "source": "Create Project",
     "text": "创建项目"
