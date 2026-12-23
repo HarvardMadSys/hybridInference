@@ -138,6 +138,12 @@ function getSessionTitle(session: PlaygroundSession): string {
   return session.title;
 }
 
+/** The model that last answered here, else the last one asked, else the one selected. */
+function getSessionModelId(session: PlaygroundSession): string {
+  const replies = session.messages.filter((m) => m.role === 'assistant').reverse();
+  return (replies.find(isUsableReply) ?? replies[0])?.modelId ?? session.selectedModelId;
+}
+
 function getMessageCount(messages: Message[]): string {
   if (messages.length === 0) return 'No messages';
   if (messages.length === 1) return '1 message';
@@ -838,6 +844,7 @@ export default function PlaygroundPage() {
             role: 'assistant',
             content: '',
             reasoningContent: '',
+            modelId,
             modelName: model?.name,
           },
         ],
@@ -1124,7 +1131,7 @@ export default function PlaygroundPage() {
   const lastUserIndex = msgs.map((m) => m.role).lastIndexOf('user');
   const query = historySearch.trim().toLowerCase();
   const filteredSessions = sessions.filter((item) =>
-    `${getSessionTitle(item)} ${item.selectedModelId}`.toLowerCase().includes(query),
+    `${getSessionTitle(item)} ${getSessionModelId(item)}`.toLowerCase().includes(query),
   );
   const backgroundStreams = [...streamingIds].filter((id) => id !== activeSessionId).length;
 
@@ -2173,6 +2180,7 @@ export default function PlaygroundPage() {
                   )}
                   {filteredSessions.map((s) => {
                     const active = s.id === activeSessionId;
+                    const sessionModelId = getSessionModelId(s);
                     return (
                       <div
                         key={s.id}
@@ -2208,7 +2216,7 @@ export default function PlaygroundPage() {
                           </div>
                           <div className="mt-0.5 truncate text-[11px] text-gray-500">
                             {getMessageCount(s.messages)}
-                            {s.selectedModelId ? ` · ${s.selectedModelId}` : ''}
+                            {sessionModelId ? ` · ${sessionModelId}` : ''}
                           </div>
                         </button>
                         {sessions.length > 1 && !streamingIds.has(s.id) && (
