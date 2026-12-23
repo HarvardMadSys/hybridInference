@@ -168,10 +168,12 @@ describe('AuditTab', () => {
       scroll: false,
     });
 
+    // The URL still lags behind the user filter: both apply.
     chooseOption('Filter by action', 'Delete key');
-    expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?action=delete_key', {
-      scroll: false,
-    });
+    expect(replace).toHaveBeenLastCalledWith(
+      `/dashboard/admin/log?user_id=${USER_ID}&action=delete_key`,
+      { scroll: false },
+    );
   });
 
   it('separates a signed-in actor from the affected user and source address', async () => {
@@ -496,6 +498,24 @@ describe('AuditTab', () => {
       expect(box()).toHaveValue('');
       await pause();
       expect(replace).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps the filters cleared when the URL is slow to follow', async () => {
+      search = new URLSearchParams('action=update_user&user_id=abc');
+      render(<AuditTab />);
+      await act(async () => {});
+
+      fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+      await pause();
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log', { scroll: false });
+
+      // What is typed next builds on the cleared query, not on the old URL.
+      type('xyz');
+      await pause();
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?user_id=xyz', {
+        scroll: false,
+      });
     });
   });
 
