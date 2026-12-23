@@ -198,6 +198,23 @@ describe('SignupPage', () => {
       expect(checkbox).toBeEnabled();
     });
 
+    it('states that the service is for adults only', () => {
+      render(<SignupPage />);
+
+      expect(screen.getByText(/only to adults age 18 or older/i)).toBeInTheDocument();
+    });
+
+    it('describes what is logged for research and warns against sensitive data', () => {
+      renderWithResearch();
+
+      expect(screen.getByText(/prompts sent through/i)).toBeInTheDocument();
+      expect(screen.getByText(/model responses/i)).toBeInTheDocument();
+      expect(screen.getByText(/tool calls and tool outputs/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/do not submit passwords, credentials, confidential information/i),
+      ).toBeInTheDocument();
+    });
+
     it('says all data will be anonymized, in the data-sharing consent and in the terms', () => {
       renderWithResearch();
 
@@ -210,6 +227,18 @@ describe('SignupPage', () => {
         screen.getByText(
           /^all data will be anonymized before they are used for research or released: we sanitize all text/i,
         ),
+      ).toBeInTheDocument();
+    });
+
+    it('explains public release, sanitization limits, and irreversibility', () => {
+      renderWithResearch();
+
+      expect(screen.getByText(/released as a research dataset/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/sanitization cannot guarantee removal of every sensitive/i),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/may no longer be possible to withdraw or delete those copies/i),
       ).toBeInTheDocument();
     });
 
@@ -525,6 +554,19 @@ describe('SignupPage', () => {
       expect(useCase).toHaveClass(...NEUTRAL_AUTH_APPEARANCE.input.split(' '));
       expect(useCase).not.toHaveClass('border-red-300');
       expect(useCase).toHaveAttribute('data-auth', 'control');
+    });
+
+    it('sends accepted_tos: true once the consent step has been completed', async () => {
+      await submitSignup({
+        message: 'Account created successfully. You can now log in.',
+        email: 'admin@local.dev',
+        user_id: '01LOCALADMIN',
+        requires_approval: false,
+      });
+
+      expect(mockedSignup).toHaveBeenCalledWith(
+        expect.objectContaining({ email: 'admin@local.dev', accepted_tos: true }),
+      );
     });
 
     it('sends no research consent where the deployment does not ask for it', async () => {

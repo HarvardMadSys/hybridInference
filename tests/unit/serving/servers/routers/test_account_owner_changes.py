@@ -295,12 +295,13 @@ def listed(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["free", "pro", "internal"])
 async def test_a_listed_address_is_never_bound_to_an_account_that_is_not_an_administrator(
-    setup, listed
+    setup, listed, role
 ):
     # Binding it would promote the account on its next token: an account
     # whose password the address's owner never chose.
-    store = Store(account(role="internal"))
+    store = Store(account(role=role))
     tasks = BackgroundTasks()
     with pytest.raises(HTTPException) as exc:
         await bind(store, BindEmailRequest(email="Boss@E2e-mail.org", password=PASSWORD), tasks)

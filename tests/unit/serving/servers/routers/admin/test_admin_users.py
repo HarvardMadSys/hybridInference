@@ -1350,7 +1350,7 @@ async def test_reject_a_pending_user_records_and_tells_them_why(admin_client, se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["approve", "reject"])
-@pytest.mark.parametrize("status", ["active", "rejected"])
+@pytest.mark.parametrize("status", ["active", "suspended", "rejected", "deleted"])
 async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, decision, status):
     client, op_store, _log_store, log_action = admin_client
     op_store.get_user_by_id.return_value = _user_row(status=status)
