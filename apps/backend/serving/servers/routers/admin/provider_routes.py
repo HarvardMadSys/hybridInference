@@ -1918,31 +1918,39 @@ async def _openrouter_pricing_for_target(
     return pricing
 
 
+_PRICE_FIELDS = ("pricing", "pricing_currency", "pricing_schedule", "pricing_source")
+
+
 async def _apply_openrouter_endpoint_pricing(
     cfg: dict[str, Any],
     *,
     provider_model_id: str,
     target: ProviderTarget,
     openrouter_sort: str | None,
+    catalog_config: Any,
+    keep_endpoint_price: bool = False,
 ) -> None:
+    """Price a route as OpenRouter lists its pinned endpoint, else as *catalog_config* does.
+
+    ``cfg`` is cloned from a live route, which can carry an earlier pin's
+    price, so the fallback is the catalog's: what every rebuild starts from.
+    ``keep_endpoint_price`` is for a route that stays on its pin and model: a
+    failed listing leaves the price it has.
+    """
     endpoint_pricing = await _openrouter_pricing_for_target(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
     )
+    route_metadata = dict(cfg.get("route_metadata") or {})
     if endpoint_pricing is None:
-        route_metadata = dict(cfg.get("route_metadata") or {})
-        if route_metadata.get("pricing_source") == "openrouter_endpoint":
-            cfg.pop("pricing", None)
-            # Drop the schedule alongside the price. Without ``pricing`` the
-            # route falls back to ModelConfig's all-zero default, and a schedule
-            # left behind would layer real per-token prices back on top of those
-            # zeros — billing a route whose price was deliberately withdrawn.
-            cfg.pop("pricing_schedule", None)
-            cfg.pop("pricing_source", None)
-            route_metadata.pop("pricing_source", None)
-            route_metadata.pop("pricing_provider", None)
-            cfg["route_metadata"] = route_metadata
+        if keep_endpoint_price and route_metadata.get("pricing_source") == "openrouter_endpoint":
+            return
+        catalog = _config_to_dict(catalog_config)
+        cfg.update({name: catalog[name] for name in _PRICE_FIELDS if name in catalog})
+        route_metadata.pop("pricing_source", None)
+        route_metadata.pop("pricing_provider", None)
+        cfg["route_metadata"] = route_metadata
         return
     cfg["pricing"] = endpoint_pricing.pricing
     if get_accounting_policy().native:
@@ -1953,7 +1961,6 @@ async def _apply_openrouter_endpoint_pricing(
     # model-level provider schedule must not overwrite it later.
     cfg["pricing_schedule"] = None
     cfg["pricing_source"] = None
-    route_metadata = dict(cfg.get("route_metadata") or {})
     route_metadata["pricing_source"] = "openrouter_endpoint"
     route_metadata["pricing_provider"] = endpoint_pricing.provider
     cfg["route_metadata"] = route_metadata
@@ -3666,6 +3673,7 @@ async def _prepare_route_candidate(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
+        catalog_config=(getattr(route, BASELINE_ENTRIES_ATTR, None) or entries)[0][0].config,
     )
     if route_type == "quota":
         quota_pool = _runtime_quota_pool(model_id, candidate_route_id)
@@ -3876,14 +3884,12 @@ async def _prepare_model_route_candidate(
     )
 
 
-def _effort_catalog_adapter(
-    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
-):
-    """The original adapter if the edit points at its catalog upstream."""
+def _catalog_adapter(route, route_id: str) -> Any | None:
+    """The adapter the catalog gives route *route_id*, or None when it lists no such route."""
     baseline = getattr(route, BASELINE_ENTRIES_ATTR, None)
     if baseline is None:
         baseline = _raw_route_entries(route)
-    catalog_adapter = next(
+    return next(
         (
             adapter
             for adapter, _weight, endpoint_id in baseline
@@ -3891,6 +3897,13 @@ def _effort_catalog_adapter(
         ),
         None,
     )
+
+
+def _effort_catalog_adapter(
+    route, route_id: str, target: ProviderTarget, base_url: str, provider_model_id: str
+):
+    """The original adapter if the edit points at its catalog upstream."""
+    catalog_adapter = _catalog_adapter(route, route_id)
     if catalog_adapter is None or _is_runtime_candidate(catalog_adapter):
         return None
     config = catalog_adapter.config
@@ -4063,6 +4076,8 @@ async def _prepare_route_update(
         current_adapter.config,
         strip_route_capabilities=not (same_target and same_url),
     )
+    # A route the catalog no longer lists is priced as it is now.
+    catalog_config = (_catalog_adapter(route, route_id) or current_adapter).config
     # Legacy effort fields come from the catalog target. Preserve their
     # fallback behavior, but only let them outrank a preset on that target.
     # Compare against the catalog entry so moving back and replaying saved
@@ -4140,6 +4155,9 @@ async def _prepare_route_update(
         provider_model_id=provider_model_id,
         target=target,
         openrouter_sort=openrouter_sort,
+        catalog_config=catalog_config,
+        keep_endpoint_price=same_target
+        and provider_model_id == getattr(current_adapter.config, "provider_model_id", None),
     )
 
     adapter = _make_adapter(adapter_kind, cfg)
