@@ -24,9 +24,7 @@ to tool calls are not: chat's ``tool`` messages and Responses'
 made only of ``tool_result`` blocks is passed over too. A run of tool calls
 therefore leaves the change on the message that started it, the same in every
 request of the run, as a prompt cache needs, and the next message the person
-writes takes it over. A ``/v1/completions`` request is changed as the chat
-request it is served as, once its prompt is one user message
-(``serving.servers.routers.compat.legacy_prompt_to_chat``).
+writes takes it over.
 
 Text is joined to the added text by a blank line (:data:`SEPARATOR`), and an
 empty part of the prompt becomes the added text. Content made of parts, such

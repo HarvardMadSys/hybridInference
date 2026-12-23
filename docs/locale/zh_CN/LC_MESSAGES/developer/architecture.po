@@ -1305,10 +1305,12 @@ msgstr "OpenAI 兼容推理"
 #: ../developer/architecture.md
 #, python-brace-format
 msgid ""
-"`POST /v1/chat/completions`, `/v1/completions`, `/completion`, "
+"`POST /v1/chat/completions`, `/v1/completions` (text completions, engine "
+"routes only: `serving/protocols/text_completions.py`), `/completion`, "
 "`/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}`"
 msgstr ""
-"`POST /v1/chat/completions`, `/v1/completions`, `/completion`, "
+"`POST /v1/chat/completions`, `/v1/completions`（文本补全，仅限引擎路由："
+"`serving/protocols/text_completions.py`）, `/completion`, "
 "`/v1/embeddings`, `/v1/responses`; `GET`, `DELETE /v1/responses/{id}`"
 
 #: ../developer/architecture.md

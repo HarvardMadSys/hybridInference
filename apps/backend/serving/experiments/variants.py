@@ -469,12 +469,11 @@ class RequestNeeds:
 
 
 def request_messages(
-    surface: str, body: Mapping[str, Any], *, legacy_prompt: bool = False
+    surface: str, body: Mapping[str, Any]
 ) -> tuple[list[dict[str, Any]], Mapping[str, Any]]:
     """The chat messages and parameters a request is served with, read from its body.
 
-    Chat and ``/completion`` read their messages, ``/v1/completions`` its
-    prompt as the one user message it is served as, and Responses its
+    Chat and ``/completion`` read their messages, and Responses its
     translation to the chat request it is served as, without the history a
     ``previous_response_id`` names, which is read only when the request runs.
     May raise on a body the request's own execution would refuse.
@@ -482,7 +481,6 @@ def request_messages(
     Args:
         surface: The API the request came in through.
         body: Its decoded body; not changed.
-        legacy_prompt: Whether it came in through ``/v1/completions``.
     """
     if surface == "responses":
         messages = responses_input_to_messages(body.get("input"))
@@ -491,8 +489,6 @@ def request_messages(
             messages = [{"role": "system", "content": instructions}, *messages]
         params, _dropped = responses_request_to_chat_params(dict(body))
         return messages, params
-    if legacy_prompt:
-        return [{"role": "user", "content": body.get("prompt", "")}], body
     raw = body.get("messages")
     return ([m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []), body
 

@@ -71,9 +71,8 @@ def test_consent_must_come_at_or_before_the_request():
 def test_prompt_chars_reads_each_surface_from_its_body():
     chat = {"messages": [{"role": "user", "content": "hello"}]}
     assert prompt_chars("chat", chat) == 5
-    # /completion sends messages, /v1/completions a prompt.
+    # The completions surface is /completion, which sends messages.
     assert prompt_chars("completions", chat) == 5
-    assert prompt_chars("completions", {"prompt": "four"}) == 4
     assert prompt_chars("completions", {}) == 0
     responses = {
         "instructions": "be brief",

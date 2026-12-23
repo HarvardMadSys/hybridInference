@@ -29,7 +29,7 @@ from serving.routing_runtime.snapshot import (
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
-from serving.servers.routers import anthropic_messages, completions
+from serving.servers.routers import anthropic_messages, compat, completions
 from serving.servers.routers.completions_cost import CostTracker, PricingLookup
 from serving.servers.routers.completions_logging import CompletionsLogger
 
@@ -650,6 +650,7 @@ async def completions_client(
     app = FastAPI()
     install_error_handlers(app)
     app.include_router(completions.router)
+    app.include_router(compat.router)
     if include_messages:
         app.include_router(anthropic_messages.router)
     app.state.services = services

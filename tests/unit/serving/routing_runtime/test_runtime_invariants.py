@@ -421,6 +421,26 @@ async def test_chat_and_messages_sse_draining_and_exclusive_adapter_close() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_text_completion_refusal_releases_published_bundle(stream: bool) -> None:
+    services, db, _store, rec = make_default_world()
+    seed_cloud_candidate(db, route_id=f"{MODEL_ID}:chat-only", port=9101)
+    bundle = await rec.reconcile_model(MODEL_ID)
+    assert bundle is not None
+
+    async with completions_client(services) as client:
+        response = await client.post(
+            "/v1/completions", json={"model": MODEL_ID, "prompt": "hi", "stream": stream}
+        )
+
+    assert response.status_code == 400
+    assert "does not support /v1/completions" in response.text
+    assert bundle.active_leases == 0
+    adapter = bundle.endpoints[0].adapter
+    assert adapter.chat_calls == adapter.stream_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_chat_stream_session_stream_cancellation_releases_bundle_lease() -> None:
     _services, db, _store, rec = make_default_world()
     seed_cloud_candidate(db, route_id=f"{MODEL_ID}:cloud-9101", port=9101)

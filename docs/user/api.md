@@ -81,7 +81,36 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-The older `POST /v1/completions` works too.
+## Complete raw text
+
+`POST /v1/completions` is OpenAI's text-completions endpoint. The model continues
+the `prompt` exactly as you send it, with no chat template, which is what a base
+model needs and what scoring text needs:
+
+```python
+response = client.completions.create(
+    model="<model-id>",
+    prompt="The capital of France is",
+    max_tokens=8,
+    logprobs=2,
+)
+print(response.choices[0].text)
+```
+
+- Only models served on self-hosted engines (vLLM and SGLang) answer it. Any
+  other model answers 400 and is used through `/v1/chat/completions` instead.
+- The answer has OpenAI's completions shape: `choices[0].text`, and with
+  `logprobs` (0 to 20) the `tokens`, `token_logprobs`, `top_logprobs` and
+  `text_offset` of each generated token.
+- `max_tokens` defaults to 16, as on OpenAI.
+- `echo: true` returns the prompt before the answer, and with `logprobs` the
+  prompt's own token logprobs. On vLLM, `max_tokens: 0` with `echo` scores a
+  prompt without generating anything.
+- `prompt` is a string or one list of token ids. Each request returns one
+  completion, so `n` and `best_of` must be 1; send one request per prompt.
+- `top_k`, `min_p` and `logprob_token_ids` work where the model's listing
+  includes them, as on chat.
+- Batches do not accept `/v1/completions` yet.
 
 ## Stream the answer
 

@@ -4,7 +4,7 @@ A shadow is a sampled request run a second time, with its experiment's variant
 applied: a prompt variant's change is made to the shadow's own parse of the
 body (:mod:`serving.experiments.prompts`), and the variant's target serves it.
 :func:`replay` runs it through the execution of the API it came in
-through -- ``execute_chat`` for chat and the legacy completions,
+through -- ``execute_chat`` for chat and ``/completion``,
 ``execute_responses`` for Responses, ``execute_messages`` for Messages -- in
 process and with no HTTP request, as the batch worker runs an item: under an
 :class:`~serving.surfaces.context.ExecutionContext` built from what the copy
@@ -64,7 +64,6 @@ from serving.servers.routers.anthropic_messages import (
     MessagesStream,
     execute_messages,
 )
-from serving.servers.routers.compat import legacy_prompt_to_chat
 from serving.servers.routers.completions import (
     ChatOptions,
     ChatServices,
@@ -99,9 +98,6 @@ class ShadowRequest:
     #: The body as the client sent it, parsed again for the shadow, so nothing
     #: the user's handler changes in its own copy reaches the shadow.
     body: bytes
-    #: Whether it came in through ``/v1/completions``, whose prompt is served
-    #: as one user message (``compat.legacy_prompt_to_chat``).
-    legacy_prompt: bool = False
     #: Where it came from, as values: the readable headers without a route pin
     #: or probe marker, and the client address already resolved.
     origin: ClientOrigin
@@ -326,9 +322,8 @@ async def replay(
 ) -> None:
     """Run *request* through the execution of its API with *services*, reading all of it.
 
-    The body is parsed from the bytes the copy point kept, turned into its chat
-    form for ``/v1/completions``, and changed by the request's prompt variant,
-    if it has one, before the execution reads it.
+    The body is parsed from the bytes the copy point kept and changed by the
+    request's prompt variant, if it has one, before the execution reads it.
 
     Raises what the execution raises (``HTTPException`` for a request it
     refuses or a failure it answers with a status; the Messages execution's
@@ -342,8 +337,6 @@ async def replay(
             the execution tells a timeout from a cancellation.
     """
     body = json.loads(request.body)
-    if request.legacy_prompt and isinstance(body, dict):
-        body = legacy_prompt_to_chat(body)
     if request.prompt is not None:
         body = change_prompt(request.surface, body, request.prompt)
     ctx = ExecutionContext(
