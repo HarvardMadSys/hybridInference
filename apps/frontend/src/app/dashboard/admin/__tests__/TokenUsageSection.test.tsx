@@ -3,8 +3,12 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { ProviderTokenUsageResponse, getProviderTokenUsage } from '@/lib/api/admin';
-import { TokenUsageSection } from '../TokenUsageSection';
+import {
+  ProviderTokenUsageResponse,
+  getPerformanceMetrics,
+  getProviderTokenUsage,
+} from '@/lib/api/admin';
+import { PerformanceMetricsSection, TokenUsageSection } from '../TokenUsageSection';
 
 const { row, usage } = vi.hoisted(() => {
   const row = (provider: string, provider_display_name: string | null, model_id: string) => ({
@@ -92,5 +96,33 @@ describe('TokenUsageSection', () => {
     });
     expect(screen.queryByText('stale')).not.toBeInTheDocument();
     expect(screen.getByText('zai')).toBeInTheDocument();
+  });
+
+  it('orders providers without counting tokens twice, and counts reasoning kept apart from output', async () => {
+    vi.mocked(getProviderTokenUsage).mockResolvedValueOnce(
+      usage('24h', [
+        { ...row('cache-heavy', null, 'm1'), cached_tokens: 900, reasoning_tokens: 400 },
+        { ...row('larger', null, 'm2'), input_tokens: 1100, cached_tokens: 0, reasoning_tokens: 0 },
+        // Some providers report the reasoning beside the output, not in it.
+        { ...row('thinking', null, 'm3'), reasoning_tokens: 5000 },
+      ]),
+    );
+    render(<TokenUsageSection range="24h" />);
+
+    const larger = await screen.findByText('larger');
+    expect(screen.getByText('thinking').compareDocumentPosition(larger)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(larger.compareDocumentPosition(screen.getByText('cache-heavy'))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it('shows why the performance metrics could not be read, not that there are none', async () => {
+    vi.mocked(getPerformanceMetrics).mockRejectedValueOnce(new Error('read timeout'));
+    render(<PerformanceMetricsSection />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('read timeout');
+    expect(screen.queryByText('No performance metrics available.')).toBeNull();
   });
 });

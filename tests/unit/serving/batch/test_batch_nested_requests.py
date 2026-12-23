@@ -15,6 +15,7 @@ it is decoded, as the create body is (``test_batches_router``).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from types import SimpleNamespace
@@ -154,6 +155,51 @@ async def test_the_store_names_the_request_it_cannot_encode_before_writing(monke
             batch_id="batch_x", worker_id="w", user_id="u", items=[item], max_queued=None
         )
     assert staged.value.line_no == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", ["create", "stage"])
+async def test_encoding_large_requests_lets_other_work_run_before_a_connection_is_held(write):
+    turns = 0
+    turns_at_acquire: list[int] = []
+
+    class Acquired(Exception):
+        pass
+
+    def acquire() -> None:
+        turns_at_acquire.append(turns)
+        raise Acquired
+
+    async def other_work() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    store = BatchStore(SimpleNamespace(acquire=acquire))
+    items = [
+        {"custom_id": f"r{i}", "model_id": "m", "request": {"text": "x" * 2**20}} for i in range(4)
+    ]
+    task = asyncio.create_task(other_work())
+    with pytest.raises(Acquired):
+        if write == "create":
+            await store.create_batch(
+                batch_id="batch_x",
+                user_id="u",
+                key_hash=None,
+                endpoint="/v1/chat/completions",
+                model_ids=["m"],
+                items=items,
+                metadata=None,
+                completion_window_seconds=None,
+            )
+        else:
+            await store.stage_items(
+                batch_id="batch_x", worker_id="w", user_id="u", items=items, max_queued=None
+            )
+    task.cancel()
+
+    assert len(turns_at_acquire) == 1 and turns_at_acquire[0] >= 4
 
 
 @pytest.mark.asyncio

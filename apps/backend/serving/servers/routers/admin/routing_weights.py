@@ -24,7 +24,11 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin import provider_routes
-from serving.servers.routers.admin._common import nimbus_engine, raw_route_entries
+from serving.servers.routers.admin._common import (
+    is_canonical_model,
+    nimbus_engine,
+    raw_route_entries,
+)
 from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.servers.routewise_rebuild import (
     rebuild_routewise_routers as _rebuild_routewise_routers,
@@ -38,14 +42,6 @@ def _strategy_for_model(services, model_id: str) -> str:
     if registry is None:
         return "fixed"
     return registry.get_router_name(model_id)
-
-
-def _is_canonical_model(model_id: str, route) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
 
 
 def _raw_route_entries(route) -> list[tuple[object, float, str]]:
@@ -131,7 +127,7 @@ def _route_row(
 
 def _validate_canonical_route(services, model_id: str):
     route = services.router.routes.get(model_id)
-    if route is None or not _is_canonical_model(model_id, route):
+    if route is None or not is_canonical_model(model_id, route):
         raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
     return route
 
@@ -140,7 +136,7 @@ def _split_model_endpoint_path(services, model_endpoint_path: str):
     for model_id in sorted(services.router.routes, key=len, reverse=True):
         route = services.router.routes[model_id]
         prefix = f"{model_id}/"
-        if _is_canonical_model(model_id, route) and model_endpoint_path.startswith(prefix):
+        if is_canonical_model(model_id, route) and model_endpoint_path.startswith(prefix):
             return model_id, model_endpoint_path[len(prefix) :], route
     raise HTTPException(status_code=404, detail="Unknown model")
 
@@ -227,7 +223,7 @@ async def list_all_route_weights(
     all_rows: list[RouteWeightItem] = []
     for model_id in sorted(services.router.routes):
         route = services.router.routes[model_id]
-        if not _is_canonical_model(model_id, route):
+        if not is_canonical_model(model_id, route):
             continue
         all_rows.extend(
             _build_routes_for_model(services, model_id, route, overrides_by_model.get(model_id, {}))
@@ -294,7 +290,9 @@ async def _change_route_weight(
             overrides = await _overrides_for_model(op_store, model_id)
         else:
             snapshot = await StrategySnapshot.read(store, op_store, model_id)
-            view, _ = await provider_routes._strategy_view(services, op_store, snapshot)
+            view, _ = await provider_routes._strategy_view(
+                services, op_store, snapshot, strict=False
+            )
             route = view.router.routes[model_id]
             strategy = provider_routes.committed_model_strategy(
                 services,

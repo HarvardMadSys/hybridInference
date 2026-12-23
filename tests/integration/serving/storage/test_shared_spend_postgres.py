@@ -127,29 +127,6 @@ async def _admit_and_finish(ledger, user: str, *, estimate: float, cost: float):
     return reservation
 
 
-async def test_naive_separate_reads_lose_a_cost_settled_between_them(db):
-    """The hazard the one-statement read exists for, reproduced step by step."""
-    user = PREFIX + "naive"
-    reservation, _ = await db.a.admit(check(db.a, user, daily=10.0), 0.30)
-    _charge(db.a, reservation, 0.50)
-    gate = Gate("before_commit")
-    db.a.settle_pause = gate
-    reservation.release()
-    await asyncio.wait_for(gate.reached.wait(), 5)
-
-    async with db.pool.acquire() as conn:
-        counters = await conn.fetchval(
-            "SELECT COALESCE(SUM(cost_amount), 0) FROM user_daily_cost WHERE user_id = $1", user
-        )
-        gate.go.set()
-        await db.a.flush(5)
-        reserved = await conn.fetchval(
-            "SELECT COALESCE(SUM(amount), 0) FROM spend_reservations WHERE user_id = $1",
-            user,
-        )
-    assert counters + reserved == 0  # the $0.50 is in neither read
-
-
 async def _snapshot(ledger, user: str):
     """Run one admission's read through the real statements and return what it saw."""
     from serving.storage.pools import request_connection

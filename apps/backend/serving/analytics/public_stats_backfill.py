@@ -60,6 +60,7 @@ from serving.analytics.public_stats import (
     LANGUAGE_SAMPLE_PER_ACCOUNT,
     STATEMENT_TIMEOUT_MS,
     account_key,
+    largest_continent,
     week_start,
 )
 from serving.utils.logging import get_logger
@@ -512,8 +513,18 @@ async def check_and_write(conn: Any, backfill: Backfill, *, source: str, dry_run
         covered_from = first.date() + timedelta(
             days=0 if first.time() == datetime.min.time() else 1
         )
-    countries = {k: n for k, n in backfill.countries.items() if k[0] < covered_from}
-    dropped = len(backfill.countries) - len(countries)
+    # One row per week and country, as the checkpoint keeps them.
+    by_country: defaultdict[tuple[date, str], Counter[str]] = defaultdict(Counter)
+    dropped = 0
+    for (week, country, continent), n in backfill.countries.items():
+        if week < covered_from:
+            by_country[(week, country)][continent] += n
+        else:
+            dropped += 1
+    countries = {
+        (week, country, largest_continent(found)): sum(found.values())
+        for (week, country), found in by_country.items()
+    }
 
     language_rows, language_messages = backfill.language_rows()
     summary = {

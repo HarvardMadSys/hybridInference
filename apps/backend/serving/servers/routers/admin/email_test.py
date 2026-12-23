@@ -20,6 +20,7 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import release_test_slot
 from serving.utils.email import deliver_email, email_configuration_problem, render_test_email
 from serving.utils.logging import get_logger
 
@@ -30,14 +31,6 @@ _TEST_SEND_INTERVAL_SECONDS = 10.0
 #: Earliest next test per administrator, on the monotonic clock. Like the alert
 #: test's, a guard against a double click or a retry loop, kept in-process.
 _test_send_not_before: dict[str, float] = {}
-
-
-def _release_test_slot(admin_id: str, previous_deadline: float) -> None:
-    """Give back a reservation for a test that was never sent, keeping any earlier window."""
-    if previous_deadline > time.monotonic():
-        _test_send_not_before[admin_id] = previous_deadline
-    else:
-        _test_send_not_before.pop(admin_id, None)
 
 
 async def _recipient(payload: TestEmailRequest, request: Request, op_store) -> str:
@@ -100,7 +93,7 @@ async def send_test_email(
     try:
         recipient = await _recipient(payload, request, op_store)
     except HTTPException:
-        _release_test_slot(admin_id, deadline)
+        release_test_slot(_test_send_not_before, admin_id, deadline)
         raise
 
     provider = settings.email_provider

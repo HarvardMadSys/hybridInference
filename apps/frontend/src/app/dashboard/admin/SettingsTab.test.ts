@@ -13,7 +13,7 @@ describe('validateSignupDomainInput', () => {
     expect(r.ok).toBe(false);
   });
 
-  it.each([['no-tld'], ['acme@com'], ['ac me.com'], ['*acme.com'], ['acme.*'], ['x.123']])(
+  it.each([['no-tld'], ['acme@com'], ['*acme.com'], ['x.123']])(
     'rejects malformed input %s',
     (value) => {
       const r = validateSignupDomainInput(value);

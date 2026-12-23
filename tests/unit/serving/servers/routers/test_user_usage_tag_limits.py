@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from serving.servers.routers import user_routes
+from serving.storage.pools import DatabaseBusyError
 from serving.user_tags import TAG_MAX_CONCURRENT_KEY, TAG_QUOTA_DAILY_KEY, TAG_QUOTA_MONTHLY_KEY
 
 pytestmark = pytest.mark.asyncio
@@ -75,3 +76,23 @@ async def test_a_tag_quota_above_the_account_changes_nothing(monkeypatch):
         {"quota_daily_cost_usd": Decimal("100")},
     )
     assert quota.daily_limit_usd == 100.0
+
+
+async def test_a_spend_the_database_had_no_time_for_is_not_reported_as_zero(monkeypatch):
+    op_store = AsyncMock()
+    op_store.get_active_key_by_account.return_value = {"quota_daily_cost_usd": Decimal("10")}
+    op_store.get_user_cost_today.side_effect = DatabaseBusyError("no connection in time")
+
+    async def _cap(role, rt, *, is_admin=False):
+        return 8
+
+    monkeypatch.setattr(user_routes, "get_user_concurrency_for_role", _cap)
+    monkeypatch.setattr(user_routes, "get_runtime_settings_instance", lambda: None)
+    # The application answers it with a 503 the console retries.
+    with pytest.raises(DatabaseBusyError):
+        await user_routes.get_usage(
+            period="today",
+            current_user={"user_id": "u1", "role": "free"},
+            op_store=op_store,
+            log_store=None,
+        )

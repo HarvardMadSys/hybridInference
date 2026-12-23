@@ -7,6 +7,7 @@ import {
 } from '@/components/features/admin/confirm/ReauthPassword';
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import { createServiceAccount, type CreateServiceAccountResponse } from '@/lib/api/admin';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 /**
@@ -33,7 +34,7 @@ export function ServiceAccountCreate({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreateServiceAccountResponse | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -79,18 +80,15 @@ export function ServiceAccountCreate({
               API key now; it is shown only once.
             </p>
             <div className="mt-3 flex items-center gap-2">
-              <code className="min-w-0 flex-1 truncate rounded bg-gray-100 px-2 py-1.5 font-mono text-[12px]">
+              <code className="min-w-0 flex-1 select-all break-all rounded bg-gray-100 px-2 py-1.5 font-mono text-[12px]">
                 {created.api_key}
               </code>
               <button
                 type="button"
                 className="shrink-0 rounded-md bg-gray-900 px-3 py-1.5 text-[13px] font-medium text-white hover:bg-gray-700"
-                onClick={() => {
-                  void navigator.clipboard.writeText(created.api_key);
-                  setCopied(true);
-                }}
+                onClick={() => void copyToClipboard(created.api_key).then(setCopied)}
               >
-                {copied ? 'Copied' : 'Copy'}
+                {copied === null ? 'Copy' : copied ? 'Copied' : 'Copy failed'}
               </button>
             </div>
             <div className="mt-4 flex justify-end">

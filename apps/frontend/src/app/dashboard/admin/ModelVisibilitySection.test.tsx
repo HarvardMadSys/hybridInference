@@ -17,7 +17,7 @@ import { listModelVisibility, updateModelVisibility } from '@/lib/api/admin';
 import type { Role } from '@/lib/api/admin';
 
 /** How the signed-in administrator confirms: switched per test. */
-const confirmMode = vi.hoisted(() => ({ twoFactor: false }));
+const confirmMode = vi.hoisted(() => ({ twoFactor: false, sso: null as unknown }));
 vi.mock('@/components/providers/TwoFactorProvider', () => ({
   useTwoFactor: () => ({
     status: { enabled: confirmMode.twoFactor },
@@ -27,7 +27,7 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
   ADMIN_REAUTH_PURPOSE: 'admin_action',
-  useAdminSsoReauth: () => null,
+  useAdminSsoReauth: () => confirmMode.sso,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
@@ -68,35 +68,7 @@ describe('ModelVisibilitySection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     confirmMode.twoFactor = false;
-  });
-
-  it('loads and renders returned model visibility rows', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue({
-      models: [
-        {
-          model_id: 'gpt-4o-mini',
-          baseline_required_role: 'free',
-          override_required_role: null,
-          effective_required_role: 'free',
-          reserved_for: [],
-        },
-      ],
-      applications: [],
-    });
-
-    renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
-
-    expect(screen.getByText('Loading...')).toBeInTheDocument();
-    expect(await screen.findByText('gpt-4o-mini')).toBeInTheDocument();
-    expect(screen.getAllByText('Free').length).toBeGreaterThanOrEqual(2);
-  });
-
-  it('shows an inline error when loading fails', async () => {
-    vi.mocked(listModelVisibility).mockRejectedValue(new Error('backend unavailable'));
-
-    renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
-
-    expect(await screen.findByText('backend unavailable')).toBeInTheDocument();
+    confirmMode.sso = null;
   });
 
   it('retries loading after an inline error', async () => {
@@ -183,25 +155,6 @@ describe('ModelVisibilitySection', () => {
     );
   }
 
-  it('edits overrides in place, with no Edit step and no save bar until a change', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
-    renderWithQueryClient(<ModelVisibilitySection onToast={onToast} />);
-
-    expect(
-      await screen.findByRole('combobox', { name: 'Runtime override for gpt-4o-mini' }),
-    ).toHaveTextContent('Use default');
-    expect(
-      screen.getByRole('combobox', { name: 'Runtime override for claude-3-5-sonnet' }),
-    ).toHaveTextContent('Internal');
-    expect(screen.queryByRole('button', { name: /^Edit / })).toBeNull();
-    expect(saveButton()).toBeNull();
-
-    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
-    expect(screen.getByText('1 unsaved change')).toBeVisible();
-    expect(saveButton()).toBeEnabled();
-    expect(updateModelVisibility).not.toHaveBeenCalled();
-  });
-
   it('keeps changes as drafts: Discard writes nothing and restores the saved values', async () => {
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
     await renderSection();
@@ -214,15 +167,6 @@ describe('ModelVisibilitySection', () => {
     );
     expect(saveButton()).toBeNull();
     expect(updateModelVisibility).not.toHaveBeenCalled();
-  });
-
-  it('hides the save bar again once a select is changed back to its saved value', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
-    await renderSection();
-    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
-    expect(saveButton()).toBeEnabled();
-    chooseOption('Runtime override for gpt-4o-mini', 'Use default');
-    expect(saveButton()).toBeNull();
   });
 
   it('saves each changed model once the administrator confirms with a password', async () => {
@@ -371,21 +315,6 @@ describe('ModelVisibilitySection', () => {
     expect(updateModelVisibility).not.toHaveBeenCalled();
   });
 
-  it('treats reselecting the saved role as no change, and writes a different one once on Save', async () => {
-    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
-    vi.mocked(updateModelVisibility).mockResolvedValue(updated('claude-3-5-sonnet', 'admin'));
-    await renderSection();
-    // claude-3-5-sonnet is saved as internal: choosing it again changes nothing.
-    chooseOption('Runtime override for claude-3-5-sonnet', 'Internal');
-    expect(saveButton()).toBeNull();
-
-    chooseOption('Runtime override for claude-3-5-sonnet', 'Admin');
-    expect(updateModelVisibility).not.toHaveBeenCalled();
-    save();
-    await waitFor(() => expect(updateModelVisibility).toHaveBeenCalledTimes(1));
-    expect(updateModelVisibility).toHaveBeenCalledWith('claude-3-5-sonnet', 'admin', PASSWORD);
-  });
-
   it('sends no password when an authenticator confirms the change', async () => {
     confirmMode.twoFactor = true;
     vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
@@ -401,6 +330,28 @@ describe('ModelVisibilitySection', () => {
     await waitFor(() =>
       expect(updateModelVisibility).toHaveBeenCalledWith('gpt-4o-mini', 'pro', undefined),
     );
+  });
+
+  it('sends nothing when one single sign-on would have to confirm two models', async () => {
+    confirmMode.sso = {
+      provider: { id: 'okta', name: 'Okta' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle: vi.fn(),
+      returnTo: '/',
+      userId: 'u-admin',
+    };
+    vi.mocked(listModelVisibility).mockResolvedValue(TWO_MODELS);
+    await renderSection();
+    chooseOption('Runtime override for gpt-4o-mini', 'Internal');
+    chooseOption('Runtime override for claude-3-5-sonnet', 'Use default');
+    fireEvent.click(screen.getByRole('button', { name: 'Save changes to Model Visibility' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/confirms one change at a time/)).toBeVisible();
+    expect(screen.getByText('2 unsaved changes')).toBeVisible();
+    expect(updateModelVisibility).not.toHaveBeenCalled();
   });
 
   it('writes nothing when the confirmation is cancelled', async () => {

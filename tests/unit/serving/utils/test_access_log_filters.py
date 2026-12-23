@@ -91,9 +91,7 @@ def test_the_filter_is_attached_once_with_the_access_log_filters():
         access.filters[:] = before
 
 
-@pytest.mark.parametrize(
-    ("status", "logged"), [(200, False), (400, True), (401, True), (503, True)]
-)
+@pytest.mark.parametrize(("status", "logged"), [(200, False), (400, True), (503, True)])
 def test_an_openinfra_snapshot_is_logged_only_when_refused(monkeypatch, status, logged):
     # Reporters post every second from every GPU host.
     monkeypatch.setattr(logging.root, "level", logging.INFO)

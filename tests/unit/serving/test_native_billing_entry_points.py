@@ -63,9 +63,7 @@ async def test_chat_charges_the_exact_native_amount():
     store = _Store()
     tracker = CostTracker(op_store=store, pricing=PricingLookup(router=None))
     routing = RoutingInfo(request_id="r", model="m", extra={"pricing": dict(PRICES)})
-    result = await tracker.schedule_increment(
-        user_id="u", routing=routing, prompt_tokens=7, completion_tokens=3
-    )
+    result = tracker.charge(user_id="u", routing=routing, prompt_tokens=7, completion_tokens=3)
     await asyncio.gather(*tracker._background_tasks)
     expected = _exact(7, 3)
     assert await _written(store) == POLICY.quantize(expected)

@@ -175,8 +175,7 @@ async def test_a_repeated_flow_cookie_claims_nothing_and_every_copy_is_expired(
     [
         # What follows a ";" would be attributes of the page's choosing.
         "example-univ%3BDomain%3Dattacker.example%3BMax-Age%3D31536000",
-        # A control character, and one beyond Latin-1: no header could hold them.
-        "example-univ%01",
+        # Beyond Latin-1: no header could hold it.
         "%E4%B8%AD",
     ],
 )

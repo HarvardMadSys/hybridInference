@@ -7,7 +7,6 @@ import re
 import time
 import unicodedata
 from collections import defaultdict
-from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
@@ -16,7 +15,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from serving.adapters import dynamic_keys, provider_registry
 from serving.adapters.openai_compat import extract_reasoning_text
 from serving.audit import AuditActor, AuditTarget
-from serving.config.app_config import config_value
+from serving.config import nimbus_routes
 from serving.config.provider_labels import (
     BUILT_IN_DISPLAY_NAMES,
     built_in_display_name_overrides,
@@ -24,6 +23,19 @@ from serving.config.provider_labels import (
     humanize_provider,
 )
 from serving.http import read_at_most
+from serving.routing_runtime.provider_specs import (
+    PROVIDER_TARGETS,
+    ConfigProviderSpec,
+    base_url_with_provider_default as _base_url_with_provider_default,
+    config_managed_provider_names as _config_managed_provider_names,
+    config_route_provider_labels,
+    configured_provider_specs as _configured_provider_specs,
+    credential_owner as _credential_owner,
+    is_config_managed_provider as _is_config_managed_provider,
+    registry_provider_names as _registry_provider_names,
+    reserved_for_built_in_adapters as _reserved_for_built_in_adapters,
+    route_provider_slug as _route_provider_slug,
+)
 from serving.schemas_admin import (
     RUNTIME_MODEL_MAX_TOKENS,
     CreateProviderDefinitionRequest,
@@ -45,13 +57,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.registry import (
-    RESERVED_PROVIDER_LABELS,
-    parse_openrouter_kind,
-    resolve_reference,
-)
 from serving.servers.routers.admin.provider_routes import (
-    PROVIDER_TARGETS,
     _refuse_query_or_fragment,
     _serves_without_keys,
     _validate_base_url,
@@ -94,47 +100,6 @@ DISCOVERED_CONTEXT_FIELDS = ("max_model_len", "context_length", "context_window"
 #: lone surrogates (Cs), which no UTF-8 answer can carry, so one would fail it.
 UNSAFE_CHARACTER_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
 
-ENV_TEMPLATE_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*))?\}$")
-PROVIDER_DEFAULT_BASE_URLS = {
-    "chutes": "https://llm.chutes.ai",
-    "deepseek": "https://api.deepseek.com",
-    "featherless": "https://api.featherless.ai",
-    "kimi": "https://api.moonshot.ai/v1",
-    "minimax": "https://api.minimax.io/v1",
-    "ollama": "https://ollama.com/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "sglang": "http://host.docker.internal:8001/v1",
-    "vllm": "http://host.docker.internal:8002/v1",
-    "zai": "https://api.z.ai/api/paas/v4/",
-}
-
-
-@dataclass(frozen=True)
-class ConfigProviderSpec:
-    """Provider metadata declared by config/models.yaml, independent of runtime load."""
-
-    provider: str
-    adapter_kind: str
-    default_base_url: str
-    model_ids: frozenset[str]
-    # Route-level ``provider_display_name:``, when the config declares one.
-    display_name: str = ""
-    # True when this slug comes from a route-level ``provider:`` label rather
-    # than from a provider the gateway knows how to build on its own.
-    from_route_label: bool = False
-    # False when config only names the slug without routing through it: a
-    # model-level ``provider:`` (the model's brand) or the kind of a route whose
-    # ``route_metadata`` declares a different upstream. The slug stays reserved
-    # but gets no registry row, which would otherwise show an undeletable
-    # provider with no keys and a default base URL nothing calls.
-    listed: bool = True
-    # False when the slug appears only as the upstream a route's
-    # ``route_metadata`` declares. Such a route lists under that upstream even
-    # when it is not loaded (an embedding model, or a skipped credential), but
-    # the name may belong to a custom provider whose key pool the route uses,
-    # so it is not reserved against one.
-    reserved: bool = True
-
 
 def _validate_provider_slug(provider: str) -> str:
     slug = provider.strip()
@@ -160,361 +125,6 @@ def _built_in_display_name(provider: str, config_spec: ConfigProviderSpec | None
     read the same catalog-declared name.
     """
     return (config_spec.display_name if config_spec else "") or _display_name(provider)
-
-
-def _expand_config_string(value: Any) -> str:
-    """Expand a whole-value ``${VAR}`` / ``${VAR:-default}`` from models.yaml.
-
-    An empty value falls through to the inline default; without one, an unset
-    variable resolves to its registered default (``resolve_reference``), so a
-    reference such as ``${CHUTES_BASE_URL}`` reads as the registry reads it.
-    """
-    if not isinstance(value, str):
-        return ""
-    raw = value.strip()
-    match = ENV_TEMPLATE_RE.fullmatch(raw)
-    if match is None:
-        return raw
-    var_name, fallback = match.groups()
-    if fallback is None:
-        return (resolve_reference(var_name) or "").strip()
-    return (config_value(var_name) or fallback).strip()
-
-
-def _provider_spec_from_route_kind(
-    kind: str,
-    model_provider: str | None,
-) -> tuple[str, str]:
-    try:
-        base_kind, _pinned_provider = parse_openrouter_kind(kind)
-    except ValueError:
-        base_kind = kind
-    if base_kind == "openrouter":
-        return ("openrouter", "openrouter")
-    if base_kind == "openai_compat" and model_provider:
-        return (dynamic_keys.normalize_key_provider(model_provider), "openai_compat")
-
-    provider = dynamic_keys.normalize_key_provider(base_kind)
-    return (provider, provider)
-
-
-def _base_url_with_provider_default(provider: str, base_url: str) -> str:
-    return base_url or PROVIDER_DEFAULT_BASE_URLS.get(provider, "")
-
-
-def _config_managed_provider_names(
-    config_specs: dict[str, ConfigProviderSpec] | None = None,
-) -> set[str]:
-    """Return provider slugs managed by code or config/models.yaml.
-
-    Key-provider aliases registered by extensions count as code-managed:
-    keys and routes under such a name are grouped under the alias target
-    everywhere else, so a custom provider by that name would list no models
-    and could be deleted while its routes still ran.
-    """
-    specs = config_specs if config_specs is not None else _configured_provider_specs()
-    return (
-        set(PROVIDER_TARGETS)
-        | set(dynamic_keys.aliased_key_providers())
-        | {provider for provider, spec in specs.items() if spec.reserved}
-    )
-
-
-def _reserved_for_built_in_adapters(provider: str) -> bool:
-    """Whether a new custom provider may not take *provider* as its name.
-
-    These names are not managed providers, so a definition already stored
-    under one keeps loading, with a warning at start
-    (:func:`warn_of_custom_providers_under_reserved_names`); only creating one
-    is refused. A name with environment key settings (``DEEPSEEK_API_KEY`` for
-    ``deepseek``, and any an extension adds) pools the deployment's keys under
-    it, so a custom provider by that name would list them on the Keys tab and
-    could send them to its own Base URL. An adapter kind or provider label the
-    gateway builds (:data:`RESERVED_PROVIDER_LABELS`, which an extension's
-    adapters join) names that adapter's traffic in reports and the disable
-    switch. Both are read at request time, so an extension's additions count.
-    """
-    return bool(dynamic_keys.provider_env_key_setting_names(provider)) or (
-        provider in RESERVED_PROVIDER_LABELS
-    )
-
-
-def warn_of_custom_providers_under_reserved_names() -> list[str]:
-    """Log a warning for each loaded custom provider whose name is reserved.
-
-    Creating a custom provider under such a name is refused
-    (:func:`_reserved_for_built_in_adapters`), but one added before the name
-    was reserved, or restored from a backup that holds one, still loads: a
-    stored definition is never dropped unasked. It still pools the keys
-    configured for its name, from the environment (``DEEPSEEK_API_KEY`` for
-    ``deepseek``) or a catalog route of that name, and routes saved to it
-    before then keep sending them to its Base URL. A new route cannot send
-    them there unconfirmed, as its own Base URL counts only for the keys
-    stored for it (``provider_routes._origins_given_keys``), but nothing moves
-    what is saved, so the warning names the provider for an administrator to
-    move.
-
-    Returns:
-        The names warned about, in the registry's order.
-    """
-    named: list[str] = []
-    for definition in provider_registry.list_provider_definitions():
-        provider = definition.provider
-        if not _reserved_for_built_in_adapters(provider):
-            continue
-        named.append(provider)
-        env_names = dynamic_keys.provider_env_key_setting_names(provider)
-        source = (
-            f"keys from the environment ({env_names[0]})"
-            if env_names
-            else "one of its own adapters"
-        )
-        logger.warning(
-            "Custom provider %r has a name the gateway reserves for %s. It was added "
-            "before the name was reserved, or restored from a backup, and still pools the "
-            "keys configured for %r, which routes saved to it may send to its Base URL %s. "
-            "Add the provider again under another name, move its routes there, and delete "
-            "this one.",
-            provider,
-            source,
-            provider,
-            definition.default_base_url,
-        )
-    return named
-
-
-def config_route_provider_labels(
-    config_specs: dict[str, ConfigProviderSpec] | None = None,
-) -> set[str]:
-    """Return slugs claimed by a route-level ``provider:`` label in models.yaml.
-
-    These are reserved against custom-provider creation like any other
-    config-managed name, but they are not providers the gateway can build, so a
-    stored custom definition sharing the slug must not be dropped at boot.
-    """
-    specs = config_specs if config_specs is not None else _configured_provider_specs()
-    return {
-        provider
-        for provider, spec in specs.items()
-        if spec.from_route_label and provider not in PROVIDER_TARGETS
-    }
-
-
-def _registry_provider_names(
-    config_specs: dict[str, ConfigProviderSpec] | None = None,
-) -> set[str]:
-    """Return config-declared provider slugs that belong in the registry."""
-    specs = config_specs if config_specs is not None else _configured_provider_specs()
-    return {provider for provider, spec in specs.items() if spec.listed}
-
-
-def _is_config_managed_provider(
-    provider: str,
-    config_specs: dict[str, ConfigProviderSpec],
-) -> bool:
-    """Return True for built-in providers sourced from code or config/models.yaml.
-
-    Deliberately excludes ``dynamic_keys.get_known_providers()``: custom
-    providers register themselves there, so consulting it would misclassify a
-    custom provider as built-in and take the custom delete path for it.
-    Only a built-in provider's name is edited in this registry; its routes,
-    and the Base URL each of them sets, are managed in the Routing tab and its
-    keys in the Keys tab. Deleting one removes its catalog routes (see the
-    delete endpoint).
-    """
-    return provider in _config_managed_provider_names(config_specs)
-
-
-def _merge_config_provider_spec(
-    specs: dict[str, ConfigProviderSpec],
-    *,
-    provider: str,
-    adapter_kind: str,
-    default_base_url: str,
-    model_id: str | None,
-    display_name: str = "",
-    from_route_label: bool = False,
-    listed: bool = True,
-    reserved: bool = True,
-) -> None:
-    if not provider:
-        return
-    # A mention that routes nothing contributes no endpoint, models, or name.
-    if not listed:
-        default_base_url = ""
-        display_name = ""
-    model_ids = frozenset([model_id]) if model_id and listed else frozenset()
-    if not reserved:
-        from_route_label = False
-    current = specs.get(provider)
-    if current is None:
-        specs[provider] = ConfigProviderSpec(
-            provider=provider,
-            adapter_kind=adapter_kind,
-            default_base_url=default_base_url,
-            model_ids=model_ids,
-            display_name=display_name,
-            from_route_label=from_route_label,
-            listed=listed,
-            reserved=reserved,
-        )
-        return
-    merged_adapter_kind = current.adapter_kind
-    if current.adapter_kind == provider and adapter_kind != provider:
-        merged_adapter_kind = adapter_kind
-    # A slug the gateway can build on its own is never label-only, even if some
-    # other route also names it as a label. Only reserving mentions vote.
-    if not reserved:
-        merged_from_route_label = current.from_route_label
-    elif not current.reserved:
-        merged_from_route_label = from_route_label
-    else:
-        merged_from_route_label = current.from_route_label and from_route_label
-    specs[provider] = ConfigProviderSpec(
-        provider=provider,
-        adapter_kind=merged_adapter_kind,
-        default_base_url=current.default_base_url or default_base_url,
-        model_ids=current.model_ids | model_ids,
-        display_name=current.display_name or display_name,
-        from_route_label=merged_from_route_label,
-        listed=current.listed or listed,
-        reserved=current.reserved or reserved,
-    )
-
-
-def _configured_provider_specs() -> dict[str, ConfigProviderSpec]:
-    from serving.config.documents import get as get_document
-    from serving.servers.registry import RegistryConfigError, check_model_entry
-
-    data = get_document("models")
-    models = data.get("models") if isinstance(data, dict) else []
-    if not isinstance(models, list):
-        return {}
-
-    specs: dict[str, ConfigProviderSpec] = {}
-    for model in models:
-        if not isinstance(model, dict):
-            continue
-        try:
-            check_model_entry(model)
-        except RegistryConfigError:
-            continue
-        model_id = str(model.get("id") or "").strip()
-        raw_model_provider = str(model.get("provider") or "").strip()
-        model_provider = (
-            dynamic_keys.normalize_key_provider(raw_model_provider) if raw_model_provider else None
-        )
-        if model_provider:
-            # The routes below decide which providers serve this model; a model
-            # without `route:` gets a synthesized one of this kind.
-            _merge_config_provider_spec(
-                specs,
-                provider=model_provider,
-                adapter_kind=model_provider,
-                default_base_url="",
-                model_id=model_id,
-                listed=False,
-            )
-
-        routes = model.get("route") or [
-            {
-                "kind": raw_model_provider,
-                "base_url": model.get("base_url"),
-            }
-        ]
-        if not isinstance(routes, list):
-            continue
-        for route in routes:
-            if not isinstance(route, dict):
-                continue
-            raw_kind = str(route.get("kind") or raw_model_provider or "").strip()
-            if not raw_kind:
-                continue
-            provider, adapter_kind = _provider_spec_from_route_kind(raw_kind, model_provider)
-            # A route may relabel itself (`provider:`) so endpoints sharing a
-            # kind stay separate providers in analytics. The label owns the
-            # registry slug; the adapter kind still comes from `kind:`.
-            route_label = str(route.get("provider") or "").strip()
-            is_relabelled = bool(route_label) and route_label != provider
-            if route_label:
-                provider = route_label
-            # The route loader's precedence: the route's URL, else the model's.
-            base_url = _expand_config_string(route.get("base_url") or model.get("base_url"))
-            # Without a label of its own, a route whose metadata names a
-            # different upstream belongs to that upstream, as it does at runtime;
-            # a pinned OpenRouter route stays OpenRouter's whatever it names.
-            try:
-                _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
-            except ValueError:
-                pinned_provider = None
-            owner = None if is_relabelled or pinned_provider else _declared_route_owner(route)
-            if owner == provider:
-                owner = None
-            _merge_config_provider_spec(
-                specs,
-                provider=provider,
-                adapter_kind=adapter_kind,
-                default_base_url=base_url,
-                model_id=model_id,
-                display_name=str(route.get("provider_display_name") or "").strip(),
-                from_route_label=bool(route_label) and route_label != adapter_kind,
-                listed=owner is None,
-            )
-            if owner is not None:
-                _merge_config_provider_spec(
-                    specs,
-                    provider=owner,
-                    adapter_kind=adapter_kind,
-                    default_base_url=base_url,
-                    model_id=model_id,
-                    reserved=False,
-                )
-    return {
-        provider: replace(
-            spec,
-            default_base_url=_base_url_with_provider_default(provider, spec.default_base_url),
-        )
-        for provider, spec in specs.items()
-    }
-
-
-def _declared_route_owner(route: dict[str, Any]) -> str | None:
-    metadata = route.get("route_metadata")
-    if not isinstance(metadata, dict):
-        return None
-    for key in ("key_provider", "upstream_provider"):
-        value = metadata.get(key)
-        if isinstance(value, str) and value.strip():
-            return _credential_owner(value.strip())
-    return None
-
-
-def _route_provider_slug(
-    route: dict[str, Any],
-    raw_model_provider: str,
-    model_provider: str | None,
-) -> str:
-    """The registry slug one catalog route belongs to, as the specs build it.
-
-    A route's own ``provider:`` label wins; without one the route kind decides
-    (with the model's provider for a generic ``openai_compat`` kind), and a
-    declared credential owner in route metadata owns the route instead,
-    unless the route is relabelled or pinned to OpenRouter.
-    """
-    raw_kind = str(route.get("kind") or raw_model_provider or "").strip()
-    provider, _adapter_kind = _provider_spec_from_route_kind(raw_kind, model_provider)
-    route_label = str(route.get("provider") or "").strip()
-    if route_label:
-        return route_label
-    try:
-        _base_kind, pinned_provider = parse_openrouter_kind(raw_kind)
-    except ValueError:
-        pinned_provider = None
-    if not pinned_provider:
-        owner = _declared_route_owner(route)
-        if owner is not None and owner != provider:
-            return owner
-    return provider
 
 
 def _remove_provider_from_document(
@@ -670,28 +280,6 @@ def _canonical_model_id(model_id: str, route: Any) -> str:
         return model_id
     cfg = getattr(adapters[0], "config", None)
     return str(getattr(cfg, "id", model_id) or model_id)
-
-
-def _credential_owner(value: str) -> str:
-    """Reduce a provider reference to the provider that owns its credentials.
-
-    A pinned OpenRouter route is referenced three ways — ``openrouter[parasail]``
-    in config, the bare target name ``parasail`` in the Routing tab's route
-    metadata, and ``openrouter`` on the adapter itself — and the credential
-    owner is OpenRouter in every case; ``parasail`` is a routing preference,
-    not a provider the registry can hold keys for. Any other route target
-    resolves to its key provider, and everything else to its key-pool name.
-    """
-    try:
-        base, pin = parse_openrouter_kind(value)
-    except ValueError:
-        base, pin = value, None
-    if pin is not None:
-        return "openrouter"
-    target = PROVIDER_TARGETS.get(base)
-    if target is not None:
-        return dynamic_keys.normalize_key_provider(target.key_provider)
-    return dynamic_keys.normalize_key_provider(base)
 
 
 def _provider_candidates_for_adapter(adapter: Any) -> set[str]:
@@ -1395,7 +983,7 @@ async def create_provider_definition(
 
     provider = _validate_provider_slug(payload.provider)
     if (
-        provider in _config_managed_provider_names()
+        provider in _config_managed_provider_names(_configured_provider_specs())
         or provider in dynamic_keys.get_known_providers()
     ):
         raise HTTPException(status_code=409, detail="provider is reserved or already registered")
@@ -1657,7 +1245,7 @@ async def update_provider_definition(
         _strip_chat_completions(cleaned_base_url)
         base_url_changed = cleaned_base_url != row.default_base_url
 
-    if base_url_changed:
+    def refuse_while_routed() -> None:
         models = _merge_config_models_by_provider(
             _models_by_provider(services),
             config_specs,
@@ -1670,6 +1258,9 @@ async def update_provider_definition(
                     "Update those routes in Routing before changing the provider Base URL."
                 ),
             )
+
+    if base_url_changed:
+        refuse_while_routed()
         # The key is the one the new Base URL is probed with, and optional: a
         # server that takes no key is probed without one.
         if not payload.probe_model_id:
@@ -1690,15 +1281,24 @@ async def update_provider_definition(
             api_key=payload.api_key,
             probe_model_id=payload.probe_model_id,
         )
+        # The probe can take half a minute, in which a route may have been added.
+        refuse_while_routed()
 
-    updated = await op_store.upsert_provider_definition(
-        provider=provider_slug,
+    updated = await op_store.update_provider_definition(
+        row,
         display_name=display_name,
-        adapter_kind=row.adapter_kind,
         default_base_url=cleaned_base_url,
-        created_by=admin_id,
-        status="active",
+        updated_by=admin_id,
     )
+    if updated is None:
+        # Deleted or edited meanwhile: writing the row as it was read would
+        # bring the provider back, or undo the other edit.
+        if await op_store.get_provider_definition(provider_slug) is None:
+            raise HTTPException(status_code=404, detail="provider not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"{row.display_name} was changed meanwhile. Reload before saving.",
+        )
     provider_registry.register_provider_definition(updated)
     # Re-activating a provider makes it known again, and unregistering it earlier
     # dropped its cached declarations while its key rows (and their tiers) survived.
@@ -1731,6 +1331,14 @@ async def update_provider_definition(
         op_store=op_store,
         models_by_provider=models_by_provider,
     )
+
+
+async def _delete_provider_keys(op_store, provider: str) -> int:
+    """Delete the provider's keys; 409 while a Nimbus engine is bound to one."""
+    try:
+        return await op_store.delete_provider_keys_for_provider(provider)
+    except nimbus_routes.NimbusRouteConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.delete(
@@ -1784,7 +1392,7 @@ async def delete_provider_definition(
                     "Remove those routes in Routing before deleting this provider."
                 ),
             )
-        deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+        deleted_keys = await _delete_provider_keys(op_store, provider_slug)
         deleted = await op_store.delete_provider_definition(provider_slug)
         if not deleted:
             raise HTTPException(status_code=404, detail="provider not found")
@@ -1803,6 +1411,14 @@ async def delete_provider_definition(
         return DeleteProviderDefinitionResponse(provider=provider_slug, deleted_keys=deleted_keys)
 
     display_name = row.display_name if row is not None else _display_name(provider_slug)
+    # Before the catalog is rewritten: the store refuses such a delete too, but
+    # by then the routes are gone and the provider is disabled.
+    pinned = nimbus_routes.pinned_keys(await nimbus_routes.load(op_store))
+    if pinned and any(key.id in pinned for key in await op_store.list_provider_keys(provider_slug)):
+        raise HTTPException(
+            status_code=409,
+            detail="Unbind the provider's API keys from their Nimbus engines first",
+        )
     # Confirmed before anything is written.
     await _confirm_recording_refusal(
         request,
@@ -1826,7 +1442,7 @@ async def delete_provider_definition(
     resolver = getattr(services, "disabled_provider_resolver", None)
     if resolver is not None:
         resolver.set_disabled(provider_slug)
-    deleted_keys = await op_store.delete_provider_keys_for_provider(provider_slug)
+    deleted_keys = await _delete_provider_keys(op_store, provider_slug)
     await op_store.delete_setting(display_name_setting_key(provider_slug))
     if row is not None:
         await op_store.delete_provider_definition(provider_slug)

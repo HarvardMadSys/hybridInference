@@ -1,7 +1,7 @@
 """What one attempt at a batch item was billed, observed where it was billed.
 
 Every inference surface already charges its caller at one point of its own:
-``CostTracker.schedule_increment`` for chat completions (and the Responses API,
+``CostTracker.charge`` for chat completions (and the Responses API,
 which delegates to it), ``embeddings._schedule_cost_increment`` and the
 Anthropic surface's success logging. A batch attempt runs through the same
 protocol executions, so it is charged there, once per execution, and nowhere

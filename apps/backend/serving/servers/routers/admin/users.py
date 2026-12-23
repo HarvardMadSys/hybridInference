@@ -94,7 +94,6 @@ from serving.servers.deps import (
     get_admin_audit_actor,
     get_admin_user_id,
     get_batch_store,
-    get_batch_store_for_purge,
     get_log_store,
     get_operational_store,
     get_response_store,
@@ -102,7 +101,7 @@ from serving.servers.deps import (
     get_services,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import _serialize_for_audit
+from serving.servers.routers.admin._common import _serialize_for_audit, clamp_page
 from serving.servers.routers.admin.providers import _enumerate_routable_providers
 from serving.servers.routers.admin.reauthentication import (
     ask_then_confirm_administrator,
@@ -307,7 +306,6 @@ def _organization_of(row: Any) -> AccountOrganization | None:
 
 @router.get("/users", response_model=ListUsersResponse)
 async def list_users(
-    request: Request,
     status: str | None = None,
     search: str | None = None,
     sort_by: Literal[
@@ -1039,6 +1037,10 @@ async def rotate_service_account_key(
     )
 
 
+#: Another decision landed between this one's check and its write.
+DECIDED_MEANWHILE = "User is no longer pending approval"
+
+
 @router.post("/users/{user_id}/approve", response_model=ApproveUserResponse)
 async def approve_user(
     request: Request,
@@ -1080,7 +1082,8 @@ async def approve_user(
         request, op_store, user_row, payload.password if payload else None, verb="Approving"
     )
 
-    await op_store.approve_user(user_id, admin_id=admin_id, note=note)
+    if not await op_store.approve_user(user_id, admin_id=admin_id, note=note):
+        raise HTTPException(409, DECIDED_MEANWHILE)
 
     await log_admin_action(
         op_store,
@@ -1246,7 +1249,8 @@ async def reject_user(
         action=f"Rejecting the administrator {_user_label(user_row)}",
     )
 
-    await op_store.reject_user(user_id, admin_id=admin_id, reason=payload.reason)
+    if not await op_store.reject_user(user_id, admin_id=admin_id, reason=payload.reason):
+        raise HTTPException(409, DECIDED_MEANWHILE)
 
     await log_admin_action(
         op_store,
@@ -1773,6 +1777,10 @@ async def update_user(
             for adapter, _weight in route.adapters
             if getattr(adapter, "config", None) is not None
         }
+        # The console sends the whole stored list back. A denied model missing
+        # just now (a catalog entry not loaded) must still be denied when it
+        # returns.
+        known_model_ids.update(get_disabled_models_from_preferences(user_row.get("preferences")))
         normalized_disabled_models = normalize_disabled_models(payload_dict["disabled_models"])
         disabled_models = [
             model_id for model_id in normalized_disabled_models if model_id in known_model_ids
@@ -1959,7 +1967,7 @@ async def list_audit_log(
     - action: Filter by action type (e.g. approve_user, reject_user)
     - target_user_id: Filter by affected user (matches ``target_user_id``)
     - organization_id: Only the rows that belong to this organization
-    - limit: Max results (default: 50)
+    - limit: Max results (default: 50, at most 1000)
     - offset: Pagination offset
 
     Requires: Admin authentication (JWT or ADMIN_TOKEN)
@@ -1967,6 +1975,7 @@ async def list_audit_log(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
+    limit, offset = clamp_page(limit, offset)
     scope = {"organization_id": organization_id} if organization_id else {}
     total, rows = await op_store.list_audit_log(
         action=action, target_user_id=target_user_id, limit=limit, offset=offset, **scope
@@ -2155,7 +2164,7 @@ async def hard_delete_user(
     op_store=Depends(get_operational_store),
     log_store=Depends(get_log_store),
     response_store=Depends(get_response_store),
-    batch_store=Depends(get_batch_store_for_purge),
+    batch_store=Depends(get_batch_store),
 ) -> HardDeleteUserResponse:
     """Permanently delete a user and all linked rows.
 
@@ -2268,8 +2277,7 @@ async def hard_delete_user(
         if response_store is not None:
             await response_store.delete_user_responses(user_id)
 
-        # Purge the user's batches, with the requests and results they hold
-        # (also while the batch schema migration is still pending at boot).
+        # Purge the user's batches, with the requests and results they hold.
         if batch_store is not None:
             await batch_store.delete_user_batches(user_id)
 

@@ -147,7 +147,7 @@ Review these on a new deployment:
 
 | Setting | Effect |
 |---|---|
-| `BASE_URL` | Public origin used in signup and password-reset links. Set it behind a TLS proxy: the server ignores `X-Forwarded-*`, so a blank value builds `http://…` links |
+| `BASE_URL` | Public origin of this API: trusted for sign-in requests, the default issuer of identity tokens, and what alerts infer their environment from. Emails link to `FRONTEND_URL` |
 | `FRONTEND_URL` | Console URL in emails |
 | `USER_AUTH_ENABLED` | `1` (default) requires an API key for inference; `0` allows anonymous inference but keeps account and admin sign-in. Switchable in **Admin → Settings → Sign-in & security** |
 | `DB_STORE_FULL_CONTENT` | `false` (default) stores no prompts or responses; see [Request logging and privacy](database.md#request-logging-and-privacy) |
@@ -219,14 +219,14 @@ In a development checkout, `make check` runs the linters and default tests
 
 ## Troubleshooting
 
+For a service that stops at startup, a port already in use or a database it
+can't reach, see [A service will not start](deployment.md#a-service-will-not-start).
+
 | Symptom | Fix |
 |---|---|
-| `required variable DB_USER is missing a value: DB_USER must be set in .env file` | Fill in `DB_USER` and `DB_PASSWORD` in `.env` |
 | `env file ... .env not found` | Restore the original environment file if your deployment uses one. A fresh standalone `make up` needs no file. |
-| `Authentication configuration incomplete: set JWT_SECRET_KEY, API_KEY_SECRET` | The backend couldn't read its settings from the database; an earlier `Configuration load failed after 3 attempts` line says why. Fix the connection, don't add the secrets to `.env` |
 | The setup page rejects the code | Use the code from the last line `docker logs` prints. No code at all means setup is complete: sign in, or [reset the password](deployment.md#resetting-a-forgotten-password) |
 | A banner says a setting is missing | Fill in the settings marked **Missing** in **Admin → Settings**. Catalog provider keys are never required: until set, their routes are skipped and logged |
 | Signing in fails after a settings change | Reset the setting from the command line ([Without the console](configuration.md#without-the-console)) |
 | Import errors when running from source | Run `make setup-dev`, then start with `uv run` or with `.venv` activated |
 | Every request 404s and `/v1/models` is empty | No model yet: create one in **Admin → Routing**. The startup log shows whether the stored catalog loaded (`Registered N routes from the database route catalog`) or what went wrong |
-| Port already in use | Override `BACKEND_PORT`, `FRONTEND_PORT` or `DB_PORT` in `.env` |

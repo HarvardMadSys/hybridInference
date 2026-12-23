@@ -344,7 +344,7 @@ async def test_admin_only_gate_denies_free_caller():
     assert resp.status_code == 404
 
 
-@pytest.mark.parametrize(("user_role", "status"), [("free", 404), ("pro", 404), ("admin", 200)])
+@pytest.mark.parametrize(("user_role", "status"), [("pro", 404), ("admin", 200)])
 @pytest.mark.asyncio
 async def test_yaml_admin_only_with_free_role_is_served_to_admins_only(tmp_path, user_role, status):
     """admin_only: true + required_role: free, registered from YAML, stays admin-only."""

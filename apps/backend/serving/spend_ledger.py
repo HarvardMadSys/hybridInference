@@ -231,7 +231,7 @@ class SpendCheck:
     The limits and spends are in the ledger currency: on a non-USD ledger the
     gate builds the check from the native columns and counters, as exact
     decimals, and a refusal reports them with their USD equivalents
-    (:func:`serving.quota.first_refusal_amount`).
+    (:func:`serving.quota.first_refusal`).
     """
 
     #: The per-process :class:`SpendLedger`, the shared ledger, or None (no store).

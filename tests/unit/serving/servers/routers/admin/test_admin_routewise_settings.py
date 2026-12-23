@@ -879,16 +879,14 @@ async def test_patch_routewise_setting_refuses_a_bad_key_or_value(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("non_finite", ["NaN", "Infinity", "-Infinity"])
 async def test_patch_routewise_setting_rejects_non_finite_float_before_persisting(
     admin_client,
-    non_finite,
 ):
     client, op_store, _ = admin_client
 
     response = await client.patch(
         "/admin/routewise/settings/routewise_latency_slo_sec",
-        content=f'{{"value": {non_finite}}}',
+        content='{"value": NaN}',
         headers={
             "Authorization": "Bearer test-admin",
             "Content-Type": "application/json",

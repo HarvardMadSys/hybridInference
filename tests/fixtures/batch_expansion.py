@@ -10,6 +10,7 @@ second copy of it; from here there is one.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import time
 import uuid
 from decimal import Decimal
@@ -17,13 +18,27 @@ from decimal import Decimal
 import pytest
 import pytest_asyncio
 
-from serving.batch import config as batch_config_module
+from serving.batch import config as batch_config_module, webhooks
 from serving.batch.scheduler import SchedulerTimings
 from serving.config.settings import get_settings
 from serving.servers import auth as auth_module
 from serving.storage.batch_store import BatchStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
+
+
+def signed_with(secret: str, headers: dict[str, str], body: bytes) -> bool:
+    """Whether a webhook delivery is signed with *secret*, checked as its receiver would."""
+    try:
+        timestamp = int(headers["webhook-timestamp"])
+    except (KeyError, ValueError):
+        return False
+    if abs(time.time() - timestamp) > 300:
+        return False
+    expected = webhooks.sign(secret, headers.get("webhook-id", ""), timestamp, body)
+    offered = headers.get("webhook-signature", "").split()
+    return any(hmac.compare_digest(expected, candidate) for candidate in offered)
+
 
 _PRICING = {
     "prompt": "1",

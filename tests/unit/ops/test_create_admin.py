@@ -186,3 +186,14 @@ async def test_a_password_too_long_to_confirm_with_creates_no_account(conn, caps
     assert refused.value.code == 1
     assert conn.executed == []
     assert "at most 1024 characters" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_a_mixed_case_address_is_stored_as_sign_in_looks_it_up(conn):
+    conn.account = None
+
+    # The fake connection asserts that the lookup used the lowercase address.
+    await create_admin._run(" Maintainer@Example.ORG ", "maintainer", "Correct-horse-9", {})
+
+    ((_sql, args),) = conn.executed
+    assert args[1] == EMAIL

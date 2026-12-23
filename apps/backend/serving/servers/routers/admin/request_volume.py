@@ -205,7 +205,7 @@ WHERE hour_bucket = ANY($1::timestamptz[]) AND definition = {_CURRENT}
 
 _PURGE_SQL = """
 DELETE FROM request_volume_hourly
-WHERE hour_bucket < NOW() - make_interval(days => $1::int)
+WHERE hour_bucket < $1
 """
 
 
@@ -469,7 +469,10 @@ async def hourly_job(pool: asyncpg.Pool, *, retention_days: int = RETENTION_DAYS
     try:
         written = await backfill_missing(pool, days=retention_days)
         async with pool.acquire() as conn:
-            await conn.execute(_PURGE_SQL, retention_days)
+            # The oldest hour a backfill fills. A later cutoff would purge hours
+            # the next run counts again.
+            now = await conn.fetchval("SELECT date_trunc('minute', NOW())")
+            await conn.execute(_PURGE_SQL, settled_before(now) - timedelta(days=retention_days))
         outcome = "ok"
     except Exception as exc:
         logger.exception(f"rollup_request_volume failed: {exc}")

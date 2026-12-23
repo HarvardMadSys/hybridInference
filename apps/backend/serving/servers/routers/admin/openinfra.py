@@ -24,7 +24,6 @@ from __future__ import annotations
 import datetime as dt
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from fastapi.responses import JSONResponse
 
 from serving.openinfra import config, dashboard
 from serving.openinfra.store import history_points
@@ -36,6 +35,7 @@ from serving.servers.routers.openinfra import (
     history_grain_ms,
     history_hours,
     history_ttl,
+    render_document,
     require_servable,
 )
 from serving.utils.logging import get_logger
@@ -86,7 +86,7 @@ async def export_openinfra(
     spacing = "" if grain_ms is None else f"-{grain_ms // 1000}s"
     filename = f"openinfra-export-{document['days']}d{spacing}-{stamp.isoformat()}.json"
     return Response(
-        content=JSONResponse(document).body,
+        content=await render_document(document),
         media_type="application/json",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',

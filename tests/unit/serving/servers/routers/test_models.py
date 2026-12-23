@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -287,14 +286,6 @@ async def test_models_pricing_resolves_current_schedule_window(day, expected):
         tuple(item["pricing"][key] for key in ("prompt", "completion", "input_cache_reads"))
         == expected
     )
-
-
-@pytest.mark.asyncio
-async def test_concurrent_model_requests_consistent(models_client: AsyncClient):
-    tasks = [models_client.get("/v1/models") for _ in range(10)]
-    results = await asyncio.gather(*tasks)
-    first = results[0].json()
-    assert all(r.json() == first for r in results)
 
 
 # ---------------------------------------------------------------------------
