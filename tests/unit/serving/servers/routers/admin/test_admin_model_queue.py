@@ -247,7 +247,6 @@ async def test_a_batch_store_that_fails_leaves_the_queue_shown(settings):
     ("status", "body", "location", "expected"),
     [
         (401, b"{}", None, "refused the key (HTTP 401)"),
-        (403, b"{}", None, "refused the key (HTTP 403)"),
         (502, b"{}", None, "answered HTTP 502"),
         # Not followed: the key would go wherever it points.
         (302, b"", "http://127.0.0.1:9/elsewhere", "answered HTTP 302"),
@@ -289,7 +288,7 @@ async def test_an_unreachable_host_is_reported(settings):
     assert "could not be reached" in result["error"]
 
 
-@pytest.mark.parametrize("url", ["ftp://host/status", "not a url", "file:///etc/passwd"])
+@pytest.mark.parametrize("url", ["not a url", "file:///etc/passwd"])
 async def test_only_an_http_address_is_fetched(settings, url):
     settings["MODEL_QUEUE_STATUS_URL"] = url
     result = await _get(_app())

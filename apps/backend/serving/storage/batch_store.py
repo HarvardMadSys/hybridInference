@@ -83,9 +83,8 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
-
-import asyncpg
 
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
@@ -93,9 +92,11 @@ from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
-    from datetime import datetime
 
 logger = get_logger(__name__)
+
+#: Characters of encoded requests between two turns of the event loop.
+_ENCODE_YIELD_CHARS = 1024 * 1024
 
 
 @contextlib.contextmanager
@@ -649,7 +650,7 @@ _CLAIM_CANDIDATES_SQL = f"""
 
 # Locks the candidates' batches in id order, keeping those still claimable.
 _CLAIM_LOCK_BATCHES_SQL = f"""
-    SELECT j.id, j.user_id, j.key_hash, j.api_surface, j.target, j.protocol_profile, j.endpoint,
+    SELECT j.id, j.user_id, j.key_hash, j.api_surface, j.target, j.protocol_profile,
            j.expires_at
     FROM batch_jobs AS j
     WHERE j.id = ANY($1::text[])
@@ -808,6 +809,20 @@ _HAS_OPEN_ITEMS_SQL = (
     "SELECT EXISTS (SELECT 1 FROM batch_items "
     "WHERE batch_id = $1 AND status IN ('queued', 'running'))"
 )
+
+# Whether a model (``$1``) has an item queued in an active batch. Driven from
+# the few active batches, each looked up in ``idx_batch_items_open``: no index
+# leads with an item's model, so asking ``batch_items`` alone reads all of it.
+_HAS_QUEUED_ITEMS_SQL = """
+    SELECT EXISTS (
+        SELECT 1 FROM batch_jobs AS j
+        WHERE j.status IN ('validating', 'in_progress', 'cancelling')
+          AND EXISTS (
+              SELECT 1 FROM batch_items AS i
+              WHERE i.batch_id = j.id AND i.model_id = $1 AND i.status = 'queued'
+          )
+    )
+"""
 
 # A failed item whose error may pass on a new attempt. ``error`` is always an
 # object on a failed item; COALESCE keeps an unexpected NULL out of the
@@ -1138,31 +1153,26 @@ class BatchStore:
                 [*model_ids, *(item["model_id"] for item in items if item.get("error") is None)]
             )
         )
+        # Encoded before the pool is acquired: an unstorable request is refused
+        # before any connection or lock is taken.
+        encoded = await _dump_requests(items)
         queued_records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                _dump_request(item),
-                item.get("line_no"),
-            )
-            for item in items
+            (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
+            for item, request in zip(items, encoded, strict=True)
             if item.get("error") is None
         ]
-        # Encoded before the pool is acquired, like the queued records: an
-        # unstorable request is refused before any connection or lock is taken.
         failed_records = [
             (
                 batch_id,
                 item["custom_id"],
                 item["model_id"],
-                _dump_request(item),
+                request,
                 item.get("line_no"),
                 "failed",
                 _dump_json(item["error"]),
                 item["error"].get("status"),
             )
-            for item in items
+            for item, request in zip(items, encoded, strict=True)
             if item.get("error") is not None
         ]
         async with self._pool.acquire() as conn, conn.transaction():
@@ -1688,7 +1698,7 @@ class BatchStore:
         """Insert the items that failed admission, encoded by :meth:`create_batch`."""
         await conn.copy_records_to_table(
             "batch_items",
-            records=[(*record, _utcnow()) for record in failed_records],
+            records=[(*record, datetime.now(UTC)) for record in failed_records],
             columns=_FAILED_ITEM_COPY_COLUMNS,
         )
 
@@ -2248,11 +2258,9 @@ class BatchStore:
         Used by the admin hard-delete flow: the stored requests and results,
         uploaded files, idempotency records, webhook settings and undelivered
         events are the user's data, owned by neither the operational nor the
-        log store. Works before :meth:`initialize` has run (the purge reaches a
-        store whose schema migration is still pending), and finds nothing to
-        purge where the tables do not exist yet. A worker still holding one of
-        these batches finds it gone: every write it attempts is fenced on the
-        rows this removes, so nothing is re-created.
+        log store. A worker still holding one of these batches finds it gone:
+        every write it attempts is fenced on the rows this removes, so nothing
+        is re-created.
 
         Deleted a slice at a time, each slice a transaction of its own under
         the user's admission lock: one batch can hold tens of thousands of
@@ -2267,33 +2275,26 @@ class BatchStore:
         """
         deleted = 0
         async with self._pool.acquire() as conn:
-            try:
-                while True:
-                    batch_id = await conn.fetchval(
-                        "SELECT id FROM batch_jobs WHERE user_id = $1 ORDER BY id LIMIT 1",
-                        user_id,
-                    )
-                    if batch_id is None:
-                        break
-                    deleted += await self._erase_batch(conn, user_id, batch_id)
-                for statement in (
-                    "DELETE FROM batch_files WHERE user_id = $1",
-                    "DELETE FROM batch_idempotency WHERE owner_id = $1",
-                    # The webhook before its events: removing it waits for
-                    # any transaction still writing an event under it.
-                    "DELETE FROM batch_webhooks WHERE user_id = $1",
-                    "DELETE FROM batch_webhook_events WHERE user_id = $1",
-                    "DELETE FROM batch_user_state WHERE user_id = $1",
-                ):
-                    try:
-                        async with conn.transaction():
-                            await conn.execute(_CLAIM_LOCK_SQL, _USER_ADMISSION_LOCK_CLASS, user_id)
-                            await conn.execute(statement, user_id)
-                    except asyncpg.UndefinedTableError:
-                        # A table this version adds, not created yet.
-                        continue
-            except asyncpg.UndefinedTableError:
-                return 0
+            while True:
+                batch_id = await conn.fetchval(
+                    "SELECT id FROM batch_jobs WHERE user_id = $1 ORDER BY id LIMIT 1",
+                    user_id,
+                )
+                if batch_id is None:
+                    break
+                deleted += await self._erase_batch(conn, user_id, batch_id)
+            for statement in (
+                "DELETE FROM batch_files WHERE user_id = $1",
+                "DELETE FROM batch_idempotency WHERE owner_id = $1",
+                # The webhook before its events: removing it waits for
+                # any transaction still writing an event under it.
+                "DELETE FROM batch_webhooks WHERE user_id = $1",
+                "DELETE FROM batch_webhook_events WHERE user_id = $1",
+                "DELETE FROM batch_user_state WHERE user_id = $1",
+            ):
+                async with conn.transaction():
+                    await conn.execute(_CLAIM_LOCK_SQL, _USER_ADMISSION_LOCK_CLASS, user_id)
+                    await conn.execute(statement, user_id)
         return deleted
 
     async def _erase_batch(self, conn: Any, user_id: str, batch_id: str) -> int:
@@ -2352,16 +2353,11 @@ class BatchStore:
         Read right after a claim, so the items just claimed are not counted: it
         says whether the model has batch work left besides them. An item waiting
         for a retry, or in a paused batch, counts, so the answer errs toward
-        more work.
+        more work. Items staged for a batch that expired while it was still
+        being validated do not count: they never run.
         """
         async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM batch_items "
-                    "WHERE model_id = $1 AND status = 'queued')",
-                    model_id,
-                )
-            )
+            return bool(await conn.fetchval(_HAS_QUEUED_ITEMS_SQL, model_id))
 
     async def claim_items(
         self,
@@ -2403,7 +2399,7 @@ class BatchStore:
             model_id, request, attempts`` (counting this one), ``attempt_seq``
             (the fencing token for this attempt), ``error`` (the previous
             attempt's, or None), and the batch's ``user_id``, ``key_hash``,
-            ``api_surface``, ``target``, ``protocol_profile``, ``endpoint`` and
+            ``api_surface``, ``target``, ``protocol_profile`` and
             ``expires_at`` (when it stops starting requests; None when it
             never does).
         """
@@ -2505,7 +2501,6 @@ class BatchStore:
                 "api_surface": owners[row["batch_id"]]["api_surface"],
                 "target": owners[row["batch_id"]]["target"],
                 "protocol_profile": owners[row["batch_id"]]["protocol_profile"],
-                "endpoint": owners[row["batch_id"]]["endpoint"],
                 "expires_at": owners[row["batch_id"]]["expires_at"],
             }
             for row in served
@@ -3362,14 +3357,8 @@ class BatchStore:
             BatchLimitExceeded: The user's queued-request cap would be exceeded.
         """
         records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                _dump_request(item),
-                item.get("line_no"),
-            )
-            for item in items
+            (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
+            for item, request in zip(items, await _dump_requests(items), strict=True)
         ]
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_CLAIM_LOCK_SQL, _USER_ADMISSION_LOCK_CLASS, user_id)
@@ -4280,8 +4269,6 @@ def terminal_event(
     owner subscribed to when it was created; its id works on ``/v1/batches``.
     Events already in the outbox are delivered as they were written.
     """
-    import time
-
     event_id = new_event_id()
     event_type = (
         "message_batch.ended" if api_surface == SURFACE_ANTHROPIC else f"batch.{final_status}"
@@ -4308,32 +4295,22 @@ async def _enqueue_event(conn: Any, user_id: str, batch_id: str, event: dict[str
     webhook it belongs to. A removal that committed first leaves no row to
     lock, and no event is written.
     """
-    try:
-        enabled = await conn.fetchval(
-            "SELECT enabled FROM batch_webhooks WHERE user_id = $1 FOR KEY SHARE", user_id
-        )
-        if not enabled:
-            return
-        await conn.execute(
-            """
-            INSERT INTO batch_webhook_events (id, user_id, batch_id, event_type, payload)
-            VALUES ($1, $2, $3, $4, $5::jsonb)
-            """,
-            event["id"],
-            user_id,
-            batch_id,
-            event["type"],
-            json.dumps(event["payload"]),
-        )
-    except asyncpg.UndefinedTableError:  # pragma: no cover - schema always created together
+    enabled = await conn.fetchval(
+        "SELECT enabled FROM batch_webhooks WHERE user_id = $1 FOR KEY SHARE", user_id
+    )
+    if not enabled:
         return
-
-
-def _utcnow() -> Any:
-    """``completed_at`` for an item that failed admission."""
-    from datetime import UTC, datetime
-
-    return datetime.now(UTC)
+    await conn.execute(
+        """
+        INSERT INTO batch_webhook_events (id, user_id, batch_id, event_type, payload)
+        VALUES ($1, $2, $3, $4, $5::jsonb)
+        """,
+        event["id"],
+        user_id,
+        batch_id,
+        event["type"],
+        json.dumps(event["payload"]),
+    )
 
 
 def _batch_row(row: Any) -> dict[str, Any]:
@@ -4567,6 +4544,27 @@ def _dump_request(item: dict[str, Any]) -> str | None:
         return _dump_json(item["request"])
     except RecursionError:
         raise BatchItemUnstorable(item["custom_id"], item.get("line_no")) from None
+
+
+async def _dump_requests(items: list[dict[str, Any]]) -> list[str | None]:
+    """Encode each item's request (:func:`_dump_request`), in order.
+
+    A create call may carry tens of megabytes, so the event loop gets a turn
+    after every :data:`_ENCODE_YIELD_CHARS` of output.
+
+    Raises:
+        BatchItemUnstorable: A request is nested too deeply to encode.
+    """
+    encoded: list[str | None] = []
+    pending = 0
+    for item in items:
+        request = _dump_request(item)
+        encoded.append(request)
+        pending += len(request or "")
+        if pending >= _ENCODE_YIELD_CHARS:
+            pending = 0
+            await asyncio.sleep(0)
+    return encoded
 
 
 def _load_json(value: Any) -> Any:

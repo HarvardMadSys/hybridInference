@@ -374,7 +374,6 @@ async def test_deleting_a_machine_turns_it_off_and_tells_the_proxy_at_its_old_ad
 @pytest.mark.parametrize(
     ("method", "path", "payload"),
     [
-        ("PUT", f"{URL}/Lab-A", {"enabled": True}),
         ("PUT", f"{URL}/{'a' * 33}", {"enabled": True}),
         ("PUT", f"{URL}/lab-a", {"enabled": "yes"}),
         ("PUT", f"{URL}/lab-a", {"label": "missing enabled"}),

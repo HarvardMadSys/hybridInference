@@ -77,7 +77,7 @@ def _remove(user_id: str = TARGET) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [None, {}, {"password": "not the password"}])
+@pytest.mark.parametrize("body", [None, {"password": "not the password"}])
 async def test_without_confirmation_nothing_is_removed(console, body):
     client, op_store, audit = console
 

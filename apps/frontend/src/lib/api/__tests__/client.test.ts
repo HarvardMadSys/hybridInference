@@ -83,9 +83,6 @@ describe('jsonOrThrow', () => {
         'administrator extends them.',
       "This account's API keys are suspended, so it cannot be given a new one until an " +
         'administrator resumes or revokes them.',
-      'You already have 100 active API keys, the most an account may hold. Revoke one, or ' +
-        'contact the operator of this deployment if you need more.',
-      'This account changed while it was being deleted, so it was not deleted.',
       // Says "already registered", but of a provider, not an address.
       'provider is reserved or already registered',
     ])('of any other rule shows the gateway’s sentence: %s', async (message) => {

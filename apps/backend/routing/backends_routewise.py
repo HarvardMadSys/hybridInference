@@ -192,10 +192,6 @@ class RouteWiseCloudBackend(CloudBackend):
         """Return whether the cloud range covers ``model_id``."""
         return self._view.includes_model(model_id)
 
-    def allowed_endpoints(self) -> frozenset[str]:
-        """Return every endpoint id inside the declared cloud range."""
-        return frozenset().union(*self._endpoints_by_model().values())
-
     def _endpoints_by_model(self) -> dict[str, frozenset[str]]:
         if self._allowed_endpoints_cache is None:
             self._allowed_endpoints_cache = {

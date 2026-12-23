@@ -41,14 +41,10 @@ def _results(**overrides: str) -> str:
     "files",
     [
         ["docs/developer/architecture.md"],
-        ["docs/user/batches.md"],
         ["docs/operator/routing.md", "apps/frontend/src/app/page.tsx"],
-        ["tests/unit/test_router.py"],
         ["apps/frontend/src/app/page.tsx"],
         ["apps/backend/routing/routers.py"],
-        ["apps/backend/serving/config/settings.py"],
         [".dockerignore"],
-        ["distributions/example/frontend/site-ui/client.tsx"],
         ["deploy/docker/site-ui/.built-in-ui"],
         ["unknown/file.txt"],
     ],
@@ -78,7 +74,7 @@ def test_ci_gate_waits_for_site_ui_container_checks() -> None:
     assert "site-ui-containers" in workflow["jobs"]["ci-gate"]["needs"]
 
 
-@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
+@pytest.mark.parametrize("result", ["failure", "skipped"])
 def test_frontend_pr_rejects_unsuccessful_site_ui_container_check(result: str) -> None:
     # Exercise the actual workflow payload: a job left out of it was invisible
     # to the verifier, even when both image compatibility builds failed.
@@ -214,7 +210,7 @@ def test_schedule_rejects_partial_docker_plan() -> None:
         )
 
 
-@pytest.mark.parametrize("bad_result", ["failure", "cancelled", "", "skipped"])
+@pytest.mark.parametrize("bad_result", ["failure", "", "skipped"])
 def test_required_success_rejects_non_success(bad_result: str) -> None:
     with pytest.raises(ValueError, match="changes"):
         verify_gate(

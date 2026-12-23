@@ -13,6 +13,7 @@ import {
 } from '@/components/features/console-shared/AuditEntryDetails';
 import { AuditLogEntry, listAuditActions, listAuditLog } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { relTime } from '@/lib/utils/formatTime';
 import {
   AdminEmptyState,
   AdminLoading,
@@ -92,19 +93,6 @@ const AUDIT_CATEGORY_CLASS: Record<AuditCategory, string> = {
   delete: 'bg-rose-50 text-rose-700',
   other: 'bg-gray-100 text-gray-700',
 };
-
-function formatRelative(iso: string): string {
-  const ms = Date.now() - new Date(iso).getTime();
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${Math.max(s, 0)}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  if (d < 7) return `${d}d ago`;
-  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
 
 function formatShortDate(iso: string): string {
   return new Date(iso).toLocaleString('en-US', {
@@ -309,12 +297,7 @@ function SourceCell({ entry }: { entry: AuditLogEntry }) {
   const source = entry.source_ip;
   if (source) {
     return (
-      <span
-        className={`block truncate font-mono text-[12px] leading-5 ${
-          source === 'unknown' ? 'text-gray-500' : 'text-gray-500'
-        }`}
-        title={source}
-      >
+      <span className="block truncate font-mono text-[12px] leading-5 text-gray-500" title={source}>
         {source}
       </span>
     );
@@ -650,7 +633,7 @@ export function AuditTab() {
                               aria-label={absoluteTs}
                               className="block whitespace-nowrap text-[12px] tabular-nums text-gray-700"
                             >
-                              {formatRelative(entry.timestamp)}
+                              {relTime(entry.timestamp)}
                             </time>
                             <span
                               aria-hidden="true"

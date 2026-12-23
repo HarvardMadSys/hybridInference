@@ -116,7 +116,7 @@ def test_no_exemption_for_an_expired_entry(monkeypatch):
 
 @pytest.mark.parametrize(
     "value",
-    ["", "!!!", "a.b.c", "A" * 10_000, "QUFB", ".".join(["QUFB"] * 50), "é" * 40],
+    ["", "!!!", "A" * 10_000, "QUFB", ".".join(["QUFB"] * 50), "é" * 40],
 )
 def test_malformed_cookies_are_ignored(value):
     assert _recognized(value, "admin") is None

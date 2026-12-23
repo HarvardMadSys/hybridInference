@@ -14,9 +14,9 @@ if TYPE_CHECKING:
 def untraced() -> Iterator[None]:
     """Run the block with this thread's line tracer removed, then put it back.
 
-    CI runs the unit tests under coverage, whose tracer made the pure-Python
-    loops of the linear-time tests about seven times slower; with the runners'
-    own slowdown that took a 0.09 s accumulation past its 2.5 s bound (#2099).
+    Coverage (``make test-cov``) traces every line, which made the pure-Python
+    loops of the linear-time tests about seven times slower; on a slow runner
+    that took a 0.09 s accumulation past its 2.5 s bound (#2099).
     ``pytest.mark.no_cover`` doesn't help there: an xdist worker runs two
     coverage instances, and pausing pytest-cov's hands the thread to the other.
     A thread has one tracer, so removing it covers both. Only this thread's:

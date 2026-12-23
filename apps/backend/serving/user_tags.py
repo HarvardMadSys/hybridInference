@@ -4,7 +4,7 @@ A tag (``user_tags``) names a group of accounts (``user_tag_members``). An
 administrator adds and removes members by hand; a tag with an automatic rule
 also gains every account that sent requests in at least ``min_active_hours``
 of the last ``window_hours`` hours (:mod:`serving.admin.user_tag_detector`).
-The gateway ships one such tag, :data:`UNATTENDED_TAG`: requests nearly
+The gateway ships one such tag, ``unattended``: requests nearly
 around the clock are a script or an agent running with nobody at the
 keyboard.
 
@@ -37,7 +37,7 @@ import json
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from serving.accounting import get_accounting_policy, money_decimal
 from serving.utils.logging import get_logger
@@ -51,15 +51,6 @@ logger = get_logger(__name__)
 #: starting with a letter or digit, at most 32 characters. The table's CHECK
 #: constraint is the same expression.
 TAG_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
-
-#: The built-in automatic tag (seeded by migration ``0023_user_tags``).
-UNATTENDED_TAG = "unattended"
-
-#: How an account came to carry a tag; ``dismissed`` carries none of its limits.
-MemberSource = Literal["manual", "auto", "dismissed"]
-MEMBER_SOURCES: tuple[MemberSource, ...] = ("manual", "auto", "dismissed")
-#: The sources under which a tag applies.
-APPLIED_SOURCES: tuple[MemberSource, ...] = ("manual", "auto")
 
 #: The bounds of an automatic rule's window, in hours: a week at most.
 MAX_WINDOW_HOURS = 168
@@ -81,9 +72,6 @@ TAG_ALLOWED_MODELS_KEY = "tag_allowed_models"
 #: row is folded at most once.
 _RAW_COLUMN = "tag_policies"
 
-#: A key row with no daily quota stands for this many USD (``serving.quota``).
-_DEFAULT_DAILY_QUOTA_USD = 1000.0
-
 
 @dataclass(frozen=True, slots=True)
 class TagLimits:
@@ -99,11 +87,6 @@ class TagLimits:
     quota_monthly_cost: Decimal | None = None
     max_concurrent_requests: int | None = None
     allowed_models: tuple[str, ...] | None = None
-
-
-def is_valid_tag_name(name: object) -> bool:
-    """Whether *name* is a tag name the table accepts."""
-    return isinstance(name, str) and bool(TAG_NAME_PATTERN.fullmatch(name))
 
 
 def ledger_amount(value: Any, currency: str | None) -> Decimal | None:
@@ -236,7 +219,6 @@ def tighten_identity(row: dict[str, Any] | None) -> dict[str, Any] | None:
     """
     if row is None or _RAW_COLUMN not in row:
         return row
-    row.pop("tag_monthly_quota", None)
     limits = combine_tag_limits(decode_tag_policies(row.pop(_RAW_COLUMN)))
     row[USER_TAGS_KEY] = list(limits.names)
     row[TAG_MAX_CONCURRENT_KEY] = limits.max_concurrent_requests
@@ -269,7 +251,7 @@ def apply_tag_quotas(row: dict[str, Any]) -> dict[str, Any]:
             row,
             "quota_daily_cost_amount",
             "quota_daily_cost_usd",
-            default_usd=_DEFAULT_DAILY_QUOTA_USD,
+            default_usd=quota.DEFAULT_DAILY_QUOTA_USD,
         )
         if current is None or daily < current:
             row["quota_daily_cost_amount"] = daily

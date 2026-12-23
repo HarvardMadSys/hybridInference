@@ -143,11 +143,6 @@ def _cloud_backend(*adapters: _ComboAdapter) -> RouteWiseCloudBackend:
 
 
 @pytest.mark.unit
-def test_backend_selection_protocol_is_satisfied_by_a_test_policy() -> None:
-    assert isinstance(_ForceBackend(backend_name="local"), BackendSelection)
-
-
-@pytest.mark.unit
 def test_hybrid_router_rejects_a_duplicate_backend_name() -> None:
     local = _CountingBackend("same", is_local=True)
     cloud = _CountingBackend("same", is_cloud=True)

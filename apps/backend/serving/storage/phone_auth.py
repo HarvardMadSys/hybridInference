@@ -32,7 +32,8 @@ UNRESOLVED_IP = "unresolved"
 
 #: The ``phone_auth_attempts.phone`` of a verification that was not a guess at
 #: a code: the number had none to guess, or its window was full. Such an
-#: attempt counts for the client's address, never against the number.
+#: attempt counts for the client's address, never against the number. It names
+#: neither number nor account, so erasing an account cannot find it and leaves it.
 NO_LIVE_CODE = ""
 
 

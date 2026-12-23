@@ -8,6 +8,7 @@ rule's hour counting, its exclusions and its respect for a dismissal.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -15,6 +16,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from serving.accounting import AccountingPolicy, bind_accounting_policy
 from serving.admin.user_tag_detector import run_rules
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import postgres
@@ -22,6 +24,7 @@ from tests.fixtures import postgres
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
 
 PREFIX = "u-tagtest-"
+CNY = AccountingPolicy("CNY", Decimal("6.7180"), "2026-10-23", "test-fixture")
 TAGS = ("tagtest-a", "tagtest-limits", "tagtest-auto", "tagtest-hand")
 
 
@@ -367,3 +370,94 @@ async def test_the_users_list_filters_by_tag(store):
     total, rows, _counts = await store.list_users(tag="tagtest-hand", limit=50)
     assert total == 1
     assert [row["id"] for row in rows] == [alice]
+
+
+@pytest.mark.parametrize("policy", [None, CNY], ids=["usd", "native"])
+async def test_the_quota_alert_card_and_filters_use_the_tags_lower_quota(store, policy):
+    """What an administrator is shown agrees with the gate, which refuses by the tag's quota."""
+    rate = Decimal(1) if policy is None else policy.usd_to_currency_rate
+    bind_accounting_policy(policy)
+    settings = ["accounting:policy", "accounting:migration"] if policy is not None else []
+    try:
+        async with store._pool.acquire() as conn:
+            for setting in settings:  # what the database checks a native amount against
+                await conn.execute(
+                    "INSERT INTO site_settings (key, value, value_type, updated_at, updated_by) "
+                    "VALUES ($1, $2, 'json', NOW(), 'test')",
+                    setting,
+                    json.dumps(policy.as_dict(), sort_keys=True),
+                )
+        # A USD amount, which a native ledger converts; and one above every quota.
+        await store.create_user_tag(
+            "tagtest-limits", {"quota_daily_cost": Decimal("5"), "accounting_currency": "USD"}
+        )
+        await store.create_user_tag(
+            "tagtest-hand", {"quota_daily_cost": Decimal("5000"), "accounting_currency": "USD"}
+        )
+        spends = {"over": "6", "near": "4.5", "under": "1", "untagged": "6", "dismissed": "6"}
+        users = {name: await _user(store, name, key=True) for name in spends}
+        users["unset"] = await _user(store, "unset", key=True)
+        spends["unset"] = "6"
+        async with store._pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE api_keys SET quota_daily_cost_usd = NULL, quota_daily_cost_amount = NULL "
+                "WHERE user_id = $1",
+                users["unset"],
+            )
+            for name, usd in spends.items():
+                amount = Decimal(usd) * rate
+                currency = "USD" if policy is None else policy.currency
+                await conn.execute(
+                    "INSERT INTO user_daily_cost "
+                    "(user_id, day, cost_usd, cost_amount, accounting_currency, requests) "
+                    "VALUES ($1, to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD'), $2, $3, $4, 1)",
+                    users[name],
+                    Decimal(usd),
+                    amount,
+                    currency,
+                )
+                await conn.execute(
+                    "INSERT INTO api_logs (request_id, model_id, provider, user_id, timestamp, "
+                    "cost_usd, cost_amount, accounting_currency) "
+                    "VALUES ($1, 'm1', 'test', $2, NOW(), $3, $4, $5)",
+                    f"tagtest-{name}",
+                    users[name],
+                    Decimal(usd),
+                    amount,
+                    currency,
+                )
+        await store.add_user_tag_members("tagtest-hand", list(users.values()), assigned_by=None)
+        await store.add_user_tag_members(
+            "tagtest-limits",
+            [users[name] for name in users if name != "untagged"],
+            assigned_by=None,
+        )
+        async with store._pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE user_tag_members SET source = 'dismissed' WHERE user_id = $1",
+                users["dismissed"],
+            )
+
+        def mine(ids) -> list[str]:
+            return sorted(i.removeprefix(PREFIX) for i in ids if i.startswith(PREFIX))
+
+        alert = {row[0]: row for row in await store.query_users_at_daily_quota()}
+        assert mine(alert) == ["over", "unset"]
+        assert alert[users["over"]] == (users["over"], "free", 6.0, 5.0)
+
+        card = {item["id"]: item for item in (await store.get_users_summary())["near_quota"]["top"]}
+        assert mine(card) == ["near", "over", "unset"]
+        assert card[users["near"]]["quota_daily_usd"] == 5.0
+        assert card[users["near"]]["quota_daily_amount"] == 5 * rate
+
+        for quota_state, expected in (
+            ("near", ["near", "over", "unset"]),
+            ("over", ["over", "unset"]),
+        ):
+            total, rows, _counts = await store.list_users(quota_state=quota_state, limit=50)
+            assert mine(row["id"] for row in rows) == expected
+            assert total == len(rows)
+    finally:
+        bind_accounting_policy(None)
+        async with store._pool.acquire() as conn:
+            await conn.execute("DELETE FROM site_settings WHERE key = ANY($1::text[])", settings)

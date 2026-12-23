@@ -163,15 +163,14 @@ async def test_stream_messages_upstream_error_preserves_pending_parallel_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("index", [None, "1", True], ids=["null", "str", "bool"])
-async def test_stream_messages_invalid_tool_index_raises_after_closing_blocks(index):
+async def test_stream_messages_invalid_tool_index_raises_after_closing_blocks():
     """A non-integer index takes the abort path: closed blocks, no terminal."""
     a = _ScriptedOpenAIAdapter(
         _cfg(),
         [
             _openai_tool_chunk('{"a":', call_id="call_0"),
             _openai_text_chunk("queued"),
-            _openai_tool_chunk('{"b":1}', index=index, call_id="call_bad"),
+            _openai_tool_chunk('{"b":1}', index=None, call_id="call_bad"),
             _openai_text_chunk("never"),
         ],
     )

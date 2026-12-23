@@ -404,6 +404,7 @@ class TestProviderQuotasRoute:
         op_store = MagicMock(name="operational_store")
         op_store.list_provider_keys_full = AsyncMock(return_value=[])
         op_store.list_disabled_provider_env_keys = AsyncMock(return_value=[])
+        op_store.list_disabled_providers = AsyncMock(return_value=[])
         op_store.list_provider_keys = AsyncMock(return_value=[])
         op_store.get_setting = AsyncMock(return_value=None)
         services = AppServices(

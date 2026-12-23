@@ -394,11 +394,14 @@ async def cancel_broadcast(
     pool=Depends(get_db_pool),
     op_store=Depends(get_operational_store),
 ):
-    """Cancel a scheduled broadcast. Returns 409 if not in 'scheduled' status.
+    """Cancel a scheduled broadcast, or stop one that is sending. 409 once it has ended.
 
     One statement checks and changes the status, as the claim in
-    :func:`serving.utils.email_scheduler.execute_broadcast` does, so of a
-    cancellation and a send only one succeeds.
+    :func:`serving.utils.email_scheduler.execute_broadcast` does, so a
+    broadcast cancelled before that claim sends nothing. One cancelled while it
+    sends stops before its next batch: mail already sent stays sent, and the
+    batch in progress (at most ``BATCH_SIZE`` recipients) still goes out. This
+    also ends a broadcast whose process was killed while it was sending.
     """
     if pool is None or op_store is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -406,7 +409,7 @@ async def cancel_broadcast(
     async with pool.acquire() as conn:
         cancelled = await conn.fetchrow(
             "UPDATE email_broadcasts SET status = 'cancelled' "
-            "WHERE id = $1 AND status = 'scheduled' RETURNING id",
+            "WHERE id = $1 AND status IN ('scheduled', 'sending') RETURNING id",
             broadcast_id,
         )
         if cancelled is None:

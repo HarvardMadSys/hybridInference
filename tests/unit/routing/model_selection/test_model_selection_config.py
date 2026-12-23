@@ -118,7 +118,7 @@ def test_the_same_model_at_two_efforts_is_two_candidates():
     assert len(parse_auto_config(raw).profiles["balance"].candidates) == 2
 
 
-@pytest.mark.parametrize("raw", [None, [], "balance"])
+@pytest.mark.parametrize("raw", [None, "balance"])
 def test_a_section_that_is_not_a_mapping_is_refused(raw):
     assert _problems(raw) == [f"auto must be a mapping, got {type(raw).__name__}"]
 

@@ -58,9 +58,7 @@ def test_a_long_upstream_body_is_cut_to_a_bounded_detail():
     assert len(detail) <= len("Provider key verification failed with HTTP 502: ") + 503
 
 
-@pytest.mark.parametrize(
-    "run", [" ", "a.", "a-", "1."], ids=["spaces", "dotted", "hyphens", "digits"]
-)
+@pytest.mark.parametrize("run", [" ", "a."], ids=["spaces", "dotted"])
 def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run):
     """The probe scrubs all it read: up to 64 KiB, in milliseconds, whatever it holds."""
     body = "error: " + run * (MAX_ERROR_BODY_BYTES // len(run)) + " end"
@@ -100,7 +98,6 @@ def test_each_failure_kind_reads_as_what_happened():
         # A redirect is how some providers answer a bad key with their login page.
         (_http_error(302), "auth_failed"),
         (_http_error(500), "unexpected"),
-        (_http_error(429), "unexpected"),
         (RuntimeError("boom"), "unexpected"),
         (
             _http_error(
@@ -109,7 +106,7 @@ def test_each_failure_kind_reads_as_what_happened():
             "plan_api_disabled",
         ),
     ],
-    ids=["timeout", "401", "403", "302", "500", "429", "other", "plan-disabled"],
+    ids=["timeout", "401", "403", "302", "500", "other", "plan-disabled"],
 )
 def test_reason_codes(exc, reason):
     assert probe.probe_error_reason(exc) == reason

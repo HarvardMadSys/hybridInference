@@ -36,8 +36,7 @@ FOUR_PLACES = Decimal("0.0001")
 @asynccontextmanager
 async def cny_store():
     """A store on a scratch database whose ledger is in CNY, with its pool."""
-    async with migrations.scratch_database() as name:
-        await migrations.upgrade(name)
+    async with migrations.migrated_database() as name:
         async with migrations.connected(name) as conn:
             for key in ("accounting:policy", "accounting:migration"):
                 await conn.execute(

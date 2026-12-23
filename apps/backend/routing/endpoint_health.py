@@ -150,8 +150,8 @@ _ACCOUNT_LIMIT_STATUSES = frozenset({429})
 # Upstream statuses that can only mean the *gateway's* configured credential was
 # rejected, whoever the provider is. The client's own credential is validated by
 # serving.servers.auth before routing, so by the time an adapter runs the only
-# credential in play is the one this deployment configured (models.yaml
-# ``api_keys:``). 401 (WWW-Authenticate) and 407 (Proxy-Authenticate) are
+# credential in play is the one this deployment configured (a
+# catalog route's ``api_keys``). 401 (WWW-Authenticate) and 407 (Proxy-Authenticate) are
 # unambiguous credential challenges, so an outage here is 100% fatal for every
 # user until an operator fixes the key — never a per-request client mistake.
 #
@@ -194,7 +194,7 @@ _AUTH_ALERT_COOLDOWN_SEC = 300
 # comparison the breaker needs.
 _MIN_ALERT_GAP_SEC = MIN_ALERT_GAP.total_seconds()
 
-# The ``state_changes.circuit_open`` block of alerts.yaml, installed at startup
+# The ``state_changes.circuit_open`` block of the alert rules, installed at startup
 # by ``serving.servers.bootstrap`` and read here on every page. Four fields
 # matter to this module:
 #
@@ -208,7 +208,7 @@ _MIN_ALERT_GAP_SEC = MIN_ALERT_GAP.total_seconds()
 #   window running dry.
 # ``enabled`` — whether the circuit-open page is raised at all.
 # ``cooldown_sec`` — the spacing between repeats of one provider's page, which
-#   until now was a literal 300 here and ignored whatever alerts.yaml asked for.
+#   until now was a literal 300 here and ignored whatever the alert rules asked for.
 # ``settle_sec`` — how long a circuit must stay closed before its incident
 #   closes and "Recovered" is posted, so a flapping endpoint is one incident.
 

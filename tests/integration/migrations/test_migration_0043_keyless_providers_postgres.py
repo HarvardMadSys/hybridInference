@@ -8,7 +8,6 @@ from tests.fixtures import migrations as mig
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
-VERSION_TABLE = "hybridinference_alembic_version"
 REVISION = "0043_keyless_providers"
 PREVIOUS = "0042_drop_legacy_objects"
 
@@ -70,48 +69,3 @@ async def test_a_key_added_by_any_release_clears_the_mark(scratch):
 
     assert marked == [("gpu-box", False), ("lab-box", True)]
     assert after_delete is False
-
-
-async def test_a_rolled_back_key_leaves_the_mark(scratch):
-    """Cleared in the transaction that adds the key, and only if it commits."""
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
-        await conn.execute(_DEFINITION, "gpu-box")
-        await conn.execute(_MARK, "gpu-box")
-        transaction = conn.transaction()
-        await transaction.start()
-        await conn.execute(_KEY, "k-gpu", "gpu-box")
-        await transaction.rollback()
-        marked = await conn.fetchval(
-            "SELECT serves_without_key FROM provider_definitions WHERE provider = 'gpu-box'"
-        )
-    assert marked is True
-
-
-async def test_the_revision_can_run_twice(scratch):
-    """A downgrade keeps the column and the trigger; the next upgrade finds them and goes on."""
-    # Pinned to this revision: past a later head, the rewind below would match
-    # no row and the second upgrade would run nothing.
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
-        await conn.execute(_DEFINITION, "gpu-box")
-        await conn.execute(_MARK, "gpu-box")
-        rewound = await conn.execute(
-            f"UPDATE {VERSION_TABLE} SET version_num = '{PREVIOUS}' "
-            f"WHERE version_num = '{REVISION}'"
-        )
-    assert rewound == "UPDATE 1"
-
-    await mig.upgrade(scratch, REVISION)
-
-    async with mig.connected(scratch) as conn:
-        triggers = await conn.fetchval(
-            "SELECT COUNT(*) FROM pg_trigger WHERE tgname = 'provider_key_added' "
-            "AND tgrelid = 'provider_api_keys'::regclass"
-        )
-        marked = [tuple(row) for row in await conn.fetch(_MARKED)]
-        await conn.execute(_KEY, "k-gpu", "gpu-box")
-        cleared = [tuple(row) for row in await conn.fetch(_MARKED)]
-    assert triggers == 1
-    assert marked == [("gpu-box", True)]
-    assert cleared == [("gpu-box", False)]

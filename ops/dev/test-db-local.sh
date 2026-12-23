@@ -186,9 +186,10 @@ case "${cmd}" in
     up
     export_env
     lock_database
-    # The name and "<name>_gw<digits>", matched literally (never as a pattern).
-    owned="datname = :'name' OR (starts_with(datname, :'name' || '_gw') \
-      AND substr(datname, length(:'name') + 4) ~ '^[0-9]+$')"
+    # The name, "<name>_gw<digits>", and the migrated templates a killed run
+    # left beside either, matched literally (never as a pattern).
+    owned="starts_with(datname, :'name') \
+      AND substr(datname, length(:'name') + 1) ~ '^(_gw[0-9]+)?(_template_[0-9a-f]+)?$'"
     docker exec -i "${CONTAINER}" psql -U postgres -qAtX -v ON_ERROR_STOP=1 \
       -v name="${TEST_DB_NAME}" <<SQL
 SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM pg_database WHERE ${owned}

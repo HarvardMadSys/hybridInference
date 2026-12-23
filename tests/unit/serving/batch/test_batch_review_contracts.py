@@ -118,7 +118,7 @@ async def test_native_batch_version_reaches_wire_without_leaking_scope(monkeypat
             "usage": {"input_tokens": 1, "output_tokens": 2},
         }
     )
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", wire)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", wire)
     result = await dispatch.dispatch_item(
         app=app,
         services=services,

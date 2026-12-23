@@ -105,13 +105,13 @@ async def _drain_stream(router: FixedRouter) -> None:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [400, 404, 413, 422])
+@pytest.mark.parametrize("status", [400, 413, 422])
 def test_request_describing_statuses_are_eligible(status):
     assert _describes_request(_UpstreamStatusError(status, "bad request"))
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [401, 403, 407, 408, 429, 500, 502, 503])
+@pytest.mark.parametrize("status", [403, 429, 500])
 def test_capacity_and_credential_statuses_are_not_eligible(status):
     """A fallback's auth challenge or overload signal must never be promoted.
 

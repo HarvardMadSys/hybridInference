@@ -24,8 +24,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 DOCS = Path(__file__).resolve().parents[3] / "docs"
 EXTRA = DOCS / "_extra"
 REDIRECTS = EXTRA / "_redirects"
@@ -94,27 +92,22 @@ def test_redirect_file_is_present_and_wired() -> None:
     )
 
 
-@pytest.mark.parametrize("source,target,status", _rules())
-def test_every_target_is_a_page_we_build(source: str, target: str, status: str) -> None:
-    assert status in {"301", "302", "308"}, f"{source}: unexpected status {status}"
-    slug = _slug(target)
-    if slug is None:
-        return
-    assert slug in _pages(), (
-        f"{source} redirects to {target}, but no docs/{slug}.md|.rst "
-        "exists — the reader lands on the site index with a 200"
-    )
+def test_every_target_is_a_page_we_build() -> None:
+    pages = _pages()
+    problems = []
+    for source, target, status in _rules():
+        slug = _slug(target)
+        if status not in {"301", "302", "308"}:
+            problems.append(f"{source}: unexpected status {status}")
+        elif slug is not None and slug not in pages:
+            problems.append(f"{source} redirects to {target}, but no docs/{slug}.md|.rst exists")
+    assert not problems, f"a reader would land on the site index with a 200: {problems}"
 
 
-@pytest.mark.parametrize("source,target,status", _rules())
-def test_no_source_shadows_a_live_page(source: str, target: str, status: str) -> None:
-    slug = _slug(source)
-    if slug is None:
-        return
-    assert slug not in _pages(), (
-        f"{source} is redirected away, but docs/{slug} is a page this "
-        "repository still builds — the redirect makes it unreachable"
-    )
+def test_no_source_shadows_a_live_page() -> None:
+    pages = _pages()
+    shadowed = [source for source, _, _ in _rules() if _slug(source) in pages]
+    assert not shadowed, f"these redirects make a page we still build unreachable: {shadowed}"
 
 
 def test_rename_rules_cover_the_translated_tree() -> None:

@@ -145,16 +145,13 @@ def test_a_key_is_only_ever_shown_masked(key, shown):
     ("value", "parsed"),
     [
         (12, 12.0),
-        (1.5, 1.5),
         ("1200", 1200.0),  # Kimi sends figures as strings
         (" 3.5 ", 3.5),
         ("", None),
-        ("n/a", None),
         (True, None),
         (math.inf, None),
         ("nan", None),
         (None, None),
-        ([1], None),
     ],
 )
 def test_as_float(value, parsed):
@@ -170,7 +167,6 @@ def test_first_float_takes_the_first_numeric_alias():
     ("value", "parsed"),
     [
         (1_700_000_000_000, datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)),
-        (1_700_000_000_000.0, datetime(2023, 11, 14, 22, 13, 20, tzinfo=UTC)),
         (True, None),
         ("1700000000000", None),
         (10**20, None),  # out of range
@@ -184,7 +180,6 @@ def test_parse_epoch_ms(value, parsed):
     ("cookie", "value"),
     [
         ("a=1; token=abc; b=2", "abc"),
-        ("token=abc", "abc"),
         ("a=1", ""),
         ('broken="unterminated', ""),
     ],

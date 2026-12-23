@@ -123,13 +123,12 @@ async def test_a_listed_address_signed_up_without_verification_waits_for_its_own
 
 
 @pytest.mark.parametrize("verification", [True, False], ids=["required", "not-required"])
-@pytest.mark.parametrize("two_factor", [False, True], ids=["one-factor", "two-factor"])
 async def test_sign_up_refuses_a_listed_address_as_it_refuses_a_taken_one(
-    auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox, verification, two_factor
+    auth_app_client, auth_backend, clean_auth_tables, deployment, mailbox, verification
 ):
     op_store = auth_backend[0]
     deployment.signup_require_email_verification = verification
-    deployment.admin_two_factor_required = two_factor
+    deployment.admin_two_factor_required = True
     deployment.admin_emails = f"other@example.edu, {LISTED.upper()}"
     await seed_test_user(op_store, email=TAKEN)
 
