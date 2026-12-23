@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any
 from serving.storage.bounded_log import LOGGED_CONTENT_MAX_CHARS, elide_middle
 from serving.storage.erasure_fence import api_logs_fence_keys, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
-from serving.storage.utils import strip_null_bytes
+from serving.storage.utils import clamp_int32, strip_null_bytes
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -128,7 +128,6 @@ BREAKDOWN_LIMIT = 20
 #: Versions a summary lists at most, the newest first.
 VERSIONS_LIMIT = 50
 
-_INT32_MAX = 2**31 - 1
 _MAX_COST = Decimal("9999.99999999")
 _COST_QUANTUM = Decimal("0.00000001")
 _HASH_CONTEXT = b"experiment-response-hash"
@@ -631,7 +630,7 @@ def answer_hash(text: str, key: bytes) -> int:
 
 def _clean_text(text: str) -> str:
     """*text* as PostgreSQL TEXT takes it: no null bytes, no lone surrogates."""
-    text = strip_null_bytes(text)
+    text = text.replace("\x00", "")
     if text.isascii():
         return text
     return text.encode("utf-8", "replace").decode("utf-8")
@@ -650,16 +649,6 @@ def _label(text: str | None) -> str | None:
     byte in it would fail the whole write, and its length is the provider's.
     """
     return _bounded(text, LABEL_MAX_CHARS)
-
-
-def _int32(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return max(-_INT32_MAX, min(_INT32_MAX, number))
 
 
 def _cost(value: Any) -> Decimal | None:
@@ -810,7 +799,7 @@ class ExperimentStore:
             "user_id": sample.user_id,
             "credential_owner_id": sample.credential_owner_id,
             "role": sample.role,
-            "prompt_chars": _int32(sample.prompt_chars),
+            "prompt_chars": clamp_int32(sample.prompt_chars),
             "decline_reason": sample.decline_reason,
             "target_mode": sample.target_mode,
             "target_model": sample.target_model,
@@ -829,16 +818,16 @@ class ExperimentStore:
                 {
                     f"{arm}_endpoint_id": _label(outcome.endpoint_id),
                     f"{arm}_served_model_id": _label(outcome.served_model_id),
-                    f"{arm}_latency_ms": _int32(outcome.latency_ms),
-                    f"{arm}_ttft_ms": _int32(outcome.ttft_ms),
-                    f"{arm}_prompt_tokens": _int32(outcome.prompt_tokens),
-                    f"{arm}_completion_tokens": _int32(outcome.completion_tokens),
-                    f"{arm}_reasoning_tokens": _int32(outcome.reasoning_tokens),
-                    f"{arm}_cache_read_tokens": _int32(outcome.cache_read_tokens),
+                    f"{arm}_latency_ms": clamp_int32(outcome.latency_ms),
+                    f"{arm}_ttft_ms": clamp_int32(outcome.ttft_ms),
+                    f"{arm}_prompt_tokens": clamp_int32(outcome.prompt_tokens),
+                    f"{arm}_completion_tokens": clamp_int32(outcome.completion_tokens),
+                    f"{arm}_reasoning_tokens": clamp_int32(outcome.reasoning_tokens),
+                    f"{arm}_cache_read_tokens": clamp_int32(outcome.cache_read_tokens),
                     f"{arm}_cost_usd": _cost(outcome.cost_usd),
                     f"{arm}_finish_reason": _label(outcome.finish_reason),
                     f"{arm}_error": _bounded(outcome.error, ERROR_MAX_CHARS),
-                    f"{arm}_response_chars": _int32(
+                    f"{arm}_response_chars": clamp_int32(
                         outcome.response_chars
                         if outcome.response_chars is not None or text is None
                         else len(text)
@@ -854,14 +843,14 @@ class ExperimentStore:
                 }
             )
             if arm == "primary":
-                values["primary_status_code"] = _int32(outcome.status_code)
+                values["primary_status_code"] = clamp_int32(outcome.status_code)
         shadow = sample.shadow or _NO_ARM
         values.update(
             {
                 "shadow_status": shadow.status,
-                "shadow_status_code": _int32(shadow.status_code),
+                "shadow_status_code": clamp_int32(shadow.status_code),
                 "shadow_error_class": _label(shadow.error_class),
-                "shadow_started_after_ms": _int32(shadow.started_after_ms),
+                "shadow_started_after_ms": clamp_int32(shadow.started_after_ms),
             }
         )
         return values

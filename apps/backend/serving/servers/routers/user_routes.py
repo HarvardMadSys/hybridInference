@@ -397,23 +397,8 @@ def mask_key_prefix(key_prefix: str) -> str:
     return f"{key_prefix}{'*' * 20}"
 
 
-@router.get("/me", response_model=UserInfo)
-async def get_current_user_info(
-    current_user=Depends(get_current_user),
-    op_store=Depends(get_operational_store),
-) -> UserInfo:
-    """Get current user information.
-
-    Returns user profile including email, role, status, and account creation date.
-    """
-    if not op_store:
-        raise HTTPException(status_code=500, detail="Database not available")
-
-    user_row = await op_store.get_user_by_id(current_user["user_id"])
-
-    if not user_row:
-        raise UserNotFoundError(current_user["user_id"])
-
+async def _user_info(op_store: Any, user_row: dict[str, Any]) -> UserInfo:
+    """Describe the signed-in account of *user_row* to the console."""
     membership = await organizations.membership_of(op_store, user_row["id"])
     sso_only = organizations.is_sso_only(user_row, membership)
     # An account with neither a password nor a verified phone confirms
@@ -439,7 +424,7 @@ async def get_current_user_info(
         role=user_row["role"] or "free",
         status=user_row["status"],
         email_verified=user_row["email_verified"],
-        is_admin=current_user.get("is_admin", False),
+        is_admin=user_row["role"] == "admin",
         created_at=user_row["created_at"],
         last_login_at=user_row["last_login_at"],
         locale=_extract_locale_preference(_coerce_preferences(user_row.get("preferences"))),
@@ -457,6 +442,26 @@ async def get_current_user_info(
         sso_only=sso_only,
         research_consent_required=await research_consent.consent_pending(op_store, user_row),
     )
+
+
+@router.get("/me", response_model=UserInfo)
+async def get_current_user_info(
+    current_user=Depends(get_current_user),
+    op_store=Depends(get_operational_store),
+) -> UserInfo:
+    """Get current user information.
+
+    Returns user profile including email, role, status, and account creation date.
+    """
+    if not op_store:
+        raise HTTPException(status_code=500, detail="Database not available")
+
+    user_row = await op_store.get_user_by_id(current_user["user_id"])
+
+    if not user_row:
+        raise UserNotFoundError(current_user["user_id"])
+
+    return await _user_info(op_store, user_row)
 
 
 @router.post("/research-consent", response_model=ResearchConsentResponse)
@@ -1299,6 +1304,8 @@ async def get_usage(
     # Read today's spend from the op store counter — same source used by quota enforcement
     try:
         spent_today = await op_store.get_user_cost_today(current_user["user_id"])
+    except DatabaseBusyError:
+        raise
     except Exception as exc:
         logger.warning(
             "Failed to query daily cost counter for user_id=%s: %s",
@@ -1511,24 +1518,7 @@ async def update_profile(
 
     logger.info(f"Profile updated for user: {current_user['user_id']}")
 
-    return UserInfo(
-        id=user_row["id"],
-        email=user_row["email"],
-        login_name=user_row.get("login_name"),
-        phone=user_row.get("phone"),
-        phone_verified=user_row.get("phone_verified", False),
-        has_password=bool(user_row.get("password_hash")),
-        user_name=user_row["user_name"],
-        avatar_url=await op_store.get_user_avatar(user_row["id"]),
-        role=user_row["role"] or "free",
-        status=user_row["status"],
-        email_verified=user_row["email_verified"],
-        is_admin=(user_row["role"] or "free") == "admin",
-        created_at=user_row["created_at"],
-        last_login_at=user_row["last_login_at"],
-        sso_only=await organizations.signs_in_through_sso_only(op_store, user_row),
-        research_consent_required=await research_consent.consent_pending(op_store, user_row),
-    )
+    return await _user_info(op_store, user_row)
 
 
 @router.post("/change-password", response_model=ChangePasswordResponse)

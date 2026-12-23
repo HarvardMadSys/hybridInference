@@ -86,7 +86,11 @@ def attempt_record(
 
 
 def merge_attempt_history(response: dict[str, Any], attempts: list[dict[str, Any]]) -> None:
-    """Merge every earlier attempt into the answer's routing metadata."""
+    """Put every earlier attempt ahead of the serving pool's own in the routing metadata.
+
+    The list is in the order the attempts ran: its first entry is read as the
+    failure that started the fallback.
+    """
     if not attempts:
         return
     routing = response.get("_routing")
@@ -96,8 +100,8 @@ def merge_attempt_history(response: dict[str, Any], attempts: list[dict[str, Any
     routing.setdefault("fallback", True)
     existing = routing.get("failed_attempts")
     routing["failed_attempts"] = [
-        *(existing if isinstance(existing, list) else []),
         *attempts,
+        *(existing if isinstance(existing, list) else []),
     ]
 
 

@@ -1234,17 +1234,20 @@ msgstr ""
 
 #: ../operator/deployment.md:439
 msgid ""
-"Any configured store is down, the process is draining, or Kubernetes "
-"proxy discovery has no fresh proxy set. Use it for readiness"
-msgstr "任一已配置的存储不可用、进程正在排空，或 Kubernetes 代理发现没有新鲜的代理集合。用它做就绪检查"
+"Any configured store is down, the database was unreachable at startup, "
+"the process is draining, or Kubernetes proxy discovery has no fresh proxy"
+" set. Use it for readiness"
+msgstr "任一已配置的存储不可用、数据库在启动时无法连接、进程正在排空，或 Kubernetes 代理发现没有新鲜的代理集合。用它做就绪检查"
 
 #: ../operator/deployment.md:440
 msgid "`/health/deep`"
 msgstr ""
 
 #: ../operator/deployment.md:440
-msgid "Every configured store is down. It also reports each endpoint's health"
-msgstr "所有已配置的存储都不可用。它还会报告每个端点的健康状况"
+msgid ""
+"Every configured store is down, or the database was unreachable at "
+"startup. It also reports each endpoint's health"
+msgstr "所有已配置的存储都不可用，或者数据库在启动时无法连接。它还会报告每个端点的健康状况"
 
 #: ../operator/deployment.md:442
 msgid ""

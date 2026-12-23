@@ -191,6 +191,33 @@ async def test_a_streamed_answer_keeps_the_upstream_logprobs():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_a_stream_keeps_the_logprobs_of_tokens_without_text():
+    """Part of a character, or the stop token: a token with logprobs and no text."""
+    tokens = [{**_TOKEN, "token": name} for name in ("b1", "b2", "eos")]
+    adapter = _adapter("logprobs")
+
+    async def _stream_post(*, url, json, headers, timeout):
+        yield _chunk("", logprobs={"content": [tokens[0]]})
+        yield _chunk("é", logprobs={"content": [tokens[1]]})
+        yield _chunk("", logprobs={"content": [tokens[2]]}, finish_reason="stop")
+        yield "data: [DONE]"
+
+    adapter.http.stream_post = _stream_post
+    frames = [
+        json.loads(frame[6:])["choices"][0]
+        async for frame in adapter.stream_chat_completion(
+            [{"role": "user", "content": "hi"}], stream=True, logprobs=True
+        )
+        if frame.startswith("data: {")
+    ]
+
+    relayed = [t["token"] for c in frames if c.get("logprobs") for t in c["logprobs"]["content"]]
+    assert relayed == ["b1", "b2", "eos"]
+    assert [c["finish_reason"] for c in frames if c["finish_reason"]] == ["stop"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_a_buffered_stream_joins_the_logprobs_of_every_chunk():
     second = {**_TOKEN, "token": "!"}
 

@@ -503,6 +503,56 @@ class TestModelRouterRegistry:
         assert set(router._endpoint_adapter) == {"routed-by-routewise:api"}
         assert router._probe_lease_key() == "routewise-probe:routed-by-routewise"
 
+    def test_refresh_route_tables_reaches_every_router_after_one_fails(self):
+        """One model's invalid routes must not keep another model on its old weights."""
+        from types import SimpleNamespace
+
+        from routing.model_router_registry import ModelRouterRegistry
+        from routing.routers import FixedRouter
+        from tests.fixtures.routewise import _make_adapter
+
+        overrides: dict[str, dict[str, float]] = {}
+        fixed = FixedRouter()
+        # Two limits for one quota pool are refused, but a weight-0 route is not checked.
+        fixed.register_route(
+            "bad",
+            [
+                (
+                    _make_adapter(
+                        model_id="bad",
+                        provider_type="quota",
+                        endpoint_id=endpoint_id,
+                        quota={"limit": limit},
+                        quota_pool="shared",
+                    ),
+                    weight,
+                )
+                for endpoint_id, limit, weight in (("bad:a", 5, 1.0), ("bad:b", 9, 0.0))
+            ],
+        )
+        fixed.register_route(
+            "good",
+            [
+                (_make_adapter(model_id="good", endpoint_id=endpoint_id), 1.0)
+                for endpoint_id in ("good:a", "good:b")
+            ],
+        )
+        fixed.weight_override_resolver = SimpleNamespace(
+            get_snapshot_for_model=lambda model_id: overrides.get(model_id, {})
+        )
+        reg = ModelRouterRegistry(
+            {"bad": {"router": "routewise"}, "good": {"router": "routewise"}},
+            shared_fixed_router=fixed,
+        )
+        reg.get_router("bad")
+        good = reg.get_router("good")
+
+        overrides.update(bad={"bad:b": 1.0}, good={"good:b": 0.0})
+        with pytest.raises(ValueError, match="quota_pool"):
+            reg.refresh_route_tables()
+
+        assert [c.endpoint_id for c in good.route_candidates["good"]] == ["good:a"]
+
     def test_refresh_route_tables_deduplicates_aliases_and_uses_public_capability(self):
         from routing.model_router_registry import ModelRouterRegistry
 

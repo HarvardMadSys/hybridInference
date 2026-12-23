@@ -8,16 +8,13 @@ instead of falling to zero, and the totals say from which day they count.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
 
+import asyncpg
 import pytest
 import pytest_asyncio
 
 from serving.analytics import public_stats as ps
 from tests.fixtures import postgres
-
-if TYPE_CHECKING:
-    import asyncpg
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -327,3 +324,49 @@ async def test_the_job_names_the_models_the_stored_catalog_offers(monkeypatch, c
     models = json.loads(capsys.readouterr().out)["models"]
     assert [item["name"] for item in models["items"]] == ["open-model"]
     assert models["other"]["requests"] == 1
+
+
+async def _run_at(connection, now: datetime) -> dict:
+    retention: list[ps.RetentionWrite] = []
+    payload = await ps.compute_snapshot(connection, now=now, retention_out=retention)
+    await ps.store_snapshot(connection, payload, retention[0])
+    return payload
+
+
+async def test_a_closed_week_whose_sample_failed_is_sampled_again(conn):
+    class _FailingSample(_Recording):
+        async def fetch(self, sql: str, *args):
+            if "jsonb_array_elements" in sql:
+                raise asyncpg.QueryCanceledError("statement timeout")
+            return await super().fetch(sql, *args)
+
+    await _message(conn, W3 + timedelta(hours=1), "cai", _FRENCH[0], 0)
+    await _run_at(conn, W3 + timedelta(days=1))
+    # The rest of the week, and a first run after it closed that cannot read it.
+    for n, text in enumerate(_GERMAN):
+        await _message(conn, W3 + timedelta(days=3, hours=n), "ben", text, n)
+    closed = W3 + timedelta(weeks=1, hours=3)
+    failed = await _run_at(_FailingSample(conn), closed)
+    assert [item["code"] for item in failed["languages"]["items"]] == ["fr"]
+
+    later = await _run_at(conn, closed + timedelta(days=1))
+
+    assert {item["code"] for item in later["languages"]["items"]} == {"fr", "de"}
+    assert later["languages"]["messages_sampled"] == 3
+
+
+async def test_a_country_placed_on_two_continents_in_one_week_is_one_country(conn):
+    await _request(conn, W2 + timedelta(hours=1))
+    await _country(conn, W1, "FRA", "EU", 1)
+    await _country(conn, W2 + timedelta(hours=1), "TUR", "AS", 5)
+    await _country(conn, W2 + timedelta(hours=2), "TUR", "EU", 7)
+
+    payload = await _run(conn)
+
+    rows = await conn.fetch(
+        "SELECT country_code, continent_code, requests FROM api_log_retained_country "
+        "WHERE week = $1",
+        W2.date(),
+    )
+    assert [tuple(row) for row in rows] == [("TUR", "EU", 12)]
+    assert payload["countries"]["weekly"][0]["any"] == 1

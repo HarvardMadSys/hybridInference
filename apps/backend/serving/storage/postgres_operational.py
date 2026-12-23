@@ -37,6 +37,7 @@ from serving.exceptions import (
     APIKeyLimitReachedError,
     ApplicationAccountLimitReachedError,
     HardDeleteStateChanged,
+    KeyOwnerDeletedError,
     KeyOwnerSuspendedError,
     LoginNameTakenError,
     PreferencesTooLargeError,
@@ -75,7 +76,12 @@ from serving.storage.phone_auth import PostgresPhoneAuthMixin
 from serving.storage.pools import SingleConnectionPool, request_connection
 from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
-from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
+from serving.storage.user_tags import (
+    PostgresUserTagsMixin,
+    tag_daily_cap_sql,
+    tag_daily_caps,
+    user_tags_join,
+)
 from serving.user_tags import tighten_identity
 from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import mask_provider_key
@@ -106,14 +112,17 @@ logger = get_logger(__name__)
 # (``o:<organization id>``) for the month: the one period an organization has
 # a limit for. The membership is read here, when the cost is written, so the
 # organization's counter holds what its members were charged while they were
-# its members. The rows go in one order, so two batches that share an
-# organization lock its counter alike.
+# its members.
+#
+# Each table's rows go in one order, so two batches that share accounts, keys
+# or an organization lock their counters alike and never deadlock.
 _COST_INCREMENT_WRITES = """
 account_rows AS (
     INSERT INTO user_daily_cost AS c (user_id, day, cost_usd, requests, last_request_at)
     SELECT user_id, day, SUM(cost_usd), SUM(requests), NOW()
     FROM batch
     GROUP BY user_id, day
+    ORDER BY user_id, day
     ON CONFLICT (user_id, day) DO UPDATE SET
         cost_usd = c.cost_usd + EXCLUDED.cost_usd,
         requests = c.requests + EXCLUDED.requests,
@@ -125,6 +134,7 @@ key_rows AS (
     FROM batch
     WHERE key_id IS NOT NULL
     GROUP BY key_id, day
+    ORDER BY key_id, day
     ON CONFLICT (key_id, day) DO UPDATE SET
         cost_usd = k.cost_usd + EXCLUDED.cost_usd,
         requests = k.requests + EXCLUDED.requests,
@@ -195,6 +205,7 @@ account_rows AS (
            SUM(requests), NOW()
     FROM batch
     GROUP BY user_id, day
+    ORDER BY user_id, day
     ON CONFLICT (user_id, day) DO UPDATE SET
         cost_amount = {total},
         cost_usd = {total} / {rate}::numeric,
@@ -212,6 +223,7 @@ key_rows AS (
     FROM batch
     WHERE key_id IS NOT NULL
     GROUP BY key_id, day
+    ORDER BY key_id, day
     ON CONFLICT (key_id, day) DO UPDATE SET
         cost_amount = {total},
         accounting_currency = EXCLUDED.accounting_currency,
@@ -1110,6 +1122,15 @@ async def reconcile_key_quota_copies(conn: asyncpg.Connection) -> int:
 _LOGIN_NAME_INDEX = "idx_users_login_name"
 
 
+#: Revokes the keys an ``AND`` appended to it selects, with the time of it: an
+#: organization is shown a member's revoked key by that time
+#: (``serving.organizations``). A key revoked before keeps its own.
+_REVOKE_KEYS_SQL = (
+    "UPDATE api_keys SET status = 'revoked', revoked_at = COALESCE(revoked_at, NOW()) "
+    "WHERE status <> 'revoked'"
+)
+
+
 async def _insert_key(
     conn: asyncpg.Connection,
     *,
@@ -1153,13 +1174,16 @@ async def _insert_key(
         metadata = json.dumps(metadata)
 
     await _lock_account_keys(conn, user_id)
-    # A suspension revokes every key of the account under this lock. A create
-    # that waited for it (a delete of the account's organization holds the lock
-    # of all accounts) would insert a live key after that, on a suspended
-    # account. An id with no account row, which an administrator may mint a key
-    # for, is not refused.
-    if await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id) == "suspended":
+    # A suspension or a deletion revokes every key of the account under this
+    # lock. A create that waited for it (a delete of the account's organization
+    # holds the lock of all accounts) would insert a live key after that, one
+    # that works once the account is resumed. An id with no account row, which
+    # an administrator may mint a key for, is not refused.
+    owner_status = await conn.fetchval("SELECT status FROM users WHERE id = $1", user_id)
+    if owner_status == "suspended":
         raise KeyOwnerSuspendedError
+    if owner_status == "deleted":
+        raise KeyOwnerDeletedError
     # The status and expiry an administrator set on the account's keys are the
     # account's (``update_key``). Suspended keys are not active ones, so the
     # ceiling below would not stop a key that undoes their suspension, and a
@@ -1761,9 +1785,7 @@ class PostgresOperationalStore(
             ids,
             *columns.values(),
         )
-        await conn.execute(
-            "UPDATE api_keys SET status = 'revoked' WHERE user_id = ANY($1::text[])", ids
-        )
+        await conn.execute(f"{_REVOKE_KEYS_SQL} AND user_id = ANY($1::text[])", ids)
         await conn.execute(
             "UPDATE auth_sessions SET revoked = TRUE "
             "WHERE user_id = ANY($1::text[]) AND revoked IS NOT TRUE",
@@ -1832,8 +1854,7 @@ class PostgresOperationalStore(
             if role is not None:
                 details["role"] = role
             await conn.execute(
-                "UPDATE api_keys SET status = 'revoked' "
-                "WHERE (account_id = $1 OR user_id = $1) AND status = 'active'",
+                f"{_REVOKE_KEYS_SQL} AND (account_id = $1 OR user_id = $1) AND status = 'active'",
                 user_id,
             )
             await self._forget_phone_challenges(conn, user_id, erase_attempts=False)
@@ -2209,7 +2230,8 @@ class PostgresOperationalStore(
           today/month spend in api_logs meets the threshold (USD).
         - ``quota_state``: ``"default"`` / ``"custom"`` filter via EXISTS on
           api_keys; ``"near"`` (>=80% of daily quota) / ``"over"`` (>=100%)
-          compare today's api_logs spend against the active key's quota.
+          compare today's api_logs spend against the active key's quota, or
+          a lower one of the account's tags.
         - ``provider``: keep only users who hit ``provider`` in api_logs in
           the last 30 days. Uses the ``provider`` column on api_logs.
         - ``active_within_hours``: ``users.last_login_at`` must be within the
@@ -2351,21 +2373,34 @@ class PostgresOperationalStore(
             )
             filter_params.append(policy.from_usd(min_cost_today))
         if quota_state in ("near", "over"):
-            # threshold: 0.80 for near, 1.00 for over.
+            # The quota is the one the gate holds the account to: a tag's when
+            # it is lower than the account's, or than the default that an unset
+            # one stands for.
             threshold = "0.80" if quota_state == "near" else "1.00"
+            async with self._pool.acquire() as conn:
+                tag_names, tag_caps = await tag_daily_caps(conn)
+            tags_idx = len(filter_params) + 1
             where_clauses.append(
                 f"EXISTS ("
-                f"  SELECT 1 FROM api_keys kq "
-                f"  WHERE kq.account_id = u.id "
-                f"    AND kq.status = 'active' "
-                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) IS NOT NULL "
-                f"    AND COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) > 0 "
+                f"  SELECT 1 FROM ("
+                f"    SELECT CASE WHEN kt.tag_cap < COALESCE(kt.key_quota, ${tags_idx + 2}::numeric) "
+                f"                THEN kt.tag_cap ELSE kt.key_quota END AS daily "
+                f"    FROM (SELECT COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd) "
+                f"                   AS key_quota, "
+                f"                 {tag_daily_cap_sql('u.id', tags_idx, tags_idx + 1)} AS tag_cap "
+                f"          FROM api_keys kq "
+                f"          WHERE kq.account_id = u.id AND kq.status = 'active') kt"
+                f"  ) held "
+                f"  WHERE held.daily > 0 "
                 f"    AND COALESCE((SELECT SUM(COALESCE(cost_amount, cost_usd)) FROM api_logs l "
                 f"                  WHERE l.user_id = u.id "
                 f"                    AND l.timestamp >= (date_trunc('day', "
                 f"                        NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')"
-                f"                 ), 0) >= {threshold} * COALESCE(kq.quota_daily_cost_amount, kq.quota_daily_cost_usd)"
+                f"                 ), 0) >= {threshold} * held.daily"
                 f")"
+            )
+            filter_params.extend(
+                [tag_names, tag_caps, policy.from_usd(quota.DEFAULT_DAILY_QUOTA_USD)]
             )
         if anomaly:
             # Anomaly applies only to active users (status='active').
@@ -2630,16 +2665,18 @@ class PostgresOperationalStore(
         *,
         admin_id: str,
         note: str | None = None,
-    ) -> None:
-        """Set status='active', record reviewer and note."""
+    ) -> bool:
+        """Set status='active', record reviewer and note; False when no longer pending."""
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            status = await conn.execute(
                 "UPDATE users SET status = 'active', approval_note = $1, "
-                "reviewed_at = NOW(), reviewed_by = $2 WHERE id = $3",
+                "reviewed_at = NOW(), reviewed_by = $2 "
+                "WHERE id = $3 AND status = 'pending_approval'",
                 note,
                 admin_id,
                 user_id,
             )
+        return status == "UPDATE 1"
 
     async def approve_users(
         self,
@@ -2678,16 +2715,18 @@ class PostgresOperationalStore(
         *,
         admin_id: str,
         reason: str,
-    ) -> None:
-        """Set status='rejected', record reviewer and reason."""
+    ) -> bool:
+        """Set status='rejected', record reviewer and reason; False when no longer pending."""
         async with self._pool.acquire() as conn:
-            await conn.execute(
+            status = await conn.execute(
                 "UPDATE users SET status = 'rejected', approval_note = $1, "
-                "reviewed_at = NOW(), reviewed_by = $2 WHERE id = $3",
+                "reviewed_at = NOW(), reviewed_by = $2 "
+                "WHERE id = $3 AND status = 'pending_approval'",
                 reason,
                 admin_id,
                 user_id,
             )
+        return status == "UPDATE 1"
 
     # -- api keys ------------------------------------------------------------
 
@@ -2929,6 +2968,8 @@ class PostgresOperationalStore(
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            KeyOwnerDeletedError: The account is deleted, likewise (a
+                :class:`KeyOwnerSuspendedError`).
             AccountKeysSuspendedError: One of the account's unrevoked keys is
                 suspended (a :class:`KeyOwnerSuspendedError`).
             AccountKeysExpiredError: The soonest expiry of the account's
@@ -3355,11 +3396,8 @@ class PostgresOperationalStore(
         async with self._pool.acquire() as conn, conn.transaction():
             await _lock_account_keys(conn, account_id)
             revoked = await conn.fetchrow(
-                """
-                UPDATE api_keys SET status = 'revoked'
-                WHERE account_id = $1 AND key_prefix = $2 AND status = 'active'
-                RETURNING user_id
-                """,
+                f"{_REVOKE_KEYS_SQL} AND account_id = $1 AND key_prefix = $2 AND status = 'active' "
+                "RETURNING user_id",
                 account_id,
                 key_prefix,
             )
@@ -3616,6 +3654,8 @@ class PostgresOperationalStore(
                 continue
             set_parts.append(f"{col} = ${idx}")
             params.append(val)
+        if fields.get("status") == "revoked":
+            set_parts.append("revoked_at = NOW()")
         sql = (
             f"UPDATE api_keys SET {', '.join(set_parts)} WHERE user_id = $1 AND status <> 'revoked'"
         )
@@ -3644,7 +3684,7 @@ class PostgresOperationalStore(
                 await conn.execute("DELETE FROM api_key_daily_cost WHERE user_id = $1", user_id)
             else:
                 await conn.execute(
-                    "UPDATE api_keys SET status = 'revoked' WHERE user_id = $1",
+                    f"{_REVOKE_KEYS_SQL} AND user_id = $1",
                     user_id,
                 )
 
@@ -6029,7 +6069,7 @@ class PostgresOperationalStore(
         *,
         limit: int = 500,
     ) -> list[tuple[str, str, float, float]]:
-        """Return users whose today's spend has consumed their own key's quota.
+        """Return users whose today's spend has consumed the quota they are held to.
 
         Asks the question the gate asks, with the gate's own numbers: would
         this account's next request be refused? See
@@ -6044,7 +6084,9 @@ class PostgresOperationalStore(
         unexpired, user ``active``. A different join here would alert on a
         limit no request is ever measured against. An account may hold several
         such keys, each carrying the account's quota, so the join is a LATERAL
-        taking one of them: a user is never fanned out into several rows.
+        taking one of them: a user is never fanned out into several rows. A
+        tag's daily quota applies when it is the lower one, as
+        :func:`serving.user_tags.tighten_identity` applies it at the gate.
 
         **The predicate is the enforcer's** — ``spend +
         ESTIMATED_REQUEST_COST_USD > quota`` — but read carefully *whose*
@@ -6105,8 +6147,10 @@ class PostgresOperationalStore(
         # one whose behaviour actually changed — would be the row that fell
         # off. Overage is what a truncated list must keep.
         policy = get_accounting_policy()
-        comparison = "udc.cost_usd + $3::float8 > COALESCE(k.quota_daily_cost_usd, $2::float8)"
-        overage = "udc.cost_usd - COALESCE(k.quota_daily_cost_usd, $2::float8)"
+        # LEAST passes over the NULL cap of an account whose tags set none.
+        quota_usd = "LEAST(COALESCE(k.quota_daily_cost_usd, $2::float8), k.tag_cap)"
+        comparison = f"udc.cost_usd + $3::float8 > {quota_usd}"
+        overage = f"udc.cost_usd - {quota_usd}"
         capped = max(1, limit)
         params: list[Any] = [
             capped + 1,
@@ -6115,16 +6159,23 @@ class PostgresOperationalStore(
         ]
         if policy.native:
             spend = "COALESCE(udc.cost_amount, udc.cost_usd * $4::numeric)"
-            cap = "COALESCE(k.quota_daily_cost_amount, k.quota_daily_cost_usd * $4::numeric, $2::numeric * $4::numeric)"
+            cap = (
+                "LEAST(COALESCE(k.quota_daily_cost_amount, k.quota_daily_cost_usd * $4::numeric, "
+                "$2::numeric * $4::numeric), k.tag_cap)"
+            )
+            quota_usd = (
+                "LEAST(COALESCE(k.quota_daily_cost_usd, $2::float8), k.tag_cap / $4::numeric)"
+            )
             comparison = f"{spend} + $3::numeric * $4::numeric > {cap}"
             overage = f"{spend} - {cap}"
             params[2] = money_decimal(quota.ESTIMATED_REQUEST_COST_USD)
             params.append(policy.usd_to_currency_rate)
+        tag_cap = tag_daily_cap_sql("u.id", len(params) + 1, len(params) + 2)
         sql = f"""
             SELECT u.id AS user_id,
                    u.role AS role,
                    udc.cost_usd::float8 AS spend_usd,
-                   COALESCE(k.quota_daily_cost_usd, $2::float8)::float8 AS quota_usd
+                   ({quota_usd})::float8 AS quota_usd
             FROM user_daily_cost udc
             JOIN users u
               ON u.id = udc.user_id
@@ -6132,7 +6183,8 @@ class PostgresOperationalStore(
             -- One row per account: its keys all carry the account's quota,
             -- and an account may hold several.
             JOIN LATERAL (
-                SELECT k.quota_daily_cost_usd, k.quota_daily_cost_amount
+                SELECT k.quota_daily_cost_usd, k.quota_daily_cost_amount,
+                       {tag_cap} AS tag_cap
                 FROM api_keys k
                 WHERE k.user_id = u.id
                   AND k.status = 'active'
@@ -6148,7 +6200,7 @@ class PostgresOperationalStore(
         # Fetch one more row than asked for, so truncation is a fact rather
         # than an inference from "len == limit".
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(sql, *params)
+            rows = await conn.fetch(sql, *params, *await tag_daily_caps(conn))
         if len(rows) > capped:
             logger.warning(
                 "query_users_at_daily_quota truncated at %d rows; more users are at "
@@ -6267,8 +6319,8 @@ class PostgresOperationalStore(
             AND today_cost >= floor AND today_cost >= multiplier*avg_prior_7d.
 
         Near quota: any active user whose today_cost >= near_quota_pct
-        of their key's quota_daily_cost_usd. Users without quota set are
-        excluded.
+        of the daily quota they are held to: their key's, or a lower one of
+        their tags. Users without quota set are excluded.
         """
         from datetime import datetime, timedelta
         from decimal import Decimal as _Decimal
@@ -6323,14 +6375,16 @@ class PostgresOperationalStore(
                        COALESCE(p.total_amount, 0) AS prior_7d_total_amount,
                        COALESCE(p.total, 0) AS prior_7d_total,
                        COALESCE(p.days_with_history, 0) AS days_with_history,
-                       k.quota_daily_cost_usd, k.quota_daily_cost_amount
+                       k.quota_daily_cost_usd, k.quota_daily_cost_amount, k.tag_policies
                 FROM users u
                 LEFT JOIN today_costs t ON t.user_id = u.id
                 LEFT JOIN prior_7d p ON p.user_id = u.id
                 -- One row per user, however many active keys it holds; each
-                -- carries the account's quota.
+                -- carries the account's quota. Its tags come with the key: an
+                -- account without one has nothing to spend on.
                 LEFT JOIN LATERAL (
-                    SELECT quota_daily_cost_usd, quota_daily_cost_amount FROM api_keys
+                    SELECT quota_daily_cost_usd, quota_daily_cost_amount, ut.tag_policies
+                    FROM api_keys {user_tags_join("u.id")}
                     WHERE account_id = u.id AND status = 'active'
                     ORDER BY created_at, id LIMIT 1
                 ) k ON TRUE
@@ -6345,7 +6399,9 @@ class PostgresOperationalStore(
             anomalies: list[Row] = []
             near_quota: list[Row] = []
 
-            for r in usage_rows:
+            for usage_row in usage_rows:
+                r = dict(usage_row)
+                tighten_identity(r)
                 today = _Decimal(str(r["today_cost"] or 0))
                 prior = _Decimal(str(r["prior_7d_total"] or 0))
                 days = int(r["days_with_history"] or 0)
@@ -6667,6 +6723,29 @@ class PostgresOperationalStore(
             )
         return _provider_definition_row(row)
 
+    async def update_provider_definition(
+        self,
+        current: ProviderDefinitionRow,
+        *,
+        display_name: str,
+        default_base_url: str,
+        updated_by: str | None,
+    ) -> ProviderDefinitionRow | None:
+        """Update a definition only while it is still *current*; None when it is not."""
+        async with self._pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "UPDATE provider_definitions SET display_name = $3, default_base_url = $4, "
+                "status = 'active', updated_by = $5, updated_at = NOW() "
+                "WHERE provider = $1 AND updated_at = $2 "
+                f"RETURNING {_PROVIDER_DEFINITION_COLUMNS}",
+                current.provider,
+                current.updated_at,
+                display_name,
+                default_base_url,
+                updated_by,
+            )
+        return None if row is None else _provider_definition_row(row)
+
     async def delete_provider_definition(self, provider: str) -> bool:
         """Delete a custom provider definition."""
         async with self._pool.acquire() as conn:
@@ -6683,7 +6762,20 @@ class PostgresOperationalStore(
         with the rest so re-adding the provider later starts clean rather than
         silently re-reserving keys nobody remembers reserving.
         """
+        from serving.config import nimbus_routes
+
         async with self._pool.acquire() as conn, conn.transaction():
+            await conn.execute(CONFIG_WRITE_LOCK_SQL)
+            pinned = nimbus_routes.pinned_keys(await nimbus_routes.load(self.on_connection(conn)))
+            if pinned and await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM provider_api_keys "
+                "WHERE provider = $1 AND id = ANY($2::text[]))",
+                provider,
+                list(pinned),
+            ):
+                raise nimbus_routes.NimbusRouteConflict(
+                    "Unbind the provider's API keys from their Nimbus engines first"
+                )
             key_tag = await conn.execute(
                 "DELETE FROM provider_api_keys WHERE provider = $1",
                 provider,

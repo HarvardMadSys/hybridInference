@@ -273,8 +273,10 @@ msgid "Its read-only tools:"
 msgstr "它的只读工具："
 
 #: ../operator/rag-chat.md:129
-msgid "`list_docs` lists every indexed page by file name and first heading."
-msgstr "`list_docs` 按文件名和第一个标题列出每个已索引的页面。"
+msgid ""
+"`list_docs` lists every indexed page by its path in the corpus and first "
+"heading."
+msgstr "`list_docs` 按页面在语料目录中的路径和第一个标题列出每个已索引的页面。"
 
 #: ../operator/rag-chat.md:130
 msgid ""

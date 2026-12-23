@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import datetime
+import http.client
 import json
 import math
 import os
@@ -79,6 +80,8 @@ MAX_REQUEST_EVENTS = 20
 REQUEST_FLUSH_S = 60.0
 #: How often a flush is logged; failures always are.
 LOG_INTERVAL_S = 60.0
+#: A hung ``nvidia-smi`` is killed after this: waiting for it would stop every report.
+NVIDIA_SMI_TIMEOUT_S = 5.0
 _docker_probed = False
 _docker_cmd: list[str] | None = None
 
@@ -608,6 +611,7 @@ def run_nvidia_smi() -> list[dict[str, Any]]:
     out = subprocess.check_output(
         ["nvidia-smi", f"--query-gpu={GPU_QUERY}", "--format=csv,noheader,nounits"],
         text=True,
+        timeout=NVIDIA_SMI_TIMEOUT_S,
     )
     gpus = []
     for line in out.strip().splitlines():
@@ -691,13 +695,25 @@ def read_host() -> dict[str, Any]:
     }
 
 
+def _read(request: urllib.request.Request, timeout: float) -> bytes:
+    """The body *request* is answered with; every failure to get it is an ``OSError``.
+
+    A server that dies mid-answer raises an ``http.client`` exception, which is
+    not one, and would end the reporter.
+    """
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except http.client.HTTPException as exc:
+        raise OSError(f"broken HTTP answer: {exc!r}") from exc
+
+
 def fetch(url: str, headers: dict[str, str] | None = None) -> str:
     """The body at *url*, within five seconds, sent with *headers*."""
     req = urllib.request.Request(
         url, headers={"User-Agent": "openinfra-reporter/1.0", **(headers or {})}
     )
-    with urllib.request.urlopen(req, timeout=5) as response:
-        return response.read().decode("utf-8", "replace")
+    return _read(req, timeout=5).decode("utf-8", "replace")
 
 
 def parse_prom_samples(body: str) -> list[tuple[str, dict[str, str], float]]:
@@ -1700,8 +1716,7 @@ def post(dashboard: str, token: str | None, payload: dict[str, Any]) -> dict[str
     )
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=20) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return json.loads(_read(req, timeout=20).decode("utf-8"))
 
 
 def default_sglang_targets() -> list[dict[str, str]]:
@@ -2024,7 +2039,7 @@ def scrape(args: argparse.Namespace, targets: list[dict[str, str]]) -> dict[str,
         for fut in futs:
             try:
                 fut.result()
-            except (subprocess.CalledProcessError, OSError, json.JSONDecodeError) as exc:
+            except (subprocess.SubprocessError, OSError, json.JSONDecodeError) as exc:
                 log_error("scrape", f"scrape error: {exc}")
     if dcgm:
         for gpu in gpus:

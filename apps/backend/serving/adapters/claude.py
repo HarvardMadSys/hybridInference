@@ -345,7 +345,7 @@ class ClaudeAdapter(BaseAdapter):
                             )
 
                     # Extract usage
-                    usage_data = chunk_data.get("usage", {})
+                    usage_data = chunk_data.get("usage") or {}
                     input_tokens = int(usage_data.get("input_tokens", 0) or 0)
                     output_tokens = int(usage_data.get("output_tokens", 0) or 0)
                     cache_read_input_tokens = int(usage_data.get("cache_read_input_tokens", 0) or 0)
@@ -353,9 +353,13 @@ class ClaudeAdapter(BaseAdapter):
                         usage_data.get("cache_creation_input_tokens", 0) or 0
                     )
                     cache_read_reported = (
-                        cache_read_reported or "cache_read_input_tokens" in usage_data
+                        cache_read_reported or usage_data.get("cache_read_input_tokens") is not None
                     )
                     thinking_tokens = int(usage_data.get("thinking_tokens", 0) or 0)
+                    # Disjoint counts: a prompt read whole from the cache has 0 input.
+                    prompt_tokens = (
+                        input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+                    )
 
                     # Yield content chunk if present
                     if full_text:
@@ -386,25 +390,13 @@ class ClaudeAdapter(BaseAdapter):
                         # clients -- but never mask a "length" truncation.
                         if finish_reason in (None, "", "stop"):
                             finish_reason = "tool_calls"
-                        finish_chunk = self.format_stream_chunk(
-                            "",
-                            self.config.id,
-                            finish_reason=finish_reason,
-                            completion_id=completion_id,
-                        )
-                        logger.debug(f"Yielding finish_reason={finish_reason}")
-                        yield finish_chunk
 
                         # Send usage even for tool_calls to enable proper logging and billing
                         yield make_final_usage_chunk(
                             model=self.config.id,
                             messages=messages,
                             total_content=total_content,
-                            prompt_tokens_override=(
-                                input_tokens + cache_read_input_tokens + cache_creation_input_tokens
-                            )
-                            if input_tokens > 0
-                            else None,
+                            prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
                             completion_tokens_override=output_tokens if output_tokens > 0 else None,
                             finish_reason=finish_reason,
                             provider=self.config.provider,
@@ -423,11 +415,7 @@ class ClaudeAdapter(BaseAdapter):
                         model=self.config.id,
                         messages=messages,
                         total_content=total_content,
-                        prompt_tokens_override=(
-                            input_tokens + cache_read_input_tokens + cache_creation_input_tokens
-                        )
-                        if input_tokens > 0
-                        else None,
+                        prompt_tokens_override=prompt_tokens if prompt_tokens > 0 else None,
                         completion_tokens_override=output_tokens if output_tokens > 0 else None,
                         finish_reason=finish_reason,
                         provider=self.config.provider,

@@ -16,11 +16,13 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
+from serving.config.app_config import update as _update_configuration
 from serving.config.model_visibility import ModelVisibilityResolver
 from serving.reserved_models import ENV_APPLICATION_SECRETS, ENV_RESERVED_MODELS
 from serving.servers.deps import AppServices
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import model_visibility
+from tests.fixtures.app_config_store import FakeAppConfigStore, row
 
 AGENT = "agent.example.org"
 OTHER = "other.example.org"
@@ -145,6 +147,24 @@ async def test_an_unknown_model_is_refused(client, store, confirm):
 
     assert response.status_code == 404 and store == []
     confirm.assert_not_awaited()
+
+
+async def test_a_reservation_written_from_a_stale_copy_is_refused(client, monkeypatch):
+    """The setting holds every model's reservation: the second of two edits
+    made from one copy would drop the first and leave its model open."""
+    app_config = model_visibility.app_config
+    config_store = FakeAppConfigStore([row(ENV_RESERVED_MODELS, "")])
+    monkeypatch.setattr(app_config, "update", _update_configuration)
+    await app_config.load(config_store, bootstrap=False)
+    app_config.attach(config_store)
+
+    # Another gateway process reserves a model this one has not read yet.
+    async with config_store.transaction() as transaction:
+        await transaction.write([row(ENV_RESERVED_MODELS, f"{AGENT}=kept-model")])
+    response = await _reserve(client, "chat-model", AGENT)
+
+    assert response.status_code == 409, response.text
+    assert config_store.rows[ENV_RESERVED_MODELS].value == f"{AGENT}=kept-model"
 
 
 async def test_a_refusal_of_the_store_is_answered_as_it_was_given(client, monkeypatch):

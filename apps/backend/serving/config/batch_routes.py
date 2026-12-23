@@ -90,13 +90,18 @@ def default_batch_allowed(adapter: BaseAdapter) -> bool:
 
 
 class BatchRouteResolver:
-    """Hold the per-route batch choices for synchronous reads during routing."""
+    """Hold the per-route batch choices for synchronous reads during routing.
+
+    A local write advances the generation, so a reload that read its rows before
+    the write cannot undo it.
+    """
 
     def __init__(self, store: Any, lab_machines: LabMachineResolver | None = None) -> None:
         self._store = store
         #: The lab machine switches; without them every lab route is off.
         self.lab_machines = lab_machines
         self._choices: dict[tuple[str, str], bool] = {}
+        self._generation = 0
         self._lock = RLock()
         # "never" until a load is attempted, "failed" while none has succeeded.
         self._load_state = "never"
@@ -113,22 +118,36 @@ class BatchRouteResolver:
             return self._load_state != "failed"
 
     async def load_all(self) -> bool:
-        """Reload every stored choice and return whether the snapshot changed."""
-        try:
-            rows = await self._store.list_all_provider_route_batch_policies()
-        except Exception:
+        """Reload every stored choice and return whether the snapshot changed.
+
+        A local write during the read makes the rows stale, so they are read
+        again: returning would hide a change another process made.
+
+        Raises:
+            RuntimeError: If local writes overlapped every read.
+        """
+        for _attempt in range(3):
             with self._lock:
-                if self._load_state == "never":
-                    self._load_state = "failed"
-            raise
-        choices = {
-            (str(row["model_id"]), str(row["route_id"])): bool(row["batch_allowed"]) for row in rows
-        }
-        with self._lock:
-            changed = choices != self._choices
-            self._choices = choices
-            self._load_state = "loaded"
-            return changed
+                generation = self._generation
+            try:
+                rows = await self._store.list_all_provider_route_batch_policies()
+            except Exception:
+                with self._lock:
+                    if self._load_state == "never":
+                        self._load_state = "failed"
+                raise
+            choices = {
+                (str(row["model_id"]), str(row["route_id"])): bool(row["batch_allowed"])
+                for row in rows
+            }
+            with self._lock:
+                if generation != self._generation:
+                    continue
+                changed = choices != self._choices
+                self._choices = choices
+                self._load_state = "loaded"
+                return changed
+        raise RuntimeError("local writes kept overlapping the read of the batch route choices")
 
     def choice(self, model_id: str, route_id: str) -> bool | None:
         """Return the stored choice for a route, or None when it follows its locality."""
@@ -138,6 +157,7 @@ class BatchRouteResolver:
     def set_choice(self, model_id: str, route_id: str, allowed: bool | None) -> None:
         """Update the snapshot after a successful admin write (None clears it)."""
         with self._lock:
+            self._generation += 1
             if allowed is None:
                 self._choices.pop((model_id, route_id), None)
             else:
@@ -150,6 +170,7 @@ class BatchRouteResolver:
     def clear_model(self, model_id: str) -> None:
         """Forget every choice of a removed model."""
         with self._lock:
+            self._generation += 1
             self._choices = {
                 key: value for key, value in self._choices.items() if key[0] != model_id
             }

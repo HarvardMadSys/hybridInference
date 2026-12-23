@@ -326,6 +326,23 @@ class TestGLMProcessor:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("upstream", "expected"), [("stop", "tool_calls"), ("length", "length")])
+def test_glm_nonstream_converts_tool_calls(upstream, expected):
+    content = (
+        "<think>hm</think>Looking.\n<tool_call>ls\n"
+        "<arg_key>path</arg_key>\n<arg_value>/tmp</arg_value>\n</tool_call>"
+    )
+    response = {"choices": [{"message": {"content": content}, "finish_reason": upstream}]}
+
+    choice = GLMProcessor().process_response(response)["choices"][0]
+
+    [call] = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "ls"
+    assert json.loads(call["function"]["arguments"]) == {"path": "/tmp"}
+    assert choice["message"]["content"] == "hmLooking."
+    assert choice["finish_reason"] == expected
+
+
 class TestQwenCoderProcessor:
     """Tests for QwenCoderProcessor — Qwen3-Coder XML tool call conversion."""
 
@@ -472,6 +489,16 @@ class TestQwenCoderProcessor:
         assert msg["content"] == "Here you go."
         assert msg["tool_calls"][0]["function"]["name"] == "search"
         assert result["choices"][0]["finish_reason"] == "tool_calls"
+
+    def test_nonstream_truncated_call_stays_length(self):
+        """A call cut off at max_tokens must not look complete, as in a stream."""
+        content = "<tool_call><function=write><parameter=content>partial"
+        response = {"choices": [{"message": {"content": content}, "finish_reason": "length"}]}
+
+        choice = QwenCoderProcessor().process_response(response)["choices"][0]
+
+        assert choice["message"]["tool_calls"][0]["function"]["name"] == "write"
+        assert choice["finish_reason"] == "length"
 
     def test_q12_nonstream_no_tool_calls(self):
         """Q-12: Non-streaming — no tool calls, returned unchanged."""
@@ -789,9 +816,21 @@ class TestThinkBlockProcessor:
                 "prompt_tokens_details": {"cached_tokens": 80},
             },
         }
-        result = proc.process_stream_chunk(chunk)
-        assert result == [chunk]
-        assert result[0] is chunk
+        [result] = proc.process_stream_chunk(chunk)
+        assert result["usage"] == chunk["usage"]
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_thinking_is_hidden_in_chunks_that_carry_usage(self):
+        """Some servers attach the usage so far to every chunk."""
+        chunks = [
+            {**_make_stream_chunk(text), "usage": {"completion_tokens": n}}
+            for n, text in enumerate(["<think>sec", "ret</think>ans", "wer"], start=1)
+        ]
+
+        emitted, flushed = _feed_stream(ThinkBlockProcessor(), chunks)
+
+        assert _concat_content(emitted + flushed) == "answer"
+        assert [c["usage"]["completion_tokens"] for c in emitted] == [1, 2, 3]
 
     @pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
     def test_native_reasoning_fields_preserved(self, field: str):

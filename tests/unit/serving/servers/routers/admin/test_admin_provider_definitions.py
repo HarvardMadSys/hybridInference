@@ -94,6 +94,20 @@ class FakeProviderDefinitionStore:
         self.rows[provider] = row
         return row
 
+    async def update_provider_definition(
+        self, current, *, display_name: str, default_base_url: str, updated_by: str | None
+    ) -> ProviderDefinitionRow | None:
+        # As the store: only the row the caller read is written over.
+        if self.rows.get(current.provider) is not current:
+            return None
+        return await self.upsert_provider_definition(
+            provider=current.provider,
+            display_name=display_name,
+            adapter_kind=current.adapter_kind,
+            default_base_url=default_base_url,
+            created_by=updated_by,
+        )
+
     def key_rows(self, provider: str) -> list:
         """The provider's key rows: none in this store."""
         return []

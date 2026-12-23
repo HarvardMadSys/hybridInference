@@ -43,6 +43,7 @@ from typing import Any
 from serving.experiments import isolation
 from serving.storage.erasure_fence import fence_account_digest, lock_fence_keys_shared
 from serving.storage.pools import GENERAL_ACQUIRE_TIMEOUT_SEC, request_connection
+from serving.storage.utils import replace_refused_text
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -181,8 +182,8 @@ class ResponseStore:
         args = (
             response_id,
             user_id,
-            json.dumps(response),
-            json.dumps(messages),
+            json.dumps(replace_refused_text(response)),
+            json.dumps(replace_refused_text(messages)),
             previous_response_id,
             model,
         )

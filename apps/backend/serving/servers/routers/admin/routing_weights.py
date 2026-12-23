@@ -294,7 +294,9 @@ async def _change_route_weight(
             overrides = await _overrides_for_model(op_store, model_id)
         else:
             snapshot = await StrategySnapshot.read(store, op_store, model_id)
-            view, _ = await provider_routes._strategy_view(services, op_store, snapshot)
+            view, _ = await provider_routes._strategy_view(
+                services, op_store, snapshot, strict=False
+            )
             route = view.router.routes[model_id]
             strategy = provider_routes.committed_model_strategy(
                 services,

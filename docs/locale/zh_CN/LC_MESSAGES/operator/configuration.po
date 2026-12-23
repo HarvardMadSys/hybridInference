@@ -457,6 +457,16 @@ msgid ""
 msgstr "启动时会警告。只要 `BATCH_ENABLED` 开启，所有类型的批处理都可用"
 
 #: ../operator/configuration.md
+msgid "`SIGNUP_DEFAULT_DAILY_QUOTA_USD`"
+msgstr ""
+
+#: ../operator/configuration.md
+msgid ""
+"Warned at startup. A new key takes its role's daily quota, "
+"`user_daily_quota_<role>`"
+msgstr "启动时会警告。新密钥采用其角色的每日配额，即 `user_daily_quota_<role>`"
+
+#: ../operator/configuration.md
 msgid ""
 "Applies once at startup, and only without a database; otherwise weights "
 "come from Admin Routing"
@@ -953,12 +963,13 @@ msgstr ""
 
 #: ../operator/configuration.md:322
 msgid ""
-"This isn't a database backup. For accounts, sessions and request history,"
-" run `make backup BACKUP=/private/path/gateway.dump` and check it with "
-"`make restore-check BACKUP=/private/path/gateway.dump`; see "
+"This isn't a database backup. It leaves out accounts, sessions, request "
+"history and [user tags](user-tags.md) with their limits; for those, run "
+"`make backup BACKUP=/private/path/gateway.dump` and check it with `make "
+"restore-check BACKUP=/private/path/gateway.dump`; see "
 "[Database](database.md#backup)."
 msgstr ""
-"这不是数据库备份。要备份账号、会话和请求历史，请运行 `make backup "
+"这不是数据库备份。它不包含账号、会话、请求历史以及[用户标签](user-tags.md)及其限额；要备份这些内容，请运行 `make backup "
 "BACKUP=/private/path/gateway.dump`，并用 `make restore-check "
 "BACKUP=/private/path/gateway.dump` 检查；见[数据库](database.md#backup)。"
 
@@ -1156,6 +1167,21 @@ msgstr ""
 "`cloudflare`；其他服务来自[扩展模块](#extension-"
 "providers)。选择未加载的服务属于配置错误：投递从不退回到其他服务。在 **Admin → Settings → Email** "
 "中设置邮件，然后使用 **Send test email**。发送失败时控制台会显示原因，群发会为每个收件人记录原因。"
+
+#: ../operator/configuration.md:433
+msgid ""
+"Cancelling a broadcast that is already sending stops it before its next "
+"batch; mail already sent stays sent. If the gateway is killed during a "
+"broadcast, the broadcast stays `sending` and nothing resumes it: cancel "
+"it under **Send History**. Recipients still marked `pending` were not "
+"reached, except that up to 50 of them, the batch being sent, may have got"
+" the mail. A new broadcast goes to everyone its roles and statuses "
+"select; it can't be limited to those pending."
+msgstr ""
+"取消正在发送的群发，会让它在下一批之前停止；已经发出的邮件不受影响。如果网关在群发过程中被强制终止，该群发会一直停留在 "
+"`sending`，不会自动恢复：请在 **Send History** 中取消它。仍标记为 `pending` "
+"的收件人没有收到邮件，但其中正在发送的那一批（最多 50 人）可能已经收到。新的群发会发给所选角色和状态下的所有人，无法只发给这些尚未收到的"
+"收件人。"
 
 #: ../operator/configuration.md:433
 msgid ""

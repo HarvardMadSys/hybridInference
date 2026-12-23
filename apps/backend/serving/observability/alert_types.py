@@ -6,8 +6,8 @@ type, ``circuit_open``; ``auth_ip_blocked`` has no suffix and is its own type.
 Every producer already builds its key that way, so the type is derived from the
 key rather than threaded through ``alert_on_transition`` as another argument.
 
-This is not the rule names in ``alerts.yaml``. Those name a rule's *config*,
-and several differ from the key the rule sends under —
+This is not the rule names in the alert rules (``ALERT_RULES``). Those name a
+rule's *config*, and several differ from the key the rule sends under —
 ``p95_latency_per_provider`` pages as ``p95_latency:<provider>``,
 ``user_cost_overrun`` as ``cost_overrun:<user>:<day>`` — and the state alerts
 and the DB-query detector have no rule at all. The key is the one identity every
@@ -141,7 +141,7 @@ ALERT_TYPES: tuple[AlertType, ...] = (
         label="Auth failure spike",
         description=(
             "Failed API-key authentications across the gateway exceeded the window "
-            "threshold. Off unless enabled in alerts.yaml."
+            "threshold. Off unless enabled in the alert rules."
         ),
         group="Auth",
         key_pattern="auth_failure_spike",

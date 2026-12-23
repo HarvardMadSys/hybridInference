@@ -29,6 +29,7 @@ from serving.http import (
     UpstreamPayloadTooLarge,
     read_error_text,
     stream_timeout,
+    upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.stream import done_sentinel, new_completion_id
@@ -1110,14 +1111,7 @@ class AnthropicAdapter(BaseAdapter):
             ) as resp,
         ):
             if resp.status >= 400:
-                error_body = await read_error_text(resp)
-                raise aiohttp.ClientResponseError(
-                    request_info=resp.request_info,
-                    history=resp.history,
-                    status=resp.status,
-                    message=error_body[:500],
-                    headers=resp.headers,
-                )
+                raise upstream_status_error(resp, await read_error_text(resp))
             # The clock wraps the parsed events, so a ping counts as a sign of life.
             async for message in idle_bounded(_sse_events(resp.content.iter_any()), self.config):
                 for payload in _data_lines(message):
@@ -1282,14 +1276,7 @@ class AnthropicAdapter(BaseAdapter):
             ) as resp,
         ):
             if resp.status >= 400:
-                error_body = await read_error_text(resp)
-                raise aiohttp.ClientResponseError(
-                    request_info=resp.request_info,
-                    history=resp.history,
-                    status=resp.status,
-                    message=error_body[:500],
-                    headers=resp.headers,
-                )
+                raise upstream_status_error(resp, await read_error_text(resp))
             parser = SSEParser()
             saw_output = False
             reasoning_reported = False

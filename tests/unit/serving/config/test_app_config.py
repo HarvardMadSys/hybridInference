@@ -1005,6 +1005,8 @@ async def test_environment_only_names_are_forbidden(config_env) -> None:
     for call in (
         app_config.update({"DB_PASSWORD": "x"}, updated_by="admin"),
         app_config.delete("DB_HOST", updated_by="admin"),
+        app_config.update({"NIMBUS_RUNTIME_DIR": "/x"}, updated_by="admin"),
+        app_config.update({"NIMBUS_TOKENIZER_ROOT": "/x"}, updated_by="admin"),
     ):
         with pytest.raises(app_config.ConfigUpdateError) as excinfo:
             await call

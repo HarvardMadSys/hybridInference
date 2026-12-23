@@ -533,21 +533,40 @@ async def admin_cancel_batch(
     op_store=Depends(get_operational_store),
     batch_store=Depends(get_batch_store),
 ) -> dict[str, Any]:
-    """Cancel any user's batch (audited as ``batch.jobs.cancel``)."""
-    if batch_store is None:
+    """Cancel any user's batch (audited as ``batch.jobs.cancel``).
+
+    The row is written before the cancel, which cannot be taken back, as
+    ``files.audited_change`` does: a cancel whose row cannot be written is not
+    made.
+    """
+    if batch_store is None or op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     from serving.servers.routers.batch_console import batch_view
 
-    row = await batch_store.cancel_batch(batch_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    not_found = HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    batch = await batch_store.get_batch(batch_id)
+    if batch is None:
+        raise not_found
     # The batch's owner is the affected user, so the row is about them (and
     # their erasure takes it); which batch is in the details.
+    target = AuditTarget.user(batch["user_id"])
     await log_admin_action(
         op_store,
         action="batch.jobs.cancel",
         actor=actor,
-        target=AuditTarget.user(row["user_id"]),
+        target=target,
         details={"batch_id": batch_id},
     )
+    row = await batch_store.cancel_batch(batch_id)
+    if row is None:
+        # Deleted meanwhile.
+        await log_admin_action(
+            op_store,
+            action="batch.jobs.cancel",
+            actor=actor,
+            target=target,
+            details={"batch_id": batch_id, "error": "not made (HTTP 404)"},
+            success=False,
+        )
+        raise not_found
     return batch_view(row)

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import Request
 
-from serving.servers.auth import hash_api_key, verify_api_key
+from serving.servers.auth import _extract_api_key, hash_api_key, verify_api_key
 
 
 @pytest.fixture
@@ -183,3 +183,20 @@ def test_request_scope_reset_clears_a_stale_caller_role():
     ctx = req_ctx.get()
     assert req_ctx.USER_ROLE not in ctx
     assert ctx["durable"] == "keep"
+
+
+@pytest.mark.parametrize(
+    ("authorization", "x_api_key", "read"),
+    [
+        ("bearer hyi-a", None, "hyi-a"),
+        # A Bearer header wins over X-API-Key, whatever its case.
+        ("Bearer hyi-a", "hyi-b", "hyi-a"),
+        ("bearer hyi-a", "hyi-b", "hyi-a"),
+        ("Bearer ", "hyi-b", ""),
+        ("Basic abc", "hyi-b", "hyi-b"),
+        (None, "hyi-b", "hyi-b"),
+        (None, "", None),
+    ],
+)
+def test_which_header_the_key_is_read_from(authorization, x_api_key, read):
+    assert _extract_api_key(authorization, x_api_key) == read

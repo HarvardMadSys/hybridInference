@@ -138,6 +138,8 @@ async def _run(
     promote_unverified: bool = False,
     assume_yes: bool = False,
 ) -> None:
+    # Sign-in looks accounts up by their lowercase address.
+    email = email.strip().lower()
     pool = await asyncpg.create_pool(**db_config, min_size=1, max_size=2, command_timeout=30)
     try:
         async with pool.acquire() as conn:

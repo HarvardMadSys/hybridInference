@@ -19,12 +19,18 @@ from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import (
+    AllCircuitsOpenError,
+    FixedRouter,
+    ProviderPinError,
+    UnsupportedInputModalityError,
+)
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
 from serving.servers.routers import compat, completions, health, models
+from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.stream import done_sentinel, make_final_usage_chunk
 from tests.fixtures.completions import (
     DummyAdapter,
@@ -491,6 +497,45 @@ async def test_runtime_forced_buffered_stream_preserves_all_circuits_open_503(
     db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
     assert db_kwargs is not None, "DB log_request should have been called on error path"
     assert db_kwargs["status_code"] == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "status_code"),
+    [
+        (AllCircuitsOpenError("every circuit is open"), 503),
+        (ProviderPinError("the pinned provider is disabled"), 400),
+        (UnsupportedInputModalityError(modalities=("image",)), 400),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else str(value),
+)
+async def test_a_plain_request_routing_refuses_is_logged_but_not_learned_from(
+    monkeypatch, mock_log_store, refusal, status_code
+):
+    """Admin's requests must show an outage whether or not the caller streams."""
+    router = FixedRouter()
+    router.register_route("refused-model", [(DummyAdapter(_mk_cfg("refused-model")), 1.0)])
+    monkeypatch.setattr(router, "chat_completion", AsyncMock(side_effect=refusal))
+    observed = MagicMock()
+    monkeypatch.setattr(CompletionsLogger, "record_routing_observation", observed)
+
+    app = FastAPI(title="Refused Request App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"model": "refused-model", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert resp.status_code == status_code
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert (db_kwargs["status_code"], db_kwargs["provider"]) == (status_code, "router")
+    observed.assert_not_called()
 
 
 @pytest.mark.asyncio
