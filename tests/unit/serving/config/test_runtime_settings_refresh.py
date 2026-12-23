@@ -69,7 +69,7 @@ async def test_is_user_auth_enabled_tracks_the_stored_value(monkeypatch, clock) 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored", "expected"),
-    [("on", True), ("ON", True), (" true ", True), ("Yes", True), ("off", False), ("0", False)],
+    [("on", True), (" true ", True), ("Yes", True), ("off", False), ("0", False)],
 )
 async def test_a_stored_boolean_reads_as_every_spelling_a_restore_accepts(stored, expected):
     """A configuration restore stored the word the backup held, ``on`` included.

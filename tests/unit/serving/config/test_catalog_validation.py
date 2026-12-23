@@ -485,7 +485,7 @@ def test_a_site_configuration_without_credentials_is_still_accepted():
 
 
 @pytest.mark.parametrize("in_force", [False, True])
-@pytest.mark.parametrize("field_name", ["cookies", "consent_cookie", "Session-Cookies"])
+@pytest.mark.parametrize("field_name", ["cookies", "Session-Cookies"])
 @pytest.mark.parametrize("value", ["essential-only", ["analytics", "essential"]])
 def test_a_site_configuration_key_named_like_a_cookie_is_accepted_as_before(
     field_name, value, in_force

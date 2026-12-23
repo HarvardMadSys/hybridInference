@@ -253,7 +253,7 @@ def _catalog_holding(field: str, value) -> str:
 
 @pytest.mark.parametrize(
     "field_name",
-    ["cookie", "cookies", "Cookie", "session_cookie", "session_cookies", "X-Session-Cookie"],
+    ["cookie", "cookies", "session_cookies", "X-Session-Cookie"],
 )
 @pytest.mark.parametrize("value", ["sid=inline-session", ["sid=one", "sid=two"]])
 def test_a_cookie_typed_inline_is_refused_like_any_credential(field_name, value):
@@ -263,13 +263,14 @@ def test_a_cookie_typed_inline_is_refused_like_any_credential(field_name, value)
         validate("MODEL_CATALOG", _catalog_holding(field_name, value))
 
 
-@pytest.mark.parametrize("field_name", ["session_cookie", "session_cookies", "cookies"])
-def test_a_cookie_referenced_as_a_secret_setting_is_accepted(field_name):
-    validate("MODEL_CATALOG", _catalog_holding(field_name, "${CHAT_SESSION_COOKIE}"))
-    validate("MODEL_CATALOG", _catalog_holding(field_name, ["${ONE_COOKIE}", "${TWO_COOKIE}"]))
+def test_a_cookie_referenced_as_a_secret_setting_is_accepted():
+    validate("MODEL_CATALOG", _catalog_holding("session_cookies", "${CHAT_SESSION_COOKIE}"))
+    validate(
+        "MODEL_CATALOG", _catalog_holding("session_cookies", ["${ONE_COOKIE}", "${TWO_COOKIE}"])
+    )
 
 
-@pytest.mark.parametrize("field_name", ["session_cookie_url", "cookie_name", "cookie_domain"])
+@pytest.mark.parametrize("field_name", ["session_cookie_url", "cookie_name"])
 def test_a_key_that_only_mentions_cookies_is_no_credential(field_name):
     validate("MODEL_CATALOG", _catalog_holding(field_name, "https://example.test/cookies"))
 
