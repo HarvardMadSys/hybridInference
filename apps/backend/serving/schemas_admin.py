@@ -4965,7 +4965,7 @@ class UserTagWriteFields(BaseModel):
     currency: Currency | None = Field(
         None, description="The currency the amounts were read in; required with an amount"
     )
-    max_concurrent_requests: int | None = Field(None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
+    max_concurrent_requests: int | None = Field(None, ge=1, le=100_000)
     allowed_models: list[str] | None = Field(
         None, min_length=1, max_length=_USER_TAG_MAX_ALLOWED_MODELS
     )
