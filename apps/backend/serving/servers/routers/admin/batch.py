@@ -46,7 +46,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.routers.files import require_prompts_readable
+from serving.servers.routers.files import epoch, require_prompts_readable
 from serving.utils.logging import get_logger
 
 router = APIRouter(prefix="/admin")
@@ -230,7 +230,7 @@ async def list_all_batches(
         batch["activity"] = (
             None
             if counts is None
-            else {**counts, "next_attempt_at": _epoch(counts["next_attempt_at"])}
+            else {**counts, "next_attempt_at": epoch(counts["next_attempt_at"])}
         )
     return {
         "object": "list",
@@ -284,10 +284,6 @@ HEALTH_SEEN_SECONDS = 30.0
 
 #: The statuses a batch item has.
 _ITEM_STATUS_PATTERN = "^(queued|running|completed|failed|cancelled|expired)$"
-
-
-def _epoch(value: Any) -> int | None:
-    return int(value.timestamp()) if value is not None else None
 
 
 def _lab_paused(services: Any, model_id: str) -> bool:
@@ -387,13 +383,13 @@ async def batch_health(
         # lab route batch work may use counts: under another router strategy
         # its engine never takes the model's batch work.
         row["lab_routes"] = _lab_routes(services, canonical)
-        row["oldest_ready_at"] = _epoch(row["oldest_ready_at"])
-        row["next_retry_at"] = _epoch(row["next_retry_at"])
+        row["oldest_ready_at"] = epoch(row["oldest_ready_at"])
+        row["next_retry_at"] = epoch(row["next_retry_at"])
     for row in health["workers"]:
-        row["lease_expires_at"] = _epoch(row["lease_expires_at"])
-        row["seen_at"] = _epoch(row["seen_at"])
+        row["lease_expires_at"] = epoch(row["lease_expires_at"])
+        row["seen_at"] = epoch(row["seen_at"])
     for row in health["paused"]:
-        row["until"] = _epoch(row["until"])
+        row["until"] = epoch(row["until"])
     scheduler = getattr(services, "batch_scheduler", None)
     return {
         "generated_at": int(time.time()),
@@ -442,7 +438,7 @@ async def admin_batch_items(
     )
     for item in page:
         for key in ("next_attempt_at", "lease_expires_at", "started_at", "completed_at"):
-            item[key] = _epoch(item[key])
+            item[key] = epoch(item[key])
     breakdown = await batch_store.item_breakdown(batch_id) if after == 0 else None
     return {
         "generated_at": int(time.time()),
@@ -515,8 +511,7 @@ async def admin_batch_requests(
             },
         )
     for item in page:
-        completed = item.get("completed_at")
-        item["completed_at"] = int(completed.timestamp()) if completed is not None else None
+        item["completed_at"] = epoch(item.get("completed_at"))
     return {
         "object": "list",
         "data": page,

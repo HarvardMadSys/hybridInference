@@ -1184,17 +1184,15 @@ async def test_a_window_of_zero_hours_creates_a_batch_that_never_expires(client,
 
 def test_a_file_batch_with_no_window_still_reports_the_protocol_s_window():
     created = datetime(2026, 11, 6, tzinfo=UTC)
-    config = batch_config_module.BatchConfig(completion_window_hours=0)
     row = {"id": "batch_x", "created_at": created, "expires_at": None, "status": "in_progress"}
 
-    file_batch = batches.batch_object({**row, "api_surface": "openai_file"}, config)
-    inline = batches.batch_object({**row, "api_surface": "openai_inline"}, config)
+    file_batch = batches.batch_object({**row, "api_surface": "openai_file"})
+    inline = batches.batch_object({**row, "api_surface": "openai_inline"})
 
     assert (file_batch.completion_window, file_batch.expires_at) == ("24h", None)
     assert (inline.completion_window, inline.expires_at) == ("none", None)
     windowed = batches.batch_object(
-        {**row, "api_surface": "openai_inline", "expires_at": created + timedelta(hours=48)},
-        config,
+        {**row, "api_surface": "openai_inline", "expires_at": created + timedelta(hours=48)}
     )
     assert windowed.completion_window == "48h"
 

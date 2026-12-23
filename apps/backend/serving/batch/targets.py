@@ -477,7 +477,6 @@ async def _admit_route_model(
     model: Any,
     ctx: AdmissionContext,
     *,
-    target: str,
     alias_resolver: Callable[[str], str] | None = None,
 ) -> tuple[str, Any]:
     """Return ``(canonical id, route)`` of a chat-route model the caller may batch."""
@@ -595,7 +594,7 @@ async def _cached_route_model(
     if canonical is not None:
         route = ctx.routes.get(resolver(model) if resolver else model)
         return canonical, route
-    canonical, route = await _admit_route_model(model, ctx, target=target, alias_resolver=resolver)
+    canonical, route = await _admit_route_model(model, ctx, alias_resolver=resolver)
     ctx._models[key] = canonical
     return canonical, route
 

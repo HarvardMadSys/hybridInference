@@ -812,7 +812,6 @@ async def test_a_claim_hands_the_worker_what_it_needs(pool, store):
         "api_surface",
         "target",
         "protocol_profile",
-        "endpoint",
         "expires_at",
     }
     assert item["attempt_seq"] == 1

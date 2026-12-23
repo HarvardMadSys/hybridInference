@@ -2279,8 +2279,7 @@ async def hard_delete_user(
         if response_store is not None:
             await response_store.delete_user_responses(user_id)
 
-        # Purge the user's batches, with the requests and results they hold
-        # (also while the batch schema migration is still pending at boot).
+        # Purge the user's batches, with the requests and results they hold.
         if batch_store is not None:
             await batch_store.delete_user_batches(user_id)
 

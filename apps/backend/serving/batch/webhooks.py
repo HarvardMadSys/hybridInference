@@ -95,19 +95,6 @@ def sign(secret: str, event_id: str, timestamp: int, body: bytes) -> str:
     return "v1," + base64.b64encode(digest).decode("ascii")
 
 
-def verify(secret: str, headers: dict[str, str], body: bytes, *, tolerance: int = 300) -> bool:
-    """Check a delivery's signature, as a receiver would (used by the tests and docs)."""
-    try:
-        timestamp = int(headers["webhook-timestamp"])
-    except (KeyError, ValueError):
-        return False
-    if abs(time.time() - timestamp) > tolerance:
-        return False
-    expected = sign(secret, headers.get("webhook-id", ""), timestamp, body)
-    offered = headers.get("webhook-signature", "").split()
-    return any(hmac.compare_digest(expected, candidate) for candidate in offered)
-
-
 def _refused_address(address: str, *, allow_private: bool) -> bool:
     """Whether a webhook may not connect to *address*.
 
