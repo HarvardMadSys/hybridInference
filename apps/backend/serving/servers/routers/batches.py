@@ -338,11 +338,26 @@ def _too_many_values(counted: int) -> HTTPException:
     )
 
 
-def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]:
+#: A create body larger than this is decoded and validated in a thread.
+_PARSE_INLINE_BYTES = 1024 * 1024
+
+
+async def _decode_create_body(raw: bytes | bytearray) -> BatchCreateRequest:
+    """Decode and validate the create body, a large one off the event loop.
+
+    The JSON decoder holds the interpreter lock for its whole pass, so the
+    event loop still waits for that; the checks of what it decoded run beside it.
+    """
+    if len(raw) > _PARSE_INLINE_BYTES:
+        return await asyncio.to_thread(_parse_create_body, raw)
+    return _parse_create_body(raw)
+
+
+def _parse_create_body(raw: bytes | bytearray) -> BatchCreateRequest:
     """Decode and validate the create body, parsing the JSON once.
 
-    The body is decoded whole, on the event loop, so it is first held to the
-    JSON values any request body may hold, counted on its bytes outside its
+    The body is decoded whole, in one step that nothing else runs beside, so it
+    is first held to the JSON values any request body may hold, counted on its bytes outside its
     strings (:func:`~serving.protocols.request_limits.counted_values`). A
     larger batch comes as an input file, which is read a line at a time.
     """
@@ -372,7 +387,7 @@ def _parse_create_body(raw: bytes | bytearray) -> tuple[BatchCreateRequest, Any]
             "header instead",
         )
     try:
-        return BatchCreateRequest.model_validate(decoded), decoded
+        return BatchCreateRequest.model_validate(decoded)
     except ValidationError as exc:
         raise HTTPException(400, _envelope_error(exc, decoded)) from None
 
@@ -548,7 +563,7 @@ def _may_create(request: Request, user_ctx: dict[str, Any], config: BatchConfig)
     enforce_daily_quota(request, user_ctx)
 
 
-def _request_digest(payload: BatchCreateRequest, surface: str, version: str | None) -> str:
+async def _request_digest(payload: BatchCreateRequest, surface: str, version: str | None) -> str:
     """What an ``Idempotency-Key`` replay must ask for again: the request, never who asks."""
     # The version is part of what is asked for, so it is part of the digest --
     # but only where there is one: a non-Messages digest keeps exactly the
@@ -563,11 +578,8 @@ def _request_digest(payload: BatchCreateRequest, surface: str, version: str | No
             metadata=payload.metadata,
             **versioned,
         )
-    return admission.request_digest(
-        surface,
-        requests=[entry.model_dump(mode="json") for entry in payload.requests or []],
-        metadata=payload.metadata,
-        **versioned,
+    return await admission.inline_request_digest(
+        surface, payload.requests or [], metadata=payload.metadata, **versioned
     )
 
 
@@ -606,9 +618,7 @@ async def create_batch(
         # batch under the key there is nothing to replay: refused before it
         # uploads the body, as without a key.
         raise _role_refusal(config)
-    payload, _decoded = _parse_create_body(
-        await admission.read_body(request, config.max_body_bytes)
-    )
+    payload = await _decode_create_body(await admission.read_body(request, config.max_body_bytes))
     file_mode = payload.input_file_id is not None
     surface = SURFACE_OPENAI_FILE if file_mode else SURFACE_OPENAI_INLINE
     version = _anthropic_version(request, payload)
@@ -616,7 +626,7 @@ async def create_batch(
     if key is not None:
         # Only a create with a key is compared with an earlier one, so only then
         # is the digest -- a canonical copy of the whole body -- computed.
-        digest = _request_digest(payload, surface, version)
+        digest = await _request_digest(payload, surface, version)
         replay = await admission.find_replay(
             store, owner=owner, surface=surface, key=key, digest=digest
         )
