@@ -115,10 +115,6 @@ def _chat(schema: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _legacy(schema: dict[str, Any]) -> dict[str, Any]:
-    return {"model": MODEL, "prompt": "Hi", "response_format": _json_schema(schema)}
-
-
 def _responses(schema: dict[str, Any]) -> dict[str, Any]:
     return {
         "model": MODEL,
@@ -130,7 +126,6 @@ def _responses(schema: dict[str, Any]) -> dict[str, Any]:
 ROUTES: dict[str, tuple[str, Callable[[dict[str, Any]], dict[str, Any]]]] = {
     "chat-completions": ("/v1/chat/completions", _chat),
     "completion": ("/completion", _chat),
-    "completions": ("/v1/completions", _legacy),
     "responses": ("/v1/responses", _responses),
 }
 

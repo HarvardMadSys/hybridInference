@@ -439,6 +439,15 @@ class BaseAdapter(ABC):
     # Set by the factory; provider labels identify key pools and may differ.
     registered_kind: str | None = None
 
+    @property
+    def serves_text_completions(self) -> bool:
+        """Whether this route serves ``/v1/completions`` (``serving.protocols.text_completions``).
+
+        Only an adapter that sends the prompt to an engine's completions path
+        does; it then never receives a text completion it would serve as chat.
+        """
+        return False
+
     def __init__(self, config: ModelConfig):
         self.config = config
         self.http = AsyncHTTPClient.shared()

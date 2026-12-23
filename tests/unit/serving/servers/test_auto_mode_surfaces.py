@@ -28,6 +28,7 @@ from tests.fixtures.auto_mode_gateway import (
     _capture_interactive_load,
     _chat,
     _Gateway,
+    _Recorder,
 )
 
 SESSION = {"X-Session-ID": "session-1"}
@@ -332,6 +333,8 @@ async def _reserve(
     )
     gateway = _Gateway(mock_db_pools, mock_log_store, user={**USER, SPEND_CHECK_KEY: check})
     _capture_interactive_load(gateway, monkeypatch)
+    # Engine routes, so /v1/completions is served as well.
+    monkeypatch.setattr(_Recorder, "serves_text_completions", True, raising=False)
     seen: list[tuple[str, float, Any]] = []
     for model_id, prices in ((FRONTIER, ("15", "75")), (MID, ("1", "2")), (SMALL, ("0.1", "0.2"))):
         adapter = gateway.adapters[model_id]
@@ -439,9 +442,9 @@ _IGNORED_FIELDS = (
             "max_completion_tokens": 10_000,
             "max_tokens": 20_000,
         },
-        10_000,
-        10_000,
-        id="legacy-completions-max_completion_tokens",
+        20_000,
+        20_000,
+        id="completions-max_completion_tokens",
     ),
     pytest.param(
         "/v1/responses",
@@ -487,8 +490,8 @@ async def test_admission_reads_only_the_output_limit_the_api_forwards(
     """A field the API ignores, set to 1, no longer shrinks the reservation to $0.01.
 
     Chat Completions reads ``max_tokens`` and its alias ``max_completion_tokens``
-    and forwards the smaller as ``max_tokens``, Messages reads ``max_tokens`` and
-    Responses ``max_output_tokens`` alone. Admission read the first of the
+    and forwards the smaller as ``max_tokens``, Messages and text completions
+    read ``max_tokens`` and Responses ``max_output_tokens`` alone. Admission read the first of the
     three a body carried, so a request reserved $0.01 while the model was sent
     20,000 tokens, or no limit at all, which may cost $1.50 to $2.40 on the
     frontier model. Without the field its API reads, the request may write

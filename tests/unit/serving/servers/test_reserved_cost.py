@@ -296,7 +296,7 @@ def test_a_request_read_outside_a_route_trusts_no_output_field():
 
 def test_an_api_the_estimate_does_not_know_cannot_be_declared():
     with pytest.raises(ValueError, match="unknown API"):
-        estimated_as("completions")
+        estimated_as("images")
 
 
 # -- an auto model: the models its tier may serve the caller --------------------------
@@ -373,4 +373,6 @@ def test_every_batch_target_is_an_api_the_estimate_knows():
     """A batch item is estimated as the API its target names (``BatchScheduler._estimated_cost``)."""
     targets = {TARGET_CHAT, TARGET_EMBEDDINGS, TARGET_MESSAGES, TARGET_RESPONSES}
 
-    assert targets == set(OUTPUT_LIMIT_FIELDS)
+    # Text completions are online only, so the estimate knows one API more.
+    assert targets <= set(OUTPUT_LIMIT_FIELDS)
+    assert set(OUTPUT_LIMIT_FIELDS) - targets == {"completions"}

@@ -61,7 +61,7 @@ export const ROUTER_TAKES_NO_MESSAGES =
 /** The paths behind each API, for a hint. */
 export const SURFACE_PATHS: Record<ExperimentSurface, string> = {
   chat: '/v1/chat/completions',
-  completions: '/v1/completions and /completion',
+  completions: '/completion',
   messages: '/v1/messages',
   responses: '/v1/responses',
 };
