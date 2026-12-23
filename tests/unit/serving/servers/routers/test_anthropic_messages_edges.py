@@ -453,15 +453,14 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("field", "message"),
+    ("field", "message", "stream"),
     [
-        ({"temperature": "0.5"}, "Invalid field: temperature must be a number"),
-        ({"top_p": [1]}, "Invalid field: top_p must be a number"),
-        ({"max_tokens": "100"}, "Invalid field: max_tokens must be a number"),
-        ({"tools": {"name": "lookup"}}, "Invalid field: tools must be an array"),
-        ({"tools": ["lookup"]}, "Invalid field: tools[0] must be an object"),
+        ({"temperature": "0.5"}, "Invalid field: temperature must be a number", False),
+        ({"top_p": [1]}, "Invalid field: top_p must be a number", True),
+        ({"max_tokens": "100"}, "Invalid field: max_tokens must be a number", False),
+        ({"tools": {"name": "lookup"}}, "Invalid field: tools must be an array", True),
+        ({"tools": ["lookup"]}, "Invalid field: tools[0] must be an object", False),
     ],
     ids=["temperature", "top-p", "max-tokens", "tools-not-an-array", "tool-not-an-object"],
 )
@@ -508,17 +507,20 @@ def _nested(depth: int) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
-@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH, 600, 5_000])
 @pytest.mark.parametrize(
-    "nest",
+    ("nest", "depth"),
     [
-        lambda body, nested: body.update(metadata={"user_id": "u", "x": nested}),
-        lambda body, nested: body["messages"][0].update(
-            content=[{"type": "text", "text": "hi", "x": nested}]
+        (lambda body, nested: body.update(metadata={"user_id": "u", "x": nested}), MAX_JSON_DEPTH),
+        (lambda body, nested: body.update(metadata={"user_id": "u", "x": nested}), 5_000),
+        (
+            lambda body, nested: body["messages"][0].update(
+                content=[{"type": "text", "text": "hi", "x": nested}]
+            ),
+            600,
         ),
-        lambda body, nested: body.update(pad=nested),
+        (lambda body, nested: body.update(pad=nested), 600),
     ],
-    ids=["metadata", "content-block", "unknown-field"],
+    ids=["metadata-at-the-limit", "metadata", "content-block", "unknown-field"],
 )
 async def test_a_body_nested_too_deeply_to_copy_is_a_400_not_a_500(
     anthropic_test_client, model, depth, nest

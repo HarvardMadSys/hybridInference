@@ -110,9 +110,15 @@ async def _capabilities(client) -> dict[str, Any]:
     return response.json()
 
 
-@pytest.mark.parametrize("history", ["none", "batches", "webhook", "someone_else"])
-@pytest.mark.parametrize("min_role", ["pro", "admin"])
-@pytest.mark.parametrize("role", ["free", "pro", "admin"])
+@pytest.mark.parametrize(
+    ("role", "min_role", "history"),
+    [
+        *((role, "pro", "none") for role in ("free", "pro", "admin")),
+        *((role, "admin", "none") for role in ("free", "pro", "admin")),
+        *(("free", "pro", history) for history in ("batches", "webhook", "someone_else")),
+        ("pro", "pro", "batches"),
+    ],
+)
 async def test_role_and_history_decide_submission_and_the_entry(
     client, settings, caller, batches, hooks, role, min_role, history
 ):

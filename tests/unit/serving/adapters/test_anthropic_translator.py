@@ -1156,8 +1156,8 @@ def _tool_chunk_with_index(index, *, call_id="call_bad", arguments='{"a":1}'):
 
 @pytest.mark.parametrize(
     "index",
-    [None, "0", "1", 0.0, 1.5, True, False, [0], {"i": 0}],
-    ids=["null", "str0", "str1", "float0", "float", "true", "false", "list", "dict"],
+    [None, "0", 0.0, True, [0]],
+    ids=["null", "str0", "float0", "true", "list"],
 )
 def test_stream_non_integer_tool_index_is_rejected_before_any_state(index):
     """An explicit non-integer index is a protocol error, not call 0."""

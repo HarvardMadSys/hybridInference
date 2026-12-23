@@ -20,7 +20,9 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 # --no-install-project: only install dependencies, not the project itself.
 # The project source is copied in the runtime stage and used via PYTHONPATH.
-RUN uv sync --frozen --no-dev --no-install-project
+# Bytecode is built into the image: otherwise each new container compiles every
+# module it imports before it can serve.
+RUN UV_COMPILE_BYTECODE=1 uv sync --frozen --no-dev --no-install-project
 # The file the gateway estimates tokens with, which it otherwise downloads
 # while it runs. A builder that cannot reach the host still gets an image: the
 # gateway then keeps trying in the background, on rougher estimates.
@@ -49,6 +51,7 @@ ENV TIKTOKEN_CACHE_DIR=/app/tiktoken
 COPY apps/backend/serving/ serving/
 COPY apps/backend/routing/ routing/
 COPY apps/backend/migrations/ migrations/
+RUN python -m compileall -q serving routing migrations
 
 # The schema migrations ship with the code that needs them. A deploy runs
 # `python -m migrations upgrade` with this image before it starts it; the label

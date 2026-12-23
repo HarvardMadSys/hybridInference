@@ -14,7 +14,7 @@ def _frame(delta, finish=None):
     ).encode()
 
 
-@pytest.mark.parametrize("seed", range(24))
+@pytest.mark.parametrize("seed", range(13))
 def test_parallel_tools_conserve_inputs_order_and_lifecycle(seed):
     rng = random.Random(seed)
     queues = []

@@ -161,13 +161,12 @@ def test_every_inventory_string_key_is_recognized():
     assert set(STRING_FACTS) <= recognized
 
 
-@pytest.mark.parametrize(
-    "name,value", [(name, value) for name, values in STRING_FACTS.items() for value in values]
-)
-def test_every_inventory_value_survives_exactly(name, value):
-    record = _record({name: value})
-    assert record.facts == {name: value}
-    assert not [note for note in record.limitations if note.endswith(f":{name}")]
+@pytest.mark.parametrize("name", STRING_FACTS)
+def test_every_inventory_value_survives_exactly(name):
+    for value in STRING_FACTS[name]:
+        record = _record({name: value})
+        assert record.facts == {name: value}
+        assert not [note for note in record.limitations if note.endswith(f":{name}")]
 
 
 def test_typed_facts_survive_with_their_types():

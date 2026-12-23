@@ -300,8 +300,7 @@ async def test_the_job_names_the_models_the_stored_catalog_offers(monkeypatch, c
             {"id": "staff-model", "provider": "vllm", "required_role": "admin"},
         ]
     }
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
+    async with mig.migrated_database() as database:
         async with mig.connected(database) as scratch:
             await scratch.execute(
                 "INSERT INTO app_config(key,value,secret,source) "
