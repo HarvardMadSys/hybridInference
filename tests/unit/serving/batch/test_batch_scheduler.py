@@ -30,12 +30,16 @@ from serving.servers.auth import (
 )
 from serving.servers.concurrency import UserConcurrencyLimiter, static_limits_provider
 from serving.spend_ledger import SPEND_CHECK_KEY, SpendCheck, SpendLedger
-from serving.storage.batch_store import ORGANIZATION_PAUSE_SECONDS, PAUSE_ORGANIZATION_SUSPENDED
+from serving.storage.batch_store import (
+    ORGANIZATION_PAUSE_SECONDS,
+    PAUSE_ORGANIZATION_SUSPENDED,
+    encode_response,
+)
 
 OWNER = "owner-1"
 OK = DispatchResult(
     status_code=200,
-    response={"id": "chatcmpl-1", "object": "chat.completion", "choices": []},
+    response=encode_response({"id": "chatcmpl-1", "object": "chat.completion", "choices": []}),
     prompt_tokens=10,
     completion_tokens=5,
     cost_usd=0.25,

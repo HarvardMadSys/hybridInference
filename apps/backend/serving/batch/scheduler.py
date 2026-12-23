@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from serving.batch.dispatch import DispatchResult
     from serving.batch.interactive_load import SharedInteractiveLoad
     from serving.spend_ledger import SpendCheck
+    from serving.storage.batch_store import EncodedResponse
 
 logger = get_logger(__name__)
 
@@ -1781,7 +1782,7 @@ class BatchScheduler:
         self,
         entry: _InFlight,
         *,
-        response: dict[str, Any] | None = None,
+        response: EncodedResponse | None = None,
         error: dict[str, Any] | None = None,
         status_code: int | None = None,
         prompt_tokens: int | None = None,

@@ -83,8 +83,9 @@ import re
 import secrets
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from serving.batch.renderers import FINISHED
 from serving.storage.pools import SingleConnectionPool
@@ -2609,7 +2610,7 @@ class BatchStore:
         item_id: int,
         worker_id: str,
         attempt: int,
-        response: dict[str, Any] | None,
+        response: dict[str, Any] | EncodedResponse | None,
         error: dict[str, Any] | None,
         status_code: int | None,
         prompt_tokens: int | None = None,
@@ -2631,6 +2632,9 @@ class BatchStore:
 
         Args:
             attempt: The item's ``attempt_seq`` at the claim (its fencing token).
+            response: The response to store, decoded or encoded already
+                (:func:`encode_response`); either way the column receives the
+                same text.
             cost_status: ``billed`` (``cost_usd`` was charged), ``not_billed``
                 or ``unknown``. Derived when None: billed with a cost, else
                 unknown for a success and not billed for an error.
@@ -2667,11 +2671,13 @@ class BatchStore:
                 cost_status = "unknown" if error is None else "not_billed"
         if cost_status == "unknown":
             cost_usd = None
-        stored_response = _dump_json(response)
+        stored_response = (
+            response.text if isinstance(response, EncodedResponse) else _dump_json(response)
+        )
         if (
             max_result_bytes is not None
             and stored_response is not None
-            and len(stored_response.encode("utf-8")) > max_result_bytes
+            and _utf8_size(stored_response) > max_result_bytes
         ):
             stored_response = None
             response = None
@@ -4452,6 +4458,35 @@ async def _check_creates_per_hour(conn: Any, user_id: str, max_per_hour: int) ->
         )
 
 
+@dataclass(frozen=True, slots=True)
+class EncodedResponse:
+    """An item's response as :meth:`BatchStore.complete_item` stores it, encoded already.
+
+    The batch worker encodes an answer as soon as it has it
+    (:func:`encode_response`) and keeps only this text until the item's write
+    commits. The decoded answer it came from is several times larger -- tens of
+    megabytes for a long completion with ``top_logprobs`` -- and a burst of
+    finished items waiting for the database held as many of those at once.
+    """
+
+    #: The JSON text the ``response`` column receives (:func:`_dump_json`).
+    text: str
+
+
+def encode_response(value: dict[str, Any]) -> EncodedResponse:
+    """Encode *value*, a response, as :meth:`BatchStore.complete_item` stores one."""
+    return EncodedResponse(cast("str", _dump_json(value)))
+
+
+def _utf8_size(text: str) -> int:
+    """The size of *text* in UTF-8, without encoding it when it is ASCII.
+
+    :func:`_dump_json` writes ASCII (``json.dumps`` escapes every other
+    character), and ``str.isascii`` reads a flag rather than the text.
+    """
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
+
+
 def _dump_json(value: Any) -> str | None:
     """Encode a value for a JSONB column; None stays SQL NULL.
 
@@ -4643,7 +4678,9 @@ __all__ = [
     "BatchLimitExceeded",
     "BatchOwnerUnavailable",
     "BatchStore",
+    "EncodedResponse",
     "IdempotencyConflict",
     "IdempotencyTombstoned",
     "display_status_sql",
+    "encode_response",
 ]

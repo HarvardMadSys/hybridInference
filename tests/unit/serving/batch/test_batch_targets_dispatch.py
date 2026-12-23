@@ -19,6 +19,7 @@ is never used.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -322,7 +323,7 @@ async def test_the_targets_answer_in_their_own_shapes():
             target=target,
         )
         assert result.error is None, result
-        return result.response
+        return json.loads(result.response.text)
 
     assert (await run("chat"))["object"] == "chat.completion"
     assert (await run("embeddings"))["data"][0]["embedding"] == [0.1, 0.2]
