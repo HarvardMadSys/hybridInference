@@ -383,6 +383,23 @@ describe('BroadcastsTab', () => {
       expect(nativeConfirm).not.toHaveBeenCalled();
     });
 
+    it('keeps what was typed while the recipients were being counted', async () => {
+      vi.mocked(createBroadcast).mockResolvedValue(CREATED);
+      const counted = await previewBroadcast({ ...BASE_REQUEST, currency: 'USD' });
+      let answer: (value: typeof counted) => void = () => {};
+      vi.mocked(previewBroadcast).mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+      await renderComposed();
+      fireEvent.click(screen.getByRole('button', { name: 'Send now' }));
+      fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Second mail' } });
+      answer(counted);
+      await screen.findByRole('dialog');
+
+      clickInDialog('Send to 12 recipients');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(vi.mocked(createBroadcast).mock.calls[0][0]).toMatchObject(BASE_REQUEST);
+      expect(screen.getByLabelText('Subject')).toHaveValue('Second mail');
+    });
+
     it('counts the recipients first when there is no preview for the current content', async () => {
       vi.mocked(previewBroadcast)
         .mockResolvedValueOnce(previewOf(12))

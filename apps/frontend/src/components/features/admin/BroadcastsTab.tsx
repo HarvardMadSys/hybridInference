@@ -193,6 +193,11 @@ export function BroadcastsTab() {
   const previewKey = JSON.stringify(previewRequest);
   // A count is shown and confirmed only for the content and filters it was computed for.
   const freshPreview = bcPreview?.key === previewKey ? bcPreview : null;
+  // What the composer holds now, for a send confirmed after its count was read.
+  const composedKey = useRef(previewKey);
+  useEffect(() => {
+    composedKey.current = previewKey;
+  }, [previewKey]);
   const busy = confirmation.busy;
   const testSending = confirmation.savingKey === TEST_SEND;
 
@@ -278,6 +283,7 @@ export function BroadcastsTab() {
   async function reviewSend() {
     if (busy || isSpendInvalid || isScheduleMissing) return;
     const request = previewRequest;
+    const sentKey = previewKey;
     const scheduledAt = scheduledAtMs === null ? null : new Date(scheduledAtMs).toISOString();
     const preview = freshPreview ?? (await countRecipients(request, previewKey));
     if (!preview) return;
@@ -312,12 +318,15 @@ export function BroadcastsTab() {
       run: async () => {
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
-        // Sent, so no draft is left to keep, or to send twice.
-        setBcTemplateKey('custom');
-        setBcTemplateVars({});
-        setBcSubject('');
-        setBcBodyMarkdown('');
-        setBcPreview(null);
+        // Sent, so no draft is left to keep, or to send twice. What was typed
+        // while the recipients were counted was not sent, and stays.
+        if (composedKey.current === sentKey) {
+          setBcTemplateKey('custom');
+          setBcTemplateVars({});
+          setBcSubject('');
+          setBcBodyMarkdown('');
+          setBcPreview(null);
+        }
         await loadBroadcasts();
       },
     });
