@@ -586,6 +586,17 @@ def test_the_test_database_leaves_no_volume_on_a_self_hosted_runner() -> None:
     assert "--tmpfs /var/lib/postgresql/data:" in service["options"]
 
 
+def test_a_superseded_run_stops_its_jobs() -> None:
+    """``always()`` on a job outlives cancellation, and the newer run waits for it.
+
+    CI Gate alone keeps it: a cancelled run must not read as a passed gate.
+    """
+    jobs = _workflow("ci.yml")["jobs"]
+    assert [name for name, job in jobs.items() if "always()" in str(job.get("if", ""))] == [
+        "ci-gate"
+    ]
+
+
 def test_only_the_database_shard_has_a_database_and_every_shard_requires_it() -> None:
     """The unit shards start no PostgreSQL, and a test there that wants one fails, not skips."""
     job = _workflow("ci.yml")["jobs"]["test"]

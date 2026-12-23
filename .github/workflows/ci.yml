@@ -44,6 +44,9 @@ concurrency:
   # current tip). GitHub keeps one pending run per group, so a third move
   # while one runs and one waits still replaces the waiting one; release.yml
   # queues the same way. Elsewhere a newer push supersedes the older run.
+  # A job that must run after a skipped or failed one says `!cancelled()`:
+  # `always()` would keep it running in a superseded run, and the newer run
+  # waits for the group until it ends.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -128,7 +131,7 @@ jobs:
     name: Backend Quality
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -209,7 +212,7 @@ jobs:
     name: Frontend Quality
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -273,7 +276,7 @@ jobs:
     # `site_ui`, not `frontend`: the example module, `.dockerignore` and the
     # built-in marker are inputs of these builds without being frontend source.
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -429,7 +432,7 @@ jobs:
     # hold a shared self-hosted runner for hours if a step hangs.
     timeout-minutes: 5
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -500,7 +503,7 @@ jobs:
     # the default job-id name renders cleanly before matrix expansion.
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -800,7 +803,7 @@ jobs:
     # while branch pushes leave image publishing to the deployment pipeline.
     # A classifier failure fails open to all images; CI Gate still fails closed.
     if: >-
-      always() &&
+      !cancelled() &&
       github.event_name != 'push' &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
@@ -932,7 +935,7 @@ jobs:
     # as PRs. Scheduled/manual runs and classifier failures select `full`, so
     # they still exercise the complete tutorial fail-open.
     if: >-
-      always() &&
+      !cancelled() &&
       (needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.tutorial_e2e == 'true')
