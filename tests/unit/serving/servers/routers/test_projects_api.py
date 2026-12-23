@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -188,6 +189,44 @@ async def test_a_project_holding_a_suspended_key_is_not_archived(client, op_stor
 @pytest.mark.asyncio
 async def test_project_name_cannot_be_cleared(client, op_store):
     response = await client.patch("/user/projects/proj_eval", json={"name": None})
+
+    assert response.status_code == 422
+    op_store.update_project.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"name": "Renamed"},
+        {"allowed_models": None},
+        # The console's dialog sends every budget back, changed or not.
+        {"name": "Renamed", "budget_daily_usd": 150, "budget_monthly_usd": 900},
+        {"budget_daily_usd": 90, "budget_monthly_usd": 900},
+        {"budget_daily_usd": None},
+    ],
+)
+async def test_a_kept_budget_above_a_lowered_quota_does_not_block_a_change(
+    client, op_store, change
+):
+    op_store.get_project.return_value = dict(
+        _ROW, budget_daily_usd=Decimal("150.0000"), budget_monthly_usd=Decimal("900.0000")
+    )
+
+    response = await client.patch("/user/projects/proj_eval", json=change)
+
+    assert response.status_code == 200, response.text
+    op_store.update_project.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"budget_daily_usd": 149}, {"budget_monthly_usd": 901}])
+async def test_a_changed_budget_above_the_quota_is_still_refused(client, op_store, change):
+    op_store.get_project.return_value = dict(
+        _ROW, budget_daily_usd=Decimal("150.0000"), budget_monthly_usd=Decimal("900.0000")
+    )
+
+    response = await client.patch("/user/projects/proj_eval", json=change)
 
     assert response.status_code == 422
     op_store.update_project.assert_not_awaited()

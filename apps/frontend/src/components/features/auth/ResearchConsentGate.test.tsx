@@ -100,6 +100,8 @@ describe('the research consent question', () => {
     }
     expect(screen.getByRole('button', { name: 'Agree and continue' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Decline and sign out' })).toBeEnabled();
+    // Only an administrator is offered a way around it.
+    expect(screen.queryByRole('link', { name: 'Open Admin' })).toBeNull();
   });
 
   it('leaves out a page that does not ask: Admin', () => {
@@ -165,11 +167,5 @@ describe('the research consent question', () => {
       'href',
       '/dashboard/admin',
     );
-  });
-
-  it('offers no way around it to anyone else', () => {
-    renderPage();
-
-    expect(screen.queryByRole('link', { name: 'Open Admin' })).toBeNull();
   });
 });

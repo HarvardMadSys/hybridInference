@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from serving.config.site_identity import get_site_identity
 
-from .openai_compat import OpenAICompatAdapter, extract_reasoning_text, unpack_first_choice
+from .openai_compat import OpenAICompatAdapter
+
+if TYPE_CHECKING:
+    from .base import UsageInfo
 
 
 def openrouter_attribution_headers() -> dict[str, str]:
@@ -48,9 +51,8 @@ class OpenRouterAdapter(OpenAICompatAdapter):
     ``openrouter_provider`` (from OpenRouter's top-level ``provider`` field,
     naming the sub-provider that actually served the generation) into the
     internal ``_routing`` metadata block:
-    - non-stream: this class overrides ``_parse_completion_response`` to
-      attach ``_routing`` (the parent does not attach one for non-stream
-      responses).
+    - non-stream: this class overrides ``_completion_routing`` (the parent
+      attaches no ``_routing`` to non-stream responses).
     - stream: handled by the parent's extended ``_build_final_chunk``, which
       reads ``upstream_cost_usd`` off the ``UsageInfo`` we pass through and
       calls ``_augment_routing`` with the observed ``provider`` string.
@@ -83,32 +85,14 @@ class OpenRouterAdapter(OpenAICompatAdapter):
         if upstream_provider:
             routing["openrouter_provider"] = upstream_provider
 
-    def _parse_completion_response(self, response: dict[str, Any]) -> dict[str, Any]:
-        from .profiles import extract_tool_calls_for_profile
-
-        # OpenRouter answers 200 with `choices: []` when its selected sub-provider
-        # filters or drops the generation, and 200 with only an `error` object when
-        # the upstream it proxied to failed after OpenRouter's own request succeeded.
-        choice, message = unpack_first_choice(response, self.config.provider)
-        tool_calls = extract_tool_calls_for_profile(self._usage_profile, message)
-        usage_info = self._parse_usage(response.get("usage", {}))
-
-        formatted = self.format_response(
-            content=message.get("content", ""),
-            model=self.config.id,
-            usage=usage_info,
-            tool_calls=tool_calls,
-            reasoning_content=extract_reasoning_text(message),
-            finish_reason=choice.get("finish_reason", "stop"),
-        )
-
+    def _completion_routing(self, response: dict[str, Any], usage: UsageInfo) -> dict[str, Any]:
         routing: dict[str, Any] = {
             "provider": self.config.provider,
             "base_url": self.config.base_url,
             "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
         }
-        if usage_info.upstream_cost_usd is not None:
-            routing["upstream_cost_usd"] = usage_info.upstream_cost_usd
+        if usage.upstream_cost_usd is not None:
+            routing["upstream_cost_usd"] = usage.upstream_cost_usd
         raw_provider = response.get("provider")
         self._augment_routing(
             routing,
@@ -118,5 +102,4 @@ class OpenRouterAdapter(OpenAICompatAdapter):
                 else None
             ),
         )
-        formatted["_routing"] = routing
-        return formatted
+        return routing

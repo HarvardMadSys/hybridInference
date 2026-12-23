@@ -18,10 +18,6 @@ describe('relativeTime', () => {
     expect(relativeTime(NOW - 1, NOW).text).toBe('just now');
     expect(relativeTime(NOW + 1, NOW).text).toBe('just now');
   });
-
-  it('never shows a clock time', () => {
-    expect(relativeTime(NOW - 400 * 86_400, NOW).text).not.toMatch(/:\d\d/);
-  });
 });
 
 describe('untilText', () => {

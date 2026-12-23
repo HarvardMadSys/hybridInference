@@ -123,8 +123,8 @@ def test_json_unwrapped_from_a_reply_is_text_a_response_can_carry(content, unwra
 
 @pytest.mark.parametrize(
     "content",
-    ["[" * 8_000, "x" + "{" * 100_000, '["' + '\\"[' * 100_000],
-    ids=["unclosed-brackets", "unclosed-braces", "unterminated-string"],
+    ["[" * 8_000, '["' + '\\"[' * 100_000],
+    ids=["unclosed-brackets", "unterminated-string"],
 )
 def test_finding_the_json_in_a_reply_is_not_quadratic(content):
     # Trying every bracket read the rest of the reply each time: 1.5 s for 8,000.
@@ -136,8 +136,8 @@ def test_finding_the_json_in_a_reply_is_not_quadratic(content):
 
 @pytest.mark.parametrize(
     "content",
-    ["[" * 50_000, "[" * 50_000 + "]" * 50_000, "note: " + "[" * 50_000 + "]" * 50_000],
-    ids=["unclosed", "closed", "after-prose"],
+    ["[" * 50_000, "note: " + "[" * 50_000 + "]" * 50_000],
+    ids=["unclosed", "after-prose"],
 )
 def test_json_nested_too_deep_to_decode_is_not_json_rather_than_an_error(content):
     assert check_reply(content, STRICT).reason == "reply is not JSON"

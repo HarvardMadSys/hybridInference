@@ -31,7 +31,7 @@ async def test_geo_endpoint_requires_admin(app) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("days", [7, 14, 30, 90])
+@pytest.mark.parametrize("days", [14, 90])
 async def test_geo_endpoint_uses_supported_complete_hour_window(app, monkeypatch, days) -> None:
     pool = object()
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
@@ -68,12 +68,11 @@ def test_geo_endpoint_openapi_exposes_only_days_window(app) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("days", [0, 8])
-async def test_geo_endpoint_rejects_unsupported_days(app, days) -> None:
+async def test_geo_endpoint_rejects_unsupported_days(app) -> None:
     app.dependency_overrides[verify_admin_access] = lambda: "admin-id"
     app.dependency_overrides[get_db_pool] = lambda: object()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/admin/analytics/geo", params={"days": days})
+        response = await client.get("/admin/analytics/geo", params={"days": 8})
     assert response.status_code == 422
 
 

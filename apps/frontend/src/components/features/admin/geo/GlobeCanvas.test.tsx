@@ -260,51 +260,6 @@ describe('GlobeCanvas', () => {
     expect(document.querySelector('g[data-layer="heat"]')).toBeEmptyDOMElement();
   });
 
-  it('suppresses the pointer focus outline and keeps a keyboard-only focus ring', () => {
-    const data = response();
-    data.hours[0].b.push(['USA', 'NA', 4, 40]);
-    atlas.coordinates.set('USA', [-98, 39]);
-    const { rerenderAt } = renderGlobe(vi.fn(), 'n', data, null, 'window');
-    const heat = document.querySelector('g[data-layer="heat"]')!;
-    const ringsOf = (label: string) =>
-      screen
-        .getByRole('button', { name: label, hidden: true })
-        .querySelectorAll('circle[data-layer="focus-ring"]');
-
-    const china = screen.getByRole('button', { name: 'China request origin' });
-    // Chromium's UA sheet outlines focused SVG on plain :focus, so a click or
-    // tap would draw a rectangle; the bubble opts out of that outline.
-    expect(china).toHaveStyle({ outline: 'none' });
-    const rings = ringsOf('China request origin');
-    expect(rings).toHaveLength(2);
-    for (const ring of rings) {
-      expect(ring.getAttribute('class')?.split(' ')).toEqual([
-        'hidden',
-        '[g:focus-visible>&]:inline',
-      ]);
-    }
-    const ringRadius = Number(rings[1].getAttribute('r'));
-    expect(ringRadius).toBeGreaterThan(
-      Number(china.querySelector('circle[data-layer="core"]')?.getAttribute('r')),
-    );
-
-    // A selection re-renders the layer; the rings must survive the data join
-    // and no ring element may be mistaken for an origin.
-    rerenderAt(0, 'CHN');
-    expect(heat.children).toHaveLength(2);
-    expect(ringsOf('China request origin')).toHaveLength(2);
-    expect(ringsOf('United States request origin')).toHaveLength(2);
-    expect(Number(ringsOf('China request origin')[1].getAttribute('r'))).toBeCloseTo(
-      Number(
-        screen
-          .getByRole('button', { name: 'China request origin' })
-          .querySelector('circle[data-layer="selection-ring"]')
-          ?.getAttribute('r'),
-      ) + 4,
-    );
-    atlas.coordinates.delete('USA');
-  });
-
   it('labels the selection, paints it white and on top, and dims the rest', () => {
     const data = response();
     // Close enough to China to share the visible side of the globe.

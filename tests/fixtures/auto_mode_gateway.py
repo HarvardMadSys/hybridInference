@@ -210,9 +210,6 @@ class _Gateway:
         """Return which candidate served each call so far, in order."""
         return list(self._served)
 
-    def last_call(self, model_id: str) -> dict[str, Any]:
-        return self.adapters[model_id].calls[-1]
-
     async def post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None):
         transport = ASGITransport(app=self.app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:

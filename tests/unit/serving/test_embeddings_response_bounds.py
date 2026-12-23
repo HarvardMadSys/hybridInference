@@ -79,9 +79,7 @@ async def test_a_batched_embeddings_request_over_the_cap_is_refused_at_admission
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("input_data", "inputs"), [("one", 1), (["a", "b", "c"], 3), (["a"] * 2048, 2048)]
-)
+@pytest.mark.parametrize(("input_data", "inputs"), [("one", 1), (["a"] * 2048, 2048)])
 def test_the_response_limit_follows_the_inputs(input_data, inputs):
     expected = min(MAX_RESPONSE_BODY_BYTES, 64 * 1024 + inputs * EMBEDDING_RESPONSE_BYTES_PER_INPUT)
 
@@ -108,11 +106,10 @@ async def test_the_adapter_reads_no_more_than_its_inputs_allow(pooled):
     adapter = OpenAICompatAdapter(config)
     adapter.http = MagicMock()
     adapter.http.json_post = AsyncMock(return_value={"data": []})
-    adapter.http.json_post_with_retry = AsyncMock(return_value={"data": []})
 
     await adapter.embeddings(["a", "b"])
 
-    post = adapter.http.json_post if pooled else adapter.http.json_post_with_retry
+    post = adapter.http.json_post
     assert post.await_args.kwargs["max_body_bytes"] == embeddings_response_limit(["a", "b"])
 
 

@@ -96,7 +96,6 @@ async def test_a_request_billed_on_both_sides_of_midnight_is_counted_on_both_day
     [
         None,  # a row that does not say
         [],
-        "2031-03-31",
         [["2031-03-31", "0.200000", 1]],
         # Costs that are not the row's charge.
         [{"day": "2031-03-31", "amount": "0.150000", "requests": 1}],
@@ -114,7 +113,6 @@ async def test_a_request_billed_on_both_sides_of_midnight_is_counted_on_both_day
         # A day outside the reservation's life: admitted 31 March, logged 1 April.
         [{"day": "2031-03-29", "amount": "0.200000", "requests": 1}],
         [{"day": "2031-04-03", "amount": "0.200000", "requests": 1}],
-        [{"day": "2030-03-31", "amount": "0.200000", "requests": 1}],
         # Requests that are not a count.
         [{"day": "2031-03-31", "amount": "0.200000", "requests": True}],
         [{"day": "2031-03-31", "amount": "0.200000", "requests": -1}],

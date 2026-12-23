@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import re
 import socket
 import time
 from dataclasses import dataclass
@@ -81,6 +82,7 @@ def _allowed_internal_hosts() -> set[str]:
 def _validate_url(url: str) -> None:
     try:
         parsed = urlparse(url)
+        parsed.port  # noqa: B018 -- raises for a port that is not a number up to 65535
     except ValueError as exc:
         raise McpError("The MCP server URL is not valid.") from exc
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -106,7 +108,8 @@ async def _resolve_target(url: str) -> _Target:
                 asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM),
                 timeout=_DNS_TIMEOUT_S,
             )
-        except (TimeoutError, socket.gaierror) as exc:
+        except (TimeoutError, socket.gaierror, UnicodeError) as exc:
+            # UnicodeError: a label the name encoding refuses, empty or too long.
             raise McpError("The MCP server host could not be resolved.") from exc
         addresses = []
         for result in resolved:
@@ -143,11 +146,14 @@ async def _resolve_target(url: str) -> _Target:
 def _clean_headers(headers: dict[str, str] | None) -> dict[str, str]:
     if not headers:
         return {}
-    return {
+    clean = {
         str(name): str(value)
         for name, value in headers.items()
         if str(name).lower() not in _FORBIDDEN_HEADERS
     }
+    if not all(name.isascii() and value.isascii() for name, value in clean.items()):
+        raise McpError("The MCP server headers must contain ASCII characters only.")
+    return clean
 
 
 async def _read_body(response: httpx.Response) -> str:
@@ -174,7 +180,8 @@ def _parse_frames(body: str, content_type: str) -> list[dict[str, Any]]:
 def _parse_sse(text: str) -> list[dict[str, Any]]:
     frames: list[dict[str, Any]] = []
     data: list[str] = []
-    for line in text.splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON may hold raw.
+    for line in re.split(r"\r\n|\r|\n", text):
         if line.startswith(":"):
             continue
         if line.startswith("data:"):
@@ -290,7 +297,7 @@ class _Session:
                     return []
                 body = await _read_body(response)
                 return _parse_frames(body, response.headers.get("content-type", ""))
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise McpError(f"Could not reach the MCP server: {exc}") from exc
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:

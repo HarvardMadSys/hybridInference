@@ -22,7 +22,7 @@ class RouteWiseConfig:
 
     Resource limits (quota windows, concurrency slots) are route-level
     configuration: each provider route declares its own ``quota:`` /
-    ``concurrency:`` block in ``models.yaml``.
+    ``concurrency:`` block in the model catalog.
 
     Attributes:
         envelope_window_hours: Lookback window (hours) for the rolling

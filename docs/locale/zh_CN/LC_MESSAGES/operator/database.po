@@ -533,6 +533,21 @@ msgstr ""
 "[OpenInfra](openinfra.md)"
 
 #: ../operator/database.md
+msgid "Alert history"
+msgstr "告警历史"
+
+#: ../operator/database.md
+msgid "`alert_history_sources`, `alert_history_events`"
+msgstr "`alert_history_sources`、`alert_history_events`"
+
+#: ../operator/database.md
+msgid ""
+"What alerting did, one row per fact, and the status of each source that "
+"reports. Nothing removes rows on a timer; see [Alert "
+"history](alert-history.md)"
+msgstr "告警系统做过的事，每条事实一行，以及每个上报来源的状态。没有定时清理；见[告警历史](alert-history.md)"
+
+#: ../operator/database.md
 msgid "Agents"
 msgstr "Agent"
 

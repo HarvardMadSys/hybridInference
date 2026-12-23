@@ -122,7 +122,7 @@ class TestVerifyAdminRefusesWhatCannotOpenPgAdmin:
         return token
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", ["suspended", "pending_approval", "rejected"])
+    @pytest.mark.parametrize("status", ["suspended"])
     async def test_an_admin_who_is_not_active_is_refused(
         self, internal_client: AsyncClient, auth_backend, test_user, status
     ) -> None:

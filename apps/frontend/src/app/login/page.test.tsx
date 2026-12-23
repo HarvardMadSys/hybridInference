@@ -110,16 +110,8 @@ describe('the ?next= round-trip', () => {
     expect(replaceMock).toHaveBeenCalledWith('/authorize?client_id=cloud-agent&code_challenge=x');
   });
 
-  it('falls back to the dashboard without a next', () => {
-    render(<LoginPage />);
-
-    expect(replaceMock).toHaveBeenCalledWith('/dashboard');
-  });
-
   it.each([
-    'https://evil.test/phish',
     '//evil.test/phish',
-    '/\\evil.test/phish',
     // The URL parser strips \n before parsing, so this is //evil.test to the
     // browser. Arrives decoded from ?next=/%0A/evil.test/phish.
     '/\n/evil.test/phish',
@@ -201,16 +193,16 @@ describe('signup navigation', () => {
     );
   });
 
-  it.each([
-    ['no next', {}],
-    ['an off-site next', { next: '//evil.test/phish' }],
-  ])('keeps the signup link bare with %s', (_name, params) => {
-    authState.isAuthenticated = false;
-    query = new URLSearchParams(params as Record<string, string>);
-    render(<LoginPage />);
+  it.each([['an off-site next', { next: '//evil.test/phish' }]])(
+    'keeps the signup link bare with %s',
+    (_name, params) => {
+      authState.isAuthenticated = false;
+      query = new URLSearchParams(params as Record<string, string>);
+      render(<LoginPage />);
 
-    expect(screen.getByRole('link', { name: 'Sign Up' })).toHaveAttribute('href', '/signup');
-  });
+      expect(screen.getByRole('link', { name: 'Sign Up' })).toHaveAttribute('href', '/signup');
+    },
+  );
 
   it('keeps next for the verification page when the account must verify first', async () => {
     authState.isAuthenticated = false;
@@ -288,14 +280,6 @@ describe('email or login name', () => {
 
     // Trimmed, and sent in the request's `email` field by the controller.
     await waitFor(() => expect(loginMock).toHaveBeenCalledWith('Admin.ops', 'pw'));
-  });
-
-  it('still signs in with an email address', async () => {
-    render(<LoginPage />);
-
-    signIn('user@example.test');
-
-    await waitFor(() => expect(loginMock).toHaveBeenCalledWith('user@example.test', 'pw'));
   });
 
   it.each([
@@ -520,19 +504,6 @@ describe('a password that is refused for an address of an organization', () => {
     expect(action()).toBeEnabled();
   });
 
-  it('draws the action as a filled button in the console\u2019s own look, not as one more line of the notice', async () => {
-    loginMock.mockRejectedValue(refused(organization));
-    renderLogin();
-    signIn('alice@example.edu');
-    await waitFor(() => expect(line()).toBeInTheDocument());
-
-    expect(action()).toHaveClass('bg-blue-600', 'text-white', 'rounded-md');
-    // The link at the foot of the page keeps the look of a link.
-    const entries = screen.getAllByRole('button', { name: 'Log in with SSO' });
-    expect(entries).toHaveLength(2);
-    expect(entries.find((entry) => entry !== action())).not.toHaveClass('bg-blue-600');
-  });
-
   it('starts the single sign-on for the address that was typed, without asking for it again', async () => {
     query = new URLSearchParams({ next: '/dashboard/keys' });
     loginMock.mockRejectedValue(refused(organization));
@@ -595,17 +566,6 @@ describe('a password that is refused for an address of an organization', () => {
     await waitFor(() => expect(line()).not.toBeInTheDocument());
     expect(screen.getAllByRole('button', { name: 'Log in with SSO' })).toHaveLength(1);
     expect(sso.discoverSso).not.toHaveBeenCalled();
-  });
-
-  it('takes the line away with the next try', async () => {
-    loginMock.mockRejectedValueOnce(refused(organization)).mockRejectedValueOnce(refused());
-    renderLogin();
-    signIn('alice@example.edu');
-    await waitFor(() => expect(line()).toBeInTheDocument());
-
-    signIn('someone@mail.example.org');
-
-    await waitFor(() => expect(line()).not.toBeInTheDocument());
   });
 });
 

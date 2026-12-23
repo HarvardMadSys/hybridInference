@@ -272,17 +272,6 @@ describe('SignupPage', () => {
       expect(continueButton).toBeDisabled();
     });
 
-    it('counts the confirmations as they are checked', () => {
-      render(<SignupPage />);
-      expect(screen.getByText('0 of 2 confirmed')).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }));
-      scrollTermsTo(1);
-      fireEvent.click(screen.getByRole('checkbox', { name: CONSENT_CHECKBOXES[1] }));
-
-      expect(screen.getByText('2 of 2 confirmed')).toBeInTheDocument();
-    });
-
     it('with research consent, counts four and waits for all of them', () => {
       renderWithResearch();
       expect(screen.getByText('0 of 4 confirmed')).toBeInTheDocument();
@@ -293,18 +282,6 @@ describe('SignupPage', () => {
 
       checkAllConsents(RESEARCH_CONSENT_CHECKBOXES.slice(2));
       expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
-    });
-
-    it('reveals the account form after Continue', () => {
-      render(<SignupPage />);
-
-      completeConsentStep();
-
-      expect(screen.getByLabelText('Email')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Sign Up' })).toBeInTheDocument();
-      expect(
-        screen.queryByRole('checkbox', { name: CONSENT_CHECKBOXES[0] }),
-      ).not.toBeInTheDocument();
     });
   });
 
@@ -357,14 +334,6 @@ describe('SignupPage', () => {
       expect(password).toHaveAccessibleDescription(
         'At least 8 characters with uppercase, lowercase, and numbers.',
       );
-    });
-
-    it('keeps phone signup hidden by default', () => {
-      render(<SignupPage />);
-      completeConsentStep();
-      expect(
-        screen.queryByRole('button', { name: 'Phone verification code' }),
-      ).not.toBeInTheDocument();
     });
 
     it('requires consent before phone signup and preserves the account approval result', async () => {

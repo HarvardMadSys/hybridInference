@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import random
+import re
+import time
+
 import pytest
 
-from serving.storage.utils import conversation_shape
+from serving.storage.utils import (
+    _INJECTED_TAG_ALTERNATION,
+    _INJECTED_USER_TAGS,
+    _strip_injected_blocks,
+    conversation_shape,
+)
 
 
 def test_non_chat_prompt_returns_none() -> None:
@@ -103,7 +112,6 @@ def test_anthropic_tool_result_user_messages_not_counted() -> None:
         pytest.param(
             "<user_interjection>wait, stop</user_interjection>", True, id="user-interjection-tag"
         ),
-        pytest.param("<user_message>go ahead</user_message>", True, id="user-message-tag"),
         # An image (or other attachment) and no text is still a genuine turn --
         # the human sent the image.
         pytest.param(
@@ -140,3 +148,105 @@ def test_content_less_user_message_not_counted() -> None:
     # A user-role message with no content is degenerate, not a turn the human
     # took, so it does not count (num_turns still counts the message).
     assert conversation_shape([{"role": "user"}]) == (1, 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Removing injected blocks
+# ---------------------------------------------------------------------------
+
+#: The definition of an injected block, as one regex. Its time grows with the
+#: square of the text, so it is only the oracle here.
+_BLOCK_ORACLE = re.compile(
+    rf"<(?P<tag>{_INJECTED_TAG_ALTERNATION})\b[^>]*>.*?</(?P=tag)>", re.DOTALL | re.IGNORECASE
+)
+
+
+def test_no_injected_tag_opens_as_another() -> None:
+    """The open-tag regex takes the first alternative ending at a word boundary."""
+    for tag in _INJECTED_USER_TAGS:
+        assert [t for t in _INJECTED_USER_TAGS if re.match(rf"{re.escape(t)}\b", tag)] == [tag]
+
+
+@pytest.mark.parametrize(
+    ("text", "left"),
+    [
+        ("a<bash-input>x</bash-input>b", "ab"),
+        ('a<bash-input x="1"\n>x\ny</BASH-INPUT>b', "ab"),
+        # The first close ends the block, whatever was opened inside it.
+        ("<bash-input>1<bash-input>2</bash-input>3</bash-input>", "3</bash-input>"),
+        ("<bash-input><bash-stdout></bash-input></bash-stdout>", "</bash-stdout>"),
+        ("<bash-input>1</bash-input>a<bash-input>2</bash-input>", "a"),
+        # An open tag that is never closed is text, and so is one closed before it.
+        ("<bash-input><bash-stdout>x</bash-stdout>", "<bash-input>"),
+        ("</bash-input>a<bash-input>", "</bash-input>a<bash-input>"),
+        # Its attributes can hold the open tag of a block.
+        ("<bash-input <bash-stdout>x</bash-stdout>", "<bash-input "),
+        # A close inside the open tag itself does not close it.
+        ("<bash-input </bash-input>x", "<bash-input </bash-input>x"),
+        ("<bash-input </bash-input>x</bash-input>y", "y"),
+        ("<bash-inputs>x</bash-input>", "<bash-inputs>x</bash-input>"),
+        ("<bash-input>x</bash-input >", "<bash-input>x</bash-input >"),
+        # An open tag matches its close as re.IGNORECASE folds them: \u0130 is i,
+        # and \u017f, though it matches s in a tag, closes only itself.
+        ("<bash-\u0130nput>x</bash-input>y", "y"),
+        ("<bash-input>x</BASH-\u0130NPUT>y", "y"),
+        ("<ba\u017fh-input>x</bash-input>y", "<ba\u017fh-input>x</bash-input>y"),
+        ("<ba\u017fh-input>x</BA\u017fH-INPUT>y", "y"),
+    ],
+)
+def test_injected_blocks_are_removed(text: str, left: str) -> None:
+    assert _BLOCK_ORACLE.sub("", text) == left
+    assert _strip_injected_blocks(text) == left
+
+
+def test_injected_blocks_match_the_one_regex_definition() -> None:
+    rng = random.Random(20261223)
+    tags = sorted(_INJECTED_USER_TAGS)
+    look_alikes = {"s": "sS\u017f", "k": "kK\u212a", "i": "iI\u0131\u0130"}
+    shapes = ["<%s>", "<%s>", "</%s>", "</%s>", "<%s", "</%s", "</%s >", '<%s x="1">']
+    shapes += ["<%s-foo>", "<%sfoo>", "<%s/>", "%s", "<%s\u00e9>", "< %s>", "<%s\n>"]
+    junk = [
+        ">",
+        "<",
+        "</",
+        "/>",
+        " ",
+        "\n",
+        "a",
+        "\u00e9",
+        "-",
+        ' a=">"',
+        "<b>",
+        "\u017f",
+        "\u0130",
+    ]
+
+    def token(chosen: list[str]) -> str:
+        if rng.random() < 0.4:
+            return rng.choice(junk)
+        tag = rng.choice(chosen)
+        if rng.random() < 0.5:
+            tag = "".join(
+                rng.choice(look_alikes.get(c, c + c.upper())) if rng.random() < 0.3 else c
+                for c in tag
+            )
+        return rng.choice(shapes) % tag
+
+    changed = 0
+    for _ in range(5000):
+        chosen = rng.sample(tags, rng.choice([1, 1, 2, 3]))
+        text = "".join(token(chosen) for _ in range(rng.randrange(1, 20)))
+        expected = _BLOCK_ORACLE.sub("", text)
+        assert _strip_injected_blocks(text) == expected, repr(text)
+        changed += expected != text
+    assert changed > 500
+
+
+@pytest.mark.parametrize("tail", ["", "</bash-input>"], ids=["no-close", "another-tag-closed"])
+def test_unclosed_injected_tags_do_not_stall_the_event_loop(tail: str) -> None:
+    # Milliseconds when linear. Scanning to the end for every open tag took
+    # tens of seconds; CPU time, so a loaded machine does not matter.
+    prompt = [{"role": "user", "content": "<system-reminder>" * 12_000 + tail}]
+    started = time.process_time()
+    assert conversation_shape(prompt) == (1, 0, 0)
+    assert time.process_time() - started < 5

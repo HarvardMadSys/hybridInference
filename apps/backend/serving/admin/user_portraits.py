@@ -42,7 +42,9 @@ only, when they run through this gateway.
 
 **One sweep at a time.** A sweep holds a session advisory lock for its whole
 length; a replica that cannot take it skips its turn. ``user_portrait_runs``
-records the latest sweep of each day.
+records the latest sweep of each day. The lock alone says whether a sweep is
+running: a killed one leaves its row unfinished, and :func:`sweep_running`
+closes such a row.
 """
 
 from __future__ import annotations
@@ -107,6 +109,12 @@ MAX_LABEL_CHARS = 32
 _LOCK_KEY = "hashtextextended('hybridinference:user-portraits', 0)"
 _LOCK_SQL = f"SELECT pg_try_advisory_lock({_LOCK_KEY})"
 _UNLOCK_SQL = f"SELECT pg_advisory_unlock({_LOCK_KEY})"
+
+#: Run only with the lock held: then no sweep is behind an unfinished row.
+_CLOSE_INTERRUPTED_SQL = (
+    "UPDATE user_portrait_runs SET finished_at = NOW(), "
+    "error = 'Interrupted before it finished.' WHERE finished_at IS NULL"
+)
 
 #: Rows that are real traffic: not this or any monitor's synthetic probes.
 _REAL = "(metadata->>'synthetic_probe') IS DISTINCT FROM 'true'"
@@ -229,28 +237,60 @@ def day_window(day: date) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
-async def qualifying_users(
-    conn: Any, day: date, min_cost: float, limit: int
-) -> list[dict[str, Any]]:
-    """The accounts whose spend on *day* reached *min_cost*, biggest first, at most *limit*.
+async def sweep_running(conn: Any) -> bool:
+    """Whether a sweep is running anywhere, by its lock; closes the runs of any that died."""
+    if not await conn.fetchval(_LOCK_SQL):
+        return True
+    try:
+        await conn.execute(_CLOSE_INTERRUPTED_SQL)
+    finally:
+        await conn.execute(_UNLOCK_SQL)
+    return False
+
+
+async def close_interrupted_runs(conn: Any) -> None:
+    """Close the runs of sweeps that died, for a reader about to show runs."""
+    # Looks before it takes the lock, so that reading rarely contends with a sweep.
+    if await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM user_portrait_runs WHERE finished_at IS NULL)"
+    ):
+        await sweep_running(conn)
+
+
+async def qualifying_users(conn: Any, day: date, min_cost: float, max_users: int) -> list[str]:
+    """The accounts whose spend on *day* reached *min_cost*, biggest first, within the cap.
+
+    An account with a row for the day holds one of the day's *max_users* places
+    and stays listed; the biggest others take the places left. The ranking moves
+    during the day, so taking its top each time would portray more than the cap.
 
     ``user_daily_cost`` is the running per-account counter the quota checks
     keep, so this reads one small row per account instead of the request log.
     """
+    listed = {
+        row["user_id"]
+        for row in await conn.fetch("SELECT user_id FROM user_portraits WHERE day = $1", day)
+    }
     rows = await conn.fetch(
         """
-        SELECT d.user_id, d.cost_usd::float8 AS cost_usd
+        SELECT d.user_id
         FROM user_daily_cost d
         JOIN users u ON u.id = d.user_id
         WHERE d.day = $1 AND d.cost_usd >= $2
         ORDER BY d.cost_usd DESC, d.user_id
-        LIMIT $3
         """,
         day.isoformat(),
         min_cost,
-        limit,
     )
-    return [{"user_id": row["user_id"], "cost_usd": float(row["cost_usd"])} for row in rows]
+    places = max(0, max_users - len(listed))
+    users: list[str] = []
+    for row in rows:
+        if row["user_id"] not in listed:
+            if not places:
+                continue
+            places -= 1
+        users.append(row["user_id"])
+    return users
 
 
 async def day_stats(conn: Any, user_id: str, day: date) -> dict[str, Any]:
@@ -589,13 +629,13 @@ async def run_day(
         if not await lock_conn.fetchval(_LOCK_SQL):
             return None
         try:
+            await lock_conn.execute(_CLOSE_INTERRUPTED_SQL)
             config = await load_config(lock_conn)
             engine = await analysis_engine(lock_conn, config)
             if engine.problem:
                 raise PortraitsUnavailable(engine.problem)
             manual = triggered_by != "schedule"
-            users = await qualifying_users(lock_conn, day, config.min_daily_cost, config.max_users)
-            ids = [u["user_id"] for u in users]
+            ids = await qualifying_users(lock_conn, day, config.min_daily_cost, config.max_users)
             settled: set[str] = set()
             if not force:
                 settled = {

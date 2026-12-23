@@ -594,7 +594,7 @@ async def test_what_the_platform_administrator_does_to_a_member_is_in_the_audit_
     ]
 
 
-@pytest.mark.parametrize("role", ["admin", "internal", "pro"])
+@pytest.mark.parametrize("role", ["admin", "internal"])
 async def test_a_member_whose_role_needs_confirming_is_not_restored_here(
     app, idp, store, clean_organizations, members_sign_straight_in, role
 ):

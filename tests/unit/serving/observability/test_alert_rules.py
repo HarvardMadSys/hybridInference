@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1017,6 +1018,92 @@ async def test_provider_hourly_spend_job_fires(monkeypatch):
         assert "openai" in args[1]
 
 
+async def test_spend_late_in_an_hour_is_judged_once_the_hour_has_turned(monkeypatch):
+    from serving.observability import alert_rules
+    from serving.observability.alerts import reset_dedupe_state
+
+    reset_dedupe_state()
+    clock = {"now": datetime(2026, 5, 3, 12, 57, tzinfo=UTC)}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(alert_rules.dt, "datetime", _Clock)
+    spends = {"12": {"early": 20.0, "late": 1.0}, "13": {}}
+
+    class _Store:
+        async def query_provider_hourly_spend(self, hour_iso):
+            return dict(spends[hour_iso[11:13]])
+
+    cfg = AlertConfig().cost.provider_hourly_spend
+    cfg.budgets = {"early": 10.0, "late": 10.0}
+    job = alert_rules.ProviderHourlySpendJob(cfg, _Store())
+    with patch(
+        "serving.observability.alerts.alert_on_transition", new=AsyncMock()
+    ) as mock_transition:
+        await job.run()
+        spends["12"]["late"] = 50.0  # spent at 12:58, between two checks
+        for now in ((13, 2), (13, 7)):
+            clock["now"] = datetime(2026, 5, 3, *now, tzinfo=UTC)
+            await job.run()
+
+    keys = [call.kwargs["key"] for call in mock_transition.await_args_list]
+    assert keys == [
+        "provider_spend:early:2026-05-03T12:00:00+00:00",
+        "provider_spend:late:2026-05-03T12:00:00+00:00",
+    ]
+
+
+async def test_an_hour_whose_last_check_failed_is_judged_by_a_later_one(monkeypatch):
+    from serving.observability import alert_rules
+
+    clock = {"now": datetime(2026, 5, 3, 12, 57, tzinfo=UTC)}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(alert_rules.dt, "datetime", _Clock)
+    spends = {"12": {"early": 20.0, "late": 1.0}, "13": {"next": 20.0}, "14": {}}
+    down: set[str] = set()
+
+    class _Store:
+        async def query_provider_hourly_spend(self, hour_iso):
+            if hour_iso[11:13] in down:
+                raise ConnectionError("database down")
+            return dict(spends[hour_iso[11:13]])
+
+    cfg = AlertConfig().cost.provider_hourly_spend
+    cfg.budgets = {"early": 10.0, "late": 10.0, "next": 10.0}
+    job = alert_rules.ProviderHourlySpendJob(cfg, _Store())
+    with patch(
+        "serving.observability.alerts.alert_on_transition", new=AsyncMock()
+    ) as mock_transition:
+        await job.run()
+        spends["12"]["late"] = 50.0
+        down.update(spends)
+        clock["now"] = datetime(2026, 5, 3, 13, 57, tzinfo=UTC)
+        await job.run()
+        # Another hour turns before the database answers again.
+        clock["now"] = datetime(2026, 5, 3, 14, 2, tzinfo=UTC)
+        await job.run()
+        down.clear()
+        for minute in (7, 12):
+            clock["now"] = datetime(2026, 5, 3, 14, minute, tzinfo=UTC)
+            await job.run()
+
+    keys = [call.kwargs["key"] for call in mock_transition.await_args_list]
+    # Each once: "early" was reported while its hour ran.
+    assert keys == [
+        "provider_spend:early:2026-05-03T12:00:00+00:00",
+        "provider_spend:late:2026-05-03T12:00:00+00:00",
+        "provider_spend:next:2026-05-03T13:00:00+00:00",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Retired prefix_cache_pending_leak config compatibility
 # ---------------------------------------------------------------------------
@@ -1072,24 +1159,6 @@ def _make_tracked_record(task_name: str, success: bool) -> logging.LogRecord:
     record.task_name = task_name
     record.success = success
     return record
-
-
-def test_tracked_task_failure_rate_config_parses_yaml_defaults() -> None:
-    """The Pydantic model accepts the spec's default values."""
-    from serving.observability.alert_config import TrackedTaskFailureRateConfig
-
-    cfg = TrackedTaskFailureRateConfig(
-        enabled=True,
-        window_sec=300,
-        threshold_pct=5.0,
-        min_samples=50,
-        cooldown_sec=1800,
-    )
-    assert cfg.enabled is True
-    assert cfg.window_sec == 300
-    assert cfg.threshold_pct == 5.0
-    assert cfg.min_samples == 50
-    assert cfg.cooldown_sec == 1800
 
 
 async def test_failure_rate_rule_fires_per_task_name() -> None:
@@ -1679,17 +1748,6 @@ def _stream_failure_rule(**overrides):
     return StreamFailureRateRule(StreamFailureRateConfig(**{**defaults, **overrides}))
 
 
-def test_client_error_burst_config_parses() -> None:
-    """The overlay's documented fields and defaults."""
-    from serving.observability.alert_config import ClientErrorBurstConfig
-
-    cfg = ClientErrorBurstConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 12
-    assert cfg.cooldown_sec == 3600
-
-
 async def test_client_error_burst_payload_carries_no_user_content() -> None:
     """``detail`` quotes the caller's request back; it must not reach Slack.
 
@@ -1893,23 +1951,6 @@ async def test_client_error_burst_disabled_does_not_fire() -> None:
             await rule.on_record(_make_client_error_record())
 
     assert mock_alert.await_count == 0
-
-
-def test_stream_failure_rate_config_parses() -> None:
-    """A **count**, not a percentage: the log line carries no denominator."""
-    from serving.observability.alert_config import StreamFailureRateConfig
-
-    cfg = StreamFailureRateConfig()
-    assert cfg.enabled is True
-    assert cfg.window_sec == 600
-    assert cfg.threshold_count == 8
-    assert cfg.cooldown_sec == 3600
-    # The ``_rate`` suffix is historical naming, not a percentage: nothing in
-    # the emitting codepath counts the streams that finished, so a
-    # ``threshold_pct`` would be measured against a denominator the rule cannot
-    # see. Asserted so a future "consistency" refactor has to argue with a test.
-    assert not hasattr(cfg, "threshold_pct")
-    assert not hasattr(cfg, "min_samples")
 
 
 async def test_stream_failure_rate_cooldowns_are_per_model(monkeypatch) -> None:

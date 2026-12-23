@@ -6,10 +6,6 @@ import time
 from threading import RLock
 from typing import Any
 
-from serving.utils.logging import get_logger
-
-logger = get_logger(__name__)
-
 
 class ModelConcurrencyResolver:
     """Resolve whether a model is exempt from the per-user concurrency limit."""

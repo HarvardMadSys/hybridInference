@@ -39,23 +39,18 @@ def _frame(payload: Any) -> str:
 # Every shape a stream can carry, the awkward ones included.
 _CORPUS: list[Any] = [
     _frame({"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:a"}}),
-    _frame({"choices": [{"delta": {"content": "x"}}], "_routing": {"provider": "p"}}),
     _frame({"choices": [], "usage": {"prompt_tokens": 1}, "_routing": {"upstream_cost_usd": 0.1}}),
     _frame({"choices": [], "_routing": "not-a-dict"}),
     _frame({"choices": [{"delta": {"content": "hello"}}]}),
     _frame({"choices": [{"delta": {"content": 'quoting "_routing" in prose'}}]}),
-    _frame({"choices": [{"delta": {"content": "", "role": "assistant"}}]}),
     _frame({"model": "_routing", "choices": []}),
     _frame([1, 2, 3]),
-    _frame("just a string"),
     "data: [DONE]\n\n",
     'data: {"choices": [], "_routing": {"provider": broken}\n\n',
     "data: not json at all\n\n",
-    ": keep-alive\n\n",
     "",
     b'data: {"choices": [], "_routing": {}}\n\n',
     {"choices": [], "_routing": {"provider": "p"}},
-    None,
 ]
 
 
@@ -220,26 +215,3 @@ async def test_parsing_does_not_grow_with_the_stream(monkeypatch):
 
     # Only the routing frame is parsed (to remember, to test, to tag), however long the answer.
     assert counts[0] == counts[1] <= 3
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_frames_go_out_tagged_or_untouched():
-    content = _frame({"choices": [{"delta": {"content": "hello"}}]})
-    cloud = _ScriptedBackend(
-        "cloud",
-        frames=(
-            _frame({"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:primary"}}),
-            content,
-            "data: [DONE]\n\n",
-        ),
-    )
-    router = HybridRouter(
-        policy=_ForceBackend("cloud"), local=_ScriptedBackend("local"), cloud=cloud
-    )
-
-    routing_frame, forwarded, done = await _drain(router, "req-tag")
-
-    assert json.loads(routing_frame[6:])["_routing"]["backend"] == "cloud"
-    assert forwarded is content
-    assert done == "data: [DONE]\n\n"

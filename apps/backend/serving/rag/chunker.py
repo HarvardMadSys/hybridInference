@@ -22,7 +22,7 @@ class Chunk:
 
     id: str
     text: str
-    source: str  # file name, e.g. "quickstart.md"
+    source: str  # path within the corpus, e.g. "quickstart.md"
     title: str  # heading breadcrumb, e.g. "Quick Start > Step 1: Get Your API Key"
 
 

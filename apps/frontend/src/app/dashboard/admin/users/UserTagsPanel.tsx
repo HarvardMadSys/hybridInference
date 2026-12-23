@@ -63,8 +63,16 @@ const isWhole = (raw: string, min: number, max = Infinity) => {
   return raw.trim() !== '' && Number.isInteger(value) && value >= min && value <= max;
 };
 
-/** Why a draft cannot be saved, or `null`. */
-export function draftError(draft: TagDraft, creating: boolean): string | null {
+/**
+ * Why a draft cannot be saved, or `null`. `unread` is the saved draft of a tag
+ * whose amounts the gateway could not convert: a set quota reads 0 there, and
+ * both are written together, so one left untouched would be saved as a real 0.
+ */
+export function draftError(
+  draft: TagDraft,
+  creating: boolean,
+  unread: TagDraft | null = null,
+): string | null {
   if (creating && !TAG_NAME.test(draft.name)) {
     return 'A name is 1–32 lowercase letters, digits, "-" or "_", starting with a letter or digit.';
   }
@@ -74,6 +82,21 @@ export function draftError(draft: TagDraft, creating: boolean): string | null {
   ] as const) {
     if (raw.trim() !== '' && !(Number.isFinite(Number(raw)) && Number(raw) >= 0)) {
       return `Enter a ${label} of 0 or more, or leave it empty for none.`;
+    }
+  }
+  if (unread) {
+    const { quotaDaily, quotaMonthly } = unread;
+    const [daily, monthly] = [draft.quotaDaily === quotaDaily, draft.quotaMonthly === quotaMonthly];
+    const left =
+      daily === monthly
+        ? null
+        : daily && quotaDaily !== ''
+          ? 'daily'
+          : monthly && quotaMonthly !== ''
+            ? 'monthly'
+            : null;
+    if (left) {
+      return `Enter the ${left} quota again too: an amount (0.00 for no spend), or empty for none.`;
     }
   }
   if (draft.maxConcurrent.trim() !== '' && !isWhole(draft.maxConcurrent, 1, 100_000)) {
@@ -93,18 +116,23 @@ export function draftError(draft: TagDraft, creating: boolean): string | null {
 
 const amountOrNull = (raw: string) => (raw.trim() === '' ? null : Number(raw));
 
-/** The write a draft makes: every field when creating, only the changed ones when editing. */
+/**
+ * The write a draft makes: every field when creating, only the changed ones when
+ * editing. `bothQuotas` sends the two amounts together once either changed.
+ */
 export function draftWrite(
   draft: TagDraft,
   saved: TagDraft | null,
   currency: 'USD' | 'CNY',
+  bothQuotas = false,
 ): UserTagWrite {
   const write: UserTagWrite = {};
   const changed = (key: keyof TagDraft) =>
     saved === null || JSON.stringify(draft[key]) !== JSON.stringify(saved[key]);
   if (changed('description')) write.description = draft.description.trim();
-  if (changed('quotaDaily')) write.quota_daily_cost = amountOrNull(draft.quotaDaily);
-  if (changed('quotaMonthly')) write.quota_monthly_cost = amountOrNull(draft.quotaMonthly);
+  const both = bothQuotas && (changed('quotaDaily') || changed('quotaMonthly'));
+  if (both || changed('quotaDaily')) write.quota_daily_cost = amountOrNull(draft.quotaDaily);
+  if (both || changed('quotaMonthly')) write.quota_monthly_cost = amountOrNull(draft.quotaMonthly);
   if (write.quota_daily_cost !== undefined || write.quota_monthly_cost !== undefined) {
     write.currency = currency;
   }
@@ -171,8 +199,9 @@ function TagEditor({
     ...new Set([...(models.data?.models ?? []).map((m) => m.model_id), ...draft.allowedModels]),
   ].sort();
   const creating = tag === null;
-  const invalid = draftError(draft, creating);
-  const write = draftWrite(draft, saved, money.currency);
+  const needsReview = tag?.amounts_need_review === true;
+  const invalid = draftError(draft, creating, needsReview ? saved : null);
+  const write = draftWrite(draft, saved, money.currency, needsReview);
   const unchanged = !creating && Object.keys(write).length === 0;
 
   const change = (patch: Partial<TagDraft>) => {

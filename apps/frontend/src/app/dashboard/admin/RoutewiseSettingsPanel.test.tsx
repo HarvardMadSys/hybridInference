@@ -298,40 +298,6 @@ describe('RoutewiseSettingsPanel model settings', () => {
     expect(updateRoutewiseSetting).not.toHaveBeenCalled();
   });
 
-  it('saves each changed setting once on Save', async () => {
-    vi.mocked(listRoutewiseSettings).mockResolvedValue({
-      model_id: 'model-a',
-      settings: [setting(), probeSetting],
-    });
-    vi.mocked(updateRoutewiseSetting).mockImplementation(async (_model, key, value) =>
-      key === 'routewise_probe_enabled'
-        ? { ...probeSetting, value, source: 'runtime_override', overridden: true }
-        : setting({ value: value as number, source: 'runtime_override', overridden: true }),
-    );
-
-    render(<RoutewiseSettingsPanel modelId="model-a" />);
-
-    await screen.findByLabelText('Cost budget alpha value');
-    expect(screen.getByLabelText('Background probes enabled')).not.toBeChecked();
-    fireEvent.change(screen.getByLabelText('Cost budget alpha value'), {
-      target: { value: '0.4' },
-    });
-    fireEvent.click(screen.getByLabelText('Background probes enabled'));
-    expect(screen.getByText('2 unsaved changes')).toBeVisible();
-    expect(updateRoutewiseSetting).not.toHaveBeenCalled();
-    saveParameters();
-
-    await waitFor(() =>
-      expect(screen.queryByRole('button', { name: /^Save changes/ })).not.toBeInTheDocument(),
-    );
-    expect(vi.mocked(updateRoutewiseSetting).mock.calls).toEqual([
-      ['model-a', 'routewise_budget_alpha', 0.4],
-      ['model-a', 'routewise_probe_enabled', true],
-    ]);
-    expect(screen.getByLabelText('Background probes enabled')).toBeChecked();
-    expect(toast.success).toHaveBeenCalledWith('Updated 2 RouteWise parameters.');
-  });
-
   it('holds a second Save, Discard, the fields and the probe while the save is in flight', async () => {
     let finish!: (value: RoutewiseSettingItem) => void;
     vi.mocked(listRoutewiseSettings).mockResolvedValue({

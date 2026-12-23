@@ -38,10 +38,11 @@ from serving.utils.logging import get_logger
 logger = get_logger(__name__)
 
 # Per-request record of the backend whose answer the current embedding call
-# returns: the one that served it, or the one whose error it raises. Set inside
-# ``embeddings()`` and read back through the ``serving_config`` property.
-# Defaults to ``None`` (no fallback adapter ran in this context), in which case
-# ``serving_config`` falls back to the primary route's config.
+# returns: the one that served it, the one whose error it raises, or the one a
+# cancellation cuts off. Set inside ``embeddings()`` and read back through the
+# ``serving_config`` property. Defaults to ``None`` (no fallback adapter ran in
+# this context), in which case ``serving_config`` falls back to the primary
+# route's config.
 _serving_config: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
     "embedding_serving_config", default=None
 )
@@ -97,10 +98,11 @@ class FallbackEmbeddingAdapter:
 
         The backend that served it, or the one whose error ended the walk: the
         backend that rejected the input, or the last one when every backend
-        failed. Reads the per-request ``ContextVar`` so concurrent requests
-        through this shared adapter never see each other's attribution. Falls
-        back to the primary route's config when no backend was recorded for this
-        context (e.g. read outside a request).
+        failed. For a cancelled request, the backend it was waiting for. Reads
+        the per-request ``ContextVar`` so concurrent requests through this
+        shared adapter never see each other's attribution. Falls back to the
+        primary route's config when no backend was recorded for this context
+        (e.g. read outside a request).
         """
         return _serving_config.get() or self.config
 
@@ -115,22 +117,18 @@ class FallbackEmbeddingAdapter:
         and ``serving_config`` names the backend that raised. ``BaseException``
         (e.g. cancellation) is intentionally not caught.
         """
-        # Reset up front so a context that somehow outlives a prior call reports
-        # the primary rather than a stale config.
-        _serving_config.set(None)
         last_exc: Exception | None = None
         total = len(self._adapters)
         for index, adapter in enumerate(self._adapters):
             config = getattr(adapter, "config", self.config)
+            # Until another backend is asked, this one's answer or error is the
+            # request's, and a cancellation cuts this one off.
+            _serving_config.set(config)
             try:
                 response = await adapter.embeddings(input_data, **params)
             except Exception as exc:
                 # BaseException such as cancellation is intentionally not caught.
                 last_exc = exc
-                # Until another backend answers, this one's error is the answer:
-                # recorded now, a walk that ends on it is attributed to this
-                # backend rather than to the primary.
-                _serving_config.set(config)
                 endpoint = getattr(config, "endpoint_id", None) or "unknown"
                 if rejects_the_input(exc):
                     logger.info(
@@ -163,7 +161,6 @@ class FallbackEmbeddingAdapter:
             # validation per request and avoids coupling this wrapper to the
             # response schema; revisit if degraded-but-200 backends become a
             # real failure mode.
-            _serving_config.set(config)
             return response
         # The loop always runs at least once (non-empty adapters), so a failure
         # path here guarantees last_exc is set.

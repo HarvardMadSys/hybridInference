@@ -38,11 +38,16 @@ ENABLED = RouteState()
 
 
 class RouteStateResolver:
-    """Hold per-route admin state for synchronous routing reads."""
+    """Hold per-route admin state for synchronous routing reads.
+
+    A local write advances the generation, so a reload that read its rows before
+    the write cannot undo it.
+    """
 
     def __init__(self, store: Any) -> None:
         self._store = store
         self._states: dict[tuple[str, str], RouteState] = {}
+        self._generation = 0
         self._lock = RLock()
         # "never" until a load is attempted, "failed" while none has succeeded.
         self._load_state = "never"
@@ -60,27 +65,40 @@ class RouteStateResolver:
             return self._load_state != "failed"
 
     async def load_all(self) -> bool:
-        """Reload every route state and return whether the snapshot changed."""
-        try:
-            rows = await self._store.list_all_provider_route_states()
-        except Exception:
+        """Reload every route state and return whether the snapshot changed.
+
+        A local write during the read makes the rows stale, so they are read
+        again: returning would hide a change another process made.
+
+        Raises:
+            RuntimeError: If local writes overlapped every read.
+        """
+        for _attempt in range(3):
             with self._lock:
-                if self._load_state == "never":
-                    self._load_state = "failed"
-            raise
-        states = {
-            (str(row["model_id"]), str(row["route_id"])): RouteState(
-                disabled=bool(row["disabled"]),
-                removed=bool(row["removed"]),
-            )
-            for row in rows
-            if row["disabled"] or row["removed"]
-        }
-        with self._lock:
-            changed = states != self._states
-            self._states = states
-            self._load_state = "loaded"
-            return changed
+                generation = self._generation
+            try:
+                rows = await self._store.list_all_provider_route_states()
+            except Exception:
+                with self._lock:
+                    if self._load_state == "never":
+                        self._load_state = "failed"
+                raise
+            states = {
+                (str(row["model_id"]), str(row["route_id"])): RouteState(
+                    disabled=bool(row["disabled"]),
+                    removed=bool(row["removed"]),
+                )
+                for row in rows
+                if row["disabled"] or row["removed"]
+            }
+            with self._lock:
+                if generation != self._generation:
+                    continue
+                changed = states != self._states
+                self._states = states
+                self._load_state = "loaded"
+                return changed
+        raise RuntimeError("local writes kept overlapping the read of the route states")
 
     def get(self, model_id: str, route_id: str) -> RouteState:
         """Return a route's state (enabled when it has none)."""
@@ -99,6 +117,7 @@ class RouteStateResolver:
     def set_state(self, model_id: str, route_id: str, state: RouteState) -> None:
         """Update the snapshot after a successful admin write."""
         with self._lock:
+            self._generation += 1
             if state.excluded:
                 self._states[(model_id, route_id)] = state
             else:
@@ -107,4 +126,5 @@ class RouteStateResolver:
     def clear_model(self, model_id: str) -> None:
         """Forget every state of a removed model."""
         with self._lock:
+            self._generation += 1
             self._states = {key: value for key, value in self._states.items() if key[0] != model_id}
