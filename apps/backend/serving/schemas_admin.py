@@ -1952,6 +1952,8 @@ class ProviderQuotaUsage(BaseModel):
         None, description="Total quota limit (None if unlimited or unknown)"
     )
     unit: str = Field(..., description="Unit string, e.g. 'USD', 'tokens', 'requests'")
+    display_label: str | None = Field(None, description="Admin label, independent of quota_source")
+    display_unit: str | None = Field(None, description="Admin unit for the same numeric values")
     reset_at: datetime | None = Field(None, description="When this usage window resets (UTC)")
 
 

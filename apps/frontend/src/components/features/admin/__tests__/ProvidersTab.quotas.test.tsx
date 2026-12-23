@@ -284,6 +284,38 @@ describe('Routing → Providers: quotas', () => {
     expect(screen.queryByRole('switch')).not.toBeInTheDocument();
   });
 
+  it('shows percent quotas once and distinguishes nearly full from exhausted', async () => {
+    const usages = [
+      {
+        label: 'Session',
+        display_label: '5h window',
+        used: 1,
+        limit: 100,
+        unit: 'requests',
+        display_unit: '%',
+        reset_at: null,
+      },
+      { label: 'Weekly', used: 0.02, limit: 100, unit: '%', reset_at: null },
+      { label: 'Daily', used: 999, limit: 1000, unit: 'requests', reset_at: null },
+      { label: 'Monthly', used: 1, limit: 28000, unit: 'credits', reset_at: null },
+      { label: 'Missing', used: null, limit: 100, unit: '%', reset_at: null },
+    ];
+    vi.mocked(getProviderQuotas).mockResolvedValueOnce({
+      generated_at: ACTIVE_KEY.fetched_at,
+      providers: [{ ...ACTIVE_KEY, usages }],
+    });
+
+    await openQuotas();
+
+    expect(screen.getByText('5h window')).toBeInTheDocument();
+    expect(screen.getByText('1%')).toBeInTheDocument();
+    expect(screen.getByText('0.02%')).toBeInTheDocument();
+    expect(screen.getByText('(99.9%)')).toBeInTheDocument();
+    expect(screen.getByText('(<0.01%)')).toBeInTheDocument();
+    expect(screen.getByText('—')).toBeInTheDocument();
+    expect(screen.queryByText(/\/ 100 %/)).not.toBeInTheDocument();
+  });
+
   it.each(['first', 'last'])('renders every quota row when concurrency is %s', async (position) => {
     const usages =
       position === 'first'

@@ -192,6 +192,15 @@ msgstr ""
 
 #: ../developer/backend-extensions.md:69
 msgid ""
+"For Admin, optional `display_label` and `display_unit` can clarify a "
+"window or unit without changing those identifiers. They do not convert values. "
+"Use `%` for a percentage measured out of 100."
+msgstr ""
+"管理后台可以通过可选字段 `display_label` 和 `display_unit` 标明额度的时间窗口或单位。"
+"这两个字段只影响显示，不会修改上述标识符或换算数值。以 100 为满额的百分比使用 `%` 作为单位。"
+
+#: ../developer/backend-extensions.md:73
+msgid ""
 "Report the account and window the quota pool shares; separate independent"
 " accounts."
 msgstr "上报额度池共享的账户和时间窗口；相互独立的账户分开上报。"

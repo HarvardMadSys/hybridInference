@@ -66,6 +66,10 @@ turns its own failures into results instead of raising. A route's
 `quota_source.provider`, `usage_label` and `unit` must match a result and row
 exactly; the provider name is yours to choose.
 
+For Admin, optional `display_label` and `display_unit` can clarify a
+window or unit without changing those identifiers. They do not convert values.
+Use `%` for a percentage measured out of 100.
+
 - Report the account and window the quota pool shares; separate independent
   accounts.
 - Never report a failed query as zero usage.
