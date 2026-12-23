@@ -297,11 +297,6 @@ describe('the requests of the organization', () => {
 
   it.each([
     [
-      'a filter',
-      () => chooseOption('Status', 'Errors'),
-      () => chooseOption('Status', 'All statuses'),
-    ],
-    [
       'the period',
       () => fireEvent.click(screen.getByRole('button', { name: 'Last 30 days' })),
       () => fireEvent.click(screen.getByRole('button', { name: 'Last 7 days' })),

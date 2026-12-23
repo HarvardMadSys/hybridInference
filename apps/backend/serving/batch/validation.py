@@ -39,8 +39,10 @@ from serving.batch.admission import (
     finite_json_float,
     has_invalid_unicode,
     nests_too_deeply,
+    reject_json_constant,
 )
 from serving.batch.profiles import PROFILES
+from serving.batch.schemas import MAX_CUSTOM_ID_LENGTH
 from serving.batch.targets import TARGET_URLS, AdmissionContext, ItemRejected, admit_item
 from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
@@ -62,7 +64,6 @@ logger = get_logger(__name__)
 STAGE_CHUNK = 1000
 #: Problems recorded before validation stops reading.
 MAX_ERRORS = 20
-_MAX_CUSTOM_ID_LENGTH = 512
 
 
 class _Invalid(Exception):
@@ -73,10 +74,6 @@ class _Invalid(Exception):
 
 class LineTooLong(_Invalid):
     """A line of the file is longer than the limit; reading stops there."""
-
-
-def _reject_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not valid JSON")
 
 
 async def iter_lines(
@@ -157,7 +154,7 @@ def _parse_line(line_no: int, raw: bytes, endpoint: str) -> dict[str, Any]:
     if not text.strip():
         raise _Invalid("empty_line", f"Line {line_no} is empty.", line_no)
     try:
-        entry = json.loads(text, parse_constant=_reject_constant, parse_float=finite_json_float)
+        entry = json.loads(text, parse_constant=reject_json_constant, parse_float=finite_json_float)
     except RecursionError:
         raise _too_deep(line_no) from None
     except ValueError:
@@ -175,12 +172,12 @@ def _parse_line(line_no: int, raw: bytes, endpoint: str) -> dict[str, Any]:
     custom_id = entry.get("custom_id")
     if (
         not isinstance(custom_id, str)
-        or not 0 < len(custom_id) <= _MAX_CUSTOM_ID_LENGTH
+        or not 0 < len(custom_id) <= MAX_CUSTOM_ID_LENGTH
         or "\x00" in custom_id
     ):
         raise _Invalid(
             "invalid_request",
-            f"Line {line_no}: custom_id must be a string of 1 to {_MAX_CUSTOM_ID_LENGTH} characters.",
+            f"Line {line_no}: custom_id must be a string of 1 to {MAX_CUSTOM_ID_LENGTH} characters.",
             line_no,
             "custom_id",
         )
@@ -390,26 +387,10 @@ async def validate_file_batch(
                 return await _abort(store, batch_id, worker_id)
     except _Invalid as exc:
         errors.append(exc.entry)
-    except UnicodeDecodeError:
-        errors.append(
-            {
-                "code": "invalid_file",
-                "message": "The file is not UTF-8 text.",
-                "param": None,
-                "line": None,
-            }
-        )
     except BatchItemUnstorable as exc:
         errors.append(_unstorable(exc))
     except BatchLimitExceeded as exc:
-        errors.append(
-            {
-                "code": "queued_request_limit",
-                "message": f"This batch would take your unfinished batch requests past {exc.limit}.",
-                "param": None,
-                "line": None,
-            }
-        )
+        errors.append(_over_queue_limit(exc))
 
     if not errors and count == 0:
         errors.append(
@@ -427,14 +408,7 @@ async def validate_file_batch(
         except BatchItemUnstorable as exc:
             errors.append(_unstorable(exc))
         except BatchLimitExceeded as exc:
-            errors.append(
-                {
-                    "code": "queued_request_limit",
-                    "message": f"This batch would take your unfinished batch requests past {exc.limit}.",
-                    "param": None,
-                    "line": None,
-                }
-            )
+            errors.append(_over_queue_limit(exc))
     if errors:
         await store.fail_validation(batch_id=batch_id, worker_id=worker_id, errors=_errors(errors))
         logger.info(
@@ -466,6 +440,16 @@ def _unstorable(exc: BatchItemUnstorable) -> dict[str, Any]:
         "message": f"Line {exc.line_no}: body is nested too deeply to store.",
         "param": "body",
         "line": exc.line_no,
+    }
+
+
+def _over_queue_limit(exc: BatchLimitExceeded) -> dict[str, Any]:
+    """The error entry for a file past its owner's cap on unfinished requests."""
+    return {
+        "code": "queued_request_limit",
+        "message": f"This batch would take your unfinished batch requests past {exc.limit}.",
+        "param": None,
+        "line": None,
     }
 
 

@@ -20,7 +20,7 @@ from .health import HealthMonitor
 from .hybrid import BackendSelection, HybridRouter
 from .manager import RoutingManager
 from .protocols import RouterProtocol, RouteTableRefreshable, RoutingRequestOptions
-from .route_scope import RouteScopeView, scope_view_for_endpoints
+from .route_scope import RouteScopeView
 from .route_table import EffectiveRoute, RouteTableView
 from .routers import FixedRouter, RoutingObservation
 from .strategies.weight import FixedRatioStrategy
@@ -54,5 +54,4 @@ __all__ = [
     "check_dispatch",
     "dispatch_for_attempt",
     "load_routing_config",
-    "scope_view_for_endpoints",
 ]

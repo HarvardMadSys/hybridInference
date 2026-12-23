@@ -18,6 +18,7 @@ while setup is pending.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from pathlib import Path
 from typing import Any
@@ -139,8 +140,10 @@ class _Scan(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _scan(methods: frozenset[str] = frozenset()) -> tuple[set[str], set[str]]:
-    """Return (user-row inserts anywhere, calls to *methods* outside the store)."""
+@functools.cache
+def _scan() -> tuple[set[str], set[str]]:
+    """Return (user-row inserts anywhere, calls to the methods holding them outside the store)."""
+    methods = frozenset(name.rsplit(".", 1)[1] for name in ACCOUNT_INSERTS)
     inserts: set[str] = set()
     calls: set[str] = set()
     for path in sorted(SERVING.rglob("*.py")):
@@ -163,8 +166,7 @@ def test_only_the_listed_store_methods_insert_users() -> None:
 
 
 def test_every_account_creator_is_listed_with_its_gate() -> None:
-    methods = frozenset(name.rsplit(".", 1)[1] for name in ACCOUNT_INSERTS)
-    _, calls = _scan(methods)
+    _, calls = _scan()
     assert calls == set(ACCOUNT_CREATORS), (
         "an unlisted function creates accounts. A public route must answer 503 "
         "while refresh_setup_state() reports setup pending, as POST /auth/signup "

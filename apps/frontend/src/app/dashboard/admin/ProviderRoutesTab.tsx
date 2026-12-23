@@ -105,6 +105,7 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+import { useLeaveGuard } from './useLeaveGuard';
 
 // The two panels carry the recharts bundle, and most models show neither.
 const NimbusDecisionsPanel = dynamic(
@@ -134,8 +135,6 @@ type RouteForm = {
   quotaLimit: string;
   concurrencyLimit: string;
 };
-
-// Starts unanswered: a choice the admin never made must not be sent as "no".
 
 type CreateRouteForm = {
   routeType: ProviderRouteType;
@@ -1326,7 +1325,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
 
   // The capability fields, saved by the same Save. Only what the admin changes
   // counts: the values the route serves are kept and not sent, even ones this
-  // form would refuse (models.yaml does not check them). Values equal to the
+  // form would refuse (the catalog does not check them). Values equal to the
   // route's defaults clear the ones set in the console, so the route goes on
   // following its defaults rather than holding a copy of them.
   const editCapabilityReading = readCapabilityDraft(editCapabilityDraft);
@@ -2306,6 +2305,10 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     [],
   );
   const panelOpen = panelEditing.offload || editingEngine;
+  // An engine being edited guards itself (NimbusInstanceEditor).
+  useLeaveGuard(
+    inlineChanged || panelEditing.offload || editingRoute !== null || createFormOpen ? 1 : 0,
+  );
   // Switching model, directly or by creating one, would drop any unsaved draft.
   // The route and create dialogs are modal, but their drafts belong
   // to this model too, as do an open confirmation and a write still running.
@@ -2330,7 +2333,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
       body: (
         <p>
           The changes made in the console are removed, and the route goes back to the values in the
-          configuration file.
+          model catalog.
         </p>
       ),
       confirmLabel: 'Reset',
@@ -2761,7 +2764,7 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     // before the flag): either way routing sends it nothing.
     const routeDisabled = route.disabled === true || effectiveWeight <= 0;
     const canDisableRoute = !routeRemoved && !routeDisabled;
-    // A weight of 0 from models.yaml is not something Enable can undo.
+    // A weight of 0 from the model catalog is not something Enable can undo.
     const canEnableRoute =
       !routeRemoved && (route.disabled === true || routeWeight?.override_weight === 0);
     const isToggling = togglingKey === key;

@@ -18,12 +18,17 @@ must sit in an allowed module.
 from __future__ import annotations
 
 import ast
+import functools
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 from serving.config import app_config_registry as registry
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 BACKEND = Path(__file__).resolve().parents[4] / "apps" / "backend"
 
@@ -118,9 +123,12 @@ def find_env_reads(
             modules, by dotted module name, so ``os.getenv(NAME)`` resolves a
             ``NAME`` imported from one of them.
     """
+    if "environ" not in source and "getenv" not in source:
+        return []  # every spelling below names one of them
     tree = ast.parse(source)
+    nodes = list(ast.walk(tree))
     parents: dict[ast.AST, ast.AST] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         for child in ast.iter_child_nodes(node):
             parents[child] = node
 
@@ -129,7 +137,7 @@ def find_env_reads(
     os_names = {"os"}
     getenv_names: set[str] = set()
     environ_names: set[str] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "os" or (alias.name.startswith("os.") and alias.asname is None):
@@ -163,7 +171,7 @@ def find_env_reads(
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(tree):
+        for node in nodes:
             if isinstance(node, ast.Assign):
                 targets, value = node.targets, node.value
             elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
@@ -221,7 +229,7 @@ def find_env_reads(
         line, column = getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
         found_reads.append((line, column, EnvRead(module, line, names)))
 
-    for node in ast.walk(tree):
+    for node in nodes:
         found = kind(node)
         if found is None:
             continue
@@ -271,18 +279,21 @@ def _registered(name: str) -> bool:
     )
 
 
-def _backend_reads() -> list[EnvRead]:
+@functools.cache
+def _backend_reads() -> tuple[EnvRead, ...]:
     paths = sorted(path for path in BACKEND.rglob("*.py") if "__pycache__" not in path.parts)
-    trees = {path: ast.parse(path.read_text(encoding="utf-8")) for path in paths}
-    constants = {_module_name(path): _string_constants(tree) for path, tree in trees.items()}
+    sources = {path: path.read_text(encoding="utf-8") for path in paths}
+    # One tree at a time: kept, all of them slow every later garbage collection.
+    constants = {
+        _module_name(path): _string_constants(ast.parse(source)) for path, source in sources.items()
+    }
     reads: list[EnvRead] = []
-    for path in paths:
-        module = path.relative_to(BACKEND).as_posix()
-        reads.extend(find_env_reads(path.read_text(encoding="utf-8"), module, constants))
-    return reads
+    for path, source in sources.items():
+        reads.extend(find_env_reads(source, path.relative_to(BACKEND).as_posix(), constants))
+    return tuple(reads)
 
 
-def _violations(reads: list[EnvRead]) -> list[str]:
+def _violations(reads: Iterable[EnvRead]) -> list[str]:
     problems = []
     for read in reads:
         if read.module in ALLOWED_MODULES:

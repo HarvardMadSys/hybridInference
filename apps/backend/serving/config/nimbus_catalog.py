@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
-from fastapi import HTTPException
 from llm_nimbus.manager.contract import lease_path, managed_id
 
 from serving.adapters.upstream_limiter import resolve_deployment_type
-from serving.config import app_config, documents, nimbus_routes
+from serving.config import app_config, documents, nimbus_instances, nimbus_routes
 from serving.config.offload_routes import (
     MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
     offload_route_setting_key,
+)
+from serving.routing_runtime.errors import (
+    RoutingConflictError,
+    RoutingRuntimeError,
+    RoutingValidationError,
 )
 
 if TYPE_CHECKING:
@@ -150,13 +154,11 @@ async def validate_catalog_write(
         return
     # Legacy catalog-only bindings lose their controls when their route goes
     # away. Remove the stopped process specification in this transaction too.
-    from serving.servers.routers.admin.nimbus import require_stopped
-
     if unlinked - document["instances"].keys():
         raise ValueError("Unknown managed Nimbus instance")
     try:
-        await require_stopped(document, unlinked)
-    except HTTPException as exc:
+        await nimbus_instances.require_stopped(document, unlinked)
+    except RoutingRuntimeError as exc:
         raise app_config.ConfigUpdateError(exc.status_code, exc.detail) from exc
     for key in unlinked:
         del document["instances"][key]
@@ -189,7 +191,7 @@ async def validate_restored_bindings(
         catalog = await _catalog(tx)
         validate_bindings(catalog, document, overrides)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise RoutingValidationError(str(exc)) from exc
 
 
 async def validate_instance_change(tx: AppConfigStore, before: dict, after: dict) -> None:
@@ -205,9 +207,9 @@ async def validate_instance_change(tx: AppConfigStore, before: dict, after: dict
     try:
         catalog = await _catalog(tx)
         if any(key in changed for _, _, key, _ in _bindings(catalog)):
-            raise HTTPException(409, "Unlink the Nimbus instance from all catalog routes first")
+            raise RoutingConflictError("Unlink the Nimbus instance from all catalog routes first")
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise RoutingValidationError(str(exc)) from exc
 
 
 async def _managed_route(
@@ -239,16 +241,16 @@ async def validate_override(
         entry = await _managed_route(tx, model_id, route_id)
         runtime = nimbus_routes.decode(await tx.fetch_setting(nimbus_routes.SETTING_KEY))
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise RoutingValidationError(str(exc)) from exc
     if runtime and nimbus_routes.address(base_url) in nimbus_routes.engine_addresses(runtime):
-        raise HTTPException(409, "Cannot bypass a runtime Nimbus lease")
+        raise RoutingConflictError("Cannot bypass a runtime Nimbus lease")
     if entry is not None:
         key, url = entry
         if (not instance_id or key == instance_id) and base_url.rstrip("/") == url:
             return
-        raise HTTPException(409, "Managed Nimbus route changed. Reload the catalog first.")
+        raise RoutingConflictError("Managed Nimbus route changed. Reload the catalog first.")
     if instance_id:
-        raise HTTPException(409, "Managed Nimbus route was unlinked. Reload the catalog first.")
+        raise RoutingConflictError("Managed Nimbus route was unlinked. Reload the catalog first.")
 
 
 async def static_owners(
@@ -452,4 +454,4 @@ async def validate_runtime_write(
                 raise ValueError("Cannot restore an unbound managed Nimbus instance")
         await _validate_destinations(tx, catalog, models, document)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise RoutingValidationError(str(exc)) from exc

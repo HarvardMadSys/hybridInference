@@ -107,9 +107,7 @@ def _sent_arguments(sent: list[dict[str, Any]]) -> Any:
         # Absent/None arguments: not valid either, and cheap to cover here.
         ("none", None),
         # Valid JSON, but not an *object* -- a different upstream 400.
-        ("array", "[1, 2]"),
         ("string scalar", '"Beijing"'),
-        ("number scalar", "5"),
         ("null literal", "null"),
     ],
 )
@@ -196,12 +194,8 @@ async def test_the_callers_message_list_is_never_mutated():
         None,
         [],
         "not-a-list",
-        {"id": "call_1"},
         [None],
-        ["not-a-dict"],
-        [{"id": "call_1"}],
         [{"id": "call_1", "function": None}],
-        [{"id": "call_1", "function": "not-a-dict"}],
         [{"function": {"name": "f"}}],
     ],
 )

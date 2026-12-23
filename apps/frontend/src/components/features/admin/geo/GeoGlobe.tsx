@@ -259,25 +259,26 @@ function GeoDashboard({
   const [playing, setPlaying] = useState(false);
   const [selection, setSelection] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const initialRotation = useMemo(() => openingView(data, atlas, land), [atlas, data, land]);
-  const [viewRequest, setViewRequest] = useState<GlobeViewRequest>({
+  const [viewRequest, setViewRequest] = useState<GlobeViewRequest>(() => ({
     id: 0,
-    rotation: initialRotation,
-  });
+    rotation: openingView(data, atlas, land),
+  }));
   const safeHourIndex = Math.max(0, Math.min(selectedHourIndex ?? lastIndex, lastIndex));
   const mode = selectedHourIndex === null ? 'window' : 'hour';
 
-  // A cached range switch swaps `data` without remounting. Reset to the range
-  // overview rather than carrying a drilled-down hour into a different window.
+  // A refetch keeps the view (another range remounts it). Its window may have
+  // moved on, so the chosen hour is found again by its time.
   const dataRef = useRef(data);
   useEffect(() => {
-    if (dataRef.current === data) return;
+    const previous = dataRef.current;
+    if (previous === data) return;
     dataRef.current = data;
-    setSelectedHourIndex(null);
-    setPlaying(false);
-    setSelection(null);
-    setViewRequest((request) => ({ id: request.id + 1, rotation: openingView(data, atlas, land) }));
-  }, [atlas, data, land]);
+    setSelectedHourIndex((current) =>
+      current === null
+        ? null
+        : Math.max(0, data.hours_index.indexOf(previous.hours_index[current])),
+    );
+  }, [data]);
 
   useEffect(() => {
     if (!playing) return;

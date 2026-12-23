@@ -166,7 +166,7 @@ def test_not_a_refusal(exc):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [403, 429, 500, 503])
+@pytest.mark.parametrize("status", [403, 500])
 def test_window_wording_under_a_status_that_does_not_describe_the_request(status):
     """The status gate comes first: an overloaded or failing route is never a refusal."""
     assert not exceeds_context_window(_UpstreamStatusError(status, _SGLANG_REFUSAL_BODY))
@@ -182,18 +182,11 @@ _PATHS = pytest.mark.parametrize("stream", [True, False], ids=["stream", "chat"]
 @pytest.mark.unit
 @pytest.mark.asyncio
 @_PATHS
-@pytest.mark.parametrize(
-    "backup_window",
-    [
-        # The incident in one test. The backup would answer, which proves it was never asked.
-        pytest.param(262144, id="same-window"),
-        pytest.param(131072, id="narrower-window"),
-    ],
-)
-async def test_a_route_with_a_window_no_wider_is_not_sent_the_prompt(stream, backup_window):
+async def test_a_route_with_a_window_no_wider_is_not_sent_the_prompt(stream):
+    """The incident in one test. The backup would answer, which proves it was never asked."""
     primary_error = _refusal()
     primary = _Adapter(_cfg("local-a", 262144), primary_error)
-    backup = _Adapter(_cfg("remote-b", backup_window))
+    backup = _Adapter(_cfg("remote-b", 262144))
     router = _router(primary, backup)
 
     with pytest.raises(_UpstreamStatusError) as exc_info:

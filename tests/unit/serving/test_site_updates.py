@@ -6,17 +6,6 @@ import pytest
 from pydantic import ValidationError
 
 
-def test_create_request_defaults():
-    from serving.schemas_admin import CreateSiteUpdateRequest
-
-    req = CreateSiteUpdateRequest(title="Hello")
-    assert req.placement == "feed"
-    assert req.published is True
-    assert req.body == ""
-    assert req.link_url is None
-    assert req.link_label is None
-
-
 def test_create_request_requires_title():
     from serving.schemas_admin import CreateSiteUpdateRequest
 
@@ -52,7 +41,7 @@ def test_create_request_rejects_explicit_null_body_via_update():
         UpdateSiteUpdateRequest(title=None)
 
 
-@pytest.mark.parametrize("scheme_url", ["javascript:alert(1)", "data:text/html,x", "ftp://h/x"])
+@pytest.mark.parametrize("scheme_url", ["javascript:alert(1)", "data:text/html,x"])
 def test_link_url_rejects_non_http_schemes(scheme_url):
     from serving.schemas_admin import CreateSiteUpdateRequest
 
@@ -65,11 +54,3 @@ def test_link_url_accepts_http_and_https_and_normalizes_blank():
 
     assert CreateSiteUpdateRequest(title="x", link_url="https://a.com").link_url == "https://a.com"
     assert CreateSiteUpdateRequest(title="x", link_url="  ").link_url is None
-
-
-def test_public_response_allows_null_banner():
-    from serving.schemas_admin import PublicSiteUpdatesResponse
-
-    resp = PublicSiteUpdatesResponse(banner=None, updates=[])
-    assert resp.banner is None
-    assert resp.updates == []

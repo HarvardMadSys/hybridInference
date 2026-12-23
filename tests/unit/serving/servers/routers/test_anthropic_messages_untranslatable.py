@@ -56,7 +56,7 @@ def no_log_store(monkeypatch):
     """Swap DB logging for an in-memory capture so tests stay unit-fast."""
     from serving.servers.routers import anthropic_messages as amod
 
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda log_store, **kwargs: None)
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: None)
 
 
 @pytest.fixture
@@ -85,7 +85,7 @@ def upstream(monkeypatch) -> list[str]:
         yield "data: [DONE]"
 
     monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_json_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_json_post)
     monkeypatch.setattr(AsyncHTTPClient, "stream_post", fake_stream_post)
     return sent
 
@@ -100,12 +100,12 @@ def _circuit(router) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("overrides", "field"),
+    ("overrides", "field", "stream"),
     [
-        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text"),
-        ({"system": [{"type": "text", "text": 5}]}, "system[0].text"),
+        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text", False),
+        ({"messages": _TEXT_NOT_A_STRING}, "messages[0].content[0].text", True),
+        ({"system": [{"type": "text", "text": 5}]}, "system[0].text", False),
         (
             {
                 "messages": [
@@ -114,9 +114,10 @@ def _circuit(router) -> dict:
                 ]
             },
             "messages[0].content[0].text",
+            False,
         ),
     ],
-    ids=["message-block", "system-block", "inline-system-block"],
+    ids=["message-block", "message-block-stream", "system-block", "inline-system-block"],
 )
 async def test_a_text_block_that_is_not_a_string_is_refused_before_dispatch(
     anthropic_test_client,

@@ -467,6 +467,60 @@ def test_a_line_written_in_pieces_is_the_line_written_whole():
             assert json.loads(written) == json.loads(_old_line(row, include_content))
 
 
+def _research_and_plain(**overrides: Any) -> tuple[dict, dict]:
+    row = _make_mock_row(**overrides)
+    return tuple(
+        json.loads("".join(export._record_pieces(row, include_content=True, research=research)))
+        for research in (True, False)
+    )
+
+
+@pytest.mark.parametrize("stored", [lambda value: value, json.dumps], ids=["object", "string"])
+def test_a_research_export_leaves_out_what_identifies_the_caller(stored):
+    kept_metadata = {"surface": "anthropic_messages", "terminal_state": "completed"}
+    kept_payload = {"model": "m", "temperature": 0.2, "extra_field": 1}
+    metadata = {
+        **kept_metadata,
+        "ip": "203.0.113.7",
+        "peer_ip": "203.0.113.8",
+        "x_forwarded_for": "203.0.113.7",
+        "x_real_ip": "203.0.113.7",
+        "user_agent": "client/1.0",
+        "referer": "https://example.org/people/ada",
+        "session_id": "s-1",
+        "api_key_id": 7,
+        "endpoint_id": "m:local-1",
+        "a_key_added_later": "x",
+    }
+    payload = {
+        **kept_payload,
+        "user": "ada@example.org",
+        "metadata": {"user_id": "user_ada"},
+        "client_metadata": {"session_id": "s-1"},
+        "safety_identifier": "ada",
+        "prompt_cache_key": "ada",
+        "mcp_servers": [{"url": "https://example.org", "authorization_token": "t"}],
+    }
+
+    research, plain = _research_and_plain(
+        metadata=stored(metadata), request_payload=stored(payload), tools=[{"type": "function"}]
+    )
+
+    assert research["metadata"] == kept_metadata
+    assert research["request_payload"] == kept_payload
+    # The conversation itself goes out as stored.
+    assert (research["prompt"], research["response"]) == ("Hello", "World")
+    assert research["tools"] == [{"type": "function"}]
+    # Any other export is unchanged.
+    assert (plain["metadata"], plain["request_payload"]) == (metadata, payload)
+
+
+def test_a_research_export_leaves_out_a_payload_it_cannot_filter():
+    research, plain = _research_and_plain(request_payload="{ada@example.org", metadata=None)
+    assert (research["request_payload"], research["metadata"]) == (None, None)
+    assert plain["request_payload"] == "{ada@example.org"
+
+
 class _Pool:
     def __init__(self, pages: list[list[dict]]) -> None:
         self.pages = pages

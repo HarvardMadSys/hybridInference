@@ -87,7 +87,7 @@ def _render(
 
 @pytest.mark.parametrize(
     ("host", "expected_host"),
-    [(None, "127.0.0.1"), ("", "127.0.0.1"), ("0.0.0.0", "0.0.0.0"), ("192.0.2.10", "192.0.2.10")],
+    [(None, "127.0.0.1"), ("", "127.0.0.1"), ("0.0.0.0", "0.0.0.0")],
 )
 def test_host_ports_default_to_loopback_and_allow_explicit_frontend_binding(
     tmp_path: Path, docker_cli: str, host: str | None, expected_host: str

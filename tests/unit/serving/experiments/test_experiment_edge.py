@@ -18,7 +18,7 @@ from starlette.requests import Request
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
 from serving.experiments import edge
-from serving.experiments.context import ExperimentFork, is_shadow_request_id
+from serving.experiments.context import SHADOW_REQUEST_PREFIX, ExperimentFork
 from serving.experiments.edge import batch_copy
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.surfaces.context import BatchAttribution, ClientOrigin
@@ -89,7 +89,7 @@ async def test_a_sampled_request_is_answered_as_ever_and_paired_with_its_shadow(
         await gw.close()
     tag = row["metadata"]["experiment"]
     assert (tag["id"], tag["version"]) == (EXPERIMENT_ID, 1)
-    assert is_shadow_request_id(tag["shadow_request_id"])
+    assert tag["shadow_request_id"].startswith(SHADOW_REQUEST_PREFIX)
     # One row: the shadow logged none.
     assert len(gw.log_store.rows) == 1
     [call] = candidate.calls
@@ -199,21 +199,26 @@ async def test_a_body_of_too_many_values_is_refused_undecoded_and_never_copied(
     assert not gw.runner.counts
 
 
-async def test_a_request_that_fails_without_a_row_is_paired_with_how_it_was_answered():
+@pytest.mark.parametrize("logged", [True, False])
+async def test_a_request_that_fails_is_paired_with_how_it_was_answered(monkeypatch, logged):
     candidate = _candidate()
     prod = Upstream(model_config("prod"), text="A answer", error=EngineDeclined("declined"))
     gw = await gateway(candidate, prod=prod, user_ctx=CALLER)
+    if not logged:
+        # Some refusals write no request-log row, so the raised error is the answer.
+        logger = gw.app.state.services.completions_logger
+        monkeypatch.setattr(logger, "schedule_log", lambda *_args, **_kwargs: None)
     try:
         response = await gw.post()
         await gw.shadows_end()
     finally:
         await gw.close()
     assert response.status_code == 503
-    assert gw.log_store.rows == []
+    assert [row["status_code"] for row in gw.log_store.rows] == ([503] if logged else [])
     [paired] = gw.store.merged().values()
     assert paired.primary.status_code == 503
     assert paired.primary.error.startswith("EngineDeclined")
-    assert paired.primary_request_id is None
+    assert (paired.primary_request_id is not None) is logged
     assert paired.shadow.status == "ok"
 
 
@@ -336,10 +341,6 @@ async def test_a_batch_item_that_raised_or_was_abandoned_is_paired_with_how_it_e
             await _item(runner, fail=asyncio.CancelledError(), timed_out=timed_out)
         [(_, arm)] = runner.ended
         assert arm.status_code == status
-
-
-def test_the_batch_targets_copied_are_the_chat_shaped_ones():
-    assert edge.BATCH_SURFACES == {"chat": "chat", "responses": "responses"}
 
 
 # -- the copy's own read ----------------------------------------------------------

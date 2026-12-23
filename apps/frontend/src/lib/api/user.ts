@@ -595,11 +595,9 @@ interface RecentRequestsResponse {
 export async function getRecentRequests(
   limit: number = 50,
   offset: number = 0,
-  modelId?: string,
   keyPrefix?: string,
 ): Promise<RecentRequestsResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-  if (modelId) params.set('model_id', modelId);
   if (keyPrefix) params.set('key_prefix', keyPrefix);
   const resp = await fetchWithAuth(API_BASE, `/user/recent-requests?${params.toString()}`);
   return jsonOrThrow<RecentRequestsResponse>(resp);

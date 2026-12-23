@@ -125,7 +125,7 @@ def _patch_upstream(monkeypatch):
     """Capture the upstream OpenAI request and return a canned reply."""
     captured: dict = {}
 
-    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+    async def fake_post(self, url, json=None, headers=None, timeout=None):
         captured["url"] = url
         captured["json"] = json
         return {
@@ -144,7 +144,7 @@ def _patch_upstream(monkeypatch):
 
     from serving.http import AsyncHTTPClient
 
-    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "json_post", fake_post)
     return captured
 
 
@@ -202,7 +202,7 @@ def logged(monkeypatch) -> list[dict]:
     monkeypatch.setattr(
         anthropic_messages,
         "_schedule_log_store_task",
-        lambda _log_store, **row: rows.append(row),
+        lambda **row: rows.append(row),
     )
     return rows
 

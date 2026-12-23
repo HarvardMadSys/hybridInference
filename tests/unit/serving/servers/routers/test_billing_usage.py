@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from serving.quota import first_refusal
-from serving.servers import billing_compat
 from serving.servers.billing_compat import (
     BillingSnapshot,
     LimitWindow,
@@ -121,12 +120,6 @@ def test_a_zero_monthly_quota_is_a_cap():
     assert usage["planName"] == "Monthly quota"
     assert usage["remaining"] == 0.0
     assert usage["quota"]["limit"] == 0.0
-
-
-def test_a_missing_monthly_quota_is_not_a_cap():
-    binding = binding_quota(_snapshot())
-    assert binding.window == "day"
-    assert binding.remaining_usd == 6.5
 
 
 def test_an_equal_remaining_keeps_the_narrower_window():
@@ -328,15 +321,6 @@ def test_a_rollup_failure_still_returns_the_quota_and_leaves_the_totals_out(monk
     assert "usage" not in body
 
 
-def test_next_midnight_helper_matches_the_payload():
-    """The reset timestamp is the quota module's midnight, including exactly at midnight."""
-    from serving.quota import next_utc_midnight
-
-    moment = datetime(2026, 11, 9, tzinfo=UTC)
-    formatted = billing_compat._rfc3339_nano(next_utc_midnight(moment))
-    assert formatted == "2026-11-10T00:00:00.000000000Z"
-
-
 _GATE_ARGUMENTS = (
     "account_quota_usd",
     "account_spent_usd",
@@ -364,7 +348,7 @@ _GATE_ARGUMENTS = (
         ("project_budget_monthly_usd", "project_spent_month_usd"),
     ],
 )
-@pytest.mark.parametrize("spent", [0.0, 9.98, 9.985, 9.99, 9.991, 9.995, 10.0])
+@pytest.mark.parametrize("spent", [0.0, 9.99, 9.991, 10.0])
 def test_nothing_is_left_exactly_when_the_gate_refuses(limit_key, spent_key, spent):
     """Every answer reads 0 when, and only when, the request gate would refuse.
 

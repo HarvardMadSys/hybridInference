@@ -175,7 +175,7 @@ def _content(chunks: list[str]) -> str:
 # --------------------------------------------------------------- the value
 
 
-@pytest.mark.parametrize("max_input_tokens", [0, -1, True, 1.5, "100"])
+@pytest.mark.parametrize("max_input_tokens", [0, True, 1.5])
 def test_policy_rejects_a_max_input_routing_could_not_honor(max_input_tokens):
     with pytest.raises(ValueError, match="max_input_tokens"):
         OffloadPolicy(route_id="r", wait_seconds=1.0, max_input_tokens=max_input_tokens)

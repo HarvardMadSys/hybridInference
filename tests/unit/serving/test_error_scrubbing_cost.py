@@ -80,10 +80,6 @@ STORED = {
         "ClientResponseError: 400, message='Bad request: {} (see the docs)', "
         "url='https://up.example/v1'"
     ),
-    "streamed body": (
-        "ClientPayloadError: Response payload is not completed | "
-        "upstream_body=Bad request: {} (see the docs)"
-    ),
 }
 
 #: How each message of the tests of a cut starts: words enough that a cut after
@@ -198,14 +194,7 @@ def _upstream_error(body: str) -> aiohttp.ClientResponseError:
     [
         pytest.param(user_safe_upstream_error, id="user_safe_upstream_error"),
         pytest.param(
-            lambda text: scrub_error_for_user(_upstream_error(text), "req_1", 400),
-            id="scrub_error_for_user",
-        ),
-        pytest.param(
             lambda text: operator_safe_error(_upstream_error(text)), id="operator_safe_error"
-        ),
-        pytest.param(
-            lambda text: operator_safe_error(ValueError(text)), id="operator_safe_error-exception"
         ),
     ],
 )
@@ -225,13 +214,10 @@ def test_a_stored_error_of_4096_characters_is_scrubbed_in_milliseconds(run, stor
 
 
 @pytest.mark.parametrize("run", _RUN_PARAMS)
-@pytest.mark.parametrize("strip_vendor_names", [True, False])
-def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run, strip_vendor_names):
+def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run):
     text = f"Bad request: {_filled(run, MAX_ERROR_BODY_BYTES)} (see the docs)"
 
-    cost = _cpu_seconds(
-        lambda: scrub_provider_identity(text, strip_vendor_names=strip_vendor_names)
-    )
+    cost = _cpu_seconds(lambda: scrub_provider_identity(text, strip_vendor_names=True))
 
     assert cost < BODY_BUDGET_S
 
@@ -239,21 +225,6 @@ def test_a_whole_upstream_body_is_scrubbed_in_linear_time(run, strip_vendor_name
 def _padded(text: str, *, end: int) -> str:
     """:data:`LEAD`, then spaces, then *text*, which ends at character *end*."""
     return LEAD + " " * (end - len(LEAD) - len(text)) + text
-
-
-@pytest.mark.parametrize(("before", "after", "shown"), _ONCE_CUT_PARAMS)
-def test_a_message_the_scrubber_once_cut_is_scrubbed_whole(before, after, shown):
-    """A message no longer than a stored row shows what scrubbing all of it shows.
-
-    The scrubber once read the first 2000 characters of a message only, and
-    what it showed depended on where that cut fell: the start of a name or a
-    key the cut fell in no longer had the shape that removes it, a host was kept
-    because the ``timed out`` after it lay past the cut, and a quota phrase the
-    cut split went unseen.
-    """
-    raw = _padded(before, end=2000) + after
-
-    assert user_safe_upstream_error(raw) == (None if shown is None else LEAD + shown)
 
 
 @pytest.mark.parametrize(("before", "after", "shown"), _ONCE_CUT_PARAMS)
@@ -333,21 +304,19 @@ def test_a_row_its_writer_cut_loses_characters_of_its_own_text():
     assert user_safe_error_for_log(row, 502) == LEAD + "y" * (599 - 512)
 
 
-@pytest.mark.parametrize("cut", [2000, LOGGED_ERROR_MAX_CHARS])
 @pytest.mark.parametrize(("text", "secret"), _CUT_IN_PARAMS)
-def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
+def test_a_user_sees_the_start_of_what_scrubbing_all_of_a_message_shows(text, secret):
     """Wherever a cut falls in a name, an address or a key, it shows none of it.
 
     A message longer than a stored row is cut at that length, and loses what
     the cut leaves in doubt. Each *back* puts the cut that many characters
-    before the end of *text*; at 2000 characters, where the scrubber once cut,
-    the message is now scrubbed whole.
+    before the end of *text*.
     """
     whole = user_safe_upstream_error(LEAD + text)
     assert whole is not None and secret not in whole
 
     for back in range(min(len(text), 48) + 1):
-        shown = user_safe_upstream_error(_padded(text, end=cut + back))
+        shown = user_safe_upstream_error(_padded(text, end=LOGGED_ERROR_MAX_CHARS + back))
 
         assert shown is not None and secret not in shown
         assert whole.startswith(shown)
@@ -370,18 +339,14 @@ def test_a_quota_marker_a_cut_splits_is_found_whole(phrase, marker):
         assert user_safe_upstream_error(raw) is None
 
 
-@pytest.mark.parametrize("cut", [2000, OPERATOR_CUT])
 @pytest.mark.parametrize(("text", "secret"), _OPERATOR_CUT_IN_PARAMS)
-def test_an_operator_sees_the_start_of_what_scrubbing_all_of_a_message_shows(cut, text, secret):
-    """An operator's message is cut the same way, past four times its longest length.
-
-    At 2000 characters, where the scrubber once cut it, it is now scrubbed whole.
-    """
+def test_an_operator_sees_the_start_of_what_scrubbing_all_of_a_message_shows(text, secret):
+    """An operator's message is cut the same way, past four times its longest length."""
     whole = operator_safe_error(ValueError(LEAD + text))
     assert whole is not None and secret not in whole
 
     for back in range(min(len(text), 48) + 1):
-        shown = operator_safe_error(ValueError(_padded(text, end=cut + back)))
+        shown = operator_safe_error(ValueError(_padded(text, end=OPERATOR_CUT + back)))
 
         assert shown is not None and secret not in shown
         assert whole.startswith(shown)

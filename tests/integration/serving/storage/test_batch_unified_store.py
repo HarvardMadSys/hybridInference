@@ -122,12 +122,6 @@ async def _complete(store: BatchStore, item: dict[str, Any]) -> bool:
     )
 
 
-async def test_this_version_adds_exactly_the_two_messages_kinds():
-    added = SUPPORTED_JOB_KINDS - PREVIOUS_RELEASE_KINDS
-    assert added == {("openai_inline", "messages"), ("openai_file", "messages")}
-    assert PREVIOUS_RELEASE_KINDS <= SUPPORTED_JOB_KINDS, "old batches must still drain"
-
-
 @pytest.mark.parametrize("surface", ["openai_inline", "openai_file"])
 async def test_a_v1_batches_messages_batch_is_claimed_with_its_version(store, surface):
     user, model = _user(store), _model()

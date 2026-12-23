@@ -31,7 +31,8 @@ The operator guide's features live here:
 At startup, `apps/backend/serving/servers/bootstrap.py` registers the catalog
 into one shared `FixedRouter`, applies the optional `RoutingManager`, and
 builds a `ModelRouterRegistry`, with every model's router, over the same route
-table, so a bad strategy name or `router_params:` fails at startup. The
+table. A model with a bad strategy name or `router_params:` is skipped then and
+logged; the others serve. The
 [composable routing design record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)
 has the current design.
 
@@ -62,7 +63,8 @@ local routes and cloud timing settings separately in `nimbus_model_routes`,
 and process settings in `nimbus_managed_instances`. A binding change updates
 the settings and the affected model's routing revision in one transaction.
 
-Only workers that understand the local routes attach a `NimbusLeaseGate`.
+Only workers that understand the local routes take leases for them, through
+`apps/backend/serving/adapters/nimbus_lease.py`.
 Older workers read the cloud policy and cloud candidates during a rollout.
 Keep local destinations out of `provider_route_candidates`. An older worker
 can ignore unfamiliar capability fields and send requests directly to a
@@ -388,8 +390,8 @@ register_strategy("round_robin")((RoundRobinRouter, RoundRobinParams))
 
 Copy these choices:
 
-- `extra="forbid"` makes a typo in `router_params:` fail at boot instead of
-  falling back to a default.
+- `extra="forbid"` makes a typo in `router_params:` an error (Admin refuses the
+  catalog, and startup skips the model) instead of a silent default.
 - Accept `health_registry=` (or `**kwargs`): the registry requires it when it
   passes `RouterBuildDependencies`, and raises `TypeError` otherwise. Sharing
   it makes one endpoint's circuit visible to every router.

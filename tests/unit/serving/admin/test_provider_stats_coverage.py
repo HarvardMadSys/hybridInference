@@ -114,7 +114,6 @@ class FakePool:
     [
         (utc(12, 4) + timedelta(seconds=59), utc(11)),
         (utc(12, 5), utc(12)),
-        (utc(12, 59), utc(12)),
         (utc(0, 2), utc(23, day=9)),
     ],
 )

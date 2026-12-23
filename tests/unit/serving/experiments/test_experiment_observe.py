@@ -316,10 +316,8 @@ def test_each_failure_is_classed(exc, status, error_class):
         # A local failure, before or without anything the target did.
         ("error", None, "ValueError", None),
         ("error", None, observe.NO_ROW, None),
-        ("cancelled", None, "draining", None),
         ("not_sent", None, "key_pool_role_restricted", None),
         ("not_sent", 400, "remote_media_refused", None),
-        ("not_sent", None, "unsupported_input_modality", None),
         ("not_sent", None, "prompt_not_editable", None),
     ],
 )

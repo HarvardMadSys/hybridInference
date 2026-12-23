@@ -147,23 +147,21 @@ def user_messages(payload: dict[str, Any], max_chars: int, prompt: Any = None) -
     return out
 
 
+def _from_metadata(metadata: Any, key: str) -> str | None:
+    """*key* of a stored metadata blob (dict or JSON string)."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except json.JSONDecodeError:
+            return None
+    return metadata.get(key) if isinstance(metadata, dict) else None
+
+
 def user_agent_from_metadata(metadata: Any) -> str | None:
     """Pull the ``user_agent`` out of a stored metadata blob (dict or JSON string)."""
-    md = metadata
-    if isinstance(md, str):
-        try:
-            md = json.loads(md)
-        except json.JSONDecodeError:
-            md = {}
-    return md.get("user_agent") if isinstance(md, dict) else None
+    return _from_metadata(metadata, "user_agent")
 
 
 def referer_from_metadata(metadata: Any) -> str | None:
     """Pull the ``referer`` out of a stored metadata blob (dict or JSON string)."""
-    md = metadata
-    if isinstance(md, str):
-        try:
-            md = json.loads(md)
-        except json.JSONDecodeError:
-            md = {}
-    return md.get("referer") if isinstance(md, dict) else None
+    return _from_metadata(metadata, "referer")
