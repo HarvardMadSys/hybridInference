@@ -381,6 +381,27 @@ export function AuditTab() {
     [pathname, router, searchParams],
   );
 
+  // What is typed stays in the field and goes to the URL once typing stops: a
+  // navigation answers later than the next key. A user chosen elsewhere (a
+  // row, Back) replaces it.
+  const [userInput, setUserInput] = useState(auditUserFilter);
+  const sentUser = useRef(auditUserFilter);
+  const applyUser = useRef<(userId: string) => void>(() => {});
+  applyUser.current = (userId) => {
+    sentUser.current = userId;
+    setQueryParams({ user_id: userId, offset: null });
+  };
+  useEffect(() => {
+    if (auditUserFilter === sentUser.current) return;
+    sentUser.current = auditUserFilter;
+    setUserInput(auditUserFilter);
+  }, [auditUserFilter]);
+  useEffect(() => {
+    if (userInput === sentUser.current) return undefined;
+    const timer = setTimeout(() => applyUser.current(userInput), 300);
+    return () => clearTimeout(timer);
+  }, [userInput]);
+
   // The page on screen, with the query that produced it. When the filters or
   // offset change, these rows belong to the old query until the new one
   // answers: they are dimmed (without count or range) while it loads and
@@ -441,8 +462,15 @@ export function AuditTab() {
   const shownOffset = current ? shown.offset : 0;
   const pending = auditLoading || !current;
   const hasPages = current && auditTotal > AUDIT_PAGE_SIZE;
-  const clearFilters = () => setQueryParams({ action: null, user_id: null, offset: null });
-  const filterByUser = (userId: string) => setQueryParams({ user_id: userId, offset: null });
+  const clearFilters = () => {
+    sentUser.current = '';
+    setUserInput('');
+    setQueryParams({ action: null, user_id: null, offset: null });
+  };
+  const filterByUser = (userId: string) => {
+    setUserInput(userId);
+    applyUser.current(userId);
+  };
 
   return (
     <AdminSection
@@ -493,10 +521,8 @@ export function AuditTab() {
         <input
           id={userFilterId}
           type="text"
-          value={auditUserFilter}
-          onChange={(e) => {
-            setQueryParams({ user_id: e.target.value || null, offset: null });
-          }}
+          value={userInput}
+          onChange={(e) => setUserInput(e.target.value)}
           placeholder="Filter by affected user ID…"
           spellCheck={false}
           className={`${CONTROL} w-full min-w-0 font-mono sm:w-72`}

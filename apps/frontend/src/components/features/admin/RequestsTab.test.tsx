@@ -359,6 +359,61 @@ describe('RequestsTab session labelling', () => {
     expect(clearErrorRequests).toHaveBeenCalledWith(1, 'interactive');
   });
 
+  it("says the deletion takes every account's errors, whatever the filters", async () => {
+    render(<RequestsTab />);
+    fireEvent.change(await screen.findByLabelText('Filter by model…'), {
+      target: { value: 'gpt-4o-mini' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear errors…' }));
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent("Every account's requests that ended in an error");
+    expect(dialog).toHaveTextContent('client disconnects included');
+    expect(dialog).toHaveTextContent('The filters above the list do not narrow this.');
+  });
+
+  it("withdraws the rows of the filters before when the new filters' read fails", async () => {
+    render(<RequestsTab />);
+    await screen.findByRole('link', { name: /Ada/ });
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    chooseOption('Filter by outcome', 'Errors');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The requests could not be loaded: read timeout');
+    expect(screen.queryByRole('link', { name: /Ada/ })).toBeNull();
+    expect(screen.queryByText('No requests found')).toBeNull();
+    expect(screen.queryByText(/ entries$/)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('link', { name: /Ada/ })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // The rows of the same filters stay when a Refresh of them fails.
+    vi.mocked(listRecentRequests).mockRejectedValueOnce(new Error('read timeout'));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Ada/ })).toBeInTheDocument();
+  });
+
+  it('exports each day to its last microsecond', async () => {
+    render(<RequestsTab />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-06-01' },
+    });
+    fireEvent.change(screen.getByLabelText('End date (UTC)'), { target: { value: '2026-06-02' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+
+    await waitFor(() =>
+      expect(exportRequests).toHaveBeenCalledWith(
+        expect.objectContaining({
+          startTime: '2026-06-01T00:00:00.000Z',
+          endTime: '2026-06-02T23:59:59.999999Z',
+        }),
+      ),
+    );
+  });
+
   it('deletes the past day of errors when that span is chosen', async () => {
     vi.mocked(clearErrorRequests).mockResolvedValue({
       message: 'Deleted 12 error requests.',
@@ -433,7 +488,9 @@ describe('RequestsTab session labelling', () => {
 
     fireEvent.click(await screen.findByTitle(/^session 7c6b5a49/));
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
@@ -572,9 +629,12 @@ describe('RequestsTab client disconnect classification', () => {
 
     chooseOption('Filter by outcome', 'Client disconnects');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText(/Start date/i) ?? screen.getByLabelText('Start date'), {
-      target: { value: '2026-06-01' },
-    });
+    fireEvent.change(
+      screen.getByLabelText(/Start date/i) ?? screen.getByLabelText('Start date (UTC)'),
+      {
+        target: { value: '2026-06-01' },
+      },
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
@@ -1059,7 +1119,9 @@ describe('RequestsTab sources', () => {
 
     // Its export takes the same model as the list.
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
     await waitFor(() =>
       expect(exportRequests).toHaveBeenCalledWith(
@@ -1157,7 +1219,9 @@ describe('RequestsTab sources', () => {
 
     await screen.findByText('gpt-4o-mini');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
     await waitFor(() =>
@@ -1428,7 +1492,9 @@ describe('RequestsTab research export', () => {
 
     await screen.findByText('gpt-4o-mini');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     fireEvent.click(screen.getByRole('checkbox', { name: 'Research consent only' }));
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 
@@ -1444,7 +1510,9 @@ describe('RequestsTab research export', () => {
 
     await screen.findByText('gpt-4o-mini');
     fireEvent.click(screen.getByRole('button', { name: 'Export JSONL' }));
-    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('Start date (UTC)'), {
+      target: { value: '2026-09-01' },
+    });
     expect(screen.queryByRole('checkbox', { name: 'Research consent only' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 

@@ -144,6 +144,25 @@ describe('AuditTab', () => {
     expect(escapingScreenReaderText(screen.getByRole('region', { name: 'Audit log' }))).toEqual([]);
   });
 
+  it('keeps what is typed until the URL answers, and asks for it once', async () => {
+    const { rerender } = render(<AuditTab />);
+    const field = screen.getByLabelText('Filter by affected user ID');
+    // The address has not changed yet: each key adds to what the field shows.
+    for (const key of ['a', 'b', 'c']) {
+      fireEvent.change(field, { target: { value: `${(field as HTMLInputElement).value}${key}` } });
+    }
+    expect(field).toHaveValue('abc');
+    await waitFor(() =>
+      expect(replace).toHaveBeenCalledWith('/dashboard/admin/log?user_id=abc', { scroll: false }),
+    );
+    expect(replace).toHaveBeenCalledTimes(1);
+
+    // A user the address names later (Back, a link) replaces the text.
+    search = new URLSearchParams({ user_id: USER_ID });
+    rerender(<AuditTab />);
+    await waitFor(() => expect(field).toHaveValue(USER_ID));
+  });
+
   it('filters by the target user and by action through the URL', async () => {
     vi.mocked(listAuditLog).mockResolvedValue(
       page(

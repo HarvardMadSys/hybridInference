@@ -36,6 +36,8 @@ import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { AdminNotice } from './AdminPrimitives';
+import { NOTICE_ACTION } from './adminStyles';
 import { useConfirmAction } from './confirm/useConfirmAction';
 import { FoldedText } from './requestContent';
 import {
@@ -445,8 +447,12 @@ function ClearErrorsSpan({ onChange }: { onChange: (hours: number) => void }) {
   return (
     <div className="space-y-3">
       <p>
-        Every request listed here that ended in an error is permanently removed from the request log
-        and its metrics. Batch requests are kept. This cannot be undone.
+        Every account&apos;s requests that ended in an error, for every model, are permanently
+        removed from the request log and its metrics, client disconnects included.{' '}
+        <strong className="font-medium text-gray-900">
+          The filters above the list do not narrow this.
+        </strong>{' '}
+        Batch requests are kept. This cannot be undone.
       </p>
       <fieldset className="space-y-1.5">
         <legend className="mb-1 text-[12px] font-medium text-gray-700">Delete errors from</legend>
@@ -665,6 +671,9 @@ export function RequestsTab({
   const [reqTotalExact, setReqTotalExact] = useState(true);
   const [reqHasMore, setReqHasMore] = useState(false);
   const [reqLoading, setReqLoading] = useState(false);
+  // Why the last read failed, and the query the rows on screen answer.
+  const [reqError, setReqError] = useState<string | null>(null);
+  const shownQueryRef = useRef<string | null>(null);
   const [reqOffset, setReqOffset] = useState(0);
   const [reqUserFilter, setReqUserFilter] = useState('');
   const [reqModelFilter, setReqModelFilter] = useState(addressModel);
@@ -770,7 +779,20 @@ export function RequestsTab({
   const loadRequests = useCallback(
     async (userFilter: string, modelFilter: string, refresh = false) => {
       const seq = ++reqSeqRef.current;
+      const query = JSON.stringify([
+        reqOffset,
+        userFilter,
+        modelFilter,
+        reqOutcome,
+        reqType,
+        reqDays,
+        reqSessionFilter,
+        source,
+        reqBatchFilter,
+        reqWindow && [reqWindow.start, reqWindow.end],
+      ]);
       setReqLoading(true);
+      setReqError(null);
       try {
         const d = await listRecentRequests(
           REQ_PAGE_SIZE,
@@ -790,12 +812,24 @@ export function RequestsTab({
           reqWindow && { start: reqWindow.start, end: reqWindow.end },
         );
         if (seq !== reqSeqRef.current) return;
+        shownQueryRef.current = query;
         setReqEntries(d.requests);
         setReqTotal(d.total);
         setReqTotalExact(d.total_exact);
         setReqHasMore(d.has_more);
       } catch (e) {
-        if (seq === reqSeqRef.current) toast.error(getErrorMessage(e));
+        if (seq !== reqSeqRef.current) return;
+        const message = getErrorMessage(e);
+        setReqError(message);
+        toast.error(message);
+        // The rows of another query are not this one's; a failed Refresh keeps its own.
+        if (shownQueryRef.current !== query) {
+          shownQueryRef.current = null;
+          setReqEntries([]);
+          setReqTotal(0);
+          setReqTotalExact(true);
+          setReqHasMore(false);
+        }
       } finally {
         if (seq === reqSeqRef.current) setReqLoading(false);
       }
@@ -1204,8 +1238,9 @@ export function RequestsTab({
               : 'Counting every match took too long, so this counts only the rows loaded so far.'
           }
         >
-          {reqTotal.toLocaleString()}
-          {reqTotalExact ? '' : '+'} entries
+          {reqError && reqEntries.length === 0
+            ? 'Not loaded'
+            : `${reqTotal.toLocaleString()}${reqTotalExact ? '' : '+'} entries`}
         </span>
         {isBatch ? null : (
           <button
@@ -1245,7 +1280,7 @@ export function RequestsTab({
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-4">
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">Start date</span>
+              <span className="text-[12px] text-gray-500">Start date (UTC)</span>
               <input
                 type="date"
                 value={exportStartDate}
@@ -1254,7 +1289,7 @@ export function RequestsTab({
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">End date</span>
+              <span className="text-[12px] text-gray-500">End date (UTC)</span>
               <input
                 type="date"
                 value={exportEndDate}
@@ -1312,9 +1347,9 @@ export function RequestsTab({
                   try {
                     await exportRequests({
                       startTime: new Date(`${exportStartDate}T00:00:00Z`).toISOString(),
-                      endTime: exportEndDate
-                        ? new Date(`${exportEndDate}T23:59:59Z`).toISOString()
-                        : undefined,
+                      // The end is included, and rows are stamped in microseconds,
+                      // which a Date cannot hold.
+                      endTime: exportEndDate ? `${exportEndDate}T23:59:59.999999Z` : undefined,
                       userId: reqUserFilter || undefined,
                       sessionId: reqSessionFilter || undefined,
                       modelId: reqModelFilter || undefined,
@@ -1378,6 +1413,25 @@ export function RequestsTab({
         />
       )}
 
+      {reqError ? (
+        <div className="mt-4">
+          <AdminNotice
+            role="alert"
+            action={
+              <button
+                type="button"
+                onClick={() => loadRequests(reqUserFilter, reqModelFilter)}
+                className={NOTICE_ACTION}
+              >
+                Retry
+              </button>
+            }
+          >
+            The requests could not be loaded: {reqError}
+          </AdminNotice>
+        </div>
+      ) : null}
+
       {/* Table */}
       <div className="mt-4 rounded-2xl border border-gray-200 bg-white shadow-sm">
         {reqLoading ? (
@@ -1385,7 +1439,7 @@ export function RequestsTab({
             <span className="h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-900" />
             <p className="text-[12px] text-gray-500">Loading requests…</p>
           </div>
-        ) : reqEntries.length === 0 ? (
+        ) : reqError && reqEntries.length === 0 ? null : reqEntries.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 py-24 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-50 ring-1 ring-inset ring-gray-100">
               <svg
