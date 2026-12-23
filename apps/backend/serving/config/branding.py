@@ -39,6 +39,7 @@ NonEmptyString = Annotated[str, Field(min_length=1)]
 EnvironmentVariable = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 Digits = Annotated[str, Field(pattern=r"^\d*$")]
 PublicToken = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]*$")]
+LanguageTag = Annotated[str, Field(pattern=r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")]
 StorageKeyPrefix = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:-]+$")]
 SponsorClassName = Annotated[
     str,
@@ -273,6 +274,9 @@ class BrandingConfig(_BrandingModel):
     signup: BrandingSignup
     storage_key_prefix: StorageKeyPrefix
     data_policy_notice: str
+    # The notice in other console languages, by language tag such as `zh-CN`.
+    # Defaulted for the same reason as `BrandingLinks.nav`.
+    data_policy_notice_translations: dict[LanguageTag, NonEmptyString] = Field(default_factory=dict)
     assets: BrandingAssets
     team: list[BrandingTeamMember]
     sponsors: list[BrandingSponsor]
@@ -289,4 +293,7 @@ class BrandingConfig(_BrandingModel):
         # then breaks only a deployment that has configured footer links.
         if not self.links.footer:
             del payload["links"]["footer"]
+        # Left out when empty for the same reason.
+        if not self.data_policy_notice_translations:
+            del payload["data_policy_notice_translations"]
         return payload

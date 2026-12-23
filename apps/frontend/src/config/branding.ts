@@ -62,6 +62,9 @@ export interface Branding {
   fastTrackDomain: string;
   fastTrackOrg: string;
   dataPolicyNotice: string;
+  // The notice in other console languages, by locale; `dataPolicyNotice`
+  // stands for the rest.
+  dataPolicyNoticeTranslations: Readonly<Record<string, string>>;
   storageKeyPrefix: string;
   logoUrl: string;
   faviconUrl: string;
@@ -130,6 +133,7 @@ export const branding: Branding = {
   // upstream default can be correct for someone else's users. A distribution
   // supplies its own text through /site-config.
   dataPolicyNotice: '',
+  dataPolicyNoticeTranslations: {},
 
   // Namespace for persisted browser preferences. Changing it resets existing
   // dismissal state, so keep it stable per distribution.

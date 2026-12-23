@@ -15,13 +15,15 @@ import {
 } from '@/components/landing';
 import { UpdatesBanner } from '@/components/ui/UpdatesBanner';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { useDataPolicyNotice } from '@/components/providers/useDataPolicyNotice';
 import { useT } from '@/components/providers/useT';
 import { SITE_UI_CLIENT } from '@/site-ui/module';
 
 /** The console's own landing page, unchanged for deployments that keep it. */
 function ClassicLanding(): JSX.Element {
   const t = useT();
-  const { branding, distribution } = useSiteConfig();
+  const { distribution } = useSiteConfig();
+  const dataPolicyNotice = useDataPolicyNotice();
 
   // The developer home belongs to the runnable example. Other deployments
   // retain their existing landing page, including FreeInference.
@@ -55,7 +57,7 @@ function ClassicLanding(): JSX.Element {
       >
         <p>{t('chrome.footer.no_warranty', 'Service is provided without guarantee.')}</p>
         <p className="mt-1">
-          {branding.dataPolicyNotice ? `${branding.dataPolicyNotice} ` : null}
+          {dataPolicyNotice ? `${dataPolicyNotice} ` : null}
           {t('chrome.footer.terms_lead', 'See our')}{' '}
           <Link href="/terms" className="underline hover:text-gray-700">
             {t('chrome.footer.terms_link', 'Terms of Service')}
