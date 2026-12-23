@@ -169,6 +169,12 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         pytest.exit(f"Test database: {failure}", returncode=pytest.ExitCode.USAGE_ERROR)
 
 
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    migrations = sys.modules.get("tests.fixtures.migrations")
+    if migrations is not None:
+        migrations.drop_templates()
+
+
 @pytest.fixture(autouse=True)
 def _reset_settings_cache():
     """Invalidate the cached ``Settings`` instance before/after each test.
@@ -292,6 +298,24 @@ def _reset_provider_registry():
     provider_registry.reset()
     yield
     provider_registry.reset()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def production_password_context():
+    """Hash passwords with Argon2id's smallest cost; answers the production context.
+
+    A hash at the production cost takes 64 MiB and about a tenth of a second,
+    and most tests that make one only need a password that verifies. A hash
+    carries its own parameters, so one made at either cost still verifies.
+    ``tests/unit/serving/utils/test_password.py`` puts the production cost back.
+    """
+    from serving.utils import password
+
+    production = password.pwd_context
+    with pytest.MonkeyPatch.context() as patch:
+        cheap = production.copy(argon2__memory_cost=8, argon2__time_cost=1, argon2__parallelism=1)
+        patch.setattr(password, "pwd_context", cheap)
+        yield production
 
 
 @pytest.fixture(autouse=True)

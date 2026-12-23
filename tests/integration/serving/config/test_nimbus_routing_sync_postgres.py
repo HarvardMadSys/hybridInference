@@ -109,8 +109,7 @@ async def workers(monkeypatch, tmp_path):
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     get_settings.cache_clear()
     dynamic_keys.reset()
-    async with mig.scratch_database() as db:
-        await mig.upgrade(db)
+    async with mig.migrated_database() as db:
         pool = await postgres.create_pool(database=db, min_size=1, max_size=6)
         monkeypatch.setattr(app_config, "attached_store", lambda: AppConfigStore(pool))
         store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
