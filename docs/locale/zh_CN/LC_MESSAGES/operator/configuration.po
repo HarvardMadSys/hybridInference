@@ -956,12 +956,13 @@ msgstr ""
 
 #: ../operator/configuration.md:322
 msgid ""
-"This isn't a database backup. For accounts, sessions and request history,"
-" run `make backup BACKUP=/private/path/gateway.dump` and check it with "
-"`make restore-check BACKUP=/private/path/gateway.dump`; see "
+"This isn't a database backup. It leaves out accounts, sessions, request "
+"history and [user tags](user-tags.md) with their limits; for those, run "
+"`make backup BACKUP=/private/path/gateway.dump` and check it with `make "
+"restore-check BACKUP=/private/path/gateway.dump`; see "
 "[Database](database.md#backup)."
 msgstr ""
-"这不是数据库备份。要备份账号、会话和请求历史，请运行 `make backup "
+"这不是数据库备份。它不包含账号、会话、请求历史以及[用户标签](user-tags.md)及其限额；要备份这些内容，请运行 `make backup "
 "BACKUP=/private/path/gateway.dump`，并用 `make restore-check "
 "BACKUP=/private/path/gateway.dump` 检查；见[数据库](database.md#backup)。"
 
