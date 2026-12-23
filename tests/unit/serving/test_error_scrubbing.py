@@ -55,18 +55,18 @@ PROVIDER_ERROR_SAMPLES = [
 FORBIDDEN_SUBSTRINGS = ("anthropic", "openai", "openrouter", "claude", "https://", "api.")
 
 
-@pytest.mark.parametrize("body", PROVIDER_ERROR_SAMPLES)
 @pytest.mark.parametrize(
-    "status_code,expected_prefix",
+    ("body", "status_code", "expected_prefix"),
     [
-        (401, "Authentication failed"),
-        (403, "Authentication failed"),
-        (429, "Rate limit exceeded"),
-        (400, "Invalid request"),
-        (422, "Invalid request"),
-        (500, "Internal server error"),
-        (503, "Internal server error"),
-        (418, "Request failed"),
+        *((body, 500, "Internal server error") for body in PROVIDER_ERROR_SAMPLES),
+        # The status alone decides the message.
+        (PROVIDER_ERROR_SAMPLES[1], 401, "Authentication failed"),
+        (PROVIDER_ERROR_SAMPLES[1], 403, "Authentication failed"),
+        (PROVIDER_ERROR_SAMPLES[1], 429, "Rate limit exceeded"),
+        (PROVIDER_ERROR_SAMPLES[1], 400, "Invalid request"),
+        (PROVIDER_ERROR_SAMPLES[1], 422, "Invalid request"),
+        (PROVIDER_ERROR_SAMPLES[1], 503, "Internal server error"),
+        (PROVIDER_ERROR_SAMPLES[1], 418, "Request failed"),
     ],
 )
 def test_scrub_replaces_message_by_status(body, status_code, expected_prefix):

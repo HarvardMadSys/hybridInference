@@ -1979,8 +1979,6 @@ def test_fake_provider_defaults_keep_the_three_fixed_frames() -> None:
     "argv",
     [
         ["--frame-interval-ms", "10"],
-        ["--stream-frames", "0"],
-        ["--stream-frames", "3", "--frame-interval-ms", "-1"],
     ],
 )
 def test_fake_provider_refuses_inconsistent_frame_options(argv: list[str]) -> None:

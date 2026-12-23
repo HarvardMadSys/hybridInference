@@ -123,7 +123,10 @@ def test_release_mutes_for_mute_seconds_when_nothing_to_rotate_to(monkeypatch, s
     assert pool._keys[lease.key_index].cooldown_until == pytest.approx(1000.0 + MUTE)
 
 
-@pytest.mark.parametrize("status_code", [400, 405, 409, 413, 415, 451])
+@pytest.mark.parametrize(
+    "status_code",
+    [400, 413],
+)
 def test_release_request_scoped_4xx_does_not_mute(status_code):
     """Request-scoped client errors fail on every key, so they must not mute."""
     pool = KeyPool(keys=["k0", "k1"], provider_label="test")

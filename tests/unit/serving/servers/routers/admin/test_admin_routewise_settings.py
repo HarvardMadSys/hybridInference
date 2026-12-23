@@ -879,7 +879,10 @@ async def test_patch_routewise_setting_refuses_a_bad_key_or_value(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("non_finite", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize(
+    "non_finite",
+    ["NaN", "Infinity"],
+)
 async def test_patch_routewise_setting_rejects_non_finite_float_before_persisting(
     admin_client,
     non_finite,

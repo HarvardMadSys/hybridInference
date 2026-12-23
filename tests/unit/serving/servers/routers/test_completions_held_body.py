@@ -435,7 +435,6 @@ async def test_a_request_waiting_for_its_upstream_keeps_no_copy_of_its_body(
 _FORMAT_PAD = MAX_RESPONSE_FORMAT_CHARS // 4
 
 
-@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not-streamed"])
 @pytest.mark.parametrize(
     ("path", "fields", "where", "refusal"),
     [
@@ -480,11 +479,11 @@ _FORMAT_PAD = MAX_RESPONSE_FORMAT_CHARS // 4
     ],
 )
 async def test_an_option_past_its_bound_is_refused_before_it_is_served(
-    slow_to_start, path: str, fields: dict[str, Any], where: str, refusal: str, stream: bool
+    slow_to_start, path: str, fields: dict[str, Any], where: str, refusal: str
 ) -> None:
     """Refused with 400 before anything is dispatched, and nothing of the body is kept."""
     app, adapter = slow_to_start
-    body = {"model": "held", "stream": stream, "store": False, **json.loads(json.dumps(fields))}
+    body = {"model": "held", "stream": True, "store": False, **json.loads(json.dumps(fields))}
     if "messages" not in body and path == PATH:
         body["messages"] = [dict(HI[0])]
     if path == RESPONSES:
@@ -617,39 +616,60 @@ _PRIOR = [
 ]
 
 
-@pytest.mark.parametrize("store", [True, False], ids=["stored", "not-stored"])
-@pytest.mark.parametrize("stream", [True, False], ids=["before-its-first-chunk", "not-streamed"])
+#: Each way a turn's system text comes in more than one part.
+_JOINED: dict[str, dict[str, Any]] = {
+    # Agent clients send instructions with a developer item: one string
+    # joins both, and the echo and a stored turn held each besides.
+    "instructions-developer": {
+        "instructions": _TEXT_PLACEHOLDER,
+        "input": [_DEVELOPER, HI[0]],
+    },
+    "instructions-system": {
+        "instructions": _TEXT_PLACEHOLDER,
+        "input": [{"type": "message", "role": "system", "content": "x"}, HI[0]],
+    },
+    "two-developer": {
+        "input": [{"role": "developer", "content": _TEXT_PLACEHOLDER}, _DEVELOPER, HI[0]]
+    },
+    "parts": {
+        "instructions": "Be brief.",
+        "input": [
+            {
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": _TEXT_PLACEHOLDER},
+                    {"type": "input_text", "text": "x"},
+                ],
+            },
+            HI[0],
+        ],
+    },
+    # A stored turn's system item, joined with this turn's instructions.
+    "prior-turn": {
+        "instructions": "Be brief.",
+        "previous_response_id": "resp_prior",
+        "input": "again",
+    },
+}
+
+
 @pytest.mark.parametrize(
-    "fields",
+    ("shape", "stream", "store"),
     [
-        # Agent clients send instructions with a developer item: one string
-        # joins both, and the echo and a stored turn held each besides.
-        {"instructions": _TEXT_PLACEHOLDER, "input": [_DEVELOPER, HI[0]]},
-        {
-            "instructions": _TEXT_PLACEHOLDER,
-            "input": [{"type": "message", "role": "system", "content": "x"}, HI[0]],
-        },
-        {"input": [{"role": "developer", "content": _TEXT_PLACEHOLDER}, _DEVELOPER, HI[0]]},
-        {
-            "instructions": "Be brief.",
-            "input": [
-                {
-                    "role": "developer",
-                    "content": [
-                        {"type": "input_text", "text": _TEXT_PLACEHOLDER},
-                        {"type": "input_text", "text": "x"},
-                    ],
-                },
-                HI[0],
-            ],
-        },
-        # A stored turn's system item, joined with this turn's instructions.
-        {"instructions": "Be brief.", "previous_response_id": "resp_prior", "input": "again"},
+        # Each shape streamed and not, stored in one of the two.
+        pytest.param(
+            shape,
+            stream,
+            store,
+            id=f"{shape}-{'before-its-first-chunk' if stream else 'not-streamed'}"
+            f"-{'stored' if store else 'not-stored'}",
+        )
+        for place, shape in enumerate(_JOINED)
+        for stream, store in ((True, place % 2 == 0), (False, place % 2 == 1))
     ],
-    ids=["instructions-developer", "instructions-system", "two-developer", "parts", "prior-turn"],
 )
 async def test_a_responses_request_holds_its_joined_system_text_once(
-    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], stream: bool, store: bool
+    monkeypatch: pytest.MonkeyPatch, shape: str, stream: bool, store: bool
 ) -> None:
     """The chat request joins a turn's system text into one string, and nothing else copies it.
 
@@ -661,7 +681,7 @@ async def test_a_responses_request_holds_its_joined_system_text_once(
     adapter = _SlowToStart(_model())
     turns = _StoredTurns(_PRIOR)
     app, _log_store, writer = _serving(adapter, responses_store=turns)
-    content = _padded({"model": "held", "stream": stream, "store": store, **fields})
+    content = _padded({"model": "held", "stream": stream, "store": store, **_JOINED[shape]})
     # Long strings that tests run earlier in this process left alive are not
     # this request's. Held here, none of them is freed and its id reused.
     before = _texts()

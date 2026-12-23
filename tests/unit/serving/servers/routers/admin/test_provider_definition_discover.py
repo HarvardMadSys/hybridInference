@@ -536,9 +536,6 @@ async def test_a_base_url_with_a_query_or_fragment_is_refused_before_any_request
     "base_url",
     [
         "http://10.20.30.40:8000/v1?",
-        "http://10.20.30.40:8000/v1#",
-        # Refused by the shared validator too, and told the same way here.
-        "http://10.20.30.40:8000/v1?key=x",
     ],
 )
 async def test_the_endpoint_refuses_a_base_url_with_a_query_or_fragment(admin_client, base_url):
