@@ -9677,6 +9677,8 @@ def _audited_actions() -> list[str]:
 
 @pytest.mark.asyncio
 async def test_config_route_edit_capability_store_failure_saves_nothing(admin_client, monkeypatch):
+    from serving.config.app_config_store import ConfigRow
+
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     await _reconcile_cold_start(client.app.state.services, op_store)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
@@ -9706,8 +9708,8 @@ async def test_config_route_edit_capability_store_failure_saves_nothing(admin_cl
         async def fetch_setting(self, _key: str) -> str | None:
             return None
 
-        async def fetch_all(self) -> dict[str, str]:
-            return {}
+        async def fetch_all(self) -> dict[str, ConfigRow]:
+            return {"MODEL_CATALOG": ConfigRow("MODEL_CATALOG", json.dumps(_minimax_catalog()))}
 
         @contextlib.asynccontextmanager
         async def connection(self):

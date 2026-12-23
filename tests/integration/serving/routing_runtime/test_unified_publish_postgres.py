@@ -21,7 +21,7 @@ from routing.offload import OffloadPolicy
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import app_config, live, nimbus_routes, revisions
-from serving.config.app_config_store import AppConfigStore
+from serving.config.app_config_store import AppConfigStore, ConfigRow
 from serving.config.offload_routes import (
     OffloadRouteResolver,
     encode_offload_policy,
@@ -1221,6 +1221,9 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
             cat_model = "pg-rw-lagged-cat"
             quota_rid = f"{cat_model}:quota-1"
             conc_rid = f"{cat_model}:conc-1"
+            # The candidate write checks catalog membership on the database connection.
+            catalog = {"models": [{"id": cat_model, "provider": PROVIDER, "router": "routewise"}]}
+            await cfg_store.write([ConfigRow("MODEL_CATALOG", json.dumps(catalog))])
             for worker in (worker_a, worker_b):
                 worker.model_router_registry._configs[cat_model] = {"router": "routewise"}
                 q_adapter = OpenAICompatAdapter(
@@ -1240,6 +1243,7 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
                         api_key="test-pg-unified-key-aaa",
                         deployment_type="provider_api",
                         pricing={"prompt": "0.001", "completion": "0.002"},
+                        route_metadata={"adapter_kind": "openai_compat"},
                     )
                 )
                 c_adapter = OpenAICompatAdapter(
@@ -1254,6 +1258,7 @@ async def test_pr3_lagged_worker_unserved_candidate_delete_preflights_calibratio
                         api_key="test-pg-unified-key-aaa",
                         deployment_type="provider_api",
                         pricing={"prompt": "0.001", "completion": "0.002"},
+                        route_metadata={"adapter_kind": "openai_compat"},
                     )
                 )
                 worker.router.register_route(cat_model, [(q_adapter, 1.0), (c_adapter, 1.0)])
@@ -1413,6 +1418,7 @@ async def test_pr3_catalog_model_removal_fenced_against_concurrent_route_add(
                         api_key="test-pg-unified-key-aaa",
                         deployment_type="provider_api",
                         pricing={"prompt": "0.001", "completion": "0.002"},
+                        route_metadata={"adapter_kind": "openai_compat"},
                     )
                 )
                 worker.router.register_route(cat_model, [(adapter, 1.0)])
@@ -1792,6 +1798,7 @@ async def test_pr3_lagged_worker_cannot_add_orphan_route_after_model_delete(
                         api_key="test-pg-unified-key-aaa",
                         deployment_type="provider_api",
                         pricing={"prompt": "0.001", "completion": "0.002"},
+                        route_metadata={"adapter_kind": "openai_compat"},
                     )
                 )
                 worker.router.register_route(cat_model, [(cat_adapter, 1.0)])
@@ -2043,4 +2050,200 @@ async def test_pr3_catalog_model_delete_post_commit_reload_timeout_retires_and_a
             app_config.reset_state()
             for managed in list(worker.managed_routers):
                 await managed.stop()
+            await pool.close()
+
+
+@pytest.mark.parametrize(
+    ("stale_edit", "catalog_change"),
+    [
+        ("strategy_fixed", "delete_model"),
+        ("strategy_routewise", "delete_model"),
+        ("route_override", "delete_model"),
+        ("capabilities", "delete_model"),
+        ("strategy_fixed", "empty_object"),
+        ("route_override", "null_models"),
+        ("capabilities", "empty_list"),
+        ("strategy_routewise", "reset"),
+        ("strategy_fixed", "reset_to_env"),
+    ],
+)
+async def test_pr3_lagged_worker_cannot_edit_deleted_catalog_model(
+    clean_registries,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_edit: str,
+    catalog_change: str,
+) -> None:
+    """An edit on a lagged worker must respect the catalog resolved inside the transaction."""
+    from unittest.mock import AsyncMock
+
+    from serving.config.documents import encode
+    from serving.servers.routers.admin import provider_routes
+
+    monkeypatch.delenv("MODEL_CATALOG", raising=False)
+    async with mig.scratch_database() as database:
+        await mig.upgrade(database)
+        pool = await postgres.create_pool(database=database, min_size=1, max_size=6)
+        store = PostgresOperationalStore(pool, fence_secret=postgres.FENCE_SECRET)
+        cfg_store = AppConfigStore(pool)
+        await app_config.load(cfg_store)
+        app_config.attach(cfg_store)
+        monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")
+        monkeypatch.setattr(provider_routes, "private_upstreams_allowed", lambda: True)
+        monkeypatch.setattr(provider_routes, "_verify_for_save", AsyncMock())
+        monkeypatch.setattr(provider_routes, "ask_then_confirm_administrator", AsyncMock())
+        worker_a = _make_worker(store)
+        worker_b = _make_worker(store)
+        _attach_resolvers(worker_a, store)
+        _attach_resolvers(worker_b, store)
+        try:
+            await _seed_provider(store)
+            await provider_registry.apply_provider_definitions_at_boot(store)
+
+            cat_model = f"pg-stale-cat-{stale_edit}"
+            cat_r1 = f"{cat_model}:cat-1"
+            catalog_doc = {
+                "auto": {"enabled": False},
+                "models": [
+                    {
+                        "id": cat_model,
+                        "provider": "openai_compat",
+                        "base_url": "http://127.0.0.1:9371/v1",
+                    },
+                    {
+                        "id": "keep-other-stale-edit",
+                        "provider": "openai_compat",
+                        "base_url": "http://127.0.0.1:9372/v1",
+                    },
+                ],
+            }
+            await app_config.update({"MODEL_CATALOG": encode(catalog_doc)}, updated_by="seed")
+
+            for worker in (worker_a, worker_b):
+                cat_adapter = OpenAICompatAdapter(
+                    ModelConfig(
+                        name=cat_model,
+                        id=cat_model,
+                        endpoint_id=cat_r1,
+                        provider=PROVIDER,
+                        base_url="http://127.0.0.1:9371/v1",
+                        api_key="test-pg-unified-key-aaa",
+                        deployment_type="provider_api",
+                        pricing={"prompt": "0.001", "completion": "0.002"},
+                        route_metadata={"adapter_kind": "openai_compat"},
+                    )
+                )
+                worker.router.register_route(cat_model, [(cat_adapter, 1.0)])
+                worker.routing_reconciler.seed_from_services()
+                await worker.route_state_resolver.load_all()
+                await worker.weight_override_resolver.load_all()
+
+            sync_a = RoutingSynchronizer(worker_a, pool)
+            sync_b = RoutingSynchronizer(worker_b, pool)
+            assert await sync_a.refresh() is True
+            assert await sync_b.refresh() is True
+
+            async with (
+                _make_admin_client(worker_a) as client_a,
+                _make_admin_client(worker_b) as client_b,
+            ):
+                # Worker A still has its original catalog seed when the next edit arrives.
+                if catalog_change == "delete_model":
+                    del_cat = await client_b.post(
+                        f"/admin/routing/provider-route-removals/{cat_model}/{cat_r1}",
+                        json={"password": "confirmed"},
+                    )
+                    assert del_cat.status_code == 200, del_cat.text
+                else:
+                    if catalog_change in ("reset", "reset_to_env"):
+                        if catalog_change == "reset_to_env":
+                            monkeypatch.setenv("MODEL_CATALOG", encode(catalog_doc))
+                        await app_config.delete("MODEL_CATALOG", updated_by="admin")
+                    else:
+                        empty = {
+                            "empty_object": {},
+                            "null_models": {"models": None},
+                            "empty_list": {"models": []},
+                        }
+                        await app_config.update(
+                            {"MODEL_CATALOG": encode(empty[catalog_change])}, updated_by="admin"
+                        )
+                    await provider_routes.retire_models_removed_from_catalog(worker_b)
+                    assert (cat_model in worker_b.router.routes) == (
+                        catalog_change == "reset_to_env"
+                    )
+                assert cat_model in worker_a.router.routes
+
+                if stale_edit == "strategy_fixed":
+                    resp = await client_a.patch(
+                        f"/admin/routing/provider-route-strategies/{cat_model}",
+                        json={"strategy": "fixed"},
+                    )
+                elif stale_edit == "strategy_routewise":
+                    resp = await client_a.patch(
+                        f"/admin/routing/provider-route-strategies/{cat_model}",
+                        json={"strategy": "routewise"},
+                    )
+                elif stale_edit == "route_override":
+                    resp = await client_a.put(
+                        f"/admin/routing/provider-routes/{cat_model}/{cat_r1}",
+                        json={
+                            "upstream_provider": PROVIDER,
+                            "base_url": "http://127.0.0.1:9373/v1",
+                            "provider_model_id": cat_model,
+                        },
+                    )
+                else:
+                    resp = await client_a.put(
+                        f"/admin/routing/provider-route-capabilities/{cat_model}/{cat_r1}",
+                        json={
+                            "context_length": 16384,
+                            "max_output_length": 2048,
+                            "input_modalities": ["text"],
+                            "supports_tools": True,
+                        },
+                    )
+                if catalog_change == "reset_to_env":
+                    assert resp.status_code == 200, resp.text
+                    assert await store.get_setting(f"model_router_strategy:{cat_model}") is not None
+                    return
+                assert resp.status_code == 409, resp.text
+
+                # Zero leftover rows left behind in PostgreSQL.
+                assert await store.get_setting(f"model_router_strategy:{cat_model}") is None
+                assert await store.list_provider_route_configs_for_model(cat_model) == []
+                assert await store.list_route_capability_overrides_for_model(cat_model) == []
+                assert await store.list_provider_route_candidates_for_model(cat_model) == []
+
+                # Both workers sync cleanly and recreating the same model name succeeds (200).
+                await provider_routes.retire_models_removed_from_catalog(worker_a)
+                assert await sync_a.refresh() is True
+                assert await sync_b.refresh() is True
+                assert worker_a.live_routing_table.resolve(cat_model) is None
+                assert worker_b.live_routing_table.resolve(cat_model) is None
+
+                recreate = await client_b.post(
+                    "/admin/routing/provider-route-models",
+                    json={
+                        "model_id": cat_model,
+                        "strategy": "fixed",
+                        "route_type": "on_demand",
+                        "upstream_provider": PROVIDER,
+                        "base_url": "http://127.0.0.1:9374/v1",
+                        "provider_model_id": cat_model,
+                        "weight": 1.0,
+                        "pricing": {"prompt": "0.001", "completion": "0.002"},
+                        "capabilities": {
+                            "context_length": 4096,
+                            "max_output_length": 1024,
+                            "input_modalities": ["text"],
+                            "supports_tools": True,
+                        },
+                    },
+                )
+                assert recreate.status_code == 200, recreate.text
+        finally:
+            app_config.reset_state()
+            for worker in (worker_a, worker_b):
+                for managed in list(worker.managed_routers):
+                    await managed.stop()
             await pool.close()

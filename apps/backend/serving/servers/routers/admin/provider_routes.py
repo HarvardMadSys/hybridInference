@@ -72,6 +72,7 @@ from serving.routing_runtime.provider_specs import (
     OPENROUTER_API_BASE_URL as OPENROUTER_API_BASE_URL,
     PROVIDER_TARGETS,
     ProviderTarget,
+    catalog_model_ids,
     configured_provider_specs as _configured_provider_specs,
     normalize_openrouter_sort as _runtime_normalize_openrouter_sort,
     openrouter_pin_for_target as _openrouter_pin_for_target,
@@ -3836,38 +3837,24 @@ async def _read_write_snapshot(
 async def _ensure_model_exists_in_tx(
     bound,
     tx: Any | None,
-    conn: Any | None,
     *,
     model_id: str,
     is_config_model: bool,
     existing_candidates: Mapping[str, Any] | None = None,
 ) -> None:
-    """Refuse adding a route inside a locked DB transaction if its model was deleted."""
-    if tx is None or conn is None:
+    """Refuse mutating routes or settings inside a locked DB transaction if the model was deleted."""
+    if tx is None:
         return
     if is_config_model:
-        raw_catalog = await conn.fetchval(
-            "SELECT value FROM app_config WHERE key = 'MODEL_CATALOG' AND source <> 'reset'"
-        )
-        if raw_catalog is None:
-            return
-        from serving.config.documents import DocumentError, parse
-
-        try:
-            doc = parse(raw_catalog) if raw_catalog.strip() else {}
-        except DocumentError:
-            return
-        if isinstance(doc, Mapping) and isinstance(doc.get("models"), list):
-            catalog_ids = {
-                str(entry.get("id")).strip()
-                for entry in doc["models"]
-                if isinstance(entry, Mapping) and entry.get("id")
-            }
-            if model_id not in catalog_ids:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Model {model_id!r} no longer exists; reload before adding routes",
-                )
+        # A reset can fall back to an environment catalog. Resolve it under the
+        # write lock and use the same empty-catalog rules as worker retirement.
+        raw = await app_config.transaction_document(tx, "MODEL_CATALOG")
+        catalog_ids = catalog_model_ids(raw)
+        if catalog_ids is not None and model_id not in catalog_ids:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Model {model_id!r} no longer exists; reload before editing routes",
+            )
         return
 
     candidates = (
@@ -3878,13 +3865,13 @@ async def _ensure_model_exists_in_tx(
     if not candidates:
         raise HTTPException(
             status_code=409,
-            detail=f"Model {model_id!r} no longer exists; reload before adding routes",
+            detail=f"Model {model_id!r} no longer exists; reload before editing routes",
         )
     stored_role = await tx.fetch_setting(_model_required_role_setting_key(model_id))
     if stored_role not in VALID_ROLES:
         raise HTTPException(
             status_code=409,
-            detail=f"Model {model_id!r} no longer exists; reload before adding routes",
+            detail=f"Model {model_id!r} no longer exists; reload before editing routes",
         )
     stored_strategy = await tx.fetch_setting(_model_strategy_setting_key(model_id))
     if stored_strategy not in MODEL_ROUTER_STRATEGIES:
@@ -3894,7 +3881,7 @@ async def _ensure_model_exists_in_tx(
         if not (nimbus_entry and nimbus_entry.get("active")):
             raise HTTPException(
                 status_code=409,
-                detail=f"Model {model_id!r} no longer exists; reload before adding routes",
+                detail=f"Model {model_id!r} no longer exists; reload before editing routes",
             )
 
 
@@ -4398,7 +4385,15 @@ async def update_provider_route_strategy(
             validate_calibration=True,
         )
 
+        is_config_model = _is_config_model(route)
+
         async def write_strategy(bound, tx, _conn) -> None:
+            await _ensure_model_exists_in_tx(
+                bound,
+                tx,
+                model_id=model_id,
+                is_config_model=is_config_model,
+            )
             if tx is not None and model_id in nimbus_routes.decode(
                 await tx.fetch_setting(nimbus_routes.SETTING_KEY)
             ):
@@ -4883,7 +4878,7 @@ async def create_provider_route_candidate(
         is_config_model = _is_config_model(candidate.route)
 
         async def persist_and_install() -> None:
-            async def write_candidate(bound, tx, conn) -> None:
+            async def write_candidate(bound, tx, _conn) -> None:
                 # Re-check inside the locked transaction so concurrent creates never overwrite
                 # and a lagged worker can never insert an orphan candidate for a deleted model.
                 existing: dict[str, dict[str, Any]] | None = None
@@ -4904,7 +4899,6 @@ async def create_provider_route_candidate(
                 await _ensure_model_exists_in_tx(
                     bound,
                     tx,
-                    conn,
                     model_id=canonical_model_id,
                     is_config_model=is_config_model,
                     existing_candidates=existing,
@@ -5529,7 +5523,15 @@ async def _change_route_capabilities(
                 old_capabilities=old_capabilities,
             )
 
-            async def write_caps(bound, _tx, _conn) -> None:
+            is_config_model = _is_config_model(route)
+
+            async def write_caps(bound, tx, _conn) -> None:
+                await _ensure_model_exists_in_tx(
+                    bound,
+                    tx,
+                    model_id=model_id,
+                    is_config_model=is_config_model,
+                )
                 await cap_write.persist(bound, admin_id)
 
             async def audit_caps_failure(exc: BaseException) -> None:
@@ -5801,7 +5803,15 @@ async def update_provider_route(
         async def persist_and_install() -> None:
             instance_id = managed_id(update.adapter.config.admission_lease_socket)
 
+            is_config_model = _is_config_model(current_route)
+
             async def write_override(bound, tx, _conn) -> None:
+                await _ensure_model_exists_in_tx(
+                    bound,
+                    tx,
+                    model_id=model_id,
+                    is_config_model=is_config_model,
+                )
                 await _write_provider_route_config_on_store(
                     bound,
                     tx,
