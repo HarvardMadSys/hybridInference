@@ -575,8 +575,8 @@ After trailing slashes are removed, a base URL ending in `/v1` gets
 This route calls `https://gateway.example/api/v2/embeddings`; its fallbacks
 are unaffected, and `null` or `""` keeps the default. The field is route-only.
 Admin refuses a whitespace-only value, a non-string or a `..` segment. A
-`${VAR}` value that resolves blank stops the catalog registering any model,
-unless the route is `optional: true`, which skips only that route.
+`${VAR}` value that resolves blank skips the model and logs why, unless the
+route is `optional: true`, which skips only that route.
 
 ### Supported adapter kinds
 

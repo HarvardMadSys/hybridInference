@@ -58,7 +58,7 @@ an overlay, set `RAG_CORPUS_DIR` and `RAG_INDEX_PATH`.
 
 ## Setting it up
 
-1. In the admin console's **Settings** tab, under **Setup** → **Integrations**,
+1. In the admin console's **Settings** tab, under **Deployment** → **Integrations**,
    set `RAG_API_KEY` to the key of an account reserved for the assistant and
    `RAG_API_BASE_URL` to the gateway's own address.
    - The default, `http://localhost:8080/v1`, is the Compose backend's port;
