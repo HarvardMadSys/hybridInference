@@ -103,7 +103,7 @@ from serving.servers.surface_http import (
 )
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
-from serving.storage.bounded_log import served_chat_body
+from serving.storage.bounded_log import served_chat_body, without_logprobs
 from serving.storage.utils import json_safe
 from serving.stream import StreamChunk, StreamQueue, format_sse_frame, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -1787,6 +1787,10 @@ async def execute_chat(
     timeout_fired = ctx.timeout_probe
     # A batch attempt cut off at its deadline is settled by the batch worker.
     bill_cancellation = ctx.batch is None
+    # A batch item stores its whole answer itself (batch_items.response), so
+    # its row keeps the answer without the logprobs (bounded_log.without_logprobs):
+    # the queued row would otherwise hold them, decoded, until it is written.
+    batch_item = ctx.batch is not None
 
     def _log_failure(exc: Exception, status_code: int, provider: str) -> None:
         """Queue the log row of a request answered with an error."""
@@ -1917,8 +1921,10 @@ async def execute_chat(
                     "served_model_id": served_model_id,
                     "provider": provider,
                     "prompt": messages,
-                    "response": response,
-                    "unfiltered_response": unfiltered_response,
+                    "response": without_logprobs(response) if batch_item else response,
+                    "unfiltered_response": (
+                        without_logprobs(unfiltered_response) if batch_item else unfiltered_response
+                    ),
                     "usage": billed_usage,
                     "latency_ms": int((time.time() - start_time) * 1000),
                     "status_code": 200,

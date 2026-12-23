@@ -31,6 +31,11 @@ provides around a route is provided here instead:
   stored ``anthropic-version``);
 * the serialization the route applies to the execution's answer.
 
+The answer leaves here as the JSON text its batch item stores
+(:class:`~serving.storage.batch_store.EncodedResponse`), so the decoded answer
+and its serialized copy, several times larger, are gone before the worker
+waits for the database to record it.
+
 The execution's own billing point reports what it charged
 (:mod:`serving.batch.attempts`); nothing here charges anything.
 
@@ -77,6 +82,8 @@ from serving.storage.batch_store import (
     TARGET_EMBEDDINGS,
     TARGET_MESSAGES,
     TARGET_RESPONSES,
+    EncodedResponse,
+    encode_response,
 )
 from serving.storage.utils import json_safe
 from serving.surfaces.context import (
@@ -154,7 +161,8 @@ _BATCH_CLIENT = ClientIpInfo(
 class DispatchResult:
     """How one attempt at a batch item went.
 
-    ``response`` is the target's response body on success. On failure,
+    ``response`` is the target's response body on success, encoded as the
+    item stores it (``usage`` holds the part of it the worker reads). On failure,
     ``error`` is ``{"code", "message", "status"}`` (plus ``"anthropic"``, the
     Anthropic error object, for a Messages item) and ``retryable`` says whether
     the same request may succeed if sent again. ``request_id`` is the
@@ -175,7 +183,7 @@ class DispatchResult:
     """
 
     status_code: int
-    response: dict[str, Any] | None = None
+    response: EncodedResponse | None = None
     error: dict[str, Any] | None = None
     retryable: bool = False
     prompt_tokens: int | None = None
@@ -824,9 +832,13 @@ def _completed(target: str, result: Any) -> DispatchResult:
     if target != TARGET_MESSAGES and has_invalid_unicode(response):
         raise ValueError("The response contains invalid Unicode")
     usage = response.get("usage") if isinstance(response, dict) else None
+    # Encoded here, once, as the item stores it: the decoded answer and the
+    # copy serialized above are several times the size of the text (a long
+    # completion with top_logprobs decodes to tens of megabytes), and nothing
+    # past this point reads them, so neither waits for the item's write.
     return DispatchResult(
         status_code=200,
-        response=response,
+        response=encode_response(response),
         usage=usage if isinstance(usage, dict) else None,
     )
 

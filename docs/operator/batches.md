@@ -23,7 +23,7 @@ These settings, and the [limits](../user/batches.md#limits) on the user page, ar
 
 Every gateway process runs a worker. A crashed process's requests are taken over when their lease expires, a few minutes later.
 
-Batches live in the operational database: `batch_jobs`, `batch_items`, `batch_attempts` (one row per attempt, with its charge), `batch_idempotency`, `batch_files`, `batch_file_chunks`, `batch_webhooks`, `batch_webhook_events`, `batch_model_limits`, `batch_user_state`, `batch_interactive_load` and `batch_read_leases`. Each request a batch runs is an `api_logs` row with `batch_job_id`. Permanently deleting a user deletes their batches, files, idempotency records and webhook.
+Batches live in the operational database: `batch_jobs`, `batch_items`, `batch_attempts` (one row per attempt, with its charge), `batch_idempotency`, `batch_files`, `batch_file_chunks`, `batch_webhooks`, `batch_webhook_events`, `batch_model_limits`, `batch_user_state`, `batch_interactive_load` and `batch_read_leases`. Each request a batch runs is an `api_logs` row with `batch_job_id`. That row stores the answer without its per-token logprobs, which the batch's results keep in full. In the row, each choice's `logprobs` reads `{"omitted": "logprobs", "tokens": n}`, where `n` is the number of tokens they covered. Permanently deleting a user deletes their batches, files, idempotency records and webhook.
 
 ## Watching batch work
 
