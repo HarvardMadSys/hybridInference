@@ -933,14 +933,15 @@ msgstr "自动检测"
 
 #: ../operator/adding-models.md
 msgid ""
-"`OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder` or"
-" `think_block`. `think_block`, the default when the upstream model name "
-"contains `minimax`, removes `<think>` blocks from the answer; their text "
-"is still billed"
+"`OpenAICompatAdapter` output processor: `default`, `glm`, `qwen_coder`, "
+"`think_block` or `reasoning_extract`. `think_block`, the default when the"
+" upstream model name contains `minimax`, removes `<think>` blocks from "
+"the answer; their text is still billed. `reasoning_extract` moves them to"
+" `reasoning_content`"
 msgstr ""
-"`OpenAICompatAdapter` 的输出处理器：`default`、`glm`、`qwen_coder` 或 "
-"`think_block`。上游模型名包含 `minimax` 时默认使用 `think_block`，它会从回答中删除 `<think>` "
-"块；这些文本仍然计费"
+"`OpenAICompatAdapter` 的输出处理器：`default`、`glm`、`qwen_coder`、`think_block` 或 "
+"`reasoning_extract`。上游模型名包含 `minimax` 时默认使用 `think_block`，它会从回答中删除 `<think>` "
+"块；这些文本仍然计费。`reasoning_extract` 会把这些块移到 `reasoning_content`"
 
 #: ../operator/adding-models.md
 msgid "`extra_body`"
