@@ -1,4 +1,4 @@
-"""Admin stats + routing-info endpoints."""
+"""Admin routing-info endpoint."""
 
 from __future__ import annotations
 
@@ -7,37 +7,12 @@ from typing import Any
 from fastapi import APIRouter, Depends
 
 from serving.servers.deps import (
-    get_log_store,
     get_router,
     get_services,
     verify_admin_access,
 )
 
 router = APIRouter(prefix="/admin")
-
-
-@router.get("/stats")
-async def get_stats(
-    model: str | None = None,
-    provider: str | None = None,
-    hours: int = 24,
-    log_store=Depends(get_log_store),
-    _admin_id: str = Depends(verify_admin_access),
-) -> dict[str, Any]:
-    """Return usage statistics from the log store.
-
-    Note: a bare `/stats` alias previously existed without admin auth; it has
-    been removed. Use `/admin/stats` (admin-authenticated) instead.
-    """
-    if not log_store:
-        return {"error": "Database logging not configured"}
-
-    stats = await log_store.get_stats(model_id=model, provider=provider, hours=hours)
-    return {
-        "period_hours": hours,
-        "filters": {"model": model, "provider": provider},
-        "stats": stats,
-    }
 
 
 @router.get("/routing")

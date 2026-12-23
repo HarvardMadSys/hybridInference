@@ -561,7 +561,7 @@ def _check_non_admin_account(base_url: str, *, expect_existing: bool) -> None:
 
     admin_status, _ = _request_json(
         base_url,
-        "/admin/stats",
+        "/admin/routing",
         bearer=access_token,
         expected_statuses=(403,),
     )
@@ -692,11 +692,9 @@ def _check_admin_surfaces(base_url: str, access_token: str) -> None:
     if health.get("database_connected") is not True:
         raise SmokeError("health does not report a connected database")
 
-    _, stats = _request_json(base_url, "/admin/stats", bearer=access_token)
-    # The endpoint exposes one row per hourly aggregate; a fresh example has
-    # no rows yet, so an empty list is still the valid Admin API contract.
-    if not isinstance(stats.get("stats"), list):
-        raise SmokeError("the Admin Console stats API is unavailable")
+    _, routing = _request_json(base_url, "/admin/routing", bearer=access_token)
+    if not isinstance(routing.get("routes"), dict):
+        raise SmokeError("the Admin routing API is unavailable")
 
     _, playground = _request_json(
         base_url,

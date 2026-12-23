@@ -156,6 +156,16 @@ async def test_a_client_that_stops_reading_an_upload_ends_its_download(
     assert dict(delivery._upload_downloads) == {}
 
 
+@pytest.mark.parametrize("surface", ["/v1/files", "/v1/batches"])
+@pytest.mark.asyncio
+async def test_both_surfaces_refuse_on_behalf_of_without_the_identity_dependency(app, surface):
+    """The app here replaces the identity dependency, which refuses the header too."""
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        refused = await client.get(surface, headers={"X-On-Behalf-Of": "bob"})
+    assert refused.status_code == 400
+    assert f"not supported on {surface}:" in refused.json()["detail"]
+
+
 def _scope() -> dict[str, Any]:
     return {
         "type": "http",

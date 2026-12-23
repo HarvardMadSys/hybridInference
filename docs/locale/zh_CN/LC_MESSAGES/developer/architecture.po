@@ -1434,8 +1434,8 @@ msgid "Admin"
 msgstr "管理员"
 
 #: ../developer/architecture.md
-msgid "`GET /admin/routing`, `/admin/stats` and the rest of `/admin/*`"
-msgstr "`GET /admin/routing`、`/admin/stats` 以及 `/admin/*` 下的其他路径"
+msgid "`GET /admin/routing` and the rest of `/admin/*`"
+msgstr "`GET /admin/routing` 以及 `/admin/*` 下的其他路径"
 
 #: ../developer/architecture.md
 msgid "Accounts and console APIs"

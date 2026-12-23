@@ -2,7 +2,7 @@
 
 Two separate store contracts reflecting the gateway architecture:
 - OperationalStore: users, api_keys, auth_sessions, tokens, audit
-- LogStore: api_logs, api_stats_hourly
+- LogStore: api_logs
 
 No implementation details or SQL in this file — just the contracts.
 """
@@ -1857,10 +1857,6 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
-    async def mark_reset_used(self, token_hash: str) -> None:
-        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
-
-    @abstractmethod
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""
 
@@ -3090,7 +3086,7 @@ class OperationalStore(ABC):
 
 
 # ---------------------------------------------------------------------------
-# LogStore — api_logs, api_stats_hourly
+# LogStore — api_logs
 # ---------------------------------------------------------------------------
 
 
@@ -3399,16 +3395,6 @@ class LogStore(ABC):
         implementations may leave those fields unset rather than fetching and
         decoding a JSON document per row.
         """
-
-    @abstractmethod
-    async def get_stats(
-        self,
-        *,
-        model_id: str | None = None,
-        provider: str | None = None,
-        hours: int = 24,
-    ) -> list[Row]:
-        """Fetch aggregated hourly stats from api_stats_hourly."""
 
     # -- admin: bulk delete --------------------------------------------------
 

@@ -6,28 +6,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from fastapi import FastAPI, status
-from httpx import ASGITransport, AsyncClient
-
-from routing.routers import FixedRouter
-from serving.servers.deps import AppServices, verify_admin_access
-from serving.servers.routers import admin
-
-
-@pytest.mark.asyncio
-async def test_admin_stats_without_db_pools():
-    router = FixedRouter()
-    services = AppServices(router=router)
-    app = FastAPI()
-    app.state.services = services  # type: ignore[attr-defined]
-    app.dependency_overrides[verify_admin_access] = lambda: "admin-1"
-    app.include_router(admin.router)
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/admin/stats")
-        assert resp.status_code == status.HTTP_200_OK
-        assert resp.json().get("error") == "Database logging not configured"
-
 
 # ---------------------------------------------------------------------------
 # /admin/performance-metrics — DB-backed

@@ -4175,15 +4175,6 @@ class PostgresOperationalStore(
             )
         return dict(row) if row else None
 
-    async def mark_reset_used(self, token_hash: str) -> None:
-        """Set ``used_at = NOW()`` on the link whose token hashes to *token_hash*."""
-        async with self._pool.acquire() as conn:
-            match = await self._link_match(conn, "password_reset_tokens")
-            await conn.execute(
-                f"UPDATE password_reset_tokens SET used_at = NOW() WHERE {match}",
-                token_hash,
-            )
-
     async def delete_user_reset_tokens(self, user_id: str) -> None:
         """Delete all reset tokens for a user."""
         async with self._pool.acquire() as conn:
