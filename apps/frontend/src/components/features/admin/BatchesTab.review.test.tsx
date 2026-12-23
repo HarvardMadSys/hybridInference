@@ -873,7 +873,10 @@ describe('Details', () => {
 
     const alone = await screen.findByRole('region', { name: 'Batch old-batch' });
     expect(within(alone).getByTestId('details-old-batch')).toBeInTheDocument();
-    expect(getAdminBatchItems).toHaveBeenCalledWith('old-batch', { status: '', after: 0 });
+    // Read by an effect, which on a busy machine runs after the region shows.
+    await waitFor(() =>
+      expect(getAdminBatchItems).toHaveBeenCalledWith('old-batch', { status: '', after: 0 }),
+    );
     fireEvent.click(within(alone).getByRole('button', { name: 'Close' }));
     expect(screen.queryByRole('region', { name: 'Batch old-batch' })).toBeNull();
   });

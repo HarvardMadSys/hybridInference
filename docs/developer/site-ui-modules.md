@@ -176,10 +176,12 @@ descriptions, with keys `meta.<page>.title` and `meta.<page>.description` for
   `<title> | <site name>`.
 - Values may use `{app_name}`.
 - Whichever routes the module renders, a page it doesn't word keeps its
-  default: the site's title and description, or "Terms of Service" for
-  `/terms`.
-- Console pages keep their English titles, and icons come from runtime
-  branding.
+  default. Account pages have the console's title, such as "Log In", in the
+  reader's console language, so a module with a fixed `locale` and its own
+  account pages should word their titles. `/terms` has "Terms of Service", and
+  `/` has the site's title. Descriptions are the site's, except on `/terms`.
+- Console pages keep the console's own titles, in the reader's console language
+  (Admin's are in English), and icons come from runtime branding.
 
 ## Building an image with a module
 

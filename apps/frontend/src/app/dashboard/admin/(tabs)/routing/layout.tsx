@@ -1,6 +1,9 @@
+import { adminTitle } from '@/config/site-metadata.server';
 import { ProviderSelectionProvider } from '@/components/features/admin/providerSelection';
 
 import { RoutingSectionNav } from '../../RoutingSectionNav';
+
+export const generateMetadata = adminTitle('Routing');
 
 /**
  * Every Routing page shares the section control, and the provider Keys

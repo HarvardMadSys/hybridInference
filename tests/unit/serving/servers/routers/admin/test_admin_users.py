@@ -1906,7 +1906,8 @@ async def test_user_analytics_are_admin_only(admin_client, path):
 
 
 @pytest.mark.asyncio
-async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_client):
+async def test_user_detail_shows_the_same_usage_with_and_without_an_active_key(admin_client):
+    """Chat needs no key, and a revoked key's requests still count for the account."""
     client, op_store, log_store, _log = admin_client
     op_store.get_user_by_id.return_value = _user_row()
     log_store.get_user_detail_usage = AsyncMock(
@@ -1929,26 +1930,61 @@ async def test_user_detail_shows_usage_only_while_the_user_holds_a_key(admin_cli
     }
     with_key = (await client.get("/admin/users/u1/detail", headers=AUTH)).json()
 
+    # No active key: the account never had one, or every one is revoked.
     op_store.get_active_key_by_account.return_value = None
     without_key = (await client.get("/admin/users/u1/detail", headers=AUTH)).json()
 
-    assert with_key["has_key"] is True
-    assert with_key["key_prefix"] == "hyi-abc"
-    assert (with_key["quota_daily_usd"], with_key["quota_monthly_usd"]) == (2.0, None)
     assert with_key["usage_today_usd"] == pytest.approx(1.25)
+    assert with_key["usage_today_requests"] == 4
+    assert with_key["usage_month_usd"] == pytest.approx(9.5)
     assert with_key["usage_month_requests"] == 40
     assert with_key["models_used"] == ["a-model"]
     assert with_key["models_used_capped"] is True
     assert with_key["last_request_at"] is not None
+    assert with_key["avg_turns"] == pytest.approx(5.0)
 
-    assert without_key["has_key"] is False
-    assert without_key["usage_month_usd"] == 0
-    assert without_key["usage_today_requests"] == 0
-    assert without_key["models_used"] == []
-    assert without_key["models_used_capped"] is False
-    assert without_key["last_request_at"] is None
-    # Turn averages come from api_logs by user_id, so they stay visible.
-    assert without_key["avg_turns"] == pytest.approx(5.0)
+    # Only what is the key's own differs.
+    of_the_key = {"has_key": True, "key_prefix": "hyi-abc", "quota_daily_usd": 2.0}
+    assert {field: with_key[field] for field in of_the_key} == of_the_key
+    assert without_key == {
+        **with_key,
+        "has_key": False,
+        "key_prefix": None,
+        "quota_daily_usd": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_user_detail_of_an_account_with_no_key_and_no_requests_is_zero(admin_client):
+    client, op_store, log_store, _log = admin_client
+    op_store.get_user_by_id.return_value = _user_row()
+    op_store.get_active_key_by_account.return_value = None
+    # What the log store answers for an account with no rows.
+    log_store.get_user_detail_usage = AsyncMock(
+        return_value={
+            "usage_today_usd": 0.0,
+            "usage_today_amount": Decimal("0"),
+            "usage_today_requests": 0,
+            "usage_month_usd": 0.0,
+            "usage_month_amount": Decimal("0"),
+            "usage_month_requests": 0,
+            "models_used": [],
+            "models_used_capped": False,
+            "last_request_at": None,
+            "avg_turns": None,
+            "avg_user_turns": None,
+            "ask_question_fraction": None,
+        }
+    )
+
+    response = await client.get("/admin/users/u1/detail", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert (detail["usage_today_usd"], detail["usage_today_requests"]) == (0, 0)
+    assert (detail["usage_month_usd"], detail["usage_month_requests"]) == (0, 0)
+    assert (detail["models_used"], detail["models_used_capped"]) == ([], False)
+    assert detail["last_request_at"] is None
 
 
 @pytest.mark.asyncio

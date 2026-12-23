@@ -645,15 +645,16 @@ export interface SiteUiClientExports {
  *
  * Declared for the same reason as `AUTH_MESSAGE_KEYS`, and enforced the same
  * way — `@/site-ui/meta` drops every other key, and every value that is not a
- * string — so `/team` or `/dashboard` keep their English titles whatever a
+ * string — so `/team` or `/dashboard` keep the console's titles whatever a
  * module's dictionary holds.
  *
  * `meta.home.title` is the whole document title, as the site name is on the
  * console's home page. Every other title is the page's own, and the host adds
  * the site name after it — "Title | Site" — as it does for the console's pages.
  * Each value may use `{app_name}`. A key the module does not word keeps the
- * console's: "Terms of Service" for `/terms`, and the site's own title and
- * description for the other six.
+ * console's: a title such as "Log In" for the account pages and "Terms of
+ * Service" for `/terms`, and the site's own title for `/`. The description is
+ * the site's own, except on `/terms`.
  */
 export const META_MESSAGE_KEYS = [
   'meta.forgot.description',

@@ -344,6 +344,22 @@ describe('OpenInfraPage', () => {
     expect(figure('TTFT, live')).toBe('0.25s');
   });
 
+  it.each([
+    ['no GPU reports it', null, '2h avg · tensor —'],
+    ['it is measured as zero', 0, '2h avg · tensor 0%'],
+    ['it is measured', 0.25, '2h avg · tensor 25%'],
+  ])('writes the tensor activity under "GPU busy" when %s', async (_when, value, hint) => {
+    const data = dashboard();
+    data.gpus = data.gpus.map((g) => ({ ...g, tensor_active: value }));
+    api.getOpenInfraDashboard.mockResolvedValue(ok(data));
+    const hist = history();
+    hist.gpu = hist.gpu.map((r) => ({ ...r, tensor_active: value }));
+    api.getOpenInfraHistory.mockResolvedValue(ok(hist));
+    render(<OpenInfraContent />);
+    await loaded();
+    expect(await screen.findByText(hint)).toBeInTheDocument();
+  });
+
   it('opens on the deployment and range the address names', async () => {
     window.history.replaceState(null, '', '/openinfra?hours=168#embed-model');
     render(<OpenInfraContent />);
