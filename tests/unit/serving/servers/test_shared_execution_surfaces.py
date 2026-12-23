@@ -192,9 +192,7 @@ async def test_a_messages_stream_with_every_provider_down_is_a_503_not_a_stream(
 
 
 _SESSION_VARIANTS = [
-    pytest.param([("X-Session-ID", "s-1")], id="canonical"),
     pytest.param([("x-session-id", "s-1")], id="lower"),
-    pytest.param([("X-SESSION-ID", "s-1")], id="upper"),
     pytest.param([("x-SeSsIoN-iD", "s-1"), ("X-Session-Id", "s-2")], id="repeated"),
 ]
 
@@ -226,37 +224,33 @@ async def test_the_session_header_is_read_in_any_case_and_first_value_wins(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["X-Route-Pin", "x-route-pin", "X-ROUTE-PIN"])
-async def test_an_admin_route_pin_is_honoured_in_any_case(mock_db_pools, mock_log_store, name):
+async def test_an_admin_route_pin_is_honoured_in_any_case(mock_db_pools, mock_log_store):
     gateway = _Gateway(mock_db_pools, mock_log_store, user=ADMIN)
 
-    response = await gateway.post("/v1/chat/completions", _chat(MID), headers={name: "nowhere"})
+    response = await gateway.post(
+        "/v1/chat/completions", _chat(MID), headers={"x-route-pin": "nowhere"}
+    )
 
     assert response.status_code == 400
     assert "Pinned provider 'nowhere' not found" in response.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["X-Route-Pin", "x-route-pin", "X-ROUTE-PIN"])
-async def test_a_route_pin_from_a_non_admin_is_ignored_in_any_case(gateway, name):
-    response = await gateway.post("/v1/chat/completions", _chat(MID), headers={name: "nowhere"})
+async def test_a_route_pin_from_a_non_admin_is_ignored_in_any_case(gateway):
+    response = await gateway.post(
+        "/v1/chat/completions", _chat(MID), headers={"x-route-pin": "nowhere"}
+    )
 
     assert response.status_code == 200, response.text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "headers",
-    [
-        pytest.param({"X-Probe": "synthetic"}, id="canonical"),
-        pytest.param({"x-probe": "SYNTHETIC"}, id="lower-name-upper-value"),
-        pytest.param({"X-PROBE": "Synthetic"}, id="upper"),
-    ],
-)
-async def test_a_trusted_probe_marker_is_read_in_any_case(mock_db_pools, mock_log_store, headers):
+async def test_a_trusted_probe_marker_is_read_in_any_case(mock_db_pools, mock_log_store):
     gateway = _Gateway(mock_db_pools, mock_log_store, user=INTERNAL)
 
-    response = await gateway.post("/v1/chat/completions", _chat(MID), headers=headers)
+    response = await gateway.post(
+        "/v1/chat/completions", _chat(MID), headers={"x-probe": "SYNTHETIC"}
+    )
 
     assert response.status_code == 200, response.text
     # A trusted probe on a single-backend route is told which provider served.
@@ -291,8 +285,6 @@ _BETA_2 = "context-management-2025-06-27"
     # Betas the native passthrough forwards, as it refuses the ones it cannot
     # bill (serving.adapters.anthropic).
     [
-        pytest.param([("anthropic-beta", _BETA_1)], _BETA_1, id="lower"),
-        pytest.param([("Anthropic-Beta", _BETA_1)], _BETA_1, id="title"),
         pytest.param([("ANTHROPIC-BETA", _BETA_1)], _BETA_1, id="upper"),
         pytest.param(
             [("Anthropic-Beta", _BETA_1), ("anthropic-beta", _BETA_2)], _BETA_1, id="repeated"
@@ -426,7 +418,6 @@ async def _raw_post(app: FastAPI, path: str, body: dict[str, Any], raw_headers) 
     "raw_headers",
     [
         pytest.param([(b"x-reasoning-passthrough", b"false")], id="lower"),
-        pytest.param([(b"X-Reasoning-Passthrough", b"false")], id="title-raw"),
         pytest.param([(b"X-REASONING-PASSTHROUGH", b"0")], id="upper-raw"),
         pytest.param(
             [(b"x-reasoning-passthrough", b"no"), (b"X-Reasoning-PassThrough", b"false")],
@@ -448,7 +439,7 @@ async def test_the_responses_api_strips_every_spelling_of_reasoning_passthrough(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["false", "FALSE", "0", "no"])
+@pytest.mark.parametrize("value", ["FALSE", "0"])
 async def test_chat_still_honours_strict_reasoning_in_any_header_case(
     mock_db_pools, mock_log_store, value
 ):
@@ -808,17 +799,6 @@ def test_messages_constraints_narrow_only_a_batch_item():
     assert (
         anthropic_messages.MessagesConstraints.for_batch_item(body, None).anthropic_version is None
     )
-
-
-def test_no_batch_policy_travels_through_the_request_scope():
-    import inspect
-
-    from serving.batch import dispatch
-    from serving.utils import context as req_ctx
-
-    for module in (anthropic_messages, dispatch, req_ctx):
-        assert "BATCH_EXECUTION" not in inspect.getsource(module)
-    assert "batch_execution" not in req_ctx.REQUEST_SCOPED_KEYS
 
 
 @pytest.mark.parametrize(

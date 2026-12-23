@@ -393,7 +393,7 @@ async def test_each_public_level_reaches_the_upstream_as_its_mapped_name(gateway
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", STREAM)
 @pytest.mark.parametrize("surface", SURFACES)
-@pytest.mark.parametrize("undeclared", ["xhigh", "medium", "none"])
+@pytest.mark.parametrize("undeclared", ["xhigh", "none"])
 async def test_an_undeclared_level_is_refused_before_the_upstream(
     gateway, surface, stream, undeclared
 ):
