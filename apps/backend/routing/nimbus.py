@@ -388,8 +388,19 @@ class NimbusRouter:
         health_registry: Process-wide endpoint health shared with the cloud router.
     """
 
-    def __init__(self, *, params: NimbusParams, health_registry: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        params: NimbusParams,
+        health_registry: Any = None,
+        dispatch_gate: Any = None,
+        runtime_state: Any = None,
+        stage_runtime_state: bool = False,
+    ) -> None:
         self._health_registry = health_registry
+        self._dispatch_gate = dispatch_gate
+        self._runtime_state = runtime_state
+        self._stage_runtime_state = bool(stage_runtime_state)
         self._params = params
         self._fixed: FixedRouter | None = None
         self._model_id: str | None = None
@@ -397,6 +408,26 @@ class NimbusRouter:
         self._cloud: CloudBackend | None = None
         self._started = False
         self._lifecycle_lock = asyncio.Lock()
+
+    @property
+    def dispatch_gate(self) -> Any:
+        """Return the outbound security dispatch gate, if attached."""
+        return self._dispatch_gate
+
+    @dispatch_gate.setter
+    def dispatch_gate(self, value: Any) -> None:
+        self._dispatch_gate = value
+        rw = self.cloud_routewise_router
+        if rw is not None:
+            rw.dispatch_gate = value
+
+    def activate_runtime_state(self) -> Any | None:
+        """Activate any staged cloud RouteWiseRuntimeState upon atomic bundle publish."""
+        self._stage_runtime_state = False
+        rw = self.cloud_routewise_router
+        if rw is not None:
+            return rw.activate_runtime_state()
+        return None
 
     # ------------------------------------------------------------------
     # Composition
@@ -477,17 +508,38 @@ class NimbusRouter:
             )
             return
 
-        from routing.strategies import build_router
+        from routing.strategies import build_router, validate_router_config
 
         dependencies = (
-            RouterBuildDependencies(health_registry=self._health_registry)
+            RouterBuildDependencies(
+                health_registry=self._health_registry,
+                dispatch_gate=self._dispatch_gate,
+            )
             if self._health_registry is not None
             else None
         )
-        router = cast(
-            "RouteWiseRouter",
-            build_router("routewise", self._params.routewise, dependencies=dependencies),
-        )
+        if self._runtime_state is not None or self._stage_runtime_state:
+            from routing.routewise.router import RouteWiseRouter as _RWR
+
+            validated_rw = validate_router_config(
+                "routewise",
+                self._params.routewise,
+                dependencies=dependencies,
+            )
+            router = _RWR(
+                params=validated_rw,
+                health_registry=self._health_registry,
+                dispatch_gate=self._dispatch_gate,
+                runtime_state=self._runtime_state,
+                stage_runtime_state=self._stage_runtime_state,
+            )
+        else:
+            router = cast(
+                "RouteWiseRouter",
+                build_router("routewise", self._params.routewise, dependencies=dependencies),
+            )
+            if self._dispatch_gate is not None and getattr(router, "dispatch_gate", None) is None:
+                router.dispatch_gate = self._dispatch_gate
         router.set_allow_uncalibrated_quota_only(True)
         self._cloud = RouteWiseCloudBackend(
             router,

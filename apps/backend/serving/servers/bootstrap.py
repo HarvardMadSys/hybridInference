@@ -444,22 +444,16 @@ async def _attach_route_states(router: Any, store: Any) -> RouteStateResolver:
 
 
 async def _apply_route_removals_after_boot(services: AppServices) -> None:
-    """Take deleted config routes out of the route table once the states load after boot.
-
-    Admin requests are served by then, so each model's removals run under the
-    transition lock its admin edits take.
-    """
-    from serving.servers.deps import model_router_transition_lock
-    from serving.servers.routers.admin.provider_routes import (
-        apply_persisted_provider_route_removals,
-    )
-
+    """Reconcile models with deleted config routes once the states load after boot."""
     resolver = services.route_state_resolver
     if resolver is None:
         return
     for model_id in sorted({model_id for model_id, _route_id in resolver.removed_routes()}):
-        async with model_router_transition_lock(services, model_id):
-            apply_persisted_provider_route_removals(services, model_ids={model_id})
+        await services.routing_reconciler.reconcile_model(
+            model_id,
+            op_store=services.operational_store,
+            raise_on_unresolved=False,
+        )
 
 
 async def _refresh_batch_route_snapshots(
@@ -1235,10 +1229,20 @@ async def initialize() -> AppServices:
     )
 
     endpoint_health_registry = EndpointHealthRegistry()
+    from serving.routing_runtime.bundle import LiveRoutingTable
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.routing_runtime.reconciler import RoutingReconciler
+
+    security_gate = RoutingSecurityGate()
+    live_routing_table = LiveRoutingTable(security_gate=security_gate)
     router_dependencies = RouterBuildDependencies(
         health_registry=endpoint_health_registry,
+        dispatch_gate=security_gate,
     )
-    router = FixedRouter(health_registry=endpoint_health_registry)
+    router = FixedRouter(
+        health_registry=endpoint_health_registry,
+        dispatch_gate=security_gate,
+    )
 
     settings = get_settings()
     db_pools = _init_db_pools()
@@ -1799,13 +1803,9 @@ async def initialize() -> AppServices:
     # Seed dynamic provider keys from the operational store into the
     # adapter key pools registered during model loading. Best-effort —
     # a failure here should not prevent the server from starting.
-    restored_routewise_model_ids: set[str] = set()
     route_state_resolver: RouteStateResolver | None = None
-    provider_route_services: AppServices | None = None
-    # Models whose routes boot could not build, for the routing refresh to retry.
-    routing_retry_models: set[str] = set()
-    # Set when boot could not take deleted config routes out of the table, so
-    # the route-state refresh loop does it once the states can be read.
+    # Set when boot could not read route states yet, so RoutingSynchronizer
+    # reconciles removed config routes once the states can be read.
     late_route_removals: Callable[[], Awaitable[None]] | None = None
     if operational_store is not None:
         try:
@@ -1822,6 +1822,7 @@ async def initialize() -> AppServices:
                 operational_store,
                 reserved_providers=config_managed_provider_names(config_specs),
                 config_label_providers=config_route_provider_labels(config_specs),
+                remove_missing=True,
             )
             warn_of_custom_providers_under_reserved_names()
         except Exception as exc:
@@ -1833,125 +1834,11 @@ async def initialize() -> AppServices:
         except Exception as exc:
             logger.warning(f"Failed to apply DB-backed provider keys at boot: {exc}")
         try:
-            from serving.servers.routers.admin.provider_routes import (
-                apply_persisted_model_router_strategy_overrides,
-                apply_persisted_provider_route_candidates,
-                apply_persisted_provider_route_configs,
-                apply_persisted_provider_route_removals,
-                sync_route_capability_overrides,
-            )
-
             # Loaded before any route is restored, so a disabled or removed
             # route is never selectable, not even while boot is still running.
             route_state_resolver = await _attach_route_states(router, operational_store)
-            provider_route_services = AppServices(
-                router=router,
-                operational_store=operational_store,
-                model_router_registry=model_router_registry,
-                managed_routers=managed_routers,
-                model_router_transition_locks=model_router_transition_locks,
-                route_state_resolver=route_state_resolver,
-                routing_retry_models=routing_retry_models,
-            )
-            late_route_removals = functools.partial(
-                _apply_route_removals_after_boot, provider_route_services
-            )
-            await apply_persisted_model_router_strategy_overrides(
-                provider_route_services,
-                operational_store,
-            )
-            (
-                updated_routewise_routers,
-                updated_routewise_model_ids_by_router,
-                updated_routewise_donor_overrides_by_router,
-            ) = _collect_routewise_routers(model_router_registry, model_infos, managed_routers)
-            existing_routewise_ids = {id(router_obj) for router_obj in routewise_routers}
-            new_routewise_routers = [
-                router_obj
-                for router_obj in updated_routewise_routers
-                if id(router_obj) not in existing_routewise_ids
-            ]
-            if new_routewise_routers:
-                for rw in new_routewise_routers:
-                    rw.attach_operational_store(operational_store)
-                routewise_routers = updated_routewise_routers
-                routewise_model_ids_by_router = updated_routewise_model_ids_by_router
-                routewise_donor_overrides_by_router = updated_routewise_donor_overrides_by_router
-            restored_routewise_model_ids = await apply_persisted_provider_route_candidates(
-                provider_route_services,
-                operational_store,
-            )
-            await apply_persisted_provider_route_configs(
-                provider_route_services,
-                operational_store,
-            )
-            # After the routes above, so every route an override names is in
-            # place: catalog routes, restored runtime routes and their
-            # target overrides. Before the removals, so a deleted config route
-            # still counts as served; restoring it re-applies its override.
-            await sync_route_capability_overrides(
-                provider_route_services,
-                operational_store,
-            )
-            apply_persisted_provider_route_removals(provider_route_services)
-            if route_state_resolver.ready:
-                late_route_removals = None
-        except _RouteWiseRouterTypeError:
-            raise
         except Exception as exc:
-            logger.warning(f"Failed to apply DB-backed provider route configs at boot: {exc}")
-
-        # Restoring the routes above can make a provider known for the first time —
-        # a built-in provider with no catalog route and no provider-definition row is
-        # reached only through its persisted route. Key tier reservations were
-        # loaded before that, so load them again now or every key on such a route
-        # would serve every tier until the next restart (and then again). The call
-        # replaces each provider's declarations and re-derives every pool entry, so
-        # repeating it is free of side effects.
-        try:
-            from serving.adapters.dynamic_keys import load_min_role_declarations
-
-            await load_min_role_declarations(operational_store)
-        except Exception as exc:
-            logger.warning(f"Failed to re-apply provider key tier reservations at boot: {exc}")
-
-    # DB-backed strategies and route overrides can replace routers or endpoint
-    # identities. Collect and warm the final graph exactly once so envelope
-    # samples are neither double-counted nor applied to stale endpoints.
-    (
-        routewise_routers,
-        routewise_model_ids_by_router,
-        routewise_donor_overrides_by_router,
-    ) = _collect_routewise_routers(model_router_registry, model_infos, managed_routers)
-    if restored_routewise_model_ids:
-        (
-            runtime_routewise_routers,
-            runtime_routewise_model_ids_by_router,
-        ) = _collect_routewise_runtime_routers(
-            model_router_registry,
-            restored_routewise_model_ids,
-            managed_routers,
-        )
-        known_routewise_ids = {id(router_obj) for router_obj in routewise_routers}
-        for router_obj in runtime_routewise_routers:
-            if id(router_obj) not in known_routewise_ids:
-                routewise_routers.append(router_obj)
-                known_routewise_ids.add(id(router_obj))
-        for router_id, model_ids in runtime_routewise_model_ids_by_router.items():
-            routewise_model_ids_by_router.setdefault(router_id, set()).update(model_ids)
-    for rw in routewise_routers:
-        rw.attach_operational_store(operational_store)
-    await _bootstrap_routewise_from_logs(
-        log_store,
-        routewise_routers,
-        routewise_model_ids_by_router,
-        routewise_donor_overrides_by_router,
-    )
-    await _bootstrap_routewise_from_probe_samples(
-        operational_store,
-        routewise_routers,
-        routewise_model_ids_by_router,
-    )
+            logger.warning(f"Failed to attach route state resolver at boot: {exc}")
 
     # Runtime settings (DB-backed feature flags with an in-memory cache)
     runtime_settings = None
@@ -2011,12 +1898,6 @@ async def initialize() -> AppServices:
                 model_router_registry,
             )
             await routewise_settings_resolver.load_all()
-            await _apply_cached_routewise_model_settings(
-                routewise_settings_resolver,
-                model_router_registry,
-                model_router_transition_locks,
-                refresh_probe_task=False,
-            )
             logger.info("Per-model RouteWise settings resolver initialized")
         except Exception as exc:
             logger.warning(f"Per-model RouteWise settings initialization failed: {exc}")
@@ -2034,41 +1915,51 @@ async def initialize() -> AppServices:
         try:
             weight_override_resolver = WeightOverrideResolver(operational_store)
             router.weight_override_resolver = weight_override_resolver
-            weight_override_refresh_task = await _apply_and_refresh_routes(
-                weight_override_resolver,
-                model_router_registry,
-                router,
-                _refresh_weight_override_snapshots,
-            )
+            try:
+                await weight_override_resolver.load_all()
+            except Exception:
+                logger.warning(
+                    "Weight override snapshot load failed; RoutingSynchronizer will retry",
+                    exc_info=True,
+                )
+            # RouteWise routers were constructed before the operational store
+            # and must ingest persisted effective weights once the resolver is
+            # attached to the shared FixedRouter. Cross-worker convergence now
+            # runs through the unified RoutingSynchronizer loop.
+            try:
+                rebuild_cached_routewise_routers(model_router_registry)
+            except Exception:
+                logger.warning(
+                    "Initial RouteWise weight snapshot rebuild failed; RoutingSynchronizer will retry",
+                    exc_info=True,
+                )
             logger.info("Route weight override resolver initialized")
         except Exception as exc:
             logger.warning(f"Route weight override resolver initialization failed: {exc}")
         try:
             disabled_provider_resolver = DisabledProviderResolver(operational_store)
             router.disabled_provider_resolver = disabled_provider_resolver
-            disabled_provider_refresh_task = await _apply_and_refresh_routes(
-                disabled_provider_resolver,
-                model_router_registry,
-                router,
-                _refresh_disabled_provider_snapshots,
-            )
+            try:
+                await disabled_provider_resolver.load_all()
+            except Exception:
+                logger.warning(
+                    "Disabled provider snapshot load failed; RoutingSynchronizer will retry",
+                    exc_info=True,
+                )
+            security_gate.commit_disabled_providers(disabled_provider_resolver._disabled)
+            try:
+                rebuild_cached_routewise_routers(model_router_registry)
+            except Exception:
+                logger.warning(
+                    "Initial RouteWise disabled-provider rebuild failed; RoutingSynchronizer will retry",
+                    exc_info=True,
+                )
             logger.info("Disabled provider resolver initialized")
         except Exception as exc:
             logger.warning(f"Disabled provider resolver initialization failed: {exc}")
-        if route_state_resolver is not None:
-            route_state_refresh_task = _spawn_background_task(
-                _refresh_route_state_snapshots(
-                    route_state_resolver,
-                    model_router_registry,
-                    router=router,
-                    apply_removals=late_route_removals,
-                    services=provider_route_services,
-                )
-            )
         # Attached even when the first load fails: an empty snapshot routes
-        # exactly as a gateway without offload routes does, and the refresh loop
-        # picks the stored policies up on its next pass instead of leaving them
-        # dark until a restart.
+        # exactly as a gateway without offload routes does, and
+        # RoutingSynchronizer picks stored policies up on its next pass.
         offload_route_resolver = OffloadRouteResolver(operational_store)
         try:
             await offload_route_resolver.load_all()
@@ -2082,9 +1973,6 @@ async def initialize() -> AppServices:
         # stored before it was.
         router.offload_policy_resolver = AppliedOffloadPolicies(
             offload_route_resolver, model_router_registry, router
-        )
-        offload_route_refresh_task = _spawn_background_task(
-            _refresh_offload_route_snapshots(offload_route_resolver)
         )
         logger.info("Offload route resolver initialized")
 
@@ -2126,11 +2014,7 @@ async def initialize() -> AppServices:
             _refresh_batch_route_snapshots(batch_route_resolver)
         )
 
-    # Say which routes the operational store just took out of service. Both
-    # resolvers are attached by now, so this is the first moment the effective
-    # weight table exists — and a boot log that does not name the difference is
-    # how a model spent 71 days with a zero-weighted route nobody knew about.
-    _report_route_weight_divergence(router)
+    # Final weight divergence is reported after cold-start RoutingReconciler finishes below.
 
     # Per-user concurrency limiter — reads live caps from RuntimeSettings so
     # operators can tune them at runtime. Falls back to registry defaults
@@ -2180,7 +2064,148 @@ async def initialize() -> AppServices:
     pricing_lookup = PricingLookup(router=router)
     cost_tracker = CostTracker(op_store=operational_store, pricing=pricing_lookup)
 
-    auto_mode = _load_auto_mode(router)
+    services = AppServices(
+        router=router,
+        embedding_adapters=embedding_adapters or None,
+        db_pools=db_pools,
+        operational_store=operational_store,
+        log_store=log_store,
+        routing_manager=routing_manager,
+        model_router_registry=model_router_registry,
+        managed_routers=managed_routers,
+        model_router_transition_locks=model_router_transition_locks,
+        model_visibility_resolver=model_visibility_resolver,
+        model_concurrency_resolver=model_concurrency_resolver,
+        routewise_settings_resolver=routewise_settings_resolver,
+        weight_override_resolver=weight_override_resolver,
+        disabled_provider_resolver=disabled_provider_resolver,
+        route_state_resolver=route_state_resolver,
+        offload_route_resolver=offload_route_resolver,
+        experiment_resolver=experiment_resolver,
+        experiment_store=experiment_store,
+        batch_route_resolver=batch_route_resolver,
+        lab_machine_resolver=lab_machine_resolver,
+        user_concurrency_limiter=user_concurrency_limiter,
+        alert_engine=alert_engine,
+        runtime_settings=runtime_settings,
+        completions_logger=completions_logger,
+        pricing_lookup=pricing_lookup,
+        pricing_sync=None,
+        cost_tracker=cost_tracker,
+        responses_store=responses_store,
+        auto_mode=None,
+        batch_store=batch_store,
+        batch_model_limits=batch_model_limits,
+        batch_file_store=BatchFileStore(batch_store.pool) if batch_store is not None else None,
+        batch_webhook_store=(
+            BatchWebhookStore(batch_store.pool) if batch_store is not None else None
+        ),
+        routewise_settings_refresh_task=routewise_settings_refresh_task,
+        weight_override_refresh_task=weight_override_refresh_task,
+        disabled_provider_refresh_task=disabled_provider_refresh_task,
+        route_state_refresh_task=route_state_refresh_task,
+        offload_route_refresh_task=offload_route_refresh_task,
+        experiment_refresh_task=experiment_refresh_task,
+        lab_machine_refresh_task=lab_machine_refresh_task,
+        batch_route_refresh_task=batch_route_refresh_task,
+        live_routing_table=live_routing_table,
+    )
+    services.routing_reconciler = RoutingReconciler(
+        services, live_table=live_routing_table, seed=True
+    )
+    if operational_store is not None:
+        if route_state_resolver is not None and not route_state_resolver.ready:
+            late_route_removals = functools.partial(_apply_route_removals_after_boot, services)
+        try:
+            await services.routing_reconciler.reconcile_all(
+                op_store=operational_store,
+                start_managed=False,
+                is_cold_start=True,
+            )
+        except _RouteWiseRouterTypeError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Failed to reconcile DB-backed routing bundles at boot: {exc}")
+
+    # Collect and warm the final RouteWise graph after cold-start reconciliation
+    # and BEFORE managed_routers.start() so envelope calibration [L, U] and
+    # runtime settings overrides are in place before startup checks run.
+    (
+        routewise_routers,
+        routewise_model_ids_by_router,
+        routewise_donor_overrides_by_router,
+    ) = _collect_routewise_routers(model_router_registry, model_infos, managed_routers)
+    configured_ids = set(model_router_registry.configured_model_ids())
+    published_bundles = live_routing_table.all_bundles()
+    restored_routewise_model_ids: set[str] = {
+        bundle.model_id
+        for bundle in published_bundles.values()
+        if bundle.origin == "runtime"
+        and (
+            bundle.strategy == "routewise"
+            or (
+                bundle.strategy == "nimbus"
+                and (
+                    routewise_router_for(bundle.router) is not None
+                    or getattr(bundle.router, "uses_cloud_routewise", False)
+                )
+            )
+        )
+    }
+    for candidate_mid in set(model_router_registry.registered_models()) - configured_ids:
+        if candidate_mid in published_bundles:
+            continue
+        strat_name = model_router_registry.get_router_name(candidate_mid)
+        if strat_name == "routewise":
+            restored_routewise_model_ids.add(candidate_mid)
+            continue
+        cand_owner = model_router_registry.get_router(candidate_mid)
+        if routewise_router_for(cand_owner) is not None or (
+            getattr(cand_owner, "uses_cloud_routewise", False) is True
+        ):
+            restored_routewise_model_ids.add(candidate_mid)
+    if restored_routewise_model_ids:
+        (
+            runtime_routewise_routers,
+            runtime_routewise_model_ids_by_router,
+        ) = _collect_routewise_runtime_routers(
+            model_router_registry,
+            restored_routewise_model_ids,
+            managed_routers,
+        )
+        known_routewise_ids = {id(router_obj) for router_obj in routewise_routers}
+        for router_obj in runtime_routewise_routers:
+            if id(router_obj) not in known_routewise_ids:
+                routewise_routers.append(router_obj)
+                known_routewise_ids.add(id(router_obj))
+        for router_id, model_ids in runtime_routewise_model_ids_by_router.items():
+            routewise_model_ids_by_router.setdefault(router_id, set()).update(model_ids)
+    for rw in routewise_routers:
+        rw.attach_operational_store(operational_store)
+    await _bootstrap_routewise_from_logs(
+        log_store,
+        routewise_routers,
+        routewise_model_ids_by_router,
+        routewise_donor_overrides_by_router,
+    )
+    await _bootstrap_routewise_from_probe_samples(
+        operational_store,
+        routewise_routers,
+        routewise_model_ids_by_router,
+    )
+    if routewise_settings_resolver is not None:
+        try:
+            await _apply_cached_routewise_model_settings(
+                routewise_settings_resolver,
+                model_router_registry,
+                model_router_transition_locks,
+                refresh_probe_task=False,
+            )
+        except Exception as exc:
+            logger.warning(f"Per-model RouteWise settings application failed: {exc}")
+
+    _report_route_weight_divergence(router)
+    services.auto_mode = _load_auto_mode(router)
 
     from serving.pricing import bind_pricing_snapshot_provider
     from serving.pricing_sources.sync import PricingSyncService, configured_source_models
@@ -2196,6 +2221,7 @@ async def initialize() -> AppServices:
         )
         await pricing_sync.initialize()
         bind_pricing_snapshot_provider(pricing_sync.snapshot)
+    services.pricing_sync = pricing_sync
 
     # Start managed router lifecycle hooks only after the rest of bootstrap has
     # succeeded, so a later startup failure cannot leave background tasks
@@ -2226,17 +2252,10 @@ async def initialize() -> AppServices:
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(f"Managed router start() failed: {exc}")
 
-    if routewise_settings_resolver is not None:
-        routewise_settings_refresh_task = _spawn_background_task(
-            _refresh_routewise_model_settings(
-                routewise_settings_resolver,
-                model_router_registry,
-                model_router_transition_locks,
-            )
-        )
-
     # Every worker re-reads the stored configuration and the runtime settings,
-    # so a write made through one of them reaches the others.
+    # so a write made through one of them reaches the others. RouteWise runtime
+    # settings now converge through the unified RoutingSynchronizer loop via
+    # migration 0046_routewise_revisions.
     app_config.start_refresh()
     if live_config.COORDINATOR.reporter is not None:
         live_config.COORDINATOR.reporter.set_lifecycle("running")
@@ -2245,61 +2264,19 @@ async def initialize() -> AppServices:
     if runtime_settings is not None:
         runtime_settings.start_refresh()
 
-    services = AppServices(
-        router=router,
-        embedding_adapters=embedding_adapters or None,
-        db_pools=db_pools,
-        operational_store=operational_store,
-        log_store=log_store,
-        routing_manager=routing_manager,
-        model_router_registry=model_router_registry,
-        managed_routers=managed_routers,
-        model_router_transition_locks=model_router_transition_locks,
-        model_visibility_resolver=model_visibility_resolver,
-        model_concurrency_resolver=model_concurrency_resolver,
-        routewise_settings_resolver=routewise_settings_resolver,
-        weight_override_resolver=weight_override_resolver,
-        disabled_provider_resolver=disabled_provider_resolver,
-        route_state_resolver=route_state_resolver,
-        routing_retry_models=routing_retry_models,
-        offload_route_resolver=offload_route_resolver,
-        experiment_resolver=experiment_resolver,
-        experiment_store=experiment_store,
-        batch_route_resolver=batch_route_resolver,
-        lab_machine_resolver=lab_machine_resolver,
-        user_concurrency_limiter=user_concurrency_limiter,
-        alert_engine=alert_engine,
-        runtime_settings=runtime_settings,
-        completions_logger=completions_logger,
-        pricing_lookup=pricing_lookup,
-        pricing_sync=pricing_sync,
-        cost_tracker=cost_tracker,
-        responses_store=responses_store,
-        auto_mode=auto_mode,
-        batch_store=batch_store,
-        batch_model_limits=batch_model_limits,
-        batch_file_store=BatchFileStore(batch_store.pool) if batch_store is not None else None,
-        batch_webhook_store=(
-            BatchWebhookStore(batch_store.pool) if batch_store is not None else None
-        ),
-        routewise_settings_refresh_task=routewise_settings_refresh_task,
-        weight_override_refresh_task=weight_override_refresh_task,
-        disabled_provider_refresh_task=disabled_provider_refresh_task,
-        route_state_refresh_task=route_state_refresh_task,
-        offload_route_refresh_task=offload_route_refresh_task,
-        experiment_refresh_task=experiment_refresh_task,
-        lab_machine_refresh_task=lab_machine_refresh_task,
-        batch_route_refresh_task=batch_route_refresh_task,
-    )
     if operational_store is not None and pool is not None:
         from serving.config.routing_sync import RoutingSynchronizer
-        from serving.servers.routers.admin.provider_routes import reconcile_model_from_store
+        from serving.servers.routers.admin.provider_routes import (
+            retire_models_removed_from_catalog,
+        )
 
         services.routing_sync = RoutingSynchronizer(
             services,
             pool,
-            reconcile_model=reconcile_model_from_store,
-            reload_resolvers=reload_effective_route_resolvers,
+            reload_exclusions=reload_effective_route_resolvers,
+            late_route_removals=late_route_removals,
+            retire_catalog_models=retire_models_removed_from_catalog,
+            report_weight_divergence=_report_route_weight_divergence,
         )
         await services.routing_sync.start()
     await _start_experiments(services)

@@ -54,6 +54,8 @@ from serving.pricing import require_route_pricing
 from serving.protocols.openai_chat_serializer import resolve_mode, sanitize_response
 from serving.protocols.request_limits import chat_limit_problem
 from serving.protocols.structured_output import conform_reply, requested_format
+from serving.reserved_models import is_model_reserved_for
+from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -729,6 +731,7 @@ class ChatStream:
     """
 
     __slots__ = (
+        "_bundle_lease",
         "_frames_started",
         "_head",
         "_sse",
@@ -752,6 +755,7 @@ class ChatStream:
         model: str,
         request_headers: Mapping[str, str],
         provider_header: str | None,
+        bundle_lease: Any | None = None,
     ) -> None:
         """Hold the session and the router stream it reads."""
         self.session = session
@@ -761,12 +765,18 @@ class ChatStream:
         self.model = model
         self.request_headers = request_headers
         self.provider_header = provider_header
+        self._bundle_lease = bundle_lease
         self._sse: Any = None
         # What the response body yields: a first item already read, then the
         # rest of the started stream it came from.
         self._head: Any = None
         self._tail: Any = None
         self._frames_started = False
+
+    def _release_bundle_lease(self) -> None:
+        if self._bundle_lease is not None:
+            self._bundle_lease.release()
+            self._bundle_lease = None
 
     async def prime(self) -> str | None:
         """Read the first SSE item; refuse with its status if it is an uncommitted failure.
@@ -792,6 +802,7 @@ class ChatStream:
         )
         if pre_commit_error is not None:
             await _close_stream_quietly(self._sse)
+            self._release_bundle_lease()
             # This now relays the upstream's status to the client, so attribute
             # it, as the buffered path does: a relayed 401 with no label reads as
             # the gateway's own routine auth churn to RequestLogMiddleware and the
@@ -831,26 +842,44 @@ class ChatStream:
             async for data in self._tail:
                 yield data
         finally:
-            await _close_stream_quietly(self._tail)
+            try:
+                await _close_stream_quietly(self._tail)
+            finally:
+                self._release_bundle_lease()
+
+    async def _session_stream(self) -> AsyncIterator[str]:
+        try:
+            async with contextlib.aclosing(self.session.stream(self.adapter_chunks)) as stream:
+                async for item in stream:
+                    yield item
+        finally:
+            self._release_bundle_lease()
 
     def session_stream(self) -> AsyncIterator[str]:
         """The session's SSE items from the start, for a forced (buffered) stream."""
-        return self.session.stream(self.adapter_chunks)
+        return self._session_stream()
 
     async def close_if_unstarted(self) -> None:
         """Close a stream read ahead whose response body never started; else nothing.
 
         A body that started closes the stream in its own ``finally``.
         """
-        if self._tail is not None and not self._frames_started:
-            await _close_stream_quietly(self._tail)
+        if not self._frames_started:
+            if self._tail is not None:
+                await _close_stream_quietly(self._tail)
+            self._release_bundle_lease()
 
     async def aclose(self) -> None:
         """Close whatever has been started."""
-        if self._tail is not None:
-            await _close_stream_quietly(self._tail)
-        else:
-            await _close_stream_quietly(self._sse if self._sse is not None else self.adapter_chunks)
+        try:
+            if self._tail is not None:
+                await _close_stream_quietly(self._tail)
+            else:
+                await _close_stream_quietly(
+                    self._sse if self._sse is not None else self.adapter_chunks
+                )
+        finally:
+            self._release_bundle_lease()
 
 
 async def release_unstarted_chat_streams() -> AsyncIterator[list[ChatStream]]:
@@ -1281,8 +1310,38 @@ async def execute_chat(
     # The model name the client is shown, when it is not the one serving it.
     response_model = auto_selection.requested if auto_selection is not None else None
 
+    live_table = (
+        getattr(services.app_services, "live_routing_table", None)
+        if ctx.shadow is None
+        and services.app_services is not None
+        and router_exec is getattr(services.app_services, "router", None)
+        else None
+    )
+    bound_bundle: Any | None = None
+    bundle_lease: Any | None = None
+    if live_table is not None:
+        cand_bundle, cand_lease = live_table.acquire(model)
+        if cand_bundle is not None:
+            if (
+                cand_bundle.model_type == "chat"
+                and router_exec.routes.get(model) is cand_bundle.route
+            ):
+                bound_bundle = cand_bundle
+                bundle_lease = cand_lease
+            else:
+                cand_lease.release()
+
+    def _release_bundle_lease() -> None:
+        nonlocal bundle_lease
+        if bundle_lease is not None:
+            bundle_lease.release()
+            bundle_lease = None
+
+    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
+
     # Check if model has routing configured
-    if model not in router_exec.routes:
+    if bound_bundle is None and model not in effective_router_exec.routes:
+        _release_bundle_lease()
         if log_store and not suppress_synthetic_logging:
             completions_logger.schedule_log(
                 request_id,
@@ -1308,11 +1367,25 @@ async def execute_chat(
     # Every reason the caller may not use this model gets one answer: the model
     # does not exist. A sandbox cannot enumerate what is outside its scope by
     # reading the difference between 403 and 404 (serving/model_access.py).
-    route = router_exec.routes[model]
-    denial = await model_access_denial(
-        route, model, user_ctx, visibility_resolver=model_visibility_resolver
+    route = bound_bundle.route if bound_bundle is not None else effective_router_exec.routes[model]
+    effective_required_role = (
+        live_table.effective_required_role_for_bundle(bound_bundle)
+        if live_table is not None
+        else None
     )
+    try:
+        denial = await model_access_denial(
+            route,
+            model,
+            user_ctx,
+            visibility_resolver=model_visibility_resolver,
+            effective_required_role=effective_required_role,
+        )
+    except BaseException:
+        _release_bundle_lease()
+        raise
     if denial is not None:
+        _release_bundle_lease()
         if denial is ModelAccessDenial.ROLE:
             logger.info(
                 "Insufficient role for model",
@@ -1361,7 +1434,11 @@ async def execute_chat(
     # so its row leaves this unset.
     served_model_id = route_model if ctx.shadow is None else None
 
-    require_route_pricing(route)
+    try:
+        require_route_pricing(route)
+    except BaseException:
+        _release_bundle_lease()
+        raise
 
     # Extract parameters
     params: dict[str, Any] = {"stream": effective_stream}
@@ -1451,9 +1528,9 @@ async def execute_chat(
 
     def get_adapter_config_for_provider(provider_name: str, base_url: str | None = None) -> Any:
         """Return the adapter config object for the provider/base_url used."""
-        if model not in router_exec.routes:
+        if model not in effective_router_exec.routes:
             return None
-        route_config = router_exec.routes[model]
+        route_config = effective_router_exec.routes[model]
         for adapter, _ in route_config.adapters:
             cfg = getattr(adapter, "config", None)
             if not cfg:
@@ -1476,7 +1553,7 @@ async def execute_chat(
     # Pre-flight: reject media content when the model does not support it.
     # This check is placed before routing so both streaming and non-streaming
     # paths get a clean 400 instead of silently stripping image/audio blocks.
-    route_config = router_exec.routes.get(model)
+    route_config = effective_router_exec.routes.get(model)
     # A model "supports" a modality if ANY of its routes declares it (the union
     # across routes). The modality-aware router then dispatches media only to
     # the routes that actually accept it, so this 400 fires only when no route
@@ -1512,6 +1589,7 @@ async def execute_chat(
                     "request_payload": body,
                 },
             )
+        _release_bundle_lease()
         raise HTTPException(status_code=400, detail=error_message)
 
     # Non-text modalities this request needs; passed to the active router so it
@@ -1523,7 +1601,7 @@ async def execute_chat(
     # critical (HTTP 200 is already committed once StreamingResponse starts),
     # but we check unconditionally so non-stream also gets a clean 400.
     if pin_provider:
-        route = router_exec.routes.get(model)
+        route = effective_router_exec.routes.get(model)
         if not route or not any(
             (
                 adapter.config.provider == pin_provider
@@ -1532,36 +1610,29 @@ async def execute_chat(
             and weight > 0
             for adapter, weight in route.adapters
         ):
+            _release_bundle_lease()
             raise HTTPException(
                 status_code=400,
                 detail=f"Pinned provider '{pin_provider}' not found for model {model}",
             )
 
-    # A batch item runs only on the routes batch work may use: the routers' own
-    # per-request range narrows every selection, retry and fallback to them. It
-    # leaves the owner's affinity pin alone, so a batch on the local routes does
-    # not re-pin the owner's interactive requests there. A model with no such
-    # route is refused before anything runs (the batch worker fails such items
-    # before dispatch; this is the backstop). Lab routes serve batch work only,
-    # and only for a model the shared FixedRouter routes: ``lab_routes`` both
-    # lets them into the range and tells that router they may be selected. A
-    # model whose only batch routes are lab routes switched off since the worker
-    # looked is paused, not refused: the worker gives the item back to wait.
-    # An experiment's shadow of a batch item cannot ask which router serves the
-    # model, since its registry answers with the shadow's dispatch, so it takes
-    # the item's lab routes as served: the item already ran under this gate, and
-    # the dispatch drops these routing options, or clears ``batch`` and the
-    # range, before any router reads them (serving.experiments.variants).
     lab_routes = ctx.batch is not None and (
-        ctx.shadow is not None or batch_lab_routes(router_exec, model_router_registry, model)
+        ctx.shadow is not None
+        or (
+            bound_bundle.strategy == "fixed"
+            and type(bound_bundle.router) is type(effective_router_exec)
+            if bound_bundle is not None
+            else batch_lab_routes(effective_router_exec, model_router_registry, model)
+        )
     )
     batch_scope = (
-        batch_endpoint_scope(router_exec, model, lab_routes=lab_routes)
+        batch_endpoint_scope(effective_router_exec, model, lab_routes=lab_routes)
         if ctx.batch is not None
         else None
     )
     if batch_scope is not None and not batch_scope:
-        if batch_scope_paused(router_exec, model, lab_routes=lab_routes):
+        _release_bundle_lease()
+        if batch_scope_paused(effective_router_exec, model, lab_routes=lab_routes):
             raise HTTPException(
                 status_code=503, detail=batch_route_paused_message(model)
             ) from BatchRoutesPaused(model)
@@ -1610,11 +1681,24 @@ async def execute_chat(
                         "request_payload": body,
                     },
                 )
+            _release_bundle_lease()
             raise HTTPException(status_code=400, detail=logprob_refusal)
 
-    # Per-model routing strategy via ModelRouterRegistry. Pinned requests still
-    # bypass RouteWise, but both selected routers now share one execution call
-    # contract below.
+    try:
+        if bound_bundle is not None:
+            active_router = (
+                effective_router_exec if pin_provider is not None else bound_bundle.router
+            )
+        else:
+            active_router = effective_router_exec
+            if model_router_registry is not None and pin_provider is None:
+                active_router = model_router_registry.get_router(model)
+    except BaseException:
+        _release_bundle_lease()
+        raise
+    caller_role_for_gate = (user_ctx or {}).get("role") or "free"
+    model_role_exempt = bool(is_model_reserved_for(route_model, user_ctx))
+    has_security_gate = getattr(active_router, "dispatch_gate", None) is not None
     routing_options = (
         RoutingRequestOptions(
             pin_provider=pin_provider,
@@ -1622,13 +1706,12 @@ async def execute_chat(
             endpoint_scope=batch_scope,
             affinity=ctx.batch is None,
             batch=lab_routes,
+            caller_role=caller_role_for_gate if has_security_gate else None,
+            model_role_exempt=model_role_exempt if has_security_gate else False,
         )
-        if pin_provider or required_modalities or ctx.batch is not None
+        if (pin_provider or required_modalities or ctx.batch is not None or has_security_gate)
         else None
     )
-    active_router = router_exec
-    if model_router_registry is not None and pin_provider is None:
-        active_router = model_router_registry.get_router(model)
     if not effective_stream and _buffers_for_admission(options, params, route):
         force_streaming = True
         effective_stream = True
@@ -1654,48 +1737,57 @@ async def execute_chat(
 
     # Streaming path
     if effective_stream:
-        adapter_chunks = active_router.stream_chat_completion(
-            model,
-            messages,
-            **router_params,
-        )
+        try:
+            with req_ctx.push_bundle_lease(bundle_lease):
+                raw_adapter_chunks = active_router.stream_chat_completion(
+                    model,
+                    messages,
+                    **router_params,
+                )
+            adapter_chunks = wrap_stream_with_bundle_lease(raw_adapter_chunks, bundle_lease)
 
-        session = StreamSession(
-            routing=routing,
-            model=model,
-            messages=messages,
-            params=params,
-            request_id=request_id,
-            start_time=start_time,
-            request_headers=ctx.origin.headers,
-            metadata=metadata,
-            user_id=user_id,
-            is_synthetic_probe=is_synthetic_probe,
-            suppress_synthetic_logging=suppress_synthetic_logging,
-            log_store=log_store,
-            active_router=active_router,
-            cost_tracker=cost_tracker,
-            completions_logger=completions_logger,
-            pricing_lookup=pricing_lookup,
-            get_adapter_config_for_provider=get_adapter_config_for_provider,
-            request_payload=body,
-            timeout_fired_probe=ctx.timeout_probe,
-            response_model=response_model,
-            spend_check=spend_check_of(user_ctx),
-            served_model_id=served_model_id,
-        )
+            session = StreamSession(
+                routing=routing,
+                model=model,
+                messages=messages,
+                params=params,
+                request_id=request_id,
+                start_time=start_time,
+                request_headers=ctx.origin.headers,
+                metadata=metadata,
+                user_id=user_id,
+                is_synthetic_probe=is_synthetic_probe,
+                suppress_synthetic_logging=suppress_synthetic_logging,
+                log_store=log_store,
+                active_router=active_router,
+                cost_tracker=cost_tracker,
+                completions_logger=completions_logger,
+                pricing_lookup=pricing_lookup,
+                get_adapter_config_for_provider=get_adapter_config_for_provider,
+                request_payload=body,
+                timeout_fired_probe=ctx.timeout_probe,
+                response_model=response_model,
+                spend_check=spend_check_of(user_ctx),
+                served_model_id=served_model_id,
+            )
 
-        logger.debug(f"Creating StreamingResponse for model: {model}")
+            logger.debug(f"Creating StreamingResponse for model: {model}")
 
-        return ChatStream(
-            session=session,
-            adapter_chunks=adapter_chunks,
-            buffered=force_streaming,
-            request_id=request_id,
-            model=response_model or model,
-            request_headers=ctx.origin.headers,
-            provider_header=get_single_route_provider() if is_synthetic_probe else None,
-        )
+            stream_lease = bundle_lease
+            bundle_lease = None
+            return ChatStream(
+                session=session,
+                adapter_chunks=adapter_chunks,
+                buffered=force_streaming,
+                request_id=request_id,
+                model=response_model or model,
+                request_headers=ctx.origin.headers,
+                provider_header=get_single_route_provider() if is_synthetic_probe else None,
+                bundle_lease=stream_lease,
+            )
+        except BaseException:
+            _release_bundle_lease()
+            raise
 
     # Non-streaming path. Every reply the upstream generates for this request is
     # paid for upstream, so each is billed (_UpstreamCalls); one a cancellation
@@ -1738,7 +1830,8 @@ async def execute_chat(
         )
 
     async def _send(call_messages: list[dict[str, Any]]) -> Any:
-        return await active_router.chat_completion(model, call_messages, **router_params)
+        with req_ctx.push_bundle_lease(bundle_lease):
+            return await active_router.chat_completion(model, call_messages, **router_params)
 
     try:
         response = await calls.call(_send, messages)
@@ -2004,3 +2097,5 @@ async def execute_chat(
             exc_status_code,
             scrub_error_for_user(exc, request_id, exc_status_code),
         ) from exc
+    finally:
+        _release_bundle_lease()

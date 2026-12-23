@@ -22,10 +22,7 @@ from serving.routing_runtime.provider_specs import (
     configured_provider_specs,
     warn_of_custom_providers_under_reserved_names,
 )
-from serving.routing_runtime.snapshot import (
-    RoutingModelSnapshot,
-    read_stored_model_routes,
-)
+from serving.routing_runtime.snapshot import RoutingModelSnapshot
 from serving.storage.base import ProviderDefinitionRow
 from tests.fixtures.application_documents import seed_models
 from tests.fixtures.nimbus import nimbus_backup_setting
@@ -140,10 +137,10 @@ async def test_nimbus_require_stopped_enforces_disabled_and_matching_stopped_sta
     )
 
 
-async def test_read_stored_model_routes_orders_priced_candidates_and_decodes_settings():
+async def test_snapshot_from_op_store_orders_priced_candidates_and_decodes_settings():
     nimbus_setting = nimbus_backup_setting("m1")
     op_store = SimpleNamespace(
-        list_all_provider_route_candidates=AsyncMock(
+        list_provider_route_candidates_for_model=AsyncMock(
             return_value=[
                 {"model_id": "m1", "route_id": "r-no-price", "pricing": None},
                 {
@@ -153,10 +150,10 @@ async def test_read_stored_model_routes_orders_priced_candidates_and_decodes_set
                 },
             ]
         ),
-        list_all_provider_route_configs=AsyncMock(
+        list_provider_route_configs_for_model=AsyncMock(
             return_value=[{"model_id": "m1", "route_id": "r-cfg", "base_url": "https://a.example"}]
         ),
-        list_all_route_capability_overrides=AsyncMock(
+        list_route_capability_overrides_for_model=AsyncMock(
             return_value=[{"model_id": "m1", "route_id": "r-cfg", "capabilities": {}}]
         ),
         list_settings=AsyncMock(
@@ -168,12 +165,13 @@ async def test_read_stored_model_routes_orders_priced_candidates_and_decodes_set
         ),
     )
 
-    stored = await read_stored_model_routes(op_store)
-    assert set(stored) == {"m1"}
-    assert [row["route_id"] for row in stored["m1"].candidates] == ["r-priced", "r-no-price"]
-    assert stored["m1"].strategy == "routewise"
-    assert stored["m1"].required_role == "admin"
-    assert stored["m1"].nimbus is not None and stored["m1"].nimbus["active"] is True
+    snap = await RoutingModelSnapshot.from_op_store(op_store, "m1")
+    assert snap.model_id == "m1"
+    assert [row["route_id"] for row in snap.candidates] == ["r-priced", "r-no-price"]
+    assert snap.settings["model_router_strategy:m1"] == "routewise"
+    assert snap.settings["model_required_role:m1"] == "admin"
+    decoded_nimbus = nimbus_routes.decode(snap.settings[nimbus_routes.SETTING_KEY])
+    assert decoded_nimbus["m1"]["active"] is True
 
     err = RoutesNotResolvedError(
         "m1",

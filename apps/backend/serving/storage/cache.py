@@ -1409,6 +1409,9 @@ class CachedOperationalStore(OperationalStore):
     upsert_provider_route_candidate = _forward(OperationalStore.upsert_provider_route_candidate)
     update_provider_route_candidate = _forward(OperationalStore.update_provider_route_candidate)
     list_all_provider_route_states = _forward(OperationalStore.list_all_provider_route_states)
+    list_provider_route_states_for_model = _forward(
+        OperationalStore.list_provider_route_states_for_model
+    )
     list_all_provider_route_batch_policies = _forward(
         OperationalStore.list_all_provider_route_batch_policies
     )

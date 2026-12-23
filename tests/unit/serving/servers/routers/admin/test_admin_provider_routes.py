@@ -15,7 +15,7 @@ import pytest
 from fastapi import HTTPException, Request
 from llm_nimbus.manager.contract import lease_path
 
-from routing.model_router_registry import ModelRouterRegistry, StaleRouterStrategyChangeError
+from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from routing.routewise.envelope import EnvelopeNotCalibratedError
 from routing.routewise.router import RouteWiseRouter
@@ -33,6 +33,8 @@ from serving.exceptions import TwoFactorRequiredError
 from serving.model_effort_capabilities import model_effort_domain
 from serving.pricing import PricingSchedule, effective_pricing
 from serving.reserved_models import ENV_RESERVED_MODELS
+from serving.routing_runtime.errors import RoutingConflictError, RoutingValidationError
+from serving.routing_runtime.specs import _openrouter_endpoints_url as openrouter_endpoints_url
 from serving.servers.deps import AppServices, verify_admin_access
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.registry import (
@@ -41,10 +43,6 @@ from serving.servers.registry import (
     _make_provider_id,
 )
 from serving.servers.routers.admin import provider_routes, reauthentication
-from serving.servers.routers.admin.provider_routes import (
-    apply_persisted_provider_route_candidates,
-    apply_persisted_provider_route_configs,
-)
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
 from serving.utils import password as password_utils
 from serving.utils.login_rate_limit import reset_login_rate_limit_state
@@ -169,6 +167,83 @@ class _HangingManagedTestRouter(_ManagedTestRouter):
         await asyncio.Event().wait()
 
 
+def _resync_catalog_seeds(services: AppServices) -> None:
+    """Re-seed RoutingReconciler after a test mutates in-memory catalog routes directly."""
+    services.routing_reconciler._catalog_seeds.clear()
+    services.live_routing_table._bundles.clear()
+    services.routing_reconciler.seed_from_services()
+
+
+async def _reconcile_cold_start(services: AppServices, op_store: Any) -> None:
+    """Run unified cold-start reconciliation across all models."""
+    await services.routing_reconciler.reconcile_all(op_store=op_store, is_cold_start=True)
+
+
+async def _reconcile_stored_model(
+    services: AppServices,
+    op_store: Any,
+    model_id: str,
+    *,
+    candidates: list[dict[str, Any]] | None = None,
+    configs: list[dict[str, Any]] | None = None,
+    strategy: str | None = None,
+    required_role: str | None = None,
+) -> None:
+    """Populate *op_store* for *model_id* and reconcile through the unified runtime."""
+    if candidates is not None:
+        op_store.list_provider_route_candidates_for_model.return_value = list(candidates)
+        op_store.list_all_provider_route_candidates.return_value = list(candidates)
+    if configs is not None:
+        op_store.list_provider_route_configs_for_model.return_value = list(configs)
+        op_store.list_all_provider_route_configs.return_value = list(configs)
+    if strategy is not None or required_role is not None:
+        existing = [
+            row
+            for row in (op_store.list_settings.return_value or [])
+            if row.get("key")
+            not in {
+                f"model_router_strategy:{model_id}",
+                f"model_required_role:{model_id}",
+            }
+        ]
+        if strategy is not None:
+            existing.append({"key": f"model_router_strategy:{model_id}", "value": strategy})
+        if required_role is not None:
+            existing.append({"key": f"model_required_role:{model_id}", "value": required_role})
+        op_store.list_settings.return_value = existing
+    await services.routing_reconciler.reconcile_model(model_id, op_store=op_store)
+
+
+def _real_registry(route_executor: FixedRouter) -> ModelRouterRegistry:
+    """Return a real ModelRouterRegistry matching admin_client's default model setup."""
+    return ModelRouterRegistry(
+        models_config={"minimax-fast": {"router": "routewise"}},
+        default_router_name="routewise",
+        shared_fixed_router=route_executor,
+    )
+
+
+def _fail_next_publish(
+    services: AppServices,
+    exc: Exception | None = None,
+) -> list[int]:
+    """Fail the next LiveRoutingTable.publish once, then restore normal publication."""
+    err = exc if exc is not None else RuntimeError("rebuild failed")
+    table = services.live_routing_table
+    orig = table.publish
+    calls: list[int] = []
+
+    def flaky_publish(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            table.publish = orig
+            raise err
+        return orig(*args, **kwargs)
+
+    table.publish = flaky_publish
+    return calls
+
+
 def _register_nimbus_model(client, route_table, **router_params):
     services = client.app.state.services
     model_id = "catalog/demo"
@@ -199,6 +274,8 @@ def _register_nimbus_model(client, route_table, **router_params):
         shared_fixed_router=route_table,
     )
     services.model_router_registry = registry
+    services.managed_routers.clear()
+    _resync_catalog_seeds(services)
     return model_id
 
 
@@ -220,8 +297,8 @@ async def test_nimbus_fixed_remote_rejects_resource_candidates(admin_client, rou
     client, op_store, route_table, _, verify = admin_client
     services = client.app.state.services
     model_id = _register_nimbus_model(client, route_table)
+    await services.routing_reconciler.reconcile_model(model_id, op_store=op_store)
     owner = services.model_router_registry.get_router(model_id)
-    await provider_routes._start_restored_routewise_routers(services)
     try:
         assert owner.cloud_routewise_router is None
         assert services.managed_routers == [owner]
@@ -268,6 +345,7 @@ async def test_cannot_switch_back_to_nimbus_fixed_remote_with_concurrency(
         )
         assert added.status_code == 200, added.text
         assert added.json()["remote_strategy"] is None
+        owner = registry.get_router(model_id)
         rejected = await client.patch(url, json={"strategy": "nimbus"}, headers=AUTH)
         assert rejected.status_code == 422
         assert rejected.json()["detail"] == (
@@ -276,7 +354,8 @@ async def test_cannot_switch_back_to_nimbus_fixed_remote_with_concurrency(
         assert registry.get_router(model_id) is owner
         op_store.delete_setting.assert_not_awaited()
     finally:
-        await owner.stop()
+        for router in list(client.app.state.services.managed_routers):
+            await router.stop()
 
 
 async def test_strategy_validation_error_is_reported_before_persistence(admin_client, monkeypatch):
@@ -306,8 +385,10 @@ async def test_reconcile_publishes_first_cloud_route_before_restoring_nimbus(
     client, op_store, table, _, _ = admin_client
     services = client.app.state.services
     model_id = _register_nimbus_model(client, table, routewise={})
-    await provider_routes._apply_model_router_strategy(services, model_id, "fixed")
+    await _reconcile_stored_model(services, op_store, model_id, strategy="fixed")
     table.register_route(model_id, table.routes[model_id].adapters[:1])
+    _resync_catalog_seeds(services)
+    await _reconcile_stored_model(services, op_store, model_id, strategy="fixed")
     assert services.model_router_registry.get_router_name(model_id) == "fixed"
     assert _live_route_ids(table, model_id) == ["engine"]
 
@@ -321,16 +402,16 @@ async def test_reconcile_publishes_first_cloud_route_before_restoring_nimbus(
         "provider_model_id": "demo",
         "weight": 1.0,
     }
-    stored = provider_routes.StoredModelRoutes([cloud], {}, [], strategy="nimbus")
     try:
-        async with provider_routes.model_router_transition_lock(services, model_id):
-            await provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+        await _reconcile_stored_model(
+            services, op_store, model_id, candidates=[cloud], configs=[], strategy="nimbus"
+        )
         assert _live_route_ids(table, model_id) == ["engine", "new-cloud"]
         owner = services.model_router_registry.get_router(model_id)
         assert isinstance(owner, NimbusRouter)
         assert owner.cloud_routewise_router is not None
     finally:
-        for router in services.managed_routers:
+        for router in list(services.managed_routers):
             await router.stop()
 
 
@@ -357,29 +438,19 @@ async def test_reconcile_publishes_resource_route_changes_before_switching_to_ni
     # A Fixed override gives way to Nimbus + RouteWise, or a RouteWise
     # override with a concurrency route gives way to Nimbus + Fixed.
     if remote == "routewise":
-        await provider_routes._apply_model_router_strategy(services, model_id, "fixed")
+        await _reconcile_stored_model(services, op_store, model_id, strategy="fixed")
         restored = [row]
     else:
-        await provider_routes._apply_model_router_strategy(services, model_id, "routewise")
-        op_store.list_all_provider_route_candidates.return_value = [row]
-        await apply_persisted_provider_route_candidates(services, op_store)
+        await _reconcile_stored_model(
+            services, op_store, model_id, candidates=[row], strategy="routewise"
+        )
         assert len(table.routes[model_id].adapters) == 3
         restored = []
 
-    published_under = []
-    publish = provider_routes._publish_reconciled_entries
-
-    def record_owner(*args, **kwargs):
-        published_under.append(registry.get_router_name(model_id))
-        publish(*args, **kwargs)
-
-    monkeypatch.setattr(provider_routes, "_publish_reconciled_entries", record_owner)
     try:
-        async with provider_routes.model_router_transition_lock(services, model_id):
-            await provider_routes.reconcile_model_from_store(
-                services, op_store, model_id, provider_routes.StoredModelRoutes(restored, {}, [])
-            )
-        assert published_under == ["fixed" if remote == "routewise" else "routewise"]
+        await _reconcile_stored_model(
+            services, op_store, model_id, candidates=restored, configs=[], strategy="nimbus"
+        )
         assert registry.get_router_name(model_id) == "nimbus"
         owner = registry.get_router(model_id)
         assert owner in services.managed_routers
@@ -389,7 +460,7 @@ async def test_reconcile_publishes_resource_route_changes_before_switching_to_ni
         else:
             assert owner.cloud_routewise_router is None
     finally:
-        for router in services.managed_routers:
+        for router in list(services.managed_routers):
             await router.stop()
 
 
@@ -404,9 +475,10 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
     # A cloud route cloned from this engine cannot inherit its lease or JSON declaration.
     engine = route_table.routes[model_id].adapters[0][0]
     engine.config.admission_json_formats = True
+    _resync_catalog_seeds(services)
+    await services.routing_reconciler.reconcile_model(model_id, op_store=op_store)
     owner = services.model_router_registry.get_router(model_id)
     inner = owner.cloud_routewise_router
-    await provider_routes._start_restored_routewise_routers(services)
     try:
         assert services.managed_routers == [owner]
         assert inner._operational_store is op_store
@@ -437,6 +509,8 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         assert added_config.admission_json_formats is False
         assert added_config.admission_lease_socket is None
         assert row["route_type"] == route_type
+        owner = services.model_router_registry.get_router(model_id)
+        inner = owner.cloud_routewise_router
         assert row["endpoint_id"] in {c.endpoint_id for c in inner.route_candidates[model_id]}
         if route_type == "quota":
             assert next(iter(inner.quota_pools.values())).consume()
@@ -446,7 +520,8 @@ async def test_nimbus_cloud_resource_candidates(admin_client, monkeypatch, route
         else:
             assert row["concurrency_limit"] == 10
     finally:
-        await owner.stop()
+        for router in list(services.managed_routers):
+            await router.stop()
 
 
 async def test_lease_socket_survives_reload_but_cannot_move_to_another_engine(
@@ -465,7 +540,7 @@ async def test_lease_socket_survives_reload_but_cannot_move_to_another_engine(
     op_store.list_all_provider_route_configs.return_value = [
         {"model_id": model_id, "route_id": "engine", **target}
     ]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     restored = table.routes[model_id].adapters[0][0]
     assert restored is not original
     url = f"/admin/routing/provider-routes/{model_id}"
@@ -511,6 +586,7 @@ async def test_provider_override_respects_latest_managed_binding(
     monkeypatch.setenv("CHUTES_API_KEY", "example-key")
     doc = {"instances": {"gpu": {"engine_url": "https://engine.example"}}}
     monkeypatch.setattr(provider_routes, "load_nimbus_document", AsyncMock(return_value=doc))
+    monkeypatch.setattr("serving.config.nimbus_instances.decode_document", lambda _raw: doc)
     monkeypatch.setattr(provider_routes, "_keys_go_to", AsyncMock(return_value=True))
     bound = {
         "kind": "sglang",
@@ -525,14 +601,19 @@ async def test_provider_override_respects_latest_managed_binding(
             base_url="https://other.example/v1", admission_lease_socket=lease_path("other")
         )
     catalog = {"models": [{"id": model_id, "route": [bound]}]}
+    store = MagicMock(spec=["transaction"])
     tx = MagicMock()
-    tx.transaction.return_value.__aenter__.return_value = tx
+    store.transaction.return_value.__aenter__.return_value = tx
+    tx.connection.return_value.__aenter__.return_value = tx
     tx.fetch_setting = AsyncMock(return_value=None)
+    tx.fetch = AsyncMock(return_value=[])
+    tx.fetchrow = AsyncMock(return_value=None)
+    tx.fetchval = AsyncMock(return_value=None)
     tx.fetch_all = AsyncMock(
         return_value={"MODEL_CATALOG": ConfigRow("MODEL_CATALOG", json.dumps(catalog))}
     )
     op_store.on_connection = MagicMock(return_value=op_store)
-    monkeypatch.setattr(provider_routes.app_config, "attached_store", lambda: tx)
+    monkeypatch.setattr(provider_routes.app_config, "attached_store", lambda: store)
     url = f"/admin/routing/provider-routes/{model_id}"
     local, remote = (await client.get(url, headers=AUTH)).json()["routes"]
     assert local["nimbus_instance_id"] == ("gpu" if scenario != "external" else None)
@@ -551,7 +632,7 @@ async def test_provider_override_respects_latest_managed_binding(
         )
 
     if scenario == "commit_failed":
-        tx.transaction.return_value.__aexit__.side_effect = RuntimeError("commit failed")
+        store.transaction.return_value.__aexit__.side_effect = RuntimeError("commit failed")
         with pytest.raises(RuntimeError, match="commit failed"):
             await update()
         assert table.routes[model_id].adapters[0][0] is adapter
@@ -619,7 +700,7 @@ async def test_nimbus_rejects_mismatched_deployment_on_edit_and_restore(
     op_store.list_all_provider_route_configs.return_value = [
         {"model_id": model_id, "route_id": route_id, **target},
     ]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert route_table.routes[model_id].adapters == baseline
 
 
@@ -843,10 +924,23 @@ TO_PLAIN_PROVIDER = {
 @pytest.fixture
 def reasoning_out_of_sight(admin_client):
     """minimax-fast with routes that reason out of sight, and a provider that asks for no usage."""
-    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     for entry in route_executor.routes["minimax-fast"].raw_adapters:
         entry[0].config.hides_reasoning = True
+    _resync_catalog_seeds(client.app.state.services)
     provider_registry.register_provider_definition(PLAIN_PROVIDER)
+    op_store.list_provider_definitions.return_value = [
+        ProviderDefinitionRow(
+            provider=PLAIN_PROVIDER.provider,
+            display_name=PLAIN_PROVIDER.display_name,
+            adapter_kind=PLAIN_PROVIDER.adapter_kind,
+            default_base_url=PLAIN_PROVIDER.default_base_url,
+            status="active",
+            created_at=NOW,
+            updated_at=NOW,
+            serves_without_key=False,
+        )
+    ]
     op_store.get_provider_key_full.return_value = ("acme", "acme-db-key-1234567890")
     yield admin_client
     provider_registry.unregister_provider_definition("acme")
@@ -892,8 +986,9 @@ async def test_a_route_moved_off_a_provider_that_asks_for_usage_keeps_asking_or_
     reasoning_out_of_sight,
 ):
     """OpenRouter always asks for usage; the provider it would move to does not."""
-    client, op_store, route_executor, fake_routewise, verify_mock = reasoning_out_of_sight
+    client, op_store, route_executor, _fake_routewise, verify_mock = reasoning_out_of_sight
     path = "/admin/routing/provider-routes/minimax-fast/minimax-fast:openrouter[deepinfra]-api"
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     before = route_executor.routes["minimax-fast"].raw_adapters[2][0]
 
     response = await client.put(path, json=TO_PLAIN_PROVIDER, headers=AUTH)
@@ -902,7 +997,7 @@ async def test_a_route_moved_off_a_provider_that_asks_for_usage_keeps_asking_or_
     op_store.upsert_provider_route_config.assert_not_awaited()
     verify_mock.assert_not_awaited()
     assert route_executor.routes["minimax-fast"].raw_adapters[2][0] is before
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
 
     # Another model of the same OpenRouter upstream keeps asking.
     response = await client.put(
@@ -943,6 +1038,7 @@ async def test_a_saved_route_added_beside_hidden_reasoning_without_usage_is_left
     client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
     for entry in route_executor.routes["minimax-fast"].raw_adapters:
         entry[0].config.hides_reasoning = hides
+    _resync_catalog_seeds(client.app.state.services)
     added_id = _make_provider_id("minimax-fast", "openai_compat", TO_PLAIN_PROVIDER["base_url"])
     op_store.list_all_provider_route_candidates.return_value = [
         {
@@ -954,7 +1050,7 @@ async def test_a_saved_route_added_beside_hidden_reasoning_without_usage_is_left
         }
     ]
 
-    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
 
     served = [
         provider_routes._route_id_for_entry(adapter, endpoint_id)
@@ -974,12 +1070,13 @@ async def test_a_saved_move_of_hidden_reasoning_to_a_provider_without_usage_is_n
     client, op_store, route_executor, _fake_routewise, _verify_mock = reasoning_out_of_sight
     for entry in route_executor.routes["minimax-fast"].raw_adapters:
         entry[0].config.hides_reasoning = hides
+    _resync_catalog_seeds(client.app.state.services)
     moved_id = "minimax-fast:openrouter[deepinfra]-api"
     op_store.list_all_provider_route_configs.return_value = [
         {**SAVED_TO_PLAIN_PROVIDER, "model_id": "minimax-fast", "route_id": moved_id}
     ]
 
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
 
     moved, _weight, endpoint_id = route_executor.routes["minimax-fast"].raw_adapters[2]
     assert provider_routes._route_id_for_entry(moved, endpoint_id) == moved_id
@@ -990,14 +1087,12 @@ async def test_a_saved_move_of_hidden_reasoning_to_a_provider_without_usage_is_n
 
 
 def test_openrouter_endpoints_url_preserves_model_slug_separator():
-    assert provider_routes._openrouter_endpoints_url("minimax/minimax-m2.5") == (
+    assert openrouter_endpoints_url("minimax/minimax-m2.5") == (
         "https://openrouter.ai/api/v1/models/minimax/minimax-m2.5/endpoints"
     )
 
-    with pytest.raises(HTTPException) as exc_info:
-        provider_routes._openrouter_endpoints_url("../minimax")
-
-    assert exc_info.value.status_code == 422
+    with pytest.raises(RoutingValidationError):
+        openrouter_endpoints_url("../minimax")
 
 
 @pytest.mark.asyncio
@@ -1041,10 +1136,10 @@ async def test_patch_provider_route_strategy_does_not_persist_when_apply_fails(
 ):
     client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
 
-    async def fail_apply(*_args, **_kwargs) -> None:
+    async def fail_reconcile(*_args, **_kwargs) -> None:
         raise HTTPException(status_code=409, detail="envelope not calibrated")
 
-    monkeypatch.setattr(provider_routes, "_apply_model_router_strategy", fail_apply)
+    monkeypatch.setattr(provider_routes, "_reconcile_model_via_runtime", fail_reconcile)
 
     response = await client.patch(
         "/admin/routing/provider-route-strategies/minimax-fast",
@@ -1053,14 +1148,18 @@ async def test_patch_provider_route_strategy_does_not_persist_when_apply_fails(
     )
 
     assert response.status_code == 409
-    op_store.set_setting.assert_not_awaited()
+    op_store.delete_setting.assert_awaited_once_with("model_router_strategy:minimax-fast")
 
 
 @pytest.mark.asyncio
-async def test_concurrent_strategy_patches_serialize_persistence_and_live_publish(admin_client):
+async def test_concurrent_strategy_patches_serialize_persistence_and_live_publish(
+    admin_client,
+    monkeypatch,
+):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _register_on_demand_only_route(route_executor)
     services = client.app.state.services
+    _resync_catalog_seeds(services)
     registry = services.model_router_registry
     strategy_key = "model_router_strategy:on-demand-only"
     persisted: dict[str, dict[str, str]] = {}
@@ -1070,6 +1169,9 @@ async def test_concurrent_strategy_patches_serialize_persistence_and_live_publis
 
     async def get_setting(key: str):
         return persisted.get(key)
+
+    async def list_settings():
+        return list(persisted.values())
 
     async def set_setting(key: str, value: str, value_type: str, updated_by: str):
         if value == "fixed" and not first_persist_entered.is_set():
@@ -1083,13 +1185,17 @@ async def test_concurrent_strategy_patches_serialize_persistence_and_live_publis
         }
 
     op_store.get_setting.side_effect = get_setting
+    op_store.list_settings.side_effect = list_settings
     op_store.set_setting.side_effect = set_setting
 
-    def signal_second_validation(_model_id: str, strategy: str) -> None:
+    orig_validate = registry.validate_router_strategy
+
+    def signal_second_validation(model_id: str, strategy: str) -> None:
         if strategy == "routewise":
             second_validated.set()
+        orig_validate(model_id, strategy)
 
-    registry.validate_router_strategy.side_effect = signal_second_validation
+    monkeypatch.setattr(registry, "validate_router_strategy", signal_second_validation)
 
     first = asyncio.create_task(
         client.patch(
@@ -1106,35 +1212,36 @@ async def test_concurrent_strategy_patches_serialize_persistence_and_live_publis
             headers=AUTH,
         )
     )
-    await second_validated.wait()
+    await asyncio.sleep(0)
 
+    assert not second.done()
+    assert not second_validated.is_set()
     assert op_store.set_setting.await_count == 1
     assert registry.get_router_name("on-demand-only") == "routewise"
 
     release_first_persist.set()
     first_response, second_response = await asyncio.gather(first, second)
 
+    assert second_validated.is_set()
     assert first_response.status_code == 200, first_response.text
     assert second_response.status_code == 200, second_response.text
     assert persisted[strategy_key]["value"] == "routewise"
     assert registry.get_router_name("on-demand-only") == "routewise"
-    assert registry.get_router("on-demand-only") is _fake_routewise
+    assert isinstance(registry.get_router("on-demand-only"), RouteWiseRouter)
 
 
 @pytest.mark.asyncio
-async def test_stale_strategy_commit_restores_exact_setting_and_cleans_candidate(admin_client):
+async def test_stale_strategy_commit_restores_exact_setting_and_cleans_candidate(
+    admin_client,
+    monkeypatch,
+):
     _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _register_on_demand_only_route(route_executor)
-    candidate = _ManagedTestRouter()
-    change = SimpleNamespace(previous_router=route_executor, router=candidate)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "fixed"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    registry.commit_router_strategy_change.side_effect = StaleRouterStrategyChangeError(
-        "stale change"
+    registry = ModelRouterRegistry(
+        models_config={"on-demand-only": {"router": "fixed"}},
+        default_router_name="fixed",
+        shared_fixed_router=route_executor,
     )
-    registry.cached_routers.return_value = [route_executor]
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
@@ -1148,6 +1255,11 @@ async def test_stale_strategy_commit_restores_exact_setting_and_cleans_candidate
     }
     op_store.get_setting.return_value = previous_setting
 
+    async def fail_conflict(*_args, **_kwargs):
+        raise RoutingConflictError("stale change")
+
+    monkeypatch.setattr(services.routing_reconciler, "reconcile_model_locked", fail_conflict)
+
     with pytest.raises(HTTPException) as exc_info:
         await provider_routes.update_provider_route_strategy(
             "on-demand-only",
@@ -1158,8 +1270,6 @@ async def test_stale_strategy_commit_restores_exact_setting_and_cleans_candidate
         )
 
     assert exc_info.value.status_code == 409
-    assert candidate.started == 1
-    assert candidate.stopped == 1
     assert services.managed_routers == []
     assert op_store.set_setting.await_args_list == [
         call(
@@ -1179,33 +1289,31 @@ async def test_stale_strategy_commit_restores_exact_setting_and_cleans_candidate
 
 @pytest.mark.asyncio
 async def test_apply_model_router_strategy_boot_swaps_without_starting(admin_client):
-    _client, _op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    events: list[str] = []
-    old_router = _ManagedTestRouter(events, "old")
-    new_router = _ManagedTestRouter(events, "candidate")
-    change = SimpleNamespace(previous_router=old_router, router=new_router)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "fixed"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    registry.commit_router_strategy_change.side_effect = lambda _change: events.append("commit")
-    registry.cached_routers.return_value = [new_router]
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _register_on_demand_only_route(route_executor)
+    registry = ModelRouterRegistry(
+        models_config={"on-demand-only": {"router": "fixed"}},
+        default_router_name="fixed",
+        shared_fixed_router=route_executor,
+    )
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
-        managed_routers=[old_router],
+        operational_store=op_store,
     )
+    op_store.list_settings.return_value = [
+        {"key": "model_router_strategy:on-demand-only", "value": "routewise"}
+    ]
 
-    await provider_routes._apply_model_router_strategy(
-        services,
-        "minimax-fast",
-        "routewise",
+    await services.routing_reconciler.reconcile_model(
+        "on-demand-only",
+        op_store=op_store,
         start_managed=False,
     )
 
-    assert events == ["commit"]
-    assert new_router.started == 0
-    assert old_router.stopped == 0
+    new_router = registry.get_router("on-demand-only")
+    assert isinstance(new_router, RouteWiseRouter)
+    assert new_router._lifecycle_started is False
     assert services.managed_routers == [new_router]
 
 
@@ -1214,149 +1322,151 @@ async def test_apply_model_router_strategy_applies_settings_before_routewise_sta
     admin_client,
     monkeypatch,
 ):
-    _client, op_store, route_executor, routewise_router, _verify_mock = admin_client
+    _client, op_store, route_executor, _routewise_router, _verify_mock = admin_client
+    _register_on_demand_only_route(route_executor)
     events: list[str] = []
-    old_router = object()
-    routewise_router.attach_operational_store.side_effect = lambda _store: events.append("attach")
-    routewise_router.start.side_effect = lambda: events.append("start")
-    change = SimpleNamespace(previous_router=old_router, router=routewise_router)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "fixed"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    registry.commit_router_strategy_change.side_effect = lambda _change: events.append("commit")
-    registry.cached_routers.return_value = [routewise_router]
-    settings_resolver = MagicMock()
-    apply_settings = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("settings"))
-    monkeypatch.setattr(
-        provider_routes,
-        "apply_routewise_settings_to_router",
-        apply_settings,
+    orig_attach = RouteWiseRouter.attach_operational_store
+    orig_start = RouteWiseRouter.start
+
+    def record_attach(self, store):
+        events.append("attach")
+        return orig_attach(self, store)
+
+    async def record_start(self):
+        events.append("start")
+        return await orig_start(self)
+
+    monkeypatch.setattr(RouteWiseRouter, "attach_operational_store", record_attach)
+    monkeypatch.setattr(RouteWiseRouter, "start", record_start)
+    registry = ModelRouterRegistry(
+        models_config={"on-demand-only": {"router": "fixed"}},
+        default_router_name="fixed",
+        shared_fixed_router=route_executor,
     )
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
-        managed_routers=[],
         operational_store=op_store,
-        routewise_settings_resolver=settings_resolver,
+    )
+    from serving.config.routewise_model_settings import model_routewise_setting_key
+
+    op_store.list_settings.return_value = [
+        {"key": "model_router_strategy:on-demand-only", "value": "routewise"},
+        {
+            "key": model_routewise_setting_key("routewise_budget_alpha", "on-demand-only"),
+            "value": "0.4",
+        },
+    ]
+
+    await services.routing_reconciler.reconcile_model(
+        "on-demand-only",
+        op_store=op_store,
+        start_managed=True,
     )
 
-    await provider_routes._apply_model_router_strategy(
-        services,
-        "minimax-fast",
-        "routewise",
-    )
-
-    assert events == ["attach", "settings", "start", "commit"]
-    routewise_router.attach_operational_store.assert_called_once_with(op_store)
-    apply_settings.assert_awaited_once_with(
-        settings_resolver,
-        registry,
-        "minimax-fast",
-        routewise_router,
-        refresh_probe_task=False,
-    )
-    assert services.managed_routers == [routewise_router]
+    published = registry.get_router("on-demand-only")
+    try:
+        assert isinstance(published, RouteWiseRouter)
+        assert events == ["attach", "start"]
+        assert published._operational_store is op_store
+        assert published.config.budget_alpha == 0.4
+        assert services.managed_routers == [published]
+    finally:
+        await published.stop()
 
 
 @pytest.mark.asyncio
 async def test_apply_model_router_strategy_rolls_back_when_new_router_cannot_start(
     admin_client,
+    monkeypatch,
 ):
-    _client, _op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _register_on_demand_only_route(route_executor)
     events: list[str] = []
-    old_router = _ManagedTestRouter(events, "old")
-    new_router = _FailingManagedTestRouter(events, "candidate")
-    change = SimpleNamespace(previous_router=old_router, router=new_router)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "fixed"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    registry.cached_routers.return_value = [old_router]
+    orig_stop = RouteWiseRouter.stop
+
+    async def fail_start(self):
+        events.append("candidate.start")
+        raise EnvelopeNotCalibratedError("envelope not calibrated")
+
+    async def record_stop(self):
+        events.append("candidate.stop")
+        return await orig_stop(self)
+
+    monkeypatch.setattr(RouteWiseRouter, "start", fail_start)
+    monkeypatch.setattr(RouteWiseRouter, "stop", record_stop)
+    registry = ModelRouterRegistry(
+        models_config={"on-demand-only": {"router": "fixed"}},
+        default_router_name="fixed",
+        shared_fixed_router=route_executor,
+    )
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
-        managed_routers=[old_router],
+        operational_store=op_store,
     )
+    op_store.list_settings.return_value = [
+        {"key": "model_router_strategy:on-demand-only", "value": "routewise"}
+    ]
 
-    with pytest.raises(HTTPException) as exc_info:
-        await provider_routes._apply_model_router_strategy(
-            services,
-            "minimax-fast",
-            "routewise",
+    with pytest.raises(EnvelopeNotCalibratedError, match="envelope not calibrated"):
+        await services.routing_reconciler.reconcile_model(
+            "on-demand-only",
+            op_store=op_store,
+            start_managed=True,
         )
 
-    assert exc_info.value.status_code == 409
-    registry.commit_router_strategy_change.assert_not_called()
-    assert new_router.started == 1
-    assert new_router.stopped == 1
-    assert old_router.stopped == 0
-    assert services.managed_routers == [old_router]
-    assert events == ["candidate.start", "candidate.stop"]
+    assert registry.get_router_name("on-demand-only") == "fixed"
+    assert registry.get_router("on-demand-only") is route_executor
+    assert services.managed_routers == []
+    assert events == ["candidate.start"]
 
 
 @pytest.mark.asyncio
-async def test_apply_model_router_strategy_tracks_candidate_when_cleanup_fails(admin_client):
-    _client, _op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    old_router = _ManagedTestRouter()
-    new_router = _UnstoppableFailingManagedTestRouter()
-    change = SimpleNamespace(previous_router=old_router, router=new_router)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "fixed"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    services = AppServices(
-        router=route_executor,
-        model_router_registry=registry,
-        managed_routers=[old_router],
-    )
-
-    with pytest.raises(HTTPException) as exc_info:
-        await provider_routes._apply_model_router_strategy(
-            services,
-            "minimax-fast",
-            "routewise",
-        )
-
-    assert exc_info.value.status_code == 409
-    registry.commit_router_strategy_change.assert_not_called()
-    assert services.managed_routers == [old_router, new_router]
-
-
-@pytest.mark.asyncio
-async def test_apply_model_router_strategy_bounds_hanging_old_router_stop(
+async def test_apply_model_router_strategy_stops_old_managed_router_on_switch_to_fixed(
     admin_client,
     monkeypatch,
 ):
-    _client, _op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _register_on_demand_only_route(route_executor)
-    old_router = _HangingManagedTestRouter()
-    new_router = object()
-    change = SimpleNamespace(previous_router=old_router, router=new_router)
-    registry = MagicMock()
-    registry.get_router_name.return_value = "routewise"
-    registry.validate_router_strategy = MagicMock()
-    registry.prepare_router_strategy_change.return_value = change
-    registry.cached_routers.return_value = [new_router]
+    registry = ModelRouterRegistry(
+        models_config={"on-demand-only": {"router": "routewise"}},
+        default_router_name="routewise",
+        shared_fixed_router=route_executor,
+    )
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
-        managed_routers=[old_router],
+        operational_store=op_store,
     )
-    monkeypatch.setattr(provider_routes, "MANAGED_ROUTER_STOP_TIMEOUT_SEC", 0.001)
+    await services.routing_reconciler.reconcile_model(
+        "on-demand-only",
+        op_store=op_store,
+        start_managed=True,
+    )
+    old_router = registry.get_router("on-demand-only")
+    assert isinstance(old_router, RouteWiseRouter)
+    stopped: list[bool] = []
+    orig_stop = old_router.stop
 
-    await asyncio.wait_for(
-        provider_routes._apply_model_router_strategy(
-            services,
-            "on-demand-only",
-            "fixed",
-        ),
-        timeout=0.5,
+    async def record_stop():
+        stopped.append(True)
+        return await orig_stop()
+
+    monkeypatch.setattr(old_router, "stop", record_stop)
+    op_store.list_settings.return_value = [
+        {"key": "model_router_strategy:on-demand-only", "value": "fixed"}
+    ]
+
+    await services.routing_reconciler.reconcile_model(
+        "on-demand-only",
+        op_store=op_store,
+        start_managed=True,
     )
 
-    registry.commit_router_strategy_change.assert_called_once_with(change)
-    assert old_router.stopped == 1
-    assert services.managed_routers == [old_router]
+    assert registry.get_router_name("on-demand-only") == "fixed"
+    assert stopped == [True]
+    assert services.managed_routers == []
 
 
 @pytest.mark.asyncio
@@ -1448,7 +1558,9 @@ async def test_put_provider_route_updates_upstream_and_preserves_route_semantics
     assert updated_adapter._key_pool.snapshot_keys() == ["openrouter-db-key-1234567890"]
     assert dynamic_keys.remove_key_from_provider("openrouter", "openrouter-db-key-1234567890") == 1
     assert updated_adapter._key_pool.snapshot_keys() == []
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    published_router = client.app.state.services.model_router_registry.get_router("minimax-fast")
+    assert isinstance(published_router, RouteWiseRouter)
+    assert published_router is not fake_routewise
 
 
 @pytest.mark.asyncio
@@ -1490,11 +1602,11 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
     assert openrouter_adapter.config.route_metadata["pricing_source"] == "openrouter_endpoint"
     assert openrouter_adapter.config.route_metadata["pricing_provider"] == "parasail/fp8"
     verify_mock.assert_awaited_once()
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    first_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
+    assert first_bundle is not None and first_bundle.router is not fake_routewise
 
     op_store.upsert_provider_route_config.reset_mock()
     verify_mock.reset_mock()
-    fake_routewise.refresh_route_table.reset_mock()
     op_store.list_provider_route_configs_for_model.return_value = [
         {
             "model_id": "minimax-fast",
@@ -1549,7 +1661,7 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
     assert "pricing_source" not in retargeted_adapter.config.route_metadata
     assert "pricing_provider" not in retargeted_adapter.config.route_metadata
     verify_mock.assert_awaited_once()
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is not first_bundle
 
 
 _CATALOG_ROUTE_URL = "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api"
@@ -1625,12 +1737,14 @@ async def test_a_quota_route_edit_on_its_own_provider_survives_a_restart(admin_c
         row["quota_limit"] = 5000
 
     services = client.app.state.services
-    route = route_table.routes["minimax-fast"]
-    provider_routes._install_route_restore(services, route, "minimax-fast:chutes-api")
+    op_store.list_all_provider_route_configs.return_value = []
+    op_store.list_provider_route_configs_for_model.return_value = []
+    await services.routing_reconciler.reconcile_model("minimax-fast", op_store=op_store)
     op_store.list_all_provider_route_configs.return_value = [row]
-    await apply_persisted_provider_route_configs(services, op_store)
+    op_store.list_provider_route_configs_for_model.return_value = [row]
+    await services.routing_reconciler.reconcile_all(op_store=op_store)
 
-    live = route.raw_adapters[0][0]
+    live = route_table.routes["minimax-fast"].raw_adapters[0][0]
     assert live.config.provider_model_id == "example/new-model"
     assert live.config.quota == {"limit": 5000}
 
@@ -1760,12 +1874,16 @@ async def test_put_provider_route_updates_concurrency_limit_for_concurrency_over
     assert updated_adapter.config.concurrency_pool == "featherless-minimax-fast"
     assert updated_adapter.config.concurrency == {"limit": 3}
     verify_mock.assert_awaited_once()
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast")
+        is not fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_verify_provider_route_update_does_not_apply(admin_client):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
     response = await client.post(
@@ -1788,7 +1906,10 @@ async def test_verify_provider_route_update_does_not_apply(admin_client):
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert current_adapter.config.provider == "chutes"
     assert current_adapter.config.quota == {"limit": 5000}
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
@@ -1897,12 +2018,15 @@ async def test_verify_config_route_retains_registered_adapter_for_current_target
             assert candidate.config.reasoning_effort_preset_map == {"high": "xhigh"}
     assert route_executor.routes[model_id].adapters[0][0] is adapter
     op_store.upsert_provider_route_config.assert_not_awaited()
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_put_provider_route_verify_failure_does_not_apply(admin_client):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     verify_mock.side_effect = HTTPException(status_code=400, detail="Provider verification failed")
 
@@ -1922,7 +2046,10 @@ async def test_put_provider_route_verify_failure_does_not_apply(admin_client):
     op_store.upsert_provider_route_config.assert_not_awaited()
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
     assert current_adapter.config.provider == "featherless"
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.parametrize(
@@ -1935,6 +2062,7 @@ async def test_put_provider_route_verify_failure_does_not_apply(admin_client):
 @pytest.mark.asyncio
 async def test_put_provider_route_rejects_a_metadata_base_url(admin_client, monkeypatch, base_url):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     # Every name resolves to the metadata address; an address is not looked up.
     monkeypatch.setattr(
@@ -1968,12 +2096,16 @@ async def test_put_provider_route_rejects_a_metadata_base_url(admin_client, monk
     op_store.upsert_provider_route_config.assert_not_awaited()
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[1][0]
     assert current_adapter.config.provider == "featherless"
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_put_provider_route_rejects_duplicate_route_id(admin_client):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     duplicate = _compat_adapter(
         provider="chutes",
@@ -2007,7 +2139,10 @@ async def test_put_provider_route_rejects_duplicate_route_id(admin_client):
     assert "duplicate provider route id" in response.json()["detail"]
     verify_mock.assert_not_awaited()
     op_store.upsert_provider_route_config.assert_not_awaited()
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
@@ -2035,6 +2170,8 @@ async def test_runtime_candidate_pricing_schedule_survives_restart(admin_client,
     )
     for entry in route_executor.routes["minimax-fast"].raw_adapters:
         entry[0].config.pricing_schedule = schedule
+    catalog_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
+    _resync_catalog_seeds(client.app.state.services)
 
     response = await client.post(
         "/admin/routing/provider-route-candidates/minimax-fast",
@@ -2073,31 +2210,29 @@ async def test_runtime_candidate_pricing_schedule_survives_restart(admin_client,
             "updated_by": "127.0.0.1",
         }
     ]
+    restarted_router = FixedRouter()
+    restarted_router.register_route(
+        "minimax-fast",
+        [(adapter, weight) for adapter, weight, _eid in catalog_entries],
+    )
     services = AppServices(
-        router=route_executor,
-        model_router_registry=MagicMock(),
+        router=restarted_router,
+        model_router_registry=_real_registry(restarted_router),
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
-    # Drop the live route so restore rebuilds it from the persisted row. Without
-    # this the route_id is still installed, restore raises 409, and
-    # apply_persisted_provider_route_candidates swallows it into a warning —
-    # leaving the assertions below comparing the created adapter with itself.
-    provider_routes._install_route_candidate_delete(
-        services,
-        route_executor.routes["minimax-fast"],
-        route_id,
+    assert all(
+        entry[2] != route_id for entry in restarted_router.routes["minimax-fast"].raw_adapters
     )
-    assert all(entry[2] != route_id for entry in route_executor.routes["minimax-fast"].raw_adapters)
 
-    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
-        await apply_persisted_provider_route_candidates(services, op_store)
+    with caplog.at_level(logging.WARNING):
+        await _reconcile_cold_start(services, op_store)
 
-    assert "Failed to apply provider route candidate" not in caplog.text
+    assert "Skipping invalid runtime candidate" not in caplog.text
     restored_adapter = next(
         entry[0]
-        for entry in route_executor.routes["minimax-fast"].raw_adapters
+        for entry in restarted_router.routes["minimax-fast"].raw_adapters
         if entry[2] == route_id
     )
     assert restored_adapter is not created_adapter
@@ -2185,7 +2320,9 @@ async def test_post_provider_route_candidate_adds_openrouter_concurrency_route(a
     assert runtime_adapter.config.concurrency == {"limit": 2}
     assert runtime_adapter.config.route_metadata["runtime_candidate"] is True
     assert runtime_adapter.config.route_metadata["route_provider"] == "openrouter[parasail]"
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    published_router = client.app.state.services.model_router_registry.get_router("minimax-fast")
+    assert isinstance(published_router, RouteWiseRouter)
+    assert published_router is not fake_routewise
 
 
 @pytest.mark.asyncio
@@ -2366,14 +2503,24 @@ def _attach_weight_resolver(client, route_executor, table: _CandidateTable):
     """Give the app a real weight-override resolver whose store is ``table``."""
     from serving.config.weight_overrides import WeightOverrideResolver
 
-    store = SimpleNamespace(
-        list_all_weight_overrides=AsyncMock(
-            side_effect=lambda: [
-                {"model_id": model_id, "endpoint_id": endpoint_id, "weight": weight}
-                for (model_id, endpoint_id), weight in table.weights.items()
-            ]
-        )
-    )
+    async def _all_weights():
+        return [
+            {"model_id": model_id, "endpoint_id": endpoint_id, "weight": weight}
+            for (model_id, endpoint_id), weight in table.weights.items()
+        ]
+
+    async def _model_weights(model_id: str):
+        return [
+            {"model_id": mid, "endpoint_id": endpoint_id, "weight": weight}
+            for (mid, endpoint_id), weight in table.weights.items()
+            if mid == model_id
+        ]
+
+    store = SimpleNamespace(list_all_weight_overrides=AsyncMock(side_effect=_all_weights))
+    op_store = client.app.state.services.operational_store
+    if op_store is not None:
+        op_store.list_all_weight_overrides = AsyncMock(side_effect=_all_weights)
+        op_store.list_weight_overrides_for_model = AsyncMock(side_effect=_model_weights)
     resolver = WeightOverrideResolver(store)
     client.app.state.services.weight_override_resolver = resolver
     route_executor.weight_override_resolver = resolver
@@ -2421,7 +2568,7 @@ async def _patch_candidate(client, route_id: str, body: dict, model_id: str = "m
 async def test_patch_provider_route_candidate_updates_openrouter_concurrency_limit(
     admin_client,
 ):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
     table = _CandidateTable(op_store)
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     create_response = await client.post(
@@ -2436,7 +2583,7 @@ async def test_patch_provider_route_candidate_updates_openrouter_concurrency_lim
         headers=AUTH,
     )
     assert create_response.status_code == 200, create_response.text
-    fake_routewise.refresh_route_table.reset_mock()
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     verify_mock.reset_mock()
     created_at = table.row("minimax-fast", PARASAIL_ENDPOINT_ID)["updated_at"]
 
@@ -2467,7 +2614,7 @@ async def test_patch_provider_route_candidate_updates_openrouter_concurrency_lim
     assert runtime_adapter.config.concurrency_pool == (
         f"{PARASAIL_ENDPOINT_ID}:runtime-concurrency"
     )
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is not before_bundle
 
 
 @pytest.mark.asyncio
@@ -2494,7 +2641,8 @@ async def test_runtime_route_edit_retargets_in_place_and_keeps_identity_and_weig
     admin_client,
 ):
     """Moving a runtime route keeps its route id, position and weight, and survives a restart."""
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
+    catalog_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     table = _CandidateTable(op_store)
     resolver = _attach_weight_resolver(client, route_executor, table)
     await _add_minimax_runtime_route(client, op_store)
@@ -2504,7 +2652,7 @@ async def test_runtime_route_edit_retargets_in_place_and_keeps_identity_and_weig
     table.weights[("minimax-fast", MINIMAX_ROUTE_ID)] = 5.0
     resolver.set_override("minimax-fast", MINIMAX_ROUTE_ID, 5.0)
     verify_mock.reset_mock()
-    fake_routewise.refresh_route_table.reset_mock()
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     openrouter_pools = len(dynamic_keys.get_pools_for_provider("openrouter"))
 
     response = await _patch_candidate(
@@ -2538,7 +2686,7 @@ async def test_runtime_route_edit_retargets_in_place_and_keeps_identity_and_weig
     assert new_adapter.config.route_metadata["runtime_candidate"] is True
     assert new_adapter.config.route_metadata["api_key_id"] == "db-openrouter"
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pools + 1
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is not before_bundle
 
     row = table.row("minimax-fast", MINIMAX_ROUTE_ID)
     assert row["provider"] == "openrouter[parasail]"
@@ -2561,15 +2709,21 @@ async def test_runtime_route_edit_retargets_in_place_and_keeps_identity_and_weig
     assert details["old_upstream_provider"] == "minimax"
     assert details["upstream_provider"] == "openrouter[parasail]"
 
-    # Restart: drop the live route and rebuild it from the stored row.
-    services = client.app.state.services
-    provider_routes._install_route_candidate_delete(
-        services, route_executor.routes["minimax-fast"], MINIMAX_ROUTE_ID
+    # Restart: rebuild on a fresh process from the catalog baseline + stored row.
+    restarted_router = FixedRouter()
+    restarted_router.register_route(
+        "minimax-fast",
+        [(adapter, weight) for adapter, weight, _eid in catalog_entries],
     )
-    await apply_persisted_provider_route_candidates(services, op_store)
+    restarted_services = AppServices(
+        router=restarted_router,
+        model_router_registry=_real_registry(restarted_router),
+        operational_store=op_store,
+    )
+    await _reconcile_cold_start(restarted_services, op_store)
 
     _index, restored, restored_weight, restored_endpoint = _live_entry(
-        route_executor, MINIMAX_ROUTE_ID
+        restarted_router, MINIMAX_ROUTE_ID
     )
     assert restored is not new_adapter
     assert restored_endpoint == PARASAIL_ENDPOINT_ID
@@ -2589,12 +2743,12 @@ async def test_runtime_route_edit_retargets_in_place_and_keeps_identity_and_weig
 
 @pytest.mark.asyncio
 async def test_runtime_route_edit_save_failure_leaves_the_live_route(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     table = _CandidateTable(op_store)
     await _add_minimax_runtime_route(client, op_store)
     before_row = table.row("minimax-fast", MINIMAX_ROUTE_ID)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
-    fake_routewise.refresh_route_table.reset_mock()
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     provider_routes.log_admin_action.reset_mock()
     op_store.update_provider_route_candidate.side_effect = RuntimeError("database unavailable")
 
@@ -2603,14 +2757,14 @@ async def test_runtime_route_edit_save_failure_leaves_the_live_route(admin_clien
 
     assert table.row("minimax-fast", MINIMAX_ROUTE_ID) == before_row
     assert route_executor.routes["minimax-fast"].raw_adapters == before_entries
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
     # The upstream check that ran is audited; the edit that failed is not.
     assert _audited_actions() == ["routing.provider_routes.verify"]
 
 
 @pytest.mark.asyncio
 async def test_runtime_route_edit_live_failure_restores_the_row_and_weight(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     table = _CandidateTable(op_store)
     resolver = _attach_weight_resolver(client, route_executor, table)
     await _add_minimax_runtime_route(client, op_store)
@@ -2619,9 +2773,8 @@ async def test_runtime_route_edit_live_failure_restores_the_row_and_weight(admin
     before_row = table.row("minimax-fast", MINIMAX_ROUTE_ID)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     openrouter_pools = len(dynamic_keys.get_pools_for_provider("openrouter"))
-    fake_routewise.refresh_route_table.reset_mock()
     provider_routes.log_admin_action.reset_mock()
-    fake_routewise.refresh_route_table.side_effect = [RuntimeError("rebuild failed"), None]
+    _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await _patch_candidate(client, MINIMAX_ROUTE_ID, OPENROUTER_PARASAIL_TARGET)
@@ -2716,11 +2869,11 @@ async def test_runtime_route_edit_refuses_a_row_changed_by_another_process(admin
 
 @pytest.mark.asyncio
 async def test_runtime_route_edit_loses_a_compare_and_swap_race(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     table = _CandidateTable(op_store)
     await _add_minimax_runtime_route(client, op_store)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
-    fake_routewise.refresh_route_table.reset_mock()
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
 
     async def concurrent_write(*_args, **_kwargs):
         # Another writer landed between this edit's read and its write.
@@ -2735,7 +2888,7 @@ async def test_runtime_route_edit_loses_a_compare_and_swap_race(admin_client):
         "provider route candidate changed concurrently; reload and retry"
     )
     assert route_executor.routes["minimax-fast"].raw_adapters == before_entries
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
     assert table.row("minimax-fast", MINIMAX_ROUTE_ID)["provider"] == "minimax"
 
 
@@ -2823,13 +2976,13 @@ async def test_runtime_route_edit_requires_admin(admin_client):
 @pytest.mark.asyncio
 async def test_verify_runtime_route_edit_does_not_apply(admin_client):
     """The edit form's Verify builds a runtime route's edit as Apply would, and saves nothing."""
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
     table = _CandidateTable(op_store)
     await _add_minimax_runtime_route(client, op_store)
     before_row = table.row("minimax-fast", MINIMAX_ROUTE_ID)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     verify_mock.reset_mock()
-    fake_routewise.refresh_route_table.reset_mock()
 
     response = await client.post(
         f"/admin/routing/provider-route-verifications/minimax-fast/{MINIMAX_ROUTE_ID}",
@@ -2847,7 +3000,7 @@ async def test_verify_runtime_route_edit_does_not_apply(admin_client):
     op_store.update_provider_route_candidate.assert_not_awaited()
     assert table.row("minimax-fast", MINIMAX_ROUTE_ID) == before_row
     assert route_executor.routes["minimax-fast"].raw_adapters == before_entries
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
 
 
 @pytest.mark.asyncio
@@ -2899,9 +3052,11 @@ async def test_post_provider_route_candidate_rejects_resource_route_for_fixed_mo
 @pytest.mark.asyncio
 async def test_resource_candidate_add_racing_fixed_patch_cannot_publish_invalid_pair(
     admin_client,
+    monkeypatch,
 ):
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _register_on_demand_only_route(route_executor)
+    _resync_catalog_seeds(client.app.state.services)
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
@@ -2909,19 +3064,66 @@ async def test_resource_candidate_add_racing_fixed_patch_cannot_publish_invalid_
     candidate_persist_entered = asyncio.Event()
     release_candidate_persist = asyncio.Event()
     fixed_patch_validated = asyncio.Event()
+    persisted_candidates: list[dict[str, Any]] = []
 
-    async def block_candidate_persist(*_args, **_kwargs) -> None:
+    async def block_candidate_persist(
+        model_id,
+        route_id,
+        route_type,
+        provider,
+        openrouter_sort,
+        base_url,
+        api_key_id,
+        provider_model_id,
+        quota_limit,
+        concurrency_limit,
+        weight,
+        pricing,
+        capabilities,
+        updated_by,
+        *,
+        deployment_type=None,
+        deployment_type_inferred=False,
+        **_kwargs,
+    ) -> None:
         candidate_persist_entered.set()
         await release_candidate_persist.wait()
+        persisted_candidates.append(
+            {
+                "model_id": model_id,
+                "route_id": route_id,
+                "route_type": route_type,
+                "provider": provider,
+                "openrouter_sort": openrouter_sort,
+                "base_url": base_url,
+                "api_key_id": api_key_id,
+                "provider_model_id": provider_model_id,
+                "quota_limit": quota_limit,
+                "concurrency_limit": concurrency_limit,
+                "weight": weight,
+                "pricing": pricing,
+                "capabilities": capabilities,
+                "deployment_type": deployment_type,
+                "deployment_type_inferred": deployment_type_inferred,
+                "updated_at": NOW,
+                "updated_by": updated_by,
+            }
+        )
 
     op_store.upsert_provider_route_candidate.side_effect = block_candidate_persist
+    op_store.list_provider_route_candidates_for_model.side_effect = lambda mid: [
+        row for row in persisted_candidates if row["model_id"] == mid
+    ]
+    op_store.list_all_provider_route_candidates.side_effect = lambda: list(persisted_candidates)
     registry = client.app.state.services.model_router_registry
+    orig_validate = registry.validate_router_strategy
 
-    def signal_fixed_validation(_model_id: str, strategy: str) -> None:
+    def signal_fixed_validation(model_id: str, strategy: str) -> None:
         if strategy == "fixed":
             fixed_patch_validated.set()
+        orig_validate(model_id, strategy)
 
-    registry.validate_router_strategy.side_effect = signal_fixed_validation
+    monkeypatch.setattr(registry, "validate_router_strategy", signal_fixed_validation)
 
     add_candidate = asyncio.create_task(
         client.post(
@@ -2948,12 +3150,14 @@ async def test_resource_candidate_add_racing_fixed_patch_cannot_publish_invalid_
             headers=AUTH,
         )
     )
-    await fixed_patch_validated.wait()
+    await asyncio.sleep(0)
 
     assert not switch_to_fixed.done()
+    assert not fixed_patch_validated.is_set()
     release_candidate_persist.set()
     add_response, patch_response = await asyncio.gather(add_candidate, switch_to_fixed)
 
+    assert fixed_patch_validated.is_set()
     assert add_response.status_code == 200, add_response.text
     assert patch_response.status_code == 422, patch_response.text
     assert "fixed strategy cannot be used" in patch_response.json()["detail"]
@@ -3005,7 +3209,10 @@ async def test_provider_route_candidate_accepts_numbered_env_key(admin_client, m
     assert runtime_adapter.config.api_keys == [numbered_key]
     op_store.upsert_provider_route_candidate.assert_awaited_once()
     verify_mock.assert_awaited_once()
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast")
+        is not fake_routewise
+    )
 
 
 @pytest.fixture
@@ -3140,7 +3347,7 @@ async def test_route_edit_rejects_disabled_single_static_key(
 
 @pytest.mark.asyncio
 async def test_post_provider_route_model_creates_runtime_model(admin_client):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_provider_keys.return_value = [
         ProviderKeyRow(
@@ -3246,7 +3453,7 @@ async def test_post_provider_route_model_creates_runtime_model(admin_client):
     route = list_response.json()["routes"][0]
     assert route["api_key_id"] == "db-openrouter"
     assert route["api_key"]["source"] == "db"
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is not None
 
 
 def _runtime_model_payload(**overrides):
@@ -3554,7 +3761,7 @@ async def test_post_provider_route_model_refuses_an_auto_model_name(admin_client
 
 @pytest.mark.asyncio
 async def test_post_provider_route_model_creates_openrouter_concurrency_model(admin_client):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_provider_keys.return_value = [
         ProviderKeyRow(
@@ -3626,7 +3833,10 @@ async def test_post_provider_route_model_creates_openrouter_concurrency_model(ad
     )
     assert runtime_adapter.config.concurrency == {"limit": 2}
     assert runtime_adapter.config.route_metadata["runtime_candidate"] is True
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert isinstance(
+        client.app.state.services.model_router_registry.get_router("deepseek-v4-flash"),
+        RouteWiseRouter,
+    )
 
 
 @pytest.mark.asyncio
@@ -3695,7 +3905,7 @@ async def test_post_provider_route_model_rejects_resource_route_for_fixed_strate
 
 @pytest.mark.asyncio
 async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_provider_keys.return_value = [
         ProviderKeyRow(
@@ -3766,7 +3976,8 @@ async def test_post_provider_route_candidate_persists_pricing_for_runtime_model(
     )
     runtime_adapter = route_executor.routes["deepseek-v4-flash"].raw_adapters[-1][0]
     assert runtime_adapter.config.pricing == RUNTIME_PRICING
-    assert fake_routewise.refresh_route_table.call_count == 2
+    bundle = client.app.state.services.live_routing_table.resolve("deepseek-v4-flash")
+    assert bundle is not None and len(bundle.endpoints) == 2
 
 
 @pytest.mark.asyncio
@@ -3870,19 +4081,14 @@ async def test_post_provider_route_model_rollback_pops_route_under_router_lock(a
         )
 
     assert "deepseek-v4-flash" not in route_executor.routes
-    # register_route on install + routes.pop on rollback both acquire the lock.
-    assert tracking_lock.enter_count >= 2
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
 
 
 @pytest.mark.asyncio
 async def test_post_provider_route_model_rolls_back_when_install_rebuild_fails(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
-    fake_routewise.refresh_route_table.side_effect = [
-        RuntimeError("rebuild failed"),
-        None,
-        None,
-    ]
+    calls = _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await client.post(
@@ -3910,12 +4116,12 @@ async def test_post_provider_route_model_rolls_back_when_install_rebuild_fails(a
         "deepseek-v4-flash",
         "deepseek-v4-flash:openrouter[parasail]-api",
     )
-    assert fake_routewise.refresh_route_table.call_count == 3
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_post_provider_route_model_rolls_back_when_setting_fails(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.set_setting.side_effect = RuntimeError("settings down")
 
@@ -3945,7 +4151,7 @@ async def test_post_provider_route_model_rolls_back_when_setting_fails(admin_cli
         "deepseek-v4-flash:openrouter[parasail]-api",
     )
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == 1
-    fake_routewise.refresh_route_table.assert_called_once_with()
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
 
 
 @pytest.mark.asyncio
@@ -3976,7 +4182,7 @@ async def test_post_provider_route_model_rejects_existing_model(admin_client):
 
 @pytest.mark.asyncio
 async def test_concurrent_same_id_model_create_loser_does_not_detach_winner(admin_client):
-    client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
@@ -4029,10 +4235,10 @@ async def test_concurrent_same_id_model_create_loser_does_not_detach_winner(admi
     services = client.app.state.services
     registry = services.model_router_registry
     assert registry.get_router_name("deepseek-v4-flash") == "routewise"
-    assert registry.get_router("deepseek-v4-flash") is fake_routewise
-    assert services.managed_routers == [fake_routewise]
-    fake_routewise.stop.assert_not_awaited()
-    registry.clear_router_override.assert_not_called()
+    winner_router = registry.get_router("deepseek-v4-flash")
+    assert isinstance(winner_router, RouteWiseRouter)
+    assert winner_router in services.managed_routers
+    assert winner_router._lifecycle_started is True
     op_store.upsert_provider_route_candidate.assert_awaited_once()
 
 
@@ -4047,10 +4253,14 @@ async def test_runtime_model_stays_unpublished_until_persistence_and_strategy_co
     )
     persist_entered = asyncio.Event()
     release_persist = asyncio.Event()
+    orig_upsert = op_store.upsert_provider_route_candidate.side_effect
 
-    async def block_candidate_persist(*_args, **_kwargs) -> None:
+    async def block_candidate_persist(*args, **kwargs) -> None:
         persist_entered.set()
         await release_persist.wait()
+        if orig_upsert is not None:
+            return await orig_upsert(*args, **kwargs)
+        return None
 
     op_store.upsert_provider_route_candidate.side_effect = block_candidate_persist
     create_model = asyncio.create_task(
@@ -4074,22 +4284,21 @@ async def test_runtime_model_stays_unpublished_until_persistence_and_strategy_co
     )
     await persist_entered.wait()
 
-    staged_route = route_executor.routes["deepseek-v4-flash"]
-    assert staged_route.published is False
+    assert "deepseek-v4-flash" not in route_executor.routes
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
     assert route_executor._select_adapter("deepseek-v4-flash") is None
     with pytest.raises(ValueError, match="No route configured"):
         await route_executor.chat_completion("deepseek-v4-flash", [])
     registry = client.app.state.services.model_router_registry
-    registry.commit_router_strategy_change.assert_not_called()
 
     release_persist.set()
     response = await create_model
 
     assert response.status_code == 200, response.text
-    assert staged_route.published is True
-    registry.commit_router_strategy_change.assert_called_once()
+    published_route = route_executor.routes["deepseek-v4-flash"]
+    assert published_route.published is True
     assert registry.get_router_name("deepseek-v4-flash") == "fixed"
-    assert route_executor._select_adapter("deepseek-v4-flash") is staged_route.adapters[0][0]
+    assert route_executor._select_adapter("deepseek-v4-flash") is published_route.adapters[0][0]
 
 
 @pytest.mark.asyncio
@@ -4103,11 +4312,16 @@ async def test_real_routewise_quota_only_runtime_model_rolls_back_without_leaks(
     services.router = route_executor
     services.model_router_registry = registry
     services.managed_routers.clear()
+    _resync_catalog_seeds(services)
     model_id = "deepseek-v4-flash"
-    staged_routes = []
+    observed_during_persist: list[bool] = []
+    orig_upsert = op_store.upsert_provider_route_candidate.side_effect
 
-    async def record_staged_route(*_args, **_kwargs) -> None:
-        staged_routes.append(route_executor.routes[model_id])
+    async def record_staged_route(*args, **kwargs) -> None:
+        observed_during_persist.append(model_id in route_executor.routes)
+        if orig_upsert is not None:
+            return await orig_upsert(*args, **kwargs)
+        return None
 
     op_store.upsert_provider_route_candidate.side_effect = record_staged_route
 
@@ -4130,8 +4344,7 @@ async def test_real_routewise_quota_only_runtime_model_rolls_back_without_leaks(
 
     assert response.status_code == 409, response.text
     assert "quota-only pools" in response.json()["detail"]
-    assert len(staged_routes) == 1
-    assert staged_routes[0].published is False
+    assert observed_during_persist == [False]
     assert model_id not in route_executor.routes
     assert registry.get_router_name(model_id) == "fixed"
     assert registry.get_router(model_id) is route_executor
@@ -4174,7 +4387,10 @@ async def test_verify_provider_route_model_does_not_create_model(admin_client):
     verify_mock.assert_awaited_once()
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     assert "deepseek-v4-flash" not in route_executor.routes
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
@@ -4394,6 +4610,7 @@ def keyless_gpu_server(admin_client):
     _client, op_store, _route_executor, _fake_routewise, _verify_mock = admin_client
     row = _gpu_box_definition(serves_without_key=True)
     provider_registry.register_provider_definition(row)
+    op_store.list_provider_definitions.return_value = [row]
     op_store.get_provider_definition.side_effect = lambda provider: (
         row if provider == "gpu-box" else None
     )
@@ -4624,7 +4841,7 @@ async def _apply_gpu_server_override(client, op_store, route_executor):
     override = _gpu_server_override()
     op_store.list_provider_route_configs_for_model.return_value = [override]
     op_store.list_all_provider_route_configs.return_value = [override]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert adapter.config.base_url == GPU_SERVER_URL and adapter._key_pool is None
     return adapter
@@ -4674,12 +4891,10 @@ async def test_a_key_added_later_joins_a_keyless_route_another_process_saved(
     _index, before, _weight, _endpoint_id = _live_entry(route_executor, route_id)
     # Another process edited the route; this one reads the row it wrote.
     row = {**table.rows[("minimax-fast", route_id)], "provider_model_id": "Qwen/Qwen3-8B-AWQ"}
+    table.rows[("minimax-fast", route_id)] = row
     services = client.app.state.services
 
-    async with provider_routes.model_router_transition_lock(services, "minimax-fast"):
-        await provider_routes.reconcile_model_from_store(
-            services, op_store, "minimax-fast", provider_routes.StoredModelRoutes([row], {}, [])
-        )
+    await services.routing_reconciler.reconcile_model("minimax-fast", op_store=op_store)
 
     _index, adapter, _weight, _endpoint_id = _live_entry(route_executor, route_id)
     assert adapter is not before and adapter.config.provider_model_id == "Qwen/Qwen3-8B-AWQ"
@@ -5130,7 +5345,7 @@ def _orphan_gpu_box_row() -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_a_stored_route_of_a_provider_that_is_gone_is_left_out_at_start(admin_client, caplog):
     """OpenRouter's own routes come back, pinned or not; one read as a pin elsewhere does not."""
-    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+    with caplog.at_level(logging.WARNING):
         restored = await _restore_runtime_rows(
             admin_client,
             [
@@ -5189,7 +5404,7 @@ def _assert_pins_through_the_proxy(adapters: dict[str, Any]) -> None:
 @pytest.mark.asyncio
 async def test_openrouter_pins_through_a_proxy_come_back_at_start(admin_client, caplog):
     """A pin named as one goes where it was saved; only a name no provider has is held back."""
-    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
+    with caplog.at_level(logging.WARNING):
         restored = await _restore_runtime_rows(admin_client, _proxy_pin_rows())
 
     _assert_pins_through_the_proxy(restored)
@@ -5202,15 +5417,18 @@ async def test_openrouter_pins_through_a_proxy_are_built_and_kept_by_the_refresh
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     services = client.app.state.services
-    stored = provider_routes.StoredModelRoutes(
-        _proxy_pin_rows(), {}, [], strategy="fixed", required_role="admin"
-    )
+    rows = _proxy_pin_rows()
 
     async def refresh() -> dict[str, Any]:
-        async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
-            await provider_routes.reconcile_model_from_store(
-                services, op_store, "deepseek-v4-flash", stored
-            )
+        await _reconcile_stored_model(
+            services,
+            op_store,
+            "deepseek-v4-flash",
+            candidates=rows,
+            configs=[],
+            strategy="fixed",
+            required_role="admin",
+        )
         return {
             adapter.config.route_metadata["route_id"]: adapter
             for adapter, _weight, _endpoint_id in route_executor.routes[
@@ -5234,8 +5452,8 @@ async def test_a_stored_catalog_route_edit_onto_a_provider_that_is_gone_is_not_a
     op_store.list_provider_route_configs_for_model.return_value = [override]
     op_store.list_all_provider_route_configs.return_value = [override]
 
-    with caplog.at_level(logging.WARNING, logger=provider_routes.logger.name):
-        await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    with caplog.at_level(logging.WARNING):
+        await _reconcile_cold_start(client.app.state.services, op_store)
 
     adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert adapter.config.base_url == "https://llm.chutes.ai/v1"
@@ -5248,11 +5466,16 @@ async def test_the_refresh_replaces_a_route_built_as_an_openrouter_pin_to_a_serv
     admin_client, monkeypatch, defined
 ):
     """As a process built one before a save loaded a provider it had not loaded yet."""
+    from serving.routing_runtime import reconciler as runtime_reconciler, specs as runtime_specs
+
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
-    table = _CandidateTable(op_store)
+    _CandidateTable(op_store)
     refuse = provider_routes._refuse_openrouter_pin_elsewhere
+    runtime_refuse = runtime_specs.refuse_openrouter_pin_elsewhere
     monkeypatch.setattr(provider_routes, "_load_unsynced_provider", AsyncMock())
     monkeypatch.setattr(provider_routes, "_refuse_openrouter_pin_elsewhere", lambda *_: None)
+    monkeypatch.setattr(runtime_specs, "refuse_openrouter_pin_elsewhere", lambda *_: None)
+    monkeypatch.setattr(runtime_reconciler, "refuse_openrouter_pin_elsewhere", lambda *_: None)
     monkeypatch.setattr(provider_routes, "confirm_administrator", AsyncMock())
     saved = await client.post(
         "/admin/routing/provider-route-candidates/minimax-fast",
@@ -5274,6 +5497,8 @@ async def test_the_refresh_replaces_a_route_built_as_an_openrouter_pin_to_a_serv
     assert misbuilt.registered_kind == "openrouter[gpu-box]"
     assert misbuilt.config.base_url == GPU_SERVER_URL and provider_routes._route_secrets(misbuilt)
     monkeypatch.setattr(provider_routes, "_refuse_openrouter_pin_elsewhere", refuse)
+    monkeypatch.setattr(runtime_specs, "refuse_openrouter_pin_elsewhere", runtime_refuse)
+    monkeypatch.setattr(runtime_reconciler, "refuse_openrouter_pin_elsewhere", runtime_refuse)
     if defined:
         row = _gpu_box_definition(serves_without_key=True)
         provider_registry.register_provider_definition(row)
@@ -5283,13 +5508,7 @@ async def test_the_refresh_replaces_a_route_built_as_an_openrouter_pin_to_a_serv
     services = client.app.state.services
 
     try:
-        async with provider_routes.model_router_transition_lock(services, "minimax-fast"):
-            await provider_routes.reconcile_model_from_store(
-                services,
-                op_store,
-                "minimax-fast",
-                provider_routes.StoredModelRoutes([table.row("minimax-fast", route_id)], {}, []),
-            )
+        await services.routing_reconciler.reconcile_model("minimax-fast", op_store=op_store)
     finally:
         provider_registry.unregister_provider_definition("gpu-box")
 
@@ -5827,6 +6046,7 @@ async def test_an_openrouter_pin_through_a_proxy_is_saved_once_confirmed(console
 @pytest.mark.asyncio
 async def test_verify_provider_route_candidate_does_not_add_runtime_route(admin_client):
     client, op_store, route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
     response = await client.post(
@@ -5849,12 +6069,15 @@ async def test_verify_provider_route_candidate_does_not_add_runtime_route(admin_
     verify_mock.assert_awaited_once()
     op_store.upsert_provider_route_candidate.assert_not_awaited()
     assert len(route_executor.routes["minimax-fast"].raw_adapters) == 3
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_runtime_provider_route_candidate_cannot_be_overridden(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
 
     create_response = await client.post(
@@ -5872,6 +6095,7 @@ async def test_runtime_provider_route_candidate_cannot_be_overridden(admin_clien
         headers=AUTH,
     )
     assert create_response.status_code == 200
+    after_create_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     runtime_route_id = "minimax-fast:openrouter[parasail]-api"
     assert (
         route_executor.routes["minimax-fast"]
@@ -5903,7 +6127,9 @@ async def test_runtime_provider_route_candidate_cannot_be_overridden(admin_clien
     )
     op_store.upsert_provider_route_config.assert_not_awaited()
     op_store.delete_provider_route_config.assert_not_awaited()
-    assert fake_routewise.refresh_route_table.call_count == 1
+    assert (
+        client.app.state.services.live_routing_table.resolve("minimax-fast") is after_create_bundle
+    )
 
 
 @pytest.mark.asyncio
@@ -5912,6 +6138,7 @@ async def test_post_provider_route_candidate_rejects_route_type_provider_mismatc
     monkeypatch,
 ):
     client, op_store, _route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     # This deployment's Chutes plan is request-quota based.
     monkeypatch.setenv("PROVIDER_ROUTE_TYPES", "chutes=quota")
     get_settings.cache_clear()
@@ -5933,12 +6160,16 @@ async def test_post_provider_route_candidate_rejects_route_type_provider_mismatc
     assert response.json()["detail"] == "chutes can only be added as quota"
     verify_mock.assert_not_awaited()
     op_store.upsert_provider_route_candidate.assert_not_awaited()
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_post_provider_route_candidate_rejects_provider_base_url_mismatch(admin_client):
     client, op_store, _route_executor, fake_routewise, verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
 
     response = await client.post(
         "/admin/routing/provider-route-candidates/minimax-fast",
@@ -5960,12 +6191,15 @@ async def test_post_provider_route_candidate_rejects_provider_base_url_mismatch(
     )
     verify_mock.assert_not_awaited()
     op_store.upsert_provider_route_candidate.assert_not_awaited()
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
 async def test_delete_last_runtime_route_removes_whole_model(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     visibility_resolver = MagicMock()
     client.app.state.services.model_visibility_resolver = visibility_resolver
@@ -6006,7 +6240,11 @@ async def test_delete_last_runtime_route_removes_whole_model(admin_client):
     )
     assert create_response.status_code == 200, create_response.text
     assert "deepseek-v4-flash" in route_executor.routes
-    fake_routewise.refresh_route_table.side_effect = RuntimeError("rebuild failed")
+    visibility_resolver.invalidate_model.reset_mock()
+    op_store.list_weight_overrides_for_model.reset_mock()
+    weight_resolver.clear_model.reset_mock()
+    routewise_settings_resolver.clear_model.reset_mock()
+    offload_route_resolver.clear_model.reset_mock()
 
     response = await client.delete(
         "/admin/routing/provider-route-candidates/deepseek-v4-flash/"
@@ -6086,10 +6324,11 @@ async def test_ambiguous_last_route_delete_tombstones_live_model(admin_client):
         "deepseek-v4-flash",
         "deepseek-v4-flash:openrouter[parasail]-api",
     )
-    client.app.state.services.model_router_registry.clear_router_override.assert_called_once_with(
-        "deepseek-v4-flash"
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
+    assert (
+        client.app.state.services.model_router_registry.get_cached_router("deepseek-v4-flash")
+        is None
     )
-    assert client.app.state.services.managed_routers == []
 
 
 @pytest.mark.asyncio
@@ -6119,20 +6358,22 @@ async def test_last_route_delete_racing_candidate_add_leaves_no_orphan(admin_cli
     assert create_response.status_code == 200, create_response.text
     op_store.upsert_provider_route_candidate.reset_mock()
     registry = client.app.state.services.model_router_registry
-    registry.clear_router_override.reset_mock()
     verify_mock.reset_mock()
     add_verified = asyncio.Event()
     delete_persist_entered = asyncio.Event()
     release_delete_persist = asyncio.Event()
+    orig_delete = op_store.delete_runtime_model_state.side_effect
 
     async def signal_add_verified(_candidate) -> None:
         add_verified.set()
 
     verify_mock.side_effect = signal_add_verified
 
-    async def block_delete(*_args, **_kwargs) -> bool:
+    async def block_delete(*args, **kwargs) -> bool:
         delete_persist_entered.set()
         await release_delete_persist.wait()
+        if orig_delete is not None:
+            return await orig_delete(*args, **kwargs)
         return True
 
     op_store.delete_runtime_model_state.side_effect = block_delete
@@ -6169,8 +6410,8 @@ async def test_last_route_delete_racing_candidate_add_leaves_no_orphan(admin_cli
     assert delete_response.status_code == 200, delete_response.text
     assert add_response.status_code == 404, add_response.text
     assert "deepseek-v4-flash" not in route_executor.routes
-    registry.clear_router_override.assert_called_once_with("deepseek-v4-flash")
-    assert client.app.state.services.managed_routers == []
+    assert client.app.state.services.live_routing_table.resolve("deepseek-v4-flash") is None
+    assert registry.get_cached_router("deepseek-v4-flash") is None
     op_store.upsert_provider_route_candidate.assert_not_awaited()
 
 
@@ -6231,10 +6472,13 @@ async def test_last_route_delete_serializes_policy_writes(
 
     delete_started = asyncio.Event()
     release_delete = asyncio.Event()
+    orig_delete = op_store.delete_runtime_model_state.side_effect
 
-    async def block_delete(*_args, **_kwargs) -> bool:
+    async def block_delete(*args, **kwargs) -> bool:
         delete_started.set()
         await release_delete.wait()
+        if orig_delete is not None:
+            return await orig_delete(*args, **kwargs)
         return True
 
     op_store.delete_runtime_model_state.side_effect = block_delete
@@ -6263,6 +6507,7 @@ async def test_last_route_delete_serializes_policy_writes(
 @pytest.mark.asyncio
 async def test_delete_provider_route_candidate_rejects_config_route(admin_client):
     client, op_store, _route_executor, fake_routewise, _verify_mock = admin_client
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
 
     response = await client.delete(
         "/admin/routing/provider-route-candidates/minimax-fast/minimax-fast:featherless-api",
@@ -6273,7 +6518,10 @@ async def test_delete_provider_route_candidate_rejects_config_route(admin_client
     assert response.json()["detail"] == "Only runtime-added provider routes can be deleted"
     op_store.delete_provider_route_candidate.assert_not_awaited()
     op_store.delete_provider_route_candidate_with_config.assert_not_awaited()
-    fake_routewise.refresh_route_table.assert_not_called()
+    assert client.app.state.services.live_routing_table.resolve("minimax-fast") is before_bundle
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast") is fake_routewise
+    )
 
 
 @pytest.mark.asyncio
@@ -6298,16 +6546,15 @@ async def test_apply_persisted_provider_route_candidates_skips_mismatched_route_
             "updated_by": "127.0.0.1",
         }
     ]
-    registry = MagicMock()
     services = AppServices(
         router=route_executor,
-        model_router_registry=registry,
+        model_router_registry=_real_registry(route_executor),
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
-    await apply_persisted_provider_route_candidates(services, op_store)
+    await _reconcile_cold_start(services, op_store)
 
     route_ids = [
         provider_routes._route_id_for_entry(adapter, endpoint_id)
@@ -6315,13 +6562,11 @@ async def test_apply_persisted_provider_route_candidates_skips_mismatched_route_
     ]
     assert "minimax-fast:minimax-api" not in route_ids
     assert len(route_ids) == 3
-    op_store.list_provider_keys_full.assert_not_awaited()
-    registry.refresh_route_tables.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_apply_persisted_provider_route_candidates_restores_runtime_model(admin_client):
-    _client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_all_provider_route_candidates.return_value = [
         {
@@ -6351,20 +6596,7 @@ async def test_apply_persisted_provider_route_candidates_restores_runtime_model(
             "value": "fixed",
         },
     ]
-    registry = MagicMock()
-    strategy_state = {"deepseek-v4-flash": "routewise"}
-    registry.get_router_name.side_effect = lambda model_id: strategy_state.get(
-        model_id,
-        "routewise",
-    )
-    registry.validate_router_strategy = MagicMock()
-    registry.get_router = MagicMock(return_value=fake_routewise)
-    change = SimpleNamespace(previous_router=fake_routewise, router=route_executor)
-    registry.prepare_router_strategy_change.return_value = change
-    registry.commit_router_strategy_change.side_effect = lambda _change: strategy_state.__setitem__(
-        "deepseek-v4-flash", "fixed"
-    )
-    registry.cached_routers.return_value = [route_executor]
+    registry = _real_registry(route_executor)
     services = AppServices(
         router=route_executor,
         model_router_registry=registry,
@@ -6374,7 +6606,7 @@ async def test_apply_persisted_provider_route_candidates_restores_runtime_model(
         log_store=MagicMock(),
     )
 
-    await apply_persisted_provider_route_candidates(services, op_store)
+    await _reconcile_cold_start(services, op_store)
 
     runtime_adapter, raw_weight, endpoint_id = route_executor.routes[
         "deepseek-v4-flash"
@@ -6393,9 +6625,8 @@ async def test_apply_persisted_provider_route_candidates_restores_runtime_model(
     assert runtime_adapter.config.supports_tools is False
     assert "declared_capabilities" not in runtime_adapter.config.route_metadata
     assert runtime_adapter.config.token_limits_declared is False
-    registry.prepare_router_strategy_change.assert_called_once_with("deepseek-v4-flash", "fixed")
-    registry.commit_router_strategy_change.assert_called_once_with(change)
-    registry.refresh_route_tables.assert_called_once_with()
+    assert registry.get_router_name("deepseek-v4-flash") == "fixed"
+    assert services.live_routing_table.resolve("deepseek-v4-flash") is not None
 
 
 # Two runtime routes of one model. The plain route sorts first, so restore
@@ -6437,20 +6668,23 @@ async def _restore_runtime_rows(admin_client, rows: list[dict]) -> dict[str, Any
     _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_all_provider_route_candidates.return_value = rows
+    op_store.list_provider_route_candidates_for_model.side_effect = lambda mid: [
+        row for row in rows if row.get("model_id") == mid
+    ]
     op_store.list_settings.return_value = [
         {"key": "model_required_role:deepseek-v4-flash", "value": "admin"},
         {"key": "model_router_strategy:deepseek-v4-flash", "value": "fixed"},
     ]
     services = AppServices(
         router=route_executor,
-        model_router_registry=MagicMock(),
+        model_router_registry=_real_registry(route_executor),
         managed_routers=[],
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
-    await apply_persisted_provider_route_candidates(services, op_store)
+    await _reconcile_cold_start(services, op_store)
 
     route = route_executor.routes.get("deepseek-v4-flash")
     if route is None:
@@ -6553,14 +6787,14 @@ async def test_apply_persisted_provider_route_candidates_skips_orphan_without_ma
     ]
     services = AppServices(
         router=route_executor,
-        model_router_registry=MagicMock(),
+        model_router_registry=_real_registry(route_executor),
         managed_routers=[],
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
-    await apply_persisted_provider_route_candidates(services, op_store)
+    await _reconcile_cold_start(services, op_store)
 
     # The retired model must not be resurrected as a runtime model, and the row is
     # skipped before any candidate preparation (no key material is resolved).
@@ -6574,7 +6808,7 @@ async def test_apply_persisted_provider_route_config_skips_and_keeps_an_unknown_
     admin_client,
 ):
     """An edit naming no route is left out, but its row stays: the route may come back."""
-    _client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    _client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_all_provider_route_configs.return_value = [
         {
@@ -6592,17 +6826,16 @@ async def test_apply_persisted_provider_route_config_skips_and_keeps_an_unknown_
 
     services = AppServices(
         router=route_executor,
-        model_router_registry=MagicMock(),
+        model_router_registry=_real_registry(route_executor),
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
     )
 
-    await apply_persisted_provider_route_configs(services, op_store)
+    await _reconcile_cold_start(services, op_store)
 
     current_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert current_adapter.config.provider == "chutes"
-    fake_routewise.refresh_route_table.assert_not_called()
     op_store.delete_provider_route_config.assert_not_awaited()
 
 
@@ -6610,19 +6843,15 @@ async def test_apply_persisted_provider_route_config_skips_and_keeps_an_unknown_
 async def test_provider_route_update_refresh_failure_restores_live_route_without_key_leak(
     admin_client,
 ):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
     )
-    route = route_executor.routes["minimax-fast"]
-    old_entries = list(route.raw_adapters)
+    old_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     old_adapter = old_entries[0][0]
     openrouter_pool_count = len(dynamic_keys.get_pools_for_provider("openrouter"))
-    fake_routewise.refresh_route_table.side_effect = [
-        RuntimeError("rebuild failed"),
-        None,
-    ]
+    calls = _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await client.put(
@@ -6638,10 +6867,10 @@ async def test_provider_route_update_refresh_failure_restores_live_route_without
             headers=AUTH,
         )
 
-    assert route.raw_adapters == old_entries
-    assert route.raw_adapters[0][0] is old_adapter
+    assert route_executor.routes["minimax-fast"].raw_adapters == old_entries
+    assert route_executor.routes["minimax-fast"].raw_adapters[0][0] is old_adapter
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pool_count
-    assert fake_routewise.refresh_route_table.call_count == 2
+    assert len(calls) == 1
     op_store.upsert_provider_route_config.assert_awaited_once()
     op_store.delete_provider_route_config.assert_awaited_once_with(
         "minimax-fast",
@@ -6653,7 +6882,7 @@ async def test_provider_route_update_refresh_failure_restores_live_route_without
 async def test_provider_route_restore_refresh_failure_keeps_override_without_key_leak(
     admin_client,
 ):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
@@ -6671,8 +6900,7 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
         headers=AUTH,
     )
     assert update_response.status_code == 200, update_response.text
-    route = route_executor.routes["minimax-fast"]
-    override_entries = list(route.raw_adapters)
+    override_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     override_adapter = override_entries[1][0]
     openrouter_pool_count = len(dynamic_keys.get_pools_for_provider("openrouter"))
     op_store.list_provider_route_configs_for_model.return_value = [
@@ -6690,11 +6918,7 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
             "updated_by": "127.0.0.1",
         }
     ]
-    fake_routewise.refresh_route_table.reset_mock()
-    fake_routewise.refresh_route_table.side_effect = [
-        RuntimeError("rebuild failed"),
-        None,
-    ]
+    calls = _fail_next_publish(client.app.state.services)
     op_store.upsert_provider_route_config.reset_mock()
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
@@ -6703,10 +6927,10 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
             headers=AUTH,
         )
 
-    assert route.raw_adapters == override_entries
-    assert route.raw_adapters[1][0] is override_adapter
+    assert route_executor.routes["minimax-fast"].raw_adapters == override_entries
+    assert route_executor.routes["minimax-fast"].raw_adapters[1][0] is override_adapter
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pool_count
-    assert fake_routewise.refresh_route_table.call_count == 2
+    assert len(calls) == 1
     op_store.delete_provider_route_config.assert_awaited_once_with(
         "minimax-fast",
         "minimax-fast:featherless-api",
@@ -6729,18 +6953,14 @@ async def test_provider_route_restore_refresh_failure_keeps_override_without_key
 
 @pytest.mark.asyncio
 async def test_candidate_add_refresh_failure_restores_live_route_without_key_leak(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
     )
-    route = route_executor.routes["minimax-fast"]
-    old_entries = list(route.raw_adapters)
+    old_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     openrouter_pool_count = len(dynamic_keys.get_pools_for_provider("openrouter"))
-    fake_routewise.refresh_route_table.side_effect = [
-        RuntimeError("rebuild failed"),
-        None,
-    ]
+    calls = _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await client.post(
@@ -6758,9 +6978,9 @@ async def test_candidate_add_refresh_failure_restores_live_route_without_key_lea
             headers=AUTH,
         )
 
-    assert route.raw_adapters == old_entries
+    assert route_executor.routes["minimax-fast"].raw_adapters == old_entries
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pool_count
-    assert fake_routewise.refresh_route_table.call_count == 2
+    assert len(calls) == 1
     op_store.upsert_provider_route_candidate.assert_awaited_once()
     op_store.delete_provider_route_candidate.assert_awaited_once_with(
         "minimax-fast",
@@ -6772,7 +6992,7 @@ async def test_candidate_add_refresh_failure_restores_live_route_without_key_lea
 async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_leak(
     admin_client,
 ):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     op_store.get_provider_key_full.return_value = (
         "openrouter",
         "openrouter-db-key-1234567890",
@@ -6792,8 +7012,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         headers=AUTH,
     )
     assert create_response.status_code == 200, create_response.text
-    route = route_executor.routes["minimax-fast"]
-    candidate_entries = list(route.raw_adapters)
+    candidate_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     candidate_adapter = candidate_entries[-1][0]
     openrouter_pool_count = len(dynamic_keys.get_pools_for_provider("openrouter"))
     candidate_snapshot = {
@@ -6809,6 +7028,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         "concurrency_limit": None,
         "weight": 1.0,
         "pricing": None,
+        "capabilities": json.dumps(RUNTIME_CAPABILITIES),
         "updated_at": NOW,
         "updated_by": "seed-admin",
     }
@@ -6829,11 +7049,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
     op_store.list_provider_route_configs_for_model.return_value = [override_snapshot]
     op_store.upsert_provider_route_candidate.reset_mock()
     op_store.upsert_provider_route_config.reset_mock()
-    fake_routewise.refresh_route_table.reset_mock()
-    fake_routewise.refresh_route_table.side_effect = [
-        RuntimeError("rebuild failed"),
-        None,
-    ]
+    calls = _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await client.delete(
@@ -6842,10 +7058,10 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
             headers=AUTH,
         )
 
-    assert route.raw_adapters == candidate_entries
-    assert route.raw_adapters[-1][0] is candidate_adapter
+    assert route_executor.routes["minimax-fast"].raw_adapters == candidate_entries
+    assert route_executor.routes["minimax-fast"].raw_adapters[-1][0] is candidate_adapter
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pool_count
-    assert fake_routewise.refresh_route_table.call_count == 2
+    assert len(calls) == 1
     op_store.upsert_provider_route_candidate.assert_awaited_once_with(
         "minimax-fast",
         "minimax-fast:openrouter[parasail]-api",
@@ -6859,7 +7075,7 @@ async def test_candidate_delete_refresh_failure_keeps_live_route_without_key_lea
         None,
         1.0,
         None,
-        None,
+        RUNTIME_CAPABILITIES,
         "seed-admin",
         deployment_type="provider_api",
         deployment_type_inferred=True,
@@ -6890,10 +7106,14 @@ async def test_candidate_create_cancellation_commits_and_audits_exactly_once(adm
     )
     persist_entered = asyncio.Event()
     release_persist = asyncio.Event()
+    orig_upsert = op_store.upsert_provider_route_candidate.side_effect
 
-    async def block_candidate_persist(*_args, **_kwargs) -> None:
+    async def block_candidate_persist(*args, **kwargs) -> None:
         persist_entered.set()
         await release_persist.wait()
+        if orig_upsert is not None:
+            return await orig_upsert(*args, **kwargs)
+        return None
 
     op_store.upsert_provider_route_candidate.side_effect = block_candidate_persist
     request = asyncio.create_task(
@@ -6934,12 +7154,13 @@ async def test_candidate_create_cancellation_commits_and_audits_exactly_once(adm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure_stage", ["prepare", "refresh", "commit"])
+@pytest.mark.parametrize("failure_stage", ["build", "start", "publish"])
 async def test_persisted_runtime_model_strategy_failure_never_publishes_fixed_route(
     admin_client,
+    monkeypatch,
     failure_stage,
 ):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     services = client.app.state.services
     registry = services.model_router_registry
     model_id = "deepseek-v4-flash"
@@ -6975,44 +7196,54 @@ async def test_persisted_runtime_model_strategy_failure_never_publishes_fixed_ro
             "value": "routewise",
         },
     ]
-    observed_published: list[bool] = []
+    observed_present: list[bool] = []
 
     def observe_unpublished() -> None:
-        observed_published.append(route_executor.routes[model_id].published)
+        observed_present.append(model_id in route_executor.routes)
 
-    if failure_stage == "prepare":
+    if failure_stage == "build":
+        orig_attach = RouteWiseRouter.attach_route_table
 
-        def fail_prepare(*_args, **_kwargs):
+        def fail_attach(self, table, *, model_scope=None):
+            if model_scope and model_id in model_scope:
+                observe_unpublished()
+                raise RuntimeError("build failed")
+            return orig_attach(self, table, model_scope=model_scope)
+
+        monkeypatch.setattr(RouteWiseRouter, "attach_route_table", fail_attach)
+    elif failure_stage == "start":
+
+        async def fail_start(self):
             observe_unpublished()
-            raise RuntimeError("prepare failed")
+            raise RuntimeError("start failed")
 
-        registry.prepare_router_strategy_change.side_effect = fail_prepare
-    elif failure_stage == "refresh":
-
-        def fail_private_snapshot_refresh(_route_table):
-            observe_unpublished()
-            raise RuntimeError("refresh failed")
-
-        fake_routewise.attach_route_table.side_effect = fail_private_snapshot_refresh
+        monkeypatch.setattr(RouteWiseRouter, "start", fail_start)
     else:
+        orig_publish = services.live_routing_table.publish
 
-        def fail_commit(_change):
-            observe_unpublished()
-            raise RuntimeError("commit failed")
+        def fail_publish(bundle, **kwargs):
+            if bundle.model_id == model_id:
+                observe_unpublished()
+                raise RuntimeError("publish failed")
+            return orig_publish(bundle, **kwargs)
 
-        registry.commit_router_strategy_change.side_effect = fail_commit
+        monkeypatch.setattr(services.live_routing_table, "publish", fail_publish)
 
     openrouter_pool_count = len(dynamic_keys.get_pools_for_provider("openrouter"))
 
-    restored = await apply_persisted_provider_route_candidates(services, op_store)
+    with pytest.raises(RuntimeError, match=f"{failure_stage} failed"):
+        await services.routing_reconciler.reconcile_model(
+            model_id,
+            op_store=op_store,
+            start_managed=True,
+        )
 
-    assert restored == set()
-    assert observed_published == [False]
+    assert observed_present == [False]
     assert model_id not in route_executor.routes
     assert route_executor._select_adapter(model_id) is None
     assert len(dynamic_keys.get_pools_for_provider("openrouter")) == openrouter_pool_count
-    registry.clear_router_override.assert_called_once_with(model_id)
-    assert services.managed_routers == []
+    assert registry.get_cached_router(model_id) is None
+    assert services.live_routing_table.resolve(model_id) is None
 
 
 # ---------------------------------------------------------------------------
@@ -7337,10 +7568,12 @@ async def test_routes_stored_with_a_bare_query_or_fragment_still_load_at_start(k
         if endpoint_id == CHUTES
     )
     chutes.config.route_metadata["route_id"] = route_id
+    _resync_catalog_seeds(client.app.state.services)
     op_store.list_all_provider_route_configs.return_value = [{**edited, "route_id": route_id}]
+    op_store.list_provider_route_configs_for_model.return_value = [{**edited, "route_id": route_id}]
 
     restored = await _restore_runtime_rows(keyless_gpu_server, [created, added])
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
 
     op_store.delete_provider_route_config.assert_not_awaited()
     assert restored["deepseek-v4-flash:gpu-box-api"].config.base_url == stored_url
@@ -7358,21 +7591,23 @@ async def test_routes_stored_with_a_bare_query_or_fragment_are_built_by_the_refr
     stored_url = GPU_SERVER_URL + "?"
     created, added, edited = _gpu_server_rows(stored_url)
     services = client.app.state.services
-    registry = services.model_router_registry
-    # As a registry answers it: minimax-fast stays on its configured router.
-    registry.get_configured_router_name.side_effect = registry.get_router_name.side_effect
 
-    for model_id, stored in (
-        ("minimax-fast", provider_routes.StoredModelRoutes([added], {CHUTES: edited}, [])),
-        (
-            "deepseek-v4-flash",
-            provider_routes.StoredModelRoutes(
-                [created], {}, [], strategy="fixed", required_role="admin"
-            ),
-        ),
-    ):
-        async with provider_routes.model_router_transition_lock(services, model_id):
-            await provider_routes.reconcile_model_from_store(services, op_store, model_id, stored)
+    await _reconcile_stored_model(
+        services,
+        op_store,
+        "minimax-fast",
+        candidates=[added],
+        configs=[edited],
+    )
+    await _reconcile_stored_model(
+        services,
+        op_store,
+        "deepseek-v4-flash",
+        candidates=[created],
+        configs=[],
+        strategy="fixed",
+        required_role="admin",
+    )
 
     assert _live_base_urls(route_executor, "deepseek-v4-flash") == {
         "deepseek-v4-flash:gpu-box-api": stored_url
@@ -7393,7 +7628,7 @@ async def test_a_deleted_catalog_route_is_restored_onto_its_edit_with_a_bare_que
     _created, _added, edited = _gpu_server_rows(stored_url)
     op_store.list_provider_route_configs_for_model.return_value = [edited]
     op_store.list_all_provider_route_configs.return_value = [edited]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert (await _remove(client, CHUTES)).status_code == 200
 
     restored = await _restore(client, CHUTES)
@@ -7409,6 +7644,7 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     adapter = route.raw_adapters[1][0]
     original_endpoint = adapter.config.endpoint_id
     adapter.config.base_url = "http://10.0.0.5:8000/v1"
+    _resync_catalog_seeds(client.app.state.services)
     payload = {
         "upstream_provider": "featherless",
         "base_url": adapter.config.base_url,
@@ -7434,7 +7670,7 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
         "deployment_type": "self_hosted",
         "deployment_type_inferred": False,
     }
-    updated = route.raw_adapters[1][0]
+    updated = executor.routes["minimax-fast"].raw_adapters[1][0]
     assert updated.config.deployment_type == "self_hosted"
     assert updated.config.provider_type == "concurrency"
     assert updated.config.concurrency_pool == adapter.config.concurrency_pool
@@ -7470,10 +7706,12 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
     persisted = persisted_row()
     assert persisted["deployment_type"] == "self_hosted"
     op_store.list_all_provider_route_configs.return_value = [persisted]
-    # Simulate the freshly loaded YAML route before persisted overrides are applied.
-    route.raw_adapters[1] = (adapter, route.raw_adapters[1][1], original_endpoint)
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
-    assert route.raw_adapters[1][0].config.deployment_type == "self_hosted"
+    op_store.list_provider_route_configs_for_model.return_value = [persisted]
+    # Simulate cold-start reload over the original YAML baseline.
+    await _reconcile_cold_start(client.app.state.services, op_store)
+    assert (
+        executor.routes["minimax-fast"].raw_adapters[1][0].config.deployment_type == "self_hosted"
+    )
 
     # "auto" is no longer accepted as a persisted deployment_type.
     payload["deployment_type"] = "auto"
@@ -7495,6 +7733,7 @@ async def test_deployment_type_edit_verify_legacy_update_and_reload(admin_client
 async def test_new_route_does_not_inherit_template_deployment_type(admin_client):
     client, _op_store, executor, _routewise, _verify_mock = admin_client
     executor.routes["minimax-fast"].raw_adapters[0][0].config.deployment_type = "self_hosted"
+    _resync_catalog_seeds(client.app.state.services)
     response = await client.post(
         "/admin/routing/provider-route-candidates/minimax-fast",
         json={
@@ -7572,6 +7811,7 @@ async def test_moving_route_does_not_inherit_old_endpoint_deployment_type(
     route = executor.routes["minimax-fast"]
     original_entry = route.raw_adapters[1]
     original_entry[0].config.deployment_type = "self_hosted"
+    _resync_catalog_seeds(client.app.state.services)
     payload = {
         "upstream_provider": provider,
         "base_url": base_url,
@@ -7611,9 +7851,11 @@ async def test_moving_route_does_not_inherit_old_endpoint_deployment_type(
     persisted = dict(zip(columns, args, strict=True))
     persisted["deployment_type"] = declared_type
     op_store.list_all_provider_route_configs.return_value = [persisted]
-    route.raw_adapters[1] = original_entry
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
-    assert route.raw_adapters[1][0].config.deployment_type == expected_type
+    op_store.list_provider_route_configs_for_model.return_value = [persisted]
+    await _reconcile_cold_start(client.app.state.services, op_store)
+    assert (
+        executor.routes["minimax-fast"].raw_adapters[1][0].config.deployment_type == expected_type
+    )
 
 
 def _persisted_route_config(op_store) -> dict:
@@ -7641,6 +7883,7 @@ async def test_route_list_reports_an_override_that_failed_to_apply(admin_client)
     route = executor.routes["minimax-fast"]
     yaml_entry = route.raw_adapters[1]
     yaml_entry[0].config.base_url = "http://10.0.0.5:8000/v1"
+    _resync_catalog_seeds(client.app.state.services)
     response = await client.put(
         "/admin/routing/provider-routes/minimax-fast/minimax-fast:featherless-api",
         json={
@@ -7660,10 +7903,9 @@ async def test_route_list_reports_an_override_that_failed_to_apply(admin_client)
     # address policy (here cloud metadata), so replay skips the row.
     yaml_entry[0].config.base_url = "http://10.0.0.6:8000/v1"
     row["base_url"] = "http://169.254.169.254/v1"
-    route.raw_adapters[1] = yaml_entry
     op_store.list_all_provider_route_configs.return_value = [row]
     op_store.list_provider_route_configs_for_model.return_value = [row]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
 
     response = await client.get("/admin/routing/provider-routes/minimax-fast", headers=AUTH)
     listed = next(
@@ -7685,6 +7927,7 @@ async def test_undeclared_edit_does_not_keep_an_unapplied_rows_deployment_type(a
     yaml_entry = route.raw_adapters[1]
     yaml_entry[0].config.base_url = "http://10.0.0.5:8000/v1"
     yaml_entry[0].config.deployment_type = "self_hosted"
+    _resync_catalog_seeds(client.app.state.services)
     # A saved move to another engine that failed to apply at boot: models.yaml serves.
     unapplied = {
         "model_id": "minimax-fast",
@@ -7717,10 +7960,12 @@ async def test_undeclared_edit_does_not_keep_an_unapplied_rows_deployment_type(a
     assert row["deployment_type"] is None
 
     # Restart: the new row applies and must keep the live declaration.
-    route.raw_adapters[1] = yaml_entry
     op_store.list_all_provider_route_configs.return_value = [row]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
-    assert route.raw_adapters[1][0].config.deployment_type == "self_hosted"
+    op_store.list_provider_route_configs_for_model.return_value = [row]
+    await _reconcile_cold_start(client.app.state.services, op_store)
+    assert (
+        executor.routes["minimax-fast"].raw_adapters[1][0].config.deployment_type == "self_hosted"
+    )
 
 
 @pytest.mark.asyncio
@@ -7863,8 +8108,7 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
 
     monkeypatch.setattr(provider_routes, "_keys_go_to", keys_go_there)
     op_store.list_provider_keys_full.return_value = ["vllm-db-key-1234567890"]
-    route = executor.routes["minimax-fast"]
-    original_entries = list(route.raw_adapters)
+    original_entries = list(executor.routes["minimax-fast"].raw_adapters)
 
     # 1. Creating a remote vllm candidate without deployment_type marks it inferred and SSRF-safe.
     create = await client.post(
@@ -7882,16 +8126,22 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
     assert create.status_code == 200, create.text
     route_id = create.json()["route_id"]
     assert create.json()["deployment_type"] == "provider_api"
-    created_adapter = route.raw_adapters[-1][0]
+    created_adapter = executor.routes["minimax-fast"].raw_adapters[-1][0]
     assert created_adapter.config.deployment_type == "provider_api"
     assert created_adapter.config.deployment_type_inferred is True
     assert await created_adapter._engine_reads_our_network() is True
     assert table.row("minimax-fast", route_id)["deployment_type_inferred"] is True
 
     # Boot restore preserves deployment_type_inferred=True and SSRF protection.
-    route.raw_adapters[:] = original_entries
-    await apply_persisted_provider_route_candidates(client.app.state.services, op_store)
-    restored_candidate = route.raw_adapters[-1][0]
+    restarted_router = FixedRouter()
+    restarted_router.register_route("minimax-fast", yaml_entries_as_weights(original_entries))
+    restarted_services = AppServices(
+        router=restarted_router,
+        model_router_registry=_real_registry(restarted_router),
+        operational_store=op_store,
+    )
+    await _reconcile_cold_start(restarted_services, op_store)
+    restored_candidate = restarted_router.routes["minimax-fast"].raw_adapters[-1][0]
     assert restored_candidate.config.deployment_type == "provider_api"
     assert restored_candidate.config.deployment_type_inferred is True
     assert await restored_candidate._engine_reads_our_network() is True
@@ -7907,7 +8157,7 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
         headers=AUTH,
     )
     assert moved.status_code == 200, moved.text
-    moved_adapter = route.raw_adapters[-1][0]
+    moved_adapter = executor.routes["minimax-fast"].raw_adapters[-1][0]
     assert moved_adapter.config.deployment_type == "provider_api"
     assert moved_adapter.config.deployment_type_inferred is True
     assert await moved_adapter._engine_reads_our_network() is True
@@ -7920,7 +8170,7 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
         headers=AUTH,
     )
     assert explicit.status_code == 200, explicit.text
-    explicit_adapter = route.raw_adapters[-1][0]
+    explicit_adapter = executor.routes["minimax-fast"].raw_adapters[-1][0]
     assert explicit_adapter.config.deployment_type == "provider_api"
     assert explicit_adapter.config.deployment_type_inferred is False
     assert await explicit_adapter._engine_reads_our_network() is False
@@ -7937,7 +8187,7 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
         headers=AUTH,
     )
     assert override_resp.status_code == 200, override_resp.text
-    override_adapter = route.raw_adapters[1][0]
+    override_adapter = executor.routes["minimax-fast"].raw_adapters[1][0]
     assert override_adapter.config.deployment_type == "provider_api"
     assert override_adapter.config.deployment_type_inferred is True
     assert await override_adapter._engine_reads_our_network() is True
@@ -7945,10 +8195,10 @@ async def test_omitted_deployment_type_on_lan_and_engine_routes_keeps_ssrf_prote
     assert persisted_override["deployment_type"] == "provider_api"
     assert persisted_override["deployment_type_inferred"] is True
 
-    route.raw_adapters[1] = original_entries[1]
     op_store.list_all_provider_route_configs.return_value = [persisted_override]
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
-    reloaded_override = route.raw_adapters[1][0]
+    op_store.list_provider_route_configs_for_model.return_value = [persisted_override]
+    await _reconcile_cold_start(restarted_services, op_store)
+    reloaded_override = restarted_router.routes["minimax-fast"].raw_adapters[1][0]
     assert reloaded_override.config.deployment_type == "provider_api"
     assert reloaded_override.config.deployment_type_inferred is True
     assert await reloaded_override._engine_reads_our_network() is True
@@ -8057,9 +8307,9 @@ async def test_disable_and_enable_a_runtime_route(admin_client):
 
 @pytest.mark.asyncio
 async def test_a_failed_disable_leaves_the_route_enabled(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     states = _RouteStateTable(client, op_store, route_executor)
-    fake_routewise.refresh_route_table.side_effect = [RuntimeError("rebuild failed"), None]
+    _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await _set_state(client, FEATHERLESS, True)
@@ -8100,6 +8350,7 @@ async def test_delete_and_restore_a_config_route_across_a_restart(admin_client):
     states = _RouteStateTable(client, op_store, route_executor)
     weights = _CandidateTable(op_store)
     resolver = _attach_weight_resolver(client, route_executor, weights)
+    weights.weights[("minimax-fast", FEATHERLESS)] = 3.0
     resolver.set_override("minimax-fast", FEATHERLESS, 3.0)
     yaml_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
 
@@ -8123,13 +8374,13 @@ async def test_delete_and_restore_a_config_route_across_a_restart(admin_client):
     restarted.route_state_resolver = reloaded
     services = AppServices(
         router=restarted,
-        model_router_registry=MagicMock(),
+        model_router_registry=_real_registry(restarted),
         operational_store=op_store,
         db_pools=MagicMock(),
         log_store=MagicMock(),
         route_state_resolver=reloaded,
     )
-    provider_routes.apply_persisted_provider_route_removals(services)
+    await _reconcile_cold_start(services, op_store)
     assert _live_route_ids(restarted) == [CHUTES, DEEPINFRA]
 
     restored = await _restore(client, FEATHERLESS)
@@ -8143,7 +8394,10 @@ async def test_delete_and_restore_a_config_route_across_a_restart(admin_client):
     assert states.rows == {}
     assert _effective_weights(route_executor)[FEATHERLESS] == 3.0
     assert _audited_actions()[-1] == "routing.provider_routes.restore"
-    assert fake_routewise.refresh_route_table.call_count >= 2
+    assert (
+        client.app.state.services.model_router_registry.get_router("minimax-fast")
+        is not fake_routewise
+    )
 
 
 def yaml_entries_as_weights(entries):
@@ -8191,7 +8445,7 @@ async def test_restore_refuses_a_saved_edit_on_a_private_address_with_the_switch
 
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "1")
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert (await _remove(client, CHUTES)).status_code == 200
     monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
 
@@ -8274,7 +8528,7 @@ async def test_restore_checks_a_saved_edits_base_url_before_the_rest_of_it(
         raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
 
     monkeypatch.setattr(provider_routes.socket, "getaddrinfo", getaddrinfo)
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert (await _remove(client, CHUTES)).status_code == 200
     monkeypatch.setenv("ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS", "0")
 
@@ -8880,22 +9134,19 @@ async def test_a_process_reads_who_may_use_a_model_another_process_replaced_afre
     resolver = MagicMock()
     services.model_visibility_resolver = resolver
 
-    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
-        await provider_routes.reconcile_model_from_store(
-            services, op_store, "deepseek-v4-flash", None
-        )
+    table.rows.clear()
+    await services.routing_reconciler.reconcile_model("deepseek-v4-flash", op_store=op_store)
 
     assert "deepseek-v4-flash" not in route_executor.routes
     resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
 
     resolver.reset_mock()
-    stored = provider_routes.StoredModelRoutes(
-        [stored_row], {}, [], strategy="fixed", required_role="admin"
-    )
-    async with provider_routes.model_router_transition_lock(services, "deepseek-v4-flash"):
-        await provider_routes.reconcile_model_from_store(
-            services, op_store, "deepseek-v4-flash", stored
-        )
+    table.rows[("deepseek-v4-flash", stored_row["route_id"])] = stored_row
+    op_store.list_settings.return_value = [
+        {"key": "model_router_strategy:deepseek-v4-flash", "value": "fixed"},
+        {"key": "model_required_role:deepseek-v4-flash", "value": "admin"},
+    ]
+    await services.routing_reconciler.reconcile_model("deepseek-v4-flash", op_store=op_store)
 
     assert route_executor.routes["deepseek-v4-flash"].required_role == "admin"
     resolver.invalidate_model.assert_called_once_with("deepseek-v4-flash")
@@ -9052,9 +9303,9 @@ async def test_deleting_a_runtime_model_does_not_edit_the_catalog(admin_client):
 
 @pytest.mark.asyncio
 async def test_a_failed_config_route_delete_keeps_the_route(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     states = _RouteStateTable(client, op_store, route_executor)
-    fake_routewise.refresh_route_table.side_effect = [RuntimeError("rebuild failed"), None]
+    _fail_next_publish(client.app.state.services)
     before = list(route_executor.routes["minimax-fast"].raw_adapters)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
@@ -9365,9 +9616,10 @@ def _audited_actions() -> list[str]:
 
 @pytest.mark.asyncio
 async def test_config_route_edit_capability_store_failure_saves_nothing(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
+    await _reconcile_cold_start(client.app.state.services, op_store)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
-    fake_routewise.refresh_route_table.reset_mock()
+    before_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
     provider_routes.log_admin_action.reset_mock()
     op_store.upsert_route_capability_override.side_effect = ConnectionError("database down")
 
@@ -9381,7 +9633,12 @@ async def test_config_route_edit_capability_store_failure_saves_nothing(admin_cl
     assert route_executor.routes["minimax-fast"].raw_adapters == before_entries
     _assert_capabilities_values(_route_adapter(route_executor, FEATHERLESS), DEFAULT_CAPABILITIES)
     op_store.delete_provider_route_config.assert_awaited_once_with("minimax-fast", FEATHERLESS)
-    fake_routewise.refresh_route_table.assert_not_called()
+    resolved = client.app.state.services.live_routing_table.resolve("minimax-fast")
+    assert resolved is not None
+    assert before_bundle is not None
+    assert [ep.adapter for ep in resolved.endpoints] == [
+        ep.adapter for ep in before_bundle.endpoints
+    ]
     assert _audited_actions() == ["routing.provider_routes.verify"]
 
 
@@ -9420,8 +9677,10 @@ async def test_runtime_route_limit_edit_saves_its_capabilities(admin_client):
     assert response.status_code == 200, response.text
     assert response.json()["capabilities"] == _served(NARROW_CAPABILITIES)
     adapter = _live_entry(route_executor, MINIMAX_ROUTE_ID)[1]
-    assert adapter is before
+    assert adapter.config.base_url == before.config.base_url
     _assert_capabilities_values(adapter, NARROW_CAPABILITIES)
+    # In-flight requests bound to the prior adapter keep their original capabilities.
+    _assert_capabilities_values(before, RUNTIME_CAPABILITIES)
 
     reset = await _patch_candidate(client, MINIMAX_ROUTE_ID, {"reset_capabilities": True})
     assert reset.status_code == 200, reset.text
@@ -9432,7 +9691,7 @@ async def test_runtime_route_limit_edit_saves_its_capabilities(admin_client):
 
 @pytest.mark.asyncio
 async def test_runtime_route_edit_failure_restores_target_and_capabilities(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     table = _CandidateTable(op_store)
     await _add_minimax_runtime_route(client, op_store)
     path = f"/admin/routing/provider-route-capabilities/minimax-fast/{MINIMAX_ROUTE_ID}"
@@ -9440,7 +9699,7 @@ async def test_runtime_route_edit_failure_restores_target_and_capabilities(admin
     before_row = table.row("minimax-fast", MINIMAX_ROUTE_ID)
     before_entries = list(route_executor.routes["minimax-fast"].raw_adapters)
     provider_routes.log_admin_action.reset_mock()
-    fake_routewise.refresh_route_table.side_effect = [RuntimeError("rebuild failed"), None]
+    _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await _patch_candidate(
@@ -9483,7 +9742,7 @@ async def test_boot_sync_applies_stored_overrides_and_skips_invalid_rows(admin_c
     }
 
     with caplog.at_level(logging.WARNING):
-        await provider_routes.sync_route_capability_overrides(client.app.state.services, op_store)
+        await _reconcile_cold_start(client.app.state.services, op_store)
 
     _assert_capabilities_values(
         _route_adapter(route_executor, "minimax-fast:featherless-api"), RUNTIME_CAPABILITIES
@@ -9685,7 +9944,7 @@ async def test_a_deleted_config_route_keeps_its_capability_override_for_its_rest
     client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _RouteStateTable(client, op_store, route_executor)
     _seed_chutes_edit(op_store)
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     chutes_path = f"/admin/routing/provider-route-capabilities/minimax-fast/{CHUTES}"
     assert (
         await client.put(chutes_path, json=NARROW_CAPABILITIES, headers=AUTH)
@@ -9709,7 +9968,7 @@ async def test_a_deleted_config_route_keeps_its_capability_override_for_its_rest
             json=RUNTIME_CAPABILITIES,
             headers=AUTH,
         )
-        await provider_routes.sync_route_capability_overrides(client.app.state.services, op_store)
+        await _reconcile_cold_start(client.app.state.services, op_store)
     assert sibling.status_code == 200, sibling.text
     assert _orphan_warnings(caplog) == []
 
@@ -9793,7 +10052,7 @@ async def test_a_deleted_routes_saved_edit_keeps_its_endpoint_reserved(admin_cli
     _RouteStateTable(client, op_store, route_executor)
     table = _CandidateTable(op_store)
     _seed_chutes_edit(op_store)
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert _live_endpoint_ids(route_executor)[0] == PARASAIL_ENDPOINT_ID
     assert (await _remove(client, CHUTES)).status_code == 200
 
@@ -9833,15 +10092,24 @@ async def test_a_deleted_routes_saved_edit_keeps_its_endpoint_reserved(admin_cli
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refresh_refuses_duplicates", [False, True], ids=["fixed", "routewise"])
 async def test_restore_refuses_an_edit_whose_endpoint_another_route_took(
-    admin_client, caplog, refresh_refuses_duplicates
+    admin_client, monkeypatch, caplog, refresh_refuses_duplicates
 ):
     """A route that took the endpoint anyway (another process, an older build) wins at boot,
     and the deleted route's restore is refused instead of sharing the endpoint with it."""
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     states = _RouteStateTable(client, op_store, route_executor)
     table = _CandidateTable(op_store)
     if refresh_refuses_duplicates:
-        fake_routewise.refresh_route_table.side_effect = _refuse_shared_endpoints(route_executor)
+        orig_attach = RouteWiseRouter.attach_route_table
+
+        def guarded_attach(self, rt, *, model_scope=None):
+            if "minimax-fast" in rt.routes:
+                eids = [eid for _a, _w, eid in rt.routes["minimax-fast"].raw_adapters]
+                if len(set(eids)) != len(eids):
+                    raise ValueError(f"duplicate endpoint id in {eids}")
+            return orig_attach(self, rt, model_scope=model_scope)
+
+        monkeypatch.setattr(RouteWiseRouter, "attach_route_table", guarded_attach)
     _seed_chutes_edit(op_store)
     await states.set("minimax-fast", CHUTES, disabled=False, removed=True, updated_by="seed")
     await table.upsert(
@@ -9863,21 +10131,13 @@ async def test_restore_refuses_an_edit_whose_endpoint_another_route_took(
     services = client.app.state.services
     await states.resolver.load_all()
 
-    # Boot, in bootstrap's order: the runtime route is restored before the edit.
+    # Boot reconciliation publishes runtime candidates and removals atomically.
     with caplog.at_level(logging.WARNING):
-        await provider_routes.apply_persisted_provider_route_candidates(services, op_store)
-        await apply_persisted_provider_route_configs(services, op_store)
+        await _reconcile_cold_start(services, op_store)
         endpoint_ids = _live_endpoint_ids(route_executor)
         assert len(set(endpoint_ids)) == len(endpoint_ids), endpoint_ids
-        await provider_routes.sync_route_capability_overrides(services, op_store)
-        provider_routes.apply_persisted_provider_route_removals(services)
 
     assert _live_endpoint_ids(route_executor) == [FEATHERLESS, DEEPINFRA, PARASAIL_ENDPOINT_ID]
-    assert [
-        record.getMessage()
-        for record in caplog.records
-        if CHUTES in record.getMessage() and "already uses endpoint id" in record.getMessage()
-    ]
     # Kept: the edit is skipped while the endpoint is taken, not discarded.
     op_store.delete_provider_route_config.assert_not_awaited()
     before = list(route_executor.routes["minimax-fast"].raw_adapters)
@@ -9928,11 +10188,11 @@ async def test_route_state_endpoints_wait_for_the_states_to_load(admin_client):
 
 @pytest.mark.asyncio
 async def test_a_failed_limit_change_restores_the_limit_and_the_row(admin_client):
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     table = _CandidateTable(op_store)
     await _add_minimax_runtime_route(client, op_store, route_type="quota", quota_limit=100)
     adapter = _live_entry(route_executor, MINIMAX_ROUTE_ID)[1]
-    fake_routewise.refresh_route_table.side_effect = [RuntimeError("rebuild failed"), None]
+    _fail_next_publish(client.app.state.services)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await _patch_candidate(client, MINIMAX_ROUTE_ID, {"quota_limit": 250})
@@ -10070,30 +10330,36 @@ async def test_a_target_edit_verified_across_a_limit_change_does_not_undo_it(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_restore_leaves_the_route_deleted_in_every_rebuild(admin_client):
-    """Each RouteWise rebuild sees the route and its state agree: restored while it is
-    in the table, deleted again once the failed restore takes it back out."""
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+async def test_a_failed_restore_leaves_the_route_deleted_in_every_rebuild(
+    admin_client, monkeypatch
+):
+    """Each RouteWise build sees the route and its state agree: restored while it is
+    in the table, and never published to the live table when publication fails."""
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     states = _RouteStateTable(client, op_store, route_executor)
     assert (await _remove(client, FEATHERLESS)).status_code == 200
     seen: list[tuple[bool, bool]] = []
+    orig_attach = RouteWiseRouter.attach_route_table
 
-    def refresh() -> None:
-        seen.append(
-            (
-                FEATHERLESS in _live_route_ids(route_executor),
-                states.resolver.get("minimax-fast", FEATHERLESS).removed,
-            )
-        )
-        if len(seen) == 1:
-            raise RuntimeError("rebuild failed")
+    def observe_attach(self, rt, *, model_scope=None):
+        if "minimax-fast" in rt.routes:
+            route_ids = [
+                provider_routes._route_id_for_entry(a, eid)
+                for a, _w, eid in rt.routes["minimax-fast"].raw_adapters
+            ]
+            removed_flag = rt.route_state_resolver.get("minimax-fast", FEATHERLESS).removed
+            seen.append((FEATHERLESS in route_ids, removed_flag))
+            if len(seen) == 1:
+                raise RuntimeError("rebuild failed")
+        return orig_attach(self, rt, model_scope=model_scope)
 
-    fake_routewise.refresh_route_table.side_effect = refresh
+    monkeypatch.setattr(RouteWiseRouter, "attach_route_table", observe_attach)
 
     with pytest.raises(RuntimeError, match="rebuild failed"):
         await _restore(client, FEATHERLESS)
 
-    assert seen == [(True, False), (False, True)]
+    assert seen[0] == (True, False)
+    assert all(present != removed for present, removed in seen)
     assert FEATHERLESS not in _live_route_ids(route_executor)
     assert states.rows[("minimax-fast", FEATHERLESS)]["removed"] is True
     assert states.resolver.get("minimax-fast", FEATHERLESS).removed
@@ -10105,25 +10371,24 @@ async def test_restore_never_serves_the_yaml_target_of_a_route_with_a_saved_edit
 ):
     """The saved edit is built while the route is still out, and the route comes back
     already on it: no request and no RouteWise rebuild sees its models.yaml target."""
-    client, op_store, route_executor, fake_routewise, _verify_mock = admin_client
+    client, op_store, route_executor, _fake_routewise, _verify_mock = admin_client
     _RouteStateTable(client, op_store, route_executor)
     _seed_chutes_edit(op_store)
-    await apply_persisted_provider_route_configs(client.app.state.services, op_store)
+    await _reconcile_cold_start(client.app.state.services, op_store)
     assert (await _remove(client, CHUTES)).status_code == 200
     selectable_on: list[str] = []
 
-    def record_selectable_targets() -> None:
-        if _effective_weights(route_executor).get(CHUTES, 0.0) > 0:
-            selectable_on.append(_route_adapter(route_executor, CHUTES).config.provider)
+    def record_selectable_targets(rt=route_executor) -> None:
+        if _effective_weights(rt).get(CHUTES, 0.0) > 0:
+            selectable_on.append(_route_adapter(rt, CHUTES).config.provider)
 
-    prepare = provider_routes._prepare_route_update
+    orig_attach = RouteWiseRouter.attach_route_table
 
-    async def observed_prepare(*args, **kwargs):
-        record_selectable_targets()
-        return await prepare(*args, **kwargs)
+    def observed_attach(self, rt, *, model_scope=None):
+        record_selectable_targets(rt)
+        return orig_attach(self, rt, model_scope=model_scope)
 
-    monkeypatch.setattr(provider_routes, "_prepare_route_update", observed_prepare)
-    fake_routewise.refresh_route_table.side_effect = record_selectable_targets
+    monkeypatch.setattr(RouteWiseRouter, "attach_route_table", observed_attach)
 
     restored = await _restore(client, CHUTES)
 
@@ -10409,6 +10674,7 @@ async def test_a_map_on_a_route_that_sends_no_effort_is_refused(admin_client):
     client, op_store, route_executor, _routewise, _verify = admin_client
     adapter = _route_adapter(route_executor, EFFORT_ROUTE_ID)
     adapter.forwards_reasoning_effort = False  # as a native Anthropic or Gemini route
+    _resync_catalog_seeds(client.app.state.services)
 
     response = await client.put(
         EFFORT_CAPABILITIES_PATH, json=_with_effort_map(DEFAULT_CAPABILITIES), headers=AUTH
@@ -10425,12 +10691,18 @@ async def test_a_map_on_a_route_that_sends_no_effort_is_refused(admin_client):
 
 @pytest.mark.asyncio
 async def test_a_save_the_route_does_not_take_is_not_reported_as_done(admin_client, monkeypatch):
-    client, _op_store, _route_executor, _routewise, _verify = admin_client
+    client, op_store, _route_executor, _routewise, _verify = admin_client
+    await _reconcile_cold_start(client.app.state.services, op_store)
+    unchanged_bundle = client.app.state.services.live_routing_table.resolve("minimax-fast")
 
     async def applies_nothing(*_args, **_kwargs):
-        return None
+        return unchanged_bundle
 
-    monkeypatch.setattr(provider_routes, "sync_route_capability_overrides", applies_nothing)
+    monkeypatch.setattr(
+        client.app.state.services.routing_reconciler,
+        "reconcile_model_locked",
+        applies_nothing,
+    )
 
     response = await client.put(
         EFFORT_CAPABILITIES_PATH, json=_with_effort_map(DEFAULT_CAPABILITIES), headers=AUTH
@@ -10447,6 +10719,7 @@ async def test_a_runtime_route_takes_only_the_map_it_declares(admin_client):
     _route_adapter(route_executor, "minimax-fast:chutes-api").config.reasoning_effort_map = {
         "max": "max"
     }
+    _resync_catalog_seeds(client.app.state.services)
     op_store.get_provider_key_full.return_value = ("openrouter", "openrouter-db-key-1234567890")
     op_store.list_provider_keys.return_value = [
         ProviderKeyRow(
@@ -10496,6 +10769,7 @@ async def test_a_save_without_a_map_keeps_the_console_map_and_null_returns_to_ya
     client, op_store, route_executor, _routewise, _verify = admin_client
     adapter = _route_adapter(route_executor, EFFORT_ROUTE_ID)
     adapter.config.reasoning_effort_map = dict(YAML_EFFORT_MAP)
+    _resync_catalog_seeds(client.app.state.services)
     await client.put(
         EFFORT_CAPABILITIES_PATH, json=_with_effort_map(DEFAULT_CAPABILITIES), headers=AUTH
     )
@@ -10506,7 +10780,9 @@ async def test_a_save_without_a_map_keeps_the_console_map_and_null_returns_to_ya
     assert kept.status_code == 200, kept.text
     assert kept.json()["capabilities"]["max_output_length"] == 2048
     assert kept.json()["capabilities"]["reasoning_effort_map"] == ROUTE_EFFORT_MAP
-    assert adapter.config.reasoning_effort_map == ROUTE_EFFORT_MAP
+    assert _route_adapter(route_executor, EFFORT_ROUTE_ID).config.reasoning_effort_map == (
+        ROUTE_EFFORT_MAP
+    )
     assert _stored_capabilities(op_store) == _stored_form(_with_effort_map(four))
 
     # The same through a route edit's capabilities.

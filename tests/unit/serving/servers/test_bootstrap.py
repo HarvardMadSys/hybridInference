@@ -764,8 +764,11 @@ models:
                     + ",".join(sorted(model_ids_by_router.get(id(routewise_routers[0]), set())))
                 )
 
-        async def record_provider_route_config_restore(*_args):
-            events.append("configs")
+        async def record_reconcile_all(self_rec, **_kwargs):
+            assert _kwargs.get("start_managed") is False
+            assert _kwargs.get("is_cold_start") is True
+            events.append("reconcile_all")
+            return set()
 
         with (
             patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
@@ -791,19 +794,8 @@ models:
             patch("serving.servers.bootstrap.email_scheduler.get_scheduler", return_value=None),
             patch("serving.adapters.dynamic_keys.apply_db_keys_at_boot", new=AsyncMock()),
             patch(
-                "serving.servers.routers.admin.provider_routes."
-                "apply_persisted_model_router_strategy_overrides",
-                new=AsyncMock(),
-            ),
-            patch(
-                "serving.servers.routers.admin.provider_routes."
-                "apply_persisted_provider_route_candidates",
-                new=AsyncMock(return_value={"runtime-m"}),
-            ),
-            patch(
-                "serving.servers.routers.admin.provider_routes."
-                "apply_persisted_provider_route_configs",
-                new=AsyncMock(side_effect=record_provider_route_config_restore),
+                "serving.routing_runtime.reconciler.RoutingReconciler.reconcile_all",
+                new=record_reconcile_all,
             ),
             patch(
                 "serving.servers.bootstrap._bootstrap_routewise_from_logs",
@@ -813,7 +805,7 @@ models:
             services = await bootstrap.initialize()
 
         assert services.managed_routers == [runtime_routewise]
-        assert events == ["configs", "bootstrap:runtime-m", "settings", "start"]
+        assert events == ["reconcile_all", "bootstrap:runtime-m", "settings", "start"]
         assert bootstrap_logs.await_count == 1
         runtime_call = bootstrap_logs.await_args_list[0]
         assert runtime_call.args[0] is log_store
@@ -1231,11 +1223,6 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
         "list_settings",
     ):
         setattr(store, name, AsyncMock(return_value=[]))
-    refresh_loops: list[dict] = []
-
-    async def record_refresh_loop(resolver, registry, **kwargs):
-        refresh_loops.append({"resolver": resolver, **kwargs})
-
     with (
         patch("serving.servers.bootstrap._init_db_pools", return_value=db_pools),
         patch(
@@ -1247,10 +1234,6 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
         patch("serving.servers.bootstrap.CachedOperationalStore", return_value=store),
         patch("serving.servers.bootstrap.ResponseStore", return_value=AsyncMock()),
         patch("serving.servers.bootstrap.BatchStore", return_value=AsyncMock()),
-        patch(
-            "serving.servers.bootstrap._refresh_route_state_snapshots",
-            new=record_refresh_loop,
-        ),
     ):
         services = await bootstrap.initialize()
         for _ in range(10):
@@ -1259,14 +1242,22 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
     resolver = services.route_state_resolver
     assert resolver is not None
     assert services.router.route_state_resolver is resolver
+    # Unified polling spawns none of the five legacy per-resolver tasks.
+    assert services.route_state_refresh_task is None
+    assert services.weight_override_refresh_task is None
+    assert services.disabled_provider_refresh_task is None
+    assert services.offload_route_refresh_task is None
+    assert services.routewise_settings_refresh_task is None
     # Writes wait for a snapshot they can trust; routing reads the empty one.
     assert resolver.ready is False
-    (loop,) = refresh_loops
-    assert loop["resolver"] is resolver
-    apply_removals = loop["apply_removals"]
-    assert apply_removals is not None
+    assert services.routing_sync is not None
+    assert services.routing_sync.late_route_removals is not None
 
-    # The read recovers: the loop reloads the states, then runs the removals.
+    # The read recovers: RoutingSynchronizer housekeeping reloads states and runs removals.
+    # Detach the stub object() config pool so housekeeping reads from the mocked store.
+    from serving.config import app_config as _app_config
+
+    _app_config.attach(None)
     services.router.register_route(
         "m", [(_RouteAdapter("m:first-api"), 1.0), (_RouteAdapter("m:deleted-api"), 1.0)]
     )
@@ -1275,32 +1266,31 @@ async def test_initialize_keeps_route_states_when_their_first_load_fails(mock_en
             {"model_id": "m", "route_id": "m:deleted-api", "disabled": False, "removed": True}
         ]
     )
-    assert await resolver.load_all() is True
+    await services.routing_sync._run_periodic_housekeeping(changed=False)
     assert resolver.ready is True
-    await apply_removals()
+    assert services.routing_sync.late_route_removals is None
 
     assert [entry[2] for entry in services.router.routes["m"].raw_adapters] == ["m:first-api"]
+    await bootstrap.shutdown(services)
 
 
 @pytest.mark.parametrize(
-    ("read", "attr", "refresh", "rows"),
+    ("read", "attr", "rows"),
     [
         (
             "list_disabled_providers",
             "disabled_provider_resolver",
-            "_refresh_disabled_provider_snapshots",
             [{"provider": "zai"}],
         ),
         (
             "list_all_weight_overrides",
             "weight_override_resolver",
-            "_refresh_weight_override_snapshots",
             [{"model_id": "m", "endpoint_id": "m:zai-api", "weight": 0.0}],
         ),
     ],
 )
 async def test_initialize_keeps_admin_routing_choices_when_their_first_load_fails(
-    mock_env, read, attr, refresh, rows
+    mock_env, read, attr, rows
 ):
     """The router consults them once a retry succeeds, not only after a restart."""
     with _database_boot(AsyncMock()) as (_pool, _store_class):
@@ -1316,47 +1306,50 @@ async def test_initialize_keeps_admin_routing_choices_when_their_first_load_fail
         ):
             setattr(store, name, AsyncMock(return_value=[]))
         setattr(store, read, AsyncMock(side_effect=ConnectionError("database unavailable")))
-        loop = AsyncMock()
-        with patch.object(bootstrap, refresh, new=loop):
-            services = await bootstrap.initialize()
+        services = await bootstrap.initialize()
 
-    resolver = getattr(services, attr)
-    assert resolver is not None
-    assert getattr(services.router, attr) is resolver
-    loop.assert_called_once()
-    assert loop.call_args.args[0] is resolver
-    assert loop.call_args.kwargs["rebuild_pending"] is True
-    assert getattr(services, attr.replace("resolver", "refresh_task")) is not None
+    try:
+        resolver = getattr(services, attr)
+        assert resolver is not None
+        assert getattr(services.router, attr) is resolver
+        # Unified polling owns reload retries instead of spawning per-resolver tasks.
+        assert getattr(services, attr.replace("resolver", "refresh_task")) is None
+        assert services.routing_sync is not None
+        assert services.routing_sync.reload_exclusions is not None
 
-    setattr(store, read, AsyncMock(return_value=rows))
-    assert await resolver.load_all()
+        setattr(store, read, AsyncMock(return_value=rows))
+        await services.routing_sync.reload_exclusions(services)
+        if attr == "disabled_provider_resolver":
+            assert resolver.is_disabled("zai") is True
+        else:
+            assert resolver.get_snapshot_for_model("m") == {"m:zai-api": 0.0}
+    finally:
+        await bootstrap.shutdown(services)
 
 
 async def test_initialize_keeps_the_models_whose_routes_it_could_not_build(mock_env):
     """The routing refresh retries them, and it reads the final services."""
 
-    async def one_route_failed(services, _store):
-        services.routing_retry_models.add("unresolved-host")
-        return set()
+    async def one_route_failed(self, **_kwargs):
+        self.services.routing_retry_models.add("unresolved-host")
+        return {"unresolved-host"}
 
     with (
         _database_boot(AsyncMock()),
         patch(
-            "serving.servers.routers.admin.provider_routes"
-            ".apply_persisted_provider_route_candidates",
+            "serving.routing_runtime.reconciler.RoutingReconciler.reconcile_all",
             new=one_route_failed,
-        ),
-        patch(
-            "serving.servers.routers.admin.provider_routes"
-            ".apply_persisted_model_router_strategy_overrides",
-            new=AsyncMock(),
         ),
         patch("serving.config.routing_sync.RoutingSynchronizer") as synchronizer,
     ):
         synchronizer.return_value.start = AsyncMock()
+        synchronizer.return_value.stop = AsyncMock()
         services = await bootstrap.initialize()
 
-    assert services.routing_retry_models == {"unresolved-host"}
+    try:
+        assert services.routing_retry_models == {"unresolved-host"}
+    finally:
+        await bootstrap.shutdown(services)
 
 
 # --- Batch inference wiring ---------------------------------------------------

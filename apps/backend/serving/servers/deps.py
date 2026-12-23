@@ -92,6 +92,9 @@ if TYPE_CHECKING:
     from serving.experiments.runner import ExperimentRunner
     from serving.observability.alert_rules import AlertEngine
     from serving.pricing_sources.sync import PricingSyncService
+    from serving.routing_runtime.bundle import LiveRoutingTable
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.routing_runtime.reconciler import RoutingReconciler
     from serving.servers.routers.completions_cost import CostTracker, PricingLookup
     from serving.servers.routers.completions_logging import CompletionsLogger
     from serving.storage.base import LogStore, OperationalStore
@@ -171,9 +174,41 @@ class AppServices:
     batch_route_refresh_task: Any | None = None
     nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
+    live_routing_table: LiveRoutingTable = field(default=None)  # type: ignore[assignment]
+    routing_reconciler: RoutingReconciler = field(default=None)  # type: ignore[assignment]
     # Models whose stored routes start could not build for a fault that can pass;
     # the routing refresh (``routing_sync``) takes them and tries them again.
     routing_retry_models: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        from routing.routers import FixedRouter
+        from serving.routing_runtime.bundle import LiveRoutingTable
+        from serving.routing_runtime.fence import RoutingSecurityGate
+        from serving.routing_runtime.reconciler import RoutingReconciler
+
+        if self.live_routing_table is None:
+            existing_gate = (
+                self.router.dispatch_gate if isinstance(self.router, FixedRouter) else None
+            )
+            gate = (
+                existing_gate
+                if isinstance(existing_gate, RoutingSecurityGate)
+                else RoutingSecurityGate()
+            )
+            self.live_routing_table = LiveRoutingTable(security_gate=gate)
+        if self.routing_reconciler is None:
+            self.routing_reconciler = RoutingReconciler(
+                self,
+                live_table=self.live_routing_table,
+                seed=False,
+            )
+        if isinstance(self.router, FixedRouter):
+            self.router.dispatch_gate = self.live_routing_table.security_gate
+
+    @property
+    def security_gate(self) -> RoutingSecurityGate:
+        """Return the process-wide outbound security gate owned by ``live_routing_table``."""
+        return self.live_routing_table.security_gate
 
 
 def model_router_transition_lock(

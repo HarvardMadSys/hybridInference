@@ -478,6 +478,7 @@ async def _run_embeddings(
             completions_logger=await get_completions_logger(services),
             op_store=getattr(services, "operational_store", None),
             runtime_settings=None,
+            app_services=getattr(getattr(app, "state", None), "services", None) or services,
         ),
     )
 

@@ -10,6 +10,11 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _ctx: ContextVar[dict[str, Any] | None] = ContextVar("request_context", default=None)
+# Separate ContextVar for the active request's ``_BundleLease`` so per-step
+# stream wrapping never touches or resets ``_ctx`` (which inner router
+# generators populate with ``UPSTREAM_ADMISSION``, ``UPSTREAM_DISPATCH_WATCH``,
+# and related dispatch keys across yields).
+_bundle_lease: ContextVar[Any | None] = ContextVar("routing_bundle_lease", default=None)
 
 # req_ctx key tagging the kind of gateway-generated, client-driven error a request
 # failed with. Surfaced onto the request log record by RequestLogMiddleware so alert
@@ -153,6 +158,23 @@ UPSTREAM_DISPATCH_RECORD = "upstream_dispatch_record"
 # place up for the next request. Only ever pushed, like the watch above.
 UPSTREAM_ENGINE_HOLD = "upstream_engine_hold"
 
+# req_ctx key holding a callback installed by a dispatch boundary
+# (LeafBackend, Anthropic Messages, or Embeddings) so pooled/queued adapters
+# re-verify RoutingSecurityGate and the selected credential immediately after
+# outbound slot waits and on every internal key-rotation attempt.
+UPSTREAM_SEND_VALIDATOR = "upstream_send_validator"
+
+
+def validate_upstream_send(adapter: Any, *, api_key: str | None = None) -> None:
+    """Re-verify outbound dispatch security and selected credential right before HTTP send."""
+    ctx = _ctx.get()
+    if not ctx:
+        return
+    validator = ctx.get(UPSTREAM_SEND_VALIDATOR)
+    if callable(validator):
+        validator(adapter, api_key)
+
+
 # req_ctx key holding the ``anthropic-version`` a batch item was created under
 # (serving/batch/profiles.py). Published only by the Messages execution for a
 # batch item (``MessagesConstraints.for_batch_item``), in the request scope the
@@ -260,6 +282,24 @@ def push(**values: Any) -> Iterator[None]:
         _ctx.reset(token)
 
 
+def get_bundle_lease() -> Any | None:
+    """Return the active request's bound ``_BundleLease``, if any."""
+    return _bundle_lease.get()
+
+
+@contextmanager
+def push_bundle_lease(lease: Any | None) -> Iterator[None]:
+    """Bind *lease* into its own ContextVar without touching ``req_ctx``."""
+    if lease is None:
+        yield
+        return
+    token = _bundle_lease.set(lease)
+    try:
+        yield
+    finally:
+        _bundle_lease.reset(token)
+
+
 def reset_request_scope(**seed: Any) -> None:
     """Drop every per-request key, then merge ``seed`` into the context.
 
@@ -337,10 +377,12 @@ __all__ = [
     "ROUTER_PROVIDER_SENTINEL",
     "USER_ROLE",
     "get",
+    "get_bundle_lease",
     "mark_model_not_found",
     "mark_model_queued",
     "publish_upstream_provider",
     "push",
+    "push_bundle_lease",
     "reset_request_scope",
     "set",
     "update",

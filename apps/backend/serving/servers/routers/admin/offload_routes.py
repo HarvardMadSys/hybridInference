@@ -334,12 +334,21 @@ async def set_offload_route(
             # rather than on a snapshot that may disagree with it.
             resolver.clear_model(model_id)
             raise
+        updated_at = datetime.now(UTC)
         resolver.set_policy(
             model_id,
             policy,
             updated_by=admin_id,
-            updated_at=datetime.now(UTC),
+            updated_at=updated_at,
         )
+        reconciler = services.routing_reconciler
+        published_bundle = await reconciler.reconcile_after_committed_write(
+            model_id,
+            op_store=op_store,
+            already_locked=True,
+        )
+        if published_bundle is None and reconciler.live_table.resolve(model_id) is not None:
+            resolver.clear_model(model_id)
         await log_admin_action(
             op_store,
             action="routing.offload_routes.update",
@@ -395,7 +404,14 @@ async def clear_offload_route(
         except BaseException:
             resolver.clear_model(model_id)
             raise
-        resolver.clear_model(model_id)
+        reconciler = services.routing_reconciler
+        published_bundle = await reconciler.reconcile_after_committed_write(
+            model_id,
+            op_store=op_store,
+            already_locked=True,
+        )
+        if published_bundle is None:
+            resolver.clear_model(model_id)
         if previous is not None or removed:
             await log_admin_action(
                 op_store,
@@ -416,4 +432,4 @@ async def clear_offload_route(
                     ),
                 },
             )
-        return ModelOffloadRouteResponse(model_id=model_id, offload=None)
+        return _model_response(services, model_id, resolver.get_record(model_id))

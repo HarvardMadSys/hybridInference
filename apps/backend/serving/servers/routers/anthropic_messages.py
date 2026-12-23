@@ -122,6 +122,7 @@ from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
 from serving.protocols.request_limits import messages_limit_problem
+from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.servers.auth import (
     _next_utc_midnight,
@@ -728,6 +729,7 @@ class _SpillCarry:
     start: float
     offload: str
     nimbus: NimbusRouter | None = None
+    bound_bundle: Any | None = None
     dispatched: bool = False
 
 
@@ -801,6 +803,9 @@ class _RoutedMessagesDispatcher:
         modalities: frozenset[str],
         endpoint_scope: frozenset[str] | None = None,
         session_id: str | None = None,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+        bundle_lease: Any | None = None,
     ) -> None:
         """Bind *router* to one ``/v1/messages`` request context."""
         self.router = router
@@ -810,6 +815,12 @@ class _RoutedMessagesDispatcher:
         self.modalities = modalities
         self.endpoint_scope = endpoint_scope
         self.session_id = session_id
+        self.caller_role = caller_role
+        self.model_role_exempt = model_role_exempt
+        self.bundle_lease = bundle_lease
+
+    def _bundle_lease_ctx(self) -> Any:
+        return req_ctx.push_bundle_lease(self.bundle_lease)
 
     def _prepare_openai_call(
         self,
@@ -828,6 +839,8 @@ class _RoutedMessagesDispatcher:
             required_modalities=self.modalities,
             endpoint_scope=self.endpoint_scope,
             affinity=not isinstance(self.router, CloudBackend),
+            caller_role=self.caller_role,
+            model_role_exempt=self.model_role_exempt,
         )
         return oai_messages, oai_params
 
@@ -845,7 +858,10 @@ class _RoutedMessagesDispatcher:
             body, request_id=request_id, stream=False
         )
         try:
-            oai_resp = await self.router.chat_completion(self.canonical, oai_messages, **oai_params)
+            with self._bundle_lease_ctx():
+                oai_resp = await self.router.chat_completion(
+                    self.canonical, oai_messages, **oai_params
+                )
         except BaseException as exc:
             exc_routing = getattr(exc, "_routing", None)
             if usage_sink is not None and isinstance(exc_routing, dict) and exc_routing:
@@ -890,7 +906,11 @@ class _RoutedMessagesDispatcher:
             input_tokens_estimate=input_estimate,
             stop_sequences=body.get("stop_sequences"),
         )
-        upstream = self.router.stream_chat_completion(self.canonical, oai_messages, **oai_params)
+        with self._bundle_lease_ctx():
+            raw_upstream = self.router.stream_chat_completion(
+                self.canonical, oai_messages, **oai_params
+            )
+        upstream = wrap_stream_with_bundle_lease(raw_upstream, self.bundle_lease)
         async with contextlib.aclosing(upstream) as upstream_iter:
             try:
                 async for openai_chunk in upstream_iter:
@@ -1120,6 +1140,7 @@ async def _resolve(
     batch_routes_only: bool = False,
     lab_routes: bool = False,
     dispatch: MessagesDispatch | None = None,
+    effective_required_role: str | None = None,
 ):
     """Return (canonical_model_id, route, adapter).
 
@@ -1147,7 +1168,11 @@ async def _resolve(
     # all name the canonical id (serving/model_access.py).
     if (
         await model_access_denial(
-            route, canonical, user_ctx, visibility_resolver=model_visibility_resolver
+            route,
+            canonical,
+            user_ctx,
+            visibility_resolver=model_visibility_resolver,
+            effective_required_role=effective_required_role,
         )
         is not None
     ):
@@ -3119,10 +3144,44 @@ async def execute_messages(
         hide_served_model(auto_selection)
         model_id = auto_selection.model_id
 
+    live_table = (
+        getattr(services.app_services, "live_routing_table", None)
+        if services.dispatch is None
+        and ctx.shadow is None
+        and services.app_services is not None
+        and router_exec is getattr(services.app_services, "router", None)
+        else None
+    )
+    bound_bundle: Any | None = None
+    bundle_lease: Any | None = None
+    if carry is not None and carry.bound_bundle is not None:
+        bound_bundle = carry.bound_bundle
+        bundle_lease = bound_bundle.acquire_lease()
+    elif live_table is not None:
+        resolved_alias = resolve_anthropic_alias(model_id)
+        cand_bundle, cand_lease = live_table.acquire(resolved_alias)
+        if cand_bundle is not None:
+            if (
+                cand_bundle.model_type == "chat"
+                and router_exec.routes.get(resolved_alias) is cand_bundle.route
+            ):
+                bound_bundle = cand_bundle
+                bundle_lease = cand_lease
+            else:
+                cand_lease.release()
+
+    def _release_messages_bundle_lease() -> None:
+        nonlocal bundle_lease
+        if bundle_lease is not None:
+            bundle_lease.release()
+            bundle_lease = None
+
+    effective_router_exec = bound_bundle.route_table if bound_bundle is not None else router_exec
+
     try:
         canonical, _route, adapter = await _resolve(
             model_id,
-            router_exec,
+            effective_router_exec,
             user_ctx,
             model_visibility_resolver,
             # Sized before dispatch rewrites the body, which only strips
@@ -3134,14 +3193,29 @@ async def execute_messages(
             # A batch item's lab routes, for a model the shared FixedRouter
             # routes (serving.config.batch_routes).
             lab_routes=constraints.batch_routes_only
-            and batch_lab_routes(
-                router_exec,
-                getattr(services.app_services, "model_router_registry", None),
-                resolve_anthropic_alias(model_id),
+            and (
+                bound_bundle.strategy == "fixed"
+                and type(bound_bundle.router) is type(effective_router_exec)
+                if bound_bundle is not None
+                else batch_lab_routes(
+                    effective_router_exec,
+                    getattr(services.app_services, "model_router_registry", None),
+                    resolve_anthropic_alias(model_id),
+                )
             ),
             dispatch=services.dispatch,
+            effective_required_role=(
+                live_table.effective_required_role_for_bundle(bound_bundle)
+                if live_table is not None
+                else (
+                    bound_bundle.required_role
+                    if (bound_bundle is not None and bound_bundle.stamp.epoch != "boot")
+                    else None
+                )
+            ),
         )
     except HTTPException as exc:
+        _release_messages_bundle_lease()
         if isinstance(exc.__cause__, BatchRoutesPaused):
             # Not an answer for the caller: the batch worker gives the item
             # back to wait for a lab machine (serving.batch.dispatch).
@@ -3175,12 +3249,16 @@ async def execute_messages(
         # only draws the line at a non-string detail. The rejection log above
         # keeps the raw detail server-side either way.
         return _messages_error(exc.status_code, safe_detail_text(exc.detail, exc.status_code))
+    except BaseException:
+        _release_messages_bundle_lease()
+        raise
 
     # The request's one snapshot, what the client sent: logged as the body, and
     # the source of the logged messages further down. An auto request took it
     # before selection rewrote the body.
     request_payload_for_log = client_request if client_request is not None else _copy_of(body)
     if request_payload_for_log is None:
+        _release_messages_bundle_lease()
         return _messages_error(400, _NESTED_TOO_DEEPLY)
 
     # Which session this request belongs to. This is the surface Claude Code
@@ -3206,19 +3284,40 @@ async def execute_messages(
     # body["model"]/["max_tokens"] in place; request_payload_for_log above keeps
     # the original client request intact.
     _orig_model, _orig_max_tokens = canonical, body.get("max_tokens")
-    canonical, _route, adapter = await _maybe_reroute_small_reasoning_call(
-        canonical,
-        _route,
-        adapter,
-        body,
-        router_exec,
-        user_ctx,
-        model_visibility_resolver,
-        request_id,
-        # A shadow is served where its experiment sends it. A request the
-        # reroute would take is not sampled (``may_reroute_small_call``).
-        pin_model=constraints.pin_model or services.dispatch is not None,
-    )
+    try:
+        canonical, _route, adapter = await _maybe_reroute_small_reasoning_call(
+            canonical,
+            _route,
+            adapter,
+            body,
+            router_exec,
+            user_ctx,
+            model_visibility_resolver,
+            request_id,
+            # A shadow is served where its experiment sends it. A request the
+            # reroute would take is not sampled (``may_reroute_small_call``).
+            pin_model=constraints.pin_model or services.dispatch is not None,
+        )
+        if canonical != _orig_model:
+            _release_messages_bundle_lease()
+            bound_bundle = None
+            if live_table is not None:
+                rerouted_bundle, rerouted_lease = live_table.acquire(canonical)
+                if rerouted_bundle is not None:
+                    if (
+                        rerouted_bundle.model_type == "chat"
+                        and router_exec.routes.get(canonical) is rerouted_bundle.route
+                    ):
+                        bound_bundle = rerouted_bundle
+                        bundle_lease = rerouted_lease
+                    else:
+                        rerouted_lease.release()
+            effective_router_exec = (
+                bound_bundle.route_table if bound_bundle is not None else router_exec
+            )
+    except BaseException:
+        _release_messages_bundle_lease()
+        raise
     reroute_info = (
         {
             "from": _orig_model,
@@ -3247,6 +3346,7 @@ async def execute_messages(
 
     def _unroutable(status: int, detail: str, error_code: str) -> MessagesError:
         """Refuse a nimbus model's request no route its router allows may take."""
+        _release_messages_bundle_lease()
         if carry is None:
             _log_rejection(  # its row is written after the 4xx is sent
                 ctx,
@@ -3284,6 +3384,15 @@ async def execute_messages(
             request_id=request_id,
         )
     is_synthetic_probe = is_trusted_probe_headers(ctx.origin.headers, user_ctx)
+    from serving.reserved_models import is_model_reserved_for as _is_reserved_for
+
+    caller_role_for_gate = (user_ctx or {}).get("role") or "free"
+    model_role_exempt = bool(_is_reserved_for(route_model, user_ctx))
+    security_gate = (
+        live_table.security_gate
+        if live_table is not None
+        else getattr(effective_router_exec, "dispatch_gate", None)
+    )
     dispatcher: _RoutedMessagesDispatcher | None = None
     observation_router: RouteWiseRouter | None = None
     nimbus = carry.nimbus if carry is not None else None
@@ -3294,37 +3403,79 @@ async def execute_messages(
         and constraints.adapter_requirement is None
         and services.dispatch is None
     ):
-        nimbus = _nimbus_router(services, canonical)
+        if bound_bundle is not None:
+            nimbus = bound_bundle.router if isinstance(bound_bundle.router, NimbusRouter) else None
+        else:
+            nimbus = _nimbus_router(services, canonical)
     if nimbus is not None:
         plan_messages, plan_tools = prefill_inputs(body)
+        openai_plan_tokens = estimate_prefill_tokens(plan_messages, tools=plan_tools)
+        output_cfg = body.get("output_config")
+        native_output_fmt = output_cfg.get("format") if isinstance(output_cfg, dict) else None
+        native_plan_tokens = (
+            estimate_prefill_tokens(
+                plan_messages, tools=plan_tools, response_format=native_output_fmt
+            )
+            if native_output_fmt is not None
+            else openai_plan_tokens
+        )
         modalities = message_modalities(body)
         asked = nimbus.surface_plan(
             canonical,
-            estimate_prefill_tokens(plan_messages, tools=plan_tools),
+            openai_plan_tokens,
             asks=_admission_asks(body),
             required_modalities=modalities,
             session_id=declared_session.session_id if declared_session is not None else None,
             request_id=request_id,
         )
+        cloud_endpoints = asked.cloud
+        too_long_flag = asked.too_long
+        if native_plan_tokens != openai_plan_tokens and cloud_endpoints:
+            native_cloud_ep_ids = {
+                endpoint_id_for_adapter(entry[0])
+                for entry in _route.adapters
+                if entry[0].native_format != "openai"
+            }
+            if cloud_endpoints & native_cloud_ep_ids:
+                asked_native = nimbus.surface_plan(
+                    canonical,
+                    native_plan_tokens,
+                    asks=_admission_asks(body),
+                    required_modalities=modalities,
+                    session_id=(
+                        declared_session.session_id if declared_session is not None else None
+                    ),
+                    request_id=request_id,
+                )
+                cloud_endpoints = frozenset(
+                    ep_id
+                    for ep_id in cloud_endpoints
+                    if (ep_id in asked_native.cloud if ep_id in native_cloud_ep_ids else True)
+                )
+                if not cloud_endpoints:
+                    asked = asked_native
+                    too_long_flag = asked_native.too_long
         user_role = (user_ctx or {}).get("role", "free")
         # A second pass goes to the cloud routes as they are now, never back to
         # the process that declined it.
         local = (
             None
             if carry is not None
-            else _pick_on(router_exec, canonical, user_role, asked.local, modalities=modalities)
+            else _pick_on(
+                effective_router_exec, canonical, user_role, asked.local, modalities=modalities
+            )
         )
         chosen = local or _pick_on(
-            router_exec, canonical, user_role, asked.cloud, modalities=modalities
+            effective_router_exec, canonical, user_role, cloud_endpoints, modalities=modalities
         )
         if chosen is None:
-            if asked.too_long and not (asked.local or asked.cloud):
+            if too_long_flag and not (asked.local or cloud_endpoints):
                 return _unroutable(
                     400,
                     f"Prompt is too long for every route of model '{model_id}'",
                     "prompt_too_long",
                 )
-            if not router_exec.accepts_input_modalities(canonical, modalities):
+            if not effective_router_exec.accepts_input_modalities(canonical, modalities):
                 # No enabled route takes the media, as the nimbus router itself
                 # answers it: the request's to change, not a 503 to retry.
                 return _unroutable(
@@ -3339,6 +3490,7 @@ async def execute_messages(
             try:
                 require_source_pricing(chosen.config)
             except HTTPException as exc:
+                _release_messages_bundle_lease()
                 return _messages_error(
                     exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                 )
@@ -3354,11 +3506,11 @@ async def execute_messages(
                 offload_reason = asked.offload
                 _log_offload(canonical, offload_reason, request_id)
             cloud_pool = nimbus.cloud_backend
-            if cloud_pool is not None and asked.cloud:
+            if cloud_pool is not None and cloud_endpoints:
                 cloud_candidates = [
                     entry[0]
                     for entry in _route.adapters
-                    if endpoint_id_for_adapter(entry[0]) in asked.cloud
+                    if endpoint_id_for_adapter(entry[0]) in cloud_endpoints
                 ]
                 if cloud_candidates and all(
                     cand.native_format == "openai" for cand in cloud_candidates
@@ -3367,6 +3519,7 @@ async def execute_messages(
                         for cand in cloud_candidates:
                             require_source_pricing(cand.config)
                     except HTTPException as exc:
+                        _release_messages_bundle_lease()
                         return _messages_error(
                             exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                         )
@@ -3376,17 +3529,24 @@ async def execute_messages(
                         canonical=canonical,
                         representative_adapter=chosen,
                         modalities=modalities,
-                        endpoint_scope=asked.cloud,
+                        endpoint_scope=cloud_endpoints,
                         session_id=(
                             declared_session.session_id if declared_session is not None else None
                         ),
+                        caller_role=caller_role_for_gate if security_gate is not None else None,
+                        model_role_exempt=model_role_exempt if security_gate is not None else False,
+                        bundle_lease=bundle_lease,
                     )
     elif (
         constraints.adapter_requirement is None
         and not constraints.batch_routes_only
         and services.dispatch is None
     ):
-        top_rw = _routewise_router(services, canonical)
+        top_rw = (
+            (bound_bundle.router if isinstance(bound_bundle.router, RouteWiseRouter) else None)
+            if bound_bundle is not None
+            else _routewise_router(services, canonical)
+        )
         if top_rw is not None:
             route_candidates = [entry[0] for entry in _route.adapters]
             if route_candidates and all(
@@ -3404,7 +3564,7 @@ async def execute_messages(
                             f"Model '{model_id}' does not support {unsupported[0]} input",
                             "unsupported_modality",
                         )
-                    if not router_exec.accepts_input_modalities(canonical, modalities):
+                    if not effective_router_exec.accepts_input_modalities(canonical, modalities):
                         # Only routes at weight 0 take the media (admin-disabled,
                         # say): what RouteWise raises for it, answered before
                         # dispatch. An open circuit on an enabled one stays the
@@ -3416,7 +3576,7 @@ async def execute_messages(
                         )
                 eligible_for_rw = [
                     entry[0]
-                    for entry in router_exec.eligible_adapters(canonical)
+                    for entry in effective_router_exec.eligible_adapters(canonical)
                     if adapter_supports_modalities(entry[0], modalities)
                 ]
                 if modalities and not eligible_for_rw:
@@ -3429,6 +3589,7 @@ async def execute_messages(
                     for cand in eligible_for_rw or route_candidates:
                         require_source_pricing(cand.config)
                 except HTTPException as exc:
+                    _release_messages_bundle_lease()
                     return _messages_error(
                         exc.status_code, safe_detail_text(exc.detail, exc.status_code)
                     )
@@ -3442,6 +3603,9 @@ async def execute_messages(
                     session_id=(
                         declared_session.session_id if declared_session is not None else None
                     ),
+                    caller_role=caller_role_for_gate if security_gate is not None else None,
+                    model_role_exempt=model_role_exempt if security_gate is not None else False,
+                    bundle_lease=bundle_lease,
                 )
 
     async def _serve_on_cloud(spill: _Spill) -> MessagesOutcome:
@@ -3454,7 +3618,11 @@ async def execute_messages(
         """
         _log_offload(canonical, spill.offload, request_id)
         handed = _SpillCarry(
-            request_id=request_id, start=start, offload=spill.offload, nimbus=nimbus
+            request_id=request_id,
+            start=start,
+            offload=spill.offload,
+            nimbus=nimbus,
+            bound_bundle=bound_bundle,
         )
         outcome = await execute_messages(
             _copy_of(request_payload_for_log),
@@ -3519,6 +3687,7 @@ async def execute_messages(
         if adapter.native_format == "openai" and (
             refused := _undeclared_mapped_effort(body, adapter)
         ):
+            _release_messages_bundle_lease()
             return _messages_error(400, refused.message)
         # The native passthrough forwards this body and the beta header as sent,
         # and refuses work it cannot bill (serving.adapters.anthropic). Asked
@@ -3528,6 +3697,7 @@ async def execute_messages(
             unbillable := unbilled_work_refusal(body, forwarded_headers)
         ):
             logger.warning(f"[{request_id}] Refused before dispatch: {unbillable}")
+            _release_messages_bundle_lease()
             if carry is None:
                 _log_rejection(  # its row is written after the 4xx is sent
                     ctx,
@@ -3542,13 +3712,14 @@ async def execute_messages(
             return _messages_error(400, unbillable)
         dispatch_claim = health_registry.begin_dispatch(dispatch_endpoint_id)
         if dispatch_claim is None:
+            _release_messages_bundle_lease()
             return _messages_error(
                 503, f"No provider is currently available for model '{model_id}'"
             )
     else:
         scoped_eligible = [
             entry[0]
-            for entry in router_exec.eligible_adapters(
+            for entry in effective_router_exec.eligible_adapters(
                 canonical, endpoint_scope=dispatcher.endpoint_scope
             )
             if adapter_supports_modalities(entry[0], dispatcher.modalities)
@@ -3556,6 +3727,7 @@ async def execute_messages(
         if scoped_eligible:
             refusals = [_undeclared_mapped_effort(body, cand) for cand in scoped_eligible]
             if all(refusal is not None for refusal in refusals) and refusals[0] is not None:
+                _release_messages_bundle_lease()
                 return _messages_error(400, refusals[0].message)
     if carry is not None:
         # From here this pass logs its own outcome (_SpillCarry).
@@ -3627,7 +3799,7 @@ async def execute_messages(
     # fallback here to re-publish for, and the streaming path hands the upstream
     # to a background reader task, which copies the context at creation.
     prefill_messages, prefill_tools = prefill_inputs(body)
-    prefill_tokens = estimate_prefill_tokens(prefill_messages, tools=prefill_tools)
+    prefill_tokens = _prompt_tokens(body, adapter)
     prefill_fingerprint = conversation_fingerprint(prefill_messages, tools=prefill_tools)
     # The priority, and the anchor whose only reader is a later turn's priority,
     # reach the upstream only on a route that runs priority scheduling; anywhere
@@ -3798,7 +3970,25 @@ async def execute_messages(
                 if auto_selection is not None
                 else None
             )
+            gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
             try:
+                if (
+                    owns_endpoint_lifecycle
+                    and security_gate is not None
+                    and services.dispatch is None
+                ):
+                    security_gate.check_attempt(
+                        model_id=gate_model_id,
+                        endpoint_id=dispatch_endpoint_id,
+                        adapter=adapter,
+                        messages=prefill_messages,
+                        params={
+                            "tools": prefill_tools,
+                            "_estimated_input_tokens": prefill_tokens,
+                        },
+                        caller_role=caller_role_for_gate,
+                        model_role_exempt=model_role_exempt,
+                    )
                 upstream = dispatch_target.stream_messages(
                     body,
                     request_id=request_id,
@@ -3898,9 +4088,33 @@ async def execute_messages(
                     return well_formed
 
                 # The adapter runs in the reader's copy of this context.
-                with req_ctx.push(
-                    **{req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch, **admission_terms}
+                stream_ctx_entries: dict[str, Any] = {
+                    req_ctx.UPSTREAM_DISPATCH_RECORD: upstream_dispatch,
+                    **admission_terms,
+                }
+                if (
+                    owns_endpoint_lifecycle
+                    and security_gate is not None
+                    and services.dispatch is None
                 ):
+                    stream_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = lambda a, k=None: (
+                        None
+                        if (sent_frames or health_success_recorded)
+                        else security_gate.check_attempt(
+                            model_id=gate_model_id,
+                            endpoint_id=dispatch_endpoint_id,
+                            adapter=a,
+                            messages=prefill_messages,
+                            params={
+                                "tools": prefill_tools,
+                                "_estimated_input_tokens": prefill_tokens,
+                            },
+                            caller_role=caller_role_for_gate,
+                            model_role_exempt=model_role_exempt,
+                            selected_api_key=k,
+                        )
+                    )
+                with req_ctx.push(**stream_ctx_entries):
                     reader_task = asyncio.create_task(
                         pump_stream(upstream, chunk_queue, end=_STREAM_SENTINEL)
                     )
@@ -4161,6 +4375,8 @@ async def execute_messages(
                 stream_status_code = 504 if timed_out else 499
                 raise
             finally:
+                if not (spilled and admission_spill is not None):
+                    _release_messages_bundle_lease()
                 if owns_endpoint_lifecycle:
                     prefill_load.release(prefill_lease)
                     health_registry.end_dispatch(dispatch_claim)
@@ -4304,25 +4520,31 @@ async def execute_messages(
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
-                outcome = await _serve_on_cloud(admission_spill)
-                if isinstance(outcome, MessagesStream):
-                    try:
-                        async for frame in outcome.frames:
-                            yield frame
-                    finally:
-                        await outcome.aclose()
-                elif isinstance(outcome, MessagesError):
-                    yield _error_frame(outcome.error_type, outcome.message)
+                try:
+                    outcome = await _serve_on_cloud(admission_spill)
+                    if isinstance(outcome, MessagesStream):
+                        try:
+                            async for frame in outcome.frames:
+                                yield frame
+                        finally:
+                            await outcome.aclose()
+                    elif isinstance(outcome, MessagesError):
+                        yield _error_frame(outcome.error_type, outcome.message)
+                finally:
+                    _release_messages_bundle_lease()
+            else:
+                _release_messages_bundle_lease()
+
+        def _release_unstarted_stream() -> None:
+            if owns_endpoint_lifecycle:
+                health_registry.end_dispatch(dispatch_claim)
+            _release_messages_bundle_lease()
 
         return MessagesStream(
             _gen(),
             headers=sse_headers,
             started=lambda: gen_started,
-            release_unstarted=(
-                (lambda: health_registry.end_dispatch(dispatch_claim))
-                if owns_endpoint_lifecycle
-                else (lambda: None)
-            ),
+            release_unstarted=_release_unstarted_stream,
         )
 
     prefill_lease = _begin_prefill()
@@ -4392,8 +4614,42 @@ async def execute_messages(
             served_model_id=served_model_id,
         )
 
+    spilled_to_cloud = False
     try:
-        with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch, **admission_terms}):
+        gate_model_id = bound_bundle.model_id if bound_bundle is not None else canonical
+        ns_ctx_entries: dict[str, Any] = {
+            req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch,
+            **admission_terms,
+        }
+        if owns_endpoint_lifecycle and security_gate is not None and services.dispatch is None:
+            security_gate.check_attempt(
+                model_id=gate_model_id,
+                endpoint_id=dispatch_endpoint_id,
+                adapter=adapter,
+                messages=prefill_messages,
+                params={
+                    "tools": prefill_tools,
+                    "_estimated_input_tokens": prefill_tokens,
+                },
+                caller_role=caller_role_for_gate,
+                model_role_exempt=model_role_exempt,
+            )
+            ns_ctx_entries[req_ctx.UPSTREAM_SEND_VALIDATOR] = lambda a, k=None: (
+                security_gate.check_attempt(
+                    model_id=gate_model_id,
+                    endpoint_id=dispatch_endpoint_id,
+                    adapter=a,
+                    messages=prefill_messages,
+                    params={
+                        "tools": prefill_tools,
+                        "_estimated_input_tokens": prefill_tokens,
+                    },
+                    caller_role=caller_role_for_gate,
+                    model_role_exempt=model_role_exempt,
+                    selected_api_key=k,
+                )
+            )
+        with req_ctx.push(**ns_ctx_entries):
             resp = await _unless_spilled(
                 dispatch_target.messages(
                     body,
@@ -4403,7 +4659,9 @@ async def execute_messages(
                 ),
                 admission_spill,
             )
-        if resp is not _SPILLED and owns_endpoint_lifecycle:
+        if resp is _SPILLED and admission_spill is not None:
+            spilled_to_cloud = True
+        elif owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease, prefill_confirmed=True)
     except HTTPException as exc:
         error_message = scrub_error_for_user(exc, request_id, exc.status_code)
@@ -4600,10 +4858,15 @@ async def execute_messages(
         if owns_endpoint_lifecycle:
             prefill_load.release(prefill_lease)
             health_registry.end_dispatch(dispatch_claim)
+        if not spilled_to_cloud:
+            _release_messages_bundle_lease()
 
     if resp is _SPILLED and admission_spill is not None:
         # Declined by its admission process: the cloud serves it, and logs it.
-        return await _serve_on_cloud(admission_spill)
+        try:
+            return await _serve_on_cloud(admission_spill)
+        finally:
+            _release_messages_bundle_lease()
     if owns_endpoint_lifecycle:
         health_registry.record_success(dispatch_endpoint_id)
     if auto_selection is not None and isinstance(resp, dict) and "model" in resp:
