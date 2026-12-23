@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -19,6 +21,7 @@ from serving.servers.routers.completions_logging import (
     _LOG_WORKERS,
     CompletionsLogger,
 )
+from serving.utils import context as req_ctx
 
 
 def _store(hang: asyncio.Event | None = None) -> MagicMock:
@@ -499,3 +502,98 @@ async def test_a_row_whose_write_failed_is_counted_for_the_handoff():
     await cl.stop()
 
     assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+
+
+def _batch_store(
+    *,
+    log_requests: AsyncMock | None = None,
+    log_request: AsyncMock | None = None,
+) -> MagicMock:
+    store = MagicMock()
+    store.batch_log_requests = True
+    store.log_requests = log_requests or AsyncMock(return_value=None)
+    store.log_request = log_request or AsyncMock(return_value=None)
+    return store
+
+
+@pytest.mark.asyncio
+async def test_batching_store_coalesces_burst_preserves_reservation_and_drains_fast_on_stop():
+    """Bursts coalesce into multi-row writes while preserving per-row context and fast stop()."""
+    written: list[dict[str, object]] = []
+
+    async def _write_batch(rows: list[dict[str, object]]) -> None:
+        written.extend(rows)
+
+    async def _write_single(**kwargs: object) -> None:
+        written.append(dict(kwargs))
+
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=_write_batch),
+        log_request=AsyncMock(side_effect=_write_single),
+    )
+    cl = CompletionsLogger(log_store=store)
+    count = 20
+    for i in range(count):
+        cost = Decimal(f"0.0000{i:02d}")
+        reservation = SimpleNamespace(
+            reservation_id=f"res-{i}",
+            cost=lambda amount=cost: amount,
+            charged_by_day=lambda amount=cost: [("2026-12-24", amount, 1)],
+        )
+        with req_ctx.push(**{req_ctx.SPEND_RESERVATION: reservation}):
+            cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}", "metadata": {"seq": i}})
+
+    started = asyncio.get_running_loop().time()
+    await cl.stop()
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 0.2, elapsed
+    assert 1 <= store.log_requests.await_count < 5
+    assert len(written) == count
+    by_id = {row["request_id"]: row for row in written}
+    assert set(by_id) == {f"req-{i}" for i in range(count)}
+    for i in range(count):
+        assert by_id[f"req-{i}"]["metadata"]["spend_reservation"] == f"res-{i}"
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 0, "finished": True}
+
+
+@pytest.mark.asyncio
+async def test_batch_data_error_falls_back_per_row_and_keeps_valid_siblings():
+    """One malformed row must not discard valid siblings in the same batch."""
+    persisted: list[str] = []
+
+    async def _write_one(**kwargs: object) -> None:
+        rid = str(kwargs["request_id"])
+        if rid == "req-2":
+            raise ValueError("bad row")
+        persisted.append(rid)
+
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=ValueError("invalid jsonb")),
+        log_request=AsyncMock(side_effect=_write_one),
+    )
+    cl = CompletionsLogger(log_store=store)
+    for i in range(4):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await cl.stop()
+
+    assert store.log_requests.await_count >= 1
+    assert sorted(persisted) == ["req-0", "req-1", "req-3"]
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 1, "finished": True}
+
+
+@pytest.mark.asyncio
+async def test_batch_unavailable_error_fast_fails_without_per_row_replay():
+    """Database/pool unavailability fails the whole batch once instead of replaying every row."""
+    store = _batch_store(
+        log_requests=AsyncMock(side_effect=OSError("connection lost")),
+        log_request=AsyncMock(return_value=None),
+    )
+    cl = CompletionsLogger(log_store=store)
+    for i in range(4):
+        cl.schedule_log(f"req-{i}", {"request_id": f"req-{i}"})
+    await cl.stop()
+
+    assert store.log_requests.await_count >= 1
+    assert store.log_request.await_count == 0
+    assert cl.pending() == {"queued": 0, "writing": 0, "dropped": 0, "failed": 4, "finished": True}
