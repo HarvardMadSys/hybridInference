@@ -115,10 +115,12 @@ class YourProviderAdapter(BaseAdapter):
             timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
         )
 
+        # Some providers send `"usage": null`.
+        reported = data.get("usage") or {}
         usage = UsageInfo(
-            prompt_tokens=data.get("usage", {}).get("prompt_tokens", 0),
-            completion_tokens=data.get("usage", {}).get("completion_tokens", 0),
-            total_tokens=data.get("usage", {}).get("total_tokens", 0),
+            prompt_tokens=reported.get("prompt_tokens", 0),
+            completion_tokens=reported.get("completion_tokens", 0),
+            total_tokens=reported.get("total_tokens", 0),
         )
 
         # Fall back to estimation when the provider reports no usage.
@@ -199,8 +201,12 @@ class YourProviderAdapter(BaseAdapter):
             try:
                 chunk_data = json.loads(line[6:])
 
-                if "usage" in chunk_data:
-                    prompt_tokens = chunk_data["usage"].get("prompt_tokens", prompt_tokens)
+                usage = chunk_data.get("usage") or {}
+                prompt_tokens = usage.get("prompt_tokens", prompt_tokens)
+
+                # A usage frame has no choices.
+                if not chunk_data.get("choices"):
+                    continue
 
                 if chunk_data["choices"][0]["delta"].get("content"):
                     content = chunk_data["choices"][0]["delta"]["content"]

@@ -26,11 +26,7 @@ A move must not collide with:
   is in progress (`servers/handoff.py`, `servers/concurrency.py`, and the spend
   budget as an open gate in its section 4.5). The
   [shared spend plan](2026-11-14-shared-spend-admission-and-settlement.md) is
-  implemented but not activated; its section 7 is open. The organizations
-  records ([admin console](../specs/2026-11-18-organization-admin-console-design.md),
-  [platform administrator](../specs/2026-11-21-platform-organizations-design.md))
-  are not deleted yet; `0042_drop_legacy_objects` dropped the 0015
-  organizations.
+  implemented but not activated; its section 7 is open.
 - **Open pull requests** (11 on 2026-11-29). #1733 changes `exceptions.py` and
   `schemas_admin.py`. #1625 adds a module that imports `accounting_api`,
   `exceptions` and `schemas_auth`, and names `serving/auto_mode.py` in a
@@ -101,10 +97,10 @@ package, before more modules join it.
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
 | `accounting` | 308 | The ledger currency and its money rules (`AccountingPolicy`) | servers 18, top 9, storage 6, shared_spend 5, config 1, observability 1; tests 29; ops 1 | accounting.md, zh_CN | #1625 (a test), 1 | 3 |
-| `accounting_api` | 271 | Native amounts beside the USD compatibility fields | servers 6, top 5; tests 2 | — | #1625; organizations, 2 | 3 |
+| `accounting_api` | 271 | Native amounts beside the USD compatibility fields | servers 6, top 5; tests 2 | — | #1625, 2 | 3 |
 | `pricing` | 402 | Time-aware upstream prices | servers 8, routing 2, adapters 1, batch 1, pricing_sources 1; tests 6 | — | none, 1 | 3 |
-| `quota` | 511 | Account, key and project cost quotas, and their one 429 | servers 7, top 4, shared_spend 1, storage 1; tests 20 | architecture.md, zh_CN; shared spend plan; organizations record | shared spend plan; entry split 4.5; organizations, 9 | 3 |
-| `spend_ledger` | 1229 | Spend the counters do not show yet: requests in flight, costs not written | servers 8, shared_spend 2, batch 1, top 1; tests 23 | architecture.md, zh_CN; shared spend plan; organizations record | shared spend plan; entry split 4.5; organizations, 8 | 3 |
+| `quota` | 511 | Account, key and project cost quotas, and their one 429 | servers 7, top 4, shared_spend 1, storage 1; tests 20 | architecture.md, zh_CN; shared spend plan | shared spend plan; entry split 4.5, 9 | 3 |
+| `spend_ledger` | 1229 | Spend the counters do not show yet: requests in flight, costs not written | servers 8, shared_spend 2, batch 1, top 1; tests 23 | architecture.md, zh_CN; shared spend plan | shared spend plan; entry split 4.5, 8 | 3 |
 
 `shared_spend/` and `pricing_sources/` are packages already and stay;
 `python -m serving.shared_spend` is an operator command.
@@ -113,7 +109,7 @@ package, before more modules join it.
 
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
-| `organizations` | 1186 | The organization member rule, and how an organization is shown | servers 17, auth 1, top 1; tests 9 | organizations records | organizations, 2 | 4 |
+| `organizations` | 1186 | The organization member rule, and how an organization is shown | servers 17, auth 1, top 1; tests 9 | — | none, 2 | 4 |
 | `user_tags` | 331 | Tags of accounts, and the limits a tag holds its members to | servers 8, top 3, storage 1; tests 2 | user-tags.md, zh_CN (a link) | none, 1 | 4 |
 
 ### `serving/api_schemas/` (new): models of the console and Admin APIs
@@ -121,15 +117,15 @@ package, before more modules join it.
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
 | `schemas_admin` | 3700 | Admin API models; the quota fetchers' result types | servers 27, admin 1, routing 1; tests 17; example extension 1 | example extension; overlay (2 files) | #1733, 29 | 4 |
-| `schemas_auth` | 967 | Sign-in, account and user models | servers 11, auth 2, top 1; tests 10 | organizations record | #1625, organizations, 17 | 4 |
+| `schemas_auth` | 967 | Sign-in, account and user models | servers 11, auth 2, top 1; tests 10 | — | #1625, 17 | 4 |
 | `schemas_config` | 500 | Configuration admin models | servers 3; tests 3 | — | none, 8 | 4 |
-| `schemas_organization` | 608 | Organization route models | servers 4, top 2; tests 1 | — | organizations, 2 | 4 |
+| `schemas_organization` | 608 | Organization route models | servers 4, top 2; tests 1 | — | none, 2 | 4 |
 
 ### `serving/models/` (new): which models a caller may use, and how
 
 | Module | Lines | What it does | Imported by | Named by | Active work, C | Phase |
 |---|---|---|---|---|---|---|
-| `model_access` | 407 | Who may use a model: the one access check | servers 15, top 4, analytics 1, batch 1, storage 1; tests 11 | AGENTS.md 6.6; architecture.md, zh_CN; organizations record | none open (#1913 merged 2026-11-29), 7 | 5 |
+| `model_access` | 407 | Who may use a model: the one access check | servers 15, top 4, analytics 1, batch 1, storage 1; tests 11 | AGENTS.md 6.6; architecture.md, zh_CN | none open (#1913 merged 2026-11-29), 7 | 5 |
 | `reserved_models` | 294 | Models reserved for an application that holds its users' keys | analytics 1, config 1, servers 1, top 1; tests 2 | AGENTS.md 6.6 | none open (#1913), 1 | 5 |
 | `model_effort_capabilities` | 138 | The effort levels a listed model's routes deliver | servers 3, top 1; tests 1 | — | none, 2 | 5 |
 | `auto_mode` | 726 | `auto-*` models: candidates, the rewritten request, the hidden choice | servers 6, batch 1; tests 3 | — | #1625 (a comment), 4 | 5 |
@@ -148,7 +144,7 @@ becomes `models/effort_capabilities.py`.
 | Module | Lines | Imported by | Why it stays |
 |---|---|---|---|
 | `exceptions` | 797 | servers 14, routing 3, six others 1 each; tests 36 | Every layer raises them, routing included; #1733 changes it |
-| `audit` | 237 | servers 41, storage 5, top 2, admin 1; tests 25 | The attribution every Admin write records; the organizations record names it |
+| `audit` | 237 | servers 41, storage 5, top 2, admin 1; tests 25 | The attribution every Admin write records |
 | `http` | 924 | servers 4, adapters 3; tests 37 | The outbound client of adapters, Admin probes and proxies. `adapters/__init__.py` imports every adapter, so `adapters/http.py` would load them all for the others |
 | `extensions` | 48 | analytics 1, config 1, servers 1; tests 2 | The `BACKEND_EXTENSIONS` loader; the overlay's contract test imports it |
 | `agent_access` | 80 | auth 1, servers 1; tests 3 | Documented extension API; the overlay imports it |
@@ -162,7 +158,7 @@ becomes `models/effort_capabilities.py`.
 | 1 | `protocols/`: `openai_chat_serializer`, `request_limits`, `responses_translator`, `structured_output` | Nothing (below) | `ops/ci/pytest-file-durations.json`, and comments that name the old paths |
 | 2 | `protocols/`: `stream`, `schemas`; `auth/`: `setup_state` | Nothing | provider-adapters.md, and the zh_CN entry of its `schemas.py` sentence; `serving.setup_state` in three test modules (section 5) |
 | 3 | `spend/`: all five | The shared spend plan: its section 7 lands, or its owner agrees and the plan's paths change in the same pull request; #1625 merged or closed | architecture.md, accounting.md and their zh_CN catalogs; four `serving.spend_ledger.*` patch targets |
-| 4 | `accounts/`, `api_schemas/` | The organizations work: its two records deleted as shipped; #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
+| 4 | `accounts/`, `api_schemas/` | #1733 and #1625 merged or closed | The example extension's import; the user-tags.md link and its zh_CN entry |
 | 5 | `models/` | AGENTS.md 6.6 changed in the same pull request, once the cloud agent's maintainers confirm nothing there names the paths; #1625 merged or closed | architecture.md and its zh_CN catalog |
 
 Phases 3 to 5 are independent of each other; each starts when its own condition

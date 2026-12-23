@@ -1670,7 +1670,7 @@ msgstr "同一地址、同一用户名"
 
 #: ../operator/deployment.md:635
 msgid "5 in 15 minutes"
-msgstr "所有地址、同一用户名"
+msgstr "15 分钟 5 次"
 
 #: ../operator/deployment.md:635
 msgid "`LOGIN_RATE_LIMIT_PER_15MIN`"
@@ -1678,11 +1678,11 @@ msgstr ""
 
 #: ../operator/deployment.md:636
 msgid "Per username from all addresses"
-msgstr "同一地址"
+msgstr "所有地址、同一用户名"
 
 #: ../operator/deployment.md:636
 msgid "50 in 15 minutes"
-msgstr "15 分钟 5 次"
+msgstr "15 分钟 50 次"
 
 #: ../operator/deployment.md:636
 msgid "`LOGIN_ACCOUNT_RATE_LIMIT_PER_15MIN`"
@@ -1690,7 +1690,7 @@ msgstr ""
 
 #: ../operator/deployment.md:637
 msgid "Per address"
-msgstr "15 分钟 50 次"
+msgstr "同一地址"
 
 #: ../operator/deployment.md:637
 msgid "20 in an hour"

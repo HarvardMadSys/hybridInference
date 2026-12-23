@@ -139,6 +139,10 @@ Settings page:
 | `experiments_max_in_flight` | `8` | Shadows one process runs at once, across every experiment (at most 256) |
 | `experiments_retention_days` | `30` | Days a result is kept (at most 365) |
 
+A deployment holds at most 50 experiments, stopped and research ones included,
+and at most 3 run at once on one source model. A save past either limit returns
+`422`: delete or stop another first.
+
 With N processes, in-flight caps allow N times as many shadows. Daily caps sum
 all processes' shadows from the results table, read every minute, so they can
 overshoot by what other processes run meanwhile. A save applies at once in its
