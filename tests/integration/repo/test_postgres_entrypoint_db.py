@@ -8,7 +8,7 @@ import uuid
 import asyncpg
 import pytest
 
-from tests.fixtures import postgres
+from tests.fixtures import migrations, postgres, schema_snapshot
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
@@ -122,3 +122,37 @@ def test_prepare_refuses_a_database_another_live_checkout_owns(fresh_database, t
             await admin.close()
 
     asyncio.run(_scenario())
+
+
+async def test_a_migrated_database_is_what_the_migrations_build_and_one_tests_own(monkeypatch):
+    """The copy of a template cannot be told from a database migrated for the test."""
+
+    async def existing(names) -> set[str]:
+        admin = await postgres.connect_maintenance()
+        try:
+            rows = await admin.fetch(
+                "SELECT datname FROM pg_database WHERE datname = ANY($1::text[])", list(names)
+            )
+        finally:
+            await admin.close()
+        return {row["datname"] for row in rows}
+
+    monkeypatch.setattr(migrations, "_templates", {})
+    async with migrations.scratch_database() as name:
+        await migrations.upgrade(name)
+        async with migrations.connected(name) as conn:
+            built = await schema_snapshot.describe(conn)
+            rows = await conn.fetch("SELECT key FROM site_settings ORDER BY key")
+
+    async with migrations.migrated_database() as first, migrations.connected(first) as conn:
+        await conn.execute("DROP TABLE site_settings CASCADE")
+    async with migrations.migrated_database() as second, migrations.connected(second) as conn:
+        assert schema_snapshot.differences(built, await schema_snapshot.describe(conn)) == []
+        assert [
+            r["key"] for r in await conn.fetch("SELECT key FROM site_settings ORDER BY key")
+        ] == [r["key"] for r in rows]
+
+    (template,) = migrations._templates.values()
+    assert await existing([first, second, template]) == {template}
+    await asyncio.to_thread(migrations.drop_templates)
+    assert await existing([template]) == set()

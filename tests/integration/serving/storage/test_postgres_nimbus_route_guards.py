@@ -37,10 +37,12 @@ DOCUMENT = json.dumps({"instances": {"gpu": GPU}, "epoch": "0", "revision": 1})
 
 @pytest_asyncio.fixture
 async def connections():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
-        async with mig.connected(database) as owner, mig.connected(database) as writer:
-            yield owner, writer, PostgresOperationalStore(SingleConnectionPool(writer))
+    async with (
+        mig.migrated_database() as database,
+        mig.connected(database) as owner,
+        mig.connected(database) as writer,
+    ):
+        yield owner, writer, PostgresOperationalStore(SingleConnectionPool(writer))
 
 
 async def test_runtime_model_delete_waits_for_concurrent_binding(connections):
