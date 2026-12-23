@@ -3,12 +3,12 @@ import * as React from 'react';
 import { deploymentDefaultAssets } from '@/lib/site-assets';
 
 import {
-  resolveRuntimeSiteConfig,
   withAgentsUrl,
   withDefaultAssets,
   withOpenInfraUrl,
   type RuntimeSiteConfig,
 } from './site-config';
+import { resolveRuntimeSiteConfig } from './site-config-document.server';
 import { SiteConfigLoadError } from './site-config-error';
 
 const DEFAULT_BACKEND_INTERNAL_URL = 'http://backend:8080';

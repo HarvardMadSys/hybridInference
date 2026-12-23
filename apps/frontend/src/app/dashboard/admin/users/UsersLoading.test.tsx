@@ -25,9 +25,18 @@ vi.mock('./UserTagsPanel', () => ({ UserTagsPanel: () => null }));
 vi.mock('./SavedViews', () => ({ SavedViews: () => null }));
 vi.mock('./FilterBar', () => ({ FilterBar: () => null }));
 vi.mock('./hooks/useUserCostHistory', () => ({ useBulkCostHistory: () => ({ data: {} }) }));
-vi.mock('./hooks/useUserTurnAverages', () => ({ useBulkTurnAverages: () => ({ data: {} }) }));
+const fetched = vi.hoisted(() => ({ turns: false, askQuestion: false }));
+vi.mock('./hooks/useUserTurnAverages', () => ({
+  useBulkTurnAverages: (_ids: string[], enabled = true) => {
+    fetched.turns ||= enabled;
+    return { data: {} };
+  },
+}));
 vi.mock('./hooks/useUserAskQuestionFractions', () => ({
-  useBulkAskQuestionFractions: () => ({ data: {} }),
+  useBulkAskQuestionFractions: (_ids: string[], enabled = true) => {
+    fetched.askQuestion ||= enabled;
+    return { data: {} };
+  },
 }));
 vi.mock('./hooks/useUserAutomationScores', () => ({
   useBulkAutomationScores: () => ({ data: {} }),
@@ -49,6 +58,8 @@ const user = {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
+  fetched.turns = false;
+  fetched.askQuestion = false;
   vi.mocked(listUsers).mockResolvedValue({
     total: 1,
     users: [user],
@@ -87,6 +98,22 @@ it('reads the list once, at the page size saved earlier', async () => {
   expect(listUsers).toHaveBeenCalledTimes(1);
   expect(listUsers).toHaveBeenCalledWith(expect.objectContaining({ limit: 250, offset: 0 }));
 });
+
+it.each([
+  { hidden: ['avgTurns', 'avgUserTurns', 'askQuestion'], turns: false, askQuestion: false },
+  { hidden: ['avgTurns'], turns: true, askQuestion: true },
+])(
+  'fetches turn and question figures only for a shown column: $hidden hidden',
+  async (expected) => {
+    localStorage.setItem('admin.users.hiddenColumns', JSON.stringify(expected.hidden));
+    vi.mocked(getBulkUsageTotals).mockResolvedValue({ totals: {} });
+
+    renderUsers();
+
+    expect(await screen.findByText('Fixture user')).toBeInTheDocument();
+    expect(fetched).toEqual({ turns: expected.turns, askQuestion: expected.askQuestion });
+  },
+);
 
 it('shows the real table while lifetime totals are pending, then fills them in', async () => {
   let resolve!: (value: Awaited<ReturnType<typeof getBulkUsageTotals>>) => void;

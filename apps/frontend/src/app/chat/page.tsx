@@ -8,6 +8,7 @@ import { MAX_TURN_CHARS, streamRagChat, type RagSource } from '@/lib/api/chat';
 import { APIError } from '@/lib/utils/errors';
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT } from '@/components/providers/useT';
+import { drawInterval } from '@/lib/utils/drawInterval';
 import { fill } from '@/lib/utils/interpolate';
 
 interface UiMessage {
@@ -102,10 +103,17 @@ function ChatView() {
       abortRef.current = controller;
       let acc = '';
       // The reply is drawn once per animation frame, with every token that
-      // arrived in it, rather than once per token.
+      // arrived in it, rather than once per token, and a long one less often.
       let frame: number | null = null;
+      let drawnAt = 0;
       const draw = () => {
+        const now = performance.now();
+        if (now - drawnAt < drawInterval(acc.length)) {
+          frame = requestAnimationFrame(draw);
+          return;
+        }
         frame = null;
+        drawnAt = now;
         const content = acc;
         setMessages((prev) => updateLast(prev, { content }));
       };
