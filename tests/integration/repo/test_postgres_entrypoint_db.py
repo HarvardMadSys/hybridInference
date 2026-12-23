@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 
 import asyncpg
@@ -71,7 +72,7 @@ def test_clean_drops_only_the_databases_of_a_removed_checkout(fresh_database, tm
     async def _scenario() -> tuple[list[str], set[str]]:
         await postgres.prepare_databases(1, owner=str(gone))
         await postgres.ensure_database(f"{fresh_database}_live")
-        await postgres._record_owner([f"{fresh_database}_live"], str(live))
+        await postgres.record_owner([f"{fresh_database}_live"], str(live))
         await postgres.ensure_database(f"{fresh_database}_unmarked")
         gone.rmdir()
 
@@ -154,5 +155,13 @@ async def test_a_migrated_database_is_what_the_migrations_build_and_one_tests_ow
 
     (template,) = migrations._templates.values()
     assert await existing([first, second, template]) == {template}
+    # What `make test-db-local-reset` and `-clean` find a killed run's by.
+    assert re.fullmatch(re.escape(postgres.target().name) + "_template_[0-9a-f]+", template)
+    async with migrations.connected(template) as conn:
+        note = await conn.fetchval(
+            "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1",
+            template,
+        )
+    assert note == f"{postgres.OWNER_COMMENT_PREFIX}{postgres._REPO_ROOT}"
     await asyncio.to_thread(migrations.drop_templates)
     assert await existing([template]) == set()

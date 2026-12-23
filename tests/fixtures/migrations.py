@@ -106,9 +106,12 @@ async def migrated_database(revision: str = "head") -> AsyncIterator[str]:
     on a :func:`scratch_database` instead.
     """
     if revision not in _templates:
-        template = f"migration_test_template_{uuid.uuid4().hex[:12]}"
+        # Named and marked so that `make test-db-local-reset` and `-clean` find
+        # one that a killed run could not drop.
+        template = f"{postgres.target().name}_template_{uuid.uuid4().hex[:8]}"
         await postgres.ensure_database(template)
         try:
+            await postgres.record_owner([template], str(postgres._REPO_ROOT))
             await upgrade(template, revision)
         except BaseException:
             await _drop_databases(template)
