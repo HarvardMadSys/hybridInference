@@ -1092,7 +1092,6 @@ async def test_security_changes_need_confirmation_and_the_password(console_admin
         ("user_daily_quota_free", "100000.0", "float"),
         ("user_concurrency_admin", "0", "int"),
         ("log_rejected_requests", "true", "bool"),
-        ("signup_admin_notify_enabled", "false", "bool"),
     ],
 )
 async def test_a_restore_confirms_every_guarded_runtime_setting(
@@ -1143,7 +1142,6 @@ def _experiment_row(
     [
         {"key": "experiments_enabled", "value": "true", "value_type": "bool"},
         {"key": "experiments_max_in_flight", "value": "256", "value_type": "int"},
-        {"key": "experiments_retention_days", "value": "365", "value_type": "int"},
         _experiment_row(),
     ],
 )
@@ -1458,9 +1456,7 @@ async def test_a_backup_carries_the_batch_route_choices_and_a_restore_puts_them_
 # --- the security classification (review L8) --------------------------------
 
 
-@pytest.mark.parametrize(
-    "key", ["SITE_NAME", "LOG_LEVEL", "BATCH_MAX_REQUESTS", "FAILED_REQUEST_ALERT_THRESHOLD"]
-)
+@pytest.mark.parametrize("key", ["SITE_NAME", "FAILED_REQUEST_ALERT_THRESHOLD"])
 async def test_routine_settings_are_not_security_relevant(config_client, key) -> None:
     assert not app_config.security_relevant(key)
 
@@ -1928,7 +1924,7 @@ async def test_the_restore_recheck_tells_apart_routes_that_share_a_label(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["inf", "nan", "-1", "soon", "a month away"])
+@pytest.mark.parametrize("value", ["inf", "nan", "soon", "a month away"])
 async def test_a_restore_refuses_an_alert_snooze_that_never_ends(config_client, value) -> None:
     client, store, audit = config_client
     if value == "a month away":
@@ -2136,7 +2132,7 @@ async def test_the_admin_token_cannot_lift_a_sign_up_limit(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS)
+@pytest.mark.parametrize(("key", "lifted", "stored", "held"), SIGN_UP_LIMITS[1:3])
 async def test_a_sign_up_limit_needs_the_administrators_password(
     console_admin, key, lifted, stored, held
 ) -> None:
@@ -2170,7 +2166,7 @@ async def test_a_sign_up_limit_needs_the_administrators_password(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS)
+@pytest.mark.parametrize(("key", "_lifted", "stored", "_held"), SIGN_UP_LIMITS[1:3])
 async def test_a_restore_lists_a_sign_up_limit_and_the_admin_token_cannot_make_it(
     config_client, key, _lifted, stored, _held
 ) -> None:

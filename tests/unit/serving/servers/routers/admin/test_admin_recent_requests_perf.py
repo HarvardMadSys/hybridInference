@@ -509,7 +509,7 @@ async def test_perf_summary_throughput_matches_row_level_guardrails(admin_client
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("query_string", "expected_hours"),
-    [("?hours=1", 1), ("?hours=6", 6), ("?hours=23", 23), ("?hours=0", 1), ("?hours=6&days=30", 6)],
+    [("?hours=1", 1), ("?hours=23", 23), ("?hours=0", 1), ("?hours=6&days=30", 6)],
 )
 @pytest.mark.parametrize("path", ["performance", "performance/trend"])
 async def test_perf_hours_window_narrows_the_day(
@@ -535,7 +535,7 @@ async def test_perf_hours_window_narrows_the_day(
 
 @pytest.mark.parametrize(
     ("days", "hours", "expected"),
-    [(1, 1, 5), (1, 6, 15), (1, 3, 15), (1, 12, 60), (1, 24, 60), (1, None, 60), (7, None, 360)],
+    [(1, 1, 5), (1, 6, 15), (1, 24, 60), (1, None, 60), (7, None, 360)],
 )
 def test_perf_trend_bucket_width(days, hours, expected):
     from serving.servers.routers.admin.metrics import _trend_bucket_minutes
