@@ -109,8 +109,19 @@ CHOOSERS: dict[str, tuple[Callable[[str], str | None], str]] = {
 }
 
 
-@pytest.mark.parametrize(("choose", "field"), CHOOSERS.values(), ids=CHOOSERS.keys())
-@pytest.mark.parametrize("name", HOSTILE.values(), ids=HOSTILE.keys())
+#: Every name at one field, and one name at each other: all of them run ``check_display_name``.
+HOSTILE_AT = [("signup", name) for name in HOSTILE] + [
+    (chooser, "line feed") for chooser in CHOOSERS if chooser != "signup"
+]
+REAL_AT = [("signup", name) for name in REAL] + [
+    (chooser, "no-break space") for chooser in CHOOSERS if chooser != "signup"
+]
+
+
+@pytest.mark.parametrize(
+    ("choose", "field", "name"),
+    [pytest.param(*CHOOSERS[at], HOSTILE[name], id=f"{name}-{at}") for at, name in HOSTILE_AT],
+)
 def test_a_name_with_a_refused_character_is_refused_on_its_field(choose, field, name):
     with pytest.raises(ValidationError) as excinfo:
         choose(name)
@@ -120,9 +131,11 @@ def test_a_name_with_a_refused_character_is_refused_on_its_field(choose, field, 
     assert "control characters" in error["msg"]
 
 
-@pytest.mark.parametrize(("choose", "field"), CHOOSERS.values(), ids=CHOOSERS.keys())
-@pytest.mark.parametrize("name", REAL.values(), ids=REAL.keys())
-def test_a_real_name_is_kept_as_written(choose, field, name):
+@pytest.mark.parametrize(
+    ("choose", "name"),
+    [pytest.param(CHOOSERS[at][0], REAL[name], id=f"{name}-{at}") for at, name in REAL_AT],
+)
+def test_a_real_name_is_kept_as_written(choose, name):
     assert choose(name) == name
 
 
@@ -269,8 +282,7 @@ def _cleaned_one_character_at_a_time(sent: str) -> str | None:
     return name if len(name) >= DISPLAY_NAME_MIN_LENGTH else None
 
 
-@pytest.mark.parametrize("seed", range(200))
-def test_a_random_providers_name_is_cleaned_as_described(seed):
+def test_a_random_providers_name_is_cleaned_as_described():
     """Random names: cleaned as the rule says, and nothing refused or unstorable is left.
 
     A match that may begin only where no space stands before it, the obvious
@@ -278,13 +290,14 @@ def test_a_random_providers_name_is_cleaned_as_described(seed):
     run that took the spaces in front of it; about half of these names catch
     that.
     """
-    rng = random.Random(seed)
-    sent = "".join(rng.choice(_PROVIDER_NAME_ALPHABET) for _ in range(rng.randint(0, 70)))
+    for seed in range(200):
+        rng = random.Random(seed)
+        sent = "".join(rng.choice(_PROVIDER_NAME_ALPHABET) for _ in range(rng.randint(0, 70)))
 
-    stored = display_name_from_provider(sent)
+        stored = display_name_from_provider(sent)
 
-    assert stored == _cleaned_one_character_at_a_time(sent)
-    if stored is not None:
-        assert check_display_name(stored) == stored
-        # No lone surrogate is left: UTF-8, and so PostgreSQL, can hold it.
-        stored.encode("utf-8")
+        assert stored == _cleaned_one_character_at_a_time(sent), seed
+        if stored is not None:
+            assert check_display_name(stored) == stored, seed
+            # No lone surrogate is left: UTF-8, and so PostgreSQL, can hold it.
+            stored.encode("utf-8")

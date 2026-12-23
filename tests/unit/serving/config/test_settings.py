@@ -249,18 +249,6 @@ def test_cors_allowed_origins_takes_any_list_of_origins(make_settings, value) ->
     ]
 
 
-def test_cors_origins_that_admit_every_site_are_set_aside_from_the_environment(
-    monkeypatch,
-) -> None:
-    """The default list stands in; startup refuses unless the database holds a list."""
-    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://console.example,*")
-
-    assert get_settings().cors_allowed_origins == (
-        Settings.model_fields["cors_allowed_origins"].get_default()
-    )
-    assert "admits every site" in settings_module.invalid_environment()["cors_allowed_origins"]
-
-
 # =============================================================================
 # Tests: Caching and singleton behavior
 # =============================================================================

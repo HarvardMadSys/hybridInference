@@ -49,7 +49,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # service accounts (create, rotate-key), organizations (with suspend, restore and delete, and the 16
     # routes of the organization console for one organization:
     # organizations/{organization_id}/overview, /members, ...)
-    expected = 246
+    expected = 245
     # (incl. disable/enable/enable-env and the by-ref disable/enable pair used
     # by the quota dashboard), visibility, concurrency,
     # global + per-model routewise settings/probes/decisions, routing-weight,
@@ -141,6 +141,7 @@ def test_admin_router_has_expected_route_count() -> None:
     # 237 -> 238: users/{user_id}/active-hours, a user's requests by weekday and hour.
     # 238 -> 245: managed Nimbus instance CRUD, start, stop and restart.
     # 245 -> 246: Nimbus local and remote request counts per model.
+    # 246 -> 245: stats, which read a table nothing writes, is gone.
     routes = [r for r in _admin_api_routes() if r.path.startswith("/admin")]
     assert len(routes) == expected, (
         f"admin route count drifted: expected {expected}, got {len(routes)}"

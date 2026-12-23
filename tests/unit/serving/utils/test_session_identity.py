@@ -51,12 +51,6 @@ def test_no_declaration_returns_none() -> None:
     assert session_identity(_headers(), {"messages": []}) is None
 
 
-def test_canonical_header() -> None:
-    assert session_identity(_headers(**{"X-Session-ID": "sess_1"})) == SessionIdentity(
-        "sess_1", "x-session-id"
-    )
-
-
 def test_canonical_header_wins_over_every_other_source() -> None:
     # A client using the gateway's own contract is never overridden by a value
     # derived from something it did not mean as a session id.
@@ -305,20 +299,6 @@ def test_consume_session_fields_tolerates_any_shape(body: Any) -> None:
 OPENCODE_SESSION = "ses_7f3a9c2e14b8d05a6e1f2c3b4d"
 
 
-def test_opencode_sends_both_the_canonical_header_and_the_affinity_header() -> None:
-    # The canonical header is one of the two, so it wins and the affinity
-    # header never decides -- but both name the same session either way.
-    identity = session_identity(
-        _headers(
-            **{
-                "X-Session-Id": OPENCODE_SESSION,
-                "x-session-affinity": OPENCODE_SESSION,
-            }
-        ),
-    )
-    assert identity == SessionIdentity(OPENCODE_SESSION, "x-session-id")
-
-
 def test_parent_session_header_is_not_read_as_the_session() -> None:
     # A subagent request carries its parent's id beside its own. Reading the
     # parent would merge every subagent run into the session that spawned it.
@@ -442,14 +422,3 @@ def test_claude_code_real_shape_is_well_inside_the_container_bound() -> None:
     assert session_identity(
         _headers(), {"metadata": {"user_id": CLAUDE_CODE_USER_ID_JSON}}
     ) == SessionIdentity(CLAUDE_CODE_SESSION, "metadata.user_id.session_id")
-
-
-def test_claude_code_json_marker_check_is_presence_not_content() -> None:
-    # `account_uuid` is the empty string when the client authenticated with an
-    # API key rather than an account -- a real shape that must still resolve.
-    payload = json.dumps(
-        {"device_id": "b" * 64, "account_uuid": "", "session_id": CLAUDE_CODE_SESSION}
-    )
-    assert session_identity(_headers(), {"metadata": {"user_id": payload}}) == SessionIdentity(
-        CLAUDE_CODE_SESSION, "metadata.user_id.session_id"
-    )

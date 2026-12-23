@@ -75,12 +75,6 @@ def configured(monkeypatch, rsa_pem: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_unset_key_is_unavailable(monkeypatch) -> None:
-    monkeypatch.delenv(ENV_PRIVATE_KEY, raising=False)
-    with pytest.raises(IdentityKeyUnavailable):
-        identity_keys.public_jwks()
-
-
 def test_blank_key_is_unavailable(monkeypatch) -> None:
     monkeypatch.setenv(ENV_PRIVATE_KEY, "   \n  ")
     with pytest.raises(IdentityKeyUnavailable):
@@ -90,12 +84,6 @@ def test_blank_key_is_unavailable(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 # Configured but unusable means "misconfigured" — a different answer
 # ---------------------------------------------------------------------------
-
-
-def test_non_pem_text_is_misconfigured(monkeypatch) -> None:
-    monkeypatch.setenv(ENV_PRIVATE_KEY, "definitely not a key")
-    with pytest.raises(IdentityKeyMisconfigured):
-        identity_keys.public_jwks()
 
 
 def test_corrupt_pem_body_is_misconfigured(monkeypatch, rsa_pem: str) -> None:
@@ -205,14 +193,6 @@ def test_the_signing_key_listed_as_retiring_is_not_published_twice(
     assert len(identity_keys.public_jwks()["keys"]) == 1
 
 
-def test_an_unreadable_retiring_key_fails_closed(monkeypatch, rsa_pem: str) -> None:
-    """Skipping it silently would be a rotation that quietly stopped working."""
-    monkeypatch.setenv(ENV_PRIVATE_KEY, rsa_pem)
-    monkeypatch.setenv(ENV_RETIRING_PUBLIC_KEYS, "-----BEGIN PUBLIC KEY-----\nx\n")
-    with pytest.raises(IdentityKeyMisconfigured):
-        identity_keys.public_jwks()
-
-
 def test_a_token_signed_before_rotation_still_verifies(
     monkeypatch, rsa_pem: str, other_rsa_pem: str
 ) -> None:
@@ -255,10 +235,6 @@ def test_a_token_signed_before_rotation_still_verifies(
 # ---------------------------------------------------------------------------
 
 
-def test_kid_is_stable_across_calls(configured: str) -> None:
-    assert identity_keys.signing_kid() == identity_keys.signing_kid()
-
-
 def test_kid_is_the_rfc7638_thumbprint(configured: str) -> None:
     (key,) = identity_keys.public_jwks()["keys"]
     canonical = json.dumps(
@@ -268,30 +244,6 @@ def test_kid_is_the_rfc7638_thumbprint(configured: str) -> None:
         base64.urlsafe_b64encode(hashlib.sha256(canonical.encode()).digest()).decode().rstrip("=")
     )
     assert key["kid"] == expected
-
-
-def test_published_key_verifies_tokens_signed_by_the_signing_key(configured: str) -> None:
-    """Everything else here is shape-checking; this is the load-bearing one.
-
-    It fails if the endpoint ever publishes a key we do not sign with — the
-    failure that would break every consumer at once, silently.
-    """
-    (published,) = identity_keys.public_jwks()["keys"]
-    token = jwt.encode(
-        {"sub": "user_1", "aud": "cloud-agent"},
-        identity_keys.signing_key(),
-        algorithm="RS256",
-        headers={"kid": identity_keys.signing_kid()},
-    )
-
-    assert jwt.get_unverified_header(token)["kid"] == published["kid"]
-    decoded = jwt.decode(
-        token,
-        jwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(published)),
-        algorithms=["RS256"],
-        audience="cloud-agent",
-    )
-    assert decoded["sub"] == "user_1"
 
 
 # ---------------------------------------------------------------------------

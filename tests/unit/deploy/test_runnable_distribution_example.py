@@ -989,14 +989,14 @@ def test_full_smoke_requests_the_setup_page(monkeypatch: pytest.MonkeyPatch) -> 
     assert "/signup" in pages
 
 
-def test_full_smoke_accepts_the_admin_stats_hourly_row_contract(
+def test_full_smoke_checks_the_admin_routing_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    full_smoke = _load_module("_runnable_example_full_admin_stats", FULL_SMOKE)
+    full_smoke = _load_module("_runnable_example_full_admin_routing", FULL_SMOKE)
     responses = {
         # An administrator is shown the stores.
         "/health": {"status": "healthy", "database_configured": True, "database_connected": True},
-        "/admin/stats": {"period_hours": 24, "filters": {}, "stats": []},
+        "/admin/routing": {"routes": {}, "description": ""},
         "/internal/playground/models": {"models": [{"id": full_smoke.EXPECTED_MODEL}]},
     }
     monkeypatch.setattr(
@@ -1007,8 +1007,8 @@ def test_full_smoke_accepts_the_admin_stats_hourly_row_contract(
 
     full_smoke._check_admin_surfaces("http://localhost:13001", "jwt")
 
-    responses["/admin/stats"]["stats"] = {}
-    with pytest.raises(full_smoke.SmokeError, match="stats API is unavailable"):
+    responses["/admin/routing"]["routes"] = []
+    with pytest.raises(full_smoke.SmokeError, match="routing API is unavailable"):
         full_smoke._check_admin_surfaces("http://localhost:13001", "jwt")
 
 
@@ -1412,7 +1412,7 @@ def test_full_smoke_proves_a_signed_up_account_is_not_admin(
         ("POST", "/auth/login"),
         ("POST", "/auth/signup"),
         ("POST", "/auth/login"),
-        ("GET", "/admin/stats"),
+        ("GET", "/admin/routing"),
     ]
 
 
@@ -1726,7 +1726,7 @@ def test_full_smoke_covers_the_full_ui_contract_without_printing_secrets() -> No
         '"/setup",',
         "/user/me",
         "/user/api-keys/all",
-        "/admin/stats",
+        "/admin/routing",
         "/internal/playground/models",
         "/internal/playground/chat",
         "/user/recent-requests",

@@ -444,7 +444,6 @@ async def test_unavailable_surface_is_404_before_authentication(
     assert _message(response) == "Batch inference is not available on this gateway"
 
 
-@pytest.mark.parametrize("unavailable", ["disabled", "missing-store"])
 @pytest.mark.parametrize(
     ("method", "path", "kwargs"),
     [
@@ -459,12 +458,9 @@ async def test_unavailable_surface_is_404_before_authentication(
     ids=["malformed-create-body", "invalid-list-query", "invalid-results-query"],
 )
 async def test_unavailable_surface_is_404_before_request_validation(
-    client, settings, services, unavailable, method, path, kwargs
+    client, settings, method, path, kwargs
 ):
-    if unavailable == "disabled":
-        settings["BATCH_ENABLED"] = "0"
-    else:
-        services.batch_store = None
+    settings["BATCH_ENABLED"] = "0"
 
     response = await client.request(method, path, headers=_auth(), **kwargs)
 

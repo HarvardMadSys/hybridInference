@@ -23,7 +23,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.config.settings import settings
+from serving.config.settings import get_settings
 from serving.servers.deps import get_db_pool, get_operational_store
 from serving.servers.middleware.timeout import TimeoutMiddleware
 from serving.servers.routers.admin import export
@@ -121,7 +121,7 @@ def log() -> _Log:
 
 @pytest.fixture
 def app(op_store: MagicMock, log: _Log, monkeypatch) -> FastAPI:
-    monkeypatch.setattr(settings, "signup_require_email_verification", False)
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     application = FastAPI()
     application.include_router(export.router)
     application.dependency_overrides[get_operational_store] = lambda: op_store

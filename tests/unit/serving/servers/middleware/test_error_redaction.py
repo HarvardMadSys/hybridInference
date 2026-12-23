@@ -36,8 +36,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from serving import quota
 from serving.exceptions import (
     AccountSuspendedError,
-    QuotaExceededError,
-    UserAlreadyExistsError,
     UserNotFoundError,
     scrub_error_for_user,
 )
@@ -188,12 +186,6 @@ def client() -> TestClient:
     def domain_user_not_found() -> None:
         raise UserNotFoundError("usr_01H8INTERNALID")
 
-    def domain_user_exists() -> None:
-        raise UserAlreadyExistsError("victim@example.test")
-
-    def domain_quota() -> None:
-        raise QuotaExceededError(quota=10.0, spent=10.5)
-
     def domain_suspended() -> None:
         raise AccountSuspendedError("suspended", "Contact billing to restore access.")
 
@@ -208,8 +200,6 @@ def client() -> TestClient:
     add("/validate-name", validate_name, methods=["POST"])
     add("/hand-raised-validation", hand_raised_validation, methods=["POST"])
     add("/domain/user-not-found", domain_user_not_found)
-    add("/domain/user-exists", domain_user_exists)
-    add("/domain/quota", domain_quota)
     add("/domain/suspended", domain_suspended)
 
     # A third surface, mounted only for the validation probe: the 422 policy is
@@ -277,8 +267,6 @@ class TestStatusCodesSurvive:
 
     def test_domain_envelope_statuses(self, client: TestClient) -> None:
         assert client.get("/probe/domain/user-not-found").status_code == 404
-        assert client.get("/probe/domain/user-exists").status_code == 409
-        assert client.get("/probe/domain/quota").status_code == 429
         assert client.get("/probe/domain/suspended").status_code == 403
 
 
@@ -431,24 +419,6 @@ class TestEnvelope4DomainExceptions:
         assert resp.status_code == 404
         assert resp.json()["error_code"] == "USER_NOT_FOUND"
         assert "usr_01H8INTERNALID" not in resp.text
-
-    def test_signup_409_is_not_a_membership_oracle(self, client: TestClient) -> None:
-        resp = client.get("/probe/domain/user-exists")
-        assert resp.status_code == 409
-        assert resp.json()["error_code"] == "USER_ALREADY_EXISTS"
-        assert "victim@example.test" not in resp.text
-        assert "email" not in resp.json()
-
-    def test_quota_429_keeps_the_callers_own_numbers(self, client: TestClient) -> None:
-        # The fourth quota-429 shape. Nothing here is internal: it is this
-        # user's spend against this user's cap, which is what they need in order
-        # to know how long to wait.
-        resp = client.get("/probe/domain/quota")
-        assert resp.status_code == 429
-        body = resp.json()
-        assert body["quota"] == 10.0
-        assert body["spent"] == 10.5
-        assert "10.50" in body["message"]
 
     def test_suspension_message_survives(self, client: TestClient) -> None:
         # Admin-authored, written for this user. Not internal detail.
@@ -808,7 +778,7 @@ class TestContractMessagesSurvive:
             "/probe/contract",
             "/v1/messages/probe/object",
             "/probe/object",
-            "/probe/domain/quota",
+            "/probe/domain/user-not-found",
             "/probe/validate",
         ],
     )
@@ -863,12 +833,11 @@ _BODY_ARGS = {"JSONResponse": ("content",)}
 #: an attribute that is not listed here is treated as text of unknown
 #: provenance, so a ``f"{exc.upstream_body}"`` written next year fails this test
 #: on the day it is written rather than on the day someone remembers a denylist
-#: exists. The three listed are the ones the domain handlers render --
-#: ``AccountSuspendedError.status`` (an account state an admin set) and
-#: ``QuotaExceededError.quota`` / ``.spent`` (the caller's own numbers) -- each
-#: already published as a structured field of the same body, beside the sentence
-#: that renders it. Adding a fourth is a deliberate act that shows up in a diff.
-_TYPED_EXCEPTION_FIELDS = {"quota", "spent", "status"}
+#: exists. The one listed is the one the domain handlers render --
+#: ``AccountSuspendedError.status`` (an account state an admin set), already
+#: published as a structured field of the same body, beside the sentence that
+#: renders it. Adding a second is a deliberate act that shows up in a diff.
+_TYPED_EXCEPTION_FIELDS = {"status"}
 
 #: Builtins that turn an object into a string.
 _TEXT_RENDERERS = {"str", "repr", "format"}
@@ -1061,7 +1030,6 @@ def test_the_guard_detects_every_form_it_claims_to(source: str) -> None:
     [
         # A typed field rendered into a developer-authored sentence -- what the
         # domain handlers do, and the reason _TYPED_EXCEPTION_FIELDS exists.
-        'JSONResponse(content={"message": f"Quota exceeded: ${exc.spent:.2f}"})',
         'JSONResponse(content={"message": f"Account is {exc.status}"})',
         # Redacted at the raise site: the prescribed fix, which must stay legal.
         "HTTPException(429, scrub_error_for_user(exc, request_id, 429))",

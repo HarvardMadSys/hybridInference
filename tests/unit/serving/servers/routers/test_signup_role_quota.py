@@ -17,7 +17,7 @@ import serving.servers.routers.user_routes as user_routes
 from serving.exceptions import (
     AccountKeysExpiredError,
     APIKeyLimitReachedError,
-    DuplicateAPIKeyError,
+    UserNotFoundError,
 )
 from serving.servers.routers.user_routes import create_api_key, regenerate_api_key_by_prefix
 
@@ -180,22 +180,18 @@ async def test_create_api_key_once_the_accounts_key_expiry_has_passed_returns_40
 
 
 @pytest.mark.asyncio
-async def test_create_api_key_propagates_duplicate_on_insert_race():
-    """A unique-violation surfaced by create_key must bubble as
-    DuplicateAPIKeyError (→ global 409 handler), not be swallowed or become 500.
-
-    Covers the concurrent-create race and any pre-check miss.
-    """
+async def test_create_api_key_propagates_what_the_store_raises():
+    """A failure of create_key the route has no answer for is not swallowed."""
     rt = _make_rt(250.0)
     op_store = _make_op_store()
-    op_store.create_key = AsyncMock(side_effect=DuplicateAPIKeyError("dup"))
+    op_store.create_key = AsyncMock(side_effect=UserNotFoundError("gone"))
     current_user = _make_current_user(role="pro")
     request = _make_request()
 
     with (
         _patch_auth(),
         patch.object(user_routes, "get_runtime_settings_instance", return_value=rt),
-        pytest.raises(DuplicateAPIKeyError),
+        pytest.raises(UserNotFoundError),
     ):
         await create_api_key(
             request=request,

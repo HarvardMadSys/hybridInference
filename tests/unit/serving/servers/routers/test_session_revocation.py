@@ -18,7 +18,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
-from serving.config.settings import settings
+from serving.config.settings import get_settings
 from serving.servers.deps import get_operational_store
 from serving.servers.middleware.exception_handler import install_exception_handlers
 from serving.servers.routers import auth_routes, user_routes
@@ -110,7 +110,7 @@ def app(op_store: MagicMock, monkeypatch) -> FastAPI:
         password_utils, "verify_password", lambda plain, _hash: plain in (PASSWORD, NEW_PASSWORD)
     )
     monkeypatch.setattr(password_utils, "hash_password", lambda plain: f"hashed:{plain}")
-    monkeypatch.setattr(settings, "signup_require_email_verification", False)
+    monkeypatch.setattr(get_settings(), "signup_require_email_verification", False)
     monkeypatch.setattr(user_routes, "is_email_enabled", lambda: False)
     return app
 

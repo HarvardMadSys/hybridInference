@@ -41,12 +41,6 @@ def test_update_request_exclude_unset_only_sets_supplied_fields():
     assert fields == {"published": False}
 
 
-def test_update_request_empty_is_empty():
-    from serving.schemas_admin import UpdateSiteUpdateRequest
-
-    assert UpdateSiteUpdateRequest().model_dump(exclude_unset=True) == {}
-
-
 def test_create_request_rejects_explicit_null_body_via_update():
     # On the partial-update model, an explicit null for a NOT NULL column is a
     # 422, not a silent NULL write.

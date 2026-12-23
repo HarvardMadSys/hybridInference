@@ -89,7 +89,6 @@ from serving.batch.targets import TARGET_URLS, AdmissionContext, check_item
 from serving.protocols.request_limits import counted_values, too_many_values
 from serving.servers.auth import (
     enforce_daily_quota,
-    reads_every_owner,
     verify_batch_management_identity,
 )
 from serving.servers.deps import (
@@ -103,8 +102,12 @@ from serving.servers.deps import (
 from serving.servers.routers.files import (
     audit_other_owner,
     audited_change,
+    caller_id,
     content_disposition,
+    epoch,
     jsonl_download,
+    lookup_scope,
+    reject_on_behalf_of,
 )
 from serving.storage.batch_store import (
     PHASE_SEALED,
@@ -157,36 +160,9 @@ def _require_surface(store: Any = Depends(get_batch_store)) -> None:
     _surface(store)
 
 
-def _reject_on_behalf_of(request: Request) -> None:
-    """Refuse ``X-On-Behalf-Of`` (the identity dependency does too; this holds without it).
-
-    Work stored here runs later under the key that created it, re-checked
-    before each request. A service key acting for an end user would store work
-    owned by one identity and authorised by another.
-    """
-    if request.headers.get("x-on-behalf-of"):
-        raise HTTPException(
-            400,
-            "X-On-Behalf-Of is not supported on /v1/batches: "
-            "a batch belongs to the key that creates it",
-        )
-
-
-router = APIRouter(dependencies=[Depends(_require_surface), Depends(_reject_on_behalf_of)])
-
-
-def _owner(user_ctx: dict[str, Any]) -> str:
-    """Return the caller's user id; anonymous callers share one stable identity."""
-    return user_ctx.get("user_id") or "anonymous"
-
-
-def _lookup_scope(user_ctx: dict[str, Any]) -> str | None:
-    """Return the owner a lookup is restricted to: the caller, or none for an admin.
-
-    An administrator who authenticated as one, that is: the anonymous caller of
-    an auth-disabled gateway holds the admin role too (:func:`reads_every_owner`).
-    """
-    return None if reads_every_owner(user_ctx) else _owner(user_ctx)
+router = APIRouter(
+    dependencies=[Depends(_require_surface), Depends(reject_on_behalf_of("/v1/batches"))]
+)
 
 
 def _not_found(batch_id: str) -> HTTPException:
@@ -213,10 +189,6 @@ async def _change_target(
     if found is None:
         raise _not_found(batch_id)
     return found["user_id"], {**details, "status": found["status"]}
-
-
-def _epoch(value: Any) -> int | None:
-    return int(value.timestamp()) if isinstance(value, datetime) else None
 
 
 def _completion_window(row: dict[str, Any], config: BatchConfig) -> str:
@@ -259,15 +231,15 @@ def batch_object(row: dict[str, Any], config: BatchConfig) -> BatchObject:
         status=status,
         output_file_id=row.get("output_file_id") if sealed else None,
         error_file_id=row.get("error_file_id") if sealed else None,
-        created_at=_epoch(row.get("created_at")) or 0,
-        in_progress_at=_epoch(row.get("in_progress_at")),
-        expires_at=_epoch(row.get("expires_at")),
-        finalizing_at=_epoch(row.get("finalizing_at")),
-        completed_at=_epoch(row.get("completed_at")) if status == "completed" else None,
-        failed_at=_epoch(row.get("failed_at")) if status == "failed" else None,
-        expired_at=_epoch(row.get("expired_at")) if status == "expired" else None,
-        cancelling_at=_epoch(row.get("cancelling_at")),
-        cancelled_at=_epoch(row.get("cancelled_at")) if status == "cancelled" else None,
+        created_at=epoch(row.get("created_at")) or 0,
+        in_progress_at=epoch(row.get("in_progress_at")),
+        expires_at=epoch(row.get("expires_at")),
+        finalizing_at=epoch(row.get("finalizing_at")),
+        completed_at=epoch(row.get("completed_at")) if status == "completed" else None,
+        failed_at=epoch(row.get("failed_at")) if status == "failed" else None,
+        expired_at=epoch(row.get("expired_at")) if status == "expired" else None,
+        cancelling_at=epoch(row.get("cancelling_at")),
+        cancelled_at=epoch(row.get("cancelled_at")) if status == "cancelled" else None,
         request_counts=BatchRequestCounts(
             total=row.get("request_count") or 0,
             completed=row.get("completed_count") or 0,
@@ -282,7 +254,7 @@ def batch_object(row: dict[str, Any], config: BatchConfig) -> BatchObject:
         else None,
         cost_usd=float(row.get("cost_usd") or 0.0),
         cost_unknown_attempts=int(row.get("unknown_cost_count") or 0),
-        results_expires_at=_epoch(row.get("results_expires_at")),
+        results_expires_at=epoch(row.get("results_expires_at")),
         error=row.get("error"),
     )
 
@@ -619,7 +591,7 @@ async def create_batch(
 ) -> BatchObject:
     """Create a batch from inline requests, or from an uploaded JSONL file, for any target."""
     store, config = _surface(store)
-    owner = _owner(user_ctx)
+    owner = caller_id(user_ctx)
     key = admission.idempotency_key(request)
     if key is None:
         # Nothing to replay: refuse a caller who may not create before making
@@ -736,7 +708,7 @@ async def list_batches(
 ) -> BatchList:
     """List the caller's batches, every target and input alike, newest first."""
     store, config = _surface(store)
-    rows = await store.list_batches(user_id=_owner(user_ctx), limit=limit + 1, after=after)
+    rows = await store.list_batches(user_id=caller_id(user_ctx), limit=limit + 1, after=after)
     page = [batch_object(row, config) for row in rows[:limit]]
     return BatchList(
         data=page,
@@ -756,7 +728,7 @@ async def retrieve_batch(
 ) -> BatchObject:
     """Return a batch: its status and request counts."""
     store, config = _surface(store)
-    row = await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx))
+    row = await store.get_batch(batch_id, user_id=lookup_scope(user_ctx))
     if row is None:
         raise _not_found(batch_id)
     await audit_other_owner(
@@ -786,7 +758,7 @@ async def cancel_batch(
     cancelled (:func:`~serving.servers.routers.files.audited_change`).
     """
     store, config = _surface(store)
-    scope = _lookup_scope(user_ctx)
+    scope = lookup_scope(user_ctx)
     owner, details = await _change_target(store, batch_id, scope)
     # The action the admin console's cancel records, written before the cancel.
     async with audited_change(
@@ -818,7 +790,7 @@ async def retry_failed_batch(
     """
     store, config = _surface(store)
     _may_create(request, user_ctx, config)
-    owner = _owner(user_ctx)
+    owner = caller_id(user_ctx)
     source = await store.get_batch(batch_id, user_id=owner)
     if source is None:
         raise _not_found(batch_id)
@@ -932,7 +904,7 @@ async def delete_batch(
     (:func:`~serving.servers.routers.files.audited_change`).
     """
     store, _config = _surface(store)
-    scope = _lookup_scope(user_ctx)
+    scope = lookup_scope(user_ctx)
     owner, details = await _change_target(store, batch_id, scope)
     async with audited_change(
         request, op_store, user_ctx, owner, action="batch.jobs.delete", details=details
@@ -968,7 +940,7 @@ async def list_batch_results(
     """
     store, _config = _surface(store)
     cursor = _results_cursor(after)
-    batch = await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx))
+    batch = await store.get_batch(batch_id, user_id=lookup_scope(user_ctx))
     if batch is None:
         raise _not_found(batch_id)
     rows, more = await store.result_page(
@@ -1024,7 +996,7 @@ async def export_batch_results(
 ) -> StreamingResponse:
     """Download every result of a finished batch as JSONL (the OpenAI output-line shape)."""
     store, _config = _surface(store)
-    row = await store.get_batch(batch_id, user_id=_lookup_scope(user_ctx))
+    row = await store.get_batch(batch_id, user_id=lookup_scope(user_ctx))
     if row is None:
         raise _not_found(batch_id)
     if not results_final(row):
@@ -1041,5 +1013,5 @@ async def export_batch_results(
         request,
         stream_lines(store=store, batch_id=batch_id, kind="all"),
         headers={"content-disposition": content_disposition(f"{batch_id}.jsonl")},
-        owner=_owner(user_ctx),
+        owner=caller_id(user_ctx),
     )

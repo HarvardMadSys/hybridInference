@@ -7,173 +7,42 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from serving.exceptions import (
-    DuplicateAPIKeyError,
-    EmailNotVerifiedError,
-    InvalidCredentialsError,
-    QuotaExceededError,
-    UserAlreadyExistsError,
+    AccountSuspendedError,
+    AdminConfirmationRequiredError,
+    TwoFactorRequiredError,
+    UserNotFoundError,
 )
 from serving.servers.middleware.exception_handler import install_exception_handlers
 
 
-@pytest.fixture
-def app_with_handlers():
-    """Create FastAPI app with exception handlers installed."""
-    app = FastAPI()
-
-    # Add test routes that raise exceptions
-    @app.get("/test/user-exists")
-    def raise_user_exists():
-        raise UserAlreadyExistsError("test@example.com")
-
-    @app.get("/test/invalid-credentials")
-    def raise_invalid_credentials():
-        raise InvalidCredentialsError()
-
-    @app.get("/test/duplicate-key")
-    def raise_duplicate_key():
-        raise DuplicateAPIKeyError("Key already exists")
-
-    @app.get("/test/quota-exceeded")
-    def raise_quota_exceeded():
-        raise QuotaExceededError(quota=100.0, spent=105.5)
-
-    @app.get("/test/email-not-verified")
-    def raise_email_not_verified():
-        raise EmailNotVerifiedError()
-
-    # Install exception handlers
-    install_exception_handlers(app)
-
-    return app
-
-
-class TestExceptionHandlers:
-    """Test exception handlers return consistent responses."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("path", "status", "error_code"),
-        [
-            pytest.param(
-                "/test/invalid-credentials", 401, "INVALID_CREDENTIALS", id="invalid-credentials"
-            ),
-            pytest.param("/test/duplicate-key", 409, "DUPLICATE_API_KEY", id="duplicate-api-key"),
-            pytest.param(
-                "/test/email-not-verified", 403, "EMAIL_NOT_VERIFIED", id="email-not-verified"
-            ),
-        ],
-    )
-    async def test_handler_returns_its_status_and_error_code(
-        self, app_with_handlers, path, status, error_code
-    ):
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get(path)
-
-            assert response.status_code == status
-            data = response.json()
-            assert data["error_code"] == error_code
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
-    async def test_raised_message_does_not_reach_the_body(self, app_with_handlers):
-        """Whatever a raiser interpolates stays server-side.
-
-        ``DuplicateAPIKeyError("Key already exists")`` is benign, but the same
-        handler shape is what carried the internal user id out of
-        ``UserNotFoundError(current_user["user_id"])``. The handler now writes
-        its own static message rather than ``str(exc)``, so the raiser's text
-        cannot reach a client regardless of what it says.
-        """
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/duplicate-key")
-
-            assert response.status_code == 409
-            assert "Key already exists" not in response.text
-            assert response.json()["message"] == "You already have an active API key"
-
-    @pytest.mark.asyncio
-    async def test_quota_exceeded_handler(self, app_with_handlers):
-        """Test QuotaExceededError returns 429 with quota details."""
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            response = await client.get("/test/quota-exceeded")
-
-            assert response.status_code == 429
-            data = response.json()
-            assert data["error_code"] == "QUOTA_EXCEEDED"
-            # Kept, deliberately: a caller's own spend against their own cap is
-            # theirs to read, and it is what tells them how long to wait.
-            assert data["quota"] == 100.0
-            assert data["spent"] == 105.5
-            assert data["message"] == "Quota exceeded: $105.50 / $100.00"
-            assert "timestamp" in data
-
-    @pytest.mark.asyncio
-    async def test_error_response_format_consistency(self, app_with_handlers):
-        """Test all error responses have consistent format."""
-        transport = ASGITransport(app=app_with_handlers)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            endpoints = [
-                "/test/user-exists",
-                "/test/invalid-credentials",
-                "/test/duplicate-key",
-                "/test/quota-exceeded",
-                "/test/email-not-verified",
-            ]
-
-            for endpoint in endpoints:
-                response = await client.get(endpoint)
-                data = response.json()
-
-                # All responses should have these fields
-                assert "error_code" in data
-                assert "message" in data
-                assert "timestamp" in data
-
-                # Timestamp should be valid ISO format
-                datetime.fromisoformat(data["timestamp"].replace("Z", "+00:00"))
-
-
-# --- the token, session and key failures ---------------------------------------
-
-from serving.exceptions import (
-    APIKeyNotFoundError,
-    InvalidTokenError,
-    SessionNotFoundError,
-    SessionRevokedError,
-    TokenAlreadyUsedError,
-    TokenExpiredError,
-    WeakPasswordError,
-)
-
-_RAISED_TEXT = "refresh token tok_live_abc123 for u-42 at db-internal:5432"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("exc_type", "status", "code", "message"),
+    ("error", "status", "code", "message"),
     [
-        (WeakPasswordError, 400, "WEAK_PASSWORD", "Password does not meet security requirements"),
-        (APIKeyNotFoundError, 404, "API_KEY_NOT_FOUND", "No active API key found"),
-        (TokenExpiredError, 401, "TOKEN_EXPIRED", "Token has expired"),
-        (InvalidTokenError, 401, "INVALID_TOKEN", "Invalid token"),
-        (TokenAlreadyUsedError, 400, "TOKEN_ALREADY_USED", "Token has already been used"),
-        (SessionNotFoundError, 401, "SESSION_NOT_FOUND", "Session not found"),
-        (SessionRevokedError, 401, "SESSION_REVOKED", "Session has been revoked"),
+        (UserNotFoundError("u-42 at db-internal:5432"), 404, "USER_NOT_FOUND", "User not found"),
+        (AccountSuspendedError("suspended"), 403, "ACCOUNT_SUSPENDED", "Account is suspended"),
+        (
+            TwoFactorRequiredError("stale"),
+            403,
+            "TWO_FACTOR_REQUIRED",
+            "This needs a code from your authenticator app.",
+        ),
+        (
+            AdminConfirmationRequiredError("Deleting the account"),
+            403,
+            "ADMIN_CONFIRMATION_REQUIRED",
+            "Deleting the account needs your confirmation: your password, or the code or single "
+            "sign-on your account confirms with.",
+        ),
     ],
 )
-async def test_a_token_or_session_failure_answers_with_its_code_never_its_text(
-    exc_type, status, code, message
-):
-    """The raised text may name a token, a user or a host; the client gets the code."""
+async def test_a_domain_error_answers_with_its_code_never_its_text(error, status, code, message):
+    """The raised text may name a user or a host; the client gets the code and a fixed sentence."""
     app = FastAPI()
 
     @app.get("/raise")
     def raise_it():
-        raise exc_type(_RAISED_TEXT)
+        raise error
 
     install_exception_handlers(app)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -183,4 +52,4 @@ async def test_a_token_or_session_failure_answers_with_its_code_never_its_text(
     assert response.status_code == status
     assert (body["error_code"], body["message"]) == (code, message)
     assert datetime.fromisoformat(body["timestamp"])
-    assert "tok_live_abc123" not in response.text and "db-internal" not in response.text
+    assert "u-42" not in response.text and "db-internal" not in response.text

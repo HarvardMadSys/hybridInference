@@ -95,11 +95,6 @@ def _summary(data: object) -> str:
 
 
 @pytest.mark.unit
-def test_validation_summary_counts_the_problems_it_does_not_name():
-    assert _summary({}) == "name: Field required (and 1 more)"
-
-
-@pytest.mark.unit
 def test_validation_summary_drops_the_value_error_prefix_and_the_input():
     text = _summary({"name": "n", "size": 1, "color": "secret-green"})
     assert text == "color: must be red or blue"

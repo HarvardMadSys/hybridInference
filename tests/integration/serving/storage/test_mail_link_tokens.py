@@ -66,13 +66,6 @@ async def _get(store, table: str, token_hash: str):
     return await store.get_verification_token(token_hash)
 
 
-async def _mark_used(store, table: str, token_hash: str) -> None:
-    if table == "password_reset_tokens":
-        await store.mark_reset_used(token_hash)
-    else:
-        await store.mark_verification_used(token_hash)
-
-
 async def _insert_raw(pool, table: str, token: str, expires_at: datetime) -> None:
     """Write a row as a release that stored the token itself did."""
     async with pool.acquire() as conn:
@@ -104,9 +97,6 @@ async def test_a_link_is_kept_and_found_by_the_hash_of_its_token(store, pool, ta
     # A row says nothing a link could be made of.
     assert "token" not in row
 
-    await _mark_used(store, table, token_hash)
-    assert (await _get(store, table, token_hash))["used_at"] is not None
-
 
 @pytest.mark.parametrize("table", TABLES)
 async def test_a_link_stored_before_links_were_hashed_is_found_by_the_hash_of_its_token(
@@ -120,8 +110,6 @@ async def test_a_link_stored_before_links_were_hashed_is_found_by_the_hash_of_it
 
     assert row is not None
     assert (row["user_id"], row["used_at"]) == (USER, None)
-    await _mark_used(store, table, hash_link_token(token))
-    assert (await _get(store, table, hash_link_token(token)))["used_at"] is not None
 
 
 @pytest.mark.parametrize("table", TABLES)
@@ -135,8 +123,25 @@ async def test_a_value_in_digest_form_is_never_taken_for_a_token(store, pool, ta
     await _create(store, table, token_hash)
 
     assert await _get(store, table, hash_link_token(token_hash)) is None
-    await _mark_used(store, table, hash_link_token(token_hash))
-    assert (await _get(store, table, token_hash))["used_at"] is None
+
+
+async def test_a_verification_link_is_marked_used_by_the_hash_of_its_token(store, pool):
+    """As it is found; a reset link is spent by ``redeem_reset_token`` instead."""
+    token_hash = new_link_token()[1]
+    await store.create_verification_token(
+        token_hash=token_hash, user_id=USER, expires_at=datetime.now(UTC) + timedelta(hours=1)
+    )
+    token = secrets.token_urlsafe(32)
+    await _insert_raw(
+        pool, "email_verification_tokens", token, datetime.now(UTC) + timedelta(hours=1)
+    )
+
+    await store.mark_verification_used(hash_link_token(token_hash))
+    assert (await store.get_verification_token(token_hash))["used_at"] is None
+
+    for spent in (token_hash, hash_link_token(token)):
+        await store.mark_verification_used(spent)
+        assert (await store.get_verification_token(spent))["used_at"] is not None
 
 
 async def test_a_verification_link_keeps_the_address_it_proves(store):
@@ -219,5 +224,3 @@ async def test_on_the_primary_key_a_link_is_still_found_by_the_hash_of_its_token
     assert (await _get(store, table, hash_link_token(token)))["user_id"] == USER
     # A value read from the table is still no token.
     assert await _get(store, table, hash_link_token(hash_link_token(token))) is None
-    await _mark_used(store, table, hash_link_token(token))
-    assert (await _get(store, table, hash_link_token(token)))["used_at"] is not None

@@ -1804,12 +1804,6 @@ class RouteWiseRouter:
             )
             return CanonicalEndpointIds(candidate.endpoint_id for candidate in candidates)
 
-    def has_feasible_endpoint(
-        self, model_id: str, endpoint_scope: frozenset[str], *, prompt_tokens: int
-    ) -> bool:
-        """Check whether a scoped pool could take an offload without reserving a resource."""
-        return bool(self.feasible_endpoints(model_id, endpoint_scope, prompt_tokens=prompt_tokens))
-
     def _selection_envelope(self, model_id: str) -> CostEnvelopeSnapshot | None:
         # Only quota candidates need the rolling cost envelope.
         return (

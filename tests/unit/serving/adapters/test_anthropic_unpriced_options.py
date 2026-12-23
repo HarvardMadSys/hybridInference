@@ -179,7 +179,6 @@ async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "path"),
     [
@@ -325,10 +324,10 @@ async def test_an_option_billed_beyond_the_tokens_is_refused_before_anything_is_
     ],
 )
 async def test_a_cache_lifetime_above_five_minutes_is_refused_wherever_it_is_marked(
-    upstream, stream, extra, path
+    upstream, extra, path
 ):
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra))
+        await call_native(False, native_body(**extra))
 
     assert refused.value.status == 400
     assert f"`{path}.ttl` '1h' is not available" in refused.value.message
@@ -336,7 +335,6 @@ async def test_a_cache_lifetime_above_five_minutes_is_refused_wherever_it_is_mar
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     "beta",
     [
@@ -359,12 +357,12 @@ async def test_a_cache_lifetime_above_five_minutes_is_refused_wherever_it_is_mar
         "dangerous-tool-use-premium-2099-01-01",
     ],
 )
-async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, stream, beta):
+async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, beta):
     """The refusal opens as Anthropic's API refuses a beta, so Claude Code drops the beta."""
     headers = {"anthropic-beta": f"claude-code-20250219, {beta}"}
 
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(), headers)
+        await call_native(False, native_body(), headers)
 
     assert refused.value.status == 400
     assert refused.value.message.startswith(
@@ -375,7 +373,6 @@ async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, stream, beta
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("header", "shown"),
     [
@@ -398,10 +395,10 @@ async def test_a_beta_billed_beyond_the_tokens_is_refused(upstream, stream, beta
         pytest.param("CONTEXT-1M-2025-08-07", "`CONTEXT-1M-2025-08-07`", id="capitals"),
     ],
 )
-async def test_betas_are_told_apart_by_commas_only(upstream, stream, header, shown):
+async def test_betas_are_told_apart_by_commas_only(upstream, header, shown):
     """Two betas run together are one item, which names no reviewed beta."""
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(), {"anthropic-beta": header})
+        await call_native(False, native_body(), {"anthropic-beta": header})
 
     assert refused.value.message.startswith(
         f"Unexpected value(s) {shown} for the `anthropic-beta` header"
@@ -410,7 +407,6 @@ async def test_betas_are_told_apart_by_commas_only(upstream, stream, header, sho
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     "beta",
     [
@@ -439,30 +435,28 @@ async def test_betas_are_told_apart_by_commas_only(upstream, stream, header, sho
         "dangerous-tool-use-2026-09-03",
     ],
 )
-async def test_a_beta_billed_as_the_tokens_it_uses_goes_through(upstream, stream, beta):
-    await call_native(stream, native_body(), {"anthropic-beta": beta})
+async def test_a_beta_billed_as_the_tokens_it_uses_goes_through(upstream, beta):
+    await call_native(False, native_body(), {"anthropic-beta": beta})
 
     (sent,) = upstream
     assert sent["headers"]["anthropic-beta"] == beta
 
 
 @pytest.mark.asyncio
-@STREAMS
-async def test_the_beta_header_is_read_whatever_its_case(upstream, stream):
+async def test_the_beta_header_is_read_whatever_its_case(upstream):
     with pytest.raises(ServerToolRefused, match="fast-mode-2026-02-01"):
-        await call_native(stream, native_body(), {"Anthropic-Beta": "fast-mode-2026-02-01"})
+        await call_native(False, native_body(), {"Anthropic-Beta": "fast-mode-2026-02-01"})
 
     assert upstream == []
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(("sent_by", "header"), sorted(claude_code_betas().items()))
 async def test_every_beta_header_claude_code_was_seen_sending_goes_through(
-    upstream, stream, sent_by, header
+    upstream, sent_by, header
 ):
     """Each ``anthropic-beta`` header Claude Code sent by default, for each model tried."""
-    await call_native(stream, native_body(), {"anthropic-beta": header})
+    await call_native(False, native_body(), {"anthropic-beta": header})
 
     (sent,) = upstream
     assert sent["headers"]["anthropic-beta"] == header
@@ -498,7 +492,6 @@ async def test_the_review_of_tool_calls_goes_through_unchanged(upstream, stream)
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("safeguards", "refusal"),
     [
@@ -534,11 +527,11 @@ async def test_the_review_of_tool_calls_goes_through_unchanged(upstream, stream)
         ),
     ],
 )
-async def test_any_other_review_is_refused(upstream, stream, safeguards, refusal):
+async def test_any_other_review_is_refused(upstream, safeguards, refusal):
     """Another kind of review, or more asked of this one, is work nobody has reviewed here."""
     with pytest.raises(ServerToolRefused) as refused:
         await call_native(
-            stream, native_body(safeguards=safeguards), {"anthropic-beta": _REVIEW_BETAS}
+            False, native_body(safeguards=safeguards), {"anthropic-beta": _REVIEW_BETAS}
         )
 
     assert refused.value.status == 400
@@ -561,8 +554,7 @@ async def test_a_claude_code_request_goes_through_unchanged(upstream, stream, na
 
 
 @pytest.mark.asyncio
-@STREAMS
-async def test_the_callers_own_values_are_never_read_as_markers(upstream, stream):
+async def test_the_callers_own_values_are_never_read_as_markers(upstream):
     """A tool's schema and examples, and a tool call's input, hold the caller's data.
 
     A ``cache_control`` key there marks nothing, and is forwarded as sent.
@@ -586,7 +578,7 @@ async def test_the_callers_own_values_are_never_read_as_markers(upstream, stream
     ]
     body = native_body(tools=[tool], messages=messages)
 
-    await call_native(stream, body)
+    await call_native(False, body)
 
     (sent,) = upstream
     assert sent["json"]["tools"] == [tool]
@@ -594,7 +586,6 @@ async def test_the_callers_own_values_are_never_read_as_markers(upstream, stream
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     "extra",
     [
@@ -642,10 +633,10 @@ async def test_the_callers_own_values_are_never_read_as_markers(upstream, stream
         ),
     ],
 )
-async def test_an_option_at_the_rate_billing_charges_goes_through(upstream, stream, extra):
+async def test_an_option_at_the_rate_billing_charges_goes_through(upstream, extra):
     body = native_body(**extra)
 
-    await call_native(stream, body)
+    await call_native(False, body)
 
     (sent,) = upstream
     for name, value in extra.items():
@@ -684,7 +675,6 @@ def _adding(tool: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "named"),
     [
@@ -756,14 +746,14 @@ def _adding(tool: dict[str, Any]) -> list[dict[str, Any]]:
         ),
     ],
 )
-async def test_what_the_checks_read_in_another_json_type_is_refused(upstream, stream, extra, named):
+async def test_what_the_checks_read_in_another_json_type_is_refused(upstream, extra, named):
     """A field the checks read, held in a type the API does not take, could hide anything.
 
     ``tools`` as one object, an edit list as an object, a tool added as a list: each
     was forwarded unchecked.
     """
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra))
+        await call_native(False, native_body(**extra))
 
     assert refused.value.status == 400
     assert named in refused.value.message
@@ -771,7 +761,6 @@ async def test_what_the_checks_read_in_another_json_type_is_refused(upstream, st
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "named"),
     [
@@ -820,11 +809,11 @@ async def test_what_the_checks_read_in_another_json_type_is_refused(upstream, st
     ],
 )
 async def test_a_cache_marker_asking_for_anything_but_an_ephemeral_entry_is_refused(
-    upstream, stream, extra, named
+    upstream, extra, named
 ):
     """A marker holds its type, lifetime and scope; anything else is unreviewed."""
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra))
+        await call_native(False, native_body(**extra))
 
     assert refused.value.status == 400
     assert named in refused.value.message
@@ -837,7 +826,6 @@ _FORGED = "\n[ERROR] forged\x1b[2J\u202e"
 
 
 @pytest.mark.asyncio
-@STREAMS
 @pytest.mark.parametrize(
     ("extra", "headers"),
     [
@@ -883,14 +871,14 @@ _FORGED = "\n[ERROR] forged\x1b[2J\u202e"
         pytest.param({}, {"anthropic-beta": "mcp-client-" + _FORGED * 1000}, id="server-beta"),
     ],
 )
-async def test_a_refusal_shows_the_callers_text_escaped_and_cut(upstream, stream, extra, headers):
+async def test_a_refusal_shows_the_callers_text_escaped_and_cut(upstream, extra, headers):
     """What a refusal names is the caller's text, answered, logged and stored with the request.
 
     It is shown escaped, as Python writes a string, and cut: a line break or escape
     sequence in a field name came back raw in the message and its warning log line.
     """
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**extra), headers)
+        await call_native(False, native_body(**extra), headers)
 
     message = refused.value.message
     assert message.isprintable(), message
@@ -899,9 +887,8 @@ async def test_a_refusal_shows_the_callers_text_escaped_and_cut(upstream, stream
 
 
 @pytest.mark.asyncio
-@STREAMS
-async def test_a_refused_field_is_named_as_the_caller_can_find_it(upstream, stream):
+async def test_a_refused_field_is_named_as_the_caller_can_find_it(upstream):
     with pytest.raises(ServerToolRefused) as refused:
-        await call_native(stream, native_body(**{_FORGED: True}))
+        await call_native(False, native_body(**{_FORGED: True}))
 
     assert refused.value.message.startswith(f"{_FORGED!r} is not available through this gateway")

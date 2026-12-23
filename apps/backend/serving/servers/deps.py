@@ -17,6 +17,7 @@ from fastapi import Depends, Header, HTTPException, Request
 
 from serving import organizations
 from serving.audit import AuditActor
+from serving.auth.browser_sessions import email_verification_required
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
@@ -513,14 +514,7 @@ async def _session_account(
             await organizations.suspended_organization_of(op_store, user_id), plain=True
         )
 
-    require_verification = get_settings().signup_require_email_verification
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if (
         require_verification and user_row.get("email") and not user_row["email_verified"]
     ) or phone_identity_unverified(user_row):
@@ -617,14 +611,7 @@ async def admit_admin_session(request: Request, op_store: Any, payload: dict[str
     user_row = await op_store.get_user_by_id(user_id)
     if not user_row or user_row["status"] != "active":
         raise HTTPException(status_code=403, detail="Admin account is no longer active.")
-    require_verification = get_settings().signup_require_email_verification
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if (
         require_verification and user_row.get("email") and not user_row["email_verified"]
     ) or phone_identity_unverified(user_row):

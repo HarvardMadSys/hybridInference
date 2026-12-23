@@ -679,14 +679,7 @@ async def login(
         )
 
     # Check if email verification is required and if email is verified
-    require_verification = settings.signup_require_email_verification
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if (
         require_verification and user_row.get("email") and not user_row["email_verified"]
     ) or phone_identity_unverified(user_row):

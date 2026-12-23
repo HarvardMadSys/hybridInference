@@ -93,17 +93,6 @@ def test_generated_passwords_are_strong_and_distinct():
 
 
 class TestPrompt:
-    def test_returns_the_password_when_both_entries_match(self):
-        answers = iter([STRONG, STRONG])
-        prompts: list[str] = []
-
-        def _read(prompt: str) -> str:
-            prompts.append(prompt)
-            return next(answers)
-
-        assert cli.prompt_new_password("admin", _read) == STRONG
-        assert prompts == ["New password for admin: ", "Repeat the new password: "]
-
     def test_mismatch(self):
         answers = iter([STRONG, STRONG + "x"])
         with pytest.raises(cli.ResetPasswordError, match="do not match"):

@@ -212,7 +212,10 @@ async def test_a_refused_link_changes_nothing(store, pool, accounts, case):
     elif case == "used":
         # A link marked used by an earlier release, which set ``used_at``.
         token, expected = await _link(store, owner), "used"
-        await store.mark_reset_used(token)
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE password_reset_tokens SET used_at = NOW() WHERE token = $1", token
+            )
     else:
         orphan = f"u-reset-gone-{uuid.uuid4().hex[:12]}"
         accounts.append(orphan)

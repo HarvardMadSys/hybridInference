@@ -1639,33 +1639,3 @@ def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int
         for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             if k in delta_usage:
                 usage[k] = int(delta_usage[k])
-
-
-def extract_anthropic_usage_from_sse(raw: bytes, usage: dict[str, int]) -> None:
-    """Best-effort parse of Anthropic SSE frames to extract usage counters.
-
-    Mutates ``usage`` in-place. Never raises -- failures are silently ignored
-    so the forwarded stream is never affected.
-
-    Anthropic sends cumulative values, not per-event deltas:
-      message_start.message.usage.input_tokens     -- total input tokens
-      message_delta.usage.output_tokens             -- total output tokens so far
-    """
-    try:
-        text = raw.decode("utf-8", errors="replace")
-        for line in text.split("\n"):
-            if not line.startswith("data: "):
-                continue
-            payload = line[len("data: ") :].strip()
-            if not payload or payload == "[DONE]":
-                continue
-            try:
-                obj = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict):
-                extract_anthropic_usage_from_event(obj, usage)
-    except Exception:
-        # Best-effort: never disturb the streaming pass-through. Failures
-        # here only affect DB-logged usage counts.
-        pass

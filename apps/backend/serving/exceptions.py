@@ -65,38 +65,12 @@ class AuthenticationError(UserFacingError):
     pass
 
 
-class UserAlreadyExistsError(AuthenticationError):
-    """User with email already exists."""
-
-    def __init__(self, email: str):
-        self.email = email
-        super().__init__(f"Email {email} already registered")
-
-
 class LoginNameTakenError(UserFacingError):
     """Another account already holds this login name (compared case-insensitively)."""
 
     def __init__(self, login_name: str):
         self.login_name = login_name
         super().__init__(f"Login name '{login_name}' is already in use")
-
-
-class WeakPasswordError(AuthenticationError):
-    """Password doesn't meet security requirements."""
-
-    pass
-
-
-class InvalidCredentialsError(AuthenticationError):
-    """Invalid email or password."""
-
-    pass
-
-
-class EmailNotVerifiedError(AuthenticationError):
-    """Email not verified."""
-
-    pass
 
 
 class AccountSuspendedError(AuthenticationError):
@@ -163,12 +137,6 @@ class AdminConfirmationRequiredError(AuthenticationError):
 # User management errors
 class UserNotFoundError(UserFacingError):
     """User not found."""
-
-    pass
-
-
-class DuplicateAPIKeyError(UserFacingError):
-    """User already has an active API key."""
 
     pass
 
@@ -246,60 +214,12 @@ class AmbiguousAPIKeyError(UserFacingError):
         super().__init__("The account holds several active API keys; name one by its prefix")
 
 
-class APIKeyNotFoundError(UserFacingError):
-    """API key not found."""
-
-    pass
-
-
 class PreferencesTooLargeError(UserFacingError):
     """A preference write would leave the account's preferences over their size bound."""
 
     def __init__(self, limit_bytes: int):
         self.limit_bytes = limit_bytes
         super().__init__(f"An account's saved preferences may take at most {limit_bytes} bytes")
-
-
-# Token errors
-class TokenExpiredError(AuthenticationError):
-    """Token has expired."""
-
-    pass
-
-
-class InvalidTokenError(AuthenticationError):
-    """Invalid token."""
-
-    pass
-
-
-class TokenAlreadyUsedError(AuthenticationError):
-    """Token has already been used."""
-
-    pass
-
-
-# Session errors
-class SessionNotFoundError(AuthenticationError):
-    """Session not found."""
-
-    pass
-
-
-class SessionRevokedError(AuthenticationError):
-    """Session has been revoked."""
-
-    pass
-
-
-# Quota errors
-class QuotaExceededError(UserFacingError):
-    """User has exceeded their quota."""
-
-    def __init__(self, quota: float, spent: float):
-        self.quota = quota
-        self.spent = spent
-        super().__init__(f"Quota exceeded: ${spent:.2f} / ${quota:.2f}")
 
 
 #: The error ``code`` an on-demand deployment answers 503 with while the model

@@ -52,7 +52,7 @@ from serving.servers.deps import (
     get_current_user,
 )
 from serving.servers.routers.batches import results_final
-from serving.servers.routers.files import content_disposition, jsonl_download
+from serving.servers.routers.files import content_disposition, epoch, jsonl_download
 from serving.storage.batch_store import (
     PHASE_VALIDATING,
     SURFACE_OPENAI_FILE,
@@ -75,10 +75,6 @@ def _require_store(store: Any) -> Any:
     if store is None or not batch_config().enabled:
         raise HTTPException(404, _UNAVAILABLE)
     return store
-
-
-def _epoch(value: Any) -> int | None:
-    return int(value.timestamp()) if isinstance(value, datetime) else None
 
 
 def _optional_int(value: Any) -> int | None:
@@ -126,13 +122,13 @@ def batch_view(row: dict[str, Any]) -> dict[str, Any]:
         },
         "cost_usd": float(row.get("cost_usd") or 0.0),
         "cost_unknown_attempts": int(row.get("unknown_cost_count") or 0),
-        "created_at": _epoch(row.get("created_at")),
+        "created_at": epoch(row.get("created_at")),
         # When its requests began to run (None while validating): what the
         # console measures a batch's pace from.
-        "started_at": _epoch(row.get("in_progress_at")),
-        "expires_at": _epoch(row.get("expires_at")),
-        "ended_at": _epoch(row.get("sealed_at")),
-        "results_expires_at": _epoch(row.get("results_expires_at")),
+        "started_at": epoch(row.get("in_progress_at")),
+        "expires_at": epoch(row.get("expires_at")),
+        "ended_at": epoch(row.get("sealed_at")),
+        "results_expires_at": epoch(row.get("results_expires_at")),
         "input_file_id": row.get("input_file_id"),
         "output_file_id": row.get("output_file_id"),
         "error_file_id": row.get("error_file_id"),
@@ -153,7 +149,7 @@ def _pause(row: dict[str, Any]) -> dict[str, Any]:
     until = row.get("paused_until")
     if not isinstance(until, datetime) or until <= datetime.now(UTC):
         return {"paused_until": None, "paused_reason": None}
-    return {"paused_until": _epoch(until), "paused_reason": row.get("paused_reason")}
+    return {"paused_until": epoch(until), "paused_reason": row.get("paused_reason")}
 
 
 #: The statuses the console filters on, as every batch shows them.
@@ -310,7 +306,7 @@ async def source_state(file_store: Any, file_id: str | None, owner: str) -> dict
         "filename": row.get("filename"),
         "sha256": row.get("sha256"),
         "bytes": int(row.get("bytes") or 0),
-        "expires_at": _epoch(expires),
+        "expires_at": epoch(expires),
         "derived": bool(row.get("derived_from_file_id")),
     }
 
@@ -518,8 +514,8 @@ def _webhook_view(row: dict[str, Any] | None, *, secret: str | None = None) -> d
         "configured": True,
         "url": row["url"],
         "enabled": bool(row["enabled"]),
-        "created_at": _epoch(row.get("created_at")),
-        "updated_at": _epoch(row.get("updated_at")),
+        "created_at": epoch(row.get("created_at")),
+        "updated_at": epoch(row.get("updated_at")),
     }
     if secret is not None:
         view["secret"] = secret
@@ -588,9 +584,9 @@ async def _events(webhook_store: Any, user_id: str) -> dict[str, Any]:
                 "attempts": row["attempts"],
                 "last_status_code": row["last_status_code"],
                 "last_error": row["last_error"],
-                "created_at": _epoch(row["created_at"]),
-                "delivered_at": _epoch(row["delivered_at"]),
-                "next_attempt_at": _epoch(row["next_attempt_at"]),
+                "created_at": epoch(row["created_at"]),
+                "delivered_at": epoch(row["delivered_at"]),
+                "next_attempt_at": epoch(row["next_attempt_at"]),
             }
             for row in rows
         ],

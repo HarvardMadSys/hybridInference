@@ -458,10 +458,9 @@ async def test_an_unreadable_row_never_runs_and_says_why(caplog):
     await resolver.load_all()
     await resolver.load_all()
 
-    invalid = resolver.invalid_records()
-    assert set(invalid) == {"newer", "elsewhere"}
-    assert "schema version 2" in invalid["newer"]
-    assert "holds experiment 'moved'" in invalid["elsewhere"]
+    assert set(resolver.list_records()) == {"fine"}
+    assert "schema version 2" in caplog.text
+    assert "holds experiment 'moved'" in caplog.text
     assert [t.experiment_id for t in resolver.experiments_for_model("glm-4.6", now=NOW)] == ["fine"]
     # Logged once, not on every reload.
     assert sum("newer is unreadable" in r.getMessage() for r in caplog.records) == 1

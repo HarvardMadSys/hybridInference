@@ -34,13 +34,13 @@ def test_only_an_authenticated_admin_reads_every_owner(context, expected):
 
 @pytest.mark.parametrize("router", [batches, files], ids=["batches", "files"])
 def test_lookups_are_scoped_to_the_anonymous_owner(router):
-    assert router._lookup_scope(_anonymous_context()) == "anonymous"
+    assert router.lookup_scope(_anonymous_context()) == "anonymous"
 
 
 @pytest.mark.parametrize("router", [batches, files], ids=["batches", "files"])
 def test_an_authenticated_admin_still_reaches_every_owner(router):
-    assert router._lookup_scope(_key_context("admin")) is None
-    assert router._lookup_scope(_key_context("pro")) == "u-pro"
+    assert router.lookup_scope(_key_context("admin")) is None
+    assert router.lookup_scope(_key_context("pro")) == "u-pro"
 
 
 def test_the_anonymous_context_keeps_its_admin_role():
