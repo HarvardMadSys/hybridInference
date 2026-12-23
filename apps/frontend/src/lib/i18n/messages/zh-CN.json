@@ -703,6 +703,10 @@
     "source": "If this phone number is eligible, a verification code has been sent.",
     "text": "如果这个手机号可以使用，验证码已经发出。"
   },
+  "auth.phone.code_sent_to": {
+    "source": "A verification code has been sent to {phone}.",
+    "text": "验证码已发送至 {phone}。"
+  },
   "auth.phone.country_code_label": {
     "source": "Country code",
     "text": "国家或地区代码"
@@ -5082,6 +5086,10 @@
   "dashboard.requests.cached_tokens_other": {
     "source": "{count} cached tokens",
     "text": "缓存 token：{count}"
+  },
+  "dashboard.requests.copied": {
+    "source": "Copied",
+    "text": "已复制"
   },
   "dashboard.requests.cost": {
     "source": "Cost",
