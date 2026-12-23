@@ -6,7 +6,9 @@ const DOMAIN_RE = /^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9
 
 /** An internationalized domain in the `xn--` form the gateway stores; any other text as it is. */
 function asciiDomain(domain: string): string {
-  if (/^[a-z0-9.-]*$/.test(domain) || !/^[\p{L}\p{M}\p{N}.-]+$/u.test(domain)) return domain;
+  // Only ASCII can be URL syntax here (`/`, `:`, `?`); the URL parser refuses
+  // the other characters that no domain may hold.
+  if (/^[a-z0-9.-]*$/.test(domain) || /[^a-z0-9.\-\u0080-\u{10FFFF}]/u.test(domain)) return domain;
   try {
     return new URL(`http://${domain}`).hostname;
   } catch {
@@ -15,8 +17,7 @@ function asciiDomain(domain: string): string {
 }
 
 type ValidatedInput =
-  | { ok: true; domain: string; isWildcard: boolean }
-  | { ok: false; error: string };
+  { ok: true; domain: string; isWildcard: boolean } | { ok: false; error: string };
 
 export function validateSignupDomainInput(raw: string): ValidatedInput {
   const cleaned = (raw || '').trim().toLowerCase();
