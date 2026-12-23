@@ -33,6 +33,7 @@ from serving.adapters.base import ModelConfig
 from serving.adapters.openai_compat import OpenAICompatAdapter
 from serving.adapters.remote_media import (
     RemoteMediaRefused,
+    has_remote_media,
     inline_remote_media,
     is_public_address,
 )
@@ -122,6 +123,53 @@ def test_the_guard_refuses_before_a_socket_exists(monkeypatch):
 # ---------------------------------------------------------------------------
 # What is left alone, and what is refused without any fetch
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("start", ["data:image/png;base64,", " da\tta:image/png;base64,"])
+def test_inline_media_is_not_kept_by_the_url_parser(start):
+    """``urlsplit`` caches whole URLs: 128 inline images held for the life of the process."""
+    urlsplit.cache_clear()
+
+    assert not has_remote_media([_user(_image(start + "A" * 1000))])
+
+    assert urlsplit.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "data:image/png;base64,AAAA",
+        "DaTa:image/png,x",
+        "data:a//[x",
+        "data:i\tm\nage/png,x",
+        "data:,x",
+        "data:",
+        "data://[x",
+        "data:/\t/[x",
+        "data:\n//[x",
+        "data://host/x",
+        " data:image/png,x",
+        "\x01data:image/png,x",
+        "da\nta:image/png,x",
+        "\tdata\r:image/png,x",
+        "data :image/png,x",
+        "\u017fdata:x",
+        "d\u0430ta:image/png,x",
+        "xdata:image/png,x",
+        "HTTP://example.com/a.png",
+        "http://[x",
+        "file:///etc/passwd",
+        "/tmp/a.png",
+        "",
+    ],
+)
+def test_the_scheme_is_the_one_urlsplit_reads(url):
+    try:
+        expected = urlsplit(url).scheme.lower()
+    except ValueError:
+        expected = ""
+
+    assert remote_media._scheme(url) == expected
 
 
 @pytest.mark.asyncio
