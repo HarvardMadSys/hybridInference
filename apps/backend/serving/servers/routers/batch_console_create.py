@@ -455,7 +455,8 @@ async def download_source(
 ) -> StreamingResponse:
     """Download one of the user's uploads (a source, or a batch's stored-request copy) as stored."""
     store, file_store, _config = _surface(store, file_store)
-    row = await _owned_upload(file_store, file_id, current_user["user_id"])
+    owner = current_user["user_id"]
+    row = await _owned_upload(file_store, file_id, owner)
     return jsonl_download(
         request,
         stream_upload(store=store, file_store=file_store, file_id=file_id),
@@ -464,6 +465,8 @@ async def download_source(
             "content-disposition": content_disposition(row.get("filename") or file_id),
             "cache-control": "no-store",
         },
+        owner=owner,
+        upload=True,
     )
 
 

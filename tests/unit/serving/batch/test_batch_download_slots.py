@@ -62,6 +62,27 @@ async def test_an_owner_and_a_process_have_only_so_many_downloads_at_once(monkey
     assert delivery.hold_download(_body(), "carol") is not None
 
 
+async def test_uploads_and_results_do_not_take_each_others_slots(monkeypatch):
+    monkeypatch.setattr(delivery, "_upload_downloads", delivery.Counter())
+    monkeypatch.setattr(delivery, "MAX_DOWNLOADS_PER_OWNER", 1)
+    monkeypatch.setattr(delivery, "MAX_UPLOAD_DOWNLOADS", 3)
+    monkeypatch.setattr(delivery, "MAX_UPLOAD_DOWNLOADS_PER_OWNER", 2)
+    alice = [delivery.hold_download(_body(), "alice", upload=True) for _ in range(2)]
+    assert all(held is not None for held in alice)
+    assert delivery.hold_download(_body(), "alice", upload=True) is None
+    result = delivery.hold_download(_body(), "alice")
+    assert result is not None
+
+    bob = delivery.hold_download(_body(), "bob", upload=True)
+    assert bob is not None
+    # The process is full of uploads: someone else is refused too.
+    assert delivery.hold_download(_body(), "carol", upload=True) is None
+
+    for held in [*alice, bob, result]:
+        await held.aclose()
+    assert dict(delivery._upload_downloads) == dict(delivery._downloads) == {}
+
+
 async def test_a_slot_is_given_back_once_however_the_download_ends():
     finished = delivery.hold_download(_body(), "alice")
     assert [part async for part in finished] == [b"0\n", b"1\n"]

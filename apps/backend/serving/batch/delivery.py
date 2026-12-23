@@ -78,6 +78,11 @@ MAX_DOWNLOAD_SECONDS = 2 * 3600
 #: several processes serves as many in each.
 MAX_DOWNLOADS = 8
 MAX_DOWNLOADS_PER_OWNER = 2
+#: Uploads sent back as stored have slots of their own, so neither kind keeps
+#: the other waiting. Each holds up to four chunks (4 MiB) rather than a page
+#: of 16 MiB, so four times as many run in the same memory.
+MAX_UPLOAD_DOWNLOADS = 4 * MAX_DOWNLOADS
+MAX_UPLOAD_DOWNLOADS_PER_OWNER = 4 * MAX_DOWNLOADS_PER_OWNER
 #: The ``Retry-After`` of a download refused for want of a free slot.
 DOWNLOAD_RETRY_AFTER_SECONDS = 5
 #: A download holding a slot whose client reads nothing of it for this long is
@@ -97,32 +102,43 @@ DOWNLOAD_RATE_GRACE_SECONDS = 60.0
 
 #: This process's rendered downloads, by owner (see :func:`hold_download`).
 _downloads: Counter[str] = Counter()
+#: This process's downloads of uploads, by owner.
+_upload_downloads: Counter[str] = Counter()
 
 
 class DownloadInterrupted(RuntimeError):
     """The rows a download was reading were removed under it (a permanent user deletion)."""
 
 
-def hold_download(body: AsyncIterator[bytes], owner: str) -> AsyncIterator[bytes] | None:
+def hold_download(
+    body: AsyncIterator[bytes], owner: str, *, upload: bool = False
+) -> AsyncIterator[bytes] | None:
     """*body* holding one of this process's download slots, or None when none is free.
+
+    *upload* takes one of the slots for uploads sent back as stored.
 
     The slot is given back when the body ends, fails or is closed, whichever
     comes first, so the response must close its body (``ClosingStreamingResponse``):
     a body never read holds its slot until then, or, should its response be
     dropped without being run, until the body is collected.
     """
-    if sum(_downloads.values()) >= MAX_DOWNLOADS or _downloads[owner] >= MAX_DOWNLOADS_PER_OWNER:
+    slots, most, most_per_owner = _downloads, MAX_DOWNLOADS, MAX_DOWNLOADS_PER_OWNER
+    if upload:
+        slots = _upload_downloads
+        most, most_per_owner = MAX_UPLOAD_DOWNLOADS, MAX_UPLOAD_DOWNLOADS_PER_OWNER
+    if sum(slots.values()) >= most or slots[owner] >= most_per_owner:
         return None
-    _downloads[owner] += 1
-    return _HeldDownload(body, owner)
+    slots[owner] += 1
+    return _HeldDownload(body, owner, slots)
 
 
 class _HeldDownload:
     """A download body that gives its slot back once, when it is over."""
 
-    def __init__(self, body: AsyncIterator[bytes], owner: str) -> None:
+    def __init__(self, body: AsyncIterator[bytes], owner: str, slots: Counter[str]) -> None:
         self._body = body
         self._owner: str | None = owner
+        self._slots = slots
 
     def __aiter__(self) -> _HeldDownload:
         return self
@@ -146,9 +162,9 @@ class _HeldDownload:
         owner, self._owner = self._owner, None
         if owner is None:
             return
-        _downloads[owner] -= 1
-        if _downloads[owner] <= 0:
-            del _downloads[owner]
+        self._slots[owner] -= 1
+        if self._slots[owner] <= 0:
+            del self._slots[owner]
 
     def __del__(self) -> None:
         # A response built but never run neither reads nor closes its body:

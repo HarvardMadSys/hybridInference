@@ -831,8 +831,10 @@ msgstr ""
 "的平均速度一分钟，下载就会终止。客户端得到的是不完整的文件，所以若要缓慢地处理大文件，请先把它保存到磁盘。"
 
 #: ../user/batches.md:326
-msgid "Uploaded input files take no slot."
-msgstr "上传的输入文件不占用名额。"
+msgid ""
+"Uploaded input files have slots of their own, 32 per gateway process and "
+"8 per user, under the same rules."
+msgstr "上传的输入文件另有名额，每个网关进程 32 个，每个用户 8 个，规则相同。"
 
 #: ../user/batches.md:328
 msgid "With the OpenAI Python SDK:"
