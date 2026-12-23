@@ -319,8 +319,8 @@ the bundle in one transaction. Secrets missing from the bundle keep their
 values. Other stored settings missing from it are removed, except application
 documents and `CATALOG_SECRET_*` credentials, which you reset yourself.
 
-This isn't a database backup. For accounts, user tags, sessions and request
-history, run `make backup BACKUP=/private/path/gateway.dump` and check it with
+This isn't a database backup. For accounts, sessions and request history, run
+`make backup BACKUP=/private/path/gateway.dump` and check it with
 `make restore-check BACKUP=/private/path/gateway.dump`; see
 [Database](database.md#backup).
 
