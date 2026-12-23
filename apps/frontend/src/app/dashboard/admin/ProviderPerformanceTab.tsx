@@ -717,8 +717,14 @@ export function ProviderPerformanceTab() {
     [providerModels, model],
   );
 
+  // Only the latest read of each may land: after a switch, a slower answer for
+  // the earlier selection is dropped.
+  const dataGeneration = useRef(0);
+  const observabilityGeneration = useRef(0);
+
   const loadData = useCallback(async (prov: string, rangeKey: RangeKey) => {
     if (!prov) return;
+    const mine = ++dataGeneration.current;
     setLoading(true);
     setError(null);
     setModelRows({});
@@ -730,6 +736,7 @@ export function ProviderPerformanceTab() {
         from: window_.from,
         to: window_.to,
       });
+      if (mine !== dataGeneration.current) return;
       setAllProviders(resp.providers);
       setProviderDisplayNames(resp.provider_display_names ?? {});
       setAllPairs(resp.pairs);
@@ -740,15 +747,16 @@ export function ProviderPerformanceTab() {
       }
       setModelRows(grouped);
     } catch (exc) {
-      setError(getErrorMessage(exc));
+      if (mine === dataGeneration.current) setError(getErrorMessage(exc));
     } finally {
-      setLoading(false);
+      if (mine === dataGeneration.current) setLoading(false);
     }
   }, []);
 
   const loadObservability = useCallback(
     async (prov: string, rangeKey: RangeKey, modelKey: string) => {
       if (!prov) return;
+      const mine = ++observabilityGeneration.current;
       setObservability(null);
       try {
         const window_ = rangeWindow(rangeKey);
@@ -758,9 +766,9 @@ export function ProviderPerformanceTab() {
           from: window_.from,
           to: window_.to,
         });
-        setObservability(resp);
+        if (mine === observabilityGeneration.current) setObservability(resp);
       } catch {
-        setObservability(null);
+        if (mine === observabilityGeneration.current) setObservability(null);
       }
     },
     [],

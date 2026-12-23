@@ -5,7 +5,9 @@
 // stylesheet did not contain. Runs Tailwind the way the build does — its own
 // loader reading this directory's `tailwind.config.ts`, with the module selected
 // in the environment — in a child process, because a loaded config is cached
-// per process and each case needs its own selection.
+// per process and each case needs its own selection. The console's own sources
+// are left out of the scan: they are most of its time, and only the module's
+// place in `content` is under test.
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,12 +17,14 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 const frontendDir = __dirname;
 
-/** A class name nothing in `src/` uses. */
+/** A class name only the module below uses. */
 const MODULE_ONLY = 'bg-[#0a1b2c]';
 
 function utilities(env: Record<string, string>): string {
   const script =
-    "require('postcss')([require('tailwindcss')({ config: './tailwind.config.ts' })])" +
+    "const config = require('tailwindcss/loadConfig')(require('path').resolve('tailwind.config.ts'));" +
+    "const content = config.content.filter((glob) => !glob.startsWith('./src/'));" +
+    "require('postcss')([require('tailwindcss')({ ...config, content })])" +
     ".process('@tailwind utilities;', { from: undefined })" +
     '.then((result) => process.stdout.write(result.css));';
   return execFileSync('node', ['-e', script], {
@@ -62,7 +66,7 @@ describe('Tailwind scans the selected Site UI module', () => {
     const neutral = utilities({ SITE_UI_DIR: '', SITE_UI_API: '' });
 
     expect(selected).toContain('0a1b2c');
-    // The control: without the module selected, nothing else supplies it.
+    // The control: without the module selected, the config does not supply it.
     expect(neutral).not.toContain('0a1b2c');
   }, 60_000);
 });

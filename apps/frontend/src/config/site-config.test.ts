@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { buildTimeSiteConfig, resolveRuntimeSiteConfig, withDefaultAssets } from './site-config';
+import { describe, expect, it, vi } from 'vitest';
+import { buildTimeSiteConfig, withDefaultAssets } from './site-config';
+import { resolveRuntimeSiteConfig } from './site-config-document.server';
 import { SiteConfigLoadError } from './site-config-error';
 
 const runtimeBranding = {
@@ -338,6 +339,19 @@ describe('example quickstart base', () => {
     expect(resolved.branding.exampleApiBase).toBe('');
     expect(resolved.branding.exampleHidden).toBe(true);
   });
+});
+
+// Every page's provider imports this module, so what it imports is downloaded by all.
+it('loads no schema library with the browser half of the site configuration', async () => {
+  vi.resetModules();
+  const loaded = vi.fn();
+  vi.doMock('zod', async (importOriginal) => {
+    loaded();
+    return importOriginal();
+  });
+  await import('@/components/providers/SiteConfigProvider');
+  vi.doUnmock('zod');
+  expect(loaded).not.toHaveBeenCalled();
 });
 
 describe('first-run setup and configuration health', () => {

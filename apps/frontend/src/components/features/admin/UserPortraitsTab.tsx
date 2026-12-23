@@ -14,6 +14,7 @@ import {
   type UserPortraitRun,
   type UserPortraitSettings,
 } from '@/lib/api/admin';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 
 import { AdminEmptyState, AdminLoading, AdminNotice } from './AdminPrimitives';
@@ -291,9 +292,11 @@ export function UserPortraitsTab() {
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<PortraitSort>('risk');
   const [direction, setDirection] = useState<'asc' | 'desc'>('desc');
-  const mounted = useRef(true);
+  // Only the latest read may land: a poll of the day shown before is dropped.
+  const generation = useRef(0);
 
   const load = useCallback(async (which: string | null, quiet = false) => {
+    const mine = ++generation.current;
     if (!quiet) setLoading(true);
     try {
       const [s, r, d] = await Promise.all([
@@ -301,34 +304,30 @@ export function UserPortraitsTab() {
         listUserPortraitRuns(),
         getUserPortraitDay(which ?? undefined),
       ]);
-      if (!mounted.current) return;
+      if (mine !== generation.current) return;
       setSettings(s);
       setRuns(r);
       setData(d);
       setDay(d.day);
       setError(null);
     } catch (e) {
-      if (mounted.current) setError(getErrorMessage(e));
+      if (mine === generation.current) setError(getErrorMessage(e));
     } finally {
-      if (mounted.current && !quiet) setLoading(false);
+      if (mine === generation.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    mounted.current = true;
     void load(null);
     return () => {
-      mounted.current = false;
+      generation.current += 1;
     };
   }, [load]);
 
   // A running scan: read its progress (and the portraits it wrote) again.
   const running = isRunning(data?.run);
-  useEffect(() => {
-    if (!running || !day) return;
-    const timer = setInterval(() => void load(day, true), POLL_MS);
-    return () => clearInterval(timer);
-  }, [running, day, load]);
+  const poll = useCallback(() => load(day, true), [load, day]);
+  useVisiblePolling(poll, POLL_MS, running && day !== null && !loading);
 
   const runNow = async () => {
     if (!day) return;

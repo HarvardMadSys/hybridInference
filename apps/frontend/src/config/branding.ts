@@ -11,8 +11,6 @@
 // its first render, so one frontend image follows the active distribution
 // without a client-side brand flash. No build argument changes them.
 
-import { z } from 'zod';
-
 export interface TeamMember {
   name: string;
   affiliations: string[];
@@ -34,13 +32,6 @@ export interface Sponsor {
   width: number;
   height: number;
 }
-
-// Runtime Tailwind classes must come from the finite set safelisted in
-// tailwind.config.ts. Accepting arbitrary deployment strings would render
-// classes the neutral build never compiled and widen the public contract.
-export const sponsorClassNameSchema = z
-  .string()
-  .regex(/^(?:h-(?:8|10|12|14|16))(?: sm:h-(?:8|10|12|14|16))?$/);
 
 export interface Branding {
   appName: string;

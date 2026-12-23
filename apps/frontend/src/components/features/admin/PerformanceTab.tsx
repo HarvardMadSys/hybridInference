@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useEffect } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
 import {
@@ -7,10 +8,16 @@ import {
   AdminPerformanceMetricsWindow,
   getPerformanceMetrics,
 } from '@/lib/api/admin';
-import { ProviderPerformanceTab } from '@/app/dashboard/admin/ProviderPerformanceTab';
 import { ComputedAt } from '@/components/features/admin/ComputedAt';
 import { formatLatency } from '@/components/features/console-shared/format';
 import { useRefreshedAdminView } from '@/components/features/admin/useRefreshedAdminView';
+
+// Carries the recharts bundle; the percentiles below need not wait for it.
+const ProviderPerformanceTab = dynamic(
+  () =>
+    import('@/app/dashboard/admin/ProviderPerformanceTab').then((m) => m.ProviderPerformanceTab),
+  { ssr: false, loading: () => <div className="text-sm text-gray-500">Loading…</div> },
+);
 
 function formatTokens(n: number): string {
   return Math.round(n).toLocaleString();

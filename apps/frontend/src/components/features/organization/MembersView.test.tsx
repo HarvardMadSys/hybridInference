@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   MemberDetail,
@@ -351,20 +351,21 @@ describe('the members of the organization', () => {
   });
 
   it('keeps the page when the text changes and the search does not', async () => {
+    vi.useFakeTimers();
     answer({ total: 120, members: [LEI] });
 
     render(<MembersView />);
     // At once: the page must also stay when the list has only just opened.
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(asked()).toMatchObject({ offset: 50 });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
 
     // Spaces are not a search.
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search by name or email' }), {
       target: { value: '   ' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await act(async () => vi.advanceTimersByTimeAsync(400));
     expect(asked()).toMatchObject({ search: undefined, offset: 50 });
   });
 

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { getUpstreamConcurrency } from '@/lib/api/admin';
 import type { UpstreamConcurrencyResponse } from '@/lib/api/admin';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { useNarrow } from '@/components/features/admin/useNarrow';
 
@@ -23,7 +24,12 @@ export function UpstreamConcurrencyPanel() {
   // setState on an unmounted tree.
   const mounted = useRef(true);
 
+  const reading = useRef(false);
+
   const load = useCallback(async () => {
+    // A poll falling due while a Refresh is out leaves it to that one.
+    if (reading.current) return;
+    reading.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -34,6 +40,7 @@ export function UpstreamConcurrencyPanel() {
       if (!mounted.current) return;
       setError(getErrorMessage(e));
     } finally {
+      reading.current = false;
       if (mounted.current) setLoading(false);
     }
   }, []);
@@ -41,12 +48,11 @@ export function UpstreamConcurrencyPanel() {
   useEffect(() => {
     mounted.current = true;
     void load();
-    const id = setInterval(() => void load(), REFRESH_INTERVAL_MS);
     return () => {
       mounted.current = false;
-      clearInterval(id);
     };
   }, [load]);
+  useVisiblePolling(load, REFRESH_INTERVAL_MS);
 
   const config = state?.config;
   const buckets = state?.buckets ?? [];
