@@ -154,6 +154,7 @@ from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
 from serving.utils import context as req_ctx
+from serving.utils.errors import is_caller_error_status
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import consume_session_fields, session_identity
@@ -328,6 +329,22 @@ def _map_upstream_status(status: int) -> tuple[int, str]:
     if status in (401, 402, 403):
         return 502, "api_error"
     return status, _ERROR_TYPE_BY_STATUS.get(status, "api_error")
+
+
+def _log_upstream_status_error(
+    request_id: str, what: str, exc: aiohttp.ClientResponseError
+) -> None:
+    """Log an upstream's error status: INFO when it refused the request itself, else ERROR.
+
+    A 400, 413 or 422 is the caller's request being refused (a prompt over the
+    context length, say) and it is answered with that status, so it gets no
+    traceback, as on the chat stream (#2107). Everything else is the operator's
+    to see. Call it from the ``except`` block: the ERROR carries the traceback.
+    """
+    if is_caller_error_status(exc.status):
+        logger.info(f"[{request_id}] {what} refused: upstream status {exc.status}")
+    else:
+        logger.exception(f"[{request_id}] {what} failed")
 
 
 _ANTHROPIC_PATHS = ("/v1/messages", "/anthropic/")
@@ -3978,7 +3995,7 @@ async def execute_messages(
                 scrub_exc = exc if client_status == exc.status else None
                 stream_error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
                 stream_error_operator = operator_safe_error(exc)
-                logger.exception(f"[{request_id}] Streaming dispatch failed")
+                _log_upstream_status_error(request_id, "Streaming dispatch", exc)
                 # ``exc=`` so the registry can apply its client-error exemption:
                 # a 400 from a malformed request is one caller's mistake and
                 # must not open the circuit for everyone.
@@ -4396,7 +4413,7 @@ async def execute_messages(
         client_status, err_type = _map_upstream_status(exc.status)
         scrub_exc = exc if client_status == exc.status else None
         error_message = scrub_error_for_user(scrub_exc, request_id, client_status)
-        logger.exception(f"[{request_id}] Adapter messages() failed")
+        _log_upstream_status_error(request_id, "Adapter messages()", exc)
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",

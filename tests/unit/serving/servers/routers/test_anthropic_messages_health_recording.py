@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import aiohttp
 import pytest
@@ -324,6 +325,58 @@ async def test_streaming_client_error_leaves_the_circuit_closed(
     snapshot = registry.snapshot()[endpoint_id]
     assert snapshot["circuit_state"] == _CircuitState.CLOSED
     assert snapshot["availability"] == 1.0
+    await asyncio.sleep(0)
+
+
+# --- how an upstream's refusal is logged (#2173) ----------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("status", "callers"),
+    [(400, True), (413, True), (422, True), (401, False), (403, False), (404, False), (500, False)],
+)
+async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_traceback(
+    anthropic_test_client, monkeypatch, quiet_alerts, no_log_store, caplog, stream, status, callers
+):
+    """A 400, 413 or 422 is the caller's to fix; the rest is the operator's to see."""
+
+    def refusal():
+        return aiohttp.ClientResponseError(
+            request_info=None, history=None, status=status, message="refused"
+        )
+
+    async def fake_post(self, url, json=None, headers=None, timeout=None, retries=2):
+        raise refusal()
+
+    async def _iter():
+        raise refusal()
+        yield b""
+
+    from serving.http import AsyncHTTPClient
+    from serving.servers.routers import anthropic_messages as amod
+
+    monkeypatch.setattr(AsyncHTTPClient, "json_post_with_retry", fake_post)
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    with caplog.at_level(logging.INFO, logger=amod.logger.name):
+        async with anthropic_test_client.stream(
+            "POST", "/v1/messages", json=_body(stream=stream), headers=_auth()
+        ) as r:
+            async for _ in r.aiter_bytes():
+                pass
+
+    what = "Streaming dispatch" if stream else "Adapter messages()"
+    records = [r for r in caplog.records if what in r.getMessage()]
+    assert len(records) == 1
+    if callers:
+        assert records[0].levelno == logging.INFO
+        assert records[0].exc_info is None
+        assert records[0].getMessage().endswith(f"refused: upstream status {status}")
+    else:
+        assert records[0].levelno == logging.ERROR
+        assert records[0].exc_info is not None
     await asyncio.sleep(0)
 
 
