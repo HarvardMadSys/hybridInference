@@ -1050,6 +1050,22 @@ class RouteWiseRouter:
             return "routewise-probe:" + ",".join(model_ids)
         return "routewise-probe:endpoints:" + ",".join(sorted(self._endpoint_adapter))
 
+    def _probe_history_start(self) -> dt.datetime | None:
+        """Return the oldest probe time the history prior may use, or None for no bound.
+
+        The id watermark is no bound by itself: it starts at 0 when startup
+        replayed no rows, and the table keeps older ones.
+        """
+        lookback_sec = max(
+            float(self.config.latency_history_prior_window_sec),
+            float(self.config.latency_window_sec),
+            1.0,
+        )
+        try:
+            return dt.datetime.now(dt.UTC) - dt.timedelta(seconds=lookback_sec)
+        except OverflowError:  # an infinite window, or one longer than the calendar
+            return None
+
     async def sync_probe_samples_once(self) -> dict[str, int]:
         """Replay probe samples persisted by another worker into local memory."""
         store = self._operational_store
@@ -1057,6 +1073,7 @@ class RouteWiseRouter:
             return {"rows": 0, "applied_rows": 0, "latency_events": 0}
         try:
             rows = await store.list_routewise_probe_samples(
+                since=self._probe_history_start(),
                 after_id=self._probe_sample_watermark_id,
                 limit=_PROBE_READBACK_MAX_ROWS,
             )
@@ -2979,8 +2996,12 @@ class RouteWiseRouter:
         self,
         rows: Iterable[Mapping[str, Any]],
     ) -> dict[str, int]:
-        """Warm latency profiles and history priors from persisted probe rows."""
+        """Warm latency profiles and history priors from persisted probe rows.
+
+        A row older than the live window feeds only the prior.
+        """
         counts = {"rows": 0, "latency_events": 0, "latency_prior_samples": 0}
+        now = time.time()
         prior_samples: dict[str, list[float]] = {}
         for row in rows:
             counts["rows"] += 1
@@ -2990,6 +3011,10 @@ class RouteWiseRouter:
             endpoint_id = self._string_or_none(row.get("endpoint_id"))
             if endpoint_id is None or endpoint_id not in self._latency_profiles:
                 continue
+            profile = self._latency_profiles[endpoint_id]
+            # The profile prunes from its oldest-first head, so a row already
+            # outside the window would linger behind a newer live sample.
+            in_live_window = ts >= now - profile.window_sec
             ok = bool(row.get("ok"))
             ttft_ms = None
             try:
@@ -2998,13 +3023,14 @@ class RouteWiseRouter:
             except (TypeError, ValueError):
                 ttft_ms = None
             if ok and ttft_ms is not None and ttft_ms > 0:
-                self._latency_profiles[endpoint_id].record(ts, ttft_ms, None)
                 prior_samples.setdefault(endpoint_id, []).append(ttft_ms)
-                counts["latency_events"] += 1
                 counts["latency_prior_samples"] += 1
-            elif not ok:
+                if in_live_window:
+                    profile.record(ts, ttft_ms, None)
+                    counts["latency_events"] += 1
+            elif not ok and in_live_window:
                 error_type = self._string_or_none(row.get("error")) or "probe_error"
-                self._latency_profiles[endpoint_id].record(ts, -1.0, error_type)
+                profile.record(ts, -1.0, error_type)
                 counts["latency_events"] += 1
         for endpoint_id, samples in prior_samples.items():
             if samples:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import time
 import uuid
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ from pydantic import ValidationError
 
 from routing.endpoints import endpoint_id_for_config
 from serving.accounting import Money, get_accounting_policy
+from serving.adapters.dispatch_watch import DispatchRecord
 from serving.adapters.key_pool import KeyPoolEmpty, KeyPoolExhausted
 from serving.batch.attempts import note_request_id, observe_billing
 from serving.config.batch_routes import batch_embedding_adapter, batch_route_refusal
@@ -47,9 +50,9 @@ from serving.utils.request_ip import derive_affinity_key
 from serving.utils.session_identity import session_identity
 from serving.utils.synthetic_probe import is_trusted_probe_headers
 from serving.utils.token_utils import normalize_usage
+from serving.utils.tokens import INLINE_ESTIMATE_MAX_CHARS, estimate_texts_tokens_bounded
 
 if TYPE_CHECKING:
-    import asyncio
     from collections.abc import Mapping
 
 logger = get_logger(__name__)
@@ -367,6 +370,58 @@ async def execute_embeddings(
             },
         )
 
+    def _finalize_cancelled(*, sent: bool, config: Any) -> None:
+        """Bill and log the request a cancellation cut off before it answered.
+
+        The gateway's own deadline (504) or the client leaving (499). The
+        backend goes on with what it was sent, so once the request left the
+        gateway (*sent*) its input is billed by estimate, at the price of the
+        backend in flight (*config*), as on the chat surface. Must not suspend,
+        and never raises: the request task is being cancelled.
+        """
+        timed_out = False
+        if ctx.timeout_probe is not None:
+            with contextlib.suppress(Exception):
+                timed_out = bool(ctx.timeout_probe())
+        if timed_out:
+            status_code, terminal_state = 504, "request_timeout"
+            error = "Request cancelled: gateway request timeout exceeded"
+        else:
+            status_code, terminal_state = 499, "client_disconnect"
+            error = "Client disconnected before the response was ready"
+        metadata["terminal_state"] = terminal_state
+        usage: dict[str, Any] | None = None
+        price: dict[str, str] | None = None
+        try:
+            price = effective_pricing(config)
+            if sent:
+                texts = [request.input] if isinstance(request.input, str) else request.input
+                tokens = estimate_texts_tokens_bounded(texts, max_chars=INLINE_ESTIMATE_MAX_CHARS)
+                usage = {"prompt_tokens": tokens, "total_tokens": tokens}
+                metadata["usage_estimated"] = True
+                _schedule_cost_increment(
+                    op_store,
+                    user_ctx.get("user_id"),
+                    usage,
+                    price,
+                    api_key_id=user_ctx.get("api_key_id"),
+                )
+        except Exception:
+            logger.exception(f"[{request_id}] Billing a cancelled embedding request failed")
+        try:
+            _schedule_log(
+                provider=provider,
+                endpoint_id=endpoint_id,
+                served_model_id=served_model_id,
+                status_code=status_code,
+                response=None,
+                usage=usage,
+                pricing=price,
+                error=error,
+            )
+        except Exception:
+            logger.exception(f"[{request_id}] Logging a cancelled embedding request failed")
+
     if model not in embedding_adapters:
         _schedule_log(
             provider="router",
@@ -469,16 +524,18 @@ async def execute_embeddings(
     if request.dimensions is not None:
         params["dimensions"] = request.dimensions
 
+    dispatch = DispatchRecord()
     try:
         try:
-            response = await adapter.embeddings(request.input, **params)
+            with req_ctx.push(**{req_ctx.UPSTREAM_DISPATCH_RECORD: dispatch}):
+                response = await adapter.embeddings(request.input, **params)
         finally:
             # Attribute the log row and cost increment to the backend whose
             # answer the request got. For a fallback chain
             # (FallbackEmbeddingAdapter) that is the backend that served it --
             # the staging canary rather than the primary when the primary is
-            # down -- or, on failure, the backend whose error ended the walk,
-            # which need not be the primary. Plain single-route adapters expose
+            # down -- or, on failure, the backend whose error ended the walk or
+            # that a cancellation cut off, which need not be the primary. Plain single-route adapters expose
             # no ``serving_config``, so this is a no-op for them.
             serving_cfg = getattr(adapter, "serving_config", None)
             if serving_cfg is not None:
@@ -559,6 +616,14 @@ async def execute_embeddings(
             **response,
             "usage": with_billing(response["usage"], cost=charged, check=billing_check),
         }
+    except asyncio.CancelledError:
+        # A batch attempt cut off at its deadline is settled by the batch worker.
+        if ctx.batch is None:
+            _finalize_cancelled(
+                sent=dispatch.sent,
+                config=serving_cfg if serving_cfg is not None else adapter_config,
+            )
+        raise
     except HTTPException:
         raise
     except UpstreamModelQueued as exc:

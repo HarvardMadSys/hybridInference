@@ -121,7 +121,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-_background_tasks: set[asyncio.Task[Any]] = set()
 
 
 def unreadable_body_detail(exc: Exception) -> str:
@@ -1847,8 +1846,6 @@ async def execute_chat(
                     "request_payload": body,
                 },
             )
-            _background_tasks.clear()
-            _background_tasks.update(completions_logger._background_tasks)
 
         # Emit token counters when usage is available, with anomaly checks
         # Normalize usage to extract reasoning_tokens from nested locations

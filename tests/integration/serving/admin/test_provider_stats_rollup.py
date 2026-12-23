@@ -556,8 +556,8 @@ async def test_hourly_job_rolls_up_previous_hour(pool: asyncpg.Pool, frozen_cloc
 
 
 @pytest.mark.asyncio
-async def test_purge_old_removes_aged_rows(pool: asyncpg.Pool):
-    from serving.admin.provider_stats_rollup import purge_old
+async def test_purge_removes_aged_rows(pool: asyncpg.Pool):
+    from serving.admin.provider_stats_rollup import _due_end, _purge
 
     old = (datetime.now(UTC) - timedelta(days=45)).replace(minute=0, second=0, microsecond=0)
     new = (datetime.now(UTC) - timedelta(days=2)).replace(minute=0, second=0, microsecond=0)
@@ -577,7 +577,8 @@ async def test_purge_old_removes_aged_rows(pool: asyncpg.Pool):
             )
             await _mark_covered(pool, ts, ts + timedelta(hours=1))
 
-    deleted = await purge_old(pool, retention_days=30)
+    async with pool.acquire() as conn:
+        deleted = await _purge(conn, cutoff=_due_end(datetime.now(UTC)) - timedelta(days=30))
     assert deleted == 1
 
     async with pool.acquire() as conn:

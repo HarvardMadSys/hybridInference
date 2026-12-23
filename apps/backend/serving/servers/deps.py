@@ -164,6 +164,8 @@ class AppServices:
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
+    lab_machine_refresh_task: Any | None = None
+    batch_route_refresh_task: Any | None = None
     nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
     # Models whose stored routes start could not build for a fault that can pass;

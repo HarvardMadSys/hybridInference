@@ -130,7 +130,7 @@ class LocalBackend(TreeBackend):
         return self._observation_scope.includes_endpoint(obs.endpoint_id)
 
     def dispatch_scope(self, model_id: str) -> frozenset[str] | None:
-        """Return the declared local endpoints, or None when none were declared.
+        """Return the declared local endpoints of ``model_id``, or None when undeclared.
 
         ``None`` is deliberate: an undeclared local scope means the wrapped
         router already holds only local candidates, so narrowing it again would
@@ -141,7 +141,9 @@ class LocalBackend(TreeBackend):
             return None
         return CanonicalEndpointIds(
             endpoint_id
-            for endpoint_id in self.allowed_endpoints()
+            for endpoint_id in map(
+                endpoint_id_for_adapter, _adapters_in_router(self._router, model_id)
+            )
             if self._observation_scope.includes_endpoint(endpoint_id)
         )
 

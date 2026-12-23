@@ -7,7 +7,7 @@ import json
 import time
 import uuid
 from contextlib import aclosing, nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
@@ -76,7 +76,11 @@ if TYPE_CHECKING:
 
     from llm_nimbus.server.leases import ClientLease
 
+    from .base import ModelConfig
+
 logger = get_logger(__name__)
+
+_FrameT = TypeVar("_FrameT")
 
 _INCOMPLETE_STREAM_ERROR = (
     "Upstream stream ended without a terminal finish_reason or [DONE] sentinel"
@@ -329,12 +333,12 @@ def embeddings_response_limit(input_data: str | list[str]) -> int:
 
 
 async def _iter_with_idle_timeout(
-    source: AsyncIterator[str],
+    source: AsyncIterator[_FrameT],
     idle_timeout: float | None,
     *,
     endpoint_id: str | None = None,
     frames_already_seen: int = 0,
-) -> AsyncIterator[str]:
+) -> AsyncIterator[_FrameT]:
     """Re-yield ``source``, raising if it goes quiet for ``idle_timeout`` seconds.
 
     The caller has already pulled the first frame out of ``source`` (that is what
@@ -370,6 +374,27 @@ async def _iter_with_idle_timeout(
                 idle_timeout, endpoint_id=endpoint_id, frames=frames
             ) from exc
         frames += 1
+        yield item
+
+
+async def idle_bounded(
+    source: AsyncIterator[_FrameT], config: ModelConfig
+) -> AsyncIterator[_FrameT]:
+    """Re-yield ``source`` under ``STREAM_IDLE_TIMEOUT_SECONDS``, its first frame untimed.
+
+    For the adapters that open their stream and read it in one loop: the wait
+    for the first frame is prefill, which :func:`_iter_with_idle_timeout` must
+    not measure.
+    """
+    async for first in source:
+        yield first
+        break
+    async for item in _iter_with_idle_timeout(
+        source,
+        get_stream_idle_timeout_seconds(ProviderProfile.DEFAULT),
+        endpoint_id=getattr(config, "endpoint_id", None) or config.provider,
+        frames_already_seen=1,
+    ):
         yield item
 
 

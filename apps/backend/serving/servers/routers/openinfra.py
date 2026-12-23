@@ -57,7 +57,6 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import JSONResponse
 
 from serving.openinfra import config, dashboard
 from serving.openinfra.store import (
@@ -181,8 +180,43 @@ def _require_published(pool: Any) -> None:
         raise HTTPException(status_code=503, detail=_UNAVAILABLE)
 
 
-def _render(document: dict[str, Any]) -> bytes:
-    return JSONResponse(document).body
+#: The encoder of ``JSONResponse``, so a document reads the same either way.
+_encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
+#: The items of a list encoded in one step, a few milliseconds of points.
+_RENDER_SLICE = 500
+
+
+async def render_document(document: dict[str, Any]) -> bytes:
+    """The body ``JSONResponse(document)`` has, encoded in steps the event loop runs between.
+
+    A fine history is a hundred megabytes, which takes seconds to encode. A
+    thread would not free the loop: the encoder holds the GIL throughout.
+
+    Raises:
+        ValueError: The document holds a NaN or an infinity.
+    """
+    parts: list[bytes] = []
+    await _render_into(parts, document)
+    # Joining bytes, unlike encoding, releases the GIL.
+    return await asyncio.to_thread(b"".join, parts)
+
+
+async def _render_into(parts: list[bytes], value: Any) -> None:
+    if isinstance(value, dict):
+        parts.append(b"{")
+        for i, (key, item) in enumerate(value.items()):
+            parts.append(f"{',' if i else ''}{_encode(key)}:".encode())
+            await _render_into(parts, item)
+        parts.append(b"}")
+    elif isinstance(value, list):
+        parts.append(b"[")
+        for start in range(0, len(value), _RENDER_SLICE):
+            items = _encode(value[start : start + _RENDER_SLICE])[1:-1]
+            parts.append(f"{',' if start else ''}{items}".encode())
+            await asyncio.sleep(0)
+        parts.append(b"]")
+    else:
+        parts.append(_encode(value).encode())
 
 
 def _json_response(body: bytes, ttl: float, *, shared: bool = True) -> Response:
@@ -193,10 +227,18 @@ def _json_response(body: bytes, ttl: float, *, shared: bool = True) -> Response:
     )
 
 
-async def _read(conn: Any, build: Any) -> bytes:
-    """Build a document in one read-only snapshot of the tables, rendered once."""
-    async with conn.transaction(isolation="repeatable_read", readonly=True):
-        return _render(await build(conn))
+async def _read(pool: Any, build: Any) -> bytes | None:
+    """Build a document in one read-only snapshot of the tables, rendered once.
+
+    Rendered with the connection back in the pool: a large history takes
+    seconds. ``None`` when *build* finds nothing.
+    """
+    async with (
+        pool.acquire() as conn,
+        conn.transaction(isolation="repeatable_read", readonly=True),
+    ):
+        document = await build(conn)
+    return None if document is None else await render_document(document)
 
 
 @router.get("/public-openinfra")
@@ -206,10 +248,9 @@ async def get_dashboard(pool=Depends(get_db_pool)) -> Response:
     retired, order = config.retired_engines(), config.engine_order()
 
     async def compute() -> bytes:
-        async with pool.acquire() as conn:
-            return await _read(
-                conn, lambda c: dashboard.build_dashboard(c, retired=retired, order=order)
-            )
+        return await _read(
+            pool, lambda c: dashboard.build_dashboard(c, retired=retired, order=order)
+        )
 
     try:
         body = await _DASHBOARDS.get((pool, retired, order), compute)
@@ -370,13 +411,12 @@ async def history_document(pool: Any, window: float, grain_ms: int | None, node:
     retired = config.retired_engines()
 
     async def compute() -> bytes:
-        async with pool.acquire() as conn:
-            return await _read(
-                conn,
-                lambda c: dashboard.build_history(
-                    c, window, grain=grain_ms, node=node, retired=retired
-                ),
-            )
+        return await _read(
+            pool,
+            lambda c: dashboard.build_history(
+                c, window, grain=grain_ms, node=node, retired=retired
+            ),
+        )
 
     try:
         return await _HISTORIES[window, grain_ms].get((pool, node, retired), compute)
@@ -413,12 +453,7 @@ async def get_requests(engine: str = Query(...), pool=Depends(get_db_pool)) -> R
         raise HTTPException(status_code=404, detail="No such engine has reported.")
 
     async def compute() -> bytes | None:
-        async with (
-            pool.acquire() as conn,
-            conn.transaction(isolation="repeatable_read", readonly=True),
-        ):
-            document = await dashboard.build_requests(conn, engine_id, retired=retired)
-        return None if document is None else _render(document)
+        return await _read(pool, lambda c: dashboard.build_requests(c, engine_id, retired=retired))
 
     try:
         body = await _REQUESTS.get((pool, engine_id, retired), compute)

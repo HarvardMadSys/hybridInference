@@ -19,7 +19,6 @@ from serving.storage.bounded_log import (
     REJECTED_LOG_MAX_CHARS,
     bound_log_payload,
     bound_payload_leftovers,
-    bound_rejected_log_payload,
     bounded_json,
     elide_middle,
     json_size_within,
@@ -111,7 +110,7 @@ def test_a_refused_row_is_stored_as_a_bounded_summary() -> None:
     row = _row(404)
     original = copy.deepcopy(row)
 
-    stored = bound_rejected_log_payload(row)
+    stored = bound_log_payload(row)
 
     assert stored["prompt"][0] == row["prompt"][0]
     assert stored["prompt"][-1]["content"].startswith(row["prompt"][-1]["content"][:100])
@@ -134,7 +133,7 @@ def test_a_refused_row_is_stored_as_a_bounded_summary() -> None:
 @pytest.mark.parametrize("status", [200, 499, 500])
 def test_rows_that_are_not_refusals_are_stored_whole(status: int) -> None:
     row = _row(status)
-    assert bound_rejected_log_payload(row) is row
+    assert bound_log_payload(row) is row
 
 
 # --- every other row: the conversation kept, the rest bounded -----------------
@@ -276,8 +275,80 @@ def test_measuring_refuses_nesting_past_what_a_summary_follows() -> None:
     assert json_size_within([[["x"]]], 100) == 2 + 1 + 2 + 1 + 2 + 1 + 3
 
 
-def test_the_old_name_is_the_same_function() -> None:
-    assert bound_rejected_log_payload is bound_log_payload
+def _nested(levels: int) -> Any:
+    value: Any = "leaf"
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+def _sized_messages(row_overhead: int, over: int) -> list[dict[str, Any]]:
+    """One message that takes the body's conversation *over* characters past its bound."""
+    empty = json_size_within([{"role": "user", "content": ""}], LOGGED_CONTENT_MAX_CHARS)
+    assert empty is not None
+    size = LOGGED_CONTENT_MAX_CHARS - empty - row_overhead + over
+    return [{"role": "user", "content": "x" * size}]
+
+
+#: What a body's conversation counts beside its messages: the dict and the key.
+_BODY_OVERHEAD = 2 + len("messages") + 4
+
+
+@pytest.mark.parametrize(
+    ("messages", "extra"),
+    [
+        pytest.param(_messages(3, 100), {}, id="small"),
+        pytest.param(_messages(3, 100), {"system": "s" * 50}, id="with-system"),
+        pytest.param([], {"system": "s"}, id="empty"),
+        pytest.param("text", {}, id="text"),
+        pytest.param(_sized_messages(_BODY_OVERHEAD, 0), {}, id="body-exactly-full"),
+        pytest.param(_sized_messages(_BODY_OVERHEAD, 1), {}, id="body-one-over"),
+        pytest.param(_sized_messages(0, 0), {}, id="prompt-exactly-full"),
+        pytest.param(_sized_messages(0, 1), {}, id="prompt-one-over"),
+        pytest.param(
+            _sized_messages(_BODY_OVERHEAD, 0), {"system": ""}, id="other-field-tips-it-over"
+        ),
+        pytest.param(
+            _sized_messages(_BODY_OVERHEAD + len("system") + 4 + 2, 0),
+            {"system": ""},
+            id="other-field-just-fits",
+        ),
+        pytest.param(_nested(31), {}, id="nested-as-deep-as-the-body-allows"),
+        pytest.param(_nested(32), {}, id="nested-past-the-body-only"),
+        pytest.param(_nested(33), {}, id="nested-past-both"),
+        pytest.param(_messages(3, 100), {"pad": "p" * 100_000}, id="ignored-field"),
+    ],
+)
+def test_a_body_sharing_the_prompt_is_cut_as_one_that_repeats_it(
+    messages: Any, extra: dict[str, Any]
+) -> None:
+    """Sizing the shared messages once cuts what sizing each column does."""
+    shared = _served(**extra)
+    shared["prompt"] = shared["request_payload"]["messages"] = messages
+    repeated = {
+        **shared,
+        "request_payload": {**shared["request_payload"], "messages": copy.copy(messages)},
+    }
+    if isinstance(messages, str):
+        # copy.copy returns the same string; an equal one of its own is needed.
+        repeated["request_payload"]["messages"] = "".join(list(messages))
+
+    assert bound_log_payload(shared) == bound_log_payload(repeated)
+
+
+def test_messages_the_two_columns_share_are_walked_once() -> None:
+    class Counted(dict):
+        walks = 0
+
+        def items(self) -> Any:
+            type(self).walks += 1
+            return super().items()
+
+    row = _served()
+    row["prompt"] = row["request_payload"]["messages"] = [Counted(role="user", content="hi")]
+
+    assert bound_log_payload(row) is row
+    assert Counted.walks == 1
 
 
 # --- what a stored body repeats of the prompt column -------------------------
