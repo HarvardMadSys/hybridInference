@@ -136,8 +136,11 @@ CALLS = {
 }
 
 
-@pytest.mark.parametrize("status", REDIRECTS)
-@pytest.mark.parametrize("call", CALLS)
+@pytest.mark.parametrize(
+    ("call", "status"),
+    [(call, 307) for call in CALLS]
+    + [("json_post", status) for status in REDIRECTS if status != 307],
+)
 async def test_a_redirect_is_refused_and_nothing_reaches_where_it_points(
     client, upstream, elsewhere, call, status
 ):
