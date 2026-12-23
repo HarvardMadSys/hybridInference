@@ -111,8 +111,8 @@ const X_AXIS_HEIGHT = 30;
 const THROUGHPUT_Y_MAX = 280;
 const SCATTER_DOT_RADIUS = 2;
 
-// Label one provider for display. Relabelled routes (models.yaml
-// `provider_display_name:`) show their name plus the raw label, because that
+// Label one provider for display. Relabelled routes (the catalog's
+// `provider_display_name`) show their name plus the raw label, because that
 // label is the key api_logs and every provider view group on.
 function providerOptionLabel(provider: string, displayName?: string | null): string {
   return displayName && displayName !== provider ? `${displayName} · ${provider}` : provider;

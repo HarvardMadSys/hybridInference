@@ -32,6 +32,7 @@ import {
   verifyProviderKey,
 } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { relTime } from '@/lib/utils/formatTime';
 import { Select } from '@/components/ui/Select';
 
 import { useLeaveGuard } from './useLeaveGuard';
@@ -81,18 +82,6 @@ function draftId(key: ProviderApiKeyItem): string {
 // How a key is named in messages: its masked prefix, never the secret.
 function keyName(key: ProviderApiKeyItem): string {
   return key.label ? `${key.key_prefix} (${key.label})` : key.key_prefix;
-}
-
-function formatRelative(s: string | null): string {
-  if (!s) return '—';
-  const ms = Date.now() - new Date(s).getTime();
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return 'just now';
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
 }
 
 export function ProviderKeysTab({
@@ -736,7 +725,7 @@ export function ProviderKeysTab({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[12px] text-gray-500">
-                      Created {formatRelative(k.created_at)}
+                      Created {relTime(k.created_at, { emptyLabel: '—', includeYear: true })}
                     </span>
                     <div className="flex flex-wrap justify-end gap-1">{renderKeyActions(k)}</div>
                   </div>
@@ -801,7 +790,9 @@ export function ProviderKeysTab({
                         </span>
                       </td>
                       <td className="px-3 py-2">{renderTierControl(k)}</td>
-                      <td className="px-3 py-2 text-gray-500">{formatRelative(k.created_at)}</td>
+                      <td className="px-3 py-2 text-gray-500">
+                        {relTime(k.created_at, { emptyLabel: '—', includeYear: true })}
+                      </td>
                       <td className="px-3 py-2 text-right">
                         <div className="flex justify-end gap-1">{renderKeyActions(k)}</div>
                       </td>

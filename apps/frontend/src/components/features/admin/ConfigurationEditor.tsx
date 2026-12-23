@@ -8,7 +8,7 @@ import {
   ConfigEntryField,
   NOT_A_LOGIN_FIELD,
 } from '@/components/features/configuration/ConfigEntryField';
-import { ChangeList } from '@/components/features/admin/confirm/ChangeList';
+import { ChangeList, plural } from '@/components/features/admin/confirm/ChangeList';
 import {
   ReauthPassword,
   useConfirmMode,
@@ -110,10 +110,6 @@ import {
 } from '@/lib/api/config';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { navigateTo } from '@/lib/utils/navigation';
-
-function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count} ${count === 1 ? one : many}`;
-}
 
 function downloadBackupJson(payload: ConfigBackupPayload): void {
   const datePart = (payload.exported_at ?? new Date().toISOString()).slice(0, 10);
@@ -1538,8 +1534,8 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
       <p className="text-[12px] text-gray-600">
-        A <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a configuration
-        file that is not listed here needs a variable of its own.
+        A <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in the model
+        catalog that is not listed here needs a variable of its own.
       </p>
       <button
         type="button"
@@ -1608,7 +1604,7 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
   );
 }
 
-/** A custom variable: a `${VAR}` reference in models.yaml the registry cannot see. */
+/** A custom variable: a `${VAR}` reference in the model catalog that no category lists. */
 function AddVariableForm({
   existingKeys,
   expectedVersion,
@@ -1743,8 +1739,8 @@ function AddVariableForm({
         Add variable
       </h2>
       <p className="mt-1 text-[12px] text-gray-500">
-        For a <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in a
-        configuration file that is not listed here.
+        For a <code className="rounded bg-gray-100 px-1">{'${VAR}'}</code> reference in the model
+        catalog that is not listed here.
       </p>
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <div>
