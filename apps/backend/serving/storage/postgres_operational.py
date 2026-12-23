@@ -77,6 +77,7 @@ from serving.storage.sso import PostgresSsoMixin
 from serving.storage.two_factor import PostgresTwoFactorMixin
 from serving.storage.user_tags import PostgresUserTagsMixin, user_tags_join
 from serving.user_tags import tighten_identity
+from serving.utils.domain_names import ascii_domain
 from serving.utils.logging import get_logger
 from serving.utils.upstream_errors import mask_provider_key
 
@@ -4809,11 +4810,12 @@ class PostgresOperationalStore(
         a wildcard match) and checks whether any allowlist row matches
         with the appropriate ``is_wildcard`` flag. The bare top-level
         domain is excluded from wildcard candidates so ``*.acme.com``
-        does not match ``alice@acme.com``.
+        does not match ``alice@acme.com``. Entries are stored in the ``xn--``
+        form, so an internationalized domain is matched in it.
         """
         if "@" not in email:
             return False
-        domain = email.rsplit("@", 1)[1].strip().lower()
+        domain = ascii_domain(email.rsplit("@", 1)[1].strip().lower())
         if not domain:
             return False
 

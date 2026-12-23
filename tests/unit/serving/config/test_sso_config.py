@@ -96,6 +96,7 @@ def test_a_client_secret_is_only_ever_a_reference():
         ("domains", ["example"], "must be a domain"),
         ("domains", ["*example.edu"], "must be a domain"),
         ("domains", ["example.edu", "EXAMPLE.edu"], "lists a domain twice"),
+        ("domains", ["bücher.de", "xn--bcher-kva.de"], "lists a domain twice"),
         ("issuer", "http://idp.example.edu", "must be an https URL"),
         ("issuer", "idp.example.edu", "must be an https URL"),
         ("scopes", ["email", "profile"], "must include openid"),
@@ -186,6 +187,7 @@ def test_domain_matching_follows_the_signup_allowlist_rules(domain, entry, match
     [
         ("Alice@Example.EDU", "example.edu"),
         ("a@b@example.edu", "example.edu"),
+        ("ana@Bücher.de", "xn--bcher-kva.de"),
         ("no-at-sign", None),
         ("trailing@", None),
         ("", None),
@@ -194,6 +196,15 @@ def test_domain_matching_follows_the_signup_allowlist_rules(domain, entry, match
 )
 def test_the_domain_of_an_email(email, domain):
     assert sso.email_domain(email) == domain
+
+
+@pytest.mark.parametrize("entry", ["bücher.de", "xn--bcher-kva.de"])
+def test_an_internationalized_domain_is_answered_for_in_either_form(entry):
+    provider = sso.SsoProvider.model_validate(_provider(domains=[entry, f"*.{entry}"]))
+
+    for domain in ("bücher.de", "xn--bcher-kva.de", "mail.bücher.de"):
+        assert provider.answers_for(f"ana@{domain}")
+    assert not provider.answers_for("ana@bucher.de")
 
 
 # -- finding a provider ---------------------------------------------------------

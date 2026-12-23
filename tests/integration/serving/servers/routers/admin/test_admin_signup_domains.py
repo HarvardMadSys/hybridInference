@@ -292,6 +292,9 @@ async def test_post_wildcard_prefix_detected(console_client):
         "sub.-foo.com",
         "sub.foo-.com",
         "-foo-.com",
+        "bücher",
+        "bücher..de",
+        "foo.xn--",
     ],
 )
 @pytest.mark.asyncio
@@ -309,6 +312,27 @@ async def test_post_rejects_malformed(admin_client, value):
     )
     assert response.status_code in (400, 422), value
     op_store.add_signup_allowed_domain.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("value", "domain", "is_wildcard"),
+    [
+        ("bücher.de", "xn--bcher-kva.de", False),
+        ("*.BÜCHER.de", "xn--bcher-kva.de", True),
+        ("例子.中国", "xn--fsqu00a.xn--fiqs8s", False),
+        ("xn--fsqu00a.xn--fiqs8s", "xn--fsqu00a.xn--fiqs8s", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_post_stores_an_internationalized_domain_in_its_xn_form(
+    console_client, value, domain, is_wildcard
+):
+    client, op_store, _log, _audit = console_client
+    op_store.add_signup_allowed_domain.return_value = _row(domain, is_wildcard=is_wildcard)
+    response = await _add(client, value)
+    assert response.status_code == 201, response.text
+    kwargs = op_store.add_signup_allowed_domain.await_args.kwargs
+    assert (kwargs["domain"], kwargs["is_wildcard"]) == (domain, is_wildcard)
 
 
 @pytest.mark.parametrize(
@@ -385,6 +409,16 @@ async def test_delete_exact_default_wildcard_false(console_client):
     assert audit_args.kwargs["details"] == {"domain": "acme.com", "is_wildcard": False}
     assert audit_args.kwargs["target"] == AuditTarget("signup_domain", "acme.com")
     assert audit_args.kwargs["actor"].type == "admin"
+
+
+@pytest.mark.asyncio
+async def test_delete_takes_an_internationalized_domain_in_either_form(console_client):
+    client, op_store, _log, _audit = console_client
+    op_store.list_signup_allowed_domains.return_value = [_row("xn--bcher-kva.de")]
+    response = await _remove(client, "bücher.de")
+    assert response.status_code == 204
+    kwargs = op_store.remove_signup_allowed_domain.await_args.kwargs
+    assert kwargs == {"domain": "xn--bcher-kva.de", "is_wildcard": False}
 
 
 @pytest.mark.asyncio
