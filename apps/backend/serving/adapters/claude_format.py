@@ -176,11 +176,6 @@ def _input_schema(parameters: Any) -> dict[str, Any]:
     return parameters
 
 
-def stop_sequences(stop: Any) -> Any:
-    """Return OpenAI's ``stop`` as Anthropic's ``stop_sequences``, which is always a list."""
-    return [stop] if isinstance(stop, str) else stop
-
-
 @converts_client_body
 def convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Convert OpenAI tool format to Claude tool format."""
@@ -480,8 +475,6 @@ def map_stop_reason(claude_stop_reason: str) -> str:
     mapping = {
         "end_turn": "stop",
         "max_tokens": "length",
-        "model_context_window_exceeded": "length",
-        "refusal": "content_filter",
         "stop_sequence": "stop",
         "tool_use": "tool_calls",
     }

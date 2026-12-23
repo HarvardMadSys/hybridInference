@@ -56,7 +56,6 @@ from .claude_format import (
     map_stop_reason,
     parse_response_content,
     parse_usage,
-    stop_sequences,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import completion_timeout_s, idle_bounded
@@ -1001,7 +1000,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = stop_sequences(validated["stop"])
+            payload["stop_sequences"] = validated["stop"]
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])
@@ -1072,7 +1071,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = stop_sequences(validated["stop"])
+            payload["stop_sequences"] = validated["stop"]
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])

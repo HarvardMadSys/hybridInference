@@ -31,24 +31,6 @@ from .upstream_limiter import (
     single_key_upstream_slot,
 )
 
-#: Gemini's ``finishReason`` as OpenAI's ``finish_reason``; any other is "stop".
-_FINISH_REASONS = {
-    "STOP": "stop",
-    "MAX_TOKENS": "length",
-    "SAFETY": "content_filter",
-    "RECITATION": "content_filter",
-    "BLOCKLIST": "content_filter",
-    "PROHIBITED_CONTENT": "content_filter",
-    "SPII": "content_filter",
-    "OTHER": "stop",
-}
-
-
-def _prompt_blocked(data: dict[str, Any]) -> bool:
-    """Whether Gemini refused the prompt itself: an answer with no candidates, not a fault."""
-    feedback = data.get("promptFeedback")
-    return isinstance(feedback, dict) and bool(feedback.get("blockReason"))
-
 
 def _usage_so_far(
     *,
@@ -81,6 +63,25 @@ def _usage_so_far(
         if count is not None and (count or key != "total_tokens"):
             usage[key] = count
     return usage
+
+
+#: Gemini's ``finishReason`` as OpenAI's ``finish_reason``; any other is "stop".
+_FINISH_REASONS = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+    "OTHER": "stop",
+}
+
+
+def _prompt_blocked(data: dict[str, Any]) -> bool:
+    """Whether Gemini refused the prompt itself: an answer with no candidates, not a fault."""
+    feedback = data.get("promptFeedback")
+    return isinstance(feedback, dict) and bool(feedback.get("blockReason"))
 
 
 class GeminiAdapter(BaseAdapter):
@@ -253,11 +254,8 @@ class GeminiAdapter(BaseAdapter):
     def _apply_generation_config(self, params: dict[str, Any]) -> dict[str, Any]:
         config = {}
 
-        limits = {k: params[k] for k in ("max_tokens", "max_completion_tokens") if k in params}
-        # Clamped to the route's limit, as every adapter's is.
-        validated = self.validate_params(limits)
-        if "max_tokens" in validated:
-            config["maxOutputTokens"] = validated["max_tokens"]
+        if "max_tokens" in params:
+            config["maxOutputTokens"] = params["max_tokens"]
 
         if "temperature" in params:
             config["temperature"] = params["temperature"]

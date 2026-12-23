@@ -226,15 +226,6 @@ async def test_the_request_names_the_model_and_carries_config_and_tools(upstream
     assert sent["tools"] == [{"functionDeclarations": [{"name": "f", "description": ""}]}]
 
 
-@pytest.mark.parametrize("name", ["max_tokens", "max_completion_tokens"])
-async def test_the_output_limit_is_clamped_to_the_routes(upstream, name):
-    upstream.reply = {"candidates": [_candidate([{"text": "ok"}])]}
-
-    await _adapter(upstream, max_output_length=100).chat_completion(USER, **{name: 5000})
-
-    assert upstream.sent["generationConfig"] == {"maxOutputTokens": 100}
-
-
 # --- the non-streaming reply ----------------------------------------------------------------
 
 

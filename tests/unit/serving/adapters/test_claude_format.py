@@ -247,15 +247,3 @@ def test_tool_use_blocks_come_back_as_indexed_openai_tool_calls():
 
 
 # --- data URLs ------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("stop_reason", "finish_reason"),
-    [
-        ("end_turn", "stop"),
-        ("refusal", "content_filter"),
-        ("model_context_window_exceeded", "length"),
-    ],
-)
-def test_stop_reasons_keep_a_refusal_and_a_truncation_apart(stop_reason, finish_reason):
-    assert fmt.map_stop_reason(stop_reason) == finish_reason

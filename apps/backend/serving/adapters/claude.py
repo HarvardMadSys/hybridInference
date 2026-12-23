@@ -44,7 +44,6 @@ from .claude_format import (
     map_stop_reason,
     parse_response_content,
     parse_usage,
-    stop_sequences,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
 from .openai_compat import completion_timeout_s, idle_bounded
@@ -118,7 +117,7 @@ class ClaudeAdapter(BaseAdapter):
 
         if "stop" in validated_params:
             # Claude calls these "stop_sequences"
-            payload["stop_sequences"] = stop_sequences(validated_params["stop"])
+            payload["stop_sequences"] = validated_params["stop"]
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
@@ -221,7 +220,7 @@ class ClaudeAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated_params:
-            payload["stop_sequences"] = stop_sequences(validated_params["stop"])
+            payload["stop_sequences"] = validated_params["stop"]
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
