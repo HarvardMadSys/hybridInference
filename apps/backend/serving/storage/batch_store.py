@@ -809,6 +809,20 @@ _HAS_OPEN_ITEMS_SQL = (
     "WHERE batch_id = $1 AND status IN ('queued', 'running'))"
 )
 
+# Whether a model (``$1``) has an item queued in an active batch. Driven from
+# the few active batches, each looked up in ``idx_batch_items_open``: no index
+# leads with an item's model, so asking ``batch_items`` alone reads all of it.
+_HAS_QUEUED_ITEMS_SQL = """
+    SELECT EXISTS (
+        SELECT 1 FROM batch_jobs AS j
+        WHERE j.status IN ('validating', 'in_progress', 'cancelling')
+          AND EXISTS (
+              SELECT 1 FROM batch_items AS i
+              WHERE i.batch_id = j.id AND i.model_id = $1 AND i.status = 'queued'
+          )
+    )
+"""
+
 # A failed item whose error may pass on a new attempt. ``error`` is always an
 # object on a failed item; COALESCE keeps an unexpected NULL out of the
 # comparison.
@@ -2352,16 +2366,11 @@ class BatchStore:
         Read right after a claim, so the items just claimed are not counted: it
         says whether the model has batch work left besides them. An item waiting
         for a retry, or in a paused batch, counts, so the answer errs toward
-        more work.
+        more work. Items staged for a batch that expired while it was still
+        being validated do not count: they never run.
         """
         async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM batch_items "
-                    "WHERE model_id = $1 AND status = 'queued')",
-                    model_id,
-                )
-            )
+            return bool(await conn.fetchval(_HAS_QUEUED_ITEMS_SQL, model_id))
 
     async def claim_items(
         self,
