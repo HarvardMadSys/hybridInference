@@ -46,6 +46,7 @@ from .claude_format import (
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
+    convert_stop,
     convert_tool_choice,
     convert_tools,
     extract_system,
@@ -998,7 +999,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = validated["stop"]
+            payload["stop_sequences"] = convert_stop(validated["stop"])
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])
@@ -1064,7 +1065,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = validated["stop"]
+            payload["stop_sequences"] = convert_stop(validated["stop"])
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])
@@ -1144,7 +1145,7 @@ class AnthropicAdapter(BaseAdapter):
 
         # Always emit final usage chunk and [DONE] after upstream closes,
         # even if message_stop was never received (truncated upstream).
-        completed_tools = accum.get_completed()
+        completed_tools = accum.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)
             # Do NOT override a "length" finish: a tool call truncated at

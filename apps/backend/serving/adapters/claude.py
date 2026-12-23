@@ -36,6 +36,7 @@ from .claude_format import (
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
+    convert_stop,
     convert_tool_choice,
     convert_tools,
     extract_system,
@@ -117,7 +118,7 @@ class ClaudeAdapter(BaseAdapter):
 
         if "stop" in validated_params:
             # Claude calls these "stop_sequences"
-            payload["stop_sequences"] = validated_params["stop"]
+            payload["stop_sequences"] = convert_stop(validated_params["stop"])
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
@@ -212,7 +213,7 @@ class ClaudeAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated_params:
-            payload["stop_sequences"] = validated_params["stop"]
+            payload["stop_sequences"] = convert_stop(validated_params["stop"])
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
@@ -450,7 +451,7 @@ class ClaudeAdapter(BaseAdapter):
         # (truncated upstream). Otherwise the client sees a stream that ends
         # with no finish_reason/usage and the DB logs zero usage (mirrors
         # anthropic.py).
-        completed_tools = accumulator.get_completed()
+        completed_tools = accumulator.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)
             # Do NOT override a "length" finish: a tool call truncated at
