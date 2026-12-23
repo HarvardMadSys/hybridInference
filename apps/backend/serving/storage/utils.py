@@ -30,10 +30,7 @@ def json_safe(value: Any) -> Any:
 
 
 def like_escape(text: str) -> str:
-    """*text* with the ``LIKE`` wildcards and the escape character taken literally.
-
-    For a pattern matched with ``LIKE ... ESCAPE '\\'`` or ``ILIKE ... ESCAPE '\\'``.
-    """
+    """*text* with the ``LIKE`` wildcards and the backslash escape taken literally."""
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
