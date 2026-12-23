@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from ..config.settings import get_settings
 from ..utils.logging import attach_quiet_access_filter
+from ..utils.tokens import start_encoding_loader, stop_encoding_loader
 from . import allocator, bootstrap, restart
 from .handoff import HandoffMiddleware
 from .idle_connection import install_idle_connection_timeout
@@ -80,12 +81,16 @@ async def lifespan(app: FastAPI):
     # Before bootstrap starts the latency probes, whose first timings would
     # otherwise include this work.
     _compile_routes(app)
+    # Before anything that estimates tokens on the event loop, RouteWise's
+    # probes among them; nothing waits for it, readiness included.
+    start_encoding_loader()
 
     # Loads dotenv and the database-backed configuration, then refuses to start
     # without the authentication secrets, before it opens stores or starts tasks.
     try:
         services: AppServices = await bootstrap.initialize()
     except BaseException:
+        stop_encoding_loader()
         # Alert history starts before the producers; a startup that fails
         # after that point must not leave its writer running.
         from ..observability.alert_history.runtime import stop_runtime
@@ -112,6 +117,7 @@ async def lifespan(app: FastAPI):
         try:
             await bootstrap.shutdown(services)
         finally:
+            stop_encoding_loader()
             if restart.restart_requested():
                 # An administrator asked for this shutdown; exit non-zero so the
                 # supervisor starts the process again.

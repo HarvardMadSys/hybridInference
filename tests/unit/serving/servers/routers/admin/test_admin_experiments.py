@@ -316,7 +316,7 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
     ):
         monkeypatch.setattr(settings, name, value)
     reset_login_rate_limit_state()
-    experiments._SUMMARY_CACHE.clear()
+    experiments.control.SUMMARY_CACHE.clear()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield _Api(
             client=client,
@@ -331,7 +331,7 @@ async def api(monkeypatch) -> AsyncIterator[_Api]:
             audit=audit,
             runtime=runtime,
         )
-    experiments._SUMMARY_CACHE.clear()
+    experiments.control.SUMMARY_CACHE.clear()
     reset_login_rate_limit_state()
 
 

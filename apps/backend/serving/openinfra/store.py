@@ -51,6 +51,7 @@ Their rows, samples and rollups are kept.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from typing import TYPE_CHECKING, Any
@@ -688,11 +689,21 @@ _ENGINE_IDS = (
 _NODE_IDS = "ARRAY(SELECT id FROM openinfra_nodes WHERE $3 = '' OR id = $3)"
 
 
-def _without_id(row: Any) -> dict[str, Any]:
-    """A history row without the join's ``id``."""
-    item = dict(row)
-    del item["id"]
-    return item
+#: The history rows converted before the event loop gets a turn: a fine history
+#: has hundreds of thousands.
+ROWS_PER_TURN = 2_000
+
+
+async def _points(rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """History rows as dicts, without the ``id`` a join added."""
+    points: list[dict[str, Any]] = []
+    for i, row in enumerate(rows, 1):
+        point = dict(row)
+        point.pop("id", None)
+        points.append(point)
+        if i % ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
+    return points
 
 
 async def _served_from_samples(
@@ -958,9 +969,9 @@ async def _history_from_samples(
         bucket_ms,
     )
     return {
-        "gpu": [_without_id(row) for row in gpu],
-        "sglang": [_without_id(row) for row in engine],
-        "cpu": [_without_id(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 
@@ -1019,9 +1030,9 @@ async def _history_rebucketed(
         grain,
     )
     return {
-        "gpu": [_without_id(row) for row in gpu],
-        "sglang": [_without_id(row) for row in engine],
-        "cpu": [_without_id(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 
@@ -1073,9 +1084,9 @@ async def _history_from_rollups(
         node,
     )
     return {
-        "gpu": [dict(row) for row in gpu],
-        "sglang": [dict(row) for row in engine],
-        "cpu": [dict(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 

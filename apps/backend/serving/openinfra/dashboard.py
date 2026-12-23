@@ -43,6 +43,7 @@ The export, an administrator's download, lists the stored ids.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import math
@@ -529,10 +530,12 @@ async def build_history(
         conn, clamp_hours(hours), grain=grain, node=node, retired=retired, now=now
     )
     public = PublicNames()
-    history["sglang"] = [
-        {**point, "server_id": public(point["server_id"]), "name": public(point.get("name"))}
-        for point in history["sglang"]
-    ]
+    # In place: the points were made for this document.
+    for i, point in enumerate(history["sglang"], 1):
+        point["server_id"] = public(point["server_id"])
+        point["name"] = public(point.get("name"))
+        if i % store.ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
     return {"generated_at": now, **history}
 
 

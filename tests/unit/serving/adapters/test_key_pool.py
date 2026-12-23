@@ -610,7 +610,7 @@ def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypa
     pool.acquire_with("u1", lambda _k: "ok")
     assert sampled_under_lock == [True, True]
 
-    # Spy on _affinity.items() iteration steps past SWEEP_THRESHOLD to confirm O(1) head peeking.
+    # Spy on _affinity.items() iteration steps over many entries to confirm O(1) head peeking.
     iter_steps = 0
 
     class _CountingOrderedDict(OrderedDict):
@@ -624,8 +624,8 @@ def test_affinity_clock_sampled_under_lock_and_sweep_does_not_full_scan(monkeypa
             return _gen()
 
     pool._affinity = _CountingOrderedDict(pool._affinity)
-    for i in range(2, pool.SWEEP_THRESHOLD + 500):
+    for i in range(2, 1500):
         pool.acquire(f"user-{i}")
-    assert pool.affinity_count() == pool.SWEEP_THRESHOLD + 500
+    assert pool.affinity_count() == 1500
     # Each acquire peeks only the single live head entry (1 step per call, never O(N)).
-    assert iter_steps == pool.SWEEP_THRESHOLD + 498
+    assert iter_steps == 1498

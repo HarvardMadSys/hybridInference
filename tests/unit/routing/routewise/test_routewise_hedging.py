@@ -860,6 +860,33 @@ class TestHedgedAdapterStreaming:
         assert "role" in chunks[0]
 
     @pytest.mark.asyncio
+    async def test_an_empty_primary_finishes_without_waiting_for_the_checkpoint(self):
+        """No backup can start once the primary is done, so nothing is left to wait for."""
+        sink = _FakeEventSink()
+        finish = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        hedged = HedgedAdapter(
+            primary=_make_fake_adapter(provider="primary", stream_chunks=[finish]),
+            backup=_make_fake_adapter(provider="backup"),
+            hedge_threshold_sec=3600.0,
+            event_sink=sink,
+        )
+
+        async def _consume() -> list[str]:
+            messages = [{"role": "user", "content": "hi"}]
+            return [chunk async for chunk in hedged.stream_chat_completion(messages)]
+
+        task = asyncio.create_task(_consume())
+        try:
+            assert await _within_loop_turns(task.done)
+            assert task.result() == [finish]
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        assert sink.successes == ["test:primary"]
+        assert not hedged.backup_won
+
+    @pytest.mark.asyncio
     async def test_cleanup_on_cancellation(self):
         """HedgedAdapter cleans up when the caller cancels."""
         sink = _FakeEventSink()

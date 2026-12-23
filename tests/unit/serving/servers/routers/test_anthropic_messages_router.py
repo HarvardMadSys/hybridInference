@@ -1769,3 +1769,18 @@ def test_a_logged_row_is_charged_by_its_status_unless_told_otherwise(
         charge=charge,
     )
     assert bool(increments) is charged
+
+
+@pytest.mark.asyncio
+async def test_requests_of_the_same_microsecond_get_different_ids(
+    anthropic_test_client, monkeypatch
+):
+    """The id is the log row's key: two processes sharing one lost a row."""
+    monkeypatch.setattr(anthropic_messages, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
+    ids = []
+    monkeypatch.setattr(anthropic_messages, "note_request_id", ids.append)
+
+    for _ in range(2):
+        await anthropic_test_client.post("/v1/messages", json={}, headers=_auth())
+
+    assert len(ids) == len(set(ids)) == 2

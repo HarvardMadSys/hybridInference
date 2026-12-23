@@ -97,6 +97,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+#: Characters of encoded requests between two turns of the event loop.
+_ENCODE_YIELD_CHARS = 1024 * 1024
+
 
 @contextlib.contextmanager
 def _sweep_step(step: str) -> Iterator[None]:
@@ -809,6 +812,20 @@ _HAS_OPEN_ITEMS_SQL = (
     "WHERE batch_id = $1 AND status IN ('queued', 'running'))"
 )
 
+# Whether a model (``$1``) has an item queued in an active batch. Driven from
+# the few active batches, each looked up in ``idx_batch_items_open``: no index
+# leads with an item's model, so asking ``batch_items`` alone reads all of it.
+_HAS_QUEUED_ITEMS_SQL = """
+    SELECT EXISTS (
+        SELECT 1 FROM batch_jobs AS j
+        WHERE j.status IN ('validating', 'in_progress', 'cancelling')
+          AND EXISTS (
+              SELECT 1 FROM batch_items AS i
+              WHERE i.batch_id = j.id AND i.model_id = $1 AND i.status = 'queued'
+          )
+    )
+"""
+
 # A failed item whose error may pass on a new attempt. ``error`` is always an
 # object on a failed item; COALESCE keeps an unexpected NULL out of the
 # comparison.
@@ -1138,31 +1155,26 @@ class BatchStore:
                 [*model_ids, *(item["model_id"] for item in items if item.get("error") is None)]
             )
         )
+        # Encoded before the pool is acquired: an unstorable request is refused
+        # before any connection or lock is taken.
+        encoded = await _dump_requests(items)
         queued_records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                _dump_request(item),
-                item.get("line_no"),
-            )
-            for item in items
+            (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
+            for item, request in zip(items, encoded, strict=True)
             if item.get("error") is None
         ]
-        # Encoded before the pool is acquired, like the queued records: an
-        # unstorable request is refused before any connection or lock is taken.
         failed_records = [
             (
                 batch_id,
                 item["custom_id"],
                 item["model_id"],
-                _dump_request(item),
+                request,
                 item.get("line_no"),
                 "failed",
                 _dump_json(item["error"]),
                 item["error"].get("status"),
             )
-            for item in items
+            for item, request in zip(items, encoded, strict=True)
             if item.get("error") is not None
         ]
         async with self._pool.acquire() as conn, conn.transaction():
@@ -2352,16 +2364,11 @@ class BatchStore:
         Read right after a claim, so the items just claimed are not counted: it
         says whether the model has batch work left besides them. An item waiting
         for a retry, or in a paused batch, counts, so the answer errs toward
-        more work.
+        more work. Items staged for a batch that expired while it was still
+        being validated do not count: they never run.
         """
         async with self._pool.acquire() as conn:
-            return bool(
-                await conn.fetchval(
-                    "SELECT EXISTS (SELECT 1 FROM batch_items "
-                    "WHERE model_id = $1 AND status = 'queued')",
-                    model_id,
-                )
-            )
+            return bool(await conn.fetchval(_HAS_QUEUED_ITEMS_SQL, model_id))
 
     async def claim_items(
         self,
@@ -3362,14 +3369,8 @@ class BatchStore:
             BatchLimitExceeded: The user's queued-request cap would be exceeded.
         """
         records = [
-            (
-                batch_id,
-                item["custom_id"],
-                item["model_id"],
-                _dump_request(item),
-                item.get("line_no"),
-            )
-            for item in items
+            (batch_id, item["custom_id"], item["model_id"], request, item.get("line_no"))
+            for item, request in zip(items, await _dump_requests(items), strict=True)
         ]
         async with self._pool.acquire() as conn, conn.transaction():
             await conn.execute(_CLAIM_LOCK_SQL, _USER_ADMISSION_LOCK_CLASS, user_id)
@@ -4567,6 +4568,27 @@ def _dump_request(item: dict[str, Any]) -> str | None:
         return _dump_json(item["request"])
     except RecursionError:
         raise BatchItemUnstorable(item["custom_id"], item.get("line_no")) from None
+
+
+async def _dump_requests(items: list[dict[str, Any]]) -> list[str | None]:
+    """Encode each item's request (:func:`_dump_request`), in order.
+
+    A create call may carry tens of megabytes, so the event loop gets a turn
+    after every :data:`_ENCODE_YIELD_CHARS` of output.
+
+    Raises:
+        BatchItemUnstorable: A request is nested too deeply to encode.
+    """
+    encoded: list[str | None] = []
+    pending = 0
+    for item in items:
+        request = _dump_request(item)
+        encoded.append(request)
+        pending += len(request or "")
+        if pending >= _ENCODE_YIELD_CHARS:
+            pending = 0
+            await asyncio.sleep(0)
+    return encoded
 
 
 def _load_json(value: Any) -> Any:

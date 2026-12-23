@@ -22,6 +22,7 @@ from .openai_compat import (
     _stream_error_message,
     _stream_error_status,
     completion_timeout_s,
+    idle_bounded,
 )
 from .upstream_limiter import (
     UpstreamSlot,
@@ -561,15 +562,6 @@ class GeminiAdapter(BaseAdapter):
         # Prefer SSE for reliable incremental tokens with Gemini; add alt=sse.
         url = f"{self.config.base_url}/models/{model_name}:streamGenerateContent?alt=sse"
 
-        # Debug: log request body when tool messages present
-        from serving.utils.logging import get_logger
-
-        logger = get_logger(__name__)
-        if any(msg.get("role") == "tool" for msg in messages):
-            logger.debug(
-                f"Sending request with tool results: {json.dumps(request_body, indent=2)[:2000]}"
-            )
-
         total_content = ""
         prompt_tokens = 0
         reasoning_tokens = 0
@@ -598,8 +590,9 @@ class GeminiAdapter(BaseAdapter):
         # AIMD state.
         upstream_outcome: int | None = None
         try:
-            async for line in self.http.stream_post(
-                url, json=request_body, headers=headers, mode="auto"
+            async for line in idle_bounded(
+                self.http.stream_post(url, json=request_body, headers=headers, mode="auto"),
+                self.config,
             ):
                 if not line:
                     continue

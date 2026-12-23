@@ -130,6 +130,9 @@ class GLMProcessor(BaseProcessor):
 
         self.model_id = chunk.get("model", self.model_id)
 
+        if not content and _has_parsed_output(delta):
+            return [chunk]
+
         to_yield = []
 
         if self.in_tool_mode:
@@ -388,6 +391,8 @@ class QwenCoderProcessor(BaseProcessor):
 
         # Pass through native tool_calls untouched (but ignore null/empty)
         if delta.get("tool_calls"):
+            return [chunk]
+        if not delta.get("content") and _has_parsed_output(delta):
             return [chunk]
 
         to_yield = self._process_content(chunk, delta.get("content"))
@@ -998,6 +1003,16 @@ def _clone_chunk(chunk: dict[str, Any]) -> dict[str, Any]:
             if "delta" in c:
                 c["delta"] = c["delta"].copy()
     return new_chunk
+
+
+def _has_parsed_output(delta: dict[str, Any]) -> bool:
+    """True if *delta* carries reasoning or tool calls the upstream already parsed.
+
+    By value, not by key: engines send the unused fields as null or empty.
+    """
+    return any(
+        delta.get(field) for field in ("tool_calls", "reasoning_content", "reasoning", "thinking")
+    )
 
 
 def _has_stream_signals(chunk: dict[str, Any]) -> bool:
