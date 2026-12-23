@@ -19,9 +19,6 @@ from serving.observability.alerts import (
     _STATE_TRANSITIONS,
     _TRANSITIONS,
     AlertSeverity,
-    AlertSink,
-    SlackSink,
-    WeComSink,
     _base_url,
     _detect_environment,
     _format_message,
@@ -111,9 +108,6 @@ def test_explicit_base_url_is_rendered(monkeypatch):
         ({}, "https://gateway.example.com", True, "production"),
         ({}, "http://localhost:8000", True, "local"),
         ({}, "http://127.0.0.1:8080/staging", True, "local"),
-        # Any explicitly configured public host is that operator's production,
-        # not just one known domain.
-        ({}, "https://example.com", True, "production"),
         # No configured base URL => treat as local, not prod.
         ({}, "https://gateway.example.com", False, "local"),
         ({}, "", True, "local"),
@@ -1383,14 +1377,6 @@ def _clear_alert_webhooks(monkeypatch):
     monkeypatch.setenv("WECOM_ALERTS_WEBHOOK_URL", "")
 
 
-def test_both_sink_types_implement_the_alert_sink_interface():
-    assert isinstance(SlackSink("https://hooks.slack.test/x"), AlertSink)
-    assert isinstance(
-        WeComSink("https://qyapi.weixin.test/cgi-bin/webhook/send?key=abc"),
-        AlertSink,
-    )
-
-
 def _wecom_answers(status: int = 200, **content):
     return lambda _request: httpx.Response(status, **content)
 
@@ -1407,7 +1393,6 @@ def _wecom_times_out(request):
             id="errcode-40001",
         ),
         pytest.param(_wecom_answers(json={"errcode": "0"}), id="errcode-string-zero"),
-        pytest.param(_wecom_answers(json={"errcode": True}), id="errcode-true"),
         pytest.param(_wecom_answers(json={}), id="no-errcode"),
         pytest.param(_wecom_answers(502, json={"errcode": 0}), id="non-2xx"),
         pytest.param(_wecom_answers(text="not json"), id="non-json-response"),

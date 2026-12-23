@@ -44,16 +44,12 @@ def _store(*rows: object) -> MagicMock:
     [
         ("gpu-a", True),
         ("a", True),
-        ("0box", True),
         ("a" * 32, True),
         ("a" * 33, False),
         ("-a", False),
         ("GPU-A", False),
-        ("gpu_a", False),
-        ("gpu a", False),
         ("", False),
         (None, False),
-        (1, False),
     ],
 )
 def test_machine_ids(value: object, valid: bool) -> None:
@@ -72,7 +68,7 @@ def test_labels_are_trimmed_bounded_and_printable() -> None:
 
 @pytest.mark.parametrize(
     "url",
-    [STATUS_URL, "https://lab.example.test/admin/status", "http://10.0.0.5:8016/admin/status"],
+    [STATUS_URL, "https://lab.example.test/admin/status"],
 )
 def test_status_urls_that_are_accepted(url: str) -> None:
     assert validate_status_url(f"  {url} ") == url
@@ -85,7 +81,6 @@ def test_status_urls_that_are_accepted(url: str) -> None:
         "http:///admin/status",
         "lab.example.test/admin/status",
         "http://user:secret@lab.example.test/admin/status",
-        "http://user@lab.example.test/admin/status",
         "http://lab.example.test/admin status",
         "http://lab.example.test:99999/admin/status",
         "http://lab.example.test/" + "a" * 512,

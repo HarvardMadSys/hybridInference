@@ -37,6 +37,7 @@ from routing.routewise.config import RouteWiseConfig
 from routing.routewise.decisions import RoutingTrace
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters.base import BaseAdapter, ModelConfig
+from tests.fixtures.routewise import _FakeRouteTable, _make_adapter, _warm_envelope
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -399,3 +400,32 @@ def test_routewise_empty_solve_names_media_no_enabled_route_takes() -> None:
     )
     # A scoped solve keeps its disposition.
     assert type(scoped) is ValueError
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+async def test_routewise_quota_without_its_first_snapshot_is_not_a_missing_route(
+    stream: bool,
+) -> None:
+    """The provider's usage has not been read yet: transient, so retryable."""
+    endpoint_id = f"{_MODEL_ID}:quota-api"
+    table = _FakeRouteTable()
+    table.add(
+        _MODEL_ID,
+        [(_make_adapter(_MODEL_ID, provider_type="quota", endpoint_id=endpoint_id), 1.0)],
+    )
+    router = RouteWiseRouter(route_table=table, config=RouteWiseConfig())
+    _warm_envelope(router, lower=0.001, upper=0.5, model_id=_MODEL_ID)
+
+    with pytest.raises(TargetUnavailableError) as raised:
+        if stream:
+            async for _chunk in router.stream_chat_completion(_MODEL_ID, _MESSAGES):
+                pass
+        else:
+            await router.chat_completion(_MODEL_ID, _MESSAGES)
+
+    assert str(raised.value) == (
+        f"no candidate for model {_MODEL_ID} can be dispatched right now: "
+        f"{endpoint_id}=quota_snapshot_missing"
+    )

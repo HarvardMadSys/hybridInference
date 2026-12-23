@@ -219,11 +219,6 @@ def translate_effort(contract: EffortContract, requested: Any) -> Any:
     return contract.upstream[requested]
 
 
-def upstream_effort(config: Any, requested: Any) -> Any:
-    """:func:`translate_effort` under ``config``'s contract as it is now."""
-    return translate_effort(effort_contract(config), requested)
-
-
 __all__ = [
     "EFFORT_MAP_FIELD",
     "EFFORT_PARAM",
@@ -238,6 +233,5 @@ __all__ = [
     "read_effort_map",
     "stored_effort_map",
     "translate_effort",
-    "upstream_effort",
     "validate_effort_map",
 ]

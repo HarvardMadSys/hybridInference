@@ -17,6 +17,7 @@ from serving.config.runtime_settings import (
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_admin_audit_actor, get_operational_store, verify_admin_access
+from serving.servers.routers.admin._common import require_runtime_settings
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -60,12 +61,6 @@ class RoleQuotaApplyResult(NativeOnlyFields):
     keys_updated: int
 
 
-def _require_rt(rt: RuntimeSettings | None) -> RuntimeSettings:
-    if rt is None:
-        raise HTTPException(status_code=503, detail="Runtime settings not initialized")
-    return rt
-
-
 async def _quota_for_role(rt: RuntimeSettings, role: str) -> Decimal:
     key = f"user_daily_quota_{role}"
     if key not in RUNTIME_SETTINGS_REGISTRY:
@@ -84,7 +79,7 @@ async def preview_role_apply(
     """Return how many active keys/users would be touched by an apply for this role."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_rt(rt)
+    rt = require_runtime_settings(rt)
     quota = await _quota_for_role(rt, role)
     keys, users = await op_store.count_active_keys_for_role(role)
     return RoleQuotaPreview(
@@ -106,7 +101,7 @@ async def apply_role_quota(
     """Overwrite quota_daily_cost_usd on every active key for this role."""
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_rt(rt)
+    rt = require_runtime_settings(rt)
     if payload.currency is not None and payload.currency != accounting_currency():
         raise HTTPException(409, "Accounting currency changed; reload before applying")
     quota = await _quota_for_role(rt, payload.role)

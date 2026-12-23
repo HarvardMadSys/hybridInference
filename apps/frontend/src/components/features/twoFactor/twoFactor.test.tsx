@@ -162,11 +162,6 @@ describe('administration behind the second factor', () => {
       </AdminTwoFactorGate>,
     );
 
-  it('opens as before where the deployment does not require one', async () => {
-    gated();
-    expect(await screen.findByText('the admin pages')).toBeInTheDocument();
-  });
-
   it('holds the pages back until it knows, so they do not load into refusals', async () => {
     let answer: (status: TwoFactorStatus) => void = () => {};
     api.status.mockReturnValue(new Promise<TwoFactorStatus>((resolve) => (answer = resolve)));

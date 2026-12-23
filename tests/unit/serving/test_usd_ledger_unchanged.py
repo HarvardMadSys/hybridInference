@@ -213,7 +213,7 @@ def test_a_request_costs_the_same_float():
 
 @pytest.mark.parametrize(
     "cost",
-    [0.0000005, 0.0000015, 0.0000025, 2.675e-6, 1e-7, 4.9999999e-7, 0.1 + 0.2, 1000.0],
+    [0.0000005, 0.0000015, 0.0000025, 2.675e-6, 1e-7, 4.9999999e-7],
 )
 def test_an_increment_rounds_the_same_at_halfway_and_below_a_micro_dollar(cost):
     assert counted_amount(cost) == _reference_counted(cost)

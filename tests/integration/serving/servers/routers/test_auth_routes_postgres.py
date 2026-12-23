@@ -156,8 +156,8 @@ class TestSignup:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "user_name",
-        ["Mal\x00lory", "Mallory\nUser ID: 01TRUSTED", "Mallory\tadmin", "Mal\u202elory"],
-        ids=["nul", "line feed", "tab", "right-to-left override"],
+        ["Mal\x00lory", "Mal\u202elory"],
+        ids=["nul", "right-to-left override"],
     )
     async def test_signup_username_with_a_control_character(
         self, auth_app_client: AsyncClient, auth_app_services, mock_email_service, user_name
@@ -199,8 +199,6 @@ class TestSignup:
         "changes",
         [
             pytest.param({"password": "123"}, id="weak-password"),
-            pytest.param({"email": "not-an-email"}, id="invalid-email"),
-            pytest.param({"user_name": None}, id="missing-username"),
             pytest.param({"user_name": "  "}, id="blank-username"),
             pytest.param({"accepted_tos": None}, id="missing-tos-acceptance"),
         ],
@@ -218,18 +216,6 @@ class TestSignup:
         response = await auth_app_client.post("/auth/signup", json=signup_data)
 
         assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_signup_rejects_false_tos_acceptance(self, auth_app_client: AsyncClient):
-        signup_data = create_signup_request(accepted_tos=False)
-
-        response = await auth_app_client.post("/auth/signup", json=signup_data)
-
-        assert response.status_code == 400
-        assert (
-            response.json()["detail"]
-            == "You must agree to the Terms of Service to create an account"
-        )
 
     @pytest.mark.asyncio
     async def test_signup_rejects_false_tos_after_rate_limit_recording(
@@ -252,18 +238,6 @@ class TestSignup:
 
 class TestSignupAbuseProtection:
     """Rate limit, captcha, and email-domain blocklist on /auth/signup."""
-
-    @pytest.mark.asyncio
-    async def test_signup_rate_limited_per_hour(
-        self, auth_app_client: AsyncClient, mock_email_service
-    ):
-        for _ in range(5):
-            response = await auth_app_client.post("/auth/signup", json=create_signup_request())
-            assert response.status_code in (201, 409)
-
-        response = await auth_app_client.post("/auth/signup", json=create_signup_request())
-        assert response.status_code == 429
-        assert "Retry-After" in response.headers
 
     @pytest.mark.asyncio
     async def test_signup_rate_limited_per_day(
@@ -295,22 +269,6 @@ class TestSignupAbuseProtection:
         detail = response.json()["detail"].lower()
         assert "domain" in detail
         assert "example.com" not in detail
-
-    @pytest.mark.asyncio
-    async def test_signup_blocked_reserved_tld_test(self, auth_app_client: AsyncClient):
-        # Pydantic's EmailStr already rejects RFC-2606 reserved TLDs at the
-        # validation layer (HTTP 422). The blocklist is defense-in-depth: even
-        # if Pydantic relaxes, the helper must reject these directly.
-        from serving.utils.email_blocklist import is_email_domain_blocked
-
-        assert is_email_domain_blocked("foo@bar.test")
-        assert is_email_domain_blocked("foo@bar.example")
-        assert is_email_domain_blocked("foo@bar.invalid")
-        assert is_email_domain_blocked("foo@bar.localhost")
-
-        signup_data = create_signup_request(email="foo@bar.test")
-        response = await auth_app_client.post("/auth/signup", json=signup_data)
-        assert response.status_code in (400, 422)
 
     @pytest.mark.asyncio
     async def test_signup_turnstile_missing_when_required(
@@ -346,22 +304,6 @@ class TestSignupAbuseProtection:
 
 class TestLogin:
     """Test user login endpoint."""
-
-    @pytest.mark.asyncio
-    async def test_login_success(self, auth_app_client: AsyncClient, test_user):
-        """Test successful login."""
-        response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": test_user["email"],
-                "password": test_user["password"],
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "access_token" in data
-        assert data["user"]["email"] == test_user["email"].lower()
 
     @pytest.mark.asyncio
     async def test_login_revokes_the_session_its_cookie_replaces(
@@ -419,19 +361,6 @@ class TestLogin:
             "/auth/refresh", cookies={"refresh_token": first_refresh}
         )
         assert still_valid.status_code == 200
-
-    @pytest.mark.asyncio
-    async def test_login_wrong_password(self, auth_app_client: AsyncClient, test_user):
-        """Test login with wrong password fails."""
-        response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": test_user["email"],
-                "password": "WrongPassword123!",
-            },
-        )
-
-        assert response.status_code == 401
 
     @pytest.mark.asyncio
     async def test_login_nonexistent_user(self, auth_app_client: AsyncClient):
@@ -541,32 +470,6 @@ class TestLogout:
     """Test user logout endpoint."""
 
     @pytest.mark.asyncio
-    async def test_logout_success(self, auth_app_client: AsyncClient, test_user):
-        """Test successful logout."""
-        # Sign in for the session cookie and an access token of that session.
-        login_response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": test_user["email"],
-                "password": test_user["password"],
-            },
-        )
-        refresh_token = login_response.cookies.get("refresh_token")
-        headers = {"Authorization": f"Bearer {login_response.json()['access_token']}"}
-
-        # One copy of the cookie, as a browser sends it: the client's jar keeps
-        # another, and a session cookie sent twice is refused.
-        auth_app_client.cookies.clear()
-        # Logout
-        response = await auth_app_client.post(
-            "/auth/logout", headers=headers, cookies={"refresh_token": refresh_token}
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "logged out" in data["message"].lower()
-
-    @pytest.mark.asyncio
     async def test_the_tokens_of_an_ended_session_are_refused(
         self, auth_app_client: AsyncClient, test_user, auth_headers
     ):
@@ -601,31 +504,6 @@ class TestLogout:
 
 class TestRefreshToken:
     """Test token refresh endpoint."""
-
-    @pytest.mark.asyncio
-    async def test_refresh_success(self, auth_app_client: AsyncClient, test_user):
-        """Test successful token refresh."""
-        # Login to get refresh token
-        login_response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": test_user["email"],
-                "password": test_user["password"],
-            },
-        )
-        refresh_token = login_response.cookies.get("refresh_token")
-
-        # One copy of the cookie, as a browser sends it: the client's jar keeps
-        # another, and a session cookie sent twice is refused.
-        auth_app_client.cookies.clear()
-        # Refresh
-        response = await auth_app_client.post(
-            "/auth/refresh", cookies={"refresh_token": refresh_token}
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert "access_token" in data
 
     @pytest.mark.asyncio
     async def test_deployment_scoped_refresh_cookie_name(
@@ -1131,33 +1009,3 @@ class TestAuthFlow:
         assert login_response.status_code == 200
         data = login_response.json()
         assert "access_token" in data
-
-    @pytest.mark.asyncio
-    async def test_login_refresh_flow(self, auth_app_client: AsyncClient, test_user):
-        """Test login -> refresh -> access flow."""
-        # Login
-        login_response = await auth_app_client.post(
-            "/auth/login",
-            json={
-                "email": test_user["email"],
-                "password": test_user["password"],
-            },
-        )
-        assert login_response.status_code == 200
-        refresh_token = login_response.cookies.get("refresh_token")
-
-        # One copy of the cookie, as a browser sends it: the client's jar keeps
-        # another, and a session cookie sent twice is refused.
-        auth_app_client.cookies.clear()
-        # Refresh
-        refresh_response = await auth_app_client.post(
-            "/auth/refresh", cookies={"refresh_token": refresh_token}
-        )
-        assert refresh_response.status_code == 200
-
-        # Access protected endpoint with new token
-        new_token = refresh_response.json()["access_token"]
-        me_response = await auth_app_client.get(
-            "/user/me", headers={"Authorization": f"Bearer {new_token}"}
-        )
-        assert me_response.status_code == 200

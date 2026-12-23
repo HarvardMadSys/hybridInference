@@ -23,6 +23,7 @@ import {
   sendTestBroadcastEmail,
 } from '@/lib/api/admin';
 import { gatewayValidationFields } from '@/lib/api/detail';
+import { useLeaveGuard } from '@/app/dashboard/admin/useLeaveGuard';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { relTime } from '@/lib/utils/formatTime';
 import { userAccountLabel } from '@/lib/utils/userLabel';
@@ -197,6 +198,11 @@ export function BroadcastsTab() {
   const previewKey = JSON.stringify(previewRequest);
   // A count is shown and confirmed only for the content and filters it was computed for.
   const freshPreview = bcPreview?.key === previewKey ? bcPreview : null;
+  // What the composer holds now, for a send confirmed after its count was read.
+  const composedKey = useRef(previewKey);
+  useEffect(() => {
+    composedKey.current = previewKey;
+  }, [previewKey]);
   const busy = confirmation.busy;
   const testSending = confirmation.savingKey === TEST_SEND;
 
@@ -282,6 +288,7 @@ export function BroadcastsTab() {
   async function reviewSend() {
     if (busy || isSpendInvalid || isScheduleMissing) return;
     const request = previewRequest;
+    const sentKey = previewKey;
     const scheduledAt = scheduledAtMs === null ? null : new Date(scheduledAtMs).toISOString();
     const preview = freshPreview ?? (await countRecipients(request, previewKey));
     if (!preview) return;
@@ -309,13 +316,22 @@ export function BroadcastsTab() {
           <p>
             {later
               ? 'The recipient list is fixed when you confirm. Until it is sent, the broadcast can be cancelled from Send History.'
-              : 'The emails go out as soon as you confirm and cannot be recalled.'}
+              : 'The emails go out as soon as you confirm. Cancelling from Send History stops the rest; an email already sent cannot be recalled.'}
           </p>
         </>
       ),
       run: async () => {
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
+        // Sent, so no draft is left to keep, or to send twice. What was typed
+        // while the recipients were counted was not sent, and stays.
+        if (composedKey.current === sentKey) {
+          setBcTemplateKey('custom');
+          setBcTemplateVars({});
+          setBcSubject('');
+          setBcBodyMarkdown('');
+          setBcPreview(null);
+        }
         await loadBroadcasts();
       },
     });
@@ -338,17 +354,22 @@ export function BroadcastsTab() {
   }
 
   function confirmCancel(bc: BroadcastListItem) {
+    const sending = bc.status === 'sending';
     confirmation.request({
-      title: `Cancel the scheduled broadcast “${bc.subject}”?`,
+      title: sending
+        ? `Stop sending the broadcast “${bc.subject}”?`
+        : `Cancel the scheduled broadcast “${bc.subject}”?`,
       confirmLabel: 'Cancel broadcast',
       busyLabel: 'Cancelling…',
-      cancelLabel: 'Keep scheduled',
+      cancelLabel: sending ? 'Keep sending' : 'Keep scheduled',
       tone: 'danger',
       body: (
         <p>
-          {`It will not be sent to its ${plural(bc.recipient_count, 'recipient')}${
-            bc.scheduled_at ? ` at ${new Date(bc.scheduled_at).toLocaleString('en-US')}` : ''
-          }. This cannot be undone.`}
+          {sending
+            ? 'Recipients it has not reached yet will not get it. Emails already sent cannot be recalled, and this cannot be undone.'
+            : `It will not be sent to its ${plural(bc.recipient_count, 'recipient')}${
+                bc.scheduled_at ? ` at ${new Date(bc.scheduled_at).toLocaleString('en-US')}` : ''
+              }. This cannot be undone.`}
         </p>
       ),
       run: async () => {
@@ -423,6 +444,7 @@ export function BroadcastsTab() {
     bcSubject !== '' ||
     bcBodyMarkdown !== '' ||
     Object.values(bcTemplateVars).some((v) => v !== '');
+  useLeaveGuard(hasDraft ? 1 : 0);
 
   return (
     <>
@@ -933,10 +955,10 @@ export function BroadcastsTab() {
                           </td>
                           <td className="py-2 pr-3 align-top">
                             <div className="flex items-center justify-end gap-0.5">
-                              {bc.status === 'scheduled' && (
+                              {(bc.status === 'scheduled' || bc.status === 'sending') && (
                                 <button
                                   type="button"
-                                  aria-label={`Cancel scheduled broadcast ${bc.subject}`}
+                                  aria-label={`Cancel ${bc.status} broadcast ${bc.subject}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     confirmCancel(bc);

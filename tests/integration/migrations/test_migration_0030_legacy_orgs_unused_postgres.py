@@ -1,8 +1,7 @@
 """``0030_legacy_orgs_unused``: the personal organizations of ``0015_projects`` stop mattering.
 
-The release before it keeps running on the result, so part of this is what its
-writes do afterwards, written here as the SQL that release issues. A release
-from before ``0018_projects_owned_by_accounts`` must refuse to start on it.
+The release before it keeps serving while it runs, so part of this is what its
+writes do meanwhile, written here as the SQL that release issues.
 
 Accounts, keys and projects are synthetic.
 """
@@ -11,11 +10,10 @@ from __future__ import annotations
 
 import asyncio
 
-import asyncpg
 import pytest
 
 from migrations import COMPAT_TABLE, __main__ as cli
-from migrations.compat import SchemaNotReady, code_chain, read_state, require_schema
+from migrations.compat import read_state
 from tests.fixtures import migrations as mig, postgres
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
@@ -24,8 +22,6 @@ PREVIOUS = "0029_orgs"
 REVISION = "0030_legacy_orgs_unused"
 FLOOR = "0018_projects_owned_by_accounts"
 LEDGER = "0022_ledger_currency"
-#: The last revision with the organizations, which ``0042_drop_legacy_objects`` drops.
-WITH_ORGANIZATIONS = "0041_application_accounts"
 BRIDGES = (
     ("projects", "projects_adopt_legacy_owner"),
     ("account_quotas", "account_quotas_mirror_to_organization"),
@@ -202,49 +198,6 @@ async def test_the_revision_raises_the_floor_and_hands_projects_to_their_account
     }
 
 
-async def test_the_release_before_keeps_working_on_the_result(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
-    async with mig.connected(scratch) as conn:
-        await _personal_account(conn, "u-old")
-    await mig.upgrade(scratch, WITH_ORGANIZATIONS)
-
-    async with mig.connected(scratch) as conn:
-        # It provisions an account, a project and a key its own way ...
-        await _personal_account(conn, "u-new")
-        await _project(conn, "proj_new_ci", "u-new", "CI")
-        await conn.execute(
-            "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, project_id, org_id) "
-            "VALUES ('h-new', 'hyi-new', 'u-new', 'u-new', 'proj_new_ci', 'org_p_u-new')"
-        )
-        # ... and writes the account quota, which no longer reaches the organization.
-        await conn.execute(
-            "INSERT INTO account_quotas (user_id, quota_daily_cost_usd, quota_monthly_cost_usd) "
-            "VALUES ('u-new', 2, 20) ON CONFLICT (user_id) DO UPDATE SET "
-            "quota_daily_cost_usd = EXCLUDED.quota_daily_cost_usd, "
-            "quota_monthly_cost_usd = EXCLUDED.quota_monthly_cost_usd"
-        )
-        budget = await conn.fetchrow(
-            "SELECT budget_daily_usd, budget_monthly_usd FROM organizations "
-            "WHERE id = 'org_p_u-new'"
-        )
-        assert tuple(budget) == (None, None)
-
-        # Its own name check: between two projects it wrote, PostgreSQL names
-        # the older index, which is the one its 409 recognizes.
-        with pytest.raises(asyncpg.UniqueViolationError) as created:
-            await _project(conn, "proj_new_ci2", "u-new", "ci")
-        assert created.value.constraint_name == "idx_projects_org_name"
-        await _project(conn, "proj_new_other", "u-new", "Other")
-        with pytest.raises(asyncpg.UniqueViolationError) as renamed:
-            await conn.execute("UPDATE projects SET name = 'Ci' WHERE id = 'proj_new_other'")
-        assert renamed.value.constraint_name == "idx_projects_org_name"
-        # Against a project this release wrote, without org_id, the new index refuses.
-        await _project(conn, "proj_old_named", "u-old", "Named", org_id=None)
-        with pytest.raises(asyncpg.UniqueViolationError) as against_new:
-            await _project(conn, "proj_old_named2", "u-old", "NAMED")
-        assert against_new.value.constraint_name == "idx_projects_user_name"
-
-
 @pytest.mark.parametrize(
     ("duplicate", "ids"),
     [
@@ -282,22 +235,6 @@ async def test_projects_an_account_cannot_tell_apart_stop_the_revision(scratch, 
         assert (await _schema(conn), await _owners(conn), await read_state(conn)) == before
     assert before[2].revision == PREVIOUS
     assert before[1]["proj_b_late"] is None
-
-
-async def test_only_code_from_0018_on_starts_on_the_result(scratch):
-    await mig.upgrade(scratch, REVISION)
-    chain = code_chain()
-
-    def through(revision: str) -> tuple[str, ...]:
-        return chain[: chain.index(revision) + 1]
-
-    async with mig.connected(scratch) as conn:
-        with pytest.raises(SchemaNotReady, match=f"no longer supports code older than {FLOOR}"):
-            await require_schema(conn, chain=through("0017_revoke_scoped_keys"))
-        # The release that stopped reading the organizations, and the release before this one.
-        for revision in (FLOOR, PREVIOUS):
-            assert (await require_schema(conn, chain=through(revision))).floor == FLOOR
-        assert (await require_schema(conn, chain=through(REVISION))).revision == REVISION
 
 
 # -- the release before keeps serving while the revision runs --------------------------

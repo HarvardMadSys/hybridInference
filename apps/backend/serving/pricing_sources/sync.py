@@ -336,8 +336,7 @@ class PricingSyncService:
                     raise CalendarNotPublished("holiday calendar is an unpublished placeholder")
                 dates = parse_holiday_calendar(raw, year)
                 coverage.append(year)
-                for day in dates:
-                    text_date = day.isoformat() if isinstance(day, dt.date) else day
+                for text_date in dates:
                     calendar_year = str(dt.date.fromisoformat(text_date).year)
                     exclusions.setdefault(calendar_year, set()).add(text_date)
             except CalendarNotPublished:

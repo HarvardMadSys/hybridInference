@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GeoAnalyticsResponse } from '@/lib/api/admin';
 import { getGeoAnalytics } from '@/lib/api/admin';
@@ -285,6 +285,38 @@ describe('GeoGlobe', () => {
     expectTotal('17');
     expect(screen.getByText('Top origins · last 14 days')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Back to 14-day total' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the chosen hour and country when a refetch moves the window on', async () => {
+    const data = response();
+    data.hours[1].b = [['USA', 'NA', 7, 70]];
+    data.hours.push({ b: [['USA', 'NA', 10, 80]] });
+    data.hours_index.push('2026-07-15T02:00:00+00:00');
+    mockedGetGeoAnalytics.mockResolvedValue(data);
+    renderGeoGlobe();
+
+    const timeline = await screen.findByRole('slider', {
+      name: 'Demand timeline for the loaded window',
+    });
+    fireEvent.keyDown(timeline, { key: 'ArrowLeft' });
+    fireEvent.click(screen.getByRole('button', { name: 'United States request origin' }));
+    expect(screen.getByText('Hour of Jul 15 · 01:00 UTC')).toBeInTheDocument();
+
+    const next = structuredClone(data);
+    next.meta.generated_at = '2026-07-15T03:05:00+00:00';
+    next.hours_index = [...data.hours_index.slice(1), '2026-07-15T03:00:00+00:00'];
+    next.hours = [...data.hours.slice(1), { b: [] }];
+    act(() => {
+      queryClient.setQueryData(['admin', 'analytics', 'geo', 14], next);
+    });
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '← 1h' })).toBeDisabled());
+    expect(screen.getByText('Hour of Jul 15 · 01:00 UTC')).toBeInTheDocument();
+    expectTotal('7');
+    expect(screen.getByRole('button', { name: 'United States request origin' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
   });
 
   it('shows each top origin as a share of the whole scope total, unlocated included', async () => {

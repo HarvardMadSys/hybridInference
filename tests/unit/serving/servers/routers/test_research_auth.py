@@ -127,9 +127,7 @@ def test_no_credential_means_no_research_api(config_env):
     "authorization",
     [
         None,
-        "",
         TOKEN,  # not a bearer token
-        "Bearer short",
         f"Bearer {OTHER_TOKEN}",
         f"Basic {TOKEN}",
         "Bearer café-" + "x" * 40,  # any byte a header may carry

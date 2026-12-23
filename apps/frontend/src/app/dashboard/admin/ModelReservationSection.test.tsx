@@ -17,7 +17,7 @@ vi.mock('@/lib/api/admin', async () => {
 });
 
 /** How the signed-in administrator confirms: switched per test. */
-const confirm = vi.hoisted(() => ({ twoFactor: false }));
+const confirm = vi.hoisted(() => ({ twoFactor: false, sso: null as unknown }));
 vi.mock('@/components/providers/TwoFactorProvider', () => ({
   useTwoFactor: () => ({
     status: { enabled: confirm.twoFactor },
@@ -27,7 +27,7 @@ vi.mock('@/components/providers/TwoFactorProvider', () => ({
 }));
 vi.mock('@/components/features/admin/confirm/adminSsoReauth', () => ({
   ADMIN_REAUTH_PURPOSE: 'admin_action',
-  useAdminSsoReauth: () => null,
+  useAdminSsoReauth: () => confirm.sso,
   useSpendAdminSso:
     () =>
     <T,>(write: () => Promise<T>): Promise<T> =>
@@ -78,6 +78,7 @@ describe('ModelReservationSection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     confirm.twoFactor = false;
+    confirm.sso = null;
   });
   afterEach(cleanup);
 
@@ -137,6 +138,56 @@ describe('ModelReservationSection', () => {
     await waitFor(() =>
       expect(api.updateModelReservation).toHaveBeenCalledWith('kimi-k3', [], undefined),
     );
+  });
+
+  it('sends nothing when one single sign-on would have to confirm two models', async () => {
+    confirm.sso = {
+      provider: { id: 'okta', name: 'Okta' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle: vi.fn(),
+      returnTo: '/',
+      userId: 'u-admin',
+    };
+    api.listModelVisibility.mockResolvedValue(listing());
+    renderSection();
+    await screen.findByText('glm-5.3');
+    fireEvent.click(box('glm-5.3', AGENT));
+    fireEvent.click(box('kimi-k3', AGENT));
+    save();
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(/confirms one change at a time/)).toBeVisible();
+    expect(api.updateModelReservation).not.toHaveBeenCalled();
+  });
+
+  it('does not write a model again when the save is retried after a later one failed', async () => {
+    confirm.twoFactor = true;
+    api.listModelVisibility.mockResolvedValue(listing());
+    api.updateModelReservation
+      .mockResolvedValueOnce(model('glm-5.3', [AGENT]))
+      .mockRejectedValueOnce(new Error('write failed'))
+      .mockResolvedValueOnce(model('kimi-k3'));
+    renderSection();
+    await screen.findByText('glm-5.3');
+    fireEvent.click(box('glm-5.3', AGENT));
+    fireEvent.click(box('kimi-k3', AGENT));
+    save();
+    const confirmSave = () =>
+      fireEvent.click(
+        within(screen.getByRole('dialog')).getByRole('button', { name: 'Save changes' }),
+      );
+    confirmSave();
+    expect(await screen.findByText(/kimi-k3 could not be saved: write failed/)).toBeVisible();
+    confirmSave();
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.updateModelReservation.mock.calls.map(([id]) => id)).toEqual([
+      'glm-5.3',
+      'kimi-k3',
+      'kimi-k3',
+    ]);
   });
 
   it('keeps no draft for a box put back as it was', async () => {

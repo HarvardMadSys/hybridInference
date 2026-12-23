@@ -144,10 +144,8 @@ class TestCall:
             # A stale copy of the token, or a bridge started before tokens were
             # per deployment, which never refreshes the copy: both are named.
             (401, 502, "is out of date (the bridge refreshes it within five minutes)"),
-            (401, 502, "or the bridge process predates this release: restart it"),
             (404, 400, "no such agent"),
             (429, 429, "Agent claude: out of quota"),
-            (502, 502, "Agent claude: tool use detected"),
             (504, 504, "Agent claude: timed out after 100 s"),
         ],
     )

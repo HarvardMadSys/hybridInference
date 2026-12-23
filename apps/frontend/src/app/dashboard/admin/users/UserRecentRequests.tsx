@@ -3,16 +3,12 @@
 import { useMoney } from '@/lib/hooks/useMoney';
 import { Fragment, useCallback, useEffect, useState } from 'react';
 import { useAccountToast } from '@/lib/hooks/useAccountToast';
-import {
-  AdminRecentRequestItem,
-  getRecentRequestContent,
-  listRecentRequests,
-} from '@/lib/api/admin';
+import { AdminRecentRequestItem, listRecentRequests } from '@/lib/api/admin';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { formatRouteWiseDecision } from '@/lib/utils/routewise';
 import { InlineErrorText } from '@/components/ui/InlineErrorText';
 import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
-import { FoldedText } from '@/components/features/admin/requestContent';
+import { RequestContent, useRequestContent } from '@/components/features/admin/requestContent';
 import { formatLatency } from '@/components/features/console-shared/format';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
 import { relTime } from './UserDetailPanel';
@@ -58,14 +54,6 @@ function CacheHitCell({ req }: { req: AdminRecentRequestItem }) {
   );
 }
 
-interface RequestContentState {
-  prompt: string | null;
-  response: string | null;
-  reasoning_content: string | null;
-  loading: boolean;
-  error?: string;
-}
-
 /**
  * Recent LLM requests for a single user, shown inside the admin user detail
  * panel. Fetches `/admin/recent-requests?account_id=<id>`: the account's own
@@ -87,10 +75,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [offset, setOffset] = useState(0);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [contentCache, setContentCache] = useState<Map<string, RequestContentState>>(
-    () => new Map(),
-  );
+  const { expandedId, toggle: toggleRow, collapse, contentOf } = useRequestContent();
 
   const load = useCallback(
     async (refresh = false) => {
@@ -129,55 +114,6 @@ export function UserRecentRequests({ userId }: { userId: string }) {
   useEffect(() => {
     load();
   }, [load]);
-
-  const toggleRow = useCallback(
-    (requestId: string) => {
-      const next = expandedId === requestId ? null : requestId;
-      setExpandedId(next);
-      if (next === null) return;
-      // Retry a previously failed fetch on re-expand; skip only successful ones.
-      const cached = contentCache.get(next);
-      if (cached && !cached.error) return;
-      setContentCache((prev) => {
-        if (prev.has(next)) return prev;
-        const updated = new Map(prev);
-        updated.set(next, {
-          prompt: null,
-          response: null,
-          reasoning_content: null,
-          loading: true,
-        });
-        return updated;
-      });
-      getRecentRequestContent(next)
-        .then((content) => {
-          setContentCache((prev) => {
-            const updated = new Map(prev);
-            updated.set(next, {
-              prompt: content.prompt,
-              response: content.response,
-              reasoning_content: content.reasoning_content,
-              loading: false,
-            });
-            return updated;
-          });
-        })
-        .catch((e) => {
-          setContentCache((prev) => {
-            const updated = new Map(prev);
-            updated.set(next, {
-              prompt: null,
-              response: null,
-              reasoning_content: null,
-              loading: false,
-              error: getErrorMessage(e),
-            });
-            return updated;
-          });
-        });
-    },
-    [expandedId, contentCache],
-  );
 
   return (
     <div className="space-y-2 rounded-lg border border-gray-200 bg-white p-4">
@@ -404,35 +340,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                                     </span>
                                   </div>
                                 )}
-                                {(() => {
-                                  const content = contentCache.get(req.request_id);
-                                  if (!content || content.loading) {
-                                    return (
-                                      <div className="col-span-full text-gray-500">
-                                        Loading prompt and response…
-                                      </div>
-                                    );
-                                  }
-                                  if (content.error) {
-                                    return (
-                                      <div className="col-span-full text-red-600">
-                                        Failed to load content: {content.error}
-                                      </div>
-                                    );
-                                  }
-                                  return (
-                                    <>
-                                      {content.reasoning_content && (
-                                        <FoldedText
-                                          label="Reasoning"
-                                          value={content.reasoning_content}
-                                        />
-                                      )}
-                                      <FoldedText label="Prompt" value={content.prompt} />
-                                      <FoldedText label="Response" value={content.response} />
-                                    </>
-                                  );
-                                })()}
+                                <RequestContent content={contentOf(req.request_id)} />
                                 {req.error && (
                                   <div className="col-span-full mt-1">
                                     {isModelQueued ? (
@@ -469,7 +377,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                 type="button"
                 onClick={() => {
                   setOffset(Math.max(0, offset - PAGE_SIZE));
-                  setExpandedId(null);
+                  collapse();
                 }}
                 disabled={offset === 0 || loading}
                 className="rounded-md px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:bg-gray-100 disabled:opacity-30"
@@ -480,7 +388,7 @@ export function UserRecentRequests({ userId }: { userId: string }) {
                 type="button"
                 onClick={() => {
                   setOffset(offset + PAGE_SIZE);
-                  setExpandedId(null);
+                  collapse();
                 }}
                 disabled={!hasMore || loading}
                 className="rounded-md px-2 py-1 text-[11px] font-medium text-gray-500 transition hover:bg-gray-100 disabled:opacity-30"

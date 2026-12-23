@@ -589,10 +589,23 @@ def _with_url(value: Any, url: str) -> Any:
     return url
 
 
+#: The usual start of an inline ``data:`` URL. ``urlsplit`` drops tabs and line
+#: breaks and refuses a malformed ``//host``; neither can change the scheme of
+#: a URL that starts so.
+_INLINE_DATA_RE = re.compile(r"data:[a-z]", re.IGNORECASE | re.ASCII)
+
+
 def _scheme(url: str) -> str:
-    """The URL's scheme, lowercased, parsed as the engines parse it ("" if it cannot be)."""
+    """The URL's scheme, lowercased, parsed as the engines parse it ("" if it cannot be).
+
+    A media URL can hold megabytes of base64, so it must not reach the cache of
+    ``urlsplit``, which keeps the last 128 URLs whole, for the life of the
+    process: the function it wraps parses the same way and keeps nothing.
+    """
+    if _INLINE_DATA_RE.match(url):
+        return "data"
     try:
-        return urlsplit(url).scheme.lower()
+        return urlsplit.__wrapped__(url).scheme.lower()
     except ValueError:
         return ""
 

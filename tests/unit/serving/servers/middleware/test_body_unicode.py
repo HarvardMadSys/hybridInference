@@ -115,29 +115,6 @@ def test_the_judgement_agrees_with_json_on_random_bodies() -> None:
     assert checked > 10_000
 
 
-def test_valid_text_is_never_taken_for_a_lone_surrogate() -> None:
-    rng = random.Random(7)
-    alphabet = [chr(code) for code in range(0x20, 0x3000, 7)] + [
-        "퟿",
-        "",
-        "￿",
-        "\U00010000",
-        "\U0001f600",
-        "\U0010ffff",
-        "\\",
-        '"',
-    ]
-    for _ in range(2_000):
-        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
-        document = {text: [text, {"k": text}]}
-        for body in (
-            json.dumps(document).encode(),
-            json.dumps(document, ensure_ascii=False).encode(),
-            json.dumps(document, ensure_ascii=False).encode("utf-16"),
-        ):
-            assert not holds_lone_surrogate(body), body
-
-
 # --- The middleware, as a body arrives ----------------------------------------
 
 

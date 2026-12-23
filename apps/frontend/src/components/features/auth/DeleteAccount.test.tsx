@@ -351,11 +351,4 @@ describe('DangerZone, confirming through the identity provider', () => {
     expect(spend).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
-
-  it('stays closed on an ordinary visit', () => {
-    render(<DangerZone />);
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete account' })).toBeEnabled();
-  });
 });

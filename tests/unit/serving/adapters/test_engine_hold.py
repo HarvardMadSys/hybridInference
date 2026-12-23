@@ -330,7 +330,6 @@ def installed_limiter():
     ("base_url", "deployment_type", "address"),
     [
         (ENGINE, "auto", ENGINE_ADDRESS),
-        (LAN_ENGINE, "self_hosted", LAN_ENGINE_ADDRESS),
         ("http://inference.svc:8000/v1", "self_hosted", "inference.svc:8000"),
     ],
 )

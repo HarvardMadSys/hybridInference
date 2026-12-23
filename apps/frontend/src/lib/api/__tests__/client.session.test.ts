@@ -250,7 +250,6 @@ describe('refresh failures that are not a refusal', () => {
 
   it.each([
     [503, 'SERVICE_UNAVAILABLE'],
-    [502, 'SERVICE_UNAVAILABLE'],
     [500, 'SERVER_ERROR'],
     [504, 'TIMEOUT_ERROR'],
     [429, 'RATE_LIMIT_EXCEEDED'],

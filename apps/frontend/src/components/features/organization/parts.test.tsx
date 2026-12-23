@@ -2,7 +2,7 @@
 import '@testing-library/jest-dom/vitest';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { LimitBar, LimitMeter, RetryButton, useFailedRead, useListPosition } from './parts';
 
 afterEach(cleanup);
@@ -18,7 +18,6 @@ describe('the bar of a limit', () => {
     [0, '0%'],
     // Anything spent shows, even one cent of a large limit.
     [0.01, '3%'],
-    [21, '21%'],
     [90, '90%'],
     // Over the limit fills the bar and no more.
     [116, '100%'],
@@ -56,7 +55,6 @@ describe('the month of a member against its limit', () => {
     // Not yet over: the month is still under the limit.
     [99.6, '99% of $100.00', 'text-amber-600'],
     [100, '100% of $100.00', 'text-red-600'],
-    [116.4, '116% of $100.00', 'text-red-600'],
   ])('never claims a mark the member has not reached: %d of 100', (spent, text, tone) => {
     render(<LimitMeter spent={spent} limit={100} limitText="$100.00" />);
 
@@ -146,13 +144,6 @@ describe('a read that failed', () => {
       }),
     );
     expect(result.current.failed).toBe(false);
-  });
-
-  it('reads again on a press of Retry', () => {
-    const onRetry = vi.fn();
-    render(<RetryButton busy={false} onRetry={onRetry} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 });
 

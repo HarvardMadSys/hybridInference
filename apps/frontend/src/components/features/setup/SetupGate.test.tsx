@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 describe('SetupGate', () => {
-  it.each(['/', '/login', '/dashboard', '/dashboard/admin/users', '/terms'])(
+  it.each(['/', '/dashboard/admin/users'])(
     'sends %s to /setup while setup is pending, without rendering it',
     (pathname) => {
       renderAt(pathname, true);

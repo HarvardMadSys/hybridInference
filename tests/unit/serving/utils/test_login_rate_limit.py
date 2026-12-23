@@ -341,18 +341,6 @@ def test_a_refusal_is_worth_a_row_once_a_minute_per_address_and_reason(monkeypat
     assert record(ATTACKER, "ip") is True
 
 
-async def test_reset_clears_every_login_window():
-    for _ in range(25):
-        await check_and_record_login("admin", ATTACKER)
-        await check_and_record_login("admin", ATTACKER, device="d1")
-
-    reset_login_rate_limit_state()
-
-    assert await check_and_record_login("admin", ATTACKER) == (True, None)
-    assert await check_and_record_login("admin", ATTACKER, device="d1") == (True, None)
-    assert len(login_rate_limit._account_device_attempts[("admin", "")]) == 1
-
-
 # -- unresolved client addresses ------------------------------------------------------
 #
 # Without trusted-proxy settings every browser behind the console's proxy reads

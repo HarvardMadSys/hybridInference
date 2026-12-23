@@ -104,7 +104,7 @@ def _split(entry: str) -> tuple[str, str]:
     return application.strip().lower(), value.strip()
 
 
-def _application_problem(application: str) -> str | None:
+def application_problem(application: str) -> str | None:
     """Return why *application* is not a callback host as the consent page shows it."""
     # Imported here: the settings registry imports this module's validators,
     # and key_authorization reads settings.
@@ -138,7 +138,7 @@ def validate_reserved_models_setting(raw: str) -> None:
             raise ValueError(
                 f"entry {number} must be <application>=<model>, such as agent.example.org=model-a"
             )
-        problem = _application_problem(application)
+        problem = application_problem(application)
         if problem is not None:
             raise ValueError(f"entry {number} {problem}")
 
@@ -167,7 +167,7 @@ def validate_application_secrets_setting(raw: str) -> None:
         application, secret = _split(entry)
         if not application or not secret:
             raise ValueError(f"entry {number} must be <application>=<secret>")
-        problem = _application_problem(application) or _secret_problem(secret)
+        problem = application_problem(application) or _secret_problem(secret)
         if problem is not None:
             raise ValueError(f"entry {number} {problem}")
 
@@ -260,11 +260,6 @@ def application_secret_matches(application: str, presented: Any) -> bool:
     (``serving.servers.routers.application_accounts``).
     """
     return _secret_matches(application.strip().lower(), presented)
-
-
-def application_problem(application: str) -> str | None:
-    """Return why *application* is not a callback host as the consent page shows it."""
-    return _application_problem(application)
 
 
 def reserved_for(canonical_model_id: str) -> list[str]:

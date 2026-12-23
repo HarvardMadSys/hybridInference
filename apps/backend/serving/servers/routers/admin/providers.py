@@ -41,7 +41,9 @@ from serving.servers.deps import (
 )
 from serving.servers.routers.admin._common import _require_aware_utc, _truncate_hour
 from serving.servers.routewise_rebuild import rebuild_routewise_routers
+from serving.utils.logging import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter(prefix="/admin")
 
 _PROVIDER_STATS_MAX_DAYS = 90
@@ -92,13 +94,17 @@ def _is_reportable_performance_provider(provider: str) -> bool:
 
 
 async def _disabled_provider_set(op_store) -> set[str]:
-    """Return the set of admin-disabled provider labels (empty on failure)."""
+    """Return the set of admin-disabled provider labels.
+
+    A failed read is a 503: an empty set would show a disabled provider as on.
+    """
     if op_store is None:
         return set()
     try:
         rows = await op_store.list_disabled_providers()
-    except Exception:
-        return set()
+    except Exception as exc:
+        logger.warning("Could not read the disabled providers", exc_info=True)
+        raise HTTPException(503, "Could not read which providers are disabled. Retry.") from exc
     return {str(row["provider"]) for row in rows}
 
 
@@ -654,11 +660,14 @@ async def admin_provider_token_usage(
             WHERE hour_bucket >= $1 AND hour_bucket < $2
               AND provider NOT IN ('', 'router')
             GROUP BY provider, model_id
+            -- Approximate: input holds the cached tokens, but providers differ
+            -- on whether output includes the reasoning tokens.
             ORDER BY (
                   COALESCE(SUM(total_prompt_tokens), 0)
-                + COALESCE(SUM(total_completion_tokens), 0)
-                + COALESCE(SUM(total_cache_read_tokens), 0)
-                + COALESCE(SUM(total_reasoning_tokens), 0)
+                + GREATEST(
+                      COALESCE(SUM(total_completion_tokens), 0),
+                      COALESCE(SUM(total_reasoning_tokens), 0)
+                  )
             ) DESC
             """,
             start,
