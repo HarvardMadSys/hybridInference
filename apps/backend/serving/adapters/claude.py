@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from contextlib import AbstractAsyncContextManager
 
-from serving.stream import done_sentinel, make_final_usage_chunk, new_completion_id
+from serving.stream import StreamChunk, done_sentinel, make_final_usage_chunk, new_completion_id
 from serving.utils.logging import get_logger
 from serving.utils.tokens import dispatched_output_cap
 
@@ -36,6 +36,7 @@ from .claude_format import (
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
+    convert_stop,
     convert_tool_choice,
     convert_tools,
     extract_system,
@@ -117,7 +118,7 @@ class ClaudeAdapter(BaseAdapter):
 
         if "stop" in validated_params:
             # Claude calls these "stop_sequences"
-            payload["stop_sequences"] = validated_params["stop"]
+            payload["stop_sequences"] = convert_stop(validated_params["stop"])
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
@@ -172,10 +173,10 @@ class ClaudeAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated_params = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
@@ -212,7 +213,7 @@ class ClaudeAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated_params:
-            payload["stop_sequences"] = validated_params["stop"]
+            payload["stop_sequences"] = convert_stop(validated_params["stop"])
 
         # Tools support
         if params.get("tools") and self.config.supports_tools:
@@ -450,7 +451,7 @@ class ClaudeAdapter(BaseAdapter):
         # (truncated upstream). Otherwise the client sees a stream that ends
         # with no finish_reason/usage and the DB logs zero usage (mirrors
         # anthropic.py).
-        completed_tools = accumulator.get_completed()
+        completed_tools = accumulator.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)
             # Do NOT override a "length" finish: a tool call truncated at
@@ -480,5 +481,5 @@ class ClaudeAdapter(BaseAdapter):
                 "endpoint_id": getattr(self.config, "endpoint_id", None) or self.config.provider,
             },
         }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
+        yield final_chunk
         yield done_sentinel()

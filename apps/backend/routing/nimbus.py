@@ -24,7 +24,6 @@ selection and resource accounting. Each step runs through
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -125,7 +124,7 @@ def unsupported_locally(params: Mapping[str, Any]) -> str | None:
         return "response_format"
     if params.get("tool_choice") not in (None, "auto", "none"):
         return "tool_choice"
-    if params.get("parallel_tool_calls") is False:
+    if params.get("parallel_tool_calls") is False and _asks_for_tools(params):
         return "parallel_tool_calls"
     if "functions" in params or "function_call" in params:
         return "functions"
@@ -245,9 +244,9 @@ def _eligible_cloud_endpoints(
     return routewise.feasible_endpoints(model_id, eligible, prompt_tokens=prompt_tokens)
 
 
-def _frame(routing: dict[str, Any]) -> str:
-    """Build a synthetic routing frame, as the shared router's ``routing_chunk`` does."""
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+def _frame(routing: dict[str, Any]) -> dict[str, Any]:
+    """Build a synthetic routing chunk, as the shared router's ``routing_chunk`` does."""
+    return {"choices": [], "_routing": routing}
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,8 +282,8 @@ class _Step:
         if self.offload is not None:
             routing.setdefault("offload", self.offload)
 
-    def lead_frame(self) -> str | None:
-        """Return the routing frame this step opens with, or None when it has nothing to say."""
+    def lead_frame(self) -> dict[str, Any] | None:
+        """Return the routing chunk this step opens with, or None when it has nothing to say."""
         routing: dict[str, Any] = {}
         if self.after_local:
             routing["fallback"] = True

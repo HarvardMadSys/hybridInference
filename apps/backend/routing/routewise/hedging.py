@@ -474,7 +474,7 @@ class HedgedAdapter(BaseAdapter):
         self,
         messages: list[dict[str, Any]],
         **params: Any,
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[Any, None]:
         """Race primary against delayed backup for streaming completion.
 
         Algorithm:
@@ -496,14 +496,14 @@ class HedgedAdapter(BaseAdapter):
         self._backup_leg = dispatch_watch.Attempt("hedge-backup")
         self._winner_leg = None
 
-        primary_gen: AsyncGenerator[str, None] | None = None
-        winner_gen: AsyncGenerator[str, None] | None = None
-        loser_gen: AsyncGenerator[str, None] | None = None
+        primary_gen: AsyncGenerator[Any, None] | None = None
+        winner_gen: AsyncGenerator[Any, None] | None = None
+        loser_gen: AsyncGenerator[Any, None] | None = None
 
         try:
             primary_gen = self.primary.stream_chat_completion(messages, **params)
 
-            winner_buffer: list[str] = []
+            winner_buffer: list[Any] = []
 
             # Phase 1: race for first content chunk.
             winner_gen, loser_gen, winner_buffer = await self._race_streams(
@@ -568,24 +568,24 @@ class HedgedAdapter(BaseAdapter):
 
     async def _race_streams(
         self,
-        primary_gen: AsyncGenerator[str, None],
+        primary_gen: AsyncGenerator[Any, None],
         primary_provider: str,
         messages: list[dict[str, Any]],
         params: dict[str, Any],
-    ) -> tuple[AsyncGenerator[str, None], AsyncGenerator[str, None] | None, list[str]]:
+    ) -> tuple[AsyncGenerator[Any, None], AsyncGenerator[Any, None] | None, list[Any]]:
         """Race two streams, returning (winner_gen, loser_gen, winner_buffer).
 
         The winner is the first stream to produce a chunk with non-empty
         content.  If primary produces content in the same batch as backup,
         primary wins (tiebreaker).
         """
-        primary_buffer: list[str] = []
-        backup_buffer: list[str] = []
+        primary_buffer: list[Any] = []
+        backup_buffer: list[Any] = []
         primary_buffer_bytes = 0
         backup_buffer_bytes = 0
         primary_done = False
         backup_started = False
-        backup_gen: AsyncGenerator[str, None] | None = None
+        backup_gen: AsyncGenerator[Any, None] | None = None
         backup_provider: str | None = None
         # Health/circuit outcomes are keyed by endpoint_id (what selection
         # consults), not the provider label used for logging.
@@ -600,8 +600,8 @@ class HedgedAdapter(BaseAdapter):
         backup_leg = self._backup_leg
 
         def _next_step(
-            gen: AsyncGenerator[str, None], leg: dispatch_watch.Attempt
-        ) -> asyncio.Task[str]:
+            gen: AsyncGenerator[Any, None], leg: dispatch_watch.Attempt
+        ) -> asyncio.Task[Any]:
             # The step's task copies the leg's scope: what the adapter reports
             # while it reads is the leg's (dispatch_watch.attempt).
             with dispatch_watch.attempt(leg):
@@ -661,8 +661,8 @@ class HedgedAdapter(BaseAdapter):
             backup_next_task = _next_step(backup_gen, backup_leg)
             return True
 
-        primary_next_task: asyncio.Task[str] | None = None
-        backup_next_task: asyncio.Task[str] | None = None
+        primary_next_task: asyncio.Task[Any] | None = None
+        backup_next_task: asyncio.Task[Any] | None = None
         hedge_timer_task = _next_checkpoint_task()
         race_deadline_task = (
             asyncio.ensure_future(asyncio.sleep(race_deadline_sec))

@@ -219,7 +219,7 @@ export function UserTable(props: UserTableProps) {
 
   const showSparkline = density === 'comfortable';
   // Metric columns actually rendered, in table order. The 7-day trend also
-  // needs the comfortable density (compact rows don't fetch the history).
+  // needs the comfortable density.
   const hidden = new Set(hiddenColumns);
   const visibleGroups = COLUMN_GROUPS.map((g) => ({
     label: g.label === 'Spend (USD)' ? `Spend (${money.currency})` : g.label,

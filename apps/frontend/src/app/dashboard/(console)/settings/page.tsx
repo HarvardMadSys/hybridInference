@@ -222,6 +222,8 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
       setProfileSuccess(t('settings.portrait.updated', 'Portrait updated successfully.'));
       toast.success(t('settings.portrait.updated_toast', 'Portrait updated!'));
     } catch (err) {
+      // The portrait the account still has, not the one that was refused.
+      setAvatarDraft(state.user?.avatar_url ?? null);
       const errorMsg = getErrorMessage(err);
       setProfileError(errorMsg);
       toast.error(errorMsg);

@@ -123,6 +123,9 @@ const runtimeBrandingSchema = z
       .strict(),
     storage_key_prefix: z.string().regex(/^[A-Za-z0-9._:-]+$/),
     data_policy_notice: z.string(),
+    // The gateway leaves this out when the operator gave no translation, and a
+    // gateway released before the field never sends it.
+    data_policy_notice_translations: z.record(z.string(), z.string()).default({}),
     assets: z
       .object({
         logo_url: assetUrlSchema,
@@ -253,6 +256,7 @@ function resolveBranding(input: unknown, displayName: string, supportEmail: stri
     fastTrackDomain: document.signup.fast_track_domain,
     fastTrackOrg: document.signup.fast_track_org,
     dataPolicyNotice: document.data_policy_notice,
+    dataPolicyNoticeTranslations: document.data_policy_notice_translations,
     storageKeyPrefix: document.storage_key_prefix,
     logoUrl: document.assets.logo_url,
     faviconUrl: document.assets.favicon_url,

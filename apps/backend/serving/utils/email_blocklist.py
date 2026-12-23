@@ -14,10 +14,9 @@ name.
 
 from __future__ import annotations
 
-from contextlib import suppress
 from pathlib import Path
 
-import idna
+from serving.utils.domain_names import ascii_domain
 
 #: The copy of the community list: ``#`` header lines, then one domain per line.
 DISPOSABLE_DOMAINS_FILE = Path(__file__).with_name("disposable_email_domains.txt")
@@ -88,18 +87,13 @@ def is_email_domain_blocked(email: str) -> bool:
     disposable service can take mail at any name under its own. Domains are
     compared label by label, so ``notyopmail.com`` is not taken for
     ``yopmail.com``. The list names an internationalized domain in its
-    ``xn--`` form, and an address validated by pydantic carries the Unicode
-    form, so the domain is compared in the ``xn--`` form.
+    ``xn--`` form, so the domain is compared in that form.
     """
     if "@" not in email:
         return False
-    domain = email.rsplit("@", 1)[1].strip().lower()
+    domain = ascii_domain(email.rsplit("@", 1)[1].strip().lower())
     if not domain:
         return False
-    if not domain.isascii():
-        # A name that cannot be encoded reaches nobody: compared as written.
-        with suppress(idna.IDNAError):
-            domain = idna.encode(domain, uts46=True).decode("ascii")
     labels = domain.split(".")
     # The domain itself, then each parent of it that keeps at least two labels.
     if any(".".join(labels[index:]) in BLOCKED_EMAIL_DOMAINS for index in range(len(labels) - 1)):

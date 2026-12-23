@@ -606,6 +606,8 @@ class APIKeyCreateRequest(BaseModel):
 API_KEY_BUDGET_MAX_USD = Decimal("1000000")
 #: Most models a key's allowlist may name.
 API_KEY_ALLOWED_MODELS_MAX = 200
+#: Project and account concurrency caps are stored as PostgreSQL integers.
+MAX_CONCURRENT_REQUESTS_MAX = 2_147_483_647
 
 
 class APIKeyUpdateRequest(MoneyInput):
@@ -1176,7 +1178,7 @@ class ProjectCreateRequest(MoneyInput):
     allowed_models: list[Annotated[str, Field(min_length=1, max_length=256)]] | None = Field(
         default=None, min_length=1, max_length=API_KEY_ALLOWED_MODELS_MAX
     )
-    max_concurrent_requests: int | None = Field(default=None, ge=1)
+    max_concurrent_requests: int | None = Field(default=None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
 
     budget_daily: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
     budget_monthly: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
@@ -1198,7 +1200,7 @@ class ProjectUpdateRequest(MoneyInput):
     allowed_models: list[Annotated[str, Field(min_length=1, max_length=256)]] | None = Field(
         default=None, min_length=1, max_length=API_KEY_ALLOWED_MODELS_MAX
     )
-    max_concurrent_requests: int | None = Field(default=None, ge=1)
+    max_concurrent_requests: int | None = Field(default=None, ge=1, le=MAX_CONCURRENT_REQUESTS_MAX)
 
     budget_daily: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)
     budget_monthly: Decimal | None = Field(default=None, ge=0, decimal_places=4, exclude=True)

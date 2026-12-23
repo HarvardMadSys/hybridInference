@@ -2,6 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { useT } from '@/components/providers/useT';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { formatLatency } from './format';
 
 /**
@@ -35,13 +36,14 @@ export function RequestVolumeCard({
   children?: ReactNode;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   return (
     <div className="rounded-xl border border-gray-200 bg-white p-4 shadow-sm">
       <div className="flex items-start justify-between gap-3">
         <div>
           <div className="text-[12px] font-medium text-gray-500">{label}</div>
           <div className="mt-1 text-[24px] font-bold tabular-nums text-gray-900">
-            {total.toLocaleString()}
+            {fmt.number(total)}
           </div>
           <div className="text-[11px] text-gray-500">
             {t('console.volume.requests', 'requests')}
@@ -49,11 +51,11 @@ export function RequestVolumeCard({
         </div>
         <div className="text-right text-[11px] text-gray-500">
           <div>
-            <span className="text-emerald-600">{ok.toLocaleString()}</span>{' '}
+            <span className="text-emerald-600">{fmt.number(ok)}</span>{' '}
             {t('console.volume.ok', 'ok')}
           </div>
           <div>
-            <span className="text-red-500">{failed.toLocaleString()}</span>{' '}
+            <span className="text-red-500">{fmt.number(failed)}</span>{' '}
             {t('console.volume.failed', 'err')}
           </div>
           {afterFailed}

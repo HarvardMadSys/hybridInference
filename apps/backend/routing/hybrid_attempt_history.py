@@ -24,7 +24,6 @@ Nothing here selects a backend, dispatches an attempt, or decides an outcome.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
@@ -110,8 +109,8 @@ def attempt_history_chunk(
     *,
     target: RoutingTarget | None,
     resolved_endpoint: str | None,
-) -> str:
-    """Build the routing-metadata frame carrying earlier backends' attempts.
+) -> dict[str, Any]:
+    """Build the routing-metadata chunk carrying earlier backends' attempts.
 
     Also carries the preferred target, so the stream's routing metadata explains
     why this fallback happened the same way the non-streaming answer does.
@@ -122,8 +121,7 @@ def attempt_history_chunk(
     if target is not None:
         routing["preferred_target"] = target.describe()
         routing["preference_in_range"] = resolved_endpoint is not None
-    payload = {"choices": [], "_routing": routing}
-    return f"data: {json.dumps(payload)}\n\n"
+    return {"choices": [], "_routing": routing}
 
 
 def attach_attempt_history(exc: BaseException, attempts: list[dict[str, Any]]) -> None:

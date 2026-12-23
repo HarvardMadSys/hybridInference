@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
 from serving.pricing import PricingSchedule
-from serving.stream import make_stream_chunk
+from serving.stream import StreamChunk, make_stream_chunk
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -451,7 +451,7 @@ class BaseAdapter(ABC):
     @abstractmethod
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute streaming chat completion request."""
         pass
 
@@ -652,12 +652,7 @@ class BaseAdapter(ABC):
         async with aclosing(upstream) as upstream_iter:
             try:
                 async for openai_chunk in upstream_iter:
-                    data = (
-                        openai_chunk.encode("utf-8")
-                        if isinstance(openai_chunk, str)
-                        else openai_chunk
-                    )
-                    frames = list(translator.feed(data))
+                    frames = list(translator.feed(openai_chunk))
                     if usage_sink is not None:
                         if translator.routing is not None:
                             usage_sink[ROUTING_SINK_KEY] = translator.routing
@@ -776,8 +771,8 @@ class BaseAdapter(ABC):
         finish_reason: str | None = None,
         role: str | None = None,
         completion_id: str | None = None,
-    ) -> str:
-        """Format streaming chunk into SSE format.
+    ) -> dict[str, Any]:
+        """Build a structured streaming chunk payload.
 
         A stream passes the one ``completion_id`` it minted
         (:func:`serving.stream.new_completion_id`) to every chunk. Without one,
@@ -792,19 +787,9 @@ class BaseAdapter(ABC):
             completion_id=completion_id,
         )
 
-    def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> str:
-        """Format tool calls into OpenAI-compatible streaming chunk.
-
-        Args:
-            tool_calls: List of tool call deltas in OpenAI format
-            model: Model identifier
-
-        Returns:
-            SSE-formatted chunk containing tool_calls in delta
-        """
-        import json
-
-        chunk = {
+    def format_tool_chunk(self, tool_calls: list[dict[str, Any]], model: str) -> dict[str, Any]:
+        """Build a structured streaming chunk containing tool_calls in delta."""
+        return {
             "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
@@ -817,7 +802,6 @@ class BaseAdapter(ABC):
                 }
             ],
         }
-        return f"data: {json.dumps(chunk)}\n\n"
 
 
 def key_pool_provider_label(config: Any) -> str:

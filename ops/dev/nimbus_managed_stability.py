@@ -102,12 +102,11 @@ async def gateway(url, cloud):
 async def stream(router, tokens=3, *, offload=None, pin=False, messages=MESSAGES, cloud_only=False):
     output, routing = [], {}
     options = RoutingRequestOptions(pin_provider="local") if pin else None
-    async for frame in router.stream_chat_completion(
+    async for chunk in router.stream_chat_completion(
         MODEL, messages, max_tokens=tokens, routing_options=options
     ):
-        if frame.strip() == "data: [DONE]":
+        if not isinstance(chunk, dict):
             continue
-        chunk = json.loads(frame.removeprefix("data: "))
         routing.update(chunk.get("_routing") or {})
         output.extend(choice["delta"].get("content", "") for choice in chunk.get("choices", []))
     assert "".join(output) == ("C" if offload or cloud_only else "L") * tokens, (output, routing)

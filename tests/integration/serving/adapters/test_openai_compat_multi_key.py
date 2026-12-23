@@ -363,7 +363,7 @@ async def test_streaming_rotates_on_429_at_open():
         return _make_stream_gen(chunks=sse_chunks)
 
     with patch.object(adapter.http, "stream_post", side_effect=stream_side_effect) as mock_stream:
-        collected: list[str] = []
+        collected = []
         async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
             collected.append(chunk)
 
@@ -380,7 +380,14 @@ async def test_streaming_rotates_on_429_at_open():
 
     # The consumer received non-empty content somewhere in the stream.
     assert collected, "expected at least one streamed chunk"
-    assert any("hi" in c for c in collected)
+    assert any(
+        isinstance(c, dict)
+        and any(
+            "hi" in ((choice.get("delta") or {}).get("content") or "")
+            for choice in c.get("choices") or ()
+        )
+        for c in collected
+    )
 
 
 async def test_streaming_open_io_error_does_not_replay_on_another_key():

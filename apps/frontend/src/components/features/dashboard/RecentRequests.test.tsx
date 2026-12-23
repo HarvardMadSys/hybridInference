@@ -4,6 +4,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RecentRequestItem } from '@/lib/api/user';
+import { LocaleProvider } from '@/components/providers/LocaleProvider';
+import catalog from '@/lib/i18n/messages/zh-CN.json';
 import { RecentRequests } from './RecentRequests';
 
 vi.mock('@/lib/hooks', () => ({
@@ -99,6 +101,29 @@ describe('RecentRequests', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'true');
     fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('says in Chinese that a request ID was copied', async () => {
+    const { useRecentRequests } = await import('@/lib/hooks');
+    vi.mocked(useRecentRequests).mockReturnValue({
+      data: { requests: [makeRequest()], total: 1, limit: 20, offset: 0 },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useRecentRequests>);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+      configurable: true,
+    });
+    render(
+      <LocaleProvider locale="zh-CN" catalog={catalog} moduleLocale="">
+        <RecentRequests />
+      </LocaleProvider>,
+    );
+
+    fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
+    fireEvent.click(screen.getByRole('button', { name: '复制请求 ID' }));
+
+    expect(await screen.findByRole('button', { name: '已复制' })).toBeInTheDocument();
   });
 
   it('marks a total that stops at how far the list reaches back', async () => {

@@ -77,7 +77,7 @@ def _frame(delta: dict, finish_reason: str | None = None) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-async def _stream(adapter) -> list[str]:
+async def _stream(adapter) -> list[dict | str]:
     return [
         chunk async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
@@ -105,8 +105,8 @@ async def test_body_ending_on_done_without_blank_line_is_not_an_incomplete_strea
 
     chunks = await _stream(_adapter())
 
-    assert chunks[-1].strip() == "data: [DONE]"
-    payloads = [json.loads(c[6:]) for c in chunks if not c.startswith("data: [DONE]")]
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
+    payloads = [c for c in chunks if isinstance(c, dict)]
     content = "".join(
         p["choices"][0]["delta"].get("content", "") for p in payloads if p.get("choices")
     )
@@ -127,7 +127,7 @@ async def test_body_ending_on_finish_reason_without_done_is_not_incomplete(monke
 
     chunks = await _stream(_adapter())
 
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.unit
@@ -147,12 +147,12 @@ async def test_genuinely_truncated_body_still_raises(monkeypatch):
         ],
     )
 
-    chunks: list[str] = []
+    chunks: list[dict | str] = []
     with pytest.raises(aiohttp.ClientError, match=r"ended without.*finish_reason.*\[DONE\]"):
         async for chunk in _adapter().stream_chat_completion([{"role": "user", "content": "hi"}]):
             chunks.append(chunk)
 
-    assert all(chunk.strip() != "data: [DONE]" for chunk in chunks)
+    assert all(not (isinstance(chunk, str) and chunk.strip() == "data: [DONE]") for chunk in chunks)
 
 
 def _error_frame(error: dict) -> bytes:
@@ -180,7 +180,7 @@ async def test_null_error_on_a_content_chunk_is_not_an_error_frame(monkeypatch):
 
     chunks = await _stream(_adapter())
 
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.unit

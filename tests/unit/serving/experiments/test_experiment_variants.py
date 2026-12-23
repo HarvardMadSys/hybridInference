@@ -378,7 +378,7 @@ async def test_a_route_stream_opens_with_the_targets_routing_and_closes_the_upst
     # Nothing is sent before the stream is read.
     assert upstream.calls == []
     chunks = [chunk async for chunk in stream]
-    assert '"endpoint_id": "chat-b:candidate"' in chunks[0]
+    assert chunks[0]["_routing"]["endpoint_id"] == "chat-b:candidate"
     assert chunks[1:] == frames("B")
     assert upstream.closed == 1
     failing = _upstream("chat-b:candidate", stream_frames=frames("B"), error=ConnectionError("x"))

@@ -413,7 +413,7 @@ async def execute_responses(
         frames = None
         chat_stream = None
         if isinstance(outcome, ChatStream):
-            frames = outcome.frames()
+            frames = outcome.chunks()
             chat_stream = outcome
         return ResponsesStream(
             _response_events(
@@ -498,8 +498,6 @@ async def _response_events(
     try:
         if frames is not None:
             async for chunk in frames:
-                if isinstance(chunk, bytes):
-                    chunk = chunk.decode("utf-8", errors="replace")
                 for event in translator.feed(chunk):
                     yield event.encode()
         # Build the terminal events, then persist *before* emitting them so a

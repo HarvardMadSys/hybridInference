@@ -18,7 +18,6 @@ saw complete is the serving layer's verdict on the response, not an outage.
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 from typing import Any
 
@@ -61,16 +60,18 @@ def _routing(endpoint_id: str, **routewise: Any) -> dict[str, Any]:
     return {"provider": "p", "endpoint_id": endpoint_id, "routewise": routewise}
 
 
-def _content(text: str) -> str:
-    return "data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n"
+def _content(text: str) -> dict[str, Any]:
+    return {"choices": [{"delta": {"content": text}}]}
 
 
 def _decision_routing(chunks: list[Any]) -> dict[str, Any]:
     """Return the trailing ``_routing`` block a RouteWise stream ends with."""
     blocks = [
-        json.loads(chunk[6:])["_routing"]
+        chunk["_routing"]
         for chunk in chunks
-        if isinstance(chunk, str) and chunk.startswith("data: ") and '"routewise"' in chunk
+        if isinstance(chunk, dict)
+        and isinstance(chunk.get("_routing"), dict)
+        and "routewise" in chunk["_routing"]
     ]
     assert blocks, "a RouteWise stream ends with its decision metadata"
     return blocks[-1]
@@ -182,7 +183,7 @@ async def test_an_empty_stream_carries_no_attempt_ttft():
     _warm(router)
 
     async def stream(messages, **params):
-        yield 'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+        yield {"choices": [{"delta": {"role": "assistant"}}]}
         yield "data: [DONE]\n\n"
 
     a.stream_chat_completion = stream

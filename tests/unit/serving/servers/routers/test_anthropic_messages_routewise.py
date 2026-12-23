@@ -1062,7 +1062,7 @@ async def test_routed_dispatcher_reports_a_stop_sequence_hit(stream: bool) -> No
                 "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "stop"}],
                 "_matched_stop": "END",
             }
-            yield f"data: {json.dumps(final)}\n\n"
+            yield final
 
     dispatcher = anthropic_messages._RoutedMessagesDispatcher(
         router=_Router(),  # type: ignore[arg-type]

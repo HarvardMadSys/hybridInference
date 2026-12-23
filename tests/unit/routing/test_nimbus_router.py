@@ -110,7 +110,7 @@ class _Process(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "engine"})
         yield _chunk({}, finish_reason="stop")
@@ -151,7 +151,7 @@ class _Cloud(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._asked()
         yield _chunk({"content": "cloud"})
         yield _chunk({}, finish_reason="stop")
@@ -167,12 +167,11 @@ def _declined(decision: str = "declined_at_cutoff") -> EngineDeclined:
     return EngineDeclined(decision, ttft_left_ms=420.0, engine_request_id="r7")
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 def _fixed(*adapters: BaseAdapter) -> FixedRouter:
@@ -198,24 +197,27 @@ def _limiter():
     reset_upstream_limiter()
 
 
-async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[str]:
+async def _stream(router: NimbusRouter, messages=MESSAGES, **params: Any) -> list[Any]:
     return [chunk async for chunk in router.stream_chat_completion(MODEL, messages, **params)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     text = ""
     for chunk in chunks:
-        payload = json.loads(chunk.removeprefix("data: ").strip())
-        for choice in payload.get("choices") or []:
+        if not isinstance(chunk, dict):
+            continue
+        for choice in chunk.get("choices") or []:
             text += (choice.get("delta") or {}).get("content") or ""
     return text
 
 
-def _routing(chunks: list[str]) -> dict[str, Any]:
+def _routing(chunks: list[Any]) -> dict[str, Any]:
     """Merge a stream's routing frames as the serving layer does."""
     merged: dict[str, Any] = {}
     for chunk in chunks:
-        routing = json.loads(chunk.removeprefix("data: ").strip()).get("_routing")
+        if not isinstance(chunk, dict):
+            continue
+        routing = chunk.get("_routing")
         if not isinstance(routing, dict):
             continue
         merged = dict(routing) if routing.get("fallback") else {**merged, **routing}
@@ -260,7 +262,11 @@ def test_nimbus_params_refuse_what_they_cannot_mean(params):
         ({"response_format": {"type": "structural_tag"}}, "response_format"),
         ({"tool_choice": "required"}, "tool_choice"),
         ({"tool_choice": {"type": "function", "function": {"name": "f"}}}, "tool_choice"),
-        ({"parallel_tool_calls": False}, "parallel_tool_calls"),
+        ({"parallel_tool_calls": False}, None),
+        ({"tools": [], "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "tool_choice": "none", "parallel_tool_calls": False}, None),
+        ({"tools": [{}], "parallel_tool_calls": True}, None),
+        ({"tools": [{}], "parallel_tool_calls": False}, "parallel_tool_calls"),
         ({"functions": [{}]}, "functions"),
     ],
 )
@@ -859,7 +865,7 @@ async def test_only_one_process_is_asked():
     [
         {"response_format": {"type": "json_object"}},
         {"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"},
-        {"parallel_tool_calls": False},
+        {"tools": [{"type": "function", "function": {"name": "f"}}], "parallel_tool_calls": False},
     ],
 )
 async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
@@ -872,6 +878,13 @@ async def test_what_the_process_cannot_serve_goes_straight_to_the_cloud(params):
     assert _routing(chunks)["offload"] == OFFLOAD_UNSUPPORTED_LOCAL
     assert _routing(chunks)["nimbus"] == {"destination": "remote"}
     assert process.calls == 0
+
+
+async def test_serial_tool_flag_without_tools_stays_local():
+    process, cloud = _Process(supports_tools=False), _Cloud()
+    chunks = await _stream(await _nimbus(process, cloud), parallel_tool_calls=False)
+    assert _content(chunks) == "engine"
+    assert cloud.calls == 0
 
 
 async def test_tools_go_to_a_process_whose_route_takes_them_and_past_one_that_does_not():

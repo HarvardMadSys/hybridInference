@@ -145,3 +145,20 @@ async def test_file_parser_rejects_overflowing_numbers_even_inside_freeform_fiel
         _parse_line(3, raw, "/v1/chat/completions")
     assert caught.value.entry["code"] == "invalid_json_line"
     assert caught.value.entry["line"] == 3
+
+
+def test_a_byte_order_mark_is_taken_off_the_first_line_only():
+    import pytest
+
+    from serving.batch.validation import _Invalid, _parse_line
+
+    url = "/v1/chat/completions"
+    marked = b'\xef\xbb\xbf{"custom_id":"a","url":"/v1/chat/completions","body":{"model":"m"}}\r'
+
+    assert _parse_line(1, marked, url)["custom_id"] == "a"
+    with pytest.raises(_Invalid) as caught:
+        _parse_line(2, marked, url)
+    assert caught.value.entry["code"] == "invalid_json_line"
+    with pytest.raises(_Invalid) as caught:
+        _parse_line(1, b"\xef\xbb\xbf\r", url)
+    assert caught.value.entry["code"] == "empty_line"
