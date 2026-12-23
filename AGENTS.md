@@ -15,6 +15,22 @@ guide, `distributions/<name>/AGENTS.md`. Never add them here: this file ships
 with the source, so any URL or credential in it is published to everyone who
 clones the repository.
 
+### Core and distributions
+
+- **HybridInference core** owns reusable gateway capabilities such as inference,
+  routing, authentication, accounting and monitoring, even if only one
+  distribution currently uses them.
+- **Distributions** own deployment-specific product features, research workflows,
+  user analytics, branding, integrations and operations, including their UI,
+  backend code, database extensions and background jobs.
+- When a distribution needs core support, add the smallest reusable interface
+  to core and keep the business logic in the distribution.
+- A feature being off by default or depending on core internals does not justify
+  putting deployment-specific logic in core.
+
+When ownership is unclear, discuss the architectural boundary with the
+maintainers before implementation.
+
 ## 2. Repo map
 
 [contributing.md](docs/developer/contributing.md#repository-layout) describes
