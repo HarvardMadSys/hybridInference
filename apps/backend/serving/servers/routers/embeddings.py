@@ -581,7 +581,11 @@ async def execute_embeddings(
         message = user_safe_upstream_error(getattr(exc, "error_body", None))
         raise HTTPException(exc.status, message or "Embedding service error") from exc
     except aiohttp.ClientResponseError as exc:
-        logger.error(f"Embedding request failed for model={model}: {exc.status} {exc.message}")
+        if rejects_the_input(exc):
+            # The caller's own input, answered with the upstream's reason below.
+            logger.info(f"Embedding request refused for model={model}: {exc.status} {exc.message}")
+        else:
+            logger.error(f"Embedding request failed for model={model}: {exc.status} {exc.message}")
         # Publish the upstream attribution, not just log it as a value: the DB row
         # is handed ``provider`` below, but RequestLogMiddleware and the
         # in-process alert rules can only read it from req_ctx. This endpoint
