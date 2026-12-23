@@ -1379,27 +1379,24 @@ async def get_user_detail(
     avg_user_turns: float | None = None
     ask_question_fraction: float | None = None
 
-    # Usage detail is keyed by user_id in api_logs, so historical stats survive
-    # key revocation (suspended / soft-deleted users). Read it whenever the log
-    # store exists. Cost/usage fields stay gated on an active key to preserve
-    # existing detail-panel behavior; the turn averages are always surfaced so
-    # they stay consistent with the bulk list endpoint.
+    # api_logs records usage by user_id, with or without an active key: the
+    # console's Chat needs no key, and past requests outlive a revoked one. So
+    # these figures don't depend on ``has_key``, as on the users list.
     if log_store:
         detail = await log_store.get_user_detail_usage(
             user_id, include_activity_stats=include_activity_stats
         )
+        native_detail.update(primary_amounts(detail))
+        usage_today_usd = detail.get("usage_today_usd", 0.0)
+        usage_today_req = detail.get("usage_today_requests", 0)
+        usage_month_usd = detail.get("usage_month_usd", 0.0)
+        usage_month_req = detail.get("usage_month_requests", 0)
+        models_used = detail.get("models_used", [])
+        models_used_capped = bool(detail.get("models_used_capped", False))
+        last_request_at = detail.get("last_request_at")
         avg_turns = detail.get("avg_turns")
         avg_user_turns = detail.get("avg_user_turns")
         ask_question_fraction = detail.get("ask_question_fraction")
-        if has_key:
-            native_detail.update(primary_amounts(detail))
-            usage_today_usd = detail.get("usage_today_usd", 0.0)
-            usage_today_req = detail.get("usage_today_requests", 0)
-            usage_month_usd = detail.get("usage_month_usd", 0.0)
-            usage_month_req = detail.get("usage_month_requests", 0)
-            models_used = detail.get("models_used", [])
-            models_used_capped = bool(detail.get("models_used_capped", False))
-            last_request_at = detail.get("last_request_at")
 
     if key_row:
         for field in ("daily", "monthly"):

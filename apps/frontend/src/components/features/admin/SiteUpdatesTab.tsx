@@ -17,6 +17,7 @@ import {
   type SiteUpdatePlacement,
   updateSiteUpdate,
 } from '@/lib/api/admin';
+import { gatewayValidationFields } from '@/lib/api/detail';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { AdminEmptyState, AdminLoading, AdminSection, AdminSpinner } from './AdminPrimitives';
 import {
@@ -24,6 +25,7 @@ import {
   BUTTON_SECONDARY,
   CHECKBOX,
   FIELD_HINT,
+  FIELD_INVALID,
   FORM_LABEL,
   MARKDOWN_PROSE,
   PANEL,
@@ -59,6 +61,27 @@ const FIELDS: ReadonlyArray<{ key: keyof UpdateFields; label: string }> = [
   { key: 'link_label', label: 'Link label' },
   { key: 'published', label: 'Visibility' },
 ];
+
+type FieldErrors = Partial<Record<keyof UpdateFields, string>>;
+
+/**
+ * What to do about a field the gateway refused. Its 422 names the field and
+ * not the reason, so each says the field's whole rule.
+ */
+const REFUSED_FIELD: FieldErrors = {
+  title: 'Enter a title of up to 200 characters.',
+  link_url: 'Enter a link that starts with http:// or https://, up to 2,000 characters.',
+  link_label: 'Enter a label of up to 80 characters.',
+};
+
+/**
+ * Whether the gateway takes the link's scheme: http or https in any case, or no
+ * link at all, after the white space it strips (Python's `str.strip()`, which
+ * `trim()` does not quite match).
+ */
+function linkSchemeAccepted(url: string | null): boolean {
+  return /^[\p{White_Space}\x1c-\x1f]*(?:https?:\/\/|$)/u.test((url ?? '').toLowerCase());
+}
 
 /** The `key` of the editor's own writes, a create or a save. */
 const EDITOR_WRITE = 'editor';
@@ -139,6 +162,8 @@ export function SiteUpdatesTab() {
   const [composerOpen, setComposerOpen] = useState(false);
   // Why the editor's last create or save failed; its draft is kept for another try.
   const [saveError, setSaveError] = useState<string | null>(null);
+  // What to fix in each field that was refused, until that field is edited.
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   // Updates whose full Markdown is shown in the list.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const toggleBody = (id: string) =>
@@ -203,12 +228,38 @@ export function SiteUpdatesTab() {
   const busy = confirmation.busy;
   const editorSaving = confirmation.savingKey === EDITOR_WRITE;
 
+  // A refusal moves focus to the first refused field, once the write that
+  // disabled the fields has ended.
+  const focusRefused = useRef(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (!focusRefused.current || busy) return;
+    focusRefused.current = false;
+    formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  }, [fieldErrors, busy]);
+
+  function refuse(errors: FieldErrors) {
+    focusRefused.current = true;
+    setFieldErrors(errors);
+  }
+
+  /** Change one field; what was wrong with its old value no longer applies. */
+  function editField(patch: Partial<SiteUpdateInput>) {
+    setForm((f) => ({ ...f, ...patch }));
+    setFieldErrors((errors) => {
+      const next = { ...errors };
+      for (const key of Object.keys(patch) as (keyof SiteUpdateInput)[]) delete next[key];
+      return next;
+    });
+  }
+
   /** Clear the draft and close the editor; `refocus` returns to the opener. */
   function resetForm(refocus = false) {
     returnFocus.current = refocus;
     setEditingId(null);
     setForm(EMPTY_FORM);
     setSaveError(null);
+    setFieldErrors({});
     setComposerOpen(false);
   }
 
@@ -234,6 +285,7 @@ export function SiteUpdatesTab() {
     setEditingId(u.id);
     setForm(formOf(u));
     setSaveError(null);
+    setFieldErrors({});
     openComposer();
     if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -273,7 +325,26 @@ export function SiteUpdatesTab() {
   /** The editor's create or save; a failure stays in the editor with the draft. */
   async function writeFromEditor(run: () => Promise<void>) {
     setSaveError(null);
-    setSaveError(await confirmation.perform({ key: EDITOR_WRITE, run }));
+    setFieldErrors({});
+    const failure = await confirmation.perform({ key: EDITOR_WRITE, run });
+    if (failure === null) return;
+    // The gateway's 422 names the fields it refused ("Invalid request:
+    // body.link_url"): each gets its message, and only what no field here can
+    // show stays at the bottom.
+    const refused = gatewayValidationFields(failure) ?? [];
+    const shown = FIELDS.filter(({ key }) => refused.includes(key) && REFUSED_FIELD[key]);
+    if (shown.length > 0) {
+      refuse(Object.fromEntries(shown.map(({ key }) => [key, REFUSED_FIELD[key]])));
+    }
+    if (shown.length === 0 || shown.length < refused.length) setSaveError(failure);
+  }
+
+  /** Whether the link can be sent; if not, says so on its field. */
+  function checkLink(): boolean {
+    if (linkSchemeAccepted(form.link_url)) return true;
+    setSaveError(null);
+    refuse({ link_url: 'Start the link with http:// or https://.' });
+    return false;
   }
 
   function create() {
@@ -281,6 +352,7 @@ export function SiteUpdatesTab() {
       toast.error('Title is required');
       return;
     }
+    if (!checkLink()) return;
     const input = form;
     void writeFromEditor(async () => {
       await createSiteUpdate(input);
@@ -296,6 +368,8 @@ export function SiteUpdatesTab() {
       toast.error('Title is required');
       return;
     }
+    // Only a changed link is sent, so only that one can be refused.
+    if (form.link_url !== editing.link_url && !checkLink()) return;
     const target = editing;
     // Only the changed fields are sent.
     const patch: Partial<SiteUpdateInput> = {};
@@ -370,6 +444,7 @@ export function SiteUpdatesTab() {
           and a title alone must not create or save a half-written update. */}
       {composerVisible && (
         <form
+          ref={formRef}
           aria-labelledby={fieldId('composer-title')}
           onSubmit={(e) => e.preventDefault()}
           className={`${PANEL} animate-admin-reveal mb-4`}
@@ -413,12 +488,23 @@ export function SiteUpdatesTab() {
                   <input
                     ref={titleRef}
                     id={fieldId('title')}
-                    className={TEXT_FIELD}
+                    className={fieldErrors.title ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
                     placeholder="e.g. New model: Llama 4 available"
                     value={form.title}
                     disabled={busy}
-                    onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
+                    aria-invalid={fieldErrors.title ? true : undefined}
+                    aria-describedby={fieldErrors.title ? fieldId('title-error') : undefined}
+                    onChange={(e) => editField({ title: e.target.value })}
                   />
+                  {fieldErrors.title ? (
+                    <p
+                      id={fieldId('title-error')}
+                      className="mt-1 text-[11px] text-red-600"
+                      role="alert"
+                    >
+                      {fieldErrors.title}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="min-w-0">
                   <label htmlFor={fieldId('placement')} className={FORM_LABEL}>
@@ -468,12 +554,23 @@ export function SiteUpdatesTab() {
                   </label>
                   <input
                     id={fieldId('link-url')}
-                    className={TEXT_FIELD}
+                    className={fieldErrors.link_url ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD}
                     placeholder="https://docs.example.com/..."
                     value={form.link_url ?? ''}
                     disabled={busy}
-                    onChange={(e) => setForm((f) => ({ ...f, link_url: e.target.value || null }))}
+                    aria-invalid={fieldErrors.link_url ? true : undefined}
+                    aria-describedby={fieldErrors.link_url ? fieldId('link-url-error') : undefined}
+                    onChange={(e) => editField({ link_url: e.target.value || null })}
                   />
+                  {fieldErrors.link_url ? (
+                    <p
+                      id={fieldId('link-url-error')}
+                      className="mt-1 text-[11px] text-red-600"
+                      role="alert"
+                    >
+                      {fieldErrors.link_url}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="min-w-0">
                   <label htmlFor={fieldId('link-label')} className={FORM_LABEL}>
@@ -481,12 +578,27 @@ export function SiteUpdatesTab() {
                   </label>
                   <input
                     id={fieldId('link-label')}
-                    className={TEXT_FIELD}
+                    className={
+                      fieldErrors.link_label ? `${TEXT_FIELD} ${FIELD_INVALID}` : TEXT_FIELD
+                    }
                     placeholder="e.g. Read more"
                     value={form.link_label ?? ''}
                     disabled={busy}
-                    onChange={(e) => setForm((f) => ({ ...f, link_label: e.target.value || null }))}
+                    aria-invalid={fieldErrors.link_label ? true : undefined}
+                    aria-describedby={
+                      fieldErrors.link_label ? fieldId('link-label-error') : undefined
+                    }
+                    onChange={(e) => editField({ link_label: e.target.value || null })}
                   />
+                  {fieldErrors.link_label ? (
+                    <p
+                      id={fieldId('link-label-error')}
+                      className="mt-1 text-[11px] text-red-600"
+                      role="alert"
+                    >
+                      {fieldErrors.link_label}
+                    </p>
+                  ) : null}
                 </div>
               </div>
             </div>

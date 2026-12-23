@@ -42,6 +42,7 @@ import {
   decodeRate,
   finishNote,
   isUsableReply,
+  lastRequestHistory,
   requestHistory,
   type Message,
   type RoutingInfo,
@@ -137,6 +138,12 @@ function getSessionTitle(session: PlaygroundSession): string {
     return first.length > 40 ? `${first.slice(0, 40)}...` : first;
   }
   return session.title;
+}
+
+/** The model that last answered here, else the last one asked, else the one selected. */
+function getSessionModelId(session: PlaygroundSession): string {
+  const replies = session.messages.filter((m) => m.role === 'assistant').reverse();
+  return (replies.find(isUsableReply) ?? replies[0])?.modelId ?? session.selectedModelId;
 }
 
 function getMessageCount(messages: Message[]): string {
@@ -851,6 +858,7 @@ export default function PlaygroundPage() {
             role: 'assistant',
             content: '',
             reasoningContent: '',
+            modelId,
             modelName: model?.name,
           },
         ],
@@ -1138,7 +1146,7 @@ export default function PlaygroundPage() {
   const lastUserIndex = msgs.map((m) => m.role).lastIndexOf('user');
   const query = historySearch.trim().toLowerCase();
   const filteredSessions = sessions.filter((item) =>
-    `${getSessionTitle(item)} ${item.selectedModelId}`.toLowerCase().includes(query),
+    `${getSessionTitle(item)} ${getSessionModelId(item)}`.toLowerCase().includes(query),
   );
   const backgroundStreams = [...streamingIds].filter((id) => id !== activeSessionId).length;
 
@@ -1161,7 +1169,7 @@ export default function PlaygroundPage() {
   const buildCodeView = () => {
     const typedHistory = input.trim()
       ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
-      : requestHistory(msgs);
+      : lastRequestHistory(msgs);
     // Nothing to send yet: the snippet shows a sample question and says so,
     // rather than an empty `messages` list described as your own request.
     const isSample = typedHistory.length === 0;
@@ -2191,6 +2199,7 @@ export default function PlaygroundPage() {
                   )}
                   {filteredSessions.map((s) => {
                     const active = s.id === activeSessionId;
+                    const sessionModelId = getSessionModelId(s);
                     return (
                       <div
                         key={s.id}
@@ -2226,7 +2235,7 @@ export default function PlaygroundPage() {
                           </div>
                           <div className="mt-0.5 truncate text-[11px] text-gray-500">
                             {getMessageCount(s.messages)}
-                            {s.selectedModelId ? ` · ${s.selectedModelId}` : ''}
+                            {sessionModelId ? ` · ${sessionModelId}` : ''}
                           </div>
                         </button>
                         {sessions.length > 1 && !streamingIds.has(s.id) && (

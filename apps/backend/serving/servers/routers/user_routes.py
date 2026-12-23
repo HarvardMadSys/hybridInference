@@ -1195,6 +1195,8 @@ async def get_usage(
 
     Supports periods: today, week, month, all. ``today`` and ``month`` start at
     00:00 UTC, when the daily quota resets; ``week`` is the last 7 days.
+    ``usage`` is the account's, reported without an active key too; only the
+    quota's limits and spend need one.
     """
     from serving.storage.pools import DatabaseBusyError
 
@@ -1218,6 +1220,36 @@ async def get_usage(
         )
     max_concurrency = within_tag_cap(int(max_concurrency), tag_concurrency_cap(current_user))
 
+    # The usage is the account's, so it is read whether or not the account has
+    # an active key: Chat needs none, and a revoked key leaves its usage.
+    _zero = {"cost_usd": 0.0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
+    all_usage = {}
+    try:
+        if log_store:
+            period_key = {"today": "today", "week": "week", "month": "month"}.get(period, "alltime")
+            # The period shown, and the month, whose cost is the quota's
+            # spent_month_usd; nothing else is read. Without a key the month
+            # goes unused, but the cached answer is the one a new key gets.
+            all_usage = await log_store.get_user_usage_detail(
+                current_user["user_id"], windows=(period_key, "month")
+            )
+            period_data = all_usage.get(period_key, _zero)
+            spent_month = all_usage.get("month", _zero).get("cost_usd", 0.0)
+        else:
+            period_data = _zero
+            spent_month = 0.0
+    except DatabaseBusyError:
+        # No connection for it in time: a 503 the console retries, not zeros.
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Failed to query usage stats for user_id=%s: %s",
+            current_user["user_id"],
+            exc,
+        )
+        period_data = _zero
+        spent_month = 0.0
+
     # Get user's quota
     key_row = await op_store.get_active_key_by_account(current_user["user_id"])
 
@@ -1236,12 +1268,7 @@ async def get_usage(
                 reset_timezone="UTC",
                 contact_email=_quota_contact(),
             ),
-            usage=UsageStats(
-                requests=0,
-                prompt_tokens=0,
-                completion_tokens=0,
-                cost_usd=0.0,
-            ),
+            usage=UsageStats(**_usage_stats_fields(period_data)),
         )
 
     # The key's copy of the account quota, held to the account's user tags'
@@ -1268,34 +1295,6 @@ async def get_usage(
         else None
     )
     quota_reset_at = _get_daily_quota_reset_at()
-
-    # Fetch usage from log store (for period breakdown) and op store (for today's quota counter)
-    _zero = {"cost_usd": 0.0, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0}
-    all_usage = {}
-    try:
-        if log_store:
-            period_key = {"today": "today", "week": "week", "month": "month"}.get(period, "alltime")
-            # The period shown, and the month, whose cost is the quota's
-            # spent_month_usd; nothing else is read.
-            all_usage = await log_store.get_user_usage_detail(
-                current_user["user_id"], windows=(period_key, "month")
-            )
-            period_data = all_usage.get(period_key, _zero)
-            spent_month = all_usage.get("month", _zero).get("cost_usd", 0.0)
-        else:
-            period_data = _zero
-            spent_month = 0.0
-    except DatabaseBusyError:
-        # No connection for it in time: a 503 the console retries, not zeros.
-        raise
-    except Exception as exc:
-        logger.warning(
-            "Failed to query usage stats for user_id=%s: %s",
-            current_user["user_id"],
-            exc,
-        )
-        period_data = _zero
-        spent_month = 0.0
 
     # Read today's spend from the op store counter — same source used by quota enforcement
     try:

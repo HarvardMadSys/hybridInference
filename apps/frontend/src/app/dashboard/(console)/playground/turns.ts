@@ -57,6 +57,8 @@ export interface Message {
   /** Why the turn did not complete; any partial content is kept alongside. */
   status?: 'error' | 'aborted';
   error?: string;
+  /** The model asked for this reply; the picker may have moved on since. */
+  modelId?: string;
   modelName?: string;
   routing?: RoutingInfo;
 }
@@ -113,6 +115,16 @@ export function requestHistory(messages: Message[]): HistoryMessage[] {
   }
   if (user && !started) history.push({ role: 'user', content: user.content });
   return history;
+}
+
+/**
+ * What the last request carried: everything before the reply it produced,
+ * whether that reply finished, failed or is still streaming. Only that one
+ * reply goes, so a continuation keeps the tool results it was sent with.
+ */
+export function lastRequestHistory(messages: Message[]): HistoryMessage[] {
+  const answered = messages[messages.length - 1]?.role === 'assistant';
+  return requestHistory(answered ? messages.slice(0, -1) : messages);
 }
 
 /** Below this, the reply arrived in one burst (a buffering proxy) and has no measurable rate. */

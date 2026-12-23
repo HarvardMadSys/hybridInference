@@ -184,6 +184,17 @@ describe('buildCode', () => {
     expect(code).toContain("it'\\''s fine");
   });
 
+  it('skips the usage-only chunk, which has no choices, in the Python Chat loop', () => {
+    const code = buildCode('python', 'chat', 'https://gw.example', OPTIONS);
+    expect(code).toContain(
+      [
+        'for chunk in stream:',
+        '    if chunk.choices:',
+        '        print(chunk.choices[0].delta.content or "", end="")',
+      ].join('\n'),
+    );
+  });
+
   it('writes a Python Responses call with instructions and input', () => {
     const code = buildCode('python', 'responses', 'https://gw.example', OPTIONS);
     expect(code).toContain('client.responses.create(');
