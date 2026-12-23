@@ -51,9 +51,12 @@ from typing import TYPE_CHECKING, Any
 import asyncpg
 
 from serving.storage.erasure_fence import validate_or_init_fingerprint
+from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+logger = get_logger(__name__)
 
 #: The general pool's size: unchanged from the single pool it was.
 GENERAL_POOL_MIN_SIZE = 2
@@ -70,6 +73,11 @@ COMMAND_TIMEOUT_SEC = 60
 #: one of its lookups takes, so it trips only on a stalled lookup, which then
 #: gives its connection back rather than keeping it for a minute.
 REQUEST_COMMAND_TIMEOUT_SEC = 5
+
+#: How long closing a pool waits for the connections in use, in seconds. Short:
+#: shutdown closes both pools within a container's stop grace (30 s), after its
+#: log rows and costs are written.
+CLOSE_TIMEOUT_SEC = 5.0
 
 #: How long a request-path lookup waits for a connection. About a thousand
 #: times what one lookup takes, so it trips only when the database or the
@@ -163,10 +171,23 @@ class DatabasePools:
         self.pool = self.request_pool = None
         try:
             if request_pool:
-                await request_pool.close()
+                await _close_pool(request_pool)
         finally:
             if pool:
-                await pool.close()
+                await _close_pool(pool)
+
+
+async def _close_pool(pool: Any) -> None:
+    """Close *pool*, dropping connections still in use after :data:`CLOSE_TIMEOUT_SEC`.
+
+    ``close()`` waits for every connection to be returned, however long its
+    statement runs, and the rest of the shutdown waits behind it.
+    """
+    try:
+        await asyncio.wait_for(pool.close(), CLOSE_TIMEOUT_SEC)
+    except TimeoutError:
+        logger.warning("Database connections were still in use at close; dropping them")
+        pool.terminate()
 
 
 class DatabaseBusyError(RuntimeError):

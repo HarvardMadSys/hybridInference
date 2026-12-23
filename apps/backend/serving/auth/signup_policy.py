@@ -28,15 +28,19 @@ change.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import TYPE_CHECKING
 
 from serving.config.distribution import DistributionConfigError, get_active_distribution_config
 from serving.config.runtime_settings import RuntimeSettings, get_runtime_settings_instance
-from serving.config.settings import get_settings
+from serving.config.settings import get_settings, get_signup_notify_emails
+from serving.utils.email import is_email_enabled, send_new_registration_admin_email
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from fastapi import BackgroundTasks
+
     from serving.storage.base import OperationalStore
 
 # In-process cache for ``signup_allowlist_is_empty`` so the hot signup path
@@ -262,3 +266,33 @@ async def is_domain_allowed(email: str, op_store: OperationalStore) -> bool:
     bare suffix. Empty input or malformed email returns False.
     """
     return await op_store.is_signup_domain_allowed(email)
+
+
+async def notify_admins_of_signup(
+    background_tasks: BackgroundTasks,
+    *,
+    user_email: str,
+    user_name: str | None,
+    user_id: str,
+    use_case: str | None,
+) -> None:
+    """Mail the configured recipients that a new account waits for approval.
+
+    They are ``SIGNUP_NOTIFY_EMAILS`` when set, otherwise ``ADMIN_EMAILS``, so
+    they may be a subset of the administrators or a shared inbox. The
+    ``signup_admin_notify_enabled`` setting turns the mail off.
+    """
+    enabled = get_settings().signup_admin_notify_enabled
+    with contextlib.suppress(RuntimeError, KeyError):
+        enabled = await get_runtime_settings_instance().get_bool("signup_admin_notify_enabled")
+    if not enabled or not is_email_enabled():
+        return
+    for notify_email in get_signup_notify_emails():
+        background_tasks.add_task(
+            send_new_registration_admin_email,
+            to_email=notify_email,
+            user_email=user_email,
+            user_name=user_name,
+            user_id=user_id,
+            use_case=use_case,
+        )

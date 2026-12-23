@@ -226,13 +226,11 @@ function StatsBody({ stats }: { stats: PublicStats }) {
   const withheld = fill(t('stats.withheld', 'fewer than {count}'), {
     count: String(thresholds.min_public_accounts),
   });
-  const continents = Object.keys(CONTINENTS)
-    .map((code) => ({
-      code,
-      name: f.continent(code),
-      rows: countries.all.filter((c) => c.continent === code),
-    }))
-    .filter((c) => c.rows.length > 0);
+  const continents = CONTINENTS.map((code) => ({
+    code,
+    name: f.continent(code),
+    rows: countries.all.filter((c) => c.continent === code),
+  })).filter((c) => c.rows.length > 0);
   const agentProducts = agents.products.filter((p) => p.kind === 'coding' || p.kind === 'general');
   const chatApps = agents.products.filter((p) => p.kind === 'chat');
   // The tiles count everything recorded; the charts cover the window. A snapshot

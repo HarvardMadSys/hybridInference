@@ -18,14 +18,16 @@ def create_test_user(**overrides: Any) -> dict[str, Any]:
         User data dict suitable for database insertion
     """
     user_id = generate_ulid()
-    email = f"test_{user_id[:8]}@signuptest.dev"
+    # The end of the id is random; its start is the time, the same for a second.
+    tag = user_id[-12:].lower()
+    email = f"test_{tag}@signuptest.dev"
 
     defaults = {
         "id": user_id,
         "email": email,
         "password": "SecurePass123!",  # Plain text for testing
         "password_hash": hash_password("SecurePass123!"),
-        "user_name": f"Test User {user_id[:8]}",
+        "user_name": f"Test User {tag}",
         "status": "active",
         "email_verified": True,
         "created_at": datetime.now(UTC),

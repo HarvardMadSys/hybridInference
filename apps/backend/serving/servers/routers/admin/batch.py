@@ -46,7 +46,8 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
-from serving.servers.routers.files import require_prompts_readable
+from serving.servers.routers.admin._common import is_canonical_model
+from serving.servers.routers.files import epoch, require_prompts_readable
 from serving.utils.logging import get_logger
 
 router = APIRouter(prefix="/admin")
@@ -57,14 +58,6 @@ _STATUS_PATTERN = f"^({'|'.join(get_args(BatchStatus))})$"
 #: The console's groups of those statuses (``renderers.display_category``),
 #: and every finished batch whatever its group.
 _CATEGORY_PATTERN = f"^({'|'.join((*CATEGORIES, FINISHED))})$"
-
-
-def _is_canonical_model(model_id: str, route: Any) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
 
 
 def _item(
@@ -104,7 +97,7 @@ async def list_batch_model_limits(
     model_ids = {
         model_id
         for model_id, route in services.router.routes.items()
-        if _is_canonical_model(model_id, route)
+        if is_canonical_model(model_id, route)
     }
     model_ids.update(overrides, stats)
 
@@ -139,7 +132,7 @@ async def update_batch_model_limit(
     new = payload.max_concurrency
     async with model_router_transition_lock(services, model_id):
         route = services.router.routes.get(model_id)
-        routed = route is not None and _is_canonical_model(model_id, route)
+        routed = route is not None and is_canonical_model(model_id, route)
         if not routed and new is not None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
         old = (await batch_store.list_model_limits()).get(model_id)
@@ -230,7 +223,7 @@ async def list_all_batches(
         batch["activity"] = (
             None
             if counts is None
-            else {**counts, "next_attempt_at": _epoch(counts["next_attempt_at"])}
+            else {**counts, "next_attempt_at": epoch(counts["next_attempt_at"])}
         )
     return {
         "object": "list",
@@ -284,10 +277,6 @@ HEALTH_SEEN_SECONDS = 30.0
 
 #: The statuses a batch item has.
 _ITEM_STATUS_PATTERN = "^(queued|running|completed|failed|cancelled|expired)$"
-
-
-def _epoch(value: Any) -> int | None:
-    return int(value.timestamp()) if value is not None else None
 
 
 def _lab_paused(services: Any, model_id: str) -> bool:
@@ -387,13 +376,13 @@ async def batch_health(
         # lab route batch work may use counts: under another router strategy
         # its engine never takes the model's batch work.
         row["lab_routes"] = _lab_routes(services, canonical)
-        row["oldest_ready_at"] = _epoch(row["oldest_ready_at"])
-        row["next_retry_at"] = _epoch(row["next_retry_at"])
+        row["oldest_ready_at"] = epoch(row["oldest_ready_at"])
+        row["next_retry_at"] = epoch(row["next_retry_at"])
     for row in health["workers"]:
-        row["lease_expires_at"] = _epoch(row["lease_expires_at"])
-        row["seen_at"] = _epoch(row["seen_at"])
+        row["lease_expires_at"] = epoch(row["lease_expires_at"])
+        row["seen_at"] = epoch(row["seen_at"])
     for row in health["paused"]:
-        row["until"] = _epoch(row["until"])
+        row["until"] = epoch(row["until"])
     scheduler = getattr(services, "batch_scheduler", None)
     return {
         "generated_at": int(time.time()),
@@ -442,7 +431,7 @@ async def admin_batch_items(
     )
     for item in page:
         for key in ("next_attempt_at", "lease_expires_at", "started_at", "completed_at"):
-            item[key] = _epoch(item[key])
+            item[key] = epoch(item[key])
     breakdown = await batch_store.item_breakdown(batch_id) if after == 0 else None
     return {
         "generated_at": int(time.time()),
@@ -515,8 +504,7 @@ async def admin_batch_requests(
             },
         )
     for item in page:
-        completed = item.get("completed_at")
-        item["completed_at"] = int(completed.timestamp()) if completed is not None else None
+        item["completed_at"] = epoch(item.get("completed_at"))
     return {
         "object": "list",
         "data": page,
@@ -533,21 +521,40 @@ async def admin_cancel_batch(
     op_store=Depends(get_operational_store),
     batch_store=Depends(get_batch_store),
 ) -> dict[str, Any]:
-    """Cancel any user's batch (audited as ``batch.jobs.cancel``)."""
-    if batch_store is None:
+    """Cancel any user's batch (audited as ``batch.jobs.cancel``).
+
+    The row is written before the cancel, which cannot be taken back, as
+    ``files.audited_change`` does: a cancel whose row cannot be written is not
+    made.
+    """
+    if batch_store is None or op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
     from serving.servers.routers.batch_console import batch_view
 
-    row = await batch_store.cancel_batch(batch_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    not_found = HTTPException(status_code=404, detail=f"Batch '{batch_id}' not found")
+    batch = await batch_store.get_batch(batch_id)
+    if batch is None:
+        raise not_found
     # The batch's owner is the affected user, so the row is about them (and
     # their erasure takes it); which batch is in the details.
+    target = AuditTarget.user(batch["user_id"])
     await log_admin_action(
         op_store,
         action="batch.jobs.cancel",
         actor=actor,
-        target=AuditTarget.user(row["user_id"]),
+        target=target,
         details={"batch_id": batch_id},
     )
+    row = await batch_store.cancel_batch(batch_id)
+    if row is None:
+        # Deleted meanwhile.
+        await log_admin_action(
+            op_store,
+            action="batch.jobs.cancel",
+            actor=actor,
+            target=target,
+            details={"batch_id": batch_id, "error": "not made (HTTP 404)"},
+            success=False,
+        )
+        raise not_found
     return batch_view(row)

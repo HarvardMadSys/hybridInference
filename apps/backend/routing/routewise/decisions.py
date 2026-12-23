@@ -86,6 +86,10 @@ class RoutingTrace:
     # Separate from ``admission_refused`` because these are capacity, not health:
     # nothing was sent, so this must not be reported as a provider fault.
     capacity_refused: set[str] = field(default_factory=set)
+    # Quota endpoints the most recent solve dropped because no usage snapshot has
+    # been read from their provider yet. Transient like the two above, but named
+    # apart: one that persists means the usage source is wrong or unreachable.
+    quota_unread: set[str] = field(default_factory=set)
     # Endpoints inside this dispatch's range that the most recent solve dropped
     # because they do not accept the request's input modalities. Never a fault
     # and never a disposition of its own: read only to name them in the error a

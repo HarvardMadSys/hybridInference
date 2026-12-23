@@ -57,16 +57,6 @@ export function statusLabel(status: BatchStatus, t: Translate): string {
   return labels[status] ?? status;
 }
 
-/** Done / total: completed, failed and cancelled requests are done. */
-export function progress(batch: ConsoleBatch): { done: number; total: number; failed: number } {
-  const counts = batch.request_counts;
-  return {
-    done: counts.completed + counts.failed + batch.cancelled,
-    total: counts.total,
-    failed: counts.failed,
-  };
-}
-
 /**
  * A batch's requests by outcome, the same for every batch: `failed` counts
  * expired ones too, so they are taken out of it here and shown on their own.

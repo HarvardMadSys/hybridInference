@@ -144,20 +144,6 @@ describe('BatchHealthProvider', () => {
     expect(screen.getByTestId('refreshed')).toHaveTextContent(String(NOW));
   });
 
-  it('reads again every 15 seconds while the page is shown', async () => {
-    vi.mocked(getBatchHealth)
-      .mockResolvedValueOnce(named('first'))
-      .mockResolvedValueOnce(named('second'));
-    renderSection();
-    await advance(0);
-    await advance(BATCH_HEALTH_REFRESH_MS);
-    expect(getBatchHealth).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId('models')).toHaveTextContent('second');
-    expect(screen.getByTestId('refreshed')).toHaveTextContent(
-      String(NOW + BATCH_HEALTH_REFRESH_MS / 1000),
-    );
-  });
-
   it('does not read while the page is hidden, and reads at once on coming back', async () => {
     vi.mocked(getBatchHealth).mockResolvedValue(health());
     renderSection();

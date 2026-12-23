@@ -486,7 +486,7 @@ async def test_a_password_signs_no_member_in_whatever_the_status_of_the_organiza
 
     Each account that a suspension reaches signs in through single sign-on
     only, so the route refuses it as a wrong password before it reads a status
-    (the organization record §4.4). The answer is the same with and without
+    (docs/operator/organizations.md). The answer is the same with and without
     the suspension, and no session is made.
     """
     root, headers, _ = await _platform_admin(app, store)

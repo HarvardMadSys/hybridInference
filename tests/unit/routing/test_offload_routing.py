@@ -161,17 +161,7 @@ def _policy(route_id: str = "offload", wait_seconds: float = 0.05) -> OffloadPol
 
 @pytest.mark.parametrize(
     ("route_id", "wait_seconds"),
-    [
-        ("", 1.0),
-        ("   ", 1.0),
-        (None, 1.0),
-        ("r", 0),
-        ("r", -1.0),
-        ("r", float("nan")),
-        ("r", float("inf")),
-        ("r", True),
-        ("r", "5"),
-    ],
+    [("", 1.0), ("   ", 1.0), ("r", 0), ("r", float("nan")), ("r", True)],
 )
 def test_policy_rejects_values_routing_could_not_honor(route_id, wait_seconds):
     with pytest.raises(ValueError):

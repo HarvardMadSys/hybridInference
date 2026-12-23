@@ -44,11 +44,12 @@ use is treated as shared.
 The pure part (:class:`DuplicateAccountScan`) needs no database and is unit
 tested. :func:`gather_duplicate_scan` reads the tables over an asyncpg
 connection and runs it, giving a :class:`ScannedWindow` that reports at any
-``min_score`` and ``limit``; :func:`scan_duplicate_accounts` does both at once.
+``min_score`` and ``limit``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from collections import defaultdict
@@ -248,6 +249,20 @@ def _components(pairs: Iterable[Pair], keep: Callable[[Pair], bool]) -> list[set
     return sets.groups()
 
 
+def _address_keys() -> Callable[[str | None], str | None]:
+    """:func:`address_key` for one pass over the rows, which repeat few addresses many times."""
+    keys: dict[str | None, str | None] = {}
+
+    def key_of(raw: str | None) -> str | None:
+        try:
+            return keys[raw]
+        except KeyError:
+            key = keys[raw] = address_key(raw)
+            return key
+
+    return key_of
+
+
 def _utc_hour(value: datetime) -> datetime:
     """*value* as a naive UTC datetime: what ``timestamp AT TIME ZONE 'UTC'`` gives."""
     if value.tzinfo is not None:
@@ -319,10 +334,11 @@ class DuplicateAccountScan:
         self.seen: set[str] = set()
 
         presences: dict[str, dict[str, _Presence]] = defaultdict(dict)
+        key_of = _address_keys()
 
         def presence(user_id: str, raw: str | None) -> _Presence | None:
             self._saw(user_id)
-            key = address_key(raw)
+            key = key_of(raw)
             if key is None:
                 return None
             return presences[key].setdefault(user_id, _Presence())
@@ -437,6 +453,7 @@ class DuplicateAccountScan:
         window, since whether a client is uncommon depends on all of them.
         """
         candidates = self.candidates
+        key_of = _address_keys()
         by_address: dict[str, dict[str, set[datetime]]] = defaultdict(lambda: defaultdict(set))
         active_hours: dict[str, set[datetime]] = defaultdict(set)
         for user_id, raw, hour, _count in hours:
@@ -444,7 +461,7 @@ class DuplicateAccountScan:
                 continue
             hour = _utc_hour(hour)
             active_hours[user_id].add(hour)
-            key = address_key(raw)
+            key = key_of(raw)
             if key is not None:
                 by_address[user_id][key].add(hour)
         profiles = {
@@ -565,12 +582,16 @@ class DuplicateAccountScan:
         """
         weights = self._weights()
         groups, oversized = self.groups()
+        # The groups share no account, so each pair is inside one of them at most.
+        group_of = {user_id: i for i, members in enumerate(groups) for user_id in members}
+        inside: list[list[Pair]] = [[] for _ in groups]
+        for pair in self.pairs:
+            group = group_of.get(pair[0])
+            if group is not None and group == group_of.get(pair[1]):
+                inside[group].append(pair)
         listed: list[dict[str, Any]] = []
-        for members in groups:
-            inner = sorted(
-                (pair for pair in self.pairs if pair[0] in members and pair[1] in members),
-                key=lambda pair: (-weights[pair], pair),
-            )
+        for members, inner in zip(groups, inside, strict=True):
+            inner.sort(key=lambda pair: (-weights[pair], pair))
             score = sum(weights[pair] for pair in inner)
             if score < min_score:
                 continue
@@ -862,22 +883,10 @@ async def gather_duplicate_scan(
     """
     since = (now or datetime.now(UTC)) - timedelta(days=days)
     async with conn.transaction(isolation="repeatable_read", readonly=True):
-        scan = await _gather(_budgeted(conn, budget_sec), since=since)
+        scan, activity = await _gather(_budgeted(conn, budget_sec), since=since)
+    # Hundreds of thousands of rows can take seconds, and need the database no more.
+    await asyncio.to_thread(activity)
     return ScannedWindow(days=days, since=since, scan=scan)
-
-
-async def scan_duplicate_accounts(
-    conn: asyncpg.Connection,
-    *,
-    days: int = DEFAULT_DAYS,
-    min_score: int = MERGE_THRESHOLD,
-    limit: int = DEFAULT_LIMIT,
-    now: datetime | None = None,
-    budget_sec: float = SCAN_BUDGET_SEC,
-) -> dict[str, Any]:
-    """:func:`gather_duplicate_scan`, reported at *min_score* and *limit*."""
-    window = await gather_duplicate_scan(conn, days=days, now=now, budget_sec=budget_sec)
-    return window.report(min_score=min_score, limit=limit)
 
 
 def _budgeted(conn: asyncpg.Connection, budget_sec: float) -> Callable[..., Any]:
@@ -898,7 +907,10 @@ def _budgeted(conn: asyncpg.Connection, budget_sec: float) -> Callable[..., Any]
     return fetch
 
 
-async def _gather(fetch: Callable[..., Any], *, since: datetime) -> DuplicateAccountScan:
+async def _gather(
+    fetch: Callable[..., Any], *, since: datetime
+) -> tuple[DuplicateAccountScan, Callable[[], None]]:
+    """The scan with its links drawn, and the call that adds the activity read for it."""
     signups = await fetch(_SIGNUPS_SQL, since)
     logins = await fetch(_LOGINS_SQL, since)
     requests = await fetch(_REQUESTS_SQL, since)
@@ -939,8 +951,11 @@ async def _gather(fetch: Callable[..., Any], *, since: datetime) -> DuplicateAcc
     )
     candidates = sorted(scan.candidates)
     hours = await fetch(_HOURS_SQL, candidates, since) if candidates else []
-    scan.add_activity(
-        hours=[(r["user_id"], r["ip"], r["hour"], r["requests"]) for r in hours],
-        clients=[(r["user_id"], r["client"], r["requests"]) for r in by_client],
-    )
-    return scan
+
+    def activity() -> None:
+        scan.add_activity(
+            hours=((r["user_id"], r["ip"], r["hour"], r["requests"]) for r in hours),
+            clients=((r["user_id"], r["client"], r["requests"]) for r in by_client),
+        )
+
+    return scan, activity

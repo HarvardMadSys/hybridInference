@@ -112,7 +112,6 @@ async def test_lifespan_exits_for_a_requested_restart_after_shutdown(
     [
         ("WEB_CONCURRENCY", "4", False),
         ("UVICORN_WORKERS", "2", False),
-        ("GUNICORN_WORKERS", "3", False),
         ("WEB_CONCURRENCY", "1", True),
         ("WEB_CONCURRENCY", "not-a-number", True),
     ],

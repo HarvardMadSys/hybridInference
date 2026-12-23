@@ -332,7 +332,8 @@ same model.
 on routes: `provider_type: on_demand | quota | concurrency`, `pricing:`,
 `quota: {limit}` with a `quota_source:`, `concurrency: {limit}`, and
 `quota_pool:` / `concurrency_pool:` ids for routes that share a subscription.
-A resource limit in `router_params:` fails at boot. The retired keys
+A model with a resource limit in `router_params:` is skipped at startup and
+logged. The retired keys
 `prefill_load_routing_enabled`, `prefill_load_scale_ms_per_1k`,
 `prefill_load_max_penalty_ms` and `latency_min_samples` are ignored with a
 warning; remove them.
@@ -390,8 +391,9 @@ DELETE /admin/routewise/model-settings/{key}?model_id=<model-id>
 ```
 
 Aliases use their canonical model's settings, and `DELETE` restores the
-inherited value. `GET`/`PATCH /admin/routewise/settings` sets the fallback for
-models with no override or `router_params:` value.
+inherited value. `PATCH /admin/routewise/settings/{key}` sets the fallback for
+models with no override or `router_params:` value;
+`GET /admin/routewise/settings` lists the fallbacks.
 
 ## Nimbus admission
 
@@ -801,7 +803,7 @@ Admin routing endpoints, all requiring admin authentication:
 | `GET /admin/routing` | The weight distribution, including unpublished routes. |
 | `GET /admin/routing/provider-routes` | Every served route per model, tagged `source: yaml`, `override` or `runtime`; `.../{model_id}` for one model. |
 | `POST /admin/routing/provider-route-models` | Create a runtime model with its first route. |
-| `POST /admin/routing/provider-route-candidates/{model_id}` | Add a route to a model; `PATCH` and `DELETE` on `.../{model_id}/{route_id}` edit or remove it. |
+| `POST /admin/routing/provider-route-candidates/{model_id}` | Add a route to a model; `PATCH` and `DELETE` on `.../{model_id}/{route_id}` edit or remove it. `DELETE` also removes a stored route that can't be built, its key or provider gone, which the route list leaves out. |
 | `PUT /admin/routing/provider-routes/{model_id}/{route_id}` | Retarget a registry route; `DELETE` restores the YAML route. |
 | `PATCH /admin/routing/provider-route-states/{model_id}/{route_id}` | Disable or enable a route; a disabled route keeps its weights but gets no traffic. |
 | `PATCH /admin/routing/provider-route-batch/{model_id}/{route_id}` | Allow or forbid batch work on a route, or follow its locality (`null`); see [Which routes batch work may use](batches.md#which-routes-batch-work-may-use). |

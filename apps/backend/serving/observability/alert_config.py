@@ -1,4 +1,4 @@
-"""Alert document schemas and reference expansion, with an explicit legacy file reader."""
+"""Alert document schemas and reference expansion."""
 
 from __future__ import annotations
 
@@ -403,12 +403,12 @@ class UserOverrun(BaseModel):
     #: stops spending at the cap, so any role threshold above it is unreachable
     #: while one below it fires on users who were never refused anything.
     #:
-    #: The field stays anyway, rather than being deleted: every deployment's
-    #: ``alerts.yaml`` still sets it, and the value would then be swallowed by
+    #: The field stays anyway, rather than being deleted: a stored
+    #: ``ALERT_RULES`` document may still set it, and the value would then be swallowed by
     #: pydantic's default ``extra="ignore"`` — an operator would go on tuning a
     #: number that no longer exists, with nothing to tell them. Keeping it
     #: parsed and documented as inert is the honest version of that. Deleting
-    #: it from a deployment's YAML is safe and changes nothing.
+    #: it from a stored document is safe and changes nothing.
     thresholds_per_role: dict[str, float] = Field(
         default_factory=lambda: {
             "free": 5.0,

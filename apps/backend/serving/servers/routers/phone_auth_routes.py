@@ -16,10 +16,16 @@ from serving.auth.browser_sessions import (
     complete_sign_in,
     email_verification_required,
     hash_refresh_token,
+    identity_unverified,
+    login_response,
     prepare_sign_in,
 )
-from serving.auth.signup_policy import allowlist_is_empty, is_public_signup_enabled
-from serving.config.settings import get_signup_notify_emails, settings
+from serving.auth.signup_policy import (
+    allowlist_is_empty,
+    is_public_signup_enabled,
+    notify_admins_of_signup,
+)
+from serving.config.settings import settings
 from serving.exceptions import AccountSuspendedError
 from serving.schemas_auth import (
     LoginResponse,
@@ -30,7 +36,6 @@ from serving.schemas_auth import (
     PhoneSignupResponse,
     PhoneUnbindRequest,
     PhoneVerifyRequest,
-    UserInfo,
 )
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import (
@@ -47,7 +52,6 @@ from serving.storage.phone_auth import (
 )
 from serving.utils.email import (
     is_email_enabled,
-    send_new_registration_admin_email,
     send_phone_bound_email,
 )
 from serving.utils.jwt import (
@@ -55,12 +59,11 @@ from serving.utils.jwt import (
     create_refresh_token,
     generate_session_id,
     generate_ulid,
-    get_access_token_expire_minutes,
     get_refresh_token_expire_days,
 )
 from serving.utils.logging import get_logger
 from serving.utils.login_rate_limit import refusal_worth_recording
-from serving.utils.phone_auth import hash_phone_code, phone_identity_unverified
+from serving.utils.phone_auth import hash_phone_code
 from serving.utils.request_ip import get_client_ip, get_client_ip_info, normalize_ip_bucket
 from serving.utils.signup_rate_limit import check_and_record_signup
 from serving.utils.sms import is_sms_enabled, send_verification_sms
@@ -293,25 +296,14 @@ async def phone_signup(
     )
     if not created:
         raise HTTPException(409, "Registration failed. Please try again.")
-    notify_admins = settings.signup_admin_notify_enabled
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        notify_admins = await get_runtime_settings_instance().get_bool(
-            "signup_admin_notify_enabled"
+    if status == "pending_approval":
+        await notify_admins_of_signup(
+            background_tasks,
+            user_email=body.phone,
+            user_name=body.user_name,
+            user_id=user_id,
+            use_case=body.use_case,
         )
-    except (RuntimeError, KeyError):
-        pass
-    if status == "pending_approval" and notify_admins and is_email_enabled():
-        for notify_email in get_signup_notify_emails():
-            background_tasks.add_task(
-                send_new_registration_admin_email,
-                to_email=notify_email,
-                user_email=body.phone,
-                user_name=body.user_name,
-                user_id=user_id,
-                use_case=body.use_case,
-            )
     # Registration is unauthenticated: the requester is anonymous, and the
     # account it created is the target.
     await log_admin_action(
@@ -387,10 +379,7 @@ async def phone_login(
         if user["status"] == "pending_approval":
             raise HTTPException(403, "Your registration is pending admin approval.")
         raise HTTPException(403, "Account is not active. Please contact support.")
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user.get("email") and not user.get("email_verified")
-    ) or phone_identity_unverified(user):
+    if identity_unverified(user, require_verification=await email_verification_required()):
         await record("failure", "identity_unverified")
         raise HTTPException(403, "Please verify your account's email before logging in.")
     if not user.get("phone_verified"):
@@ -441,26 +430,7 @@ async def phone_login(
         auth_session_id=auth_session_id,
         request=request,
     )
-    return LoginResponse(
-        access_token=token,
-        expires_in=get_access_token_expire_minutes() * 60,
-        user=UserInfo(
-            id=user["id"],
-            email=user.get("email"),
-            login_name=user.get("login_name"),
-            phone=user.get("phone"),
-            phone_verified=user.get("phone_verified", False),
-            has_password=bool(user.get("password_hash")),
-            user_name=user.get("user_name"),
-            role=user_role,
-            status=user["status"],
-            email_verified=user.get("email_verified", False),
-            is_admin=user_role == "admin",
-            created_at=user["created_at"],
-            last_login_at=datetime.now(UTC),
-            research_consent_required=await research_consent.consent_pending(op_store, user),
-        ),
-    )
+    return await login_response(op_store, user, access_token=token, role=user_role)
 
 
 @router.post("/bind")

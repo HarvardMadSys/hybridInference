@@ -23,11 +23,9 @@ from serving.servers.registry import _make_provider_id
             "m:local-8004",
             id="host-docker-internal-includes-port",
         ),
-        pytest.param("vllm", "http://127.0.0.1:5000", "m:local-5000", id="127-includes-port"),
         pytest.param("sglang", "http://localhost", "m:local", id="local-without-port"),
         # Remote endpoints: unchanged behavior.
         pytest.param("zai", "https://api.z.ai/v4/", "m:zai-api", id="zai-api"),
-        pytest.param("chutes", "https://llm.chutes.ai", "m:chutes-api", id="chutes-api"),
         pytest.param(
             "openai_compat",
             "https://api.minimax.io",

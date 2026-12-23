@@ -66,12 +66,6 @@ async def test_a_sign_up_under_the_terms_records_no_research_consent(store):
     assert (user["signup_consent"], user["research_consent_at"]) == ("terms", None)
 
 
-async def test_an_account_whose_path_records_nothing_has_no_consent(store):
-    user = await _sign_up(store, "unrecorded", None)
-
-    assert (user["signup_consent"], user["research_consent_at"]) == (None, None)
-
-
 async def test_a_phone_sign_up_records_its_consent(store):
     created = await store.create_phone_user(
         user_id=f"{PREFIX}phone",

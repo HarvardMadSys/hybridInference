@@ -9,6 +9,7 @@ from tests.fixtures.model_catalog import register_models_file
 if TYPE_CHECKING:
     from pathlib import Path
 
+from routing.config import load_routing_config
 from routing.manager import RoutingManager
 from routing.routers import FixedRouter
 
@@ -55,8 +56,8 @@ def test_apply_keeps_alias_and_canonical_route_in_sync(tmp_path: Path):
     assert registered == 2
     assert router.routes["canonical-model"] is router.routes["alias-model"]
 
-    manager = RoutingManager(router, routing_path)
-    manager.load()
+    manager = RoutingManager(router)
+    manager.load_config(load_routing_config(routing_path))
     updated = manager.apply()
     assert updated == 1
 
@@ -116,8 +117,8 @@ def test_apply_renormalizes_when_routing_yaml_covers_subset(tmp_path: Path):
     registered, _infos = register_models_file(router, models_path)
     assert registered == 1
 
-    manager = RoutingManager(router, routing_path)
-    manager.load()
+    manager = RoutingManager(router)
+    manager.load_config(load_routing_config(routing_path))
     manager.apply()
 
     weights = [w for _, w in router.routes["m"].adapters]

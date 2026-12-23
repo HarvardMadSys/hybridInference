@@ -64,9 +64,12 @@ async def pool():
         await pool.close()
 
 
-async def _records(pool, *, research_consent: bool) -> list[dict]:
+async def _records(pool, *, research_consent: bool, include_content: bool = False) -> list[dict]:
     filters = export.ExportFilters(
-        start_time=DAY[0], end_time=DAY[1], research_consent=research_consent
+        start_time=DAY[0],
+        end_time=DAY[1],
+        research_consent=research_consent,
+        include_content=include_content,
     )
     store = AsyncMock()
     response = await export._export_response(
@@ -110,3 +113,26 @@ async def test_a_research_export_names_accounts_by_id_alone(pool):
     }
     # The export that is not for research keeps naming them.
     assert ("Ada", "consented@example.edu") in {(r["user_name"], r["user_email"]) for r in plain}
+
+
+async def test_a_research_export_with_content_carries_no_client_address(pool):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE api_logs SET metadata = $2::jsonb, request_payload = $3::jsonb "
+            "WHERE request_id = $1",
+            f"{REQUESTS}at",
+            json.dumps({"ip": "203.0.113.7", "surface": "anthropic_messages"}),
+            json.dumps({"user": "ada@example.edu", "temperature": 0}),
+        )
+
+    def _content(records: list[dict]) -> tuple[dict, dict]:
+        [record] = [r for r in records if r["request_id"] == f"{REQUESTS}at"]
+        return record["metadata"], record["request_payload"]
+
+    research = await _records(pool, research_consent=True, include_content=True)
+    plain = await _records(pool, research_consent=False, include_content=True)
+    assert _content(research) == ({"surface": "anthropic_messages"}, {"temperature": 0})
+    assert _content(plain) == (
+        {"ip": "203.0.113.7", "surface": "anthropic_messages"},
+        {"user": "ada@example.edu", "temperature": 0},
+    )

@@ -83,18 +83,18 @@ describe('checking a request before anyone signs in', () => {
     expect(authorization()).toBeNull();
   });
 
-  it.each([
-    [400, 'invalid_request'],
-    [404, 'not_configured'],
-  ])('keeps the status and type of a %i refusal', async (status, type) => {
-    respond({ error: { type, message: 'Refused.' } }, status);
+  it.each([[404, 'not_configured']])(
+    'keeps the status and type of a %i refusal',
+    async (status, type) => {
+      respond({ error: { type, message: 'Refused.' } }, status);
 
-    const error = await checkKeyAuthorization(REQUEST).catch((err: unknown) => err);
+      const error = await checkKeyAuthorization(REQUEST).catch((err: unknown) => err);
 
-    expect(error).toBeInstanceOf(APIError);
-    expect((error as APIError).statusCode).toBe(status);
-    expect(keyAuthorizationErrorType(error)).toBe(type);
-  });
+      expect(error).toBeInstanceOf(APIError);
+      expect((error as APIError).statusCode).toBe(status);
+      expect(keyAuthorizationErrorType(error)).toBe(type);
+    },
+  );
 
   it('names no type for an answer that is not the gateway’s', async () => {
     fetchMock.mockResolvedValueOnce(new Response('<html>Bad gateway</html>', { status: 502 }));

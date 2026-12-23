@@ -258,7 +258,7 @@ async def test_native_request_cost_reaches_ledger_and_logs_its_usd_equivalent():
         ),
         upstream_cost_usd=0.12,
     )
-    result = await tracker.schedule_increment(
+    result = tracker.charge(
         user_id="native-user",
         routing=routing,
         prompt_tokens=1_000_000,
@@ -330,7 +330,7 @@ async def test_source_cost_uses_frozen_native_snapshot_and_does_not_cache_across
     monkeypatch.setattr(spend_ledger.SpendLedger, "record", spy)
 
     with req_ctx.push(pricing_snapshot=old, pricing_time=datetime(2026, 10, 23, 2, tzinfo=UTC)):
-        first = await tracker.schedule_increment(
+        first = tracker.charge(
             user_id="native-user",
             routing=routing,
             prompt_tokens=1_000_000,
@@ -339,7 +339,7 @@ async def test_source_cost_uses_frozen_native_snapshot_and_does_not_cache_across
         assert lookup.raw_dict_for_routing(routing)["prompt"] == "2"
         assert first.pricing.prompt_price == 2
     with req_ctx.push(pricing_snapshot=current, pricing_time=datetime(2026, 10, 23, 5, tzinfo=UTC)):
-        second = await tracker.schedule_increment(
+        second = tracker.charge(
             user_id="native-user",
             routing=routing,
             prompt_tokens=1_000_000,

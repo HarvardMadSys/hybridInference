@@ -112,7 +112,7 @@ def _model_queued_answer(retry_after: float) -> BaseException:
     return error
 
 
-@pytest.mark.parametrize("status", [401, 402, 407])
+@pytest.mark.parametrize("status", [401, 402])
 @pytest.mark.parametrize("target", ["chat", "messages", "responses"])
 async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_target(target, status):
     # The model's provider refused the operator's account (a revoked provider
@@ -149,7 +149,36 @@ async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_tar
     assert result.retryable is True
 
 
-@pytest.mark.parametrize("status", [401, 402, 407])
+@pytest.mark.parametrize("target", ["messages", "responses"])
+async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out(target):
+    # ``aiohttp.ConnectionTimeoutError`` is a ``TimeoutError`` too, but nothing
+    # was sent: the item is retried, not failed at once as one whose generation
+    # ran past its limit. The chat target is in test_batch_dispatch.py.
+    import aiohttp
+
+    app, services, upstream, _ = _setup()
+
+    async def unreachable(messages: list[dict[str, Any]], **params: Any) -> dict:
+        raise aiohttp.ConnectionTimeoutError("Connection timeout to host")
+
+    upstream.chat_completion = unreachable  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-connect",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert result.error["code"] == "upstream_error"
+    assert result.timed_out is False
+    assert result.retryable is True
+
+
+@pytest.mark.parametrize("status", [401, 402])
 async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(status):
     # The same refusal on the embeddings target, which relays the provider's
     # status as "Embedding service error".
@@ -512,15 +541,15 @@ async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatc
     upstream.config.pricing = PRICING
     from serving.servers.routers import completions_cost
 
-    original = completions_cost.CostTracker.schedule_increment
+    original = completions_cost.CostTracker.charge
 
-    async def unpriced(self, **kwargs):
+    def unpriced(self, **kwargs):
         from serving.batch.attempts import observe_billing
 
         observe_billing(cost_usd=None)
         return kwargs["routing"]
 
-    monkeypatch.setattr(completions_cost.CostTracker, "schedule_increment", unpriced)
+    monkeypatch.setattr(completions_cost.CostTracker, "charge", unpriced)
     try:
         result = await dispatch_item(
             app=app,
@@ -531,13 +560,9 @@ async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatc
             target="chat",
         )
     finally:
-        monkeypatch.setattr(completions_cost.CostTracker, "schedule_increment", original)
+        monkeypatch.setattr(completions_cost.CostTracker, "charge", original)
     assert result.error is None
     assert (result.cost_status, result.cost_usd) == ("unknown", None)
-
-
-def test_each_target_has_an_executor():
-    assert set(dispatch._EXECUTORS) == {"chat", "embeddings", "messages", "responses"}
 
 
 @pytest.mark.parametrize("target", sorted(dispatch._EXECUTORS))

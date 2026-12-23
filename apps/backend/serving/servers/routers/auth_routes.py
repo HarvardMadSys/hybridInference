@@ -24,6 +24,7 @@ from serving.auth.browser_sessions import (
     hash_refresh_token,
     identity_unverified,
     issue_account_token,
+    login_response,
     prepare_sign_in,
     repeated_session_cookie,
     resolve_browser_session,
@@ -38,8 +39,9 @@ from serving.auth.signup_policy import (
     allowlist_is_empty,
     is_domain_allowed,
     is_public_signup_enabled,
+    notify_admins_of_signup,
 )
-from serving.config.settings import get_signup_notify_emails, is_admin_email, settings
+from serving.config.settings import is_admin_email
 from serving.exceptions import (
     WRONG_CREDENTIALS_DETAIL,
     AccountSuspendedError,
@@ -68,7 +70,6 @@ from serving.schemas_auth import (
     SignupRequest,
     SignupResponse,
     SwitchAccountRequest,
-    UserInfo,
     VerifyEmailRequest,
     VerifyEmailResponse,
 )
@@ -90,7 +91,6 @@ from serving.utils.email import (
     send_account_deleted_email,
     send_bind_email_verification,
     send_email_changed_email,
-    send_new_registration_admin_email,
     send_sso_sign_in_email,
     send_verification_email,
 )
@@ -110,7 +110,6 @@ from serving.utils.login_rate_limit import (
     refusal_worth_recording,
 )
 from serving.utils.mail_rate_limit import MailKind, check_and_record_mail_request
-from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip_info
 from serving.utils.signup_rate_limit import check_and_record_signup
 from serving.utils.turnstile import verify_turnstile_token
@@ -132,14 +131,6 @@ _SIGNUP_CONFLICT = "Registration failed. Please try again."
 
 #: The unique constraint on ``users.email``, created by the migrations.
 _USERS_EMAIL_KEY = "users_email_key"
-
-
-def get_base_url(request: Request) -> str:
-    """Return the configured ``BASE_URL`` or fall back to the request scheme+host."""
-    base_url = settings.base_url
-    if base_url:
-        return base_url.rstrip("/")
-    return f"{request.url.scheme}://{request.url.netloc}"
 
 
 #: The answer to a bind of an address that may not be bound to the account: one
@@ -277,27 +268,7 @@ async def start_user_session(
     )
     remember_device(response, user_row, request)
 
-    return LoginResponse(
-        access_token=access_token,
-        token_type="bearer",
-        expires_in=get_access_token_expire_minutes() * 60,
-        user=UserInfo(
-            id=user_row["id"],
-            email=user_row["email"],
-            login_name=user_row.get("login_name"),
-            phone=user_row.get("phone"),
-            phone_verified=user_row.get("phone_verified", False),
-            has_password=bool(user_row.get("password_hash")),
-            user_name=user_row["user_name"],
-            role=user_role,
-            status=user_row["status"],
-            email_verified=user_row["email_verified"],
-            created_at=user_row["created_at"],
-            last_login_at=datetime.now(UTC),
-            is_admin=is_admin,
-            research_consent_required=await research_consent.consent_pending(op_store, user_row),
-        ),
-    )
+    return await login_response(op_store, user_row, access_token=access_token, role=user_role)
 
 
 @router.post("/signup", response_model=SignupResponse, status_code=201)
@@ -405,16 +376,7 @@ async def signup(
     # Empty allowlist = all signups auto-approve. Otherwise, only emails
     # whose domain is on the allowlist (exact or wildcard suffix) auto-
     # approve; everyone else lands in pending_approval.
-    require_verification = settings.signup_require_email_verification
-    notify_admins_of_signup = settings.signup_admin_notify_enabled
-    try:
-        from serving.config.runtime_settings import get_runtime_settings_instance
-
-        rs = get_runtime_settings_instance()
-        require_verification = await rs.get_bool("signup_require_email_verification")
-        notify_admins_of_signup = await rs.get_bool("signup_admin_notify_enabled")
-    except (RuntimeError, KeyError):
-        pass
+    require_verification = await email_verification_required()
     if await allowlist_is_empty(op_store) or await is_domain_allowed(body.email, op_store):
         initial_status = "active"
     else:
@@ -458,23 +420,16 @@ async def signup(
         )
 
         # Send email in background so signup returns even if SMTP is slow
-        base_url = get_base_url(request)
-        background_tasks.add_task(send_verification_email, body.email, verification_token, base_url)
+        background_tasks.add_task(send_verification_email, body.email, verification_token)
 
-    # Notify configured recipients of a new registration when approval is
-    # required. Recipients come from SIGNUP_NOTIFY_EMAILS when set, otherwise
-    # ADMIN_EMAILS, so they may be a subset of admins or a shared inbox.
-    # Admins can suppress these via the signup_admin_notify_enabled toggle.
-    if require_approval and notify_admins_of_signup and is_email_enabled():
-        for notify_email in get_signup_notify_emails():
-            background_tasks.add_task(
-                send_new_registration_admin_email,
-                to_email=notify_email,
-                user_email=body.email,
-                user_name=body.user_name,
-                user_id=user_id,
-                use_case=body.use_case,
-            )
+    if require_approval:
+        await notify_admins_of_signup(
+            background_tasks,
+            user_email=body.email,
+            user_name=body.user_name,
+            user_id=user_id,
+            use_case=body.use_case,
+        )
 
     logger.info(f"New user registered: {user_id} ({body.email}) [status={initial_status}]")
     # Registration is unauthenticated: the requester is anonymous, and the
@@ -692,10 +647,7 @@ async def login(
         )
 
     # Check if email verification is required and if email is verified
-    require_verification = await email_verification_required()
-    if (
-        require_verification and user_row.get("email") and not user_row["email_verified"]
-    ) or phone_identity_unverified(user_row):
+    if identity_unverified(user_row, require_verification=await email_verification_required()):
         await _record("failure", failure_reason="email_unverified", user_id=user_row["id"])
         raise HTTPException(
             status_code=403,
@@ -1471,10 +1423,7 @@ async def forgot_password(
     if is_email_enabled():
         from serving.utils.email import send_password_reset_email
 
-        base_url = get_base_url(request)
-        background_tasks.add_task(
-            send_password_reset_email, user_row["email"], reset_token, base_url
-        )
+        background_tasks.add_task(send_password_reset_email, user_row["email"], reset_token)
 
     logger.info(f"Password reset requested for user: {user_row['id']}")
 
@@ -1587,10 +1536,7 @@ async def resend_verification(
 
     # Send email in background so the request returns even if SMTP is slow
     if is_email_enabled():
-        base_url = get_base_url(request)
-        background_tasks.add_task(
-            send_verification_email, user_row["email"], verification_token, base_url
-        )
+        background_tasks.add_task(send_verification_email, user_row["email"], verification_token)
 
     logger.info(f"Verification email resent for user: {user_row['id']}")
 
@@ -1688,7 +1634,6 @@ async def bind_email(
         send_bind_email_verification,
         normalized_email,
         verification_token,
-        get_base_url(request),
         account_email=user_row.get("email"),
         account_login_name=user_row.get("login_name"),
         account_phone=user_row.get("phone") if user_row.get("phone_verified") else None,

@@ -41,9 +41,7 @@ async def _read(
     return version, contracts, found
 
 
-async def fetch_status(
-    store: AppConfigStore, *, this_instance: str | None = None
-) -> dict[str, Any]:
+async def fetch_status(store: AppConfigStore) -> dict[str, Any]:
     """Return the source version, every group's contract, and each instance's report.
 
     One read-only REPEATABLE READ transaction, so the counts and the version
@@ -66,7 +64,6 @@ async def fetch_status(
             rows.append(
                 {
                     "instance_id": instance["instance_id"],
-                    "this_process": instance["instance_id"] == this_instance,
                     "build": instance["build"],
                     "host": (instance["capabilities"].get("details") or {}).get("host"),
                     "lifecycle": instance["lifecycle"],
@@ -106,7 +103,6 @@ async def fetch_status(
     return {
         "source": revisions.APP_CONFIG_SOURCE,
         "version": version.as_dict() if version is not None else None,
-        "this_instance": this_instance,
         "stale_after_seconds": instances.STALE_AFTER_SECONDS,
         "groups": groups,
         "unknown_groups": unknown,
