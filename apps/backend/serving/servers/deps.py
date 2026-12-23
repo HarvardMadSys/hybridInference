@@ -7,7 +7,6 @@ test and avoids hidden global state.
 
 from __future__ import annotations
 
-import asyncio
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,9 @@ from serving.auth.browser_sessions import email_verification_required
 from serving.auth.two_factor import admin_two_factor_required, require_session_two_factor
 from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
+from serving.routing_runtime import (
+    model_router_transition_lock as _runtime_model_router_transition_lock,
+)
 from serving.user_tags import tag_context
 from serving.utils import shared_secrets
 from serving.utils.logging import get_logger
@@ -66,6 +68,7 @@ def auth_database_detail() -> str:
 
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Mapping
 
     import asyncpg
@@ -176,10 +179,7 @@ def model_router_transition_lock(
     canonical_model_id: str,
 ) -> asyncio.Lock:
     """Return the process-local mutation lock for one canonical model."""
-    return services.model_router_transition_locks.setdefault(
-        canonical_model_id,
-        asyncio.Lock(),
-    )
+    return _runtime_model_router_transition_lock(services, canonical_model_id)
 
 
 async def get_services(request: Request) -> AppServices:

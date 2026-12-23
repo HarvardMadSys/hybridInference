@@ -8,7 +8,6 @@ import math
 import re
 import socket
 import time
-from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -42,7 +41,6 @@ from serving.adapters.upstream_limiter import (
 )
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config, nimbus_routes
-from serving.config.app_config import config_value
 from serving.config.batch_routes import (
     default_batch_allowed,
     lab_routes_served,
@@ -66,6 +64,26 @@ from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
 from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
+from serving.routing_runtime import (
+    MODEL_ROUTER_STRATEGIES,
+    OPENROUTER_API_BASE_URL,
+    PROVIDER_TARGETS,
+    ProviderTarget,
+    RoutesNotResolvedError,
+    RoutingRuntimeError,
+    StoredModelRoutes,
+    candidate_restore_sort_key as _candidate_restore_sort_key,
+    config_managed_provider_names as _config_managed_provider_names,
+    config_route_provider_labels,
+    configured_provider_specs as _configured_provider_specs,
+    model_id_from_required_role_setting_key as _model_id_from_required_role_setting_key,
+    model_id_from_strategy_setting_key as _model_id_from_strategy_setting_key,
+    model_required_role_setting_key as _model_required_role_setting_key,
+    model_strategy_setting_key as _model_strategy_setting_key,
+    normalize_runtime_model_pricing as _normalize_runtime_model_pricing,
+    read_stored_model_routes as read_stored_model_routes,
+    snapshot as _runtime_snapshot,
+)
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
     CreateProviderRouteRequest,
@@ -140,7 +158,7 @@ from serving.utils.upstream_errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 
     from routing.model_router_registry import ModelRouterRegistry
 
@@ -154,7 +172,6 @@ BASE_URL_DNS_TIMEOUT_SEC = 5.0
 UNRESOLVED_HOST_RETRY_SEC = 60.0
 OPENROUTER_ENDPOINT_DISCOVERY_TIMEOUT_SEC = 8.0
 OPENROUTER_ENDPOINT_DISCOVERY_CACHE_TTL_SEC = 300.0
-OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
 BASELINE_ENTRIES_ATTR = "_provider_route_baseline_entries"
 # Route attribute holding its model's admin capability overrides by route id, as
 # last read from the store. It lives on the route so every path that installs
@@ -168,9 +185,6 @@ REMOVED_ENTRIES_ATTR = "_provider_route_removed_entries"
 # was built from (see _override_row_key). The adapter does not say which key
 # row it uses, so this is how a reconcile tells that it already serves the row.
 OVERRIDE_ROW_ATTR = "_provider_route_override_row"
-MODEL_ROUTER_STRATEGY_SETTING_PREFIX = "model_router_strategy:"
-MODEL_REQUIRED_ROLE_SETTING_PREFIX = "model_required_role:"
-MODEL_ROUTER_STRATEGIES = {"fixed", "routewise"}
 DEFAULT_RUNTIME_MODEL_REQUIRED_ROLE = "admin"
 OPENROUTER_PROVIDER_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 OPENROUTER_MODEL_ID_RE = re.compile(
@@ -185,117 +199,12 @@ _T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
-class ProviderTarget:
-    """Static metadata for an admin-selectable provider target."""
-
-    provider: str
-    label: str
-    kind: str
-    key_provider: str
-    default_base_url: str
-    chat_path: str | None = None
-
-
-@dataclass(frozen=True)
 class OpenRouterEndpointPricing:
     """OpenRouter endpoint pricing normalized to USD per million tokens."""
 
     provider: str
     pricing: dict[str, str]
 
-
-def _env_default(name: str, fallback: str) -> str:
-    return (config_value(name) or fallback).strip()
-
-
-# Built-in targets whose default base URL a deployment may override, with the
-# setting that overrides it and the built-in fallback.
-_BASE_URL_SETTINGS: dict[str, tuple[str, str]] = {
-    "chutes": ("CHUTES_BASE_URL", "https://llm.chutes.ai/v1"),
-    "featherless": ("FEATHERLESS_BASE_URL", "https://api.featherless.ai/v1"),
-    "minimax": ("MINIMAX_BASE_URL", "https://api.minimax.io/v1"),
-}
-
-
-class _ProviderTargets(MutableMapping[str, ProviderTarget]):
-    """Extension-writable targets, with each overridable base URL read at lookup.
-
-    A changed ``*_BASE_URL`` setting therefore applies to the next admin
-    request instead of waiting for a restart.
-    """
-
-    def __init__(self, targets: dict[str, ProviderTarget]) -> None:
-        self._targets = targets.copy()
-
-    def __getitem__(self, provider: str) -> ProviderTarget:
-        target = self._targets[provider]
-        setting = _BASE_URL_SETTINGS.get(provider)
-        if setting is None:
-            return target
-        return replace(target, default_base_url=_env_default(setting[0], target.default_base_url))
-
-    def __setitem__(self, provider: str, target: ProviderTarget) -> None:
-        self._targets[provider] = target
-
-    def __delitem__(self, provider: str) -> None:
-        del self._targets[provider]
-
-    def __contains__(self, provider: object) -> bool:
-        return provider in self._targets
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._targets)
-
-    def __len__(self) -> int:
-        return len(self._targets)
-
-
-_BUILT_IN_TARGETS: dict[str, ProviderTarget] = {
-    "chutes": ProviderTarget(
-        provider="chutes",
-        label="Chutes",
-        kind="chutes",
-        key_provider="chutes",
-        default_base_url=_BASE_URL_SETTINGS["chutes"][1],
-    ),
-    "featherless": ProviderTarget(
-        provider="featherless",
-        label="Featherless",
-        kind="featherless",
-        key_provider="featherless",
-        default_base_url=_BASE_URL_SETTINGS["featherless"][1],
-    ),
-    "minimax": ProviderTarget(
-        provider="minimax",
-        label="MiniMax",
-        kind="minimax",
-        key_provider="minimax",
-        default_base_url=_BASE_URL_SETTINGS["minimax"][1],
-    ),
-    "openrouter": ProviderTarget(
-        provider="openrouter",
-        label="OpenRouter",
-        kind="openrouter",
-        key_provider="openrouter",
-        default_base_url=OPENROUTER_API_BASE_URL,
-    ),
-    "deepinfra": ProviderTarget(
-        provider="deepinfra",
-        label="DeepInfra via OpenRouter",
-        kind="openrouter[deepinfra]",
-        key_provider="openrouter",
-        default_base_url=OPENROUTER_API_BASE_URL,
-    ),
-    "parasail": ProviderTarget(
-        provider="parasail",
-        label="Parasail via OpenRouter",
-        kind="openrouter[parasail]",
-        key_provider="openrouter",
-        default_base_url=OPENROUTER_API_BASE_URL,
-    ),
-}
-
-PROVIDER_TARGETS: MutableMapping[str, ProviderTarget] = _ProviderTargets(_BUILT_IN_TARGETS)
 
 RESOURCE_ROUTE_TYPES = {"quota", "concurrency"}
 
@@ -492,17 +401,6 @@ def _require_model_router_registry(services: AppServices) -> ModelRouterRegistry
     return registry
 
 
-def _model_strategy_setting_key(model_id: str) -> str:
-    return f"{MODEL_ROUTER_STRATEGY_SETTING_PREFIX}{model_id}"
-
-
-def _model_id_from_strategy_setting_key(key: str) -> str | None:
-    if not key.startswith(MODEL_ROUTER_STRATEGY_SETTING_PREFIX):
-        return None
-    model_id = key[len(MODEL_ROUTER_STRATEGY_SETTING_PREFIX) :]
-    return model_id or None
-
-
 def _offload_route_id(services: Any, model_id: str) -> str | None:
     """Return the route id of the model's stored offload route, if it has one."""
     resolver = getattr(services, "offload_route_resolver", None)
@@ -519,17 +417,6 @@ def _clear_offload_route_snapshot(services: Any, model_id: str) -> None:
     clear_model = getattr(resolver, "clear_model", None)
     if callable(clear_model):
         clear_model(model_id)
-
-
-def _model_required_role_setting_key(model_id: str) -> str:
-    return f"{MODEL_REQUIRED_ROLE_SETTING_PREFIX}{model_id}"
-
-
-def _model_id_from_required_role_setting_key(key: str) -> str | None:
-    if not key.startswith(MODEL_REQUIRED_ROLE_SETTING_PREFIX):
-        return None
-    model_id = key[len(MODEL_REQUIRED_ROLE_SETTING_PREFIX) :]
-    return model_id or None
 
 
 class _OffloadStrategyConflict(HTTPException):
@@ -1555,9 +1442,6 @@ def _provider_option_for_custom(
 
 def _registry_providers() -> set[str]:
     """Return the provider slugs the model registry file declares."""
-    # Lazy: provider_definitions imports this module for the target table.
-    from serving.servers.routers.admin.provider_definitions import _configured_provider_specs
-
     return set(_configured_provider_specs())
 
 
@@ -2016,23 +1900,7 @@ class _PrivateUpstreamRefused(HTTPException):
     """A base URL on a private address while ``ADMIN_UPSTREAM_ALLOW_PRIVATE_NETWORKS`` is off."""
 
 
-class _RoutesNotResolved(Exception):
-    """Stored routes left as they were because their host did not resolve.
-
-    Raised once the rest of the model is applied, so that the routing refresh
-    tries the model again.
-    """
-
-    def __init__(
-        self,
-        model_id: str,
-        unresolved: list[tuple[str, HTTPException]],
-        *,
-        nimbus_only: bool = False,
-    ) -> None:
-        self.nimbus_only = nimbus_only
-        routes = ", ".join(f"{route_id!r} ({exc.detail})" for route_id, exc in unresolved)
-        super().__init__(f"model {model_id!r} waits for these routes' hosts to resolve: {routes}")
+_RoutesNotResolved = RoutesNotResolvedError
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -2550,12 +2418,6 @@ async def _load_unsynced_provider(op_store, provider: str) -> None:
         ) from exc
     if row is None or getattr(row, "status", "active") != "active":
         return
-    # Lazy: provider_definitions imports this module for the target table.
-    from serving.servers.routers.admin.provider_definitions import (
-        _config_managed_provider_names,
-        _configured_provider_specs,
-        config_route_provider_labels,
-    )
 
     specs = _configured_provider_specs()
     if provider in _config_managed_provider_names(specs) and provider not in (
@@ -2833,38 +2695,6 @@ def _validate_positive_weight(weight: float) -> float:
     if not math.isfinite(value) or value <= 0:
         raise HTTPException(status_code=422, detail="weight must be a positive finite number")
     return value
-
-
-def _normalize_runtime_model_pricing(raw: Any) -> dict[str, str]:
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise ValueError("runtime model pricing must be a JSON object") from exc
-    if not isinstance(raw, dict):
-        raise ValueError("runtime model pricing is required")
-
-    required_keys = ("prompt", "completion")
-    missing = [key for key in required_keys if key not in raw]
-    if missing:
-        raise ValueError(f"runtime model pricing missing: {', '.join(missing)}")
-
-    pricing: dict[str, str] = {}
-    for key, value in raw.items():
-        key_text = str(key).strip()
-        value_text = str(value).strip()
-        if not key_text:
-            raise ValueError("runtime model pricing keys must not be blank")
-        try:
-            parsed = float(value_text)
-        except ValueError as exc:
-            raise ValueError(f"runtime model pricing.{key_text} must be numeric") from exc
-        if not math.isfinite(parsed) or parsed < 0:
-            raise ValueError(
-                f"runtime model pricing.{key_text} must be a non-negative finite number"
-            )
-        pricing[key_text] = value_text
-    return pricing
 
 
 # route_metadata flag on a runtime route whose context window, output cap, input
@@ -3191,19 +3021,6 @@ def _stored_capabilities(row: dict[str, Any]) -> dict[str, Any] | None:
 def _jsonb_value(raw: Any) -> Any:
     """Decode a JSONB column read back without a codec, which asyncpg returns as text."""
     return json.loads(raw) if isinstance(raw, str) else raw
-
-
-def _candidate_restore_sort_key(row: dict[str, Any]) -> tuple[str, bool, str]:
-    try:
-        _normalize_runtime_model_pricing(row.get("pricing"))
-        missing_runtime_pricing = False
-    except ValueError:
-        missing_runtime_pricing = True
-    return (
-        str(row["model_id"]),
-        missing_runtime_pricing,
-        str(row["route_id"]),
-    )
 
 
 def _validate_create_route_type_for_provider(route_type: str, upstream_provider: str) -> None:
@@ -5952,7 +5769,10 @@ async def _write_provider_route_config(
         await save(op_store)
         return
     async with config_store.transaction() as tx, tx.connection() as conn:
-        await validate_override(tx, model_id, route_id, str(snapshot["base_url"]), instance_id)
+        try:
+            await validate_override(tx, model_id, route_id, str(snapshot["base_url"]), instance_id)
+        except RoutingRuntimeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         await save(op_store.on_connection(conn))
 
 
@@ -9442,13 +9262,15 @@ async def reconcile_live_routes_from_store(services, op_store) -> None:
     else:
         store = app_config.attached_store()
         if store is None:
-            stored = await read_stored_model_routes(op_store)
+            stored = await _runtime_snapshot.read_stored_model_routes(op_store)
         else:
             async with (
                 store.connection() as conn,
                 conn.transaction(isolation="repeatable_read", readonly=True),
             ):
-                stored = await read_stored_model_routes(op_store.on_connection(conn))
+                stored = await _runtime_snapshot.read_stored_model_routes(
+                    op_store.on_connection(conn)
+                )
         applied = True
         for model_id in sorted(local | stored.keys()):
             try:
@@ -9465,54 +9287,6 @@ async def reconcile_live_routes_from_store(services, op_store) -> None:
     await _start_restored_routewise_routers(services)
     if not applied:
         raise RuntimeError("Some restored routes could not be applied")
-
-
-@dataclass
-class StoredModelRoutes:
-    """One model's routing rows, as one read of the store holds them."""
-
-    candidates: list[dict[str, Any]]
-    configs: dict[str, dict[str, Any]]
-    capability_rows: list[dict[str, Any]]
-    strategy: str | None = None
-    required_role: str | None = None
-    nimbus: dict | None = None
-
-
-async def read_stored_model_routes(op_store) -> dict[str, StoredModelRoutes]:
-    """Read every model's routing rows in one pass, by model id.
-
-    A synchronizer passes a store bound to one snapshot, so the rows of every
-    model it reconciles agree with each other and with the counters it read.
-    """
-    stored: dict[str, StoredModelRoutes] = {}
-
-    def rows_for(model_id: str) -> StoredModelRoutes:
-        return stored.setdefault(model_id, StoredModelRoutes([], {}, []))
-
-    for row in sorted(
-        await op_store.list_all_provider_route_candidates(), key=_candidate_restore_sort_key
-    ):
-        rows_for(str(row["model_id"])).candidates.append(row)
-    for row in await op_store.list_all_provider_route_configs():
-        rows_for(str(row["model_id"])).configs[str(row["route_id"])] = row
-    for row in await op_store.list_all_route_capability_overrides():
-        rows_for(str(row["model_id"])).capability_rows.append(row)
-    for row in await op_store.list_settings():
-        key, value = str(row["key"]), str(row["value"])
-        if key == nimbus_routes.SETTING_KEY:
-            for model_id, model in nimbus_routes.decode(value).items():
-                rows_for(model_id).nimbus = model
-            continue
-        model_id = _model_id_from_strategy_setting_key(key)
-        if model_id is not None:
-            if value in MODEL_ROUTER_STRATEGIES:
-                rows_for(model_id).strategy = value
-            continue
-        model_id = _model_id_from_required_role_setting_key(key)
-        if model_id is not None and value in VALID_ROLES:
-            rows_for(model_id).required_role = value
-    return stored
 
 
 def _is_unbuildable_route(exc: BaseException) -> bool:
@@ -9751,7 +9525,7 @@ async def _install_runtime_model(
                 )
         raise
     if unresolved:
-        raise _RoutesNotResolved(model_id, unresolved)
+        raise RoutesNotResolvedError(model_id, unresolved)
 
 
 def _entry_ids_free(entries: list[tuple[object, float, str]], route_id: str, entry) -> bool:
@@ -9993,7 +9767,7 @@ async def _strategy_view(
             strict=True,
         )
         if unresolved:
-            raise _RoutesNotResolved(model_id, unresolved)
+            raise RoutesNotResolvedError(model_id, unresolved)
     except Exception as exc:
         logger.warning("Could not prepare stored routes for model=%s", model_id, exc_info=True)
         raise HTTPException(503, "Could not verify all cloud routes. Retry.") from exc
@@ -10109,7 +9883,7 @@ async def refresh_nimbus_model(services, op_store, model_id: str) -> None:
             raise HTTPException(status_code=503, detail="Nimbus saved, routing refresh will retry")
         return
     async with model_router_transition_lock(services, model_id):
-        stored = await read_stored_model_routes(op_store)
+        stored = await _runtime_snapshot.read_stored_model_routes(op_store)
         await reconcile_model_from_store(services, op_store, model_id, stored.get(model_id))
 
 
@@ -10359,7 +10133,7 @@ async def _reconcile_live_model(
         # No stored route builds: boot would not install the model either.
         await _retire_runtime_model(services, model_id, route)
         if unresolved:
-            raise _RoutesNotResolved(model_id, unresolved)
+            raise RoutesNotResolvedError(model_id, unresolved)
         return
 
     params = None
@@ -10459,7 +10233,7 @@ async def _reconcile_live_model(
     if on_install is not None:
         on_install()
     if unresolved or local_unresolved:
-        raise _RoutesNotResolved(
+        raise RoutesNotResolvedError(
             model_id, unresolved + local_unresolved, nimbus_only=not unresolved
         )
 

@@ -14,16 +14,28 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from serving.config import live, revisions
-from serving.servers.deps import model_router_transition_lock
+from serving.routing_runtime import (
+    PROVIDERS_SCOPE,
+    ReconcileModelFn,
+    RoutesNotResolvedError,
+    StoredModelRoutes,
+    config_managed_provider_names,
+    config_route_provider_labels,
+    model_router_transition_lock,
+    reload_effective_route_resolvers,
+)
 from serving.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 logger = get_logger(__name__)
 GROUP = "routing.runtime"
 #: The counter that provider definitions, provider keys and env-key state share.
-PROVIDERS = "@providers"
+PROVIDERS = PROVIDERS_SCOPE
 _REVISIONS_SQL = "SELECT model_id, revision FROM routing_config_revisions"
 _MODEL_REVISION_SQL = "SELECT revision FROM routing_config_revisions WHERE model_id = $1"
 
@@ -50,6 +62,9 @@ class RoutingSynchronizer:
     # Failed models whose traceback is logged: until one applies, each further
     # failure is logged in one line.
     _reported: set[str] = field(default_factory=set)
+    reconcile_model: ReconcileModelFn | None = None
+    reload_resolvers: Callable[[Any], Awaitable[None]] | None = None
+    read_routes: Callable[[Any], Awaitable[dict[str, StoredModelRoutes]]] | None = None
     _task: asyncio.Task | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -194,17 +209,14 @@ class RoutingSynchronizer:
         subset of failed models waiting only on local Nimbus DNS.
         """
         from serving.adapters import dynamic_keys, provider_registry
-        from serving.servers.bootstrap import reload_effective_route_resolvers
-        from serving.servers.routers.admin.provider_definitions import (
-            _config_managed_provider_names,
-            _configured_provider_specs,
-            config_route_provider_labels,
+        from serving.routing_runtime import (
+            provider_specs as runtime_provider_specs,
+            snapshot as runtime_snapshot,
         )
-        from serving.servers.routers.admin.provider_routes import (
-            _RoutesNotResolved,
-            read_stored_model_routes,
-            reconcile_model_from_store,
-        )
+
+        reconcile_fn = self.reconcile_model
+        reload_fn = self.reload_resolvers or reload_effective_route_resolvers
+        read_fn = self.read_routes or runtime_snapshot.read_stored_model_routes
 
         failed: set[str] = set()
         deferred: set[str] = set()
@@ -214,10 +226,10 @@ class RoutingSynchronizer:
         if PROVIDERS in scope:
             defined = {row.provider for row in provider_registry.list_provider_definitions()}
             try:
-                specs = _configured_provider_specs()
+                specs = runtime_provider_specs.configured_provider_specs()
                 await provider_registry.apply_provider_definitions_at_boot(
                     store,
-                    reserved_providers=_config_managed_provider_names(specs),
+                    reserved_providers=config_managed_provider_names(specs),
                     config_label_providers=config_route_provider_labels(specs),
                     remove_missing=True,
                 )
@@ -233,8 +245,8 @@ class RoutingSynchronizer:
             try:
                 # A new strategy must not overtake the exclusions that
                 # allowed it. Failure defers the models but not key revocation.
-                await reload_effective_route_resolvers(self.services)
-                stored = await read_stored_model_routes(store)
+                await reload_fn(self.services)
+                stored = await read_fn(store)
             except Exception:
                 logger.warning("Routing rows could not be read; retrying", exc_info=True)
         if stored is None:
@@ -242,18 +254,26 @@ class RoutingSynchronizer:
             # and be dropped; every model waits for the next refresh instead.
             failed.update(models)
             models = []
+        if models and reconcile_fn is None:
+            # Mark models failed without aborting before dynamic_keys.reconcile_db_keys,
+            # preserving the invariant that model failures never delay key revocation.
+            failed.update(models)
+            logger.error(
+                "RoutingSynchronizer requires an explicit reconcile_model callback; "
+                "marking models failed while still reconciling credentials: %s",
+                models,
+            )
+            models = []
         for model_id in models:
             try:
                 async with model_router_transition_lock(self.services, model_id):
                     if await self._changed_since(model_id, observed):
                         deferred.add(model_id)
                         continue
-                    await reconcile_model_from_store(
-                        self.services, store, model_id, stored.get(model_id)
-                    )
+                    await reconcile_fn(self.services, store, model_id, stored.get(model_id))
             except Exception as exc:
                 failed.add(model_id)
-                if isinstance(exc, _RoutesNotResolved) and exc.nimbus_only:
+                if isinstance(exc, RoutesNotResolvedError) and exc.nimbus_only:
                     unresolved.add(model_id)
                 if model_id in self._reported:
                     logger.warning(

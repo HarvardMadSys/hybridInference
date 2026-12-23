@@ -13,11 +13,12 @@ from fastapi import HTTPException
 from routing.endpoints import route_id_for_adapter
 from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys
-from serving.config import app_config, nimbus_catalog as catalog
+from serving.config import app_config, nimbus_catalog as catalog, nimbus_instances
 from serving.config.app_config_store import ConfigRow
 from serving.config.nimbus_instances import SETTING_KEY
 from serving.config.route_states import RouteState, RouteStateResolver
 from serving.nimbus_manager.contract import lease_path
+from serving.routing_runtime import RoutingRuntimeError
 from serving.servers.registry import register_from_models_document
 from serving.servers.routers.admin import provider_routes
 from tests.fixtures.app_config_store import FakeAppConfigStore
@@ -119,7 +120,7 @@ async def test_save_and_restore_refuse_the_same_conflicting_override(route_id):
     await catalog.validate_restored_bindings(
         store, _document(), {("demo", route_id): row["base_url"]}
     )
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(RoutingRuntimeError) as exc:
         await catalog.validate_restored_bindings(store, _document(), {("demo", route_id): url})
     assert exc.value.status_code == 422
 
@@ -150,11 +151,11 @@ async def test_inherited_model_url_is_the_same_for_registration_save_and_overrid
 async def test_cannot_delete_or_move_an_instance_until_unlinked():
     store = FakeAppConfigStore([ConfigRow("MODEL_CATALOG", json.dumps(_catalog()))])
     for after in ({"instances": {}}, _document(8002)):
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(RoutingRuntimeError) as exc:
             await catalog.validate_instance_change(store, _document(), after)
         assert exc.value.status_code == 409
         await catalog.validate_instance_change(FakeAppConfigStore(), _document(), after)
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(RoutingRuntimeError) as exc:
         await catalog.validate_restored_bindings(store, _document(8002))
     assert exc.value.status_code == 422
     updated = _document()
@@ -275,20 +276,18 @@ async def test_runtime_reference_blocks_catalog_rename_reset_and_direct_route():
     other = {"id": "other", "base_url": "http://127.0.0.1:30000/other", "route": [{}]}
     with pytest.raises(ValueError, match="conflicts"):
         await catalog.validate_catalog_write(store, json.dumps({"models": [model, other]}))
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(RoutingRuntimeError) as exc:
         await catalog.validate_override(store, "other", "direct", other["base_url"], None)
     assert exc.value.status_code == 409
 
 
 async def test_legacy_catalog_unlink_requires_a_confirmed_stop(monkeypatch):
-    from serving.servers.routers.admin import nimbus
-
     store = Store()
     store.rows["MODEL_CATALOG"] = ConfigRow("MODEL_CATALOG", json.dumps(_catalog()))
     doc = _document()
     doc["instances"]["managed"]["enabled"] = False
     store.site_settings[SETTING_KEY] = json.dumps(doc)
-    monkeypatch.setattr(nimbus, "manager_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(nimbus_instances, "manager_state", AsyncMock(return_value=None))
     with pytest.raises(app_config.ConfigUpdateError) as exc:
         await catalog.validate_catalog_write(store, "")
     assert exc.value.status_code == 409
@@ -316,7 +315,7 @@ async def test_runtime_only_model_needs_cloud_candidate_and_compatible_markers()
     await catalog.validate_runtime_write(store, data, doc)
     for rows, markers in (([], settings), ([candidate], settings[:1]), ([candidate], settings[1:])):
         store.conn.fetch.side_effect = [rows, markers]
-        with pytest.raises(HTTPException) as exc:
+        with pytest.raises(RoutingRuntimeError) as exc:
             await catalog.validate_runtime_write(store, data, doc)
         assert exc.value.status_code == 422
     for is_candidate in (True, False):
@@ -326,17 +325,17 @@ async def test_runtime_only_model_needs_cloud_candidate_and_compatible_markers()
             "candidate": is_candidate,
         }
         store.conn.fetch.side_effect = [[candidate, other]]
-        with pytest.raises(HTTPException, match="conflicts"):
+        with pytest.raises(RoutingRuntimeError, match="conflicts"):
             await catalog.validate_runtime_write(store, data, doc)
-    with pytest.raises(HTTPException, match="unbound"):
+    with pytest.raises(RoutingRuntimeError, match="unbound"):
         await catalog.validate_runtime_write(store, {}, _document(), require_bound=True)
     data["chat"]["engines"][0]["api_key_id"] = "missing"
     store.conn.fetch.side_effect = [[candidate], []]
-    with pytest.raises(HTTPException, match="unknown SGLang API key"):
+    with pytest.raises(RoutingRuntimeError, match="unknown SGLang API key"):
         await catalog.validate_runtime_write(store, data, doc)
     aliased = {"models": [{"id": "other", "aliases": ["chat"]}]}
     store.rows["MODEL_CATALOG"] = ConfigRow("MODEL_CATALOG", json.dumps(aliased))
-    with pytest.raises(HTTPException, match="canonical"):
+    with pytest.raises(RoutingRuntimeError, match="canonical"):
         await catalog.validate_runtime_write(store, data, doc)
 
 

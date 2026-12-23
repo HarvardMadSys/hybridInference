@@ -291,6 +291,7 @@ async def check_binding(client, doc, new_url):
 
     from serving.config.app_config_store import ConfigRow
     from serving.config.nimbus_catalog import validate_instance_change, validate_restored_bindings
+    from serving.routing_runtime import RoutingRuntimeError
 
     old_url = doc["instances"][ID]["engine_url"]
     route = {
@@ -312,13 +313,13 @@ async def check_binding(client, doc, new_url):
     await validate_restored_bindings(tx, doc)
     try:
         await validate_instance_change(tx, doc, after)
-    except HTTPException as exc:
+    except (RoutingRuntimeError, HTTPException) as exc:
         assert exc.status_code == 409, exc
     else:
         raise AssertionError("an instance edit moved a bound engine")
     try:
         await validate_restored_bindings(tx, after)
-    except HTTPException as exc:
+    except (RoutingRuntimeError, HTTPException) as exc:
         assert exc.status_code == 422 and "base_url" in exc.detail, exc
     else:
         raise AssertionError("save accepted stale URL")

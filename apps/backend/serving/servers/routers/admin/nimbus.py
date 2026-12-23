@@ -11,7 +11,9 @@ from serving.config import app_config, nimbus_catalog, nimbus_routes
 from serving.config.nimbus_instances import (
     SETTING_KEY,
     decode_document,
+    is_manager_state_current,
     manager_state,
+    require_stopped as _require_instances_stopped,
 )
 from serving.nimbus_manager.contract import (
     lease_path,
@@ -20,6 +22,7 @@ from serving.nimbus_manager.contract import (
     runtime_dir,
     validate_document,
 )
+from serving.routing_runtime import RoutingRuntimeError
 from serving.schemas_admin import (
     NimbusDecisionBucket,
     NimbusDecisionsResponse,
@@ -58,9 +61,7 @@ _UNKNOWN = {
 
 
 def _current(doc: dict, state: dict | None) -> bool:
-    return bool(
-        state and (doc["epoch"], doc["revision"]) == (state.get("epoch"), state.get("revision"))
-    )
+    return is_manager_state_current(doc, state)
 
 
 async def _settings(store, op_store, strategy_key: str | None) -> dict[str, str]:
@@ -192,19 +193,10 @@ async def list_instances(
 
 async def require_stopped(document: dict, removed: set[str]) -> None:
     """Keep every draining child addressable until this exact revision has stopped it."""
-    if not removed:
-        return
-    if any(document["instances"][key]["enabled"] for key in removed):
-        raise HTTPException(409, "Stop the Nimbus instances before removing them.")
-    state = await manager_state()
-    if (
-        state is None
-        or not _current(document, state)
-        or any(state["instances"].get(key, {}).get("state") != "stopped" for key in removed)
-    ):
-        raise HTTPException(
-            409, "Wait for the Nimbus manager to confirm the instances have stopped."
-        )
+    try:
+        await _require_instances_stopped(document, removed, state_reader=manager_state)
+    except RoutingRuntimeError as exc:
+        raise HTTPException(exc.status_code, exc.detail) from exc
 
 
 def _require_kv_endpoint(spec: dict) -> None:
@@ -318,7 +310,10 @@ class _Writer:
                     nimbus_routes.validate_transition(routes, routes, before, doc)
                 except ValueError as exc:
                     raise HTTPException(409, "Remove the engine from its model first.") from exc
-            await nimbus_catalog.validate_instance_change(tx, before, doc)
+            try:
+                await nimbus_catalog.validate_instance_change(tx, before, doc)
+            except RoutingRuntimeError as exc:
+                raise HTTPException(exc.status_code, exc.detail) from exc
             await log_admin_action(
                 bound,
                 actor=self.actor,
@@ -525,7 +520,10 @@ async def save_model(
                 raise HTTPException(409, _CONFLICT)
             updated = models | {model_id: model}
             # Check the committed model still exists *before* writing its strategy.
-            await nimbus_catalog.validate_runtime_write(tx, updated, doc)
+            try:
+                await nimbus_catalog.validate_runtime_write(tx, updated, doc)
+            except RoutingRuntimeError as exc:
+                raise HTTPException(exc.status_code, exc.detail) from exc
             if not model["active"] and not model["engines"]:
                 del updated[model_id]
             await bound.set_setting(

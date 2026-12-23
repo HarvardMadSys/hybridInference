@@ -20,13 +20,16 @@ from serving.config.offload_routes import OffloadRouteResolver, offload_route_se
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
+from serving.routing_runtime import (
+    provider_specs as runtime_provider_specs,
+    snapshot as runtime_snapshot,
+)
 from serving.servers import bootstrap
 from serving.servers.bootstrap import _reload_effective_route_state
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import (
     nimbus,
     offload_routes,
-    provider_definitions,
     provider_routes,
     providers,
     routing_weights,
@@ -91,7 +94,11 @@ async def _worker(pool, store, *, expect_applied: bool = True):
     disabled = DisabledProviderResolver(store)
     await disabled.load_all()
     services.disabled_provider_resolver = router.disabled_provider_resolver = disabled
-    services.routing_sync = RoutingSynchronizer(services, pool)
+    services.routing_sync = RoutingSynchronizer(
+        services,
+        pool,
+        reconcile_model=provider_routes.reconcile_model_from_store,
+    )
     await services.routing_sync.refresh()
     if expect_applied:
         assert services.routing_sync.state == "applied"
@@ -105,7 +112,7 @@ async def workers(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-nimbus-worker-jwt-secret" * 2)
     monkeypatch.setenv("NIMBUS_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(nimbus, "ask_then_confirm_administrator", AsyncMock())
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", dict)
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     get_settings.cache_clear()
     dynamic_keys.reset()
@@ -672,7 +679,7 @@ async def test_backup_restore_never_publishes_intermediate_cloud_router(workers,
         assert (await _save(client, cap=1)).status_code == 200
     if not sync:
         worker.routing_sync = None
-    read = provider_routes.read_stored_model_routes
+    read = runtime_snapshot.read_stored_model_routes
     started, resume = asyncio.Event(), asyncio.Event()
 
     async def pause(store):
@@ -680,7 +687,7 @@ async def test_backup_restore_never_publishes_intermediate_cloud_router(workers,
         await resume.wait()
         return await read(store)
 
-    monkeypatch.setattr(provider_routes, "read_stored_model_routes", pause)
+    monkeypatch.setattr(runtime_snapshot, "read_stored_model_routes", pause)
     task = asyncio.create_task(provider_routes.reconcile_live_routes_from_store(worker, store))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)

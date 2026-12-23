@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from serving.adapters import provider_registry
 from serving.exceptions import AdminConfirmationRequiredError
+from serving.routing_runtime import warn_of_custom_providers_under_reserved_names
 from serving.schemas_admin import (
     CreateProviderDefinitionRequest,
     DeleteProviderDefinitionRequest,
@@ -1478,7 +1479,7 @@ def test_a_custom_provider_under_a_reserved_name_is_named_at_start(monkeypatch, 
         provider_registry.register_provider_definition(row)
     try:
         with caplog.at_level("WARNING"):
-            named = provider_definitions.warn_of_custom_providers_under_reserved_names()
+            named = warn_of_custom_providers_under_reserved_names()
     finally:
         for row in rows:
             provider_registry.unregister_provider_definition(row.provider)

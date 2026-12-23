@@ -14,8 +14,9 @@ from routing.routers import FixedRouter
 from serving.adapters import dynamic_keys, provider_registry
 from serving.config import live
 from serving.config.routing_sync import RoutingSynchronizer
+from serving.routing_runtime import provider_specs as runtime_provider_specs
 from serving.servers.deps import AppServices
-from serving.servers.routers.admin import provider_definitions, provider_routes
+from serving.servers.routers.admin import provider_routes
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
 
@@ -30,7 +31,7 @@ SETTINGS = (f"model_router_strategy:{MODEL}", f"model_required_role:{MODEL}")
 def registries(monkeypatch):
     """This process's key and provider registries, empty, with no model catalog."""
     dynamic_keys.reset()
-    monkeypatch.setattr(provider_definitions, "_configured_provider_specs", dict)
+    monkeypatch.setattr(runtime_provider_specs, "configured_provider_specs", dict)
     monkeypatch.setattr(live.COORDINATOR, "reporter", None)
     yield
     dynamic_keys.reset()
@@ -91,7 +92,11 @@ async def test_a_provider_deleted_with_its_last_route_is_forgotten_by_one_refres
             await provider_registry.apply_provider_definitions_at_boot(store)
             await provider_routes.apply_persisted_model_router_strategy_overrides(services, store)
             await provider_routes.apply_persisted_provider_route_candidates(services, store)
-            sync = RoutingSynchronizer(services, pool)
+            sync = RoutingSynchronizer(
+                services,
+                pool,
+                reconcile_model=provider_routes.reconcile_model_from_store,
+            )
             await sync.refresh()
             assert sync.state == "applied"
             assert MODEL in router.routes
