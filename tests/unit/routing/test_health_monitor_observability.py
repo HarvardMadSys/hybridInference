@@ -2,8 +2,8 @@
 
 ``HealthMonitor._run`` wrote its verdict into ``_status`` every interval and
 logged nothing. The only reader, ``RoutingManager._group_adapters``, runs from
-``apply()``, which bootstrap calls synchronously right after ``load()`` -- so the
-prober task ``load()`` just created has not run a single probe and ``_status`` is
+``apply()``, which bootstrap calls synchronously right after ``load_config()`` --
+so the prober task ``load_config()`` just created has not run a single probe and ``_status`` is
 still empty. That is not a stale read but a guaranteed one: the probe has never
 influenced a routing decision, and never told anyone what it saw either.
 
@@ -16,16 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import pytest
 
 import routing.health as health_module
+from routing.config import RoutingConfig
 from routing.health import HealthMonitor
 from routing.manager import RoutingManager
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 @pytest.mark.unit
@@ -116,28 +114,15 @@ def test_status_snapshot_is_detached():
     assert monitor.is_healthy("http://gpu-1:8000/v1") is False
 
 
-def _routing_yaml(tmp_path: Path, health_check: int) -> Path:
-    path = tmp_path / "routing.yaml"
-    path.write_text(
-        "default_router: fixed\n"
-        f"health_check: {health_check}\n"
-        "local_deployment:\n"
-        "  - endpoint: http://gpu-1:8000/v1\n"
-        "    models: [m]\n"
-        "remote_deployment: []\n"
-    )
-    return path
-
-
 @pytest.mark.unit
-def test_manager_status_publishes_the_probe_verdicts(tmp_path: Path):
+def test_manager_status_publishes_the_probe_verdicts():
     """``/routing`` is where an operator can finally see what the prober knows."""
 
     class _Router:
         routes: ClassVar[dict[str, object]] = {}
 
-    manager = RoutingManager(_Router(), _routing_yaml(tmp_path, health_check=0))
-    manager.load()
+    manager = RoutingManager(_Router())
+    manager.load_config(RoutingConfig(health_check=0))
     # Probing is off in this config, so there is no monitor and nothing to show.
     assert manager.get_status()["endpoint_health"] == {}
 

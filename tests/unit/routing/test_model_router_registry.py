@@ -499,7 +499,7 @@ class TestModelRouterRegistry:
 
         router = reg.get_router("routed-by-routewise")
 
-        assert set(router.classified) == {"routed-by-routewise"}
+        assert set(router.route_candidates) == {"routed-by-routewise"}
         assert set(router._endpoint_adapter) == {"routed-by-routewise:api"}
         assert router._probe_lease_key() == "routewise-probe:routed-by-routewise"
 

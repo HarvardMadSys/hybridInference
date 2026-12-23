@@ -438,7 +438,7 @@ class TestRouteWiseRouterScaffold:
 
         router = _Subclass(route_table=route_table, config=RouteWiseConfig())
 
-        assert set(router.classified) == {"test-model"}
+        assert set(router.route_candidates) == {"test-model"}
 
     def test_concurrency_adapter_skipped_when_pool_exhausted(self):
         """S_C adapter is not selected when its pool has no free slots."""

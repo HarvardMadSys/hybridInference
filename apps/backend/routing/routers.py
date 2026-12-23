@@ -15,7 +15,6 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -1739,19 +1738,10 @@ class FixedRouter:
         weights before normalization, selection weights after), and a report that
         mixed the scales would flag every multi-route model as diverged.
 
-        This deliberately *mirrors* ``_get_effective_adapters`` instead of
-        calling it. That method may await an async-only override resolver, which
-        raises when called from inside a running event loop -- and this runs on
-        ``/health/deep``, inside exactly such a loop. A diagnostic must never be
-        the thing that takes the status endpoint down.
+        This *mirrors* ``_get_effective_adapters`` instead of calling it, since
+        it also reports which of the runtime mechanisms set each weight.
         ``test_describe_route_weights_agrees_with_selection`` pins the mirror
         against drift.
-
-        Known limit: an override resolver that exposes only the async
-        ``get_for_model`` cannot be read from here, so its overrides are reported
-        as absent. That under-reports rather than raises, which is the right
-        failure for a status surface; every resolver the gateway constructs
-        exposes the sync snapshot.
         """
         disabled_resolver = self.disabled_provider_resolver
         route_states = self.route_state_resolver
@@ -1953,24 +1943,11 @@ class FixedRouter:
         return snapshot
 
     def _weight_override_snapshot(self, model_id: str) -> dict[str, float] | None:
-        """Return the synchronous weight-override snapshot for one model.
-
-        ``None`` means "no overrides are readable from here": either no resolver
-        is attached -- the case ``_get_effective_adapters`` itself falls back to
-        the route's own weights for -- or the one attached offers only the async
-        ``get_for_model`` shape, which a diagnostic must not await (see
-        ``describe_route_weights``). Reporting the second as "no overrides" can
-        understate an override that is in fact set; every resolver the gateway
-        constructs exposes the sync snapshot, and under-reporting beats a status
-        endpoint that raises.
-        """
+        """Return one model's weight overrides, or ``None`` when no resolver is attached."""
         resolver = self.weight_override_resolver
         if resolver is None:
             return None
-        get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
-        if get_snapshot is None:
-            return None
-        return dict(get_snapshot(model_id))
+        return dict(resolver.get_snapshot_for_model(model_id))
 
     def record_observation(self, obs: RoutingObservation) -> None:
         """Ignore observations because fixed routing has no online-learning state."""
@@ -2118,31 +2095,7 @@ class FixedRouter:
         if resolver is None or not raw_adapters:
             return self._apply_disabled_providers(route.adapters, override_model_id, batch=batch)
 
-        get_snapshot = getattr(resolver, "get_snapshot_for_model", None)
-        if get_snapshot is not None:
-            overrides = get_snapshot(override_model_id)
-            return self._apply_disabled_providers(
-                [
-                    (adapter, float(overrides.get(endpoint_id, raw_weight)))
-                    for adapter, raw_weight, endpoint_id in raw_adapters
-                ],
-                override_model_id,
-                batch=batch,
-            )
-
-        result = resolver.get_for_model(override_model_id)
-        if isawaitable(result):
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                overrides = asyncio.run(result)
-            else:
-                raise RuntimeError(
-                    "FixedRouter cannot await weight overrides during active event-loop selection"
-                ) from None
-        else:
-            overrides = result
-
+        overrides = resolver.get_snapshot_for_model(override_model_id)
         return self._apply_disabled_providers(
             [
                 (adapter, float(overrides.get(endpoint_id, raw_weight)))

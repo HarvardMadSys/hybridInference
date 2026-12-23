@@ -33,7 +33,7 @@ class _StaticWeightResolver:
     def __init__(self, overrides: dict[str, dict[str, float]]) -> None:
         self.overrides = overrides
 
-    async def get_for_model(self, model_id: str) -> dict[str, float]:
+    def get_snapshot_for_model(self, model_id: str) -> dict[str, float]:
         return self.overrides.get(model_id, {})
 
 
