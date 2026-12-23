@@ -111,6 +111,9 @@ _CONFIG_LOAD_RETRY_DELAY = 2  # seconds
 # one webhook post each, sent concurrently, under the sink's own 5 s timeout.
 _SETTLE_FLUSH_BUDGET_SEC = 10.0
 
+# How long shutdown waits for the background tasks it cancelled.
+_BACKGROUND_STOP_SECONDS = 5.0
+
 
 def _describe_exc(exc: BaseException) -> str:
     """Render *exc* so the type survives even when the message is empty.
@@ -366,6 +369,35 @@ async def _refresh_disabled_provider_snapshots(
         rebuild_pending=rebuild_pending,
         router=router,
         failure_message="Disabled provider snapshot refresh failed",
+    )
+
+
+async def _apply_and_refresh_routes(
+    resolver: WeightOverrideResolver | DisabledProviderResolver,
+    model_router_registry: ModelRouterRegistry,
+    router: Any,
+    refresh: Callable[..., Awaitable[None]],
+) -> asyncio.Task[Any]:
+    """Load *resolver*, already attached to the shared router, and start its *refresh* loop.
+
+    The loop starts even when the first load fails, and retries it: otherwise
+    one failed read would leave this process ignoring what administrators set
+    until a restart. RouteWise routers were constructed before the operational
+    store, so they are rebuilt to ingest the effective weights.
+    """
+    rebuild_pending = False
+    try:
+        await resolver.load_all()
+        rebuild_cached_routewise_routers(model_router_registry)
+    except Exception:
+        rebuild_pending = True
+        logger.warning(
+            "%s was not applied at boot; retrying in the background",
+            type(resolver).__name__,
+            exc_info=True,
+        )
+    return _spawn_background_task(
+        refresh(resolver, model_router_registry, rebuild_pending=rebuild_pending, router=router)
     )
 
 
@@ -1793,6 +1825,8 @@ async def initialize() -> AppServices:
     restored_routewise_model_ids: set[str] = set()
     route_state_resolver: RouteStateResolver | None = None
     provider_route_services: AppServices | None = None
+    # Models whose routes boot could not build, for the routing refresh to retry.
+    routing_retry_models: set[str] = set()
     # Set when boot could not take deleted config routes out of the table, so
     # the route-state refresh loop does it once the states can be read.
     late_route_removals: Callable[[], Awaitable[None]] | None = None
@@ -1840,6 +1874,7 @@ async def initialize() -> AppServices:
                 managed_routers=managed_routers,
                 model_router_transition_locks=model_router_transition_locks,
                 route_state_resolver=route_state_resolver,
+                routing_retry_models=routing_retry_models,
             )
             late_route_removals = functools.partial(
                 _apply_route_removals_after_boot, provider_route_services
@@ -2021,51 +2056,24 @@ async def initialize() -> AppServices:
             logger.warning(f"Model concurrency resolver initialization failed: {exc}")
         try:
             weight_override_resolver = WeightOverrideResolver(operational_store)
-            await weight_override_resolver.load_all()
             router.weight_override_resolver = weight_override_resolver
-            # RouteWise routers were constructed before the operational store
-            # and must ingest persisted effective weights once the resolver is
-            # attached to the shared FixedRouter.
-            weight_rebuild_pending = False
-            try:
-                rebuild_cached_routewise_routers(model_router_registry)
-            except Exception:
-                weight_rebuild_pending = True
-                logger.warning(
-                    "Initial RouteWise weight snapshot rebuild failed; will retry",
-                    exc_info=True,
-                )
-            weight_override_refresh_task = _spawn_background_task(
-                _refresh_weight_override_snapshots(
-                    weight_override_resolver,
-                    model_router_registry,
-                    rebuild_pending=weight_rebuild_pending,
-                    router=router,
-                )
+            weight_override_refresh_task = await _apply_and_refresh_routes(
+                weight_override_resolver,
+                model_router_registry,
+                router,
+                _refresh_weight_override_snapshots,
             )
             logger.info("Route weight override resolver initialized")
         except Exception as exc:
             logger.warning(f"Route weight override resolver initialization failed: {exc}")
         try:
             disabled_provider_resolver = DisabledProviderResolver(operational_store)
-            await disabled_provider_resolver.load_all()
             router.disabled_provider_resolver = disabled_provider_resolver
-            disabled_rebuild_pending = False
-            try:
-                rebuild_cached_routewise_routers(model_router_registry)
-            except Exception:
-                disabled_rebuild_pending = True
-                logger.warning(
-                    "Initial RouteWise disabled-provider rebuild failed; will retry",
-                    exc_info=True,
-                )
-            disabled_provider_refresh_task = _spawn_background_task(
-                _refresh_disabled_provider_snapshots(
-                    disabled_provider_resolver,
-                    model_router_registry,
-                    rebuild_pending=disabled_rebuild_pending,
-                    router=router,
-                )
+            disabled_provider_refresh_task = await _apply_and_refresh_routes(
+                disabled_provider_resolver,
+                model_router_registry,
+                router,
+                _refresh_disabled_provider_snapshots,
             )
             logger.info("Disabled provider resolver initialized")
         except Exception as exc:
@@ -2278,6 +2286,7 @@ async def initialize() -> AppServices:
         weight_override_resolver=weight_override_resolver,
         disabled_provider_resolver=disabled_provider_resolver,
         route_state_resolver=route_state_resolver,
+        routing_retry_models=routing_retry_models,
         offload_route_resolver=offload_route_resolver,
         experiment_resolver=experiment_resolver,
         experiment_store=experiment_store,
@@ -2441,12 +2450,14 @@ async def _stop_batch_scheduler(services: AppServices) -> None:
 
 
 async def _stop_refresh_tasks(services: AppServices) -> None:
-    """Cancel and await the periodic refreshes, while the stores they read are open.
+    """Cancel and await the refreshes and startup's other work, while their stores are open.
 
-    Closing a pool waits for the connections in use, so a refresh still reading
-    would hold the shutdown up for as long as its query may take.
+    Closing a pool waits for the connections in use, so a task still reading,
+    or a startup backfill or index build, would hold the shutdown up for as
+    long as its statement may take.
     """
-    tasks = [
+    loop = asyncio.get_running_loop()
+    tasks = {
         task
         for task in (
             services.routewise_settings_refresh_task,
@@ -2460,10 +2471,15 @@ async def _stop_refresh_tasks(services: AppServices) -> None:
             services.batch_route_refresh_task,
         )
         if task is not None
-    ]
+    }
+    tasks.update(task for task in _BACKGROUND_TASKS if task.get_loop() is loop)
+    if not tasks:
+        return
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    _, pending = await asyncio.wait(tasks, timeout=_BACKGROUND_STOP_SECONDS)
+    if pending:
+        logger.warning("%d background tasks did not stop in time", len(pending))
 
 
 async def shutdown(services: AppServices) -> None:
