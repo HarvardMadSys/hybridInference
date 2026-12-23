@@ -41,6 +41,7 @@ import {
   decodeRate,
   finishNote,
   isUsableReply,
+  lastRequestHistory,
   requestHistory,
   type Message,
   type RoutingInfo,
@@ -1145,7 +1146,7 @@ export default function PlaygroundPage() {
   const showCode = !branding.exampleHidden;
   const typedHistory = input.trim()
     ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
-    : requestHistory(msgs);
+    : lastRequestHistory(msgs);
   // Nothing to send yet: the snippet shows a sample question and says so,
   // rather than an empty `messages` list described as your own request.
   const codeIsSample = typedHistory.length === 0;

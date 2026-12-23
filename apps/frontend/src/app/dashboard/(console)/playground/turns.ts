@@ -115,6 +115,16 @@ export function requestHistory(messages: Message[]): HistoryMessage[] {
   return history;
 }
 
+/**
+ * What the last request carried: everything before the reply it produced,
+ * whether that reply finished, failed or is still streaming. Only that one
+ * reply goes, so a continuation keeps the tool results it was sent with.
+ */
+export function lastRequestHistory(messages: Message[]): HistoryMessage[] {
+  const answered = messages[messages.length - 1]?.role === 'assistant';
+  return requestHistory(answered ? messages.slice(0, -1) : messages);
+}
+
 /** Below this, the reply arrived in one burst (a buffering proxy) and has no measurable rate. */
 const MIN_DECODE_MS = 20;
 
