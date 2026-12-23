@@ -520,6 +520,53 @@ def catalog_entry_problems(data: Any, *, default_router: str | None = None) -> l
     return problems
 
 
+def _unusable_price(holder: dict[str, Any]) -> str | None:
+    """Name the field of *holder*'s ``pricing`` that cannot charge a request, if any."""
+    if "pricing" not in holder:
+        return None
+    pricing = holder["pricing"]
+    if not isinstance(pricing, dict):
+        return f"pricing must be an object, not {_json_type(pricing)}"
+    for name in ("prompt", "completion", "input_cache_reads", "input_cache_writes"):
+        price = pricing.get(name, 0)
+        if name.startswith("input_cache") and price in (None, ""):
+            continue  # No cache price: those tokens are billed at the prompt price.
+        try:
+            usable = not isinstance(price, bool) and 0 <= float(price) < math.inf
+        except (TypeError, ValueError, OverflowError):
+            usable = False
+        if not usable:
+            return f"pricing.{name} must be a number, 0 or more"
+    return None
+
+
+def catalog_price_problems(data: Any, stored: Any = None) -> list[str]:
+    """Return every price in *data* that would leave its model's requests uncharged.
+
+    Kept apart from :func:`check_model_entry`, which registration runs too: a
+    stored model with such a price keeps serving. An entry *stored* already
+    holds unchanged is passed over, so it does not block saving the others.
+    """
+
+    def entries(document: Any) -> list[Any]:
+        models = document.get("models") if isinstance(document, dict) else None
+        return models if isinstance(models, list) else []
+
+    kept = entries(stored)
+    problems: list[str] = []
+    for model in entries(data):
+        if not isinstance(model, dict) or model in kept:
+            continue
+        where = f"model {model.get('id')!r}"
+        if problem := _unusable_price(model):
+            problems.append(f"{problem} ({where})")
+        routes = model.get("route")
+        for number, route in enumerate(routes if isinstance(routes, list) else [], start=1):
+            if isinstance(route, dict) and (problem := _unusable_price(route)):
+                problems.append(f"{problem} ({where}, route {number})")
+    return problems
+
+
 def check_model_entry(model: Any, *, index: int = 0) -> None:
     """Refuse a catalog entry that registration would refuse or build wrongly.
 

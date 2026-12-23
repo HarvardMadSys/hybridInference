@@ -516,3 +516,75 @@ async def test_duplicate_json_keys_cannot_smuggle_inline_credentials_or_cookies(
     assert COOKIE not in cookie_entry["value"]
     with pytest.raises(app_config.ConfigUpdateError):
         await app_config.update({"MODEL_CATALOG": shadowed_cookie}, updated_by="admin")
+
+
+# --- prices a request can be charged at ---------------------------------------
+
+
+def _priced(model_id: str, pricing, **fields) -> dict:
+    return {"id": model_id, "provider": "vllm", "pricing": pricing, **fields}
+
+
+@pytest.mark.parametrize(
+    ("pricing", "field"),
+    [
+        ({"prompt": "$1", "completion": "2"}, "pricing.prompt"),
+        ({"prompt": "1", "completion": "1,5"}, "pricing.completion"),
+        ({"prompt": None, "completion": "2"}, "pricing.prompt"),
+        ({"prompt": -1, "completion": 2}, "pricing.prompt"),
+        ({"prompt": "nan", "completion": "2"}, "pricing.prompt"),
+        ({"prompt": True, "completion": "2"}, "pricing.prompt"),
+        ({"prompt": "1", "completion": "2", "input_cache_reads": "free"}, "input_cache_reads"),
+        ("free", "pricing must be an object, not a string"),
+        (None, "pricing must be an object, not null"),
+    ],
+)
+@pytest.mark.parametrize("on_route", [False, True])
+async def test_a_price_no_request_can_be_charged_at_is_not_saved(pricing, field, on_route):
+    """Such a model serves its requests uncharged, so no write stores one."""
+    store = await load()
+    route = {"kind": "vllm", "base_url": "http://localhost:9/v1", "pricing": pricing}
+    model = {"id": "one", "provider": "vllm", "route": [route]}
+    text = json.dumps({"models": [model if on_route else _priced("one", pricing)]})
+
+    with pytest.raises(app_config.ConfigUpdateError) as refused:
+        await app_config.update({"MODEL_CATALOG": text}, updated_by="admin")
+
+    assert refused.value.status_code == 400
+    assert field in refused.value.detail
+    assert "model 'one'" in refused.value.detail
+    assert "$1" not in refused.value.detail
+    assert "MODEL_CATALOG" not in store.rows
+
+
+async def test_usable_prices_are_saved():
+    store = await load()
+    models = [
+        _priced("numbers", {"prompt": 0, "completion": 1.5}),
+        _priced("strings", {"prompt": "0.1", "completion": "2", "request": "0"}),
+        _priced("no-cache-price", {"prompt": "1", "completion": "2", "input_cache_reads": None}),
+        _priced("empty", {"prompt": "1", "completion": "2", "input_cache_writes": ""}),
+        {"id": "unpriced", "provider": "vllm"},
+    ]
+    text = json.dumps({"models": models})
+
+    await app_config.update({"MODEL_CATALOG": text}, updated_by="admin")
+
+    assert store.rows["MODEL_CATALOG"].value == text
+
+
+async def test_a_bad_price_already_stored_blocks_only_changes_to_its_own_model(caplog):
+    bad = _priced("bad", {"prompt": "$1", "completion": "2"})
+    stored = json.dumps({"models": [_priced("good", {"prompt": "1"}), bad]})
+    with caplog.at_level("WARNING", logger="serving.config.app_config"):
+        store = await load([row("MODEL_CATALOG", stored)])
+    assert "Stored MODEL_CATALOG has unusable prices (pricing.prompt" in caplog.text
+    assert [model["id"] for model in get("models")["models"]] == ["good", "bad"]
+
+    other = json.dumps({"models": [bad, _priced("good", {"prompt": "3"})]})
+    await app_config.update({"MODEL_CATALOG": other}, updated_by="admin")
+    assert store.rows["MODEL_CATALOG"].value == other
+
+    renamed = json.dumps({"models": [{**bad, "name": "Renamed"}]})
+    with pytest.raises(app_config.ConfigUpdateError, match="pricing"):
+        await app_config.update({"MODEL_CATALOG": renamed}, updated_by="admin")

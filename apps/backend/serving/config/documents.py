@@ -388,12 +388,15 @@ def _cached_catalog_entry_problem(
     from serving.servers.registry import catalog_entry_problems
 
     problems = catalog_entry_problems(value, default_router=default_router)
-    if not problems:
-        return None
-    shown = list(problems[:_REASONS_SHOWN])
+    return _shown_problems(problems)
+
+
+def _shown_problems(problems: list[str]) -> str | None:
+    """Join the first :data:`_REASONS_SHOWN` *problems* and count the rest; None for none."""
+    shown = problems[:_REASONS_SHOWN]
     if len(problems) > _REASONS_SHOWN:
         shown.append(f"{len(problems) - _REASONS_SHOWN} more")
-    return "; ".join(shown)
+    return "; ".join(shown) or None
 
 
 def catalog_entry_problem(
@@ -417,6 +420,24 @@ def catalog_entry_problem(
         frozenset(ADAPTER_FACTORIES),
         frozenset(_PROCESSOR_MAP),
     )
+
+
+def catalog_price_problem(text: str | None, stored: str | None = None) -> str | None:
+    """Return why the model catalog *text* holds prices that cannot charge a request.
+
+    An entry the catalog *stored* holds unchanged is not reported.
+    """
+    from serving.servers.registry import catalog_price_problems
+
+    try:
+        document = parse(text or "")
+    except DocumentError:
+        return None  # Refused by validate().
+    try:
+        before = parse(stored or "")
+    except DocumentError:
+        before = {}
+    return _shown_problems(catalog_price_problems(document, before))
 
 
 @functools.lru_cache(maxsize=32)

@@ -1052,6 +1052,15 @@ msgstr ""
 "跟随 provider 公布的价格；见[自动同步 DeepSeek 价格](#automatic-deepseek-prices)。在路由上设为 "
 "`null` 时，该路由使用自己的价格"
 
+#: ../operator/adding-models.md:321
+msgid ""
+"Token prices are numbers, 0 or more; Admin refuses to save a model with "
+"any other price, because its requests would go uncharged. A cache price "
+"that is absent, `null` or empty bills those tokens at the `prompt` price."
+msgstr ""
+"token 价格必须是大于等于 0 的数字；价格不符合要求的模型，其请求不会被计费，因此 Admin 拒绝保存。"
+"缓存价格缺失、为 `null` 或为空时，这些 token 按 `prompt` 价格计费。"
+
 #: ../operator/adding-models.md:314
 msgid ""
 "A request is charged its route's `pricing`: one price per kind of token, "

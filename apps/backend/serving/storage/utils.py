@@ -756,8 +756,9 @@ def calculate_cost(
         number = get_accounting_policy().number
         prompt_price = number(pricing.get("prompt", "0"))
         completion_price = number(pricing.get("completion", "0"))
-        cache_read_price = number(pricing.get("input_cache_reads", "0"))
-        cache_write_price = number(pricing.get("input_cache_writes", "0"))
+        # A null or empty cache price means none is set, as on the Chat path.
+        cache_read_price = number(pricing.get("input_cache_reads") or 0)
+        cache_write_price = number(pricing.get("input_cache_writes") or 0)
 
         billable_prompt_tokens = prompt_tokens
         if cache_read_price > 0:

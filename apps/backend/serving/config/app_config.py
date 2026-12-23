@@ -1344,6 +1344,16 @@ def _apply(
                 key,
                 entry_problem,
             )
+        if key == "MODEL_CATALOG" and key not in refused:
+            from serving.config.documents import catalog_price_problem
+
+            if price_problem := catalog_price_problem(row.value):
+                logger.warning(
+                    "Stored %s has unusable prices (%s): requests are served but not "
+                    "charged at them until they are corrected in Admin.",
+                    key,
+                    price_problem,
+                )
     logging_utils.setup_logging()
     _notify()
     refresh_health()
@@ -2052,6 +2062,13 @@ def _damage(
             or problem != _catalog_entry_problem("MODEL_CATALOG", raw, rows)
         ):
             return _Damage("MODEL_CATALOG", (problem,))
+        if "MODEL_CATALOG" in written:
+            from serving.config.documents import catalog_price_problem
+
+            # A bad price already stored keeps serving and may stay; no write adds one.
+            problem = catalog_price_problem(raw, _resolve(rows, "MODEL_CATALOG", catalog))
+            if problem:
+                return _Damage("MODEL_CATALOG", (problem,))
     if not any(
         (entry := registry.static_entry(key)) is not None and entry.field is not None
         for key in written
