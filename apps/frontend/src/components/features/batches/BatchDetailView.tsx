@@ -22,6 +22,7 @@ import {
   type ResultKind,
 } from '@/lib/api/batches';
 import { useBatchCapabilities } from '@/lib/hooks/queries/useBatchCapabilities';
+import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { fill } from '@/lib/utils/interpolate';
 
@@ -138,24 +139,10 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
 
   // An expired or failed batch can still be finishing its running requests:
   // follow it until its results are sealed, not only until its status is final.
+  // One read at a time, the next 5 s after the previous one answered.
   const following =
     detail !== null && !gone && (!FINAL_STATUSES.has(detail.status) || !detail.results_available);
-  useEffect(() => {
-    // Follow an unfinished batch while the page is open: one read at a time,
-    // the next sent 5 s after the previous one answered.
-    if (!following) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      await load();
-      if (!stopped) timer = setTimeout(poll, POLL_INTERVAL_MS);
-    };
-    timer = setTimeout(poll, POLL_INTERVAL_MS);
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
-  }, [following, load]);
+  useVisiblePolling(load, POLL_INTERVAL_MS, following);
 
   /** Run an action; *run* is told whether the page still shows what it started on. */
   async function act(run: (stillHere: () => boolean) => Promise<void>) {

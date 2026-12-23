@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { cancelMyBatch, deleteMyBatch, getMyBatch, type BatchDetail } from '@/lib/api/batches';
 import { APIError } from '@/lib/utils/errors';
@@ -261,6 +261,21 @@ describe('BatchDetailView polling with a slow gateway', () => {
 
     await advance(4 * (POLL_MS + SLOW_MS));
     expect(getMyBatch).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not poll while the page is hidden, and reads again on coming back', async () => {
+    let visibility: DocumentVisibilityState = 'hidden';
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    onTestFinished(() => spy.mockRestore());
+    vi.mocked(getMyBatch).mockResolvedValue(running(1));
+    render(<BatchDetailView batchId="batch_1" />);
+    await advance(0);
+    await advance(10 * POLL_MS);
+    expect(getMyBatch).toHaveBeenCalledTimes(1);
+
+    visibility = 'visible';
+    await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+    expect(getMyBatch).toHaveBeenCalledTimes(2);
   });
 
   it('stops polling a batch deleted while a slow poll was in flight', async () => {

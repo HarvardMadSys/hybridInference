@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
-import { getProviderStats, getTtftScatter } from '@/lib/api/admin';
+import { getProviderObservability, getProviderStats, getTtftScatter } from '@/lib/api/admin';
 import { ProviderPerformanceTab } from '../ProviderPerformanceTab';
 import { chooseOption } from '@/test-utils/select';
 
@@ -165,5 +165,44 @@ describe('ProviderPerformanceTab', () => {
 
     await waitFor(() => expect(getTtftScatter).toHaveBeenLastCalledWith({ provider: 'zai' }));
     expect(getTtftScatter).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops a slower answer for the provider selected before', async () => {
+    const stats = vi.mocked(getProviderStats).getMockImplementation()!;
+    const observability = vi.mocked(getProviderObservability).getMockImplementation()!;
+    onTestFinished(() => {
+      vi.mocked(getProviderStats).mockImplementation(stats);
+      vi.mocked(getProviderObservability).mockImplementation(observability);
+    });
+    const late: Array<() => void> = [];
+    const whenReleased = () => new Promise<void>((resolve) => late.push(resolve));
+    vi.mocked(getProviderStats).mockImplementation(async (opts) => {
+      const resp = await stats(opts);
+      if (opts.provider === 'openai') await whenReleased();
+      const zaiRow = { ...resp.rows[0], provider: 'zai', model_id: 'glm-4.6' };
+      return {
+        ...resp,
+        providers: ['openai', 'zai'],
+        pairs: [...resp.pairs, { provider: 'zai', model_id: 'glm-4.6' }],
+        rows: opts.provider === 'zai' ? [zaiRow] : resp.rows,
+      };
+    });
+    vi.mocked(getProviderObservability).mockImplementation(async (opts) => {
+      if (opts.provider === 'openai') await whenReleased();
+      return {
+        ...(await observability(opts)),
+        provider_display_name: `Errors of ${opts.provider}`,
+      };
+    });
+    render(<ProviderPerformanceTab />);
+    await waitFor(() => expect(late).toHaveLength(2));
+
+    chooseOption('Provider', /zai/);
+    expect(await screen.findByRole('heading', { name: 'glm-4.6', level: 3 })).toBeInTheDocument();
+    expect(await screen.findByText(/^Errors of zai/)).toBeInTheDocument();
+
+    await act(async () => late.forEach((release) => release()));
+    expect(screen.getByRole('heading', { name: 'glm-4.6', level: 3 })).toBeInTheDocument();
+    expect(screen.getByText(/^Errors of zai/)).toBeInTheDocument();
   });
 });

@@ -1590,55 +1590,49 @@ export function ProviderRoutesTab({ initialModel = '' }: { initialModel?: string
     ];
   }, [editingRoute, form.baseUrl, form.upstreamProvider, providerSelectBaseOptions]);
 
-  const loadKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setKeyOptions([]);
-        return;
-      }
-      setKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!editingRoute || !keyProvider) return undefined;
+    let cancelled = false;
+    setKeysLoading(true);
+    listProviderKeys(keyProvider)
+      .then((resp) => {
+        if (!cancelled) setKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setKeysLoading(false);
-      }
-    },
-    [toast],
-  );
+      })
+      .finally(() => {
+        if (!cancelled) setKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setKeysLoading(false);
+    };
+  }, [editingRoute, keyProvider, toast]);
 
-  const loadCreateKeys = useCallback(
-    async (provider: string) => {
-      if (!provider) {
-        setCreateKeyOptions([]);
-        return;
-      }
-      setCreateKeysLoading(true);
-      try {
-        const resp = await listProviderKeys(provider);
-        setCreateKeyOptions(resp.keys.filter((key) => key.id));
-      } catch (err) {
+  useEffect(() => {
+    if (!createFormOpen || !createKeyProvider) return undefined;
+    let cancelled = false;
+    setCreateKeysLoading(true);
+    listProviderKeys(createKeyProvider)
+      .then((resp) => {
+        if (!cancelled) setCreateKeyOptions(resp.keys.filter((key) => key.id));
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setCreateKeyOptions([]);
         toast.error(`Failed to load provider keys: ${routeErrorMessage(err)}`);
-      } finally {
-        setCreateKeysLoading(false);
-      }
-    },
-    [toast],
-  );
-
-  useEffect(() => {
-    if (!editingRoute || !keyProvider) return;
-    void loadKeys(keyProvider);
-  }, [editingRoute, keyProvider, loadKeys]);
-
-  useEffect(() => {
-    if (!createFormOpen || !createKeyProvider) return;
-    void loadCreateKeys(createKeyProvider);
-  }, [createFormOpen, createKeyProvider, loadCreateKeys]);
+      })
+      .finally(() => {
+        if (!cancelled) setCreateKeysLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      setCreateKeysLoading(false);
+    };
+  }, [createFormOpen, createKeyProvider, toast]);
 
   useEffect(() => {
     if (!effortProvider || !effortModel || !effortUrl) return undefined;
