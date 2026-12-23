@@ -43,6 +43,7 @@ from serving.storage.response_flags import output_metadata
 from serving.storage.utils import (
     agent_name_from_prompt,
     calculate_cost,
+    clamp_int32,
     conversation_shape,
     json_safe,
     strip_null_bytes,
@@ -427,6 +428,13 @@ class PostgresLogStore(LogStore):
             request_payload_str = None
 
         calculated_cost = calculate_cost(usage, pricing)
+        # A client may send any integer, and a provider report one: a value the
+        # INTEGER columns cannot hold would lose the row of a request that was
+        # served and billed. A seed cut to fit would name another seed, so it
+        # is left out; a limit or a count is held to the column's most.
+        seed = (params or {}).get("seed")
+        if clamp_int32(seed) != seed:
+            seed = None
         policy = get_accounting_policy()
         # On a USD ledger the float itself, as before; natively, both exactly.
         cost_usd, cost_amount = policy.usd_and_native(calculated_cost)
@@ -507,17 +515,17 @@ class PostgresLogStore(LogStore):
                     provider,
                     (params or {}).get("temperature"),
                     (params or {}).get("top_p"),
-                    (params or {}).get("max_tokens"),
-                    (params or {}).get("seed"),
+                    clamp_int32((params or {}).get("max_tokens")),
+                    seed,
                     (params or {}).get("stream"),
                     ttft_ms,
                     latency_ms,
-                    (usage or {}).get("prompt_tokens"),
-                    (usage or {}).get("completion_tokens"),
-                    (usage or {}).get("reasoning_tokens"),
-                    (usage or {}).get("total_tokens"),
-                    (usage or {}).get("cache_read_tokens"),
-                    (usage or {}).get("cache_write_tokens"),
+                    clamp_int32((usage or {}).get("prompt_tokens")),
+                    clamp_int32((usage or {}).get("completion_tokens")),
+                    clamp_int32((usage or {}).get("reasoning_tokens")),
+                    clamp_int32((usage or {}).get("total_tokens")),
+                    clamp_int32((usage or {}).get("cache_read_tokens")),
+                    clamp_int32((usage or {}).get("cache_write_tokens")),
                     cost_usd,
                     prompt_str,
                     response_str,
