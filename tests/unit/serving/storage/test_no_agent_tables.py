@@ -26,8 +26,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BACKEND = REPO_ROOT / "apps" / "backend"
 
@@ -69,24 +67,25 @@ def _created_tables() -> set[str]:
     return names
 
 
-@pytest.mark.parametrize("table", DEPARTED_TABLES)
-def test_a_departed_agent_table_is_not_created_here(table: str) -> None:
+def test_a_departed_agent_table_is_not_created_here() -> None:
     """It belongs to the cloud agent's database now, and to one schema owner."""
-    assert table not in _created_tables(), (
-        f"{table} is created by this gateway again. It moved to the cloud agent "
-        "at H4; two owners of one table is two schemas that drift."
+    returned = _created_tables() & set(DEPARTED_TABLES)
+    assert not returned, (
+        f"{sorted(returned)} created by this gateway again. They moved to the cloud "
+        "agent at H4; two owners of one table is two schemas that drift."
     )
 
 
-@pytest.mark.parametrize(("table", "why"), sorted(RETAINED_TABLES.items()))
-def test_a_retained_table_is_still_created_here(table: str, why: str) -> None:
+def test_a_retained_table_is_still_created_here() -> None:
     """The other direction, and the more useful one.
 
     A sweep that removed agent tables enthusiastically would take these too,
     and the symptom is not a missing table — it is sign-in failing, or every
     grant mint answering 500, some deploys later.
     """
-    assert table in _created_tables(), f"{table} must still be created here: {why}"
+    created = _created_tables()
+    for table, why in RETAINED_TABLES.items():
+        assert table in created, f"{table} must still be created here: {why}"
 
 
 def test_no_agent_table_is_created_that_this_file_does_not_name() -> None:

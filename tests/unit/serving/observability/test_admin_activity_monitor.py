@@ -158,9 +158,9 @@ def test_each_account_and_address_is_its_own_finding() -> None:
 # --- dangerous actions ----------------------------------------------------------
 
 
-@pytest.mark.parametrize(("action", "description"), sorted(DANGEROUS_ACTIONS.items()))
-def test_each_listed_action_is_dangerous_whatever_its_details(action, description) -> None:
-    assert dangerous_description(action, None) == description
+def test_each_listed_action_is_dangerous_whatever_its_details() -> None:
+    for action, description in DANGEROUS_ACTIONS.items():
+        assert dangerous_description(action, None) == description, action
 
 
 @pytest.mark.parametrize(
