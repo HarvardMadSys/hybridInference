@@ -21,7 +21,7 @@ export type ProjectDialog =
   | { mode: 'archive'; project: Project };
 
 /** The highest concurrency cap the gateway accepts (`MAX_CONCURRENT_REQUESTS_MAX`). */
-const MAX_CONCURRENCY = 100_000;
+const MAX_CONCURRENCY = 2_147_483_647;
 
 type Translate = ReturnType<typeof useT>;
 /** Formats one of a project's money fields; `useMoney` provides the console's. */
