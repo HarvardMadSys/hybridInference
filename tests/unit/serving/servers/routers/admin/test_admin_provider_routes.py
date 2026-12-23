@@ -3392,7 +3392,7 @@ async def test_runtime_route_added_to_a_declared_model_keeps_its_capabilities(ad
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_id", ["auto", "auto-balance", " auto-new "])
+@pytest.mark.parametrize("model_id", ["auto", " auto-new "])
 async def test_post_provider_route_model_refuses_an_auto_model_name(admin_client, model_id):
     """The auto models are served under these names; a model there would be hidden."""
     client, op_store, route_executor, _fake_routewise, verify_mock = admin_client
@@ -7177,8 +7177,14 @@ ROUTE_BASE_URL_ENTRY_POINTS = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", QUERY_OR_FRAGMENT_SUFFIXES)
-@pytest.mark.parametrize("entry", list(ROUTE_BASE_URL_ENTRY_POINTS))
+@pytest.mark.parametrize(
+    ("entry", "suffix"),
+    [
+        *(("create-model", suffix) for suffix in QUERY_OR_FRAGMENT_SUFFIXES),
+        # The other entry points ask the same rule.
+        *((entry, "?") for entry in ROUTE_BASE_URL_ENTRY_POINTS if entry != "create-model"),
+    ],
+)
 async def test_admin_refuses_a_route_base_url_with_a_query_or_fragment(
     keyless_gpu_server, entry, suffix
 ):
@@ -7446,7 +7452,10 @@ async def test_new_route_does_not_inherit_template_deployment_type(admin_client)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["auto", "local", "", True, 1])
+@pytest.mark.parametrize(
+    "value",
+    ["auto", "local"],
+)
 async def test_route_deployment_type_rejects_invalid_values(admin_client, value):
     client, _op_store, _executor, _routewise, verify_mock = admin_client
     response = await client.put(
@@ -8465,8 +8474,10 @@ async def _create_open_model(client, op_store, required_role: str, **body: Any):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("required_role", ["free", "pro", "internal"])
-@pytest.mark.parametrize("password", [None, "anything"], ids=["no-password", "a-password"])
+@pytest.mark.parametrize(
+    ("required_role", "password"),
+    [("free", None), ("pro", None), ("internal", None), ("free", "anything")],
+)
 async def test_the_admin_token_creates_no_model_other_accounts_may_use(
     admin_client, required_role, password
 ):

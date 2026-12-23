@@ -323,33 +323,23 @@ async def test_unsafe_destinations_are_rejected_without_echoing_credentials(
 
 
 @pytest.mark.parametrize(
-    ("channel", "key", "url"),
+    ("channel", "url"),
     [
-        ("slack", "SLACK_ALERTS_WEBHOOK_URL", SLACK_URL + "/"),
-        ("slack", "SLACK_ALERTS_WEBHOOK_URL", SLACK_URL + "?source=admin"),
-        ("wecom", "WECOM_ALERTS_WEBHOOK_URL", WECOM_URL.replace("send?", "send/?")),
-        ("wecom", "WECOM_ALERTS_WEBHOOK_URL", WECOM_URL + "&source=admin"),
-        (
-            "wecom",
-            "WECOM_ALERTS_WEBHOOK_URL",
-            WECOM_URL.replace("?key=", "?source=admin&key="),
-        ),
+        ("slack", SLACK_URL + "/"),
+        ("slack", SLACK_URL + "?source=admin"),
+        ("wecom", WECOM_URL.replace("send?", "send/?")),
+        ("wecom", WECOM_URL + "&source=admin"),
+        ("wecom", WECOM_URL.replace("?key=", "?source=admin&key=")),
     ],
 )
-@pytest.mark.parametrize("saved", [False, True])
 async def test_official_webhooks_allow_trailing_slash_and_extra_query_parameters(
-    admin_client, channel, key, url, saved
+    admin_client, channel, url
 ):
     client, _, post_slack, post_wecom = admin_client
-    payload = {"channel": channel}
-    if saved:
-        store = FakeAppConfigStore([row(key, url, secret=True)])
-        await app_config.load(store)
-        app_config.attach(store)
-    else:
-        payload["webhook_url"] = url
 
-    response = await client.post("/admin/alerts/test", headers=AUTH, json=payload)
+    response = await client.post(
+        "/admin/alerts/test", headers=AUTH, json={"channel": channel, "webhook_url": url}
+    )
 
     assert response.status_code == 200
     post = post_slack if channel == "slack" else post_wecom

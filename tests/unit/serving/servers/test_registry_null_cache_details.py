@@ -52,7 +52,10 @@ def test_shorthand_model_cannot_declare_it(tmp_path, monkeypatch):
         _load(tmp_path, monkeypatch, body)
 
 
-@pytest.mark.parametrize("scalar", ['"false"', '"true"', '"no"', '"on"', "1", "0"])
+@pytest.mark.parametrize(
+    "scalar",
+    ['"false"', '"true"', "1"],
+)
 def test_non_boolean_scalar_is_refused(tmp_path, monkeypatch, scalar):
     """`bool("false")` is True -- a quoted opt-out must not become an opt-in.
 

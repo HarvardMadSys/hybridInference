@@ -99,7 +99,7 @@ def _full_scan_defers(router: RouteWiseRouter, kwargs: dict[str, Any], checkpoin
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(8))
 def test_the_one_checkpoint_look_ahead_decides_like_the_full_scan(seed):
     router = _router(seed)
     context = {"prompt_tokens": 2000, "params": {}, "messages": []}

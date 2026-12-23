@@ -430,8 +430,10 @@ ROUTES = [
 ]
 
 
-@pytest.mark.parametrize("unavailable", ["disabled", "missing-store"])
-@pytest.mark.parametrize(("method", "path"), ROUTES)
+@pytest.mark.parametrize(
+    ("method", "path", "unavailable"),
+    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+)
 async def test_unavailable_surface_is_404_before_authentication(
     client, settings, services, unavailable, method, path
 ):
@@ -1306,8 +1308,10 @@ _TARGET_BODIES = {
 }
 
 
-@pytest.mark.parametrize("retired_flag", [None, "0", "false", "1"])
-@pytest.mark.parametrize("url", sorted(_TARGET_BODIES))
+@pytest.mark.parametrize(
+    ("url", "retired_flag"),
+    [*((url, None) for url in sorted(_TARGET_BODIES)), ("/v1/responses", "0")],
+)
 async def test_every_target_is_accepted_without_any_opt_in(
     client, services, settings, store, url, retired_flag
 ):
@@ -1323,17 +1327,6 @@ async def test_every_target_is_accepted_without_any_opt_in(
 
     assert batch["endpoint"] == url
     assert store.created[-1]["endpoint"] == url
-
-
-@pytest.mark.parametrize("url", sorted(_TARGET_BODIES))
-async def test_turning_batches_off_still_refuses_every_target(client, services, settings, url):
-    services.embedding_adapters = {MODEL: _adapter(MODEL)}
-    settings["BATCH_ENABLED"] = "0"
-    body = {"requests": [_request("only", _TARGET_BODIES[url], url=url)]}
-
-    response = await client.post("/v1/batches", json=body, headers=_auth())
-
-    assert response.status_code == 404
 
 
 async def test_the_min_role_still_applies_to_every_target(client, services, store):

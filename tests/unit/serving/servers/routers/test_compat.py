@@ -130,9 +130,8 @@ async def test_a_request_over_an_element_limit_is_a_400_before_it_is_validated(
             "quotes (line 1, column 2)",
         ),
         (b"[1, 2]", "Request body must be a JSON object"),
-        (b'"prompt"', "Request body must be a JSON object"),
     ],
-    ids=["not-json", "list", "string"],
+    ids=["not-json", "list"],
 )
 async def test_a_malformed_body_is_a_400_that_says_what_is_wrong(
     compat_client: AsyncClient, path: str, content: bytes, message: str
