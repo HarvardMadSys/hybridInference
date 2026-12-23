@@ -1312,6 +1312,15 @@ msgstr "请将管理服务和所有工作进程部署在同一台主机上，使
 msgid "Start the manager"
 msgstr "启动管理服务"
 
+msgid "On a standard source checkout, `make up` starts the manager and waits for its control socket. It starts no engine until you enable one in Admin. Use `make up NIMBUS_MANAGER=0` to skip startup. This leaves a running manager alone. `make down` stops it with the stack."
+msgstr "标准源码部署运行 `make up` 时会启动管理服务并等待控制套接字就绪。在 Admin 中启用引擎后，管理服务才会启动对应的 Nimbus 进程。用 `make up NIMBUS_MANAGER=0` 可跳过启动，已运行的管理服务不受影响。运行 `make down` 会随整套服务一起停止管理服务。"
+
+msgid "Example, distribution and pinned-image deployments manage this service separately. For a prebuilt image, pin `ghcr.io/harvardmadsys/nimbus` via `NIMBUS_MANAGER_IMAGE` to the signed digest in the Nimbus release job summary. Keep that pin across gateway upgrades. Drain active leases before replacing the manager to avoid interrupting streams."
+msgstr "示例、发行版和固定镜像部署单独管理该服务。使用预构建镜像时，请将 `ghcr.io/harvardmadsys/nimbus` 通过 `NIMBUS_MANAGER_IMAGE` 固定到 Nimbus 发布任务摘要中的已签名镜像摘要。升级网关时保持该版本不变。更换管理服务前请先排空活跃租约，以免中断流式请求。"
+
+msgid "To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine."
+msgstr "如需迁移已有的管理服务，请先在 Admin 中禁用引擎，等引擎进程停止后，复用原来的卷，用新镜像运行 `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager`。检查管理服务状态后再启用引擎。回滚时再次排空请求，并恢复之前的 Compose 服务定义和镜像。不要在另一个卷上为同一引擎启动第二个管理服务。"
+
 #: ../operator/routing.md:529
 msgid "With Docker Compose, recreate existing backend containers during the upgrade to mount `nimbus_run` read-only. For rollouts across Compose projects, set `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single manager from the repository root."
 msgstr "使用 Docker Compose 时，请在升级时重建现有后端容器，以只读方式挂载 `nimbus_run`。如果滚动升级涉及两个 Compose 项目，请在两份 `.env` 中为 `NIMBUS_RUN_VOLUME` 设置相同的卷名。在仓库根目录运行以下命令，只启动一个管理服务实例。"

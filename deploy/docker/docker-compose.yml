@@ -169,9 +169,14 @@ services:
   # Start independently of the backend so a gateway rollout keeps active leases.
   nimbus-manager:
     profiles: ["nimbus"]
-    build:
-      context: ../..
-      dockerfile: deploy/docker/Dockerfile.nimbus-manager
+    image: ${NIMBUS_MANAGER_IMAGE:-ghcr.io/harvardmadsys/nimbus:v0.4.0}
+    command: ["manager", "--runtime-dir", "/run/nimbus"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "llm_nimbus.manager.health"]
+      interval: 30s
+      start_period: 10s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
     init: true
     logging: *logging
