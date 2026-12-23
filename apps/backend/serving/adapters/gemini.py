@@ -52,7 +52,8 @@ class _SchemaRefs:
 
         A keyword beside the ``$ref`` or the union, such as ``description``,
         wins over the one it leads to. A ref inside itself, or past the limits,
-        keeps only its type and description.
+        keeps only its type and description, and an object becomes a string:
+        Gemini refuses a nested object without properties.
         """
         while True:
             if isinstance(ref := schema.get("$ref"), str):
@@ -60,6 +61,8 @@ class _SchemaRefs:
                 rest = {k: v for k, v in schema.items() if k != "$ref"}
                 if not self._affords(ref, target, open_refs):
                     target = {k: target[k] for k in ("type", "description") if k in target}
+                    if target.get("type") == "object":
+                        target["type"] = "string"
                 open_refs = (*open_refs, ref)
             elif "type" not in schema and (union := schema.get("anyOf") or schema.get("oneOf")):
                 target = next(

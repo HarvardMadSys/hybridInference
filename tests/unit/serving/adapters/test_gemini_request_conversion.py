@@ -318,7 +318,7 @@ def test_a_schema_that_refers_to_itself_stops_there(adapter):
         "type": "object",
         "properties": {
             "name": {"type": "string"},
-            "children": {"type": "array", "items": {"type": "object", "properties": {}}},
+            "children": {"type": "array", "items": {"type": "string"}},
         },
     }
     assert loop["properties"] == {"a": {"type": "string"}}
@@ -334,12 +334,18 @@ def test_nested_refs_cannot_multiply_a_small_request(adapter, depth, width):
         }
         for n in range(depth)
     }
-    defs[f"D{depth}"] = {"type": "object", "description": "x" * 1_000}
+    defs[f"D{depth}"] = {
+        "type": "object",
+        "description": "x" * 1_000,
+        "properties": {"value": {"type": "string"}},
+    }
 
     declared = _declared(adapter, {"$ref": "#/$defs/D0", "$defs": defs})
 
     assert declared["properties"]["p0"]["type"] == "object"
-    assert len(json.dumps(declared)) < 5_000_000
+    sent = json.dumps(declared)
+    assert len(sent) < 5_000_000
+    assert '"properties": {}' not in sent
 
 
 def test_keywords_gemini_has_no_field_for_are_left_out(adapter):

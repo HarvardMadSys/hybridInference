@@ -497,6 +497,24 @@ describe('AuditTab', () => {
       await pause();
       expect(replace).toHaveBeenCalledTimes(3);
     });
+
+    it('keeps the filters cleared when the URL is slow to follow', async () => {
+      search = new URLSearchParams('action=update_user&user_id=abc');
+      render(<AuditTab />);
+      await act(async () => {});
+
+      fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+      await pause();
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log', { scroll: false });
+
+      // What is typed next builds on the cleared query, not on the old URL.
+      type('xyz');
+      await pause();
+      expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?user_id=xyz', {
+        scroll: false,
+      });
+    });
   });
 
   it('goes straight to a typed page through the URL', async () => {
