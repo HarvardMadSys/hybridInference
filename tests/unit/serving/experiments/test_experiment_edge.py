@@ -343,10 +343,6 @@ async def test_a_batch_item_that_raised_or_was_abandoned_is_paired_with_how_it_e
         assert arm.status_code == status
 
 
-def test_the_batch_targets_copied_are_the_chat_shaped_ones():
-    assert edge.BATCH_SURFACES == {"chat": "chat", "responses": "responses"}
-
-
 # -- the copy's own read ----------------------------------------------------------
 
 

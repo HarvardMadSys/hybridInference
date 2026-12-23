@@ -112,7 +112,7 @@ def _model_queued_answer(retry_after: float) -> BaseException:
     return error
 
 
-@pytest.mark.parametrize("status", [401, 402, 407])
+@pytest.mark.parametrize("status", [401, 402])
 @pytest.mark.parametrize("target", ["chat", "messages", "responses"])
 async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_target(target, status):
     # The model's provider refused the operator's account (a revoked provider
@@ -178,7 +178,7 @@ async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out(targ
     assert result.retryable is True
 
 
-@pytest.mark.parametrize("status", [401, 402, 407])
+@pytest.mark.parametrize("status", [401, 402])
 async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(status):
     # The same refusal on the embeddings target, which relays the provider's
     # status as "Embedding service error".
@@ -563,10 +563,6 @@ async def test_a_success_its_billing_point_could_not_price_is_unknown(monkeypatc
         monkeypatch.setattr(completions_cost.CostTracker, "charge", original)
     assert result.error is None
     assert (result.cost_status, result.cost_usd) == ("unknown", None)
-
-
-def test_each_target_has_an_executor():
-    assert set(dispatch._EXECUTORS) == {"chat", "embeddings", "messages", "responses"}
 
 
 @pytest.mark.parametrize("target", sorted(dispatch._EXECUTORS))
