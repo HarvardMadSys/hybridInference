@@ -52,7 +52,7 @@ Per-key and per-project budgets: {download}`2026-11-01-projects-and-api-keys-des
 `/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the charge and remaining quota in `usage`. [What the gateway adds to a response](../user/api.md#what-the-gateway-adds-to-a-response) shows the fields to users. For operators:
 
 - `cost_usd` includes any structured-output retry, as the request log shows it, but is capped at the per-request ceiling.
-- `quota` has the fields of that limit's 429. Without user authentication there is no `quota`.
+- `quota` describes the key, project or account limit with the least left after the charge, with the fields of that limit's 429. Without user authentication there is no `quota`.
 - `quota` counts spend as admission does, without running requests' estimates; back-to-back requests may count a cost twice, never miss one. In shared mode it is the counters as read.
 - Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's `cost_usd` and `quota`) are stripped.
 

@@ -311,9 +311,12 @@ msgstr "`cost_usd` 包括任何结构化输出重试，与请求日志一致，�
 
 #: ../operator/accounting.md:72
 msgid ""
-"`quota` has the fields of that limit's 429. Without user authentication "
-"there is no `quota`."
-msgstr "`quota` 的字段与该限额的 429 相同。未启用用户认证时没有 `quota`。"
+"`quota` describes the key, project or account limit with the least left "
+"after the charge, with the fields of that limit's 429. Without user "
+"authentication there is no `quota`."
+msgstr ""
+"`quota` 描述计费后剩余最少的 密钥、项目或账户限额，字段与该限额的 429 相同。"
+"未启用用户认证时没有 `quota`。"
 
 #: ../operator/accounting.md:73
 msgid ""
