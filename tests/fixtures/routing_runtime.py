@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 
     import pytest
 
+    from serving.stream import StreamChunk
+
 MODEL_ID = "qwen3-concurrency"
 PRICING = {"prompt": "0", "completion": "0"}
 KEY = "test-fixture-key-aaa"
@@ -383,7 +385,7 @@ class ControlledAdapter(OpenAICompatAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         self.stream_calls += 1
         if self._on_stream is not None:
             async for item in self._on_stream(self, messages, params):
@@ -396,7 +398,7 @@ class ControlledAdapter(OpenAICompatAdapter):
             "model": self.config.id,
             "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
         }
-        yield f"data: {json.dumps(chunk)}\n\n"
+        yield chunk
         done_chunk = {
             "id": "chatcmpl-stream",
             "object": "chat.completion.chunk",
@@ -405,7 +407,7 @@ class ControlledAdapter(OpenAICompatAdapter):
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 1, "total_tokens": 13},
         }
-        yield f"data: {json.dumps(done_chunk)}\n\n"
+        yield done_chunk
         yield "data: [DONE]\n\n"
 
     async def aclose(self) -> None:
