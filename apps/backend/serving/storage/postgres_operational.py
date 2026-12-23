@@ -106,14 +106,17 @@ logger = get_logger(__name__)
 # (``o:<organization id>``) for the month: the one period an organization has
 # a limit for. The membership is read here, when the cost is written, so the
 # organization's counter holds what its members were charged while they were
-# its members. The rows go in one order, so two batches that share an
-# organization lock its counter alike.
+# its members.
+#
+# Each table's rows go in one order, so two batches that share accounts, keys
+# or an organization lock their counters alike and never deadlock.
 _COST_INCREMENT_WRITES = """
 account_rows AS (
     INSERT INTO user_daily_cost AS c (user_id, day, cost_usd, requests, last_request_at)
     SELECT user_id, day, SUM(cost_usd), SUM(requests), NOW()
     FROM batch
     GROUP BY user_id, day
+    ORDER BY user_id, day
     ON CONFLICT (user_id, day) DO UPDATE SET
         cost_usd = c.cost_usd + EXCLUDED.cost_usd,
         requests = c.requests + EXCLUDED.requests,
@@ -125,6 +128,7 @@ key_rows AS (
     FROM batch
     WHERE key_id IS NOT NULL
     GROUP BY key_id, day
+    ORDER BY key_id, day
     ON CONFLICT (key_id, day) DO UPDATE SET
         cost_usd = k.cost_usd + EXCLUDED.cost_usd,
         requests = k.requests + EXCLUDED.requests,
@@ -195,6 +199,7 @@ account_rows AS (
            SUM(requests), NOW()
     FROM batch
     GROUP BY user_id, day
+    ORDER BY user_id, day
     ON CONFLICT (user_id, day) DO UPDATE SET
         cost_amount = {total},
         cost_usd = {total} / {rate}::numeric,
@@ -212,6 +217,7 @@ key_rows AS (
     FROM batch
     WHERE key_id IS NOT NULL
     GROUP BY key_id, day
+    ORDER BY key_id, day
     ON CONFLICT (key_id, day) DO UPDATE SET
         cost_amount = {total},
         accounting_currency = EXCLUDED.accounting_currency,
