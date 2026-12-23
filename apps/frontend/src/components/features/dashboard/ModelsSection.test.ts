@@ -1,16 +1,14 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { createElement } from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import toast from 'react-hot-toast';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useModels } from '@/lib/hooks';
 import { isDashboardModelVisible, ModelsSection } from './ModelsSection';
 
 vi.mock('@/lib/hooks', () => ({ useModels: vi.fn() }));
-vi.mock('react-hot-toast', () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
 function makeModel(overrides: Partial<ModelCatalogItem> = {}): ModelCatalogItem {
   return {
@@ -115,28 +113,5 @@ describe('ModelsSection on a phone', () => {
       'hidden',
       'sm:table-cell',
     );
-  });
-});
-
-describe('ModelsSection copying a model ID', () => {
-  afterEach(() => {
-    cleanup();
-    vi.clearAllMocks();
-  });
-
-  it.each([
-    ['refuses', { writeText: () => Promise.reject(new Error('denied')) }],
-    ['is missing', undefined],
-  ])('says so when the clipboard %s', async (_what, clipboard) => {
-    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
-    vi.mocked(useModels).mockReturnValue({
-      data: { data: [makeModel()] },
-      isLoading: false,
-      error: null,
-    } as ReturnType<typeof useModels>);
-    render(createElement(ModelsSection));
-    fireEvent.click(screen.getByRole('button', { name: /Copy model ID/ }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-    expect(toast.success).not.toHaveBeenCalled();
   });
 });

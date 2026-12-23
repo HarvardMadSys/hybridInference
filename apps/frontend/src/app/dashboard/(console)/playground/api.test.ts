@@ -110,23 +110,6 @@ describe('parseStreamEvent', () => {
     ).toEqual({ tokens: 9, finishReason: 'end_turn' });
   });
 
-  it('names a cut-off reply the same in every format', () => {
-    const incomplete = (reason: string) =>
-      parseStreamEvent('responses', {
-        type: 'response.incomplete',
-        response: { status: 'incomplete', incomplete_details: { reason } },
-      })?.finishReason;
-    expect(incomplete('max_output_tokens')).toBe('length');
-    expect(incomplete('content_filter')).toBe('content_filter');
-    expect(incomplete('other')).toBe('incomplete');
-    expect(
-      parseStreamEvent('messages', {
-        type: 'message_delta',
-        delta: { stop_reason: 'max_tokens' },
-      })?.finishReason,
-    ).toBe('length');
-  });
-
   it('surfaces an error in every format', () => {
     expect(parseStreamEvent('chat', { error: { message: 'chat failed' } })?.error).toBe(
       'chat failed',

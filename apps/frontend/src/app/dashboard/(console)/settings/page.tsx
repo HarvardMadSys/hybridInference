@@ -217,11 +217,7 @@ function SettingsSections({ ssoReturn }: { ssoReturn: SsoReturn }) {
     setProfileError(null);
     setProfileSuccess(null);
     try {
-      await updateProfile({ avatar_url: nextAvatar ?? '' }).catch((err) => {
-        // Not saved: show the stored portrait again.
-        setAvatarDraft(state.user?.avatar_url ?? null);
-        throw err;
-      });
+      await updateProfile({ avatar_url: nextAvatar ?? '' });
       await refreshUser();
       setProfileSuccess(t('settings.portrait.updated', 'Portrait updated successfully.'));
       toast.success(t('settings.portrait.updated_toast', 'Portrait updated!'));

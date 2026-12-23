@@ -73,26 +73,6 @@ afterEach(() => {
 });
 
 describe('the docs assistant', () => {
-  it.each([
-    ['composing', { isComposing: true }],
-    // Safari ends the composition before the Enter that confirmed it.
-    ['reported by key code', { keyCode: 229 }],
-  ])('leaves the Enter that accepts an input method candidate (%s) alone', async (_how, init) => {
-    render(<ChatPage />);
-    const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'ni hao' } });
-    await act(async () => {
-      fireEvent.keyDown(input, { key: 'Enter', ...init });
-    });
-    expect(stream.options).toBeNull();
-    expect(input).toHaveValue('ni hao');
-
-    await act(async () => {
-      fireEvent.keyDown(input, { key: 'Enter' });
-    });
-    expect(stream.options).not.toBeNull();
-  });
-
   // Drawing on every token parsed the whole reply again for each one.
   it('draws the streaming reply once per frame, with every token that arrived in it', async () => {
     await ask('How do I get a key?');

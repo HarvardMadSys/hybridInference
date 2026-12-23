@@ -1002,6 +1002,7 @@ describe('UserDetailPanel service account key', () => {
 
     // It says "Copied" only once the key was.
     const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(null);
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy failed' }));

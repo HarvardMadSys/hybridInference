@@ -386,27 +386,6 @@ export function BroadcastsTab() {
     }
   };
 
-  // The recipients come a page at a time, in a fixed order.
-  const [loadingMore, setLoadingMore] = useState(false);
-  const loadMoreRecipients = async (id: string, offset: number) => {
-    setLoadingMore(true);
-    try {
-      const next = await getBroadcastDetail(id, 500, offset);
-      if (openIdRef.current !== id) return;
-      setBroadcastDetail(
-        // Closed and opened again meanwhile, the list may have started over.
-        (shown) =>
-          shown?.recipients.length === offset
-            ? { ...next, recipients: [...shown.recipients, ...next.recipients] }
-            : shown,
-      );
-    } catch (err) {
-      toast.error(getErrorMessage(err));
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
   const toggleDetail = async (id: string) => {
     if (openIdRef.current === id) {
       openIdRef.current = null;
@@ -1053,25 +1032,6 @@ export function BroadcastsTab() {
                                         </tbody>
                                       </table>
                                     </div>
-                                    {broadcastDetail.recipients.length <
-                                      broadcastDetail.total_recipients && (
-                                      <p className="mt-2 text-[12px] text-gray-500">
-                                        Showing the first {broadcastDetail.recipients.length}.{' '}
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            void loadMoreRecipients(
-                                              bc.id,
-                                              broadcastDetail.recipients.length,
-                                            )
-                                          }
-                                          disabled={loadingMore}
-                                          className={NOTICE_ACTION}
-                                        >
-                                          {loadingMore ? 'Loading…' : 'Load more'}
-                                        </button>
-                                      </p>
-                                    )}
                                   </>
                                 ) : null}
                               </div>

@@ -36,10 +36,10 @@ import { isModelQueuedRequest } from '@/lib/utils/requestOutcome';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { RequestVolumeCard } from '@/components/features/console-shared/RequestVolumeCard';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
-import { AdminNotice } from './AdminPrimitives';
-import { NOTICE_ACTION } from './adminStyles';
 import { useConfirmAction } from './confirm/useConfirmAction';
+import { AdminNotice } from './AdminPrimitives';
 import { FoldedText } from './requestContent';
+import { NOTICE_ACTION } from './adminStyles';
 import {
   BATCHES_PATH,
   BATCH_MODELS_PATH,
@@ -447,12 +447,8 @@ function ClearErrorsSpan({ onChange }: { onChange: (hours: number) => void }) {
   return (
     <div className="space-y-3">
       <p>
-        Every account&apos;s requests that ended in an error, for every model, are permanently
-        removed from the request log and its metrics, client disconnects included.{' '}
-        <strong className="font-medium text-gray-900">
-          The filters above the list do not narrow this.
-        </strong>{' '}
-        Batch requests are kept. This cannot be undone.
+        Every request listed here that ended in an error is permanently removed from the request log
+        and its metrics. Batch requests are kept. This cannot be undone.
       </p>
       <fieldset className="space-y-1.5">
         <legend className="mb-1 text-[12px] font-medium text-gray-700">Delete errors from</legend>
@@ -1280,7 +1276,7 @@ export function RequestsTab({
         <div className="mt-3 rounded-lg border border-gray-200 bg-gray-50 p-4">
           <div className="flex flex-wrap items-end gap-3">
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">Start date (UTC)</span>
+              <span className="text-[12px] text-gray-500">Start date</span>
               <input
                 type="date"
                 value={exportStartDate}
@@ -1289,7 +1285,7 @@ export function RequestsTab({
               />
             </label>
             <label className="flex flex-col gap-1">
-              <span className="text-[12px] text-gray-500">End date (UTC)</span>
+              <span className="text-[12px] text-gray-500">End date</span>
               <input
                 type="date"
                 value={exportEndDate}
@@ -1347,9 +1343,9 @@ export function RequestsTab({
                   try {
                     await exportRequests({
                       startTime: new Date(`${exportStartDate}T00:00:00Z`).toISOString(),
-                      // The end is included, and rows are stamped in microseconds,
-                      // which a Date cannot hold.
-                      endTime: exportEndDate ? `${exportEndDate}T23:59:59.999999Z` : undefined,
+                      endTime: exportEndDate
+                        ? new Date(`${exportEndDate}T23:59:59Z`).toISOString()
+                        : undefined,
                       userId: reqUserFilter || undefined,
                       sessionId: reqSessionFilter || undefined,
                       modelId: reqModelFilter || undefined,

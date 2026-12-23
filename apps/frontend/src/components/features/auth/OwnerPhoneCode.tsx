@@ -71,11 +71,7 @@ export function OwnerPhoneCode({
       const retryAfter = Number.isFinite(result.retry_after) ? Math.max(1, result.retry_after) : 60;
       setSeconds(retryAfter);
       setDeadline(Date.now() + retryAfter * 1000);
-      setNotice(
-        fill(t('auth.phone.owner_code_sent', 'A verification code has been sent to {phone}.'), {
-          phone,
-        }),
-      );
+      setNotice(fill('A verification code has been sent to {phone}.', { phone }));
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {

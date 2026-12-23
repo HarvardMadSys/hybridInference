@@ -747,10 +747,6 @@
     "source": "Select a country code, then enter your phone number.",
     "text": "先选择国家或地区代码，再输入手机号。"
   },
-  "auth.phone.owner_code_sent": {
-    "source": "A verification code has been sent to {phone}.",
-    "text": "验证码已发送至 {phone}。"
-  },
   "auth.phone.phone_hint": {
     "source": "Include the country code, such as +12025550123.",
     "text": "请带上国家代码，例如 +12025550123。"
@@ -5010,10 +5006,6 @@
   "dashboard.models.copy": {
     "source": "Copy model ID",
     "text": "复制模型 ID"
-  },
-  "dashboard.models.copy_failed": {
-    "source": "Could not copy the model ID. Select it and copy it instead.",
-    "text": "无法复制模型 ID，请选中后手动复制。"
   },
   "dashboard.models.count_one": {
     "source": "{count} model",

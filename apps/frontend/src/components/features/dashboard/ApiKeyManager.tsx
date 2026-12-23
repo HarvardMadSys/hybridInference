@@ -15,7 +15,6 @@ import {
   useRevealApiKey,
 } from '@/lib/hooks';
 import { Select } from '@/components/ui/Select';
-import { copyToClipboard } from '@/lib/utils/clipboard';
 import { getErrorMessage } from '@/lib/utils/errors';
 import { Button } from '@/components/ui/Button';
 import { InputField } from '@/components/ui/InputField';
@@ -255,7 +254,7 @@ export function ApiKeyManager(): JSX.Element {
     try {
       const response = await revealMutation.mutateAsync(prefix);
       setKeyValues((prev) => ({ ...prev, [prefix]: response.api_key }));
-      if (then === 'copy') void handleCopyKey(response.api_key);
+      if (then === 'copy') handleCopyKey(response.api_key);
       else setRevealedKeys((prev) => new Set(prev).add(prefix));
     } catch (err) {
       toast.error(getErrorMessage(err));
@@ -278,18 +277,18 @@ export function ApiKeyManager(): JSX.Element {
 
   function copyKey(apiKey: ApiKeyListItem): void {
     const value = keyValue(apiKey);
-    if (value) void handleCopyKey(value);
+    if (value) handleCopyKey(value);
     else void reveal(apiKey, 'copy');
   }
 
-  async function handleCopyKey(value: string): Promise<void> {
-    if (await copyToClipboard(value)) {
-      toast.success(t('dashboard.keys.copied_toast', 'API key copied to clipboard'));
-    } else {
-      toast.error(
-        t('dashboard.keys.copy_failed', 'Could not copy the key. Show it and copy it instead.'),
-      );
-    }
+  function handleCopyKey(value: string): void {
+    navigator.clipboard.writeText(value).then(
+      () => toast.success(t('dashboard.keys.copied_toast', 'API key copied to clipboard')),
+      () =>
+        toast.error(
+          t('dashboard.keys.copy_failed', 'Could not copy the key. Show it and copy it instead.'),
+        ),
+    );
   }
 
   function renderRow(apiKey: ApiKeyListItem): JSX.Element {
@@ -585,7 +584,7 @@ export function ApiKeyManager(): JSX.Element {
             </code>
             <button
               type="button"
-              onClick={() => void handleCopyKey(newApiKey)}
+              onClick={() => handleCopyKey(newApiKey)}
               title={t('dashboard.keys.copy', 'Copy key')}
               aria-label={t('dashboard.keys.copy', 'Copy key')}
               className="rounded-md p-1.5 text-gray-500 hover:bg-gray-100 hover:text-gray-700"

@@ -103,6 +103,7 @@ describe('ServiceAccountCreate', () => {
 
   it('says the key was copied only once it was', async () => {
     const writeText = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(null);
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     twoFactor.status = { enabled: true };
     open();

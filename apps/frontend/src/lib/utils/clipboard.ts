@@ -1,7 +1,7 @@
-/** Copy `text` to the clipboard, and say whether it got there. */
+/** Copies `text`, and says whether that worked, so the caller can tell the reader. */
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
-    if (navigator.clipboard) {
+    if (window.isSecureContext && navigator.clipboard) {
       await navigator.clipboard.writeText(text);
       return true;
     }
@@ -9,6 +9,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     // Permission denied: fall through to the legacy path.
   }
   // A plain-http console (a LAN address) has no async clipboard at all.
+  const focused = document.activeElement;
   const el = document.createElement('textarea');
   el.value = text;
   el.setAttribute('readonly', '');
@@ -22,5 +23,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     return false;
   } finally {
     el.remove();
+    if (focused instanceof HTMLElement) focused.focus();
   }
 }

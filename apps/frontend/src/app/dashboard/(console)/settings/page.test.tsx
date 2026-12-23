@@ -18,7 +18,6 @@ const api = vi.hoisted(() => ({
   sendPhoneCode: vi.fn(),
   unbindPhone: vi.fn(),
   updatePassword: vi.fn(),
-  updateProfile: vi.fn(),
 }));
 // The requests single sign-on makes; what reads a code or a refusal stays real.
 const sso = vi.hoisted(() => ({
@@ -53,7 +52,6 @@ vi.mock('@/lib/api/auth', async (importOriginal) => ({
 vi.mock('@/lib/api/user', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/user')>()),
   updatePassword: api.updatePassword,
-  updateProfile: api.updateProfile,
 }));
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn(), refresh: vi.fn() }),
@@ -62,11 +60,8 @@ vi.mock('@/components/features/auth/ProtectedRoute', () => ({
   ProtectedRoute: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-import { LocaleProvider } from '@/components/providers/LocaleProvider';
 import { SiteConfigProvider } from '@/components/providers/SiteConfigProvider';
 import { buildTimeSiteConfig } from '@/config/site-config';
-import zhCN from '@/lib/i18n/messages/zh-CN.json';
-import type { Catalog } from '@/lib/i18n/translate';
 import SettingsPage from './page';
 
 beforeEach(() => {
@@ -124,27 +119,6 @@ function renderSettings(phoneAuth: boolean, ssoOffered = false) {
     </SiteConfigProvider>,
   );
 }
-
-describe('the portrait', () => {
-  it('shows the saved one again when its removal fails', async () => {
-    user = { ...user, avatar_url: 'data:image/png;base64,AAAA' };
-    api.updateProfile.mockRejectedValue(new Error('unavailable'));
-    renderSettings(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
-    expect(await screen.findByRole('button', { name: 'Remove' })).toBeInTheDocument();
-  });
-
-  it('keeps a removal that was saved when only reading the account again fails', async () => {
-    user = { ...user, avatar_url: 'data:image/png;base64,AAAA' };
-    api.updateProfile.mockResolvedValue(user);
-    refreshUser.mockRejectedValue(new Error('unavailable'));
-    renderSettings(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
-    expect(screen.queryByRole('button', { name: 'Remove' })).not.toBeInTheDocument();
-  });
-});
 
 describe('account phone binding', () => {
   it('shows verified phone identity, offers email binding and password setup, and retains profile settings for a phone-only account', () => {
@@ -483,24 +457,6 @@ describe('changes that need the owner', () => {
         phone_code: '123456',
       }),
     );
-  });
-
-  it('says in the language chosen that a code was sent', async () => {
-    user = phoneOnly();
-    render(
-      <LocaleProvider locale="zh-CN" catalog={zhCN as Catalog} moduleLocale="">
-        <SiteConfigProvider
-          initialConfig={{
-            ...buildTimeSiteConfig,
-            features: { ...buildTimeSiteConfig.features, phoneAuth: true },
-          }}
-        >
-          <SettingsPage />
-        </SiteConfigProvider>
-      </LocaleProvider>,
-    );
-    fireEvent.click(screen.getAllByRole('button', { name: '发送验证码' })[0]);
-    expect(await screen.findByText('验证码已发送至 +8613812345678。')).toBeInTheDocument();
   });
 
   it('confirms a first password with a set_password code', async () => {

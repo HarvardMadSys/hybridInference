@@ -200,31 +200,6 @@ describe('ApiKeyManager reveal + copy', () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
-  it('copies a saved key and a new one on a plain-http console, which has no clipboard', async () => {
-    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
-    const copied: string[] = [];
-    document.execCommand = vi.fn(() => {
-      copied.push(document.querySelector<HTMLTextAreaElement>('textarea[readonly]')!.value);
-      return true;
-    });
-    mockList(makeItem());
-    render(<ApiKeyManager />);
-    fireEvent.click(screen.getByRole('button', { name: 'Copy key' }));
-    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
-
-    fireEvent.click(screen.getByRole('button', { name: 'Create API key' }));
-    fireEvent.click(
-      within(screen.getByRole('dialog')).getByRole('button', { name: 'Create API key' }),
-    );
-    await screen.findByText('hyi-new');
-    vi.mocked(toast.success).mockClear();
-    // The new key's banner comes before the list.
-    fireEvent.click(screen.getAllByRole('button', { name: 'Copy key' })[0]);
-    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
-    expect(copied).toEqual([FULL_KEY, 'hyi-new']);
-    expect(toast.error).not.toHaveBeenCalled();
-  });
-
   it('does not render reveal/copy controls for a legacy key without a saved value', () => {
     mockList(makeItem({ revealable: false }));
     render(<ApiKeyManager />);
