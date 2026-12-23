@@ -419,6 +419,28 @@ async def test_a_stored_catalog_with_an_invalid_model_entry_stays_visible_for_re
     assert (after["invalid"], after["value"]) == (None, repaired)
 
 
+async def test_an_invalid_stored_catalog_does_not_block_a_restore_that_keeps_it():
+    """The catalog row stays when a backup omits it, and when it withholds the value."""
+    store = await load([row("MODEL_CATALOG", LEGACY_NIMBUS_CATALOG), row("SITE_NAME", "Before")])
+    own_backup = [
+        {"key": "MODEL_CATALOG", "value": None, "source": "admin", "secret": True},
+        {"key": "SITE_NAME", "value": "From its own backup", "source": "admin"},
+    ]
+    without_catalog = [{"key": "SITE_NAME", "value": "After", "source": "admin"}]
+    for backup in (own_backup, without_catalog):
+        summary = await app_config.restore_rows(backup, updated_by="restore")
+        assert summary.changed == ("SITE_NAME",)
+        assert store.rows["SITE_NAME"].value == backup[-1]["value"]
+        assert store.rows["MODEL_CATALOG"].value == LEGACY_NIMBUS_CATALOG
+
+    # A backup that carries the invalid catalog itself is still refused.
+    with pytest.raises(app_config.ConfigUpdateError, match=r"glm-5\.3-flash-l4"):
+        await app_config.restore_rows(
+            [{"key": "MODEL_CATALOG", "value": LEGACY_NIMBUS_CATALOG, "source": "admin"}],
+            updated_by="restore",
+        )
+
+
 @pytest.mark.parametrize(("keep", "reason"), [(0, "cloud route"), (1, "admission")])
 async def test_nimbus_requires_both_pools_on_save_and_restore(keep, reason):
     document = json.loads(LEGACY_NIMBUS_CATALOG)

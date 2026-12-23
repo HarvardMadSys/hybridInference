@@ -2853,7 +2853,13 @@ def _plan_restore(
         elif entry.generated and not (_environ_value(key, entry) or "").strip():
             target_rows[key] = existing_row
 
-    written_keys = list(dict.fromkeys([*target_rows, *target_resets, *current_rows]))
+    # A row kept as it is was not written: a problem it already has does not
+    # refuse the rest of the backup.
+    written_keys = [
+        key
+        for key in dict.fromkeys([*target_rows, *target_resets, *current_rows])
+        if key not in current_rows or target_rows.get(key) is not current_rows[key]
+    ]
     if written_keys:
         damage = _damage(current_rows, target_rows, written_keys)
         if damage is not None:
