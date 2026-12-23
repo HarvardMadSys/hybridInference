@@ -1,4 +1,4 @@
-"""Tests for the direct-tree private-surface migration guard."""
+"""Tests for the direct-tree private-surface guard."""
 
 from __future__ import annotations
 
@@ -66,17 +66,12 @@ def test_binary_files_are_skipped_by_content(tmp_path: Path) -> None:
 def test_an_unreadable_file_is_a_violation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A path the guard could not read was not cleared for publication."""
     monkeypatch.setattr(sweep_module, "tracked_files", lambda _root: ["missing.txt"])
-    _buckets, violations = sweep_module.sweep(tmp_path)
+    violations = sweep_module.sweep(tmp_path)
     assert violations and violations[0].startswith("unreadable:missing.txt")
 
 
-def test_current_tree_has_no_unclassified_private_surface() -> None:
-    """Every current finding has an explicit migration owner."""
-    buckets, violations = sweep_module.sweep(REPO)
-    assert not violations
-    assert set(buckets) == set(sweep_module.PENDING), (
-        "remove empty PENDING entries when their migration finishes"
-    )
+def test_the_current_tree_has_no_private_surface() -> None:
+    assert sweep_module.sweep(REPO) == []
 
 
 @pytest.mark.parametrize("kind", ["file", "directory", "missing"])
@@ -96,7 +91,7 @@ def test_symlink_text_remains_in_the_scan(
     private_alias = tmp_path / "private-alias"
     private_alias.symlink_to(_SAMPLES["cluster path"])
     monkeypatch.setattr(sweep_module, "tracked_files", lambda _root: ["alias", "private-alias"])
-    _buckets, violations = sweep_module.sweep(tmp_path)
+    violations = sweep_module.sweep(tmp_path)
     assert len(violations) == 1
     assert "private-alias" in violations[0]
     assert "cluster path" in violations[0]

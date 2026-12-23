@@ -2989,18 +2989,6 @@ export interface UserTagWrite {
   auto_min_active_hours?: number;
 }
 
-export interface UserTagMember {
-  user_id: string;
-  email: string | null;
-  login_name: string | null;
-  phone: string | null;
-  user_name: string | null;
-  status: string | null;
-  source: UserTagSource;
-  assigned_at: string;
-  assigned_by: string | null;
-}
-
 export interface UserTagMatch {
   user_id: string;
   email: string | null;
@@ -3047,18 +3035,6 @@ export async function updateUserTag(name: string, data: UserTagWrite): Promise<U
 export async function deleteUserTag(name: string): Promise<void> {
   const resp = await fetchWithAuth(API_BASE, tagPath(name), { method: 'DELETE' });
   if (!resp.ok) await readJson(resp);
-}
-
-export async function listUserTagMembers(
-  name: string,
-  opts: { sources?: UserTagSource[]; limit?: number; offset?: number } = {},
-): Promise<{ total: number; members: UserTagMember[] }> {
-  const params = new URLSearchParams();
-  for (const source of opts.sources ?? []) params.append('source', source);
-  params.set('limit', String(opts.limit ?? 100));
-  params.set('offset', String(opts.offset ?? 0));
-  const resp = await fetchWithAuth(API_BASE, `${tagPath(name)}/members?${params.toString()}`);
-  return readJson(resp);
 }
 
 export async function addUserTagMembers(
