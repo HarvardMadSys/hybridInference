@@ -114,7 +114,7 @@ async def _seed_provider(store: PostgresOperationalStore) -> None:
     )
     await store.add_provider_key(
         provider=PROVIDER,
-        api_key="sk-pg-unified-1234567890",
+        api_key="test-pg-unified-key-aaa",
         label="primary",
         created_by=None,
     )
@@ -526,7 +526,7 @@ async def test_per_model_route_state_reads_and_catalog_routewise_stale_offload_i
                     endpoint_id=f"{cat_model}:ep1",
                     provider=PROVIDER,
                     base_url="http://127.0.0.1:9005/v1",
-                    api_key="sk-pg-unified-1234567890",
+                    api_key="test-pg-unified-key-aaa",
                     deployment_type="provider_api",
                     pricing={"prompt": "0", "completion": "0"},
                 )

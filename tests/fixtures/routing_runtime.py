@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 MODEL_ID = "qwen3-concurrency"
 PRICING = {"prompt": "0", "completion": "0"}
-KEY = "sk-fixture-1234567890"
+KEY = "test-fixture-key-aaa"
 ALIAS = "catalog-alias"
 CHAT_PATH = "/v1/chat/completions"
 MESSAGES_PATH = "/v1/messages"

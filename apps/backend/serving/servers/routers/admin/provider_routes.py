@@ -1708,8 +1708,10 @@ async def _resolve_key_material(
             ):
                 bound_ids = await dynamic_keys._list_route_bound_db_key_ids(op_store)
             if bound_ids:
+                excluded_key_ids = bound_ids
                 db_keys = await op_store.list_provider_keys_full(
-                    key_provider, exclude_ids=bound_ids
+                    key_provider,
+                    exclude_ids=excluded_key_ids,
                 )
             else:
                 db_keys = await op_store.list_provider_keys_full(key_provider)
