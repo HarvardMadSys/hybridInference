@@ -25,6 +25,7 @@ from serving.batch.admission import MAX_JSON_DEPTH
 from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
+from tests.fixtures.anthropic_upstream import record_upstream
 from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 NATIVE_MODEL = "claude-opus-4.7"
@@ -473,6 +474,60 @@ async def test_a_wrongly_typed_field_is_a_400_and_never_charged_to_the_endpoint(
         }
 
     assert anthropic_compat_router.endpoint_health_registry.allow_request(endpoint_id)
+
+
+_PDF = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "stream"),
+    [
+        ("/v1/messages", False),
+        ("/v1/messages", True),
+        ("/v1/messages/count_tokens", False),
+    ],
+    ids=["json", "stream", "count-tokens"],
+)
+async def test_a_pdf_is_refused_where_only_text_can_be_sent(
+    anthropic_test_client, anthropic_compat_router, monkeypatch, path, stream
+):
+    """An OpenAI-compatible route dropped it and answered as if it had never been sent.
+
+    Refused before dispatch, so a streamed request gets a 400 as well, and a
+    native route still gets the document as it is.
+    """
+    sent = record_upstream(monkeypatch)
+    body = {
+        "model": OPENAI_MODEL,
+        "max_tokens": 5,
+        "stream": stream,
+        "messages": [{"role": "user", "content": [_PDF, {"type": "text", "text": "Sum it up"}]}],
+    }
+
+    refused = await anthropic_test_client.post(path, json=body, headers=_auth())
+    native = await anthropic_test_client.post(
+        path, json={**body, "model": NATIVE_MODEL}, headers=_auth()
+    )
+
+    assert refused.status_code == 400
+    assert refused.json() == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": (
+                "Model 'glm-4.7' reads documents as text only, not from a PDF, URL or file "
+                "source: send the document's text instead"
+            ),
+        },
+    }
+    assert native.status_code == 200
+    if path == "/v1/messages":
+        (request,) = sent
+        assert request["json"]["messages"] == body["messages"]
 
 
 def _nested(depth: int) -> list:

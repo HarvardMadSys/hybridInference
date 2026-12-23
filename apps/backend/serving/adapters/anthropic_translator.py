@@ -341,6 +341,11 @@ def _translate_message(msg: dict[str, Any], *, tool_images: bool = True) -> list
             if url is not None:
                 text_parts.append({"type": "image_url", "image_url": {"url": url}})
 
+        elif btype in _DOCUMENT_BLOCKS:
+            document = _document_text(block)
+            text_parts.append({"type": "text", "text": document})
+            text_only_buffer.append(document)
+
         elif btype == "tool_use":
             tool_calls.append(
                 {
@@ -418,6 +423,57 @@ def _image_block_to_url(source: Any) -> str | None:
         data = source.get("data", "")
         return f"data:{media_type};base64,{data}"
     return None
+
+
+#: The blocks a client sends a text it did not write in: a file, a search hit.
+_DOCUMENT_BLOCKS = ("document", "search_result")
+
+
+def has_unreadable_document(body: dict[str, Any]) -> bool:
+    """Whether a message of ``body`` holds a document the translation has no text of.
+
+    A PDF, or a URL or Files API source, which an OpenAI-compatible route
+    cannot be sent. The surface refuses such a request before dispatch. One
+    inside a ``tool_result`` does not count: it stays a ``[document]``
+    placeholder, as an image there does for a text-only route, so a
+    conversation in which a tool once returned a PDF goes on.
+    """
+    messages = body.get("messages")
+    return any(
+        isinstance(block, dict)
+        and block.get("type") == "document"
+        and _document_source_text(block.get("source")) is None
+        for message in (messages if isinstance(messages, list) else ())
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for block in message["content"]
+    )
+
+
+def _document_source_text(source: Any) -> str | None:
+    """The text of a ``text`` or ``content`` document source, or ``None`` for any other."""
+    if isinstance(source, dict):
+        if source.get("type") == "text" and isinstance(source.get("data"), str):
+            return source["data"]
+        if source.get("type") == "content" and isinstance(source.get("content"), str | list):
+            return _flatten_tool_result_content(source["content"], carry_images=False)
+    return None
+
+
+def _document_text(block: dict[str, Any]) -> str:
+    """A ``document`` or ``search_result`` block as text, under its title.
+
+    The title is followed by a document's ``context`` or by where a search
+    result came from. A document without readable text is ``[document]``.
+    """
+    if block.get("type") == "search_result":
+        about = block.get("source")
+        text = _flatten_tool_result_content(block.get("content"), carry_images=False)
+    else:
+        about = block.get("context")
+        source_text = _document_source_text(block.get("source"))
+        text = "[document]" if source_text is None else source_text
+    heading = "\n".join(v for v in (block.get("title"), about) if isinstance(v, str) and v)
+    return "\n\n".join(part for part in (heading, text) if part)
 
 
 def _translate_tool_result(block: dict[str, Any], *, carry_images: bool) -> dict[str, Any]:
@@ -526,6 +582,7 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
     ``tool_reference`` block, which a tool search returns for each tool it found,
     becomes a line naming that tool: dropped, a search that found only tools
     read as an empty result, and the model was left to guess which one to call.
+    A ``document`` or ``search_result`` block becomes its text (``_document_text``).
     An image block is not text: ``_tool_result_images`` carries it to the next
     user message.
     An image that is not carried -- the destination reads no images, or the
@@ -548,6 +605,8 @@ def _flatten_tool_result_content(content: Any, *, carry_images: bool = True) -> 
                 name = block.get("tool_name")
                 if isinstance(name, str) and name:
                     parts.append(f"Tool found: {name}")
+            elif btype in _DOCUMENT_BLOCKS:
+                parts.append(_document_text(block))
             elif btype == "image" and not (
                 carry_images and _image_block_to_url(block.get("source")) is not None
             ):

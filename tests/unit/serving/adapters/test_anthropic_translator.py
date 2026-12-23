@@ -14,6 +14,7 @@ from serving.adapters.anthropic_translator import (
     _ToolArguments,
     anthropic_request_to_openai,
     extract_anthropic_usage_from_event,
+    has_unreadable_document,
     normalize_inline_system,
 )
 
@@ -1307,6 +1308,78 @@ def test_request_tool_reference_without_a_name_adds_nothing():
     messages, _ = anthropic_request_to_openai(body)
 
     assert messages[0]["content"] == "ok"
+
+
+_TEXT_DOCUMENT = {
+    "type": "document",
+    "source": {"type": "text", "media_type": "text/plain", "data": "Refunds take 5 days."},
+    "title": "policy.txt",
+    "context": "Support handbook",
+    "citations": {"enabled": True},
+}
+_CONTENT_DOCUMENT = {
+    "type": "document",
+    "source": {
+        "type": "content",
+        "content": [{"type": "text", "text": "one"}, _PNG, {"type": "text", "text": "two"}],
+    },
+}
+_SEARCH_RESULT = {
+    "type": "search_result",
+    "source": "https://example.com/refunds",
+    "title": "Refunds",
+    "content": [{"type": "text", "text": "Within"}, {"type": "text", "text": "5 days."}],
+}
+_PDF = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="},
+    "title": "report.pdf",
+}
+
+
+@pytest.mark.parametrize(
+    ("block", "text"),
+    [
+        (_TEXT_DOCUMENT, "policy.txt\nSupport handbook\n\nRefunds take 5 days."),
+        (_CONTENT_DOCUMENT, "one\n[image]\ntwo"),
+        (
+            {"type": "document", "source": {"type": "content", "content": "plain"}},
+            "plain",
+        ),
+        (_SEARCH_RESULT, "Refunds\nhttps://example.com/refunds\n\nWithin\n5 days."),
+        (_PDF, "report.pdf\n\n[document]"),
+        ({"type": "document", "source": {"type": "url", "url": "https://x/a.pdf"}}, "[document]"),
+        ({"type": "document", "source": {"type": "file", "file_id": "f_1"}}, "[document]"),
+        ({"type": "document"}, "[document]"),
+    ],
+    ids=["text", "content", "content-string", "search-result", "pdf", "url", "file", "no-source"],
+)
+def test_request_documents_and_search_results_become_text(block, text):
+    """Each was dropped, so the model answered as if it had never been sent."""
+    asked = {"type": "text", "text": "What does it say?"}
+    body = _tool_result_body(
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": [block]}, block, asked
+    )
+
+    messages, _ = anthropic_request_to_openai(body)
+
+    assert messages == [
+        {"role": "tool", "tool_call_id": "toolu_1", "content": text},
+        {"role": "user", "content": f"{text}\n\nWhat does it say?"},
+    ]
+
+
+def test_only_a_message_s_own_document_without_text_is_unreadable():
+    def unreadable(*blocks) -> bool:
+        return has_unreadable_document({"messages": [{"role": "user", "content": list(blocks)}]})
+
+    in_tool_result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": [_PDF]}
+
+    assert unreadable(_TEXT_DOCUMENT, _PDF)
+    assert unreadable({"type": "document", "source": {"type": "text", "data": 1}})
+    assert not unreadable("text", _TEXT_DOCUMENT, _CONTENT_DOCUMENT, _SEARCH_RESULT, in_tool_result)
+    assert not has_unreadable_document({"messages": [{"role": "user", "content": "hi"}, None]})
+    assert not has_unreadable_document({"messages": None})
 
 
 def test_request_tool_images_follow_every_tool_message_and_join_the_turn_text():
