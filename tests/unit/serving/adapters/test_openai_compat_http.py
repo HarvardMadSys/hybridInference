@@ -315,6 +315,55 @@ async def test_an_aborted_reply_is_an_upstream_error(upstream):
     assert caught.value.status == 502
 
 
+async def test_a_reply_that_failed_midway_is_an_upstream_error(upstream):
+    """OpenRouter answers 200 with the partial text and ``finish_reason: "error"``."""
+    upstream.reply["choices"][0] |= {
+        "finish_reason": "error",
+        "error": {"code": 503, "message": "Provider died"},
+    }
+
+    with pytest.raises(aiohttp.ClientError, match="Provider died") as caught:
+        await _adapter(upstream).chat_completion(USER)
+
+    assert caught.value.status == 503
+
+
+async def test_a_reply_with_null_usage_is_still_an_answer(upstream):
+    upstream.reply["usage"] = None
+
+    out = await _adapter(upstream).chat_completion(USER)
+
+    assert out["choices"][0]["message"]["content"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("reported", "finish_reason"),
+    [("stop", "tool_calls"), (None, "tool_calls"), ("length", "length")],
+)
+async def test_a_reply_with_tool_calls_says_so(upstream, reported, finish_reason):
+    call = {"id": "c", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+    upstream.reply["choices"][0]["finish_reason"] = reported
+    upstream.reply["choices"][0]["message"]["tool_calls"] = [call]
+
+    out = await _adapter(upstream).chat_completion(USER, tools=TOOLS)
+
+    assert out["choices"][0]["finish_reason"] == finish_reason
+
+
+async def test_a_frame_with_a_tool_call_and_the_finish_ends_the_stream_once(upstream):
+    call = {"index": 0, "id": "c", "function": {"name": "weather", "arguments": "{}"}}
+    usage = {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4, "cost": 0.5}
+    upstream.frames = [{**_chunk({"tool_calls": [call]}, "stop"), "usage": usage}, "[DONE]"]
+
+    chunks = await _stream(_adapter(upstream))
+
+    data = [json.loads(c[6:]) for c in chunks if "[DONE]" not in c]
+    assert [c["choices"][0]["finish_reason"] for c in data] == [None, "tool_calls"]
+    assert "usage" not in data[0]
+    assert data[-1]["usage"]["completion_tokens"] == 1
+    assert "cost" not in data[-1]["usage"]
+
+
 async def test_an_aborted_stream_is_an_upstream_error(upstream):
     upstream.frames = [_chunk({"content": "{"}), _chunk({}, "abort"), "[DONE]"]
 

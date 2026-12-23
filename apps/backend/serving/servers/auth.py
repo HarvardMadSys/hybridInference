@@ -65,6 +65,7 @@ from serving.user_tags import (
 )
 from serving.utils import context as req_ctx
 from serving.utils.auth_failure_blocklist import is_ip_blocked, record_auth_failure
+from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
 from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip_info
@@ -249,10 +250,14 @@ def decrypt_api_key(encrypted_key: str | None) -> str | None:
 
 
 def _extract_api_key(authorization: str | None, x_api_key: str | None) -> str | None:
-    """Return the presented credential from either accepted header."""
-    if authorization and authorization.startswith("Bearer "):
-        return authorization[7:]
-    return x_api_key or None
+    """Return the presented credential from either accepted header.
+
+    A Bearer ``Authorization`` header wins over ``X-API-Key``, even when its
+    token is empty or wrong: ``X-API-Key`` is read only when ``Authorization``
+    is absent or names another scheme.
+    """
+    token = bearer_token(authorization)
+    return token if token is not None else x_api_key or None
 
 
 #: Keys of internal and administrator accounts that authenticated in this
@@ -2014,13 +2019,7 @@ async def optional_verify_api_key(
     if not is_user_auth_enabled():
         return {"user_id": "anonymous", "role": "admin", "authenticated": False, "is_admin": True}
 
-    # Extract API key from headers
-    api_key = None
-    if authorization and authorization.startswith("Bearer "):
-        api_key = authorization[7:]
-    elif x_api_key:
-        api_key = x_api_key
-
+    api_key = _extract_api_key(authorization, x_api_key)
     if not api_key:
         return None  # No key supplied — anonymous
 

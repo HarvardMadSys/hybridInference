@@ -20,10 +20,14 @@ import pytest
 import pytest_asyncio
 
 from migrations.baseline import operational_store
-from serving.exceptions import AccountKeysExpiredError, AccountKeysSuspendedError
+from serving.exceptions import (
+    AccountKeysExpiredError,
+    AccountKeysSuspendedError,
+    KeyOwnerSuspendedError,
+)
 from serving.storage.cache import CachedOperationalStore
 from serving.storage.cache_backend import InMemoryCache
-from serving.storage.postgres_operational import PostgresOperationalStore
+from serving.storage.postgres_operational import PostgresOperationalStore, _lock_account_keys
 from tests.fixtures import postgres
 
 if TYPE_CHECKING:
@@ -220,6 +224,51 @@ async def test_revoke_soft_keeps_the_rows_and_hard_deletes_them(keys):
     assert {row["status"] for row in (await _rows(pool, "u-admkey-soft")).values()} == {"revoked"}
     assert await _rows(pool, "u-admkey-hard") == {}
     assert await store.get_key_detail("u-admkey-hard") is None
+
+
+@pytest.mark.parametrize(
+    "revoke",
+    [
+        pytest.param(lambda s, uid: s.revoke_key(uid), id="revoke"),
+        pytest.param(lambda s, uid: s.suspend_user(uid), id="suspend"),
+        pytest.param(lambda s, uid: s.delete_user(uid), id="delete"),
+        pytest.param(lambda s, uid: s.update_key(uid, status="revoked"), id="update"),
+        pytest.param(
+            lambda s, uid: s.delete_account_key(
+                uid, f"{_PREFIX}-when-live", new_key_daily_quota_usd=Decimal("5")
+            ),
+            id="owner",
+        ),
+    ],
+)
+async def test_a_revocation_records_when_and_leaves_earlier_ones_as_they_were(keys, revoke):
+    store, pool = keys
+    uid = "u-admkey-when"
+    earlier = datetime(2026, 1, 1, tzinfo=UTC)
+    await _user(store, uid)
+    for name, status in (("live", "active"), ("old", "revoked"), ("unknown", "revoked")):
+        await _key(pool, uid, f"when-{name}", status)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE api_keys SET revoked_at = $2 WHERE key_prefix = $1",
+            f"{_PREFIX}-when-old",
+            earlier,
+        )
+        before = await conn.fetchval("SELECT NOW()")
+
+    await revoke(store, uid)
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT key_prefix, status, revoked_at FROM api_keys WHERE user_id = $1", uid
+        )
+    revoked_at = {
+        row["key_prefix"].removeprefix(f"{_PREFIX}-when-"): row["revoked_at"] for row in rows
+    }
+    assert {row["status"] for row in rows} == {"revoked"}
+    assert revoked_at["live"] is not None
+    assert revoked_at["live"] >= before
+    assert (revoked_at["old"], revoked_at["unknown"]) == (earlier, None)
 
 
 # --- the account quota: one value on every unrevoked key of an account ------
@@ -773,6 +822,29 @@ async def test_revoking_an_account_reaches_a_key_created_while_it_waited(keys, r
     assert {row["status"] for row in (await _rows(pool, uid)).values()} == {"revoked"}
 
 
+async def test_a_create_that_waited_for_the_accounts_deletion_is_refused(keys):
+    """A key made after the deletion would work once an administrator resumes the account."""
+    store, pool = keys
+    uid = "u-admkey-dcreate"
+    await _account_with_one_key(store, pool, uid, "dcreate")
+
+    async with pool.acquire() as holder:
+        lock = holder.transaction()
+        await lock.start()
+        await _lock_account_keys(holder, uid)
+        pid = await holder.fetchval("SELECT pg_backend_pid()")
+        delete = asyncio.create_task(store.delete_user(uid))
+        waiting = await _blocked_behind(pool, pid)
+        create = asyncio.create_task(_create(store, uid, "dcreate-new"))
+        await _blocked_behind(pool, waiting)
+        await lock.rollback()
+
+    await delete
+    with pytest.raises(KeyOwnerSuspendedError):
+        await create
+    assert {row["status"] for row in (await _rows(pool, uid)).values()} == {"revoked"}
+
+
 async def test_rotating_the_only_key_is_decided_under_the_account_lock(keys):
     """Legacy regenerate must not rotate a key created after it looked."""
     from serving.exceptions import AmbiguousAPIKeyError
@@ -1151,8 +1223,6 @@ async def test_an_expiry_that_passes_while_a_create_waits_refuses_it(keys):
     lock until after it: judged at that transaction's start, the key would be
     made expired from the start.
     """
-    from serving.storage.postgres_operational import _lock_account_keys
-
     store, pool = keys
     uid = "u-admkey-lapse"
     await _account_with_one_key(store, pool, uid, "lapse")

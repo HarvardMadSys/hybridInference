@@ -268,3 +268,26 @@ async def test_a_follow_up_reads_the_owners_conversation_and_its_stored_size(sto
     # Measured as the bytes of the text asyncpg hands back, non-ASCII included.
     assert size == len(stored.encode())
     assert await store.get_conversation(rid, user_id=bob) is None
+
+
+@pytest.mark.parametrize("refused", ["\x00", "\ud83d"], ids=["nul", "surrogate"])
+async def test_text_postgres_refuses_does_not_lose_the_turn(store, users, refused):
+    """A NUL or an unpaired surrogate becomes U+FFFD; the rest of the turn is as it was sent."""
+    alice, _ = users
+    nested: list = []
+    for _ in range(100):
+        nested = [nested]
+    rid = await _save(
+        store,
+        alice,
+        response={"output": [{"text": f"a{refused}b \U0001f600"}]},
+        messages=[{"role": "tool", f"k{refused}": f"a{refused}b", "nested": nested}],
+    )
+
+    body = await store.get_response(rid, user_id=alice)
+    stored, _ = await store.get_conversation(rid, user_id=alice)
+
+    assert json.loads(body) == {"output": [{"text": "a\ufffdb \U0001f600"}]}
+    assert responses_store.decode_conversation(stored) == [
+        {"role": "tool", "k\ufffd": "a\ufffdb", "nested": nested}
+    ]

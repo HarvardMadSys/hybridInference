@@ -120,49 +120,29 @@ def extract_reasoning_tokens(usage: dict[str, Any] | None) -> int | None:
         usage: Usage dictionary from model response
 
     Returns:
-        Reasoning tokens count or None if not found
+        The first readable count (:func:`_read_count`), or None if there is none
     """
     if not usage or not isinstance(usage, dict):
         return None
 
-    # Direct field variations
-    for field in ["reasoning_tokens", "thoughts_token_count", "thinking_tokens"]:
-        if field in usage:
-            try:
-                return int(usage[field])
-            except (TypeError, ValueError):
-                pass
-
-    # In completion_tokens_details (OpenAI o1 style)
-    if "completion_tokens_details" in usage:
-        details = usage["completion_tokens_details"]
-        if isinstance(details, dict):
-            for field in ["reasoning_tokens", "thinking_tokens"]:
-                if field in details:
-                    try:
-                        return int(details[field])
-                    except (TypeError, ValueError):
-                        pass
-
-    # In usage_metadata (Gemini style)
-    if "usage_metadata" in usage:
-        metadata = usage["usage_metadata"]
-        if isinstance(metadata, dict):
-            for field in ["thoughts_token_count", "thinking_tokens", "reasoning_tokens"]:
-                if field in metadata:
-                    try:
-                        return int(metadata[field])
-                    except (TypeError, ValueError):
-                        pass
-
-    # In prompt_tokens_details (potential future format)
-    if "prompt_tokens_details" in usage:
-        details = usage["prompt_tokens_details"]
-        if isinstance(details, dict) and "reasoning_tokens" in details:
-            try:
-                return int(details["reasoning_tokens"])
-            except (TypeError, ValueError):
-                pass
+    for block, fields in (
+        (usage, ("reasoning_tokens", "thoughts_token_count", "thinking_tokens")),
+        # OpenAI o1 style
+        (usage.get("completion_tokens_details"), ("reasoning_tokens", "thinking_tokens")),
+        # Gemini style
+        (
+            usage.get("usage_metadata"),
+            ("thoughts_token_count", "thinking_tokens", "reasoning_tokens"),
+        ),
+        # Potential future format
+        (usage.get("prompt_tokens_details"), ("reasoning_tokens",)),
+    ):
+        if not isinstance(block, dict):
+            continue
+        for field in fields:
+            count = _read_count(block.get(field))
+            if count is not None:
+                return count
 
     return None
 

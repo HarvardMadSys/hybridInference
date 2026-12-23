@@ -59,9 +59,12 @@ import json
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import aiohttp
+
 from serving.stream import done_sentinel, make_final_usage_chunk
 from serving.utils.tokens import estimate_prompt_tokens, estimate_text_tokens
 from .base import BaseAdapter, UsageInfo
+from .openai_compat import completion_timeout_s
 
 
 class YourProviderAdapter(BaseAdapter):
@@ -104,10 +107,12 @@ class YourProviderAdapter(BaseAdapter):
             "Authorization": f"Bearer {self.config.api_key}",
         }
 
-        data = await self.http.json_post_with_retry(
+        # One attempt: sending a completion again can pay for it twice.
+        data = await self.http.json_post(
             f"{self.config.base_url}/chat/completions",
             json=payload,
             headers=headers,
+            timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
         )
 
         # Some providers send `"usage": null`.
@@ -436,8 +441,9 @@ items under a 20-way `anyOf` when each matches one of its last branches.
   the first content chunk immediately (it sets time to first token), then
   `make_final_usage_chunk()` and `done_sentinel()`, skipping invalid JSON
   lines.
-- Requests use `self.http.json_post_with_retry()` and give useful provider
-  errors.
+- Requests use `self.http.json_post()` and give useful provider errors. A
+  completion is sent once, since a repeat can be billed twice; the router
+  falls back to another route.
 - Shapes follow `apps/backend/serving/schemas.py`; provider logic stays out of
   shared code.
 - Both paths are tested, including large prompts.

@@ -436,8 +436,8 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8080/health
 | Endpoint | Returns 503 when |
 |---|---|
 | `/health` | Every configured store is down, or the database was unreachable at startup (`database_unavailable_at_startup`). One store down gives `"status": "degraded"` with 200, so the container `HEALTHCHECK` won't kill a backend that still serves |
-| `/health/ready` | Any configured store is down, the process is draining, or Kubernetes proxy discovery has no fresh proxy set. Use it for readiness |
-| `/health/deep` | Every configured store is down. It also reports each endpoint's health |
+| `/health/ready` | Any configured store is down, the database was unreachable at startup, the process is draining, or Kubernetes proxy discovery has no fresh proxy set. Use it for readiness |
+| `/health/deep` | Every configured store is down, or the database was unreachable at startup. It also reports each endpoint's health |
 
 With `DB_ENABLED=false`, `database_configured` is `false` and the status is
 `healthy`.

@@ -584,14 +584,17 @@ def _chunk(content: str | None = None, finish: str | None = None) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-async def _open_stream(monkeypatch, store, chunks: list[bytes], *, keep: bool = True):
-    """Re-frame a chat stream that yields ``chunks`` then hangs."""
+async def _open_stream(
+    monkeypatch, store, chunks: list[bytes], *, keep: bool = True, hang: bool = True
+):
+    """Re-frame a chat stream that yields ``chunks``, then hangs unless ``hang`` is false."""
     import asyncio
 
     async def upstream():
         for chunk in chunks:
             yield chunk
-        await asyncio.Event().wait()  # the client leaves before the upstream finishes
+        if hang:
+            await asyncio.Event().wait()  # the client leaves before the upstream finishes
 
     return responses._response_events(
         upstream(),
@@ -637,6 +640,47 @@ async def test_a_stream_the_client_leaves_is_kept_as_interrupted(monkeypatch, re
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_finished_stream_cut_off_while_it_is_stored_stays_completed(
+    monkeypatch, responses_store
+):
+    """The answer is whole; only the request that was storing it ended."""
+    import asyncio
+
+    saving = asyncio.Event()
+    save = responses_store.save
+
+    async def interrupted_save(**kwargs):
+        if saving.is_set():
+            return await save(**kwargs)
+        saving.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(responses_store, "save", interrupted_save)
+    events = await _open_stream(
+        monkeypatch,
+        responses_store,
+        [_chunk("Hello"), _chunk(finish="stop"), b"data: [DONE]\n\n"],
+        hang=False,
+    )
+
+    async def drain() -> None:
+        async for _ in events:
+            pass
+
+    request = asyncio.create_task(drain())
+    await asyncio.wait_for(saving.wait(), timeout=5)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    await _drain_background()
+
+    row = responses_store.data["resp_walked_away"]
+    assert row["response"]["status"] == "completed"
+    assert row["response"].get("incomplete_details") is None
+    assert row["messages"][-1] == {"role": "assistant", "content": "Hello"}
 
 
 @pytest.mark.asyncio

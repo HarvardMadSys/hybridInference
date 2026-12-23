@@ -954,8 +954,12 @@ class OperationalStore(ABC):
         *,
         admin_id: str,
         note: str | None = None,
-    ) -> None:
-        """Set status='active', record reviewer and note."""
+    ) -> bool:
+        """Set status='active', record reviewer and note.
+
+        Only a user whose status is ``pending_approval`` when the update runs
+        is changed. False when there was none: someone else decided first.
+        """
 
     @abstractmethod
     async def approve_users(
@@ -987,8 +991,12 @@ class OperationalStore(ABC):
         *,
         admin_id: str,
         reason: str,
-    ) -> None:
-        """Set status='rejected', record reviewer and reason."""
+    ) -> bool:
+        """Set status='rejected', record reviewer and reason.
+
+        Only a user whose status is ``pending_approval`` when the update runs
+        is changed. False when there was none: someone else decided first.
+        """
 
     # -- api keys ------------------------------------------------------------
 
@@ -1152,6 +1160,8 @@ class OperationalStore(ABC):
             APIKeyLimitReachedError: The account already holds ``max_active_keys``.
             KeyOwnerSuspendedError: The account is suspended. A suspension
                 revokes every key, so none is made after it.
+            KeyOwnerDeletedError: The account is deleted, likewise (a
+                :class:`KeyOwnerSuspendedError`).
             AccountKeysSuspendedError: One of the account's unrevoked keys is
                 suspended (a :class:`KeyOwnerSuspendedError`).
             AccountKeysExpiredError: The soonest expiry of the account's
@@ -2276,7 +2286,8 @@ class OperationalStore(ABC):
         overage (``spend - quota``) first. Reads today's row from the
         ``user_daily_cost`` counter table and the limit from the account's
         active API keys, which all carry the same account quota (one row per
-        user, however many keys it holds).
+        user, however many keys it holds), or from a tag of the account that
+        sets a lower one.
 
         This replaced a per-*role* threshold query, which could not work: the
         enforced cap is ``api_keys.quota_daily_cost_usd``, the account's own
@@ -2873,12 +2884,30 @@ class OperationalStore(ABC):
         """
 
     @abstractmethod
+    async def update_provider_definition(
+        self,
+        current: ProviderDefinitionRow,
+        *,
+        display_name: str,
+        default_base_url: str,
+        updated_by: str | None,
+    ) -> ProviderDefinitionRow | None:
+        """Update a definition only while it is still *current*, the row it was read as.
+
+        Returns None, writing nothing, when it was changed or deleted since.
+        """
+
+    @abstractmethod
     async def delete_provider_definition(self, provider: str) -> bool:
         """Delete a provider definition row. Returns True if removed."""
 
     @abstractmethod
     async def delete_provider_keys_for_provider(self, provider: str) -> int:
-        """Delete DB/env-key records for a custom provider and return row count."""
+        """Delete a provider's DB/env-key records and return the row count.
+
+        Raises ``NimbusRouteConflict``, deleting nothing, while a Nimbus engine
+        is bound to one of the keys.
+        """
 
     # -- provider api keys ---------------------------------------------------
 

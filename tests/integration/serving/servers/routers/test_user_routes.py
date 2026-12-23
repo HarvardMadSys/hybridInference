@@ -1111,6 +1111,23 @@ class TestUserProfile:
         assert data["user_name"] == new_name
 
     @pytest.mark.asyncio
+    async def test_an_updated_profile_describes_the_account_as_me_does(
+        self, auth_app_client: AsyncClient, test_user, auth_headers
+    ):
+        chosen = await auth_app_client.put(
+            "/user/preferences/locale", headers=auth_headers, json={"locale": "zh-CN"}
+        )
+        assert chosen.status_code == 200, chosen.text
+
+        updated = await auth_app_client.patch(
+            "/user/profile", headers=auth_headers, json={"user_name": "Updated Name"}
+        )
+        me = await auth_app_client.get("/user/me", headers=auth_headers)
+
+        assert updated.json()["locale"]["value"] == "zh-CN"
+        assert updated.json() == me.json()
+
+    @pytest.mark.asyncio
     async def test_update_profile_empty_update(
         self, auth_app_client: AsyncClient, test_user, auth_headers
     ):

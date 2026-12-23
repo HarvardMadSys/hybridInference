@@ -1530,7 +1530,7 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
         "https://llm.chutes.ai/v1",
         None,
         "MiniMaxAI/MiniMax-M2.5-TEE",
-        8000,
+        None,
         None,
         "admin-token",
         deployment_type="provider_api",
@@ -1538,6 +1538,7 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
     )
     retargeted_adapter = route_executor.routes["minimax-fast"].raw_adapters[0][0]
     assert retargeted_adapter.config.provider == "chutes"
+    assert retargeted_adapter.config.quota == {"limit": 5000}
     assert retargeted_adapter.config.pricing == {
         "prompt": "0",
         "completion": "0",
@@ -1550,6 +1551,138 @@ async def test_put_provider_route_clears_openrouter_endpoint_pricing_on_retarget
     assert "pricing_provider" not in retargeted_adapter.config.route_metadata
     verify_mock.assert_awaited_once()
     fake_routewise.refresh_route_table.assert_called_once_with()
+
+
+_CATALOG_ROUTE_URL = "/admin/routing/provider-routes/minimax-fast/minimax-fast:chutes-api"
+_CHUTES_CATALOG_TARGET = {
+    "upstream_provider": "chutes",
+    "base_url": "https://llm.chutes.ai/v1",
+    "provider_model_id": "MiniMaxAI/MiniMax-M2.5-TEE",
+}
+_PARASAIL_PIN = {
+    "upstream_provider": "openrouter",
+    "openrouter_provider": "parasail",
+    "base_url": "https://openrouter.ai/api/v1",
+    "provider_model_id": "minimax/minimax-m2.5",
+}
+
+
+def _stored_override_row(op_store) -> dict[str, Any]:
+    """The config override row the last save wrote, as the table returns it."""
+    saved = op_store.upsert_provider_route_config.await_args
+    names = (
+        "model_id",
+        "route_id",
+        "provider",
+        "openrouter_sort",
+        "base_url",
+        "api_key_id",
+        "provider_model_id",
+        "quota_limit",
+        "concurrency_limit",
+        "updated_by",
+    )
+    return dict(zip(names, saved.args, strict=True)) | saved.kwargs
+
+
+async def _pin_priced_catalog_route(client, op_store, route_table) -> dict[str, str]:
+    """Give the model a catalog price, then move its first route to an OpenRouter pin."""
+    op_store.list_provider_keys_full.return_value = ["example-key-1234567890"]
+    catalog_price = {"prompt": "0.7", "completion": "2.1"}
+    for adapter, _weight, _endpoint_id in route_table.routes["minimax-fast"].raw_adapters:
+        adapter.config.pricing = dict(catalog_price)
+    pinned = await client.put(_CATALOG_ROUTE_URL, json=_PARASAIL_PIN, headers=AUTH)
+    assert pinned.status_code == 200, pinned.text
+    live = route_table.routes["minimax-fast"].raw_adapters[0][0]
+    assert live.config.pricing == OPENROUTER_PARASAIL_PRICING
+    return catalog_price
+
+
+async def test_a_route_moved_off_an_openrouter_pin_is_billed_at_its_catalog_price(admin_client):
+    client, op_store, route_table, _, _ = admin_client
+    catalog_price = await _pin_priced_catalog_route(client, op_store, route_table)
+
+    back = await client.put(_CATALOG_ROUTE_URL, json=_CHUTES_CATALOG_TARGET, headers=AUTH)
+
+    assert back.status_code == 200, back.text
+    live = route_table.routes["minimax-fast"].raw_adapters[0][0]
+    assert live.config.pricing == catalog_price
+    assert "pricing_source" not in live.config.route_metadata
+
+
+@pytest.mark.parametrize("saved_by", ["this release", "an earlier release"])
+async def test_a_quota_route_edit_on_its_own_provider_survives_a_restart(admin_client, saved_by):
+    client, op_store, route_table, _, _ = admin_client
+    op_store.list_provider_keys_full.return_value = ["example-key-1234567890"]
+    edited = await client.put(
+        _CATALOG_ROUTE_URL,
+        json=_CHUTES_CATALOG_TARGET | {"provider_model_id": "example/new-model"},
+        headers=AUTH,
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["quota_limit"] == 5000
+    row = _stored_override_row(op_store)
+    if saved_by == "an earlier release":
+        row["quota_limit"] = 5000
+
+    services = client.app.state.services
+    route = route_table.routes["minimax-fast"]
+    provider_routes._install_route_restore(services, route, "minimax-fast:chutes-api")
+    op_store.list_all_provider_route_configs.return_value = [row]
+    await apply_persisted_provider_route_configs(services, op_store)
+
+    live = route.raw_adapters[0][0]
+    assert live.config.provider_model_id == "example/new-model"
+    assert live.config.quota == {"limit": 5000}
+
+
+async def test_a_failed_price_listing_keeps_the_price_of_an_unmoved_pin(admin_client, monkeypatch):
+    client, op_store, route_table, _, _ = admin_client
+    catalog_price = await _pin_priced_catalog_route(client, op_store, route_table)
+    monkeypatch.setattr(
+        provider_routes,
+        "_fetch_openrouter_endpoint_payload",
+        AsyncMock(side_effect=HTTPException(502, "unavailable")),
+    )
+
+    limit = await client.put(
+        _CATALOG_ROUTE_URL, json=_PARASAIL_PIN | {"quota_limit": 7000}, headers=AUTH
+    )
+    assert limit.status_code == 200, limit.text
+    live = route_table.routes["minimax-fast"].raw_adapters[0][0]
+    assert live.config.pricing == OPENROUTER_PARASAIL_PRICING
+
+    # Another model on the pin is not what the known price is for.
+    moved = await client.put(
+        _CATALOG_ROUTE_URL,
+        json=_PARASAIL_PIN | {"provider_model_id": "minimax/other"},
+        headers=AUTH,
+    )
+    assert moved.status_code == 200, moved.text
+    live = route_table.routes["minimax-fast"].raw_adapters[0][0]
+    assert live.config.pricing == catalog_price
+
+
+async def test_a_route_added_beside_an_openrouter_pin_takes_the_catalog_price(admin_client):
+    client, op_store, route_table, _, _ = admin_client
+    catalog_price = await _pin_priced_catalog_route(client, op_store, route_table)
+
+    added = await client.post(
+        "/admin/routing/provider-route-candidates/minimax-fast",
+        json={
+            "capabilities": RUNTIME_CAPABILITIES,
+            "route_type": "on_demand",
+            "upstream_provider": "minimax",
+            "base_url": "https://api.minimax.io/v1",
+            "provider_model_id": "MiniMax-M2.5",
+            "weight": 1,
+        },
+        headers=AUTH,
+    )
+
+    assert added.status_code == 200, added.text
+    live = route_table.routes["minimax-fast"].raw_adapters[-1][0]
+    assert live.config.pricing == catalog_price
 
 
 @pytest.mark.asyncio
@@ -8167,14 +8300,12 @@ async def test_restore_refuses_a_saved_edit_on_a_private_address_with_the_switch
 @pytest.mark.parametrize(
     "fault",
     [
-        # Chutes's own route takes no quota of its own.
-        {"quota_limit": 5},
         # A quota route takes no concurrency limit.
         {"concurrency_limit": 3},
         # Only an OpenRouter route takes a sort.
         {"openrouter_sort": "price"},
     ],
-    ids=["quota_limit", "concurrency_limit", "openrouter_sort"],
+    ids=["concurrency_limit", "openrouter_sort"],
 )
 @pytest.mark.parametrize(
     ("base_url", "restored"),

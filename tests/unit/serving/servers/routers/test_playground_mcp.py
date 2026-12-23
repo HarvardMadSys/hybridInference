@@ -353,6 +353,37 @@ async def test_an_sse_answer_is_parsed() -> None:
     assert await session.request("tools/list") == {"tools": [{"name": "search"}]}
 
 
+@pytest.mark.parametrize("character", ["\u2028", "\u2029", "\u0085"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_an_sse_answer_keeps_separators_that_do_not_end_a_line(
+    character: str, newline: str
+) -> None:
+    """JSON may carry these characters raw; an SSE line ends only at CR, LF or CRLF."""
+    frame = {"id": "1", "result": f"before{character}after"}
+    body = f"data: {json.dumps(frame, ensure_ascii=False)}{newline}{newline}"
+    assert mcp_client._parse_sse(body) == [frame]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "headers"),
+    [
+        pytest.param("http://93.184.216.34:99999/", None, id="port-out-of-range"),
+        pytest.param("http://93.184.216.34:abc/", None, id="port-not-a-number"),
+        pytest.param("http://a..b/", None, id="empty-host-label"),
+        pytest.param(f"http://{'a' * 64}.example/", None, id="long-host-label"),
+        pytest.param("http://93.184.216.34/a\x01b", None, id="control-character-in-path"),
+        pytest.param("http://93.184.216.34/", {"X-Name": "caf\u00e9"}, id="header-value"),
+        pytest.param("http://93.184.216.34/", {"X-\u00e9": "1"}, id="header-name"),
+    ],
+)
+async def test_input_no_request_can_carry_is_an_mcp_error(
+    url: str, headers: dict[str, str] | None
+) -> None:
+    with pytest.raises(mcp_client.McpError):
+        await mcp_client.list_tools(url, headers)
+
+
 @pytest.mark.asyncio
 async def test_an_error_frame_becomes_an_mcp_error() -> None:
     class _Failing(_FakeClient):

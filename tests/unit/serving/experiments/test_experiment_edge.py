@@ -199,21 +199,26 @@ async def test_a_body_of_too_many_values_is_refused_undecoded_and_never_copied(
     assert not gw.runner.counts
 
 
-async def test_a_request_that_fails_without_a_row_is_paired_with_how_it_was_answered():
+@pytest.mark.parametrize("logged", [True, False])
+async def test_a_request_that_fails_is_paired_with_how_it_was_answered(monkeypatch, logged):
     candidate = _candidate()
     prod = Upstream(model_config("prod"), text="A answer", error=EngineDeclined("declined"))
     gw = await gateway(candidate, prod=prod, user_ctx=CALLER)
+    if not logged:
+        # Some refusals write no request-log row, so the raised error is the answer.
+        logger = gw.app.state.services.completions_logger
+        monkeypatch.setattr(logger, "schedule_log", lambda *_args, **_kwargs: None)
     try:
         response = await gw.post()
         await gw.shadows_end()
     finally:
         await gw.close()
     assert response.status_code == 503
-    assert gw.log_store.rows == []
+    assert [row["status_code"] for row in gw.log_store.rows] == ([503] if logged else [])
     [paired] = gw.store.merged().values()
     assert paired.primary.status_code == 503
     assert paired.primary.error.startswith("EngineDeclined")
-    assert paired.primary_request_id is None
+    assert (paired.primary_request_id is not None) is logged
     assert paired.shadow.status == "ok"
 
 

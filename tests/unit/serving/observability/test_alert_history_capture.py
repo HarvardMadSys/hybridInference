@@ -95,7 +95,9 @@ def kinds(records, **match):
     return [r for r in records if all(getattr(r, name) == value for name, value in match.items())]
 
 
-async def _breach(key="fivexx_rate", *, now, kind="metric", context=None, cooldown=300):
+async def _breach(
+    key="fivexx_rate", *, now, kind="metric", context=None, cooldown=300, stale_after=None
+):
     return await alert_on_transition(
         key=key,
         breached=True,
@@ -104,6 +106,7 @@ async def _breach(key="fivexx_rate", *, now, kind="metric", context=None, cooldo
         context=lambda: dict(context or {"rate": "9.0% (9 of 100 requests, last 300s)"}),
         cooldown_sec=cooldown,
         kind=kind,
+        stale_after=stale_after,
         now=now,
     )
 
@@ -528,3 +531,57 @@ async def test_render_failure_is_not_sent_and_still_false(history, monkeypatch):
     assert (result.outcome, result.error_code) == ("not_sent", "render_failed")
     assert kinds(records, kind="delivery_attempt") == []
     assert posts.messages == []
+
+
+async def test_a_recovery_the_sweep_announced_is_not_announced_again(history, monkeypatch):
+    """The sink refuses the queued retry, then takes the sweep's own close."""
+    _, _, posts = history
+    await _breach(now=1000.0, stale_after=60.0)
+    posts.answers = [False]
+    await _healthy(now=1001.0)
+    await _healthy(now=1200.0)  # settled: the recovery card is refused and queued
+    assert "fivexx_rate" in alerts._PENDING_RESOLUTIONS
+    monkeypatch.setattr(alerts.time, "time", lambda: 1400.0)
+    posts.messages.clear()
+    posts.answers = [False, True]
+
+    await sweep_stale_breaches()
+    assert len(posts.messages) == 2
+    await sweep_stale_breaches()
+
+    assert len(posts.messages) == 2
+
+
+@pytest.mark.parametrize(
+    ("key", "field", "value"),
+    [
+        ("batch_model_queued:org/model", "model_id", "org/model"),
+        ("key_pool_exhaustion_burst:glm:zai-api", "endpoint_id", "glm:zai-api"),
+    ],
+)
+async def test_events_can_be_found_by_the_model_or_endpoint_in_the_key(history, key, field, value):
+    _, records, _ = history
+    await _breach(key, now=1000.0)
+    assert {getattr(record, field) for record in records} == {value}
+
+
+async def test_counts_of_spend_delivery_and_queue_alerts_are_kept_as_facts(history):
+    _, records, _ = history
+    counts = {
+        "waiting_hours": 6.5,
+        "distinct_callers": 4,
+        "failed_in_a_row": 5,
+        "failing_for_seconds": 300,
+        "reservations": 2,
+        "reservations_waiting": 3,
+        "amount_held": "1.25",
+        "oldest_hours": 7.0,
+        "refused_since_start": 9,
+        "entries": 8,
+    }
+    private = {"error": "boom", "instances": "host-a", "affected_callers": "someone"}
+    await _breach(now=1000.0, context={**counts, **private})
+    record = kinds(records, kind="condition_triggered")[0]
+    assert counts.items() <= record.facts.items()
+    assert not private.keys() & record.facts.keys()
+    assert {f"omitted:{name}" for name in private} <= set(record.limitations)

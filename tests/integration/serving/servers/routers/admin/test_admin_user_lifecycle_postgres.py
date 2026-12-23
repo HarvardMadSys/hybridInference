@@ -128,6 +128,24 @@ async def test_a_pending_signup_is_decided_once_and_audited(gateway, test_user, 
     assert again.status_code == 409
 
 
+@pytest.mark.parametrize("first", ["approve", "reject"])
+async def test_only_the_first_of_two_decisions_is_written(gateway, test_user, first):
+    _client, store, _pool = gateway
+    user_id = test_user["id"]
+    await store.update_user_fields(user_id, status="pending_approval")
+
+    async def _decide(decision: str) -> bool:
+        if decision == "approve":
+            return await store.approve_user(user_id, admin_id="a1")
+        return await store.reject_user(user_id, admin_id="a2", reason="no")
+
+    second = "reject" if first == "approve" else "approve"
+    assert await _decide(first) is True
+    assert await _decide(second) is False
+    status = "active" if first == "approve" else "rejected"
+    assert (await store.get_user_by_id(user_id))["status"] == status
+
+
 async def test_a_quota_change_lands_on_the_live_key(gateway, test_user_with_key):
     client, _store, pool = gateway
     user = test_user_with_key

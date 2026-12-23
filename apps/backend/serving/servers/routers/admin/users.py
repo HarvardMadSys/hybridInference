@@ -1039,6 +1039,10 @@ async def rotate_service_account_key(
     )
 
 
+#: Another decision landed between this one's check and its write.
+DECIDED_MEANWHILE = "User is no longer pending approval"
+
+
 @router.post("/users/{user_id}/approve", response_model=ApproveUserResponse)
 async def approve_user(
     request: Request,
@@ -1080,7 +1084,8 @@ async def approve_user(
         request, op_store, user_row, payload.password if payload else None, verb="Approving"
     )
 
-    await op_store.approve_user(user_id, admin_id=admin_id, note=note)
+    if not await op_store.approve_user(user_id, admin_id=admin_id, note=note):
+        raise HTTPException(409, DECIDED_MEANWHILE)
 
     await log_admin_action(
         op_store,
@@ -1246,7 +1251,8 @@ async def reject_user(
         action=f"Rejecting the administrator {_user_label(user_row)}",
     )
 
-    await op_store.reject_user(user_id, admin_id=admin_id, reason=payload.reason)
+    if not await op_store.reject_user(user_id, admin_id=admin_id, reason=payload.reason):
+        raise HTTPException(409, DECIDED_MEANWHILE)
 
     await log_admin_action(
         op_store,
@@ -1773,6 +1779,10 @@ async def update_user(
             for adapter, _weight in route.adapters
             if getattr(adapter, "config", None) is not None
         }
+        # The console sends the whole stored list back. A denied model missing
+        # just now (a catalog entry not loaded) must still be denied when it
+        # returns.
+        known_model_ids.update(get_disabled_models_from_preferences(user_row.get("preferences")))
         normalized_disabled_models = normalize_disabled_models(payload_dict["disabled_models"])
         disabled_models = [
             model_id for model_id in normalized_disabled_models if model_id in known_model_ids

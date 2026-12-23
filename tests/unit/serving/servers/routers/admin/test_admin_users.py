@@ -1410,6 +1410,23 @@ async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, dec
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_a_decision_that_lost_to_another_is_a_conflict(admin_client, sent_emails, decision):
+    """Pending when read, decided by someone else before the write: no audit entry, no mail."""
+    client, op_store, _log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="pending_approval")
+    getattr(op_store, f"{decision}_user").return_value = False
+
+    resp = await client.post(
+        f"/admin/users/u1/{decision}", headers=AUTH, json={"reason": "r", "note": "n"}
+    )
+
+    assert resp.status_code == 409
+    log_action.assert_not_awaited()
+    assert sent_emails == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
 async def test_deciding_an_unknown_user_is_404(admin_client, decision):
     client, op_store, _log_store, _log = admin_client
     op_store.get_user_by_id.return_value = None
