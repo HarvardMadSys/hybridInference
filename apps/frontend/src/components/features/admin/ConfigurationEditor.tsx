@@ -1555,21 +1555,21 @@ export function AddVariableControl({ editor }: { editor: ConfigurationEditor }) 
   );
 }
 
-/** Download every setting as a file, or replace them all from one. */
+/** Download the settings as a file, or replace them from one. */
 export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEditor }) {
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const busy = editor.backupConfirmation.busy;
   return (
     <AdminSection
       title="Backup & restore"
-      description="A backup holds the configuration, custom providers and their API keys, routes and runtime settings. It names each secret without its value, and restoring it keeps this deployment's secrets; a backup with secret values holds them in plain text and asks for your password. Restoring replaces everything else, and lists any change to security settings for you to confirm with your password."
+      description="A backup holds the configuration, custom providers and their API keys, routes and runtime settings, but not user tags. It names each secret without its value, and restoring it keeps this deployment's secrets; a backup with secret values holds them in plain text and asks for your password. Restoring replaces everything else it holds, and lists any change to security settings for you to confirm with your password."
     >
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           onClick={() => void editor.downloadBackup()}
           disabled={busy}
-          title="Downloads every setting as JSON. Secret values are left out: each secret is named, and restoring keeps this deployment's."
+          title="Downloads these settings as JSON. Secret values are left out: each secret is named, and restoring keeps this deployment's."
           className={BUTTON_SECONDARY}
         >
           Backup
@@ -1578,7 +1578,7 @@ export function ConfigurationBackupSection({ editor }: { editor: ConfigurationEd
           type="button"
           onClick={() => editor.downloadBackupWithSecrets()}
           disabled={busy}
-          title="Downloads every setting and provider key with secret values in plain text, after your password"
+          title="Downloads these settings and provider keys with secret values in plain text, after your password"
           className={BUTTON_SECONDARY}
         >
           Backup with secrets
@@ -1639,9 +1639,11 @@ function AddVariableForm({
   // whatever the request says (a flag only ever adds secrecy). Any other name
   // is the administrator's choice.
   const [secretChoice, setSecretChoice] = useState(false);
-  // A configuration file reads the variable, so adding one is a
-  // security-relevant change: the backend asks for the password.
-  const [password, setPassword] = useState('');
+  // The model catalog reads the variable, so adding one is a security-relevant
+  // change: the administrator confirms it like any other.
+  const password = useRef('');
+  const withoutPassword = useConfirmsWithoutPassword();
+  const spendSso = useSpendAdminSso();
   const [error, setError] = useState<string | null>(null);
   const writes = useConfirmAction();
   const saving = writes.busy;
@@ -1691,8 +1693,8 @@ function AddVariableForm({
       setError(`${key} is already listed. Edit it in its category.`);
       return;
     }
-    if (!password) {
-      setError('Enter your password: a configuration file reads the variable you add.');
+    if (!password.current && !withoutPassword) {
+      setError('Enter your password: the model catalog reads the variable you add.');
       return;
     }
     setError(null);
@@ -1703,13 +1705,15 @@ function AddVariableForm({
     // A refusal that echoes a secret's value shows it masked; the form keeps what was typed.
     const failure = await writes.perform({
       run: async () => {
-        const next = await patchConfig(
-          {
-            values: { [key]: value },
-            secrets: { [key]: secret },
-            password,
-          },
-          ...versioned(base),
+        const next = await spendSso(() =>
+          patchConfig(
+            {
+              values: { [key]: value },
+              secrets: { [key]: secret },
+              password: password.current,
+            },
+            ...versioned(base),
+          ),
         ).catch((err: unknown) => {
           // Told apart here, while the error still has its type: the message
           // the write flow returns, and the masking below, lose it.
@@ -1794,18 +1798,7 @@ function AddVariableForm({
         </p>
       ) : null}
       <div className="mt-3 max-w-sm">
-        <label htmlFor={`${baseId}-password`} className={FORM_LABEL}>
-          Your password
-        </label>
-        <input
-          id={`${baseId}-password`}
-          type="password"
-          value={password}
-          onChange={(event) => setPassword(event.target.value)}
-          disabled={saving}
-          autoComplete="current-password"
-          className={TEXT_FIELD}
-        />
+        <ReauthPassword valueRef={password} label="Your password" />
       </div>
       {error ? (
         <p className="mt-2 text-[12px] text-red-600" role="alert">

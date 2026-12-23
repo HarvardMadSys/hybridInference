@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ProviderKeysTab } from './ProviderKeysTab';
@@ -18,6 +18,13 @@ vi.mock('@/lib/api/admin', () => ({
   setProviderKeyMinRole: vi.fn(),
   setProviderKeyStatus: vi.fn(),
   verifyProviderKey: vi.fn(),
+}));
+
+/** The administrator's single sign-on; none unless a test sets one. */
+const adminSso = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock('@/components/features/admin/confirm/adminSsoReauth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/features/admin/confirm/adminSsoReauth')>()),
+  useAdminSsoReauth: () => adminSso.current,
 }));
 
 vi.mock('react-hot-toast', () => ({
@@ -649,6 +656,71 @@ describe('ProviderKeysTab tier reservation', () => {
       ['zai', 'env:abc', 'pro', PASSWORD],
       ['zai', 'env:abc', 'pro', PASSWORD],
     ]);
+  });
+
+  it('sends nothing when one single sign-on would have to confirm two tier changes', async () => {
+    adminSso.current = {
+      provider: { id: 'okta', name: 'Okta' },
+      purpose: 'admin_action',
+      confirmed: true,
+      draft: null,
+      settle: vi.fn(),
+      returnTo: '/',
+      userId: 'u-admin',
+    };
+    try {
+      await renderTiers();
+      chooseValue(screen.getByLabelText(`Reserved tier for key ${dbKey.key_prefix}`), 'internal');
+      chooseValue(screen.getByLabelText(`Reserved tier for key ${envKey.key_prefix}`), 'pro');
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes to zai key tiers' }));
+
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByText(/confirms one change at a time/)).toBeVisible();
+      expect(screen.getByText('2 unsaved changes')).toBeVisible();
+      expect(setProviderKeyMinRole).not.toHaveBeenCalled();
+      expect(setProviderEnvKeyMinRole).not.toHaveBeenCalled();
+    } finally {
+      adminSso.current = null;
+    }
+  });
+
+  it('shows no keys of the provider before when those of the one chosen cannot be read', async () => {
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({ providers: ['zai', 'chutes'] });
+    render(<ProviderKeysTab initialProvider="zai" />);
+    await screen.findByText(dbKey.key_prefix);
+
+    vi.mocked(listProviderKeys).mockRejectedValueOnce(new Error('read timeout'));
+    chooseValue(screen.getByLabelText('Selected provider'), 'chutes');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Failed to load keys: read timeout');
+    expect(screen.queryByText(dbKey.key_prefix)).toBeNull();
+    expect(screen.queryByText('No keys configured for this provider.')).toBeNull();
+
+    const chutesKey = { ...dbKey, id: 'key-9', provider: 'chutes', key_prefix: 'cpk...9999' };
+    vi.mocked(listProviderKeys).mockResolvedValueOnce({ provider: 'chutes', keys: [chutesKey] });
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('cpk...9999')).toBeInTheDocument();
+  });
+
+  it('drops the late answer for a provider no longer selected', async () => {
+    vi.mocked(listProviderKeyProviders).mockResolvedValue({ providers: ['zai', 'chutes'] });
+    let answerZai!: (value: Awaited<ReturnType<typeof listProviderKeys>>) => void;
+    const chutesKey = { ...dbKey, id: 'key-9', provider: 'chutes', key_prefix: 'cpk...9999' };
+    vi.mocked(listProviderKeys).mockImplementation((provider) =>
+      provider === 'zai'
+        ? new Promise((resolve) => {
+            answerZai = resolve;
+          })
+        : Promise.resolve({ provider: 'chutes', keys: [chutesKey] }),
+    );
+    render(<ProviderKeysTab initialProvider="zai" />);
+    await waitFor(() => expect(listProviderKeys).toHaveBeenCalledWith('zai'));
+    chooseValue(screen.getByLabelText('Selected provider'), 'chutes');
+    await screen.findByText('cpk...9999');
+
+    await act(async () => answerZai({ provider: 'zai', keys: [dbKey] }));
+    expect(screen.getByText('cpk...9999')).toBeInTheDocument();
+    expect(screen.queryByText(dbKey.key_prefix)).toBeNull();
   });
 
   it('shows a plain tier label for a key with no id', async () => {
