@@ -130,7 +130,7 @@ def test_inline_media_is_not_kept_by_the_url_parser(start):
     """``urlsplit`` caches whole URLs: 128 inline images held for the life of the process."""
     urlsplit.cache_clear()
 
-    assert not has_remote_media([_user(_image(start + "A" * 1000))])
+    assert not has_remote_media(_user(_image(start + "A" * 1000)))
 
     assert urlsplit.cache_info().currsize == 0
 
