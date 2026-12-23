@@ -154,6 +154,7 @@ function RequestRow({
   const t = useT();
   const fmt = useFormatter();
   const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
   const cachedTokens = req.cache_read_tokens ?? null;
   const isEmbedding = req.request_type === 'embedding';
   // The model was waiting for capacity and nothing ran: not a failure.
@@ -178,15 +179,40 @@ function RequestRow({
       >
         <td className="py-3 pl-4 pr-3 text-sm sm:pl-6">
           <div className="flex items-center gap-2">
-            <svg
-              aria-hidden="true"
-              className={`h-3 w-3 shrink-0 text-gray-400 transition-transform ${expanded ? 'rotate-90' : ''}`}
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
+            {/* The keyboard's way to open the row. The negative margins keep the
+                layout of the bare chevron while giving it a larger target. */}
+            <button
+              type="button"
+              onClick={(event) => {
+                // The row has its own click handler: toggle once, not twice.
+                event.stopPropagation();
+                setExpanded(!expanded);
+              }}
+              aria-expanded={expanded}
+              aria-controls={expanded ? detailsId : undefined}
+              aria-label={fill(
+                expanded
+                  ? t('dashboard.requests.hide_details', 'Hide details of {model}, {time}')
+                  : t('dashboard.requests.show_details', 'Show details of {model}, {time}'),
+                { model: req.model_id, time: fmt.dateTime(req.timestamp) },
+              )}
+              className="-mx-1.5 -my-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
             >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-            </svg>
+              <svg
+                aria-hidden="true"
+                className={`h-3 w-3 shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M9 5l7 7-7 7"
+                />
+              </svg>
+            </button>
             <span
               className="block max-w-[180px] truncate font-medium text-gray-900 sm:max-w-[260px]"
               title={req.model_id}
@@ -260,7 +286,7 @@ function RequestRow({
         </td>
       </tr>
       {expanded && (
-        <tr className="border-b border-gray-100 bg-gray-50/40 last:border-b-0">
+        <tr id={detailsId} className="border-b border-gray-100 bg-gray-50/40 last:border-b-0">
           <td colSpan={5} className="p-0">
             {/* As wide as the visible part of the table and pinned to its left
                 edge: on a phone the table scrolls sideways, and the details

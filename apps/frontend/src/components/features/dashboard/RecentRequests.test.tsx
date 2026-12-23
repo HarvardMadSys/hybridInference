@@ -64,6 +64,43 @@ describe('RecentRequests', () => {
     expect(screen.getByText('on_demand: anthropic; backup won')).toBeInTheDocument();
   });
 
+  it('opens and closes a row with its details button, once per click', async () => {
+    const { useRecentRequests } = await import('@/lib/hooks');
+    vi.mocked(useRecentRequests).mockReturnValue({
+      data: { requests: [makeRequest()], total: 1, limit: 20, offset: 0 },
+      isLoading: false,
+      error: null,
+    } as ReturnType<typeof useRecentRequests>);
+
+    render(<RecentRequests />);
+
+    // A native button: Tab reaches it, and Enter or Space clicks it.
+    const toggle = screen.getByRole('button', { name: /^Show details of claude-sonnet, .*2026/ });
+    expect(toggle.tagName).toBe('BUTTON');
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).not.toHaveAttribute('aria-controls');
+
+    // One click, one toggle: the row it sits in must not toggle back.
+    fireEvent.click(toggle);
+    const details = screen.getByText('Request Details').closest('tr');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(toggle).toHaveAttribute('aria-controls', details?.id);
+    expect(toggle).toHaveAccessibleName(/^Hide details of claude-sonnet, /);
+    expect(toggle).toHaveFocus();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Request Details')).not.toBeInTheDocument();
+
+    // A click anywhere else on the row still toggles it, and the button follows.
+    fireEvent.click(screen.getByText('claude-sonnet'));
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(screen.getAllByText('claude-sonnet')[0]);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('marks a total that stops at how far the list reaches back', async () => {
     const { useRecentRequests } = await import('@/lib/hooks');
     vi.mocked(useRecentRequests).mockReturnValue({
