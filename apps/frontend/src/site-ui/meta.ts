@@ -2,12 +2,11 @@ import type { Metadata } from 'next';
 
 import { loadRuntimeSiteConfig } from '@/config/site-config.server';
 import { pageTitle } from '@/config/site-metadata';
-import { localeForTag, SOURCE_LOCALE } from '@/lib/i18n/locales';
-import { catalogFor, requestTranslator } from '@/lib/i18n/request.server';
-import { catalogTranslator, type Translate } from '@/lib/i18n/translate';
+import { requestTranslator } from '@/lib/i18n/request.server';
+import type { Translate } from '@/lib/i18n/translate';
 import { fill } from '@/lib/utils/interpolate';
 import { META_MESSAGE_KEYS, type MetaMessageKey, type MetaMessages } from '@/site-ui/contract';
-import { locale as moduleLocale, metaMessages } from '@site-ui/server';
+import { metaMessages } from '@site-ui/server';
 
 /**
  * Titles and descriptions of the public routes, in the compiled-in module's
@@ -49,6 +48,10 @@ const MODULE_WORDING = declaredMetaMessages(metaMessages);
  * The console's own wording, where it has any. The home page has none: it uses
  * the site's title and description, which the root layout sets, as every page
  * without a description here does for that.
+ *
+ * It is in the reader's language, not a module's fixed one: only the client
+ * half of a module knows whether it draws the account pages, and one that does
+ * can word their titles.
  */
 function consoleWording(page: MetaPage, t: Translate): { title?: string; description?: string } {
   switch (page) {
@@ -70,17 +73,6 @@ function consoleWording(page: MetaPage, t: Translate): { title?: string; descrip
 }
 
 /**
- * The console's translator for a public page: the module's language when it has
- * a fixed one, as the pages it renders are in that, else the reader's. A
- * language the console has no catalog for gets English, as the page's own text
- * does where the module does not word it.
- */
-async function publicPageTranslator(): Promise<Translate> {
-  if (!moduleLocale) return requestTranslator();
-  return catalogTranslator(catalogFor(localeForTag(moduleLocale) ?? SOURCE_LOCALE));
-}
-
-/**
  * A public page's `generateMetadata`.
  *
  * A page the module does not word — and every page, on a build without a
@@ -88,7 +80,7 @@ async function publicPageTranslator(): Promise<Translate> {
  * the site's title or description from the root layout.
  */
 export async function publicPageMetadata(page: MetaPage): Promise<Metadata> {
-  const [siteConfig, t] = await Promise.all([loadRuntimeSiteConfig(), publicPageTranslator()]);
+  const [siteConfig, t] = await Promise.all([loadRuntimeSiteConfig(), requestTranslator()]);
   const own = consoleWording(page, t);
   const values = { app_name: siteConfig.branding.appName };
   const title = MODULE_WORDING[`meta.${page}.title`] ?? own.title;
