@@ -11,6 +11,7 @@ import {
 import { useSpendAdminSso } from '@/components/features/admin/confirm/adminSsoReauth';
 import type { ConfirmAction } from '@/components/features/admin/confirm/useConfirmAction';
 import { useMoney } from '@/lib/hooks/useMoney';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { moneyAmount, moneyCurrency } from '@/lib/utils/money';
 import { relTime } from '@/lib/utils/formatTime';
 import { hasRole } from '@/components/providers/AuthProvider';
@@ -28,6 +29,7 @@ import type {
   UserDetail,
   UserSsoIdentity,
 } from '@/lib/api/admin';
+import { useLeaveGuard } from '../useLeaveGuard';
 import { UserAutomationPanel } from './UserAutomationPanel';
 import { UserProjects } from './UserProjects';
 import { UserRecentRequests } from './UserRecentRequests';
@@ -281,6 +283,7 @@ function AccountSettings({
   const invalidQuota = quotaError(detail, current);
   // An invalid quota is still an unsaved change: Save stays enabled and says why it cannot go.
   const changeCount = changes + (invalidQuota ? 1 : 0);
+  useLeaveGuard(changeCount);
 
   const change = (next: Partial<AccountDraft>) => {
     setSaveError(null);
@@ -578,6 +581,7 @@ function TextSetting({
   const value = draft && (hasDraftChange || draft.saved === saved) ? draft.value : (saved ?? '');
   const next = value.trim() ? value.trim() : null;
   const changed = draft !== null && next !== (saved ?? null);
+  useLeaveGuard(changed ? 1 : 0);
 
   const cancel = () => {
     if (busy) return;
@@ -913,7 +917,7 @@ function ServiceAccountKey({
   const withoutPassword = useConfirmsWithoutPassword();
   const spendSso = useSpendAdminSso();
   const [issued, setIssued] = useState<{ apiKey: string; oldPrefix: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(null);
   const account = detail.login_name || detail.email || detail.id;
 
   const request = () => {
@@ -944,7 +948,7 @@ function ServiceAccountKey({
           }),
         );
         password.current = '';
-        setCopied(false);
+        setCopied(null);
         setIssued({ apiKey: result.api_key, oldPrefix: result.old_key_prefix });
         await onRotated?.();
       },
@@ -984,19 +988,16 @@ function ServiceAccountKey({
           <div className="flex items-center gap-2">
             <code
               aria-label="New API key"
-              className="min-w-0 flex-1 truncate rounded bg-white px-2 py-1.5 font-mono text-[12px] text-gray-900"
+              className="min-w-0 flex-1 select-all break-all rounded bg-white px-2 py-1.5 font-mono text-[12px] text-gray-900"
             >
               {issued.apiKey}
             </code>
             <button
               type="button"
               className={`${BUTTON_SECONDARY} shrink-0`}
-              onClick={() => {
-                void navigator.clipboard.writeText(issued.apiKey);
-                setCopied(true);
-              }}
+              onClick={() => void copyToClipboard(issued.apiKey).then(setCopied)}
             >
-              {copied ? 'Copied' : 'Copy'}
+              {copied === null ? 'Copy' : copied ? 'Copied' : 'Copy failed'}
             </button>
             <button
               type="button"

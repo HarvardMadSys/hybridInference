@@ -2,41 +2,17 @@
 
 from __future__ import annotations
 
-import dataclasses
 from types import SimpleNamespace
 
 import pytest
 
 from serving.servers.routers.routing_info import (
-    Pricing,
     RoutingInfo,
     _publish_error_provider,
     _status_code_from_exception,
     merge_adapter_routing,
 )
 from serving.utils import context as req_ctx
-
-
-def test_pricing_frozen():
-    p = Pricing(prompt_price=0.5, completion_price=1.5)
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        p.prompt_price = 0.0  # type: ignore[misc]
-
-
-def test_routing_info_replace_returns_new_instance():
-    r = RoutingInfo(request_id="abc", model="gpt-4")
-    r2 = dataclasses.replace(r, provider="openai", endpoint_id="openai-prod")
-    assert r2.provider == "openai"
-    assert r2.endpoint_id == "openai-prod"
-    # Original unchanged
-    assert r.provider is None
-    assert r.endpoint_id is None
-
-
-def test_routing_info_frozen():
-    r = RoutingInfo(request_id="abc", model="gpt-4")
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        r.provider = "openai"  # type: ignore[misc]
 
 
 def test_merge_adapter_routing_with_none_returns_base():
@@ -90,6 +66,9 @@ def _exception(**attributes: object) -> Exception:
         pytest.param(
             _exception(status_code="bad", status=408), 408, id="non-int-status-code-falls-through"
         ),
+        pytest.param(_exception(status_code="502"), 502, id="numeric-string"),
+        # A provider's own error number is no HTTP status.
+        pytest.param(_exception(code="1113"), 500, id="provider-error-code"),
     ],
 )
 def test_status_code_from_exception(exc: Exception, status: int):

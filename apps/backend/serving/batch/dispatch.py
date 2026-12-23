@@ -160,7 +160,7 @@ class DispatchResult:
     the same request may succeed if sent again. ``request_id`` is the
     ``api_logs`` id of the request, once the execution got far enough to log it.
     ``cost_status`` is ``billed`` (``cost_usd`` was charged), ``not_billed`` or
-    ``unknown``; ``dispatched`` whether the execution was entered at all.
+    ``unknown``.
     ``cached_tokens`` is the part of ``prompt_tokens`` the upstream served from
     its prompt cache, or None when the usage reports nothing about caching.
     ``requeue_after`` is set when the model's upstream answered that the model
@@ -184,7 +184,6 @@ class DispatchResult:
     request_id: str | None = None
     usage: dict[str, Any] | None = None
     cost_status: str = "not_billed"
-    dispatched: bool = True
     cached_tokens: int | None = None
     requeue_after: float | None = None
     timed_out: bool = False
@@ -271,15 +270,15 @@ async def _dispatch(
     more_queued: bool | None = None,
 ) -> DispatchResult:
     if not isinstance(body, dict):
-        return replace(_failure(400, "The request body must be a JSON object."), dispatched=False)
+        return _failure(400, "The request body must be a JSON object.")
     executor = _EXECUTORS.get(target)
     if executor is None:
-        return replace(_failure(400, f"Unsupported batch target {target!r}."), dispatched=False)
+        return _failure(400, f"Unsupported batch target {target!r}.")
     request_body = {**body, "stream": False} if target != TARGET_EMBEDDINGS else dict(body)
     try:
         json.dumps(request_body)
     except (TypeError, ValueError):
-        return replace(_failure(400, "The request body is not valid JSON."), dispatched=False)
+        return _failure(400, "The request body is not valid JSON.")
 
     scope_request_id = secrets.token_hex(12)
     seed: dict[str, Any] = {

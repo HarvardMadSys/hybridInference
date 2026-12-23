@@ -224,7 +224,8 @@ class ProviderProfile:
         self._prune(current_time)
         if not self._events:
             return None
-        return self._events[-1][0]
+        # Not the last one: a replayed probe row can be older than a live sample.
+        return max(event[0] for event in self._events)
 
     def _prune(self, current_time: float) -> None:
         """Remove samples outside the time window."""

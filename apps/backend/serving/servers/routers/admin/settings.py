@@ -48,6 +48,7 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import require_runtime_settings, security_action
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
@@ -58,13 +59,6 @@ ROUTEWISE_SETTINGS_KEYS = {
     "routewise_probe_enabled",
     "routewise_probe_interval_sec",
 }
-
-
-def _require_runtime_settings(rt: RuntimeSettings | None) -> RuntimeSettings:
-    """Return the singleton or raise 503 if the app hasn't initialized it yet."""
-    if rt is None:
-        raise HTTPException(status_code=503, detail="Runtime settings not initialized")
-    return rt
 
 
 @router.get("/settings", response_model=ListSettingsResponse)
@@ -82,7 +76,7 @@ async def list_runtime_settings_endpoint(
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     items = await rt.list_all()
     hidden = set(ROUTEWISE_SETTINGS_KEYS) | EXPERIMENT_SETTINGS_KEYS
     if auto_mode is None:
@@ -103,15 +97,6 @@ async def list_runtime_settings_endpoint(
             if i["key"] not in hidden
         ]
     )
-
-
-def _security_action(keys: list[str]) -> str:
-    """Name what a confirmation confirms: "Changing signup_enabled", "Changing A, B and 2 more"."""
-    shown = keys[:3]
-    named = ", ".join(shown)
-    if len(keys) > len(shown):
-        named = f"{named} and {len(keys) - len(shown)} more"
-    return f"Changing {named}"
 
 
 def _checked_value(key: str, value: Any, currency: str | None = None) -> tuple[dict[str, Any], Any]:
@@ -204,7 +189,9 @@ async def _confirm_if_guarded(
     """Ask the administrator to confirm before *keys* change, when one of them is guarded."""
     guarded = sorted(key for key in keys if runtime_setting_security_relevant(key))
     if guarded:
-        await confirm_administrator(request, op_store, password, action=_security_action(guarded))
+        await confirm_administrator(
+            request, op_store, password, action=security_action("Changing", guarded)
+        )
 
 
 async def _stored_value(key: str, entry: dict[str, Any], op_store: Any) -> Any:
@@ -285,7 +272,7 @@ async def update_runtime_setting_endpoint(
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     entry, value = _checked_value(key, payload.value, payload.currency)
     await _confirm_if_guarded(request, op_store, [key], payload.password)
     old_value = await _stored_value(key, entry, op_store)
@@ -313,7 +300,7 @@ async def update_runtime_settings_endpoint(
     """
     if not op_store:
         raise HTTPException(500, "Database not configured")
-    rt = _require_runtime_settings(rt)
+    rt = require_runtime_settings(rt)
     checked = {
         key: _checked_value(key, value, payload.currency) for key, value in payload.values.items()
     }

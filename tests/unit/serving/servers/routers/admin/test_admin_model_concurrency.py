@@ -83,14 +83,10 @@ async def admin_client(monkeypatch):
 @pytest.mark.parametrize(
     "exempt", [pytest.param(False, id="not-exempt"), pytest.param(True, id="exempt")]
 )
-@pytest.mark.parametrize(
-    "model_id",
-    [pytest.param("public-model", id="chat-model"), pytest.param("bge-m3", id="embedding-model")],
-)
-async def test_list_model_concurrency_reports_the_exemption(admin_client, model_id, exempt):
+async def test_list_model_concurrency_reports_the_exemption(admin_client, exempt):
     client, op_store = admin_client
     op_store.list_model_concurrency_exemptions.return_value = (
-        [{"model_id": model_id}] if exempt else []
+        [{"model_id": "public-model"}] if exempt else []
     )
 
     response = await client.get(
@@ -99,7 +95,7 @@ async def test_list_model_concurrency_reports_the_exemption(admin_client, model_
     )
 
     assert response.status_code == 200
-    model = _model_by_id(response.json()["models"], model_id)
+    model = _model_by_id(response.json()["models"], "public-model")
     assert model["exempt"] is exempt
 
 

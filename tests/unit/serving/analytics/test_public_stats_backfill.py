@@ -345,3 +345,16 @@ async def test_nothing_in_range_is_refused():
 def test_cli_rejects_unknown_tables():
     with pytest.raises(SystemExit):
         bf.cli(["--format", "csv", "--tables", "daily,bogus"])
+
+
+@pytest.mark.asyncio
+async def test_a_country_under_two_continents_is_written_as_one_row():
+    backfill = _backfill(tables=frozenset({"countries"}))
+    backfill.add(_row(1))
+    [(week, country, continent)] = backfill.countries
+    backfill.countries[(week, country, "?")] = 5
+    conn = _conn()
+    summary = await bf.check_and_write(conn, backfill, source="", dry_run=False)
+    [upsert] = [c.args for c in conn.execute.await_args_list if c.args[0] is bf.UPSERT_COUNTRY_SQL]
+    assert upsert[1:] == ([week], [country], [continent], [6])
+    assert summary["countries"]["rows"] == 1

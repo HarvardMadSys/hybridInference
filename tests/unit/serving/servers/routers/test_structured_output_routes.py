@@ -170,8 +170,10 @@ async def test_a_long_reply_to_a_schema_costly_for_each_item_takes_a_few_millise
     assert sum(taken) < MOST_CHECK_SECONDS
 
 
-@pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("keyword", ["anyOf", "not"])
+@pytest.mark.parametrize(
+    ("keyword", "route"),
+    [("anyOf", "chat-completions"), *(("not", route) for route in ROUTES)],
+)
 async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_milliseconds(
     monkeypatch, route, keyword
 ):
@@ -190,11 +192,16 @@ async def test_a_long_reply_described_at_each_level_on_the_way_back_takes_a_few_
     assert sum(taken) < MOST_CHECK_SECONDS
 
 
-@pytest.mark.parametrize("route", ROUTES)
 @pytest.mark.parametrize(
-    ("reply", "depth"),
-    [*DEEP_REPLIES.values(), *AMPLIFIED_REPLIES.values()],
-    ids=[*DEEP_REPLIES, *AMPLIFIED_REPLIES],
+    ("route", "reply", "depth"),
+    [
+        # Every reply on one route, and one of each kind on the others: all four
+        # call the same check.
+        pytest.param(route, *case, id=f"{name}-{route}")
+        for replies in (DEEP_REPLIES, AMPLIFIED_REPLIES)
+        for place, (name, case) in enumerate(replies.items())
+        for route in (ROUTES if place == 0 else ["chat-completions"])
+    ],
 )
 async def test_a_deeply_nested_reply_described_in_an_error_takes_a_few_milliseconds(
     monkeypatch, caplog, route, reply, depth

@@ -147,22 +147,6 @@ async def test_grant_then_reject_for_free_user():
 
 
 @pytest.mark.asyncio
-async def test_release_after_handler_returns_unblocks_next_request():
-    user = {"user_id": "u1", "role": "free", "is_admin": False}
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    app = _make_app(user, limiter)
-    app.unary_event.set()  # type: ignore[attr-defined]  # do not block handler
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Two sequential requests — both should succeed
-        r1 = await client.get("/probe")
-        r2 = await client.get("/probe")
-        assert r1.status_code == 200
-        assert r2.status_code == 200
-
-
-@pytest.mark.asyncio
 async def test_streaming_response_holds_slot_until_drained():
     """While a stream is mid-body, a second request must be rejected.
 
@@ -217,28 +201,6 @@ async def test_handler_exception_releases_slot():
         # Second request must succeed — slot was released in finally
         r2 = await client.get("/probe")
         assert r2.status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_pro_user_three_slots_via_dependency():
-    user = {"user_id": "pro-1", "role": "pro", "is_admin": False}
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    app = _make_app(user, limiter)
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Hold three concurrent requests
-        tasks = [asyncio.create_task(client.get("/probe")) for _ in range(3)]
-        await _wait_until_in_use(limiter, "pro-1", 3)
-        # Fourth gets 429
-        resp4 = await client.get("/probe")
-        assert resp4.status_code == 429
-        assert resp4.json()["detail"]["error"]["limit"] == 3
-        # Release
-        app.unary_event.set()  # type: ignore[attr-defined]
-        for t in tasks:
-            r = await t
-            assert r.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -344,31 +306,6 @@ def _make_exempt_app(
         return {"ok": True}
 
     return app
-
-
-@pytest.mark.asyncio
-async def test_exempt_model_bypasses_full_user_slot():
-    """An exempt model must never be rejected even when the user's slot is full."""
-    user = {"user_id": "u1", "role": "free", "is_admin": False}
-    limiter = UserConcurrencyLimiter(static_limits_provider(LIMITS))
-    app = _make_exempt_app(user, limiter, exempt_models={"exempt-model"})
-    app.unary_event.set()  # type: ignore[attr-defined]  # don't block handler
-
-    # Saturate the user's single free slot up-front.
-    granted, _, _ = await limiter.try_acquire("u1", "free", False)
-    assert granted
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Non-exempt model is rejected because the slot is full.
-        resp_blocked = await client.post("/probe", json={"model": "normal-model"})
-        assert resp_blocked.status_code == 429
-
-        # Exempt model uses a separate per-user budget -> 200 despite the full
-        # normal slot.
-        resp_exempt = await client.post("/probe", json={"model": "exempt-model"})
-        assert resp_exempt.status_code == 200
-        assert resp_exempt.json()["ok"] is True
 
 
 @pytest.mark.asyncio

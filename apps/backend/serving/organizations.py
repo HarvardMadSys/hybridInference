@@ -1174,7 +1174,7 @@ def _key_of_membership(row: Mapping[str, Any], joined_at: datetime) -> bool:
     A key that is not revoked, or one made, used or revoked since the account
     became a member. A key that was revoked before is from the time the
     account was not the organization's (as its earlier requests). So is a
-    revoked key that names no time: the organization and a removal write one.
+    revoked key that names no time: every revocation has written one since.
     """
     if row["status"] != "revoked":
         return True

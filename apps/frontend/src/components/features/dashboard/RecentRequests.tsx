@@ -423,7 +423,6 @@ export function RecentRequests(): JSX.Element {
   const { data, isLoading, error } = useRecentRequests(
     PAGE_SIZE,
     offset,
-    undefined,
     missingKey ? undefined : keyPrefix || undefined,
   );
   const t = useT();

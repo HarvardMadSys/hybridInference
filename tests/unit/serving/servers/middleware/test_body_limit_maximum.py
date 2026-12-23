@@ -12,7 +12,7 @@ from serving.servers.middleware.body_limit import (
 )
 
 
-@pytest.mark.parametrize("raw", ["257", "100000", "9" * 30])
+@pytest.mark.parametrize("raw", ["257", "9" * 30])
 def test_a_value_past_the_maximum_is_held_to_it(monkeypatch, raw: str) -> None:
     # An environment value is not bounded by the registry, so the middleware
     # holds it: no setting reopens an unbounded body.

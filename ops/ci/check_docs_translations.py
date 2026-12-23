@@ -6,7 +6,7 @@ for any string it cannot translate, so a stale catalog, a missing catalog or a
 translation Sphinx refuses to apply all produce a page that builds clean under
 ``-W`` and reads as English. Nothing else in CI notices.
 
-Five checks, each aimed at one way that happens:
+Six checks, each aimed at one way that happens:
 
 ``fuzzy``
     Editing an English sentence changes its ``msgid``, which is the lookup key,
@@ -31,6 +31,10 @@ Five checks, each aimed at one way that happens:
     instead of the inline text the source had, the structures no longer match,
     and Sphinx drops the translation without a warning. A numbered heading is
     the common case; escape the marker (``1\\. ``) to keep it.
+
+``number``
+    A short cell that is a quantity (``5 in 15 minutes``) whose translation
+    lost its digits, as when a table's translations slip by one row.
 
 ``structure``
     Markup that survives in English but not in the translation -- an emphasis
@@ -202,6 +206,23 @@ def check_block_starts(locale_dir: Path) -> list[str]:
     return problems
 
 
+# A cell that is a quantity: it starts with a digit and has a few words at most.
+_QUANTITY = re.compile(r"\d\S*(?:\s+\S+){0,5}")
+
+
+def check_numbers(locale_dir: Path) -> list[str]:
+    """Report short quantities whose translation lacks one of their numbers."""
+    problems = []
+    for po in sorted(locale_dir.rglob("*.po")):
+        for _, msgid, msgstr in _po_entries(po.read_text(encoding="utf-8")):
+            if not msgstr or not _QUANTITY.fullmatch(msgid):
+                continue
+            # Only lost digits count: "an hour" may well become "1 小时".
+            if Counter(re.findall(r"\d+", msgid)) - Counter(re.findall(r"\d+", msgstr)):
+                problems.append(f"{po}: numbers differ -- {msgid!r} is translated {msgstr!r}")
+    return problems
+
+
 def check_staleness(gettext_dir: Path, locale_dir: Path, languages: list[str]) -> list[str]:
     """Report source strings no catalog entry matches, which render in English."""
     problems = []
@@ -303,6 +324,7 @@ def main() -> int:
     problems = (
         check_catalogs(args.locale_dir)
         + check_block_starts(args.locale_dir)
+        + check_numbers(args.locale_dir)
         + check_coverage(args.build_dir, args.locale_dir, languages)
         + check_structure(args.build_dir, languages)
     )

@@ -240,6 +240,10 @@ for `-n N`. `make test-db` sets `TEST_DB_REQUIRED=1`, as CI does: a database
 test that can't connect fails instead of skipping, and `TEST_DB_HOST` and
 `TEST_DB_PORT` must be set.
 
+A test that needs a database to itself takes a copy of a migrated one from
+`tests/fixtures/migrations.py` (`migrated_database()`). Only a test of a
+migration runs the migrations, on a `scratch_database()`.
+
 `make test` runs files in parallel. Debug a single failure serially, but
 leaks between files show up only under `-n auto`.
 

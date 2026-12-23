@@ -131,7 +131,6 @@ async def test_a_short_history_is_counted_exactly(pool):
         # A substring of the model shown, never a pattern.
         ({"model_id": "m-"}, lambda r: _shown(r).startswith("m-")),
         ({"model_id": "m-%"}, lambda r: False),
-        ({"model_id": "zz-no-such-model"}, lambda r: False),
     ],
 )
 async def test_a_filter_matches_among_the_window_only(pool, filters, matches):

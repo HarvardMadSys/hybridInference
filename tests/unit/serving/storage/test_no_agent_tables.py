@@ -26,27 +26,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BACKEND = REPO_ROOT / "apps" / "backend"
 
-#: The tables an agent-owning gateway had. Named individually rather than
-#: matched by prefix: a prefix rule would also forbid the two below, and
-#: loosening it to make room for them is how the rest come back.
-DEPARTED_TABLES = (
-    "agent_jobs",
-    "agent_job_events",
-    "agent_attempts",
-    "agent_control_events",
-    "agent_repo_grants",
-    "agent_gitlab_connections",
-    "agent_runner_hosts",
-    "agent_threads",
-    "agent_thread_messages",
-    "agent_runner_policy",
-    "agent_enroll_tokens",
-)
 
 #: What this gateway still owns, and why. All are contract, not execution.
 RETAINED_TABLES = {
@@ -69,28 +51,20 @@ def _created_tables() -> set[str]:
     return names
 
 
-@pytest.mark.parametrize("table", DEPARTED_TABLES)
-def test_a_departed_agent_table_is_not_created_here(table: str) -> None:
-    """It belongs to the cloud agent's database now, and to one schema owner."""
-    assert table not in _created_tables(), (
-        f"{table} is created by this gateway again. It moved to the cloud agent "
-        "at H4; two owners of one table is two schemas that drift."
-    )
-
-
-@pytest.mark.parametrize(("table", "why"), sorted(RETAINED_TABLES.items()))
-def test_a_retained_table_is_still_created_here(table: str, why: str) -> None:
+def test_a_retained_table_is_still_created_here() -> None:
     """The other direction, and the more useful one.
 
     A sweep that removed agent tables enthusiastically would take these too,
     and the symptom is not a missing table — it is sign-in failing, or every
     grant mint answering 500, some deploys later.
     """
-    assert table in _created_tables(), f"{table} must still be created here: {why}"
+    created = _created_tables()
+    for table, why in RETAINED_TABLES.items():
+        assert table in created, f"{table} must still be created here: {why}"
 
 
 def test_no_agent_table_is_created_that_this_file_does_not_name() -> None:
-    """Catches a *new* agent table, which neither list above would.
+    """Catches an agent table, departed or *new*, that nobody named above.
 
     The failure mode this migration exists to prevent is the gateway growing
     agent state back. A name nobody chose to allow should fail here and be an

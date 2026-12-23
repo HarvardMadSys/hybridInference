@@ -124,3 +124,24 @@ async def test_an_update_sends_the_native_budget_to_the_store(client, op_store):
     _user, _project, changes = op_store.update_project.await_args.args
     assert changes["budget_monthly_amount"] == Decimal("300.5")
     assert changes["budget_monthly_usd"] == Decimal("44.7306")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("budget", "answer"),
+    [
+        ({"budget_daily": "80", "currency": "CNY"}, 200),
+        ({}, 200),
+        ({"budget_daily": "79", "currency": "CNY"}, 422),
+    ],
+    ids=["sent-unchanged", "not-sent", "changed"],
+)
+async def test_only_a_changed_native_budget_is_held_to_the_quota(client, op_store, budget, answer):
+    # 80 CNY was allowed once; the ceiling is 67.18 CNY now.
+    op_store.get_project.return_value = dict(
+        _ROW, budget_daily_usd=Decimal("11.9083"), budget_daily_amount=Decimal("80")
+    )
+
+    response = await client.patch("/user/projects/proj_eval", json={"name": "New", **budget})
+
+    assert response.status_code == answer, response.text

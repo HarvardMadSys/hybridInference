@@ -76,51 +76,47 @@ async def test_upgrade_preserves_unquoted_pricing_schedule_dates():
 
 
 async def test_routing_counter_is_scoped_and_rolls_back_with_the_write():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
-        async with mig.connected(database) as conn:
-            await conn.execute(
-                "INSERT INTO site_settings(key,value,value_type) VALUES ('model_router_strategy:one','fixed','str')"
-            )
-            first = await conn.fetchval(
+    async with mig.migrated_database() as database, mig.connected(database) as conn:
+        await conn.execute(
+            "INSERT INTO site_settings(key,value,value_type) VALUES ('model_router_strategy:one','fixed','str')"
+        )
+        first = await conn.fetchval(
+            "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
+        )
+        assert first == 1
+        transaction = conn.transaction()
+        await transaction.start()
+        await conn.execute(
+            "UPDATE site_settings SET value='routewise' WHERE key='model_router_strategy:one'"
+        )
+        await transaction.rollback()
+        assert (
+            await conn.fetchval(
                 "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
             )
-            assert first == 1
-            transaction = conn.transaction()
-            await transaction.start()
-            await conn.execute(
-                "UPDATE site_settings SET value='routewise' WHERE key='model_router_strategy:one'"
-            )
-            await transaction.rollback()
-            assert (
-                await conn.fetchval(
-                    "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
-                )
-                == first
-            )
-            await conn.execute(
-                "INSERT INTO site_settings(key,value,value_type) VALUES ('unrelated','true','bool')"
-            )
-            assert await conn.fetchval("SELECT COUNT(*) FROM routing_config_revisions") == 1
+            == first
+        )
+        await conn.execute(
+            "INSERT INTO site_settings(key,value,value_type) VALUES ('unrelated','true','bool')"
+        )
+        assert await conn.fetchval("SELECT COUNT(*) FROM routing_config_revisions") == 1
 
 
 async def test_routing_write_recreates_a_missing_source_history():
-    async with mig.scratch_database() as database:
-        await mig.upgrade(database)
-        async with mig.connected(database) as conn:
-            await conn.execute("DELETE FROM config_source_revisions WHERE source='routing'")
-            await conn.execute(
-                "INSERT INTO site_settings(key,value,value_type) VALUES ('model_router_strategy:one','fixed','str')"
+    async with mig.migrated_database() as database, mig.connected(database) as conn:
+        await conn.execute("DELETE FROM config_source_revisions WHERE source='routing'")
+        await conn.execute(
+            "INSERT INTO site_settings(key,value,value_type) VALUES ('model_router_strategy:one','fixed','str')"
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT revision FROM config_source_revisions WHERE source='routing'"
             )
-            assert (
-                await conn.fetchval(
-                    "SELECT revision FROM config_source_revisions WHERE source='routing'"
-                )
-                == 1
+            == 1
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
             )
-            assert (
-                await conn.fetchval(
-                    "SELECT revision FROM routing_config_revisions WHERE model_id='one'"
-                )
-                == 1
-            )
+            == 1
+        )

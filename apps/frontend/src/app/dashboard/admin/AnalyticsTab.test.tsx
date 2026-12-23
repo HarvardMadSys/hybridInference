@@ -88,13 +88,6 @@ afterEach(() => {
 });
 
 describe('AnalyticsTab overview', () => {
-  it('loads the overview without fetching the Request origins payload', async () => {
-    render(<AnalyticsTab />);
-    expect(await screen.findByRole('button', { name: 'Day' })).toBeInTheDocument();
-    await waitFor(() => expect(getAnalytics).toHaveBeenCalledWith('day'));
-    expect(getGeoAnalytics).not.toHaveBeenCalled();
-  });
-
   it('waits for settings before requesting any section', async () => {
     let finish!: (value: ListSettingsResponse) => void;
     vi.mocked(listRuntimeSettings).mockReturnValueOnce(

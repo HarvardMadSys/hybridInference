@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"POT-Creation-Date: 2026-12-23 02:59+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../operator/accounting.md:1
 msgid "Accounting Currency"
@@ -38,85 +38,85 @@ msgstr ""
 msgid "How amounts are kept"
 msgstr "金额如何保存"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:7
 msgid "USD ledger (default)"
 msgstr "USD 账本（默认）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:7
 msgid "CNY ledger"
 msgstr "CNY 账本"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "Ledger columns"
 msgstr "账本列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "the `*_usd` columns"
 msgstr "`*_usd` 列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "the native `*_amount` columns (`NUMERIC(24, 12)`)"
 msgstr "原币 `*_amount` 列（`NUMERIC(24, 12)`）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid "`*_usd` columns"
 msgstr "`*_usd` 列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid "the ledger itself"
 msgstr "即账本本身"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid ""
 "USD equivalents at the fixed rate, kept by the `accounting_sync_amounts` "
 "triggers"
 msgstr "按固定汇率折算的 USD 等值，由 `accounting_sync_amounts` 触发器维护"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "Arithmetic of a charge, a gate and a reservation"
 msgstr "费用、额度检查和预留的计算方式"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "binary floats"
 msgstr "二进制浮点数"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "exact decimals of the configured prices"
 msgstr "按所配置价格的精确十进制数计算"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "One counter or reservation increment rounds to"
 msgstr "每次计数器或预留增量舍入到"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "`0.000001` (half away from zero)"
 msgstr "`0.000001`（四舍五入，远离零）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "`0.000000000001` (half away from zero)"
 msgstr "`0.000000000001`（四舍五入，远离零）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "Request log `cost_usd`"
 msgstr "请求日志 `cost_usd`"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "`DECIMAL(12, 8)`"
 msgstr "`DECIMAL(12, 8)`"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "the USD equivalent of `cost_amount`"
 msgstr "`cost_amount` 的美元等值"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "Flat estimate, reservation ceiling, per-request ceiling"
 msgstr "固定预估、预留上限、单次请求上限"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "`0.01`, `5`, `1000` USD"
 msgstr "`0.01`、`5`、`1000` USD"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "the same USD constants at the fixed rate"
 msgstr "相同的 USD 常量按固定汇率换算"
 
@@ -259,8 +259,11 @@ msgstr "请求结束后，其**费用**计入账户、密钥和项目的计数�
 msgid ""
 "A failed or cancelled request pays what the billing point recorded, or "
 "nothing; a cut-off stream pays for what the upstream did, including "
-"stripped `<think>` blocks."
+"stripped `<think>` blocks. A non-streamed request cut off by the "
+"gateway's timeout after it went upstream, embeddings included, pays for "
+"its estimated input."
 msgstr "失败或被取消的请求按计费点记录的金额计费，没有则不计费；被中断的流按上游已完成的工作计费，包括被剥离的 `<think>` 块。"
+"非流式请求（包括 embeddings）若在发往上游之后因网关超时而中断，按估算的输入计费。"
 
 #: ../operator/accounting.md:46
 msgid ""
@@ -298,28 +301,25 @@ msgstr "每个响应中的费用与额度"
 #: ../operator/accounting.md:52
 msgid ""
 "`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the "
-"charge and remaining quota in `usage` (for streams, in the usage chunk or"
-" `response.completed` event)."
-msgstr ""
-"`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 在 `usage` "
-"中报告本次费用和剩余额度（流式响应则在 usage 数据块或 `response.completed` 事件中）。"
+"charge and remaining quota in `usage`. [What the gateway adds to a "
+"response](../user/api.md#what-the-gateway-adds-to-a-response) shows the "
+"fields to users. For operators:"
+msgstr "`/v1/chat/completions`、`/v1/responses` 和 `/v1/embeddings` 在 `usage` 中报告本次费用和剩余额度。面向用户的字段说明见[网关在响应中附加的信息](../user/api.md#what-the-gateway-adds-to-a-response)。运维人员还需了解："
 
 #: ../operator/accounting.md:71
 msgid ""
-"`cost_usd` is the charge, including any structured-output retry, as the "
-"request log shows it, but capped at the per-request ceiling. Free models "
-"report `0`; unknown prices omit it."
-msgstr "`cost_usd` 是本次费用，包括任何结构化输出重试，与请求日志一致，但以单次请求上限封顶。免费模型报告 `0`；价格未知时省略。"
+"`cost_usd` includes any structured-output retry, as the request log shows "
+"it, but is capped at the per-request ceiling."
+msgstr "`cost_usd` 包括任何结构化输出重试，与请求日志一致，但以单次请求上限封顶。"
 
 #: ../operator/accounting.md:72
 msgid ""
-"`quota` is the key, project or account limit (daily or monthly) with the "
-"least left after this charge, with that limit's 429 fields. Organization "
-"limits are never reported; without user authentication there is no "
-"`quota`."
+"`quota` describes the key, project or account limit with the least left "
+"after the charge, with the fields of that limit's 429. Without user "
+"authentication there is no `quota`."
 msgstr ""
-"`quota` 是计入本次费用后剩余最少的密钥、项目或账户限额（每日或每月），字段与该限额的 429 相同。机构限额从不报告；未启用用户认证时没有"
-" `quota`。"
+"`quota` 描述计费后剩余最少的 密钥、项目或账户限额，字段与该限额的 429 相同。"
+"未启用用户认证时没有 `quota`。"
 
 #: ../operator/accounting.md:73
 msgid ""
@@ -330,22 +330,11 @@ msgstr ""
 "`quota` "
 "按准入的方式计算已用金额，不含仍在运行的请求的预估；紧接着的请求可能把一笔费用计两次，但绝不漏计。在共享模式下，它就是读取到的计数器。"
 
-#: ../operator/accounting.md:74
-msgid ""
-"On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds "
-"`quota`, `spent`, `remaining` and `currency`."
-msgstr ""
-"在 CNY 账本上，`usage` 增加 `cost` 和 `currency`，`quota` 增加 "
-"`quota`、`spent`、`remaining` 和 `currency`。"
-
 #: ../operator/accounting.md:76
 msgid ""
 "Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's "
-"`cost_usd` and `quota`) are stripped. Anthropic `/v1/messages` responses "
-"have none."
-msgstr ""
-"上游放在 `usage` 中的费用字段（OpenRouter 的 `cost`、另一个网关的 `cost_usd` 和 "
-"`quota`）会被移除。Anthropic `/v1/messages` 的响应没有这些字段。"
+"`cost_usd` and `quota`) are stripped."
+msgstr "上游放在 `usage` 中的费用字段（OpenRouter 的 `cost`、另一个网关的 `cost_usd` 和 `quota`）会被移除。"
 
 #: ../operator/accounting.md:78
 msgid "Shared accounting"

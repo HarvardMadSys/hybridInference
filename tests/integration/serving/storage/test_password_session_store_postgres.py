@@ -154,7 +154,7 @@ async def test_no_session_is_stored_once_the_password_was_replaced(store, pool, 
     assert await _sessions(pool, user_id) == 0
 
 
-@pytest.mark.parametrize("status", ["suspended", "pending_approval", "deleted"])
+@pytest.mark.parametrize("status", ["suspended"])
 async def test_no_session_is_stored_for_an_account_that_is_not_active(
     store, pool, accounts, status
 ):

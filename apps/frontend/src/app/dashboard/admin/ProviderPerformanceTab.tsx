@@ -107,11 +107,12 @@ const CHART_MARGIN_RIGHT = 12;
 const CHART_MARGIN_TOP = 8;
 const CHART_MARGIN_BOTTOM = 24;
 const X_AXIS_HEIGHT = 30;
+// The least the throughput axis spans, so providers compare at a glance; faster ones stretch it.
 const THROUGHPUT_Y_MAX = 280;
 const SCATTER_DOT_RADIUS = 2;
 
-// Label one provider for display. Relabelled routes (models.yaml
-// `provider_display_name:`) show their name plus the raw label, because that
+// Label one provider for display. Relabelled routes (the catalog's
+// `provider_display_name`) show their name plus the raw label, because that
 // label is the key api_logs and every provider view group on.
 function providerOptionLabel(provider: string, displayName?: string | null): string {
   return displayName && displayName !== provider ? `${displayName} · ${provider}` : provider;
@@ -523,8 +524,7 @@ function ModelPerformanceSection({ modelId, rows }: { modelId: string; rows: Pro
                 <YAxis
                   tick={{ fontSize: 11 }}
                   tickFormatter={fmt0}
-                  domain={[0, THROUGHPUT_Y_MAX]}
-                  allowDataOverflow
+                  domain={[0, (max: number) => Math.max(THROUGHPUT_Y_MAX, max)]}
                 />
                 <Tooltip formatter={(v) => fmt0(v)} />
                 <Legend wrapperStyle={{ fontSize: 11 }} />

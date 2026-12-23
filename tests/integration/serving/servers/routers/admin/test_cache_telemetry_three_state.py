@@ -21,6 +21,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from serving.servers.routers.anthropic_messages import _schedule_log_store_task
+from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres, provider_stats
 from tests.fixtures.migrations import prepare_current_schema
@@ -161,24 +162,11 @@ async def test_reported_zero_stays_eligible(pool):
 @pytest.mark.asyncio
 async def test_anthropic_logging_persists_unknown_and_measured_zero(pool):
     """The /v1/messages usage conversion reaches distinct SQL NULL and zero values."""
-    import asyncio
-
     pool, prefix = pool
     store = PostgresLogStore(pool, store_full_prompts=False)
-    original_log_request = store.log_request
-    inserted = asyncio.Event()
-    insert_count = 0
-
-    async def log_request_and_signal(**kwargs):
-        nonlocal insert_count
-        await original_log_request(**kwargs)
-        insert_count += 1
-        if insert_count == 2:
-            inserted.set()
-
-    store.log_request = log_request_and_signal
+    completions_logger = CompletionsLogger(log_store=store)
     common = {
-        "log_store": store,
+        "completions_logger": completions_logger,
         "model_id": _MODEL,
         "provider": _PROVIDER,
         "latency_ms": 10,
@@ -203,8 +191,8 @@ async def test_anthropic_logging_persists_unknown_and_measured_zero(pool):
         },
         **common,
     )
-    await asyncio.wait_for(inserted.wait(), timeout=3)
-    await original_log_request(
+    await completions_logger.stop()
+    await store.log_request(
         request_id=f"{prefix}-invalid-cache",
         model_id=_MODEL,
         provider=_PROVIDER,

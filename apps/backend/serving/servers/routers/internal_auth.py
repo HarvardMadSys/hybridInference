@@ -16,6 +16,7 @@ from fastapi import Header, HTTPException, Request, status
 
 from serving.config.app_config import config_value
 from serving.utils import shared_secrets
+from serving.utils.bearer import bearer_token
 
 ENV_DISPATCH_TOKEN = "GATEWAY_GRANT_DISPATCH_TOKEN"
 
@@ -80,9 +81,7 @@ async def require_dispatch_token(
             "This deployment does not expose internal capability endpoints.",
         )
     await refuse_blocked_source(request)
-    presented = ""
-    if authorization and authorization.startswith("Bearer "):
-        presented = authorization[7:]
+    presented = bearer_token(authorization) or ""
     # Constant-time: this compares a shared secret, and a timing oracle on it
     # is worth more to an attacker than on a per-user credential. As bytes:
     # compare_digest refuses two str with non-ASCII characters (a TypeError,

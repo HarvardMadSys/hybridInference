@@ -279,17 +279,6 @@ async def _purge(conn: asyncpg.Connection, *, cutoff: datetime) -> int:
     return _row_count(result)
 
 
-async def purge_old(pool: asyncpg.Pool, *, retention_days: int = RETENTION_DAYS) -> int:
-    """Delete rows and coverage markers older than retention_days.
-
-    The cutoff is the hour the hourly job's window starts at, so no hour is
-    purged that a repair would then find missing. Returns stats rows deleted.
-    """
-    cutoff = _due_end(datetime.now(UTC)) - timedelta(days=retention_days)
-    async with pool.acquire() as conn:
-        return await _purge(conn, cutoff=cutoff)
-
-
 async def _try_lock_run(
     pool: asyncpg.Pool,
     coro_factory,

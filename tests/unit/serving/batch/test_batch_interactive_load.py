@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from serving.batch.interactive_load import INTERACTIVE_LOAD, InteractiveLoad
+from serving.batch.interactive_load import InteractiveLoad
 
 
 def test_never_negative():
@@ -17,7 +17,3 @@ def test_never_negative():
     outer.__exit__(None, None, None)
 
     assert load.in_flight("a") == 0
-
-
-def test_process_wide_instance():
-    assert isinstance(INTERACTIVE_LOAD, InteractiveLoad)

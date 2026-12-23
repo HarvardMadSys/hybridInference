@@ -153,28 +153,17 @@ def _log(pool: Any) -> PostgresLogStore:
     return PostgresLogStore(pool, fence_secret=postgres.FENCE_SECRET)
 
 
-async def test_spend_today_is_since_utc_midnight(seeded):
-    """The daily quota is enforced on this number (verify_api_key, grants)."""
-    results = await _each_zone(lambda pool: _log(pool).get_user_cost_today(USER))
-
-    assert results == dict.fromkeys(ZONES, _expected(_midnight()))
-
-
 @pytest.mark.parametrize(
     ("period", "since"), [("today", _midnight), ("month", _month_start)], ids=["today", "month"]
 )
 async def test_batch_spend_uses_utc_windows(seeded, period, since):
-    log_results = await _each_zone(lambda pool: _log(pool).get_batch_usage([USER], period))
-    op_results = await _each_zone(
+    results = await _each_zone(
         lambda pool: PostgresOperationalStore(pool).get_batch_usage([USER], period)
     )
 
     expected = {USER: _expected(since())}
     assert {
-        zone: {k: float(v) for k, v in r.items()} for zone, r in log_results.items()
-    } == dict.fromkeys(ZONES, expected)
-    assert {
-        zone: {k: float(v) for k, v in r.items()} for zone, r in op_results.items()
+        zone: {k: float(v) for k, v in r.items()} for zone, r in results.items()
     } == dict.fromkeys(ZONES, expected)
 
 

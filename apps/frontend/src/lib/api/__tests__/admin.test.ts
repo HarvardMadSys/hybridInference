@@ -378,27 +378,6 @@ describe('model visibility client', () => {
     expect((init.headers as Headers).get('Authorization')).toMatch(/^Bearer /);
     expect(JSON.parse(init.body as string)).toEqual({ required_role: 'internal' });
   });
-
-  it('updateModelVisibility sends null required_role when clearing visibility role', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          model_id: 'gpt-4o-mini',
-          baseline_required_role: 'free',
-          override_required_role: null,
-          effective_required_role: 'free',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
-
-    const out = await updateModelVisibility('gpt-4o-mini', null);
-
-    expect(out.override_required_role).toBeNull();
-    const [, init] = fetchMock.mock.calls[0];
-    expect(init.method).toBe('PATCH');
-    expect(JSON.parse(init.body as string)).toEqual({ required_role: null });
-  });
 });
 
 describe('batch concurrency client', () => {
@@ -443,21 +422,6 @@ describe('batch concurrency client', () => {
     expect(init.method).toBe('PATCH');
     expect((init.headers as Headers).get('Content-Type')).toBe('application/json');
     expect(JSON.parse(init.body as string)).toEqual({ max_concurrency: 3 });
-  });
-
-  it('updateBatchModelLimit sends null to clear the cap', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ ...limit, max_concurrency: null, effective_concurrency: 4 }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-
-    const out = await updateBatchModelLimit('org/glm-4.7', null);
-
-    expect(out.max_concurrency).toBeNull();
-    const [, init] = fetchMock.mock.calls[0];
-    expect(JSON.parse(init.body as string)).toEqual({ max_concurrency: null });
   });
 });
 

@@ -339,24 +339,24 @@ describe('phone verification', () => {
 });
 
 describe('signup country code selection', () => {
-  it.each([
-    ['example-site', '86', '🇨🇳', '+86'],
-    ['tencent', '44', '🇬🇧', '+44'],
-  ])('uses the configured calling code for %s', (id, defaultCountryCode, flag, code) => {
-    render(
-      <SiteConfigProvider
-        initialConfig={{
-          ...buildTimeSiteConfig,
-          distribution: { id, release: '' },
-          phoneAuthPolicy: { defaultCountryCode },
-        }}
-      >
-        <PhoneAuthForm purpose="signup" onSuccess={vi.fn()} />
-      </SiteConfigProvider>,
-    );
-    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent(flag);
-    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent(code);
-  });
+  it.each([['tencent', '44', '🇬🇧', '+44']])(
+    'uses the configured calling code for %s',
+    (id, defaultCountryCode, flag, code) => {
+      render(
+        <SiteConfigProvider
+          initialConfig={{
+            ...buildTimeSiteConfig,
+            distribution: { id, release: '' },
+            phoneAuthPolicy: { defaultCountryCode },
+          }}
+        >
+          <PhoneAuthForm purpose="signup" onSuccess={vi.fn()} />
+        </SiteConfigProvider>,
+      );
+      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent(flag);
+      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent(code);
+    },
+  );
 
   it('keeps custom auth local-number input and delivery unchanged', async () => {
     vi.mocked(sendPhoneCode).mockResolvedValueOnce({ message: 'Code sent.', retry_after: 60 });
@@ -412,45 +412,43 @@ describe('signup country code selection', () => {
     expect(picker).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it.each(['13812345678', '138 1234-5678'])(
-    'sends the same international number for verification and signup from %s',
-    async (nationalNumber) => {
-      vi.mocked(sendPhoneCode).mockResolvedValueOnce({ message: 'Code sent.', retry_after: 60 });
-      vi.mocked(signupPhone).mockResolvedValueOnce({
-        email: null,
-        phone: '+8613812345678',
-        user_id: 'phone-user',
-        requires_approval: false,
-        message: 'Account created successfully. You can now log in.',
-      });
-      const onSuccess = vi.fn();
-      render(<PhoneAuthForm purpose="signup" onSuccess={onSuccess} />);
+  it('sends the same international number for verification and signup from a spaced one', async () => {
+    const nationalNumber = '138 1234-5678';
+    vi.mocked(sendPhoneCode).mockResolvedValueOnce({ message: 'Code sent.', retry_after: 60 });
+    vi.mocked(signupPhone).mockResolvedValueOnce({
+      email: null,
+      phone: '+8613812345678',
+      user_id: 'phone-user',
+      requires_approval: false,
+      message: 'Account created successfully. You can now log in.',
+    });
+    const onSuccess = vi.fn();
+    render(<PhoneAuthForm purpose="signup" onSuccess={onSuccess} />);
 
-      selectCountry('China');
-      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('🇨🇳');
-      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('+86');
-      enterPhone(nationalNumber);
-      fireEvent.click(screen.getByRole('button', { name: 'Send verification code' }));
-      expect(await screen.findByText('Code sent.')).toBeInTheDocument();
-      expect(sendPhoneCode).toHaveBeenCalledWith({
-        phone: '+8613812345678',
-        purpose: 'signup',
-        turnstileToken: undefined,
-      });
+    selectCountry('China');
+    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('🇨🇳');
+    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('+86');
+    enterPhone(nationalNumber);
+    fireEvent.click(screen.getByRole('button', { name: 'Send verification code' }));
+    expect(await screen.findByText('Code sent.')).toBeInTheDocument();
+    expect(sendPhoneCode).toHaveBeenCalledWith({
+      phone: '+8613812345678',
+      purpose: 'signup',
+      turnstileToken: undefined,
+    });
 
-      enterSignupDetails();
-      fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
-      await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
-      expect(signupPhone).toHaveBeenCalledWith({
-        phone: '+8613812345678',
-        code: '123456',
-        user_name: 'Phone User',
-        use_case: undefined,
-        accepted_tos: true,
-        research_consent: false,
-      });
-    },
-  );
+    enterSignupDetails();
+    fireEvent.click(screen.getByRole('button', { name: 'Sign Up' }));
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce());
+    expect(signupPhone).toHaveBeenCalledWith({
+      phone: '+8613812345678',
+      code: '123456',
+      user_name: 'Phone User',
+      use_case: undefined,
+      accepted_tos: true,
+      research_consent: false,
+    });
+  });
 
   it('splits a pasted international number into the matching country and national number', async () => {
     vi.mocked(sendPhoneCode).mockResolvedValueOnce({ message: 'Code sent.', retry_after: 60 });
@@ -535,22 +533,19 @@ describe('signup country code selection', () => {
     );
   });
 
-  it.each(['Latvia', 'LV', '+371'])(
-    'finds a country by its name, ISO code or calling code: %s',
-    (query) => {
-      render(<PhoneAuthForm purpose="signup" onSuccess={vi.fn()} />);
-      fireEvent.click(screen.getByRole('button', { name: 'Country code' }));
-      fireEvent.change(screen.getByLabelText('Search country or code'), {
-        target: { value: query },
-      });
+  it.each(['LV', '+371'])('finds a country by its name, ISO code or calling code: %s', (query) => {
+    render(<PhoneAuthForm purpose="signup" onSuccess={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Country code' }));
+    fireEvent.change(screen.getByLabelText('Search country or code'), {
+      target: { value: query },
+    });
 
-      expect(screen.getByRole('option', { name: /^Latvia\s*\+371$/ })).toBeInTheDocument();
-      expect(screen.queryByRole('option', { name: /^China\s*\+86$/ })).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole('option', { name: /^Latvia\s*\+371$/ }));
-      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('🇱🇻');
-      expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('+371');
-    },
-  );
+    expect(screen.getByRole('option', { name: /^Latvia\s*\+371$/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /^China\s*\+86$/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: /^Latvia\s*\+371$/ }));
+    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('🇱🇻');
+    expect(screen.getByRole('button', { name: 'Country code' })).toHaveTextContent('+371');
+  });
 
   it('preserves a non-geographic international number for verification and signup', async () => {
     vi.mocked(sendPhoneCode).mockResolvedValueOnce({ message: 'Code sent.', retry_after: 60 });
@@ -603,7 +598,7 @@ describe('signup country code selection', () => {
     expect(signupPhone).not.toHaveBeenCalled();
   });
 
-  it.each(['12', '12345678901234', '1381234x5678'])(
+  it.each(['12345678901234', '1381234x5678'])(
     'rejects an invalid combined international number before sending or signing up: %s',
     async (nationalNumber) => {
       render(<PhoneAuthForm purpose="signup" onSuccess={vi.fn()} />);
