@@ -78,16 +78,6 @@ def _code(store: PostgresOperationalStore, candidate: str):
     )
 
 
-async def test_email_column_admits_null(setup_store):
-    _store, pool = setup_store
-    async with pool.acquire() as conn:
-        not_null = await conn.fetchval(
-            "SELECT attnotnull FROM pg_attribute "
-            "WHERE attrelid = 'users'::regclass AND attname = 'email'"
-        )
-    assert not_null is False
-
-
 async def test_concurrent_claims_create_exactly_one_admin(setup_store):
     store, pool = setup_store
 

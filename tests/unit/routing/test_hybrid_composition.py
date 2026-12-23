@@ -854,7 +854,7 @@ async def test_routewise_scoped_wrapper_can_serve_an_explicit_cloud_range(
 
     cloud = router.backend("cloud")
     assert isinstance(cloud, RouteWiseCloudBackend)
-    assert cloud.allowed_endpoints() == frozenset({_CLOUD_ENDPOINT}), (
+    assert cloud.dispatch_scope(_MODEL_ID) == frozenset({_CLOUD_ENDPOINT}), (
         "the RouteWise cloud domain must not reach the local replicas"
     )
 
@@ -1000,3 +1000,26 @@ def test_a_fixed_cloud_provider_target_never_resolves_to_a_local_endpoint() -> N
     # A model outside the declared range resolves nothing, whatever the target.
     assert cloud.resolve_target(RoutingTarget(provider="zai"), "other-model") is None
     assert cloud.resolve_target(RoutingTarget(endpoint_id=_CLOUD_ENDPOINT), "other-model") is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composed", [False, True], ids=["fixed", "hybrid"])
+@pytest.mark.parametrize("pin", ["zai", _CLOUD_ENDPOINT])
+async def test_a_pin_reaches_a_cloud_route_whose_circuit_is_open(composed: bool, pin: str) -> None:
+    """A pin bypasses circuit admission, composed or not."""
+    local = _adapter(_LOCAL_ENDPOINT, provider="local", base_url=_LOCAL_URL)
+    cloud = _adapter(_CLOUD_ENDPOINT, provider="zai", base_url="https://api.zai.example/v1")
+    shared = _shared_router(local, cloud)
+    health = shared.endpoint_health_registry
+    while health.allow_request(_CLOUD_ENDPOINT):
+        health.record_failure(_CLOUD_ENDPOINT, reason="down")
+    router = _registry(shared).get_router(_MODEL_ID) if composed else shared
+    assert isinstance(router, HybridRouter) is composed
+
+    response = await router.chat_completion(
+        _MODEL_ID, _MESSAGES, routing_options=RoutingRequestOptions(pin_provider=pin)
+    )
+
+    assert response["_routing"]["endpoint_id"] == _CLOUD_ENDPOINT
+    assert (local.chat_calls, cloud.chat_calls) == (0, 1)

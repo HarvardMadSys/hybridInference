@@ -118,6 +118,7 @@ background instead, so they don't block request logging.
 | Batch inference | `batch_*` | Batches with their requests, attempts, results and files until `BATCH_RETENTION_DAYS` after they finish, plus webhooks, per-model caps and scheduling state; see [Running batch inference](batches.md#running-batch-inference) |
 | Geo analytics | `geo_hourly_*` | Hourly request and token counts per country; no addresses |
 | GPU fleet metrics | `openinfra_*` | Host, GPU and engine metrics that GPU hosts report for the public `/openinfra` page: live rows, per-second samples, rollups, request events and a record of archived weeks; see [OpenInfra](openinfra.md) |
+| Alert history | `alert_history_sources`, `alert_history_events` | What alerting did, one row per fact, and the status of each source that reports. Nothing removes rows on a timer; see [Alert history](alert-history.md) |
 | Agents | `agent_grants` | Short-lived grants this gateway mints for an external agent control plane |
 | Account deletion | `erasure_fence` | Keyed fingerprints of permanently deleted accounts; see [Secrets for deleting accounts](#secrets-for-deleting-accounts) |
 

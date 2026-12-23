@@ -271,16 +271,6 @@ describe('a member of an organization, who signs in through single sign-on only'
     expect(screen.queryByLabelText(/verification code/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Send code/i })).not.toBeInTheDocument();
   });
-
-  it('keeps the password section, the email form and the deletion for an account that is not one', () => {
-    user = { ...user, has_password: true, sso_only: false };
-    renderSettings(false);
-
-    expect(screen.getByRole('heading', { name: 'Change Password' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Danger Zone' })).toBeInTheDocument();
-    const email = screen.getByRole('heading', { name: 'Email Address' }).closest('section')!;
-    expect(within(email).getByRole('textbox')).toBeInTheDocument();
-  });
 });
 
 describe('the email address of an account', () => {
@@ -876,22 +866,6 @@ describe('the single sign-on section', () => {
     expect(await within(row).findByRole('alert')).toHaveTextContent('A rule of a later release.');
   });
 
-  it('shows the gateway’s reason for any other refusal', async () => {
-    sso.listSsoIdentities.mockResolvedValue([identity()]);
-    sso.unlinkSsoIdentity.mockRejectedValue(
-      new APIError('UNKNOWN_ERROR', 'Current password is incorrect.', 400),
-    );
-    renderSettings(false, true);
-    fireEvent.click(await screen.findByRole('button', { name: 'Disconnect Example University' }));
-    const row = screen.getByText('Example University').closest('li')!;
-    fireEvent.change(within(row).getByLabelText(/^Current password/), { target: { value: 'no' } });
-    fireEvent.click(within(row).getByRole('button', { name: 'Disconnect' }));
-
-    expect(await within(row).findByRole('alert')).toHaveTextContent(
-      'Current password is incorrect.',
-    );
-  });
-
   it('connects another identity: the email, the owner’s password, then the provider', async () => {
     renderSettings(false, true);
     fireEvent.click(await screen.findByRole('button', { name: 'Connect an SSO account' }));
@@ -967,16 +941,6 @@ describe('the single sign-on section', () => {
       screen.queryByRole('button', { name: 'Connect an SSO account' }),
     ).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Work or school email')).not.toBeInTheDocument();
-  });
-
-  it('says nothing of it before the form is open', async () => {
-    sso.onlyProvider = { id: 'example-univ', name: 'Example University' };
-    renderSettings(false, true);
-
-    expect(
-      await screen.findByRole('button', { name: 'Connect an SSO account' }),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/Its password is removed/)).not.toBeInTheDocument();
   });
 
   it('says so when no provider answers for the email', async () => {

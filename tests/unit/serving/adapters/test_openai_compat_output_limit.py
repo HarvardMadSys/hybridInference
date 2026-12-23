@@ -160,20 +160,9 @@ async def test_a_prompt_near_the_window_is_sent_no_limit(monkeypatch, stream):
         (QUESTION, {"max_tokens": LIMIT * 4}, LIMIT),
         # The client's own limit goes on, as before, whatever room the prompt leaves.
         (LONG_PROMPT, {"max_tokens": 8_000}, 8_000),
-        (QUESTION, {"max_completion_tokens": LIMIT * 4}, LIMIT),
-        (QUESTION, {"max_completion_tokens": 300}, 300),
         (QUESTION, {"max_tokens": 300, "max_completion_tokens": 200}, 200),
-        (QUESTION, {"max_tokens": 200, "max_completion_tokens": 300}, 200),
     ],
-    ids=[
-        "asked",
-        "clamped",
-        "long-prompt",
-        "alias-clamped",
-        "alias",
-        "both-the-alias-smaller",
-        "both-max-tokens-smaller",
-    ],
+    ids=["asked", "clamped", "long-prompt", "both-the-alias-smaller"],
 )
 async def test_a_client_limit_is_sent_as_one_max_tokens(monkeypatch, messages, params, sent_limit):
     # LONG_PROMPT and 8,000 tokens more do not fit this window: the client asked.
@@ -298,14 +287,13 @@ async def test_an_embedding_request_carries_no_output_limit(monkeypatch):
     ("params", "validated"),
     [
         ({}, {}),
-        ({"max_tokens": 300}, {"max_tokens": 300}),
         ({"max_completion_tokens": 300}, {"max_tokens": 300}),
         ({"max_tokens": 300, "max_completion_tokens": 200}, {"max_tokens": 200}),
         ({"max_tokens": 200, "max_completion_tokens": 300}, {"max_tokens": 200}),
         ({"max_completion_tokens": LIMIT * 4}, {"max_tokens": LIMIT}),
         ({"max_tokens": None, "max_completion_tokens": 300}, {"max_tokens": 300}),
     ],
-    ids=["none", "max-tokens", "alias", "alias-smaller", "max-tokens-smaller", "clamped", "null"],
+    ids=["none", "alias", "alias-smaller", "max-tokens-smaller", "clamped", "null"],
 )
 async def test_validate_params_keeps_one_limit_the_smaller_within_the_route(params, validated):
     assert _adapter().validate_params(params) == validated

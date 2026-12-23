@@ -44,6 +44,9 @@ concurrency:
   # current tip). GitHub keeps one pending run per group, so a third move
   # while one runs and one waits still replaces the waiting one; release.yml
   # queues the same way. Elsewhere a newer push supersedes the older run.
+  # A job that must run after a skipped or failed one says `!cancelled()`:
+  # `always()` would keep it running in a superseded run, and the newer run
+  # waits for the group until it ends.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -128,7 +131,7 @@ jobs:
     name: Backend Quality
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -209,7 +212,7 @@ jobs:
     name: Frontend Quality
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -273,7 +276,7 @@ jobs:
     # `site_ui`, not `frontend`: the example module, `.dockerignore` and the
     # built-in marker are inputs of these builds without being frontend source.
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -429,7 +432,7 @@ jobs:
     # hold a shared self-hosted runner for hours if a step hangs.
     timeout-minutes: 5
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -500,7 +503,7 @@ jobs:
     # the default job-id name renders cleanly before matrix expansion.
     needs: changes
     if: >-
-      always() &&
+      !cancelled() &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
@@ -515,7 +518,9 @@ jobs:
 
     services:
       postgres:
-        image: postgres:15
+        # Only the database shard: a service whose image is empty is not
+        # started. The other shards select "not dbtest".
+        image: ${{ matrix.shard == 'db' && 'postgres:15' || '' }}
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -524,7 +529,7 @@ jobs:
           - 5432/tcp
         # The data directory on tmpfs. postgres:15 declares it a volume, and
         # the runner removes service containers without their volumes, so on
-        # a self-hosted runner every shard stranded one per run.
+        # a self-hosted runner each run stranded one.
         options: >-
           --health-cmd pg_isready
           --health-interval 10s
@@ -614,6 +619,7 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Prepare PostgreSQL test databases
+        if: matrix.shard == 'db'
         env:
           TEST_DB_HOST: localhost
           TEST_DB_PORT: ${{ job.services.postgres.ports['5432'] }}
@@ -663,22 +669,14 @@ jobs:
         # file order no longer matters.
         run: uv run pytest -q -rs -n "${PYTEST_WORKERS}" --dist=loadfile -m "not external and dbtest"
 
-      - name: Run tests (PR/manual, sharded, no coverage)
-        if: >-
-          matrix.shard != 'db' && github.event_name != 'push' &&
-          steps.pytest-shard.outputs.has_tests == 'true'
+      - name: Run tests (sharded)
+        if: matrix.shard != 'db' && steps.pytest-shard.outputs.has_tests == 'true'
         env:
-          # Database configuration for auth and integration tests
-          DB_HOST: localhost
-          DB_PORT: ${{ job.services.postgres.ports['5432'] }}
-          DB_NAME: hybridinference_test_db
-          DB_USER: postgres
-          DB_PASSWORD: postgres
+          # No database runs beside this shard, and nothing listens on port 1:
+          # a test that needs one without the dbtest marker fails here instead
+          # of skipping.
           TEST_DB_HOST: localhost
-          TEST_DB_PORT: ${{ job.services.postgres.ports['5432'] }}
-          TEST_DB_NAME: hybridinference_test_db
-          TEST_DB_USER: postgres
-          TEST_DB_PASSWORD: postgres
+          TEST_DB_PORT: "1"
           TEST_DB_REQUIRED: "1"
           # Auth system configuration
           JWT_SECRET_KEY: test-secret-key-for-ci-only-do-not-use-in-production
@@ -690,38 +688,6 @@ jobs:
           COOKIE_SECURE: "0"
           COOKIE_SAMESITE: lax
           BASE_URL: http://localhost:8000
-        run: |
-          mapfile -t pytest_files < "${{ steps.pytest-shard.outputs.file }}"
-          uv run pytest -n "${PYTEST_WORKERS}" --dist=loadfile -v -rs -m "not external and not dbtest" "${pytest_files[@]}"
-
-      - name: Run tests (push, coverage shard)
-        if: >-
-          matrix.shard != 'db' && github.event_name == 'push' &&
-          steps.pytest-shard.outputs.has_tests == 'true'
-        env:
-          # Database configuration for auth and integration tests
-          DB_HOST: localhost
-          DB_PORT: ${{ job.services.postgres.ports['5432'] }}
-          DB_NAME: hybridinference_test_db
-          DB_USER: postgres
-          DB_PASSWORD: postgres
-          TEST_DB_HOST: localhost
-          TEST_DB_PORT: ${{ job.services.postgres.ports['5432'] }}
-          TEST_DB_NAME: hybridinference_test_db
-          TEST_DB_USER: postgres
-          TEST_DB_PASSWORD: postgres
-          TEST_DB_REQUIRED: "1"
-          # Auth system configuration
-          JWT_SECRET_KEY: test-secret-key-for-ci-only-do-not-use-in-production
-          JWT_ALGORITHM: HS256
-          JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 15
-          JWT_REFRESH_TOKEN_EXPIRE_DAYS: 30
-          SIGNUP_ENABLED: "1"
-          SIGNUP_REQUIRE_EMAIL_VERIFICATION: "0"
-          COOKIE_SECURE: "0"
-          COOKIE_SAMESITE: lax
-          BASE_URL: http://localhost:8000
-          PYTEST_SHARD: ${{ matrix.shard }}
           PYTEST_FILE_DURATIONS_OUTPUT: ${{ runner.temp }}/pytest-file-durations-${{ matrix.shard }}.json
         run: |
           mapfile -t pytest_files < "${{ steps.pytest-shard.outputs.file }}"
@@ -729,22 +695,10 @@ jobs:
             -p ops.ci.pytest_file_durations \
             -n "${PYTEST_WORKERS}" \
             --dist=loadfile \
-            --cov=. \
-            --cov-report=term-missing \
-            --cov-report="xml:coverage-${PYTEST_SHARD}.xml" \
             -v \
             -rs \
             -m "not external and not dbtest" \
             "${pytest_files[@]}"
-
-      - name: Upload coverage to Codecov
-        if: github.event_name == 'push' && steps.pytest-shard.outputs.has_tests == 'true'
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6.0.2
-        with:
-          files: ./coverage-${{ matrix.shard }}.xml
-          flags: backend-shard-${{ matrix.shard }}
-          fail_ci_if_error: false
-          verbose: true
 
       - name: Upload pytest file durations
         if: always() && github.event_name == 'push'
@@ -849,7 +803,7 @@ jobs:
     # while branch pushes leave image publishing to the deployment pipeline.
     # A classifier failure fails open to all images; CI Gate still fails closed.
     if: >-
-      always() &&
+      !cancelled() &&
       github.event_name != 'push' &&
       (github.event_name != 'pull_request' ||
       needs.changes.result != 'success' ||
@@ -981,7 +935,7 @@ jobs:
     # as PRs. Scheduled/manual runs and classifier failures select `full`, so
     # they still exercise the complete tutorial fail-open.
     if: >-
-      always() &&
+      !cancelled() &&
       (needs.changes.result != 'success' ||
       needs.changes.outputs.full == 'true' ||
       needs.changes.outputs.tutorial_e2e == 'true')

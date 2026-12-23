@@ -22,6 +22,7 @@ import time
 from datetime import UTC
 from typing import Any
 
+from serving.storage.utils import command_tag_count
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -70,7 +71,7 @@ async def purge_ended(
     purged = 0
     for _ in range(max_batches):
         async with pool.acquire() as conn:
-            deleted = _rowcount(await conn.execute(_PURGE_SQL, grace_hours, batch))
+            deleted = command_tag_count(await conn.execute(_PURGE_SQL, grace_hours, batch))
         purged += deleted
         if deleted < batch:
             break
@@ -111,10 +112,3 @@ def register_retention_job(scheduler: Any, pool: Any) -> None:
         max_instances=1,
     )
     logger.info("auth_sessions_retention: registered on scheduler (cron minute=%d)", _PURGE_MINUTE)
-
-
-def _rowcount(status: Any) -> int:
-    try:
-        return int(str(status).rsplit(" ", 1)[-1])
-    except ValueError:
-        return 0

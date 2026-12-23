@@ -7756,8 +7756,8 @@
     "text": "编辑项目"
   },
   "dashboard.projects.invalid_limits": {
-    "source": "Enter non-negative budgets and a positive whole concurrency limit.",
-    "text": "请输入非负预算和正整数并发限制。"
+    "source": "Enter a positive whole concurrency limit, or leave it blank.",
+    "text": "并发限制请输入正整数，或留空。"
   },
   "dashboard.projects.monthly_label": {
     "source": "Monthly budget ({currency})",

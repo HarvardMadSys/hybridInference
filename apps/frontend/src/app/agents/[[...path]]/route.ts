@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import { hopByHopHeaders } from '@/lib/server/hopByHop';
 import { scopeProxiedSetCookie, withoutConsoleSession } from '@/lib/utils/consoleSessionCookie';
 import {
   guardProxiedAppHeaders,
@@ -9,18 +10,6 @@ import {
 
 const WEB_PREFIX = '/agents';
 const API_PREFIX = '/agents/api';
-
-const HOP_BY_HOP_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-authenticate',
-  'proxy-authorization',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
 
 const REQUEST_ONLY_HEADERS = new Set(['content-length', 'host']);
 const RESPONSE_ONLY_HEADERS = new Set(['content-encoding', 'content-length']);
@@ -131,25 +120,15 @@ function routeTarget(request: NextRequest, targets: RuntimeTargets): RouteTarget
   return null;
 }
 
-function connectionHeaders(headers: Headers): Set<string> {
-  return new Set(
-    (headers.get('connection') || '')
-      .split(',')
-      .map((name) => name.trim().toLowerCase())
-      .filter(Boolean),
-  );
-}
-
 function requestHeaders(request: NextRequest): Headers {
   const headers = new Headers();
-  const connectionScoped = connectionHeaders(request.headers);
+  const hopByHop = hopByHopHeaders(request.headers.get('connection'));
 
   request.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
     if (
-      HOP_BY_HOP_HEADERS.has(lower) ||
+      hopByHop.has(lower) ||
       REQUEST_ONLY_HEADERS.has(lower) ||
-      connectionScoped.has(lower) ||
       lower === 'forwarded' ||
       lower === 'x-forwarded-host' ||
       lower === 'x-forwarded-port' ||
@@ -263,16 +242,11 @@ function responseHeaders(
   targets: RuntimeTargets,
 ): Headers {
   const headers = new Headers();
-  const connectionScoped = connectionHeaders(upstream.headers);
+  const hopByHop = hopByHopHeaders(upstream.headers.get('connection'));
 
   upstream.headers.forEach((value, name) => {
     const lower = name.toLowerCase();
-    if (
-      HOP_BY_HOP_HEADERS.has(lower) ||
-      RESPONSE_ONLY_HEADERS.has(lower) ||
-      connectionScoped.has(lower) ||
-      lower === 'set-cookie'
-    ) {
+    if (hopByHop.has(lower) || RESPONSE_ONLY_HEADERS.has(lower) || lower === 'set-cookie') {
       return;
     }
     headers.append(name, value);

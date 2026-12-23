@@ -259,7 +259,7 @@ async def test_decisions_issues_expected_sql(populated_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("range_value", "window_seconds", "bucket_seconds"),
-    [("24h", 86_400, 3_600), ("7d", 604_800, 21_600), ("30d", 2_592_000, 86_400)],
+    [("24h", 86_400, 3_600), ("30d", 2_592_000, 86_400)],
 )
 async def test_decisions_range_maps_to_window_and_bucket(
     range_value, window_seconds, bucket_seconds

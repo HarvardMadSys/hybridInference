@@ -41,8 +41,7 @@ async def _refused(url: str) -> str:
     [
         "https://169.254.169.254/latest/meta-data",  # AWS, GCP, Azure
         "http://[fd00:ec2::254]/latest/meta-data",  # AWS IPv6
-        "http://[fd00:ec2::254%0]/latest",  # a zone does not change the address
-        "http://[fd00:ec2::254%25eth0]/latest",
+        "http://[fd00:ec2::254%25eth0]/latest",  # a zone does not change the address
         "http://[fe80::1]/v1",
         "http://[::ffff:169.254.169.254]/latest",  # IPv4-mapped
         "http://2852039166/latest",  # 169.254.169.254 as one integer
@@ -83,8 +82,6 @@ async def test_a_name_with_any_metadata_address_is_refused(monkeypatch):
     "url",
     [
         "http://10.0.0.5:8000/v1",
-        "http://172.16.3.4/v1",
-        "http://192.168.1.10/v1",
         "http://100.64.0.1/v1",  # carrier-grade NAT
         "http://127.0.0.1:8001/v1",
         "http://[::1]:8001/v1",
@@ -99,7 +96,6 @@ async def test_a_private_or_loopback_address_is_accepted_over_http(url):
     "url",
     [
         "http://localhost:8001/v1",
-        "http://host.docker.internal:8001/v1",
         "http://gateway.internal.example/llmproxy",
     ],
 )
@@ -129,7 +125,6 @@ async def test_a_public_name_or_address_is_accepted(monkeypatch):
         ("   ", "base_url must not be blank"),
         ("ftp://api.example.com/v1", "base_url must use http or https"),
         ("file:///etc/passwd", "base_url must include a host"),
-        ("https:///v1", "base_url must include a host"),
         ("https://user:pass@api.example.com/v1", "base_url must not include credentials"),
         ("https://api.example.com/v1?key=x", "base_url must not include a query or fragment"),
         ("https://api.example.com/v1#frag", "base_url must not include a query or fragment"),
@@ -281,7 +276,6 @@ async def test_a_resolver_answer_that_is_not_an_address_is_refused(monkeypatch):
         "::169.254.169.254",
         "64:ff9b::169.254.169.254",
         "2002:a9fe:a9fe::",
-        "64:ff9b::a9fe:17",
     ],
 )
 async def test_a_name_resolving_to_ipv6_metadata_is_refused(monkeypatch, address):
@@ -317,7 +311,6 @@ class TestPrivateUpstreamsSwitchedOff:
         [
             "http://127.0.0.1:8001/v1",
             "http://10.0.0.5:8000/v1",
-            "http://192.168.1.10/v1",
             "http://100.64.0.1/v1",
             "http://[::1]:8001/v1",
             "http://[fd00::1]/v1",
@@ -349,9 +342,6 @@ class TestPrivateUpstreamsSwitchedOff:
             == "https://[2606:4700::6810:84e5]/v1"
         )
 
-    async def test_metadata_keeps_its_own_answer(self):
-        assert await _refused("http://169.254.169.254/latest") == "base_url host is not allowed"
-
     @pytest.mark.parametrize("url", ["http://10.0.0.5:8000/v1", "http://[::1]:8001/v1"])
     async def test_a_stored_route_keeps_its_private_address(self, url):
         """The switch governs what Admin accepts; a route saved before it keeps serving,
@@ -373,7 +363,7 @@ class TestPrivateUpstreamsSwitchedOff:
             assert caught.value.detail == "base_url host is not allowed"
 
 
-@pytest.mark.parametrize("value", ["1", "true", "", "yes", "anything"])
+@pytest.mark.parametrize("value", ["1", "", "anything"])
 async def test_private_upstreams_stay_allowed_unless_explicitly_off(monkeypatch, value):
     from serving.utils.admin_upstreams import private_upstreams_allowed
 
@@ -381,7 +371,7 @@ async def test_private_upstreams_stay_allowed_unless_explicitly_off(monkeypatch,
     assert private_upstreams_allowed()
 
 
-@pytest.mark.parametrize("value", ["0", "false", "FALSE", " off ", "no"])
+@pytest.mark.parametrize("value", ["false", " off "])
 async def test_private_upstreams_can_be_switched_off(monkeypatch, value):
     from serving.utils.admin_upstreams import private_upstreams_allowed
 

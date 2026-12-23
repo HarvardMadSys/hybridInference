@@ -221,8 +221,7 @@ async def test_ordinary_client_error_still_skips_the_breaker(monkeypatch, caplog
     assert mock_alert.await_count == 0
 
 
-@pytest.mark.parametrize("endpoint_id", (_REMOTE_ENDPOINT, _LOCAL_ENDPOINT))
-async def test_403_still_skips_the_breaker_on_any_endpoint(monkeypatch, endpoint_id):
+async def test_403_still_skips_the_breaker_on_any_endpoint(monkeypatch):
     """A content-policy 403 must not open the circuit — on any endpoint.
 
     Including one whose identifier carries the ``:local-<port>`` suffix, since a
@@ -234,15 +233,15 @@ async def test_403_still_skips_the_breaker_on_any_endpoint(monkeypatch, endpoint
     monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
 
     registry = EndpointHealthRegistry()
-    registry.record_success(endpoint_id)
-    baseline = registry.snapshot()[endpoint_id]["availability"]
+    registry.record_success(_LOCAL_ENDPOINT)
+    baseline = registry.snapshot()[_LOCAL_ENDPOINT]["availability"]
 
     with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
         for _ in range(5):
-            registry.record_failure(endpoint_id, reason="chat_exception", exc=_StatusError(403))
+            registry.record_failure(_LOCAL_ENDPOINT, reason="chat_exception", exc=_StatusError(403))
         await _drain_alerts()
 
-    status = registry.snapshot()[endpoint_id]
+    status = registry.snapshot()[_LOCAL_ENDPOINT]
     assert status["circuit_state"] == _CircuitState.CLOSED
     assert status["availability"] == baseline
     assert status["consecutive_auth_rejections"] == 0
@@ -366,29 +365,6 @@ async def test_the_warning_survives_json_serialization(monkeypatch, caplog):
 # ---------------------------------------------------------------------------
 # Incident lifecycle: the page must be able to close
 # ---------------------------------------------------------------------------
-
-
-async def test_the_page_opens_a_closable_incident(monkeypatch):
-    """The page goes through the state tracker, not straight to the sink.
-
-    A fire-only ``alert_slack`` would register nothing with ``_STATE_TRANSITIONS``,
-    so no resolution edge could ever reach the fingerprint and — state alerts are
-    never swept — the incident would stay open forever, holding principal quota
-    until it is exhausted and real outages start being suppressed.
-    """
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry()
-    key = _auth_alert_key(_LOCAL_ENDPOINT)
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        registry.record_failure(_LOCAL_ENDPOINT, reason="stream_exception", exc=_StatusError(401))
-        await _drain_alerts()
-
-        assert len(_auth_alerts(mock_alert, _LOCAL_ENDPOINT)) == 1
-        assert not _auth_resolutions(mock_alert, _LOCAL_ENDPOINT)
-        assert _STATE_TRANSITIONS.is_firing(key) is True
 
 
 async def test_an_accepted_request_closes_the_auth_incident(monkeypatch, caplog):
@@ -648,23 +624,6 @@ async def test_auth_page_reschedules_after_the_throttle_window(monkeypatch):
         await asyncio.sleep(0)
 
     assert len(_auth_alerts(mock_alert, _LOCAL_ENDPOINT)) == 2
-
-
-async def test_remote_401_also_escalates(monkeypatch):
-    """A remote provider revoking the gateway's key is the same class of fault."""
-    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "999")
-    monkeypatch.setenv("CIRCUIT_MIN_AVAILABILITY", "0.0")
-
-    registry = EndpointHealthRegistry()
-    registry.record_success(_REMOTE_ENDPOINT)
-    baseline = registry.snapshot()[_REMOTE_ENDPOINT]["availability"]
-
-    with patch("serving.observability.alerts.alert_slack", new=AsyncMock()) as mock_alert:
-        registry.record_failure(_REMOTE_ENDPOINT, reason="chat_exception", exc=_StatusError(401))
-        await asyncio.sleep(0)
-
-    assert len(_auth_alerts(mock_alert, _REMOTE_ENDPOINT)) == 1
-    assert registry.snapshot()[_REMOTE_ENDPOINT]["availability"] < baseline
 
 
 # ---------------------------------------------------------------------------

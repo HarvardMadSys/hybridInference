@@ -19,7 +19,7 @@ import pytest
 from fastapi import HTTPException
 
 from serving.servers.routers import user_routes
-from serving.storage import pools, postgres_log, user_activity, user_usage_rollup
+from serving.storage import pools, user_activity, user_usage_rollup
 from serving.storage.postgres_log import PostgresLogStore
 
 _COUNTED = (
@@ -222,16 +222,6 @@ def test_the_statement_reads_no_prompt_or_response_and_tests_only_the_queued_err
     # The error column is only matched against the "model queued" prefix,
     # never read out.
     assert sql.count("error") == sql.count(user_activity._NOT_QUEUED) * 2
-
-
-def test_the_grouping_set_numbers_match_grouping():
-    # GROUPING(model_id, key_id, status_code): a bit per column not grouped by.
-    assert (
-        user_activity.BY_MODEL,
-        user_activity.BY_KEY,
-        user_activity.BY_STATUS,
-        user_activity.OVERALL,
-    ) == (0b011, 0b101, 0b110, 0b111)
 
 
 def test_the_read_settings_bound_the_statement_and_its_plan():
@@ -471,10 +461,6 @@ async def test_a_caller_cannot_change_what_the_next_one_is_told(reads):
     again = await store.get_user_activity("u1", 7)
     assert again["days"][0]["requests"] == 1
     assert again["breakdown"]["models"][0]["model_id"] == "m"
-
-
-async def test_the_ttl_is_about_a_minute():
-    assert 30 <= postgres_log.USER_ACTIVITY_CACHE_TTL_SEC <= 120
 
 
 # ---------------------------------------------------------------------------

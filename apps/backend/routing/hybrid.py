@@ -890,7 +890,7 @@ def _attempt_scope(
     normalize = getattr(backend, "scope_endpoints", None)
     if not callable(normalize):
         return imposed & declared
-    return normalize(imposed) & normalize(declared)
+    return normalize(imposed, model_id) & normalize(declared, model_id)
 
 
 def _dispatch_scope(backend: Any, model_id: str) -> frozenset[str] | None:

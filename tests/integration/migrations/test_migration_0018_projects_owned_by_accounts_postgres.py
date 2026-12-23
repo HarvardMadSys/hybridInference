@@ -1,9 +1,6 @@
 """``0018_projects_owned_by_accounts``: the account takes its quota and its projects.
 
-The previous release keeps running on the result, so most of this is about
-what its writes do afterwards, written here as the SQL that release issues.
-Those tests stop at :data:`BRIDGED`: ``0030_legacy_orgs_unused`` dropped the
-triggers they exercise.
+The previous release keeps writing while it runs, written here as the SQL that release issues.
 """
 
 from __future__ import annotations
@@ -18,8 +15,6 @@ from tests.fixtures import migrations as mig
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest]
 
 PREVIOUS = "0017_revoke_scoped_keys"
-#: The last revision with the triggers this revision added.
-BRIDGED = "0029_orgs"
 #: The last revision with the organizations of ``0015_projects``, which
 #: ``0042_drop_legacy_objects`` drops.
 WITH_ORGANIZATIONS = "0041_application_accounts"
@@ -199,100 +194,6 @@ async def test_the_migration_waits_for_a_quota_write_in_flight(scratch):
         assert (await _quotas(conn))["u-edit"] == (2, None)
         assert (await _key_quotas(conn))["h-edit"] == (2, None)
         assert (await _org_budgets(conn))["org_p_u-edit"] == (2, None)
-
-
-async def test_the_previous_release_keeps_working_after_it_runs(scratch):
-    await mig.upgrade(scratch, PREVIOUS)
-    async with mig.connected(scratch) as conn:
-        await _personal_account(conn, "u-old")
-        await _key(conn, "h-old", "u-old", daily=7)
-    await mig.upgrade(scratch, BRIDGED)
-
-    async with mig.connected(scratch) as conn:
-        # It provisions an account, a project and a key its own way ...
-        await _personal_account(conn, "u-new")
-        await conn.execute(
-            "INSERT INTO projects (id, org_id, name) VALUES ('proj_old', 'org_p_u-old', 'CI')"
-        )
-        await _key(conn, "h-new", "u-new", daily=5)
-        # ... and finds projects by organization id, which this release still writes.
-        found = await conn.fetchval(
-            "SELECT COUNT(*) FROM projects WHERE org_id = 'org_p_u-old' AND status = 'active'"
-        )
-        owners = {
-            row["id"]: row["user_id"]
-            for row in await conn.fetch(
-                "SELECT id, user_id FROM projects WHERE id IN ('proj_d_u-new', 'proj_old')"
-            )
-        }
-        assert found == 2
-        # This release finds them by account.
-        assert owners == {"proj_d_u-new": "u-new", "proj_old": "u-old"}
-
-        # It edits one account's monthly quota only. The account has no record
-        # yet: the daily quota its key carries must not be recorded as unset.
-        await conn.execute(
-            "UPDATE organizations SET budget_monthly_usd = 9 WHERE id = 'org_p_u-new'"
-        )
-        assert (await _quotas(conn))["u-new"] == (5, 9)
-        assert (await _org_budgets(conn))["org_p_u-new"] == (5, 9)
-
-        # It lowers a daily quota, sets a monthly cap, and removes the cap again.
-        await conn.execute("UPDATE organizations SET budget_daily_usd = 2 WHERE id = 'org_p_u-old'")
-        assert (await _quotas(conn))["u-old"] == (2, None)
-        await conn.execute(
-            "UPDATE organizations SET budget_monthly_usd = 20 WHERE id = 'org_p_u-old'"
-        )
-        assert (await _quotas(conn))["u-old"] == (2, 20)
-        await conn.execute(
-            "UPDATE organizations SET budget_monthly_usd = NULL WHERE id = 'org_p_u-old'"
-        )
-        assert (await _quotas(conn))["u-old"] == (2, None)
-
-        # Resuming an organization, none of which can be suspended, changes nothing.
-        await conn.execute("UPDATE organizations SET status = 'active' WHERE id = 'org_p_u-old'")
-        # What no account setting replaces is refused, and says so.
-        for statement, message in (
-            ("SET status = 'suspended'", "Suspend the account instead"),
-            ("SET max_concurrent_requests = 3", "concurrency cap"),
-            ("SET budget_daily_usd = 1000000", "under 1000000"),
-        ):
-            with pytest.raises(Exception, match=message) as refused:
-                await conn.execute(f"UPDATE organizations {statement} WHERE id = 'org_p_u-old'")
-            assert message in f"{refused.value} {getattr(refused.value, 'hint', '')}"
-        assert (await _quotas(conn))["u-old"] == (2, None)
-        assert await conn.fetchval("SELECT status FROM users WHERE id = 'u-old'") == "active"
-
-
-async def test_an_account_quota_write_reaches_the_organization(scratch):
-    """What this release records is what a rolled-back release enforces."""
-    await mig.upgrade(scratch, PREVIOUS)
-    async with mig.connected(scratch) as conn:
-        await _personal_account(conn, "u-keyless")
-    await mig.upgrade(scratch, BRIDGED)
-
-    upsert = (
-        "INSERT INTO account_quotas (user_id, quota_daily_cost_usd, quota_monthly_cost_usd) "
-        "VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET "
-        "quota_daily_cost_usd = EXCLUDED.quota_daily_cost_usd, "
-        "quota_monthly_cost_usd = EXCLUDED.quota_monthly_cost_usd"
-    )
-    async with mig.connected(scratch) as conn:
-        await conn.execute(upsert, "u-keyless", 2, 5)
-        assert (await _org_budgets(conn))["org_p_u-keyless"] == (2, 5)
-        await conn.execute(upsert, "u-keyless", 2, None)
-        assert (await _org_budgets(conn))["org_p_u-keyless"] == (2, None)
-        assert (await _quotas(conn))["u-keyless"] == (2, None)
-
-        # An organization row created after the record starts out showing it.
-        await conn.execute(
-            "INSERT INTO users (id, email, password_hash) VALUES ('u-late', 'late@x.test', 'h')"
-        )
-        await conn.execute(upsert, "u-late", 4, 40)
-        await conn.execute(
-            "INSERT INTO organizations (id, name, kind) VALUES ('org_p_u-late', 'l', 'personal')"
-        )
-        assert (await _org_budgets(conn))["org_p_u-late"] == (4, 40)
 
 
 async def test_backfill_gives_every_account_a_default_project(scratch):

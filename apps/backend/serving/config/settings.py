@@ -397,7 +397,7 @@ class Settings(BaseSettings):
     # may be added as any route type.
     provider_route_types: str = ""
 
-    # Enable RouteWise online routing subsystem (per-model opt-in via models.yaml)
+    # Make RouteWise the default router of every model that names none.
     enable_routewise: bool = False
 
     # Adaptive cap on the gateway's own outbound concurrency against one remote

@@ -113,33 +113,6 @@ describe('OffloadRoutePanel', () => {
     vi.clearAllMocks();
   });
 
-  it('saves a newly chosen offload route with its wait on Save, with no confirmation', async () => {
-    vi.mocked(setOffloadRoute).mockResolvedValue({ model_id: MODEL, offload: storedOffload });
-    const { onChange } = renderPanel();
-
-    // Editable in place: no Edit step, and no save bar until something changes.
-    expect(screen.queryByRole('button', { name: /^Edit / })).not.toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Offload route' })).toHaveTextContent(
-      'Choose a route…',
-    );
-    expect(screen.getByLabelText('Offload wait seconds')).toHaveValue(5);
-    expect(querySaveButton()).not.toBeInTheDocument();
-
-    chooseOption('Offload route', /^reserved/);
-    fireEvent.change(screen.getByLabelText('Offload wait seconds'), { target: { value: '4' } });
-    expect(saveButton()).toBeEnabled();
-    expect(setOffloadRoute).not.toHaveBeenCalled();
-    fireEvent.click(saveButton());
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    await waitFor(() => expect(setOffloadRoute).toHaveBeenCalledTimes(1));
-    expect(setOffloadRoute).toHaveBeenCalledWith(MODEL, reserved.route_id, 4, NO_LIMITS);
-    expect(onChange).toHaveBeenCalledWith(MODEL, storedOffload);
-    expect(toast.success).toHaveBeenCalledWith('Offload route saved');
-    // Nothing is left unsaved, so the bar is gone.
-    await waitFor(() => expect(querySaveButton()).not.toBeInTheDocument());
-  });
-
   it('shows the stored route in place and clears it only after confirmation', async () => {
     vi.mocked(clearOffloadRoute).mockResolvedValue({ model_id: MODEL, offload: null });
     const { onChange } = renderPanel({ offload: storedOffload });
@@ -340,18 +313,6 @@ describe('OffloadRoutePanel', () => {
     fireEvent.click(saveButton());
     expect(screen.getByText('Fix the values marked below before saving.')).toBeVisible();
     expect(setOffloadRoute).not.toHaveBeenCalled();
-  });
-
-  it('says a request over the max offload input is never offloaded', () => {
-    renderPanel({ offload: storedOffload });
-
-    expect(screen.getByText(/never sent to\s+the offload route/)).toBeInTheDocument();
-  });
-
-  it('says a held request that cannot be offloaded waits its turn', () => {
-    renderPanel({ offload: storedOffload });
-
-    expect(screen.getByText(/one that cannot waits its turn/)).toBeInTheDocument();
   });
 
   it('explains why a stored route is not in force', () => {

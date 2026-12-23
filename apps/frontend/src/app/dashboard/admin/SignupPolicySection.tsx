@@ -18,6 +18,7 @@ import {
   BUTTON_PRIMARY,
   BUTTON_SECONDARY,
   CONTROL,
+  NOTICE_ACTION,
   PANEL,
   ROW_ACTION_DANGER,
   TABLE_HEAD_CELL,
@@ -61,6 +62,8 @@ export function SignupPolicySection({
   const [domains, setDomains] = useState<SignupAllowedDomain[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Until the list was read, it is unknown whether signups auto-approve.
+  const [loaded, setLoaded] = useState(false);
   const [addingDomain, setAddingDomain] = useState(false);
   const [input, setInput] = useState('');
   const [inputError, setInputError] = useState<string | null>(null);
@@ -71,6 +74,7 @@ export function SignupPolicySection({
     try {
       const resp = await listSignupAllowedDomains();
       setDomains(resp.domains);
+      setLoaded(true);
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
@@ -182,7 +186,7 @@ export function SignupPolicySection({
       title="Sign-up policy"
       description="Signups from listed domains auto-approve. Other domains require admin approval. Empty list = all signups auto-approve."
       actions={
-        addingDomain ? null : (
+        addingDomain || !loaded ? null : (
           <button type="button" onClick={() => setAddingDomain(true)} className={BUTTON_SECONDARY}>
             Add domain
           </button>
@@ -249,13 +253,22 @@ export function SignupPolicySection({
 
       {error && (
         <div className="mb-3">
-          <AdminNotice onDismiss={() => setError(null)}>{error}</AdminNotice>
+          <AdminNotice
+            role="alert"
+            action={
+              <button type="button" onClick={() => void loadDomains()} className={NOTICE_ACTION}>
+                Retry
+              </button>
+            }
+          >
+            The signup allowlist could not be loaded: {error}
+          </AdminNotice>
         </div>
       )}
 
       {loading ? (
         <AdminLoading size="sm" />
-      ) : domains.length === 0 ? (
+      ) : !loaded ? null : domains.length === 0 ? (
         <AdminEmptyState title="No allowed domains. All signups auto-approve." />
       ) : (
         <div className={`${PANEL} relative overflow-x-auto`}>

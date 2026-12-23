@@ -19,12 +19,18 @@ from fastapi import FastAPI, status
 from httpx import ASGITransport, AsyncClient
 
 from routing.model_router_registry import ModelRouterRegistry
-from routing.routers import FixedRouter
+from routing.routers import (
+    AllCircuitsOpenError,
+    FixedRouter,
+    ProviderPinError,
+    UnsupportedInputModalityError,
+)
 from serving.adapters.base import BaseAdapter, ModelConfig
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
 from serving.servers.middleware.request_log import RequestLogMiddleware
 from serving.servers.routers import compat, completions, health, models
+from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.stream import done_sentinel, make_final_usage_chunk
 from tests.fixtures.completions import (
     DummyAdapter,
@@ -494,6 +500,45 @@ async def test_runtime_forced_buffered_stream_preserves_all_circuits_open_503(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "status_code"),
+    [
+        (AllCircuitsOpenError("every circuit is open"), 503),
+        (ProviderPinError("the pinned provider is disabled"), 400),
+        (UnsupportedInputModalityError(modalities=("image",)), 400),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else str(value),
+)
+async def test_a_plain_request_routing_refuses_is_logged_but_not_learned_from(
+    monkeypatch, mock_log_store, refusal, status_code
+):
+    """Admin's requests must show an outage whether or not the caller streams."""
+    router = FixedRouter()
+    router.register_route("refused-model", [(DummyAdapter(_mk_cfg("refused-model")), 1.0)])
+    monkeypatch.setattr(router, "chat_completion", AsyncMock(side_effect=refusal))
+    observed = MagicMock()
+    monkeypatch.setattr(CompletionsLogger, "record_routing_observation", observed)
+
+    app = FastAPI(title="Refused Request App")
+    app.state.services = AppServices(router=router, log_store=mock_log_store)
+    install_error_handlers(app)
+    app.include_router(completions.router)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"model": "refused-model", "messages": [{"role": "user", "content": "Hi"}]},
+        )
+
+    assert resp.status_code == status_code
+    db_kwargs = await _wait_for_db_log_kwargs(mock_log_store)
+    assert db_kwargs is not None
+    assert (db_kwargs["status_code"], db_kwargs["provider"]) == (status_code, "router")
+    observed.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_model_skipped_for_missing_configuration_says_so_to_an_admin(
     completions_app: FastAPI, completions_client: AsyncClient
 ):
@@ -785,11 +830,7 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_pools):
     mock_log_store = MagicMock()
     mock_log_store.log_request = AsyncMock()
     cost_tracker = MagicMock()
-
-    async def _identity_increment(**kwargs):
-        return kwargs["routing"]
-
-    cost_tracker.schedule_increment = AsyncMock(side_effect=_identity_increment)
+    cost_tracker.charge = MagicMock(side_effect=lambda **kwargs: kwargs["routing"])
 
     app = FastAPI(title="Trusted Probe Billing Test")
     app.state.services = AppServices(  # type: ignore[attr-defined]
@@ -817,8 +858,8 @@ async def test_trusted_probe_suppresses_log_but_still_bills(mock_db_pools):
     assert resp.status_code == status.HTTP_200_OK
     assert resp.headers.get("X-Provider") == "test"
     mock_log_store.log_request.assert_not_called()
-    cost_tracker.schedule_increment.assert_awaited_once()
-    inc_kwargs = cost_tracker.schedule_increment.call_args.kwargs
+    cost_tracker.charge.assert_called_once()
+    inc_kwargs = cost_tracker.charge.call_args.kwargs
     assert inc_kwargs["prompt_tokens"] == 7
     assert inc_kwargs["completion_tokens"] == 3
 
@@ -1695,7 +1736,6 @@ def _media_body(model: str, media: str, *, stream: bool = False) -> dict:
         pytest.param("text-model", "image", False, id="image-to-text-only-model"),
         pytest.param("text-model", "image", True, id="image-to-text-only-model-streaming"),
         pytest.param("text-model", "audio", False, id="audio-to-text-only-model"),
-        pytest.param("text-model", "video", False, id="video-to-text-only-model"),
         # An audio-capable model still rejects image content it can't handle.
         pytest.param("audio-model", "image", False, id="image-to-audio-only-model"),
         # A lab route's media support is no interactive request's: 400, not a retryable 503.

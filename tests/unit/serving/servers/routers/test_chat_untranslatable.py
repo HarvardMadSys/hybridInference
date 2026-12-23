@@ -173,7 +173,7 @@ async def test_an_upstream_reply_that_cannot_be_read_is_still_the_endpoints(monk
     """Only the request's conversion is the caller's: a bad reply keeps its own error."""
     adapter = _adapter(ClaudeAdapter)
     adapter.http = AsyncMock()
-    adapter.http.json_post_with_retry.return_value = {"content": [5]}
+    adapter.http.json_post.return_value = {"content": [5]}
 
     with pytest.raises(AttributeError):
         await adapter.chat_completion([HI])

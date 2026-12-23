@@ -193,8 +193,11 @@ export function ApiKeyManager(): JSX.Element {
         );
       } else {
         await deleteMutation.mutateAsync(action.key.key_prefix);
-        setNewApiKey(null);
-        setShowKey(false);
+        // Another key's full value may never be shown again.
+        if (newApiKey?.startsWith(action.key.key_prefix)) {
+          setNewApiKey(null);
+          setShowKey(false);
+        }
         toast.success(
           action.key.status === 'active'
             ? t('dashboard.keys.revoked_toast', 'API key revoked. It can no longer be used.')

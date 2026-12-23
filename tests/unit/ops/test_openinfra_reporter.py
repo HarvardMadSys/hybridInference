@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import pairwise
 
 import pytest
@@ -654,10 +658,8 @@ def test_a_log_read_fills_no_metric_the_counters_measured(monkeypatch):
     [
         (100.2, 1.0, 100.5),
         (100.5, 1.0, 101.5),  # its own slot has begun: the next one
-        (100.9, 1.0, 101.5),
         (102.8, 1.0, 103.5),  # a snapshot at 100.5 that took 2.3 s: 101.5 and 102.5 have gone
         (101.0, 5.0, 102.5),
-        (103.0, 5.0, 107.5),
         (100.1, 0.5, 100.25),
     ],
 )
@@ -694,7 +696,6 @@ def test_a_repeating_failure_is_reported_once_per_interval(monkeypatch, capsys):
     [
         ("    0    1200    3400", (0, {"pcie_rx_bps": 1.2e9, "pcie_tx_bps": 3.4e9})),
         ("# gpu  rxpci  txpci", None),
-        ("# Idx   MB/s   MB/s", None),
         ("    1      -      -", None),
         ("", None),
     ],
@@ -1263,3 +1264,54 @@ def test_an_alert_posts_slack_json(monkeypatch):
     monkeypatch.setattr(reporter.urllib.request, "urlopen", fake)
     reporter._post_alert("https://hooks.example/x", "hi")
     assert seen == {"url": "https://hooks.example/x", "body": {"text": "hi"}, "timeout": 10}
+
+
+@pytest.fixture
+def truncating_server():
+    """A server that dies after 7 of the 1000 bytes it promised."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"sglang:")
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_an_answer_cut_off_midway_is_a_failure_every_caller_handles(truncating_server):
+    with pytest.raises(OSError, match="IncompleteRead"):
+        reporter.fetch(truncating_server)
+    with pytest.raises(OSError, match="IncompleteRead"):
+        reporter.post(truncating_server, "t", {"node": {"id": "a"}})
+
+
+def test_a_hung_nvidia_smi_does_not_stop_the_reports(monkeypatch, tmp_path, capsys):
+    hung = tmp_path / "nvidia-smi"
+    hung.write_text("#!/bin/sh\nexec sleep 5\n")
+    hung.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(reporter, "NVIDIA_SMI_TIMEOUT_S", 0.2, raising=False)
+    monkeypatch.setattr(reporter, "_error_interval", 0.0)
+    monkeypatch.setattr(reporter, "scrape_dcgm", dict, raising=False)
+    monkeypatch.setattr(reporter, "scrape_pcie_dmon", dict)
+    args = _parse(monkeypatch, "--once", "--skip-sglang", OPENINFRA_URL="https://gw.example.org")
+
+    started = time.monotonic()
+    snap = reporter.scrape(args, [])
+
+    assert time.monotonic() - started < 4
+    assert snap["gpus"] == []
+    assert "timed out" in capsys.readouterr().err

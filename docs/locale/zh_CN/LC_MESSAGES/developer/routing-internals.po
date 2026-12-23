@@ -195,16 +195,12 @@ msgid ""
 "At startup, `apps/backend/serving/servers/bootstrap.py` registers the "
 "catalog into one shared `FixedRouter`, applies the optional "
 "`RoutingManager`, and builds a `ModelRouterRegistry`, with every model's "
-"router, over the same route table, so a bad strategy name or "
-"`router_params:` fails at startup. The [composable routing design "
-"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14"
-"-composable-hybrid-routing-design.zh.md) has the current design."
-msgstr ""
-"启动时，`apps/backend/serving/servers/bootstrap.py` 把目录注册到一个共享的 `FixedRouter`"
-" 中，应用可选的 `RoutingManager`，再在同一张路由表上构建 `ModelRouterRegistry`，连同每个模型的 "
-"router 一起构建，因此错误的策略名或 `router_params:` "
-"会在启动时报错。当前的设计见[可组合路由设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14"
-"-composable-hybrid-routing-design.zh.md)。"
+"router, over the same route table. A model with a bad strategy name or "
+"`router_params:` is skipped then and logged; the others serve. The "
+"[composable routing design "
+"record](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md) "
+"has the current design."
+msgstr "启动时，`apps/backend/serving/servers/bootstrap.py` 把目录注册到一个共享的 `FixedRouter` 中，应用可选的 `RoutingManager`，再在同一张路由表上构建 `ModelRouterRegistry`，连同每个模型的 router 一起构建。策略名或 `router_params:` 有误的模型会在此时被跳过并记录日志，其他模型照常服务。当前的设计见[可组合路由设计记录](https://github.com/HarvardMadSys/hybridInference/blob/dev/docs/agents/specs/2026-09-14-composable-hybrid-routing-design.zh.md)。"
 
 #: ../developer/routing-internals.md:38
 msgid ""
@@ -286,8 +282,14 @@ msgid "A model edited in **Routing → Routes** keeps its cloud policy in `model
 msgstr "在 **Routing → Routes** 中编辑的模型将云端路由策略存入 `model_router_strategy:<id>`，取值为 `fixed` 或 `routewise`。网关将本地路由和云端延迟参数单独存入 `nimbus_model_routes`，进程配置存入 `nimbus_managed_instances`。绑定发生变化时，相关设置和受影响模型的路由修订号在同一个事务内更新。"
 
 #: ../developer/routing-internals.md:65
-msgid "Only workers that understand the local routes attach a `NimbusLeaseGate`. Older workers read the cloud policy and cloud candidates during a rollout. Keep local destinations out of `provider_route_candidates`. An older worker can ignore unfamiliar capability fields and send requests directly to a candidate without asking Nimbus."
-msgstr "只有能识别本地路由的工作进程才会挂载 `NimbusLeaseGate`。滚动升级期间，旧工作进程读取云端路由策略和云端候选路由。不要将本地引擎地址写入 `provider_route_candidates`。旧工作进程可能忽略不认识的能力字段，绕过 Nimbus 准入直接将请求发往候选地址。"
+msgid ""
+"Only workers that understand the local routes take leases for them, through "
+"`apps/backend/serving/adapters/nimbus_lease.py`. Older workers read the "
+"cloud policy and cloud candidates during a rollout. Keep local destinations "
+"out of `provider_route_candidates`. An older worker can ignore unfamiliar "
+"capability fields and send requests directly to a candidate without asking "
+"Nimbus."
+msgstr "只有能识别本地路由的工作进程才会通过 `apps/backend/serving/adapters/nimbus_lease.py` 为它们申请租约。滚动升级期间，旧工作进程读取云端路由策略和云端候选路由。不要将本地引擎地址写入 `provider_route_candidates`。旧工作进程可能忽略不认识的能力字段，绕过 Nimbus 准入直接将请求发往候选地址。"
 
 #: ../developer/routing-internals.md:52
 msgid "Leaves, pools, and dispatch instructions"
@@ -641,9 +643,9 @@ msgstr "照搬以下做法："
 
 #: ../developer/routing-internals.md:372
 msgid ""
-"`extra=\"forbid\"` makes a typo in `router_params:` fail at boot instead "
-"of falling back to a default."
-msgstr "`extra=\"forbid\"` 让 `router_params:` 中的拼写错误在启动时报错，而不是退回默认值。"
+"`extra=\"forbid\"` makes a typo in `router_params:` an error (Admin refuses "
+"the catalog, and startup skips the model) instead of a silent default."
+msgstr "`extra=\"forbid\"` 让 `router_params:` 中的拼写错误成为错误（Admin 拒绝该目录，启动时跳过该模型），而不是悄悄使用默认值。"
 
 #: ../developer/routing-internals.md:374
 msgid ""

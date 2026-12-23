@@ -69,15 +69,8 @@ export const MAP_ASPECT = 2.278;
  */
 export const CARD_SURFACE = 'var(--console-surface, #ffffff)';
 
-export const CONTINENTS: Record<string, string> = {
-  EU: 'Europe',
-  AS: 'Asia',
-  NA: 'North America',
-  SA: 'South America',
-  AF: 'Africa',
-  OC: 'Oceania',
-  AN: 'Antarctica',
-};
+/** The continents' codes, in the order the page lists them. */
+export const CONTINENTS = ['EU', 'AS', 'NA', 'SA', 'AF', 'OC', 'AN'];
 
 // Every formatter takes the `Intl` locale to write in; the default is the
 // page's original English. `useStatsFormat` binds them to the reader's language.

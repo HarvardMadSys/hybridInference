@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import toast from 'react-hot-toast';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useModels } from '@/lib/hooks';
-import { isDashboardModelVisible, ModelsSection } from './ModelsSection';
+import { ModelsSection } from './ModelsSection';
 
 vi.mock('@/lib/hooks', () => ({ useModels: vi.fn() }));
 vi.mock('react-hot-toast', () => ({
@@ -32,14 +32,6 @@ function makeModel(overrides: Partial<ModelCatalogItem> = {}): ModelCatalogItem 
     ...overrides,
   };
 }
-
-describe('isDashboardModelVisible', () => {
-  it('shows an OpenAI-owned model returned by the user models API to free users', () => {
-    expect(isDashboardModelVisible(makeModel({ id: 'gpt-5.3-spark', owned_by: 'openai' }))).toBe(
-      true,
-    );
-  });
-});
 
 describe('ModelsSection pricing', () => {
   afterEach(() => cleanup());

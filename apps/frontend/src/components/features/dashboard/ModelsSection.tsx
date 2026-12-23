@@ -63,14 +63,10 @@ function ModelPricing({ model }: { model: ModelCatalogItem }): JSX.Element {
   );
 }
 
-export function isDashboardModelVisible(_model: ModelCatalogItem): boolean {
-  return true;
-}
-
 export function ModelsSection(): JSX.Element {
   const money = useMoney();
   const { data, isLoading, error } = useModels();
-  const models = (data?.data ?? []).filter(isDashboardModelVisible);
+  const models = data?.data ?? [];
   // The heading names the currency the listed prices are in -- each response's
   // own, never the site's alone -- or none when they differ.
   const priceCurrencies = new Set(models.map((model) => money.sourceCurrency(model)));

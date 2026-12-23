@@ -376,7 +376,7 @@ gunzip -c openinfra_gpu_samples.csv.gz | psql -c "\copy openinfra_gpu_samples FR
 - The ingest endpoint has no rate limit of its own, so the token is the only
   gate: make it long and random.
 - Served totals are estimates: they sum sampled rates, the last day from
-  20-minute rollups, and a bucket where a reporter started or stopped counts
-  as if it reported throughout.
+  20-minute rollups. An engine that stopped and came back inside one
+  20-minute bucket counts there as if it had served in between.
 - The page's finest points are 5-second means; per-second samples stay
   in the database for the retention period and in the weekly archives.
