@@ -2877,7 +2877,6 @@ class TestRetiredPrefixCacheCostAdjustment:
 
     @pytest.mark.asyncio
     async def test_multi_turn_session_uses_cold_input_pricing_even_when_retired_flag_set(self):
-        from routing.completion_outcome import CompletionOutcome
         from routing.protocols import RoutingRequestOptions
         from routing.strategies import build_router
         from serving.utils import context as req_ctx
@@ -2921,8 +2920,8 @@ class TestRetiredPrefixCacheCostAdjustment:
 
         long_prefix = [{"role": "user", "content": "中文测试前缀内容 " * 600}]
         with req_ctx.push(affinity_key="user-1"):
-            # Turn 1 explicitly runs on the dearer endpoint and records genuine
-            # progress, which under the removed prefix-cache estimator warmed
+            # Turn 1 explicitly runs on the dearer endpoint and records its
+            # success, which under the removed prefix-cache estimator warmed
             # ``dear`` and discounted its Turn 2 effective cost to $0.
             first = await router.chat_completion(
                 "test-model",
@@ -2945,7 +2944,6 @@ class TestRetiredPrefixCacheCostAdjustment:
                     prompt_tokens=3000,
                     completion_tokens=100,
                     success=True,
-                    outcome=CompletionOutcome.PROGRESS,
                     request_id="req-1",
                 )
             )

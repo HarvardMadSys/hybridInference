@@ -2327,7 +2327,6 @@ def _record_messages_routewise_observation(
     total_latency_ms: float,
     usage_source: dict[str, Any] | None,
     success: bool,
-    response_body: Any = None,
     exc: BaseException | None = None,
 ) -> None:
     """Forward a ``/v1/messages`` outcome to ``RouteWiseRouter.record_observation``."""
@@ -2361,7 +2360,6 @@ def _record_messages_routewise_observation(
             completion_tokens=completion_tokens,
             success=success,
             cached_tokens=cached_tokens,
-            response_body=response_body,
             status_code=http_status_of(exc) if exc is not None else None,
             uncharged=is_uncharged_failure(exc) if exc is not None else False,
         )
@@ -4374,7 +4372,6 @@ async def execute_messages(
                             total_latency_ms=(time.time() - start) * 1000,
                             usage_source=None if stream_failed else resolved_usage,
                             success=not stream_failed and not is_empty_completion,
-                            response_body=None if stream_failed else final_acc,
                             exc=stream_exception if stream_failed else None,
                         )
             if spilled and admission_spill is not None:
@@ -4749,7 +4746,6 @@ async def execute_messages(
             total_latency_ms=(time.time() - start) * 1000,
             usage_source=usage_for_log,
             success=True,
-            response_body=resp,
         )
     return MessagesResponse(resp)
 

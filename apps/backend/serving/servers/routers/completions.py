@@ -1932,9 +1932,6 @@ async def execute_chat(
                 completion_tokens=int(ns_usage.get("completion_tokens", 0) or 0),
                 success=True,
                 cached_tokens=cached_tokens,
-                # Pass the real response body so a warmup notice is classified
-                # TRANSIENT_NO_PROGRESS instead of PROGRESS.
-                response_body=response if isinstance(response, dict) else None,
             )
 
         provider_header = provider if is_synthetic_probe and provider != "router" else None
