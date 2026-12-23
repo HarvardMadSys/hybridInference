@@ -46,6 +46,7 @@ from serving.servers.deps import (
     model_router_transition_lock,
     verify_admin_access,
 )
+from serving.servers.routers.admin._common import is_canonical_model
 from serving.servers.routers.files import epoch, require_prompts_readable
 from serving.utils.logging import get_logger
 
@@ -57,14 +58,6 @@ _STATUS_PATTERN = f"^({'|'.join(get_args(BatchStatus))})$"
 #: The console's groups of those statuses (``renderers.display_category``),
 #: and every finished batch whatever its group.
 _CATEGORY_PATTERN = f"^({'|'.join((*CATEGORIES, FINISHED))})$"
-
-
-def _is_canonical_model(model_id: str, route: Any) -> bool:
-    return (
-        getattr(route, "published", True)
-        and bool(route.adapters)
-        and route.adapters[0][0].config.id == model_id
-    )
 
 
 def _item(
@@ -104,7 +97,7 @@ async def list_batch_model_limits(
     model_ids = {
         model_id
         for model_id, route in services.router.routes.items()
-        if _is_canonical_model(model_id, route)
+        if is_canonical_model(model_id, route)
     }
     model_ids.update(overrides, stats)
 
@@ -139,7 +132,7 @@ async def update_batch_model_limit(
     new = payload.max_concurrency
     async with model_router_transition_lock(services, model_id):
         route = services.router.routes.get(model_id)
-        routed = route is not None and _is_canonical_model(model_id, route)
+        routed = route is not None and is_canonical_model(model_id, route)
         if not routed and new is not None:
             raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}")
         old = (await batch_store.list_model_limits()).get(model_id)

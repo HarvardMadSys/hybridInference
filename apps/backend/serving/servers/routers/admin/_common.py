@@ -20,6 +20,7 @@ from serving.schemas_admin import AdminHistogramBucket
 if TYPE_CHECKING:
     import asyncpg
 
+    from serving.config.runtime_settings import RuntimeSettings
     from serving.storage.base import OperationalStore
 
 
@@ -60,6 +61,13 @@ def require_audited_pool(
     if op_store is None:
         raise HTTPException(500, "Database not configured")
     return require_db_pool(pool)
+
+
+def require_runtime_settings(rt: RuntimeSettings | None) -> RuntimeSettings:
+    """Return the singleton or raise 503 if the app hasn't initialized it yet."""
+    if rt is None:
+        raise HTTPException(status_code=503, detail="Runtime settings not initialized")
+    return rt
 
 
 def _to_json_safe(value: Any) -> Any:
@@ -327,6 +335,15 @@ def raw_route_entries(route: Any) -> list[tuple[Any, float, str]]:
         (adapter, float(weight), endpoint_id_for_adapter(adapter))
         for adapter, weight in route.adapters
     ]
+
+
+def is_canonical_model(model_id: str, route: Any) -> bool:
+    """Whether *model_id* is the model's own published name, not an alias of it."""
+    return (
+        getattr(route, "published", True)
+        and bool(route.adapters)
+        and route.adapters[0][0].config.id == model_id
+    )
 
 
 def nimbus_engine(adapter: Any) -> dict | None:
