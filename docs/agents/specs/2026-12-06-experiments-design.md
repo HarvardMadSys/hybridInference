@@ -1,10 +1,9 @@
 # Experiments: users' requests run again in shadow
 
-Status: accepted, built in four stages (section 10), all implemented:
-experiments can be saved, started, stopped and read, from Admin → Experiments
-or the Admin API, and the gateway runs shadows of requests to the chat,
-completions, Responses and Messages APIs and of chat and Responses batch
-items. For what exists now, see
+Status: accepted and implemented: experiments can be saved, started, stopped
+and read, from Admin → Experiments or the Admin API, and the gateway runs
+shadows of requests to the chat, completions, Responses and Messages APIs and
+of chat and Responses batch items. For what exists now, see
 [Experiments](../../operator/experiments.md).
 
 This record replaces the traffic-mirroring design of 2026-12-03, which copied a
@@ -108,7 +107,7 @@ shadow records no endpoint health, takes no dispatch claim or half-open probe
 slot, uses no affinity or prefill lease and sends no RouteWise feedback. This
 is deliberate: `apps/backend/routing/AGENTS.md` keeps that state with the
 router that chose an endpoint, and a weight-0 route has none. A leaf keeps no
-state of its own, so running one directly duplicates nothing. Stage 2 adds a
+state of its own, so running one directly duplicates nothing. A shadow has a
 backoff of its own (section 6), because no circuit protects such a target.
 
 **Router mode changes B's state on purpose**: circuits, RouteWise learning,
@@ -262,6 +261,27 @@ composition: the shadow is handed their route table, never their dispatch, as
 so routing checks no flag. In router mode B's router sets its own priorities,
 and B's circuit pages still fire, as for any use of B.
 
+**Messages.** `execute_messages` picks its own adapter, prefill tracker,
+health registry, admission plan and small-call reroute from live router state,
+so it gets one explicit, typed hook, `MessagesServices.dispatch`, which keeps
+today's behaviour when it is None. The shadow supplies a `MessagesTarget`: the
+serving plan's route (a model target picks one by weight, as for chat), a
+private prefill tracker, a health registry that admits every dispatch, records
+nothing and never pages, but keeps the target's failure for the shadow's
+outcome, and the target model's admission terms under a session namespaced to
+the experiment. Rejection rows are not written for a shadow, and the shadow is
+handed no `op_store`. A sample the small-call reroute could take is declined
+as `rerouted` rather than replayed: the user's answer may come from the
+reroute's model, which the shadow would not compare with.
+`capture_for("messages")` is on both Messages paths and `messages` in
+`surfaces`, with Anthropic model names resolved as Messages resolves them;
+router targets are refused on Messages at save. A Messages request answered
+with an error, not raised, logs no row, so the handler notes the answer for
+the copy point (`note_error_answer`), which pairs it at once. An Anthropic
+answer is read as a chat answer is: its text, with each `tool_use` block a
+`[tool_call] name(arguments)` line where it stands, else its thinking; its
+finish reason is its `stop_reason`.
+
 ## 6. Isolation
 
 | Effect | Stopped by | Backstop |
@@ -304,15 +324,15 @@ drains (cancelling shadows still running after 5 seconds), and at shutdown
 
 Handling a shadow takes about as much work in the process as the request it
 copies, though its wait for the target takes none: with every request of a
-model copied, users' requests took 1–2 ms longer at the median in the stage 2
-live check. Beyond that, the only way a shadow can reach users is shared
-capacity, which an experiment must ask for (`allow_shared_capacity`, which counts as widening and caps the
-experiment at 2 shadows in flight per process). On a shared provider key a
-shadow holds one of the key's outbound slots for its whole generation and
-never queues for one; a 429 it receives lowers the key's shared limit or can
-mute the key, and backs the target off. On a shared GPU engine a shadow adds
-load, bounded by the cap, the lowest priority where the engine schedules by
-priority, and Nimbus terms.
+model copied, users' requests took 1–2 ms longer at the median in a live
+check. Beyond that, the only way a shadow can reach users is shared capacity,
+which an experiment must ask for (`allow_shared_capacity`, which counts as
+widening and caps the experiment at 2 shadows in flight per process). On a
+shared provider key a shadow holds one of the key's outbound slots for its
+whole generation and never queues for one; a 429 it receives lowers the key's
+shared limit or can mute the key, and backs the target off. On a shared GPU
+engine a shadow adds load, bounded by the cap, the lowest priority where the
+engine schedules by priority, and Nimbus terms.
 
 ## 7. Recording
 
@@ -356,7 +376,7 @@ a `decline_reason`.
 Reads are bounded below by the experiment's creation time (`results_since`,
 which ignores one after now), so an experiment recreated under an old id never
 shows the old results; for that to hold for shadows still in flight across a
-delete and re-create, stage 2 stamps a row's `created_at` with the time the
+delete and re-create, the shadow stamps a row's `created_at` with the time the
 copy was taken. Reads can be narrowed to one version, and the summary always
 lists the versions its window holds, so the console can offer them.
 
@@ -492,96 +512,7 @@ last update), a window and a version, kept in the URL
 (`?experiment=&window=&version=`), and shows the summary, with a breakdown by
 API, and the samples, noting when the chosen version is not the current one.
 
-## 10. Delivery
-
-1. **Storage and control plane** (implemented): migration `0039_experiments`,
-   `ExperimentStore` with the version filter and the versions list, the
-   hard-delete purge, the config module with the variant kinds and the
-   surfaces filter, the resolver, the three runtime settings,
-   `FixedRouter.route_admin_exclusion`, `EndpointHealthRegistry.circuit_state`,
-   the Admin endpoints under `/admin/experiments` with the endpoint-id
-   refusal, backup and audit wiring, and the refresh and retention jobs.
-   Nothing runs in shadow.
-2. **Copy point and shadow replay** (implemented): the package `serving/experiments/` (the
-   edge, the shadow and its services, the variants' serving plans, and the
-   coordinator that takes, replays and settles copies, with the sampler,
-   filters, caps and backoff, pair registry and writer); `capture_for` on the
-   four routes and the batch hook; the row tag in `schedule_log`; the user's
-   arm of a request that raised taken at the copy point; `legacy_prompt_to_chat`;
-   the guards, their counts on the experiments list and the alert filter;
-   start after routing sync and stop right after the batch scheduler, before
-   pricing sync stops; `set_draining` from the release handoff, with an
-   `experiments_unwritten` blocker; `research_consent_at` in the auth context.
-   Its tests cover the edge (never on a refused admission, a probe, a pin or a
-   body that is not an object naming a model; the raw bytes untouched by the
-   `/v1/completions` rewrite; a client disconnect leaving the shadow to
-   finish); isolation for each surface, streamed and not, against a target
-   that answers, hangs or fails at once (the user answered while the shadow
-   hangs; one `api_logs` row, theirs; no response save but theirs; nothing
-   recorded on users' routers; no guard hit); each guard and the alert
-   filter; the target's identity and price on the shadow's row, for a model
-   target and a route of another model; router mode reaching B only;
-   Responses history read as the real owner and never saved; an auto model's
-   requests not copied; and a registry test that exactly the covered routes
-   declare `capture_for`, last, after `enforce_user_concurrency`.
-3. **Console** (implemented): Admin → Experiments with its two sections
-   (section 9), and the Routing tab back to Routes and Models. *Experiments*
-   has the kill switch and limits, a notice naming the writes the isolation
-   guards stopped (and a pill on each experiment concerned), the experiments
-   table with each kind, variant and surfaces, and the editor: a *Kind* picker
-   offering Engine, the surfaces as checkboxes (a surface the console does not
-   know is kept on save), and a notice naming the route of a router target
-   that shares an endpoint id with a model users reach, as the save would
-   refuse it. *Results* offers the versions the summary's window holds, with
-   the current version and the one the address names, says when a version
-   other than the current one is shown, and names an experiment the address
-   names that is not stored. An expiry left as loaded is saved as stored,
-   since the field shows minutes only. The charts fill in the quiet buckets the
-   summary leaves out, and split each bucket's samples by what became of the
-   shadow, with the user's failures as a line: the bucket counts overlap, so
-   they cannot be stacked as they come. English only, like the rest of Admin.
-4. **`/v1/messages`** (implemented): `execute_messages` picks its own
-   adapter, prefill tracker, health registry, admission plan and small-call
-   reroute from live router state, so it gets one explicit, typed hook,
-   `MessagesServices.dispatch`, which keeps today's behaviour when it is None.
-   The shadow supplies a `MessagesTarget`: the serving plan's route (a model
-   target picks one by weight, as for chat), a private prefill tracker, a
-   health registry that admits every dispatch, records nothing and never
-   pages, but keeps the target's failure for the shadow's outcome, and the
-   target model's admission terms under a session namespaced to the
-   experiment. Rejection rows are not written for a shadow, and the shadow is
-   handed no `op_store`. A sample the small-call reroute could take is
-   declined as `rerouted` rather than replayed: the user's answer may come
-   from the reroute's model, which the shadow would not compare with.
-   `capture_for("messages")` is on both Messages paths and `messages` in
-   `surfaces`, with Anthropic model names resolved as Messages resolves them;
-   router targets are refused on Messages at save. A Messages request answered
-   with an error, not raised, logs no row, so the handler notes the answer for
-   the copy point (`note_error_answer`), which pairs it at once. An Anthropic
-   answer is read as a chat answer is: its text, with each `tool_use` block a
-   `[tool_call] name(arguments)` line where it stands, else its thinking; its
-   finish reason is its `stop_reason`.
-   The console offers the surface, leaves it off a router target and names the
-   `rerouted` decline. Its tests add Messages to the isolation matrix (a
-   target that answers, hangs or fails, streamed and not), and cover the
-   dispatch and its registry, Anthropic names, the reroute decline, a stream
-   gone idle, a 429 that backs the target off, an error answer paired at once
-   and a refused shadow that writes no rejection row.
-
-Each stage verifies against a local deployment
-(`make demo DISTRIBUTION=example`): fake providers for the users' route, a
-weight-0 candidate with a slower first token and an admin-only router model, a
-route experiment and a router experiment at rate 1.0, and checks that the
-client always gets the primary's answer, `api_logs` has one tagged row per
-request, results pair up on every surface with the target's endpoint and
-price, spend moves by the primary's cost only, users' routes keep their
-health, no auto mode session or stored response comes from a shadow, a request
-refused at admission is not copied, a stop takes effect within about 10
-seconds, a client disconnect still finishes the shadow, and a killed or
-hanging target leaves the client's responses as with experiments off, adding
-to their time only the work of handling the shadow.
-
-## 11. Known limits
+## 10. Known limits
 
 - A request naming an auto model is not copied, so an experiment does not see
   the requests auto mode sends to its source model. An `auto_mode` kind
@@ -589,7 +520,7 @@ to their time only the work of handling the shadow.
 - A shadow is handled in the gateway's own process: handling it adds about as
   much load as the request it copies, so the sampling rate decides what an
   experiment costs users in latency (1–2 ms at the median at rate 1.0 in the
-  stage 2 live check).
+  live check).
 - Caps are per process: N processes allow N times the in-flight cap, and the
   daily budget lags by up to 60 seconds.
 - With shared capacity, a shadow is coupled to users through the key's slots,

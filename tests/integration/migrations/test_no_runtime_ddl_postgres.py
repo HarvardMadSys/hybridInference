@@ -38,8 +38,7 @@ CREATE EVENT TRIGGER forbid_runtime_ddl ON ddl_command_start
 @pytest.fixture
 async def ddl_forbidden():
     """A migrated database on which every further DDL statement raises."""
-    async with mig.scratch_database() as name:
-        await mig.upgrade(name)
+    async with mig.migrated_database() as name:
         async with mig.connected(name) as conn:
             await conn.execute(_FORBID_DDL)
         yield name

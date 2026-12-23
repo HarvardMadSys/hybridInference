@@ -415,9 +415,12 @@ msgstr ""
 
 #: ../developer/provider-adapters.md:429
 msgid ""
-"Requests use `self.http.json_post_with_retry()` and give useful provider "
-"errors."
-msgstr "请求使用 `self.http.json_post_with_retry()`，并给出有用的 provider 错误信息。"
+"Requests use `self.http.json_post()` and give useful provider errors. A "
+"completion is sent once, since a repeat can be billed twice; the router "
+"falls back to another route."
+msgstr ""
+"请求使用 `self.http.json_post()`，并给出有用的 provider 错误信息。补全请求只发送一次，"
+"因为重发可能会重复计费；失败时由路由器切换到其他路由。"
 
 #: ../developer/provider-adapters.md:431
 msgid ""

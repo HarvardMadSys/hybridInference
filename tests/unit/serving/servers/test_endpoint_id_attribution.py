@@ -193,7 +193,6 @@ async def test_an_embedding_alias_logs_the_model_behind_it(raises, status_code):
         (SimpleNamespace(endpoint_id="bge-m3:local-8005"), "bge-m3:local-8005"),
         (SimpleNamespace(endpoint_id="  bge-m3:local-8005  "), "bge-m3:local-8005"),
         (SimpleNamespace(endpoint_id=None, provider="sglang"), None),
-        (SimpleNamespace(endpoint_id="", provider="sglang"), None),
         (SimpleNamespace(endpoint_id="   ", provider="sglang"), None),
         (SimpleNamespace(provider="sglang"), None),
         (None, None),

@@ -1143,3 +1143,14 @@ async def test_window_countries_reach_back_through_the_checkpoint():
     # DEU from the checkpoint, FRA from the rollup.
     assert countries["total"] == 2
     assert countries["weekly"][0]["any"] == 1
+
+
+def test_a_country_under_two_continents_is_one_row_of_a_known_one():
+    live = [
+        _country(W2, "TUR", "?", 9),
+        _country(W2, "TUR", "AS", 3),
+        _country(W2, "TUR", "EU", 4),
+    ]
+    rows, _, write = ps.merge_country_checkpoint(live, [], covered_from=W2, end=END)
+    assert rows == [_country(W2, "TUR", "EU", 16)]
+    assert write == ((W2, "TUR", "EU", 16),)

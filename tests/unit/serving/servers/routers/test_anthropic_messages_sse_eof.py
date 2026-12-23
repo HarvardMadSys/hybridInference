@@ -62,9 +62,7 @@ def captured_log(monkeypatch):
     captured: dict = {}
     from serving.servers.routers import anthropic_messages as amod
 
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda log_store, **kwargs: captured.update(kwargs)
-    )
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: captured.update(kwargs))
     return captured
 
 

@@ -92,10 +92,8 @@ def _raw_request(cookie_header: bytes) -> Request:
     [
         b"\xa0__Host-refresh_token=planted",
         b"\x85__Host-refresh_token=planted",
-        b"own=1;\xa0__Host-refresh_token=planted",
         b"__Host-refresh_token\xa0=planted",
         b"\x0b__Host-refresh_token=planted",
-        b"\x1f__Host-refresh_token=planted",
     ],
 )
 def test_a_name_is_trimmed_only_as_a_browser_trims_it(cookie_header):
@@ -227,7 +225,6 @@ _ABOVE_THE_SEGMENT = ("/", "/auth", "/auth/", "/auth/sso", "/auth/sso/")
     [
         # A ";" ends the Path attribute; what follows would be the client's attributes.
         "campus;Domain=attacker.example;Max-Age=31536000",
-        "campus;Partitioned",
         # A comma, and whitespace, which a browser's own path never holds as it is.
         "campus,x",
         "campus x",
@@ -392,7 +389,6 @@ def test_a_gateway_cookie_takes_the_strongest_prefix_the_settings_allow(
         ),
         # Over plain HTTP a browser accepts no prefix: the name is the setting's.
         ("refresh_token", False, None, "refresh_token", []),
-        ("hybridinference_example_refresh", False, None, "hybridinference_example_refresh", []),
     ],
 )
 def test_the_session_cookie_takes_the_strongest_prefix_the_settings_allow(

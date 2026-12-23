@@ -34,9 +34,7 @@ __all__ = [
     "ObservationScope",
     "RouteScopeView",
     "adapter_in_endpoint_scope",
-    "endpoint_ids_in_view",
     "freeze_endpoint_scope",
-    "scope_view_for_endpoints",
 ]
 
 
@@ -152,36 +150,6 @@ def adapter_in_endpoint_scope(
     return endpoint_id_for_adapter(adapter) in endpoint_scope or (
         not isinstance(endpoint_scope, CanonicalEndpointIds)
         and getattr(adapter.config, "provider", None) in endpoint_scope
-    )
-
-
-def endpoint_ids_in_view(view: RouteTableView) -> frozenset[str]:
-    """Return every endpoint id reachable through ``view``.
-
-    Used for observation ownership, which is checked against the *intended*
-    range: a candidate the circuit breaker or an empty weight currently
-    excludes still belongs to its backend, so its feedback must land there
-    instead of being broadcast to a backend that never serves it.
-    """
-    endpoints: set[str] = set()
-    for route in view.iter_effective_routes():
-        for adapter, _weight in route.adapters:
-            endpoints.add(endpoint_id_for_adapter(adapter))
-    return frozenset(endpoints)
-
-
-def scope_view_for_endpoints(
-    source: RouteTableView,
-    endpoint_scope: Collection[str],
-    *,
-    model_scope: Collection[str] | None = None,
-) -> RouteScopeView:
-    """Build the candidate-range view a scoped backend should be bound to."""
-    allowed = freeze_endpoint_scope(endpoint_scope)
-    return RouteScopeView(
-        source,
-        filter=lambda adapter, _weight: adapter_in_endpoint_scope(adapter, allowed),
-        model_scope=model_scope,
     )
 
 

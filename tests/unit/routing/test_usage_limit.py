@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from routing.usage_limit import MIN_ALERT_GAP, detect_usage_limit
 
 NOW = datetime(2026, 7, 30, 20, 0, 0, tzinfo=UTC)
@@ -85,3 +87,37 @@ def test_suppression_capped_to_max_window():
     assert limit is not None
     assert limit.suppress_until == NOW + timedelta(days=8)
     assert limit.reset_at == NOW + timedelta(days=31)
+
+
+@pytest.mark.parametrize(
+    ("detail", "window", "length"),
+    [
+        ("You have reached your daily usage limit.", "daily", timedelta(days=1)),
+        ("usage limit reached for 5h window", "5 hour", timedelta(hours=5)),
+        ("usage limit reached: 5hour", "5 hour", timedelta(hours=5)),
+        ("5-hr usage limit reached", "5 hour", timedelta(hours=5)),
+        ("daily usage limit reached; upgrade for $20/month", "daily", timedelta(days=1)),
+        ("usage limit reached on the $20/month plan, resets weekly", "weekly", timedelta(weeks=1)),
+    ],
+)
+def test_window_spellings(detail, window, length):
+    limit = detect_usage_limit(detail, now=NOW)
+    assert limit is not None
+    assert (limit.window, limit.reset_at) == (window, NOW + length)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "usage limit reached, upgrade to the $20/month plan",
+        "usage limit reached, upgrade for $1,200.50 per month",
+        # No number of its own: part of an identifier, or a word.
+        "usage limit reached (ref: req_a5h)",
+        "usage limit reached today, h",
+    ],
+)
+def test_text_that_names_no_window_claims_none(detail):
+    limit = detect_usage_limit(detail, now=NOW)
+    assert limit is not None
+    assert (limit.window, limit.reset_at) == ("unspecified", None)
+    assert limit.suppress_until == NOW + MIN_ALERT_GAP

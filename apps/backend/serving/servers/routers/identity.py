@@ -104,28 +104,18 @@ async def jwks(response: Response) -> dict:
         # Not a 500: a gateway with cross-service identity switched off is a
         # valid deployment. Consumers must be able to tell "not offered here"
         # from "offered but broken".
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={
-                "error": {
-                    "type": "identity_not_configured",
-                    "message": "Cross-service identity is not configured on this deployment.",
-                }
-            },
+        raise _error(
+            status.HTTP_404_NOT_FOUND, "identity_not_configured", _NOT_CONFIGURED_MESSAGE
         ) from exc
     except IdentityKeyMisconfigured as exc:
         # The other half of that distinction. A key is configured and cannot be
         # used, which is an operator error — answering 404 here would let a
         # production deploy with a mangled PEM pass for a feature nobody enabled.
         _log_identity_fault("jwks", exc)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={
-                "error": {
-                    "type": "identity_key_misconfigured",
-                    "message": _MISCONFIGURED_MESSAGE,
-                }
-            },
+        raise _error(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "identity_key_misconfigured",
+            _MISCONFIGURED_MESSAGE,
         ) from exc
 
     response.headers["Cache-Control"] = _CACHE_CONTROL
@@ -163,7 +153,7 @@ def _require_store(store: Any) -> Any:
         raise _error(
             status.HTTP_404_NOT_FOUND,
             "identity_not_configured",
-            "Cross-service identity is not configured on this deployment.",
+            _NOT_CONFIGURED_MESSAGE,
         )
     return store
 

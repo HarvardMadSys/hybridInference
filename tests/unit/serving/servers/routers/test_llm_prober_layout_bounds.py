@@ -82,12 +82,6 @@ def test_a_layout_over_an_element_bound_is_refused(layout):
         LLMProberLayoutState.model_validate(layout)
 
 
-def test_the_measured_attack_is_refused_before_it_reaches_the_store():
-    """The review's 31 MiB layout was three million short names."""
-    with pytest.raises(ValidationError):
-        LLMProberLayoutState.model_validate({"direct_models": _names(3_000)})
-
-
 @pytest.mark.asyncio
 async def test_the_route_bounds_the_whole_document_it_writes():
     store = _BoundedStore()

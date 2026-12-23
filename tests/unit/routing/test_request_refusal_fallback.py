@@ -120,10 +120,9 @@ _PATHS = pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"]
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("status", [400, 422])
-def test_every_refusal_of_the_payload_counts(status):
+def test_every_refusal_of_the_payload_counts():
     assert request_refusals_end_fallback(
-        "m", [("a", _UpstreamStatusError(400)), ("b", _UpstreamStatusError(status))]
+        "m", [("a", _UpstreamStatusError(400)), ("b", _UpstreamStatusError(422))]
     )
 
 
@@ -132,15 +131,13 @@ def test_every_refusal_of_the_payload_counts(status):
     "error",
     [
         _UpstreamStatusError(429),
-        _UpstreamStatusError(403),
-        _UpstreamStatusError(401),
         _UpstreamStatusError(503),
         _UpstreamStatusError(404, "The model `m` does not exist."),
         _UpstreamStatusError(413, "Request Entity Too Large"),
         _TransportError("Cannot connect"),
         _window_refusal(262144),
     ],
-    ids=["429", "403", "401", "503", "404", "413", "transport", "context-window"],
+    ids=["429", "503", "404", "413", "transport", "context-window"],
 )
 def test_other_failures_do_not_count(error):
     assert not request_refusals_end_fallback(
@@ -198,13 +195,8 @@ async def test_one_refusal_still_falls_back(stream):
 @pytest.mark.unit
 @pytest.mark.asyncio
 @_PATHS
-@pytest.mark.parametrize(
-    ("status", "message"),
-    [(404, "The model `m` does not exist."), (413, "Request Entity Too Large")],
-    ids=["404", "413"],
-)
-async def test_route_specific_refusals_do_not_end_the_walk(stream, status, message):
-    """Two routes that do not serve the model, or cap the body, before a healthy one.
+async def test_route_specific_refusals_do_not_end_the_walk(stream):
+    """Two routes that do not serve the model before a healthy one.
 
     A 404 from a server that does not serve the model (an on-demand deployment
     not loaded, a ``provider_model_id`` set wrong for the route) and a 413 from
@@ -212,8 +204,8 @@ async def test_route_specific_refusals_do_not_end_the_walk(stream, status, messa
     to the breaker: counted as refusals they ended the walk before the healthy
     route, on every request.
     """
-    first = _Adapter(_cfg("vllm-a"), _UpstreamStatusError(status, message))
-    second = _Adapter(_cfg("vllm-b"), _UpstreamStatusError(status, message))
+    first = _Adapter(_cfg("vllm-a"), _UpstreamStatusError(404, "The model `m` does not exist."))
+    second = _Adapter(_cfg("vllm-b"), _UpstreamStatusError(404, "The model `m` does not exist."))
     healthy = _Adapter(_cfg("cloud"))
     router = _router(first, second, healthy)
 

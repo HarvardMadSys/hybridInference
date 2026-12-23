@@ -3,9 +3,12 @@
 // Shared rendering for admin request/response payloads (prompt, response,
 // reasoning). Renders OpenAI chat-completions shapes and the Anthropic
 // Messages shape used by Claude Code, including `tool_use` / `tool_result`
-// content blocks. Imported by RequestsTab and unit-tested directly.
+// content blocks. Shared by the Admin tables that open a request's row.
 
-import { Fragment, useState } from 'react';
+import { Fragment, useCallback, useState } from 'react';
+
+import { getRecentRequestContent } from '@/lib/api/admin';
+import { getErrorMessage } from '@/lib/utils/errors';
 
 function previewText(value: string, maxChars: number = 280): string {
   if (value.length <= maxChars) return value;
@@ -573,5 +576,69 @@ export function FoldedText({ label, value }: { label: string; value?: string | n
           </pre>
         ))}
     </details>
+  );
+}
+
+interface RequestContentState {
+  prompt: string | null;
+  response: string | null;
+  reasoning_content: string | null;
+  loading: boolean;
+  error?: string;
+}
+
+const NO_CONTENT = { prompt: null, response: null, reasoning_content: null };
+
+/**
+ * The request row open in a table, and the content each one opened has loaded.
+ * Content is read once; opening a row again retries only a load that failed.
+ */
+export function useRequestContent() {
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [cache, setCache] = useState<ReadonlyMap<string, RequestContentState>>(() => new Map());
+
+  const toggle = useCallback(
+    (requestId: string) => {
+      // Decided outside the state updaters: strict mode runs those twice, and
+      // each request must be read once.
+      const next = expandedId === requestId ? null : requestId;
+      setExpandedId(next);
+      if (next === null) return;
+      const cached = cache.get(next);
+      if (cached && !cached.error) return;
+      const store = (state: RequestContentState) =>
+        setCache((prev) => new Map(prev).set(next, state));
+      store({ ...NO_CONTENT, loading: true });
+      getRecentRequestContent(next)
+        .then(({ prompt, response, reasoning_content }) =>
+          store({ prompt, response, reasoning_content, loading: false }),
+        )
+        .catch((e) => store({ ...NO_CONTENT, loading: false, error: getErrorMessage(e) }));
+    },
+    [expandedId, cache],
+  );
+
+  const collapse = useCallback(() => setExpandedId(null), []);
+  return { expandedId, toggle, collapse, contentOf: (requestId: string) => cache.get(requestId) };
+}
+
+/** An open row's reasoning, prompt and response, in the row's details grid. */
+export function RequestContent({ content }: { content: RequestContentState | undefined }) {
+  if (!content || content.loading) {
+    return <div className="col-span-full text-gray-500">Loading prompt and response…</div>;
+  }
+  if (content.error) {
+    return (
+      <div className="col-span-full text-red-600">Failed to load content: {content.error}</div>
+    );
+  }
+  return (
+    <>
+      {content.reasoning_content && (
+        <FoldedText label="Reasoning" value={content.reasoning_content} />
+      )}
+      <FoldedText label="Prompt" value={content.prompt} />
+      <FoldedText label="Response" value={content.response} />
+    </>
   );
 }

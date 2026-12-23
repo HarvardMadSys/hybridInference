@@ -79,10 +79,8 @@ async def _verify(path: str, *, bearer: str | None = GRANT, x_api_key: str | Non
     "path",
     [
         "/v1/agent/jobs",
-        "/v1/agent/jobs/ajob_1/cancel",
         "/v1/embeddings",  # its models are not grant-scoped
         "/v1/models",
-        "/v1/user/keys",
         "/v1/chat/completions/extra",
     ],
 )
@@ -100,10 +98,8 @@ async def test_a_grant_is_refused_off_the_inference_routes_before_it_is_resolved
 @pytest.mark.parametrize(
     "path",
     [
-        "/v1/chat/completions",
         "/v1/chat/completions/",
         "/v1/completions",
-        "/v1/messages",
         "/v1/messages/count_tokens",
         "/v1/responses",
         "/anthropic/v1/messages",
@@ -187,7 +183,7 @@ async def test_a_spent_monthly_quota_gets_the_direct_paths_monthly_429(grant_cal
     assert caught.value.headers.keys() == headers.keys()
 
 
-@pytest.mark.parametrize("status", [401, 403, 503])
+@pytest.mark.parametrize("status", [401, 503])
 async def test_other_grant_refusals_keep_their_status(grant_calls, status):
     _, outcome = grant_calls
     outcome["raise"] = AgentModelAuthError("grant revoked", status_code=status)

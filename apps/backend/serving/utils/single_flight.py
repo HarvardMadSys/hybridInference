@@ -29,6 +29,8 @@ V = TypeVar("V")
 class SingleFlightCache(Generic[V]):
     """Values kept for ``ttl`` seconds after they were computed, at most ``max_entries``.
 
+    A lapsed value is freed then, asked for again or not.
+
     Keys are held strongly while cached or in flight, so an object used as a
     key (a store, say) is never confused with a later one that happens to
     reuse its memory.
@@ -55,7 +57,7 @@ class SingleFlightCache(Generic[V]):
         self._ttl = ttl
         self._max_entries = max_entries
         self._clock = clock
-        self._values: OrderedDict[Hashable, tuple[float, V]] = OrderedDict()
+        self._values: OrderedDict[Hashable, tuple[float, V, object]] = OrderedDict()
         self._inflight: dict[Hashable, asyncio.Task[V]] = {}
 
     async def get(self, key: Hashable, compute: Callable[[], Awaitable[V]]) -> V:
@@ -86,10 +88,20 @@ class SingleFlightCache(Generic[V]):
             # the cache (no await in between), so no caller ever finds neither.
             self._inflight.pop(key, None)
         self._values.pop(key, None)
-        self._values[key] = (self._clock() + self._ttl, value)
+        # The timer holds a token, not the value: a value cleared or pushed out
+        # before it fires is freed at once.
+        token = object()
+        self._values[key] = (self._clock() + self._ttl, value, token)
         while len(self._values) > self._max_entries:
             self._values.popitem(last=False)
+        asyncio.get_running_loop().call_later(self._ttl, self._drop, key, token)
         return value
+
+    def _drop(self, key: Hashable, token: object) -> None:
+        """Free the value stored with *token*, if it is still the one kept for *key*."""
+        entry = self._values.get(key)
+        if entry is not None and entry[2] is token:
+            del self._values[key]
 
 
 def _retrieve_exception(task: asyncio.Task[Any]) -> None:

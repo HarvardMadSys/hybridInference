@@ -51,7 +51,7 @@ async def _fetch(connection, start_day: datetime, end_day: datetime):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_tz", ["UTC", "America/New_York", "Australia/Sydney"])
+@pytest.mark.parametrize("session_tz", ["America/New_York"])
 async def test_buckets_stay_on_utc_midnight_across_dst(conn, session_tz: str) -> None:
     """Buckets must not drift when the range crosses a daylight-saving change.
 

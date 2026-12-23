@@ -494,7 +494,7 @@ async def _response_events(
         assistant_msg = translator.assistant_message
         return [*convo_messages, assistant_msg] if assistant_msg else list(convo_messages)
 
-    persisted = False
+    finished = persisted = False
     try:
         if frames is not None:
             async for chunk in frames:
@@ -506,6 +506,7 @@ async def _response_events(
         # client that issues GET / previous_response_id immediately after
         # ``response.completed`` cannot race the store write and 404.
         closing = list(translator.finalize())
+        finished = True
         if (
             store
             and response_store is not None
@@ -538,25 +539,27 @@ async def _response_events(
         # best-effort (fire-and-forget — the client is gone) so the partial
         # turn is still stored for ``previous_response_id`` chaining, but
         # mark it ``incomplete`` so an aborted stream is never recorded as a
-        # normal completion.
+        # normal completion. A stream that finished and was cut off while it
+        # was being stored is saved again as it ended.
         if not persisted and store and response_store is not None and not translator.failed:
             if translator.final_response is None:
                 for _ in translator.finalize():
                     pass
             if translator.final_response is not None:
-                aborted = translator.final_response
-                aborted["status"] = "incomplete"
-                # finalize() already set incomplete_details (to None for a
-                # non-truncated finish), so setdefault would be a no-op —
-                # assign explicitly when it is unset.
-                if not aborted.get("incomplete_details"):
-                    aborted["incomplete_details"] = {"reason": "interrupted"}
+                final = translator.final_response
+                if not finished:
+                    final["status"] = "incomplete"
+                    # finalize() already set incomplete_details (to None for a
+                    # non-truncated finish), so setdefault would be a no-op —
+                    # assign explicitly when it is unset.
+                    if not final.get("incomplete_details"):
+                        final["incomplete_details"] = {"reason": "interrupted"}
                 _schedule(
                     _persist(
                         response_store,
                         response_id=response_id,
                         user_id=user_id or "anonymous",
-                        response=aborted,
+                        response=final,
                         messages=_persist_messages(),
                         previous_response_id=previous_response_id,
                         model=model,

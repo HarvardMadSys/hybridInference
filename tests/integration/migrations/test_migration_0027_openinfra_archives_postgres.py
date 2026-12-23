@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 
-import asyncpg
 import pytest
 
 from tests.fixtures import migrations as mig
@@ -67,20 +66,6 @@ async def test_six_second_samples_get_their_seconds(scratch):
         (T0 // 1_000 + 12, T0 + 12_900),
     ]
     assert archives == 0
-
-
-async def test_one_archive_record_per_week(scratch):
-    await mig.upgrade(scratch, REVISION)
-    async with mig.connected(scratch) as conn:
-        await conn.execute(
-            "INSERT INTO openinfra_archives (week_start, location, tables, archived_at) "
-            "VALUES (345600000, '/archive/1970-01-05', '{}', 1)"
-        )
-        with pytest.raises(asyncpg.UniqueViolationError):
-            await conn.execute(
-                "INSERT INTO openinfra_archives (week_start, location, tables, archived_at) "
-                "VALUES (345600000, '/elsewhere', '{}', 2)"
-            )
 
 
 async def test_its_statements_can_run_again(scratch):

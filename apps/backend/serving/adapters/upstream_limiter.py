@@ -129,7 +129,7 @@ from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator
     from contextlib import AbstractAsyncContextManager
 
 logger = get_logger(__name__)
@@ -357,13 +357,6 @@ class _WaiterQueue:
         """Remove *waiter* if queued; no-op when already popped or absent."""
         self._items.pop(waiter, None)
 
-    def remove(self, waiter: asyncio.Future[None]) -> None:
-        """Remove *waiter* if queued, raising ``ValueError`` if absent."""
-        try:
-            del self._items[waiter]
-        except KeyError:
-            raise ValueError("waiter not in queue") from None
-
     def clear(self) -> None:
         """Drop every queued waiter."""
         self._items.clear()
@@ -373,12 +366,6 @@ class _WaiterQueue:
 
     def __bool__(self) -> bool:
         return bool(self._items)
-
-    def __contains__(self, waiter: object) -> bool:
-        return waiter in self._items
-
-    def __iter__(self) -> Iterator[asyncio.Future[None]]:
-        return iter(self._items)
 
 
 @dataclass

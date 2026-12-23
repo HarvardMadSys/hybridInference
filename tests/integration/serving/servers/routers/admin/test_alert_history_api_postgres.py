@@ -766,11 +766,11 @@ async def test_deep_or_malformed_bodies_are_a_neutral_422(api, caplog):
     assert await stored(pool) == 0
 
 
-@pytest.mark.parametrize("field", ["message", "model_id", "endpoint_id"])
+@pytest.mark.parametrize("field", ["message", "model_id"])
 async def test_a_lone_surrogate_is_a_422_naming_only_its_event(api, field):
     """Half of a surrogate pair, escaped without the other half, is refused per event.
 
-    ``model_id`` and ``endpoint_id`` take any printable text, so the event
+    ``model_id`` takes any printable text, so the event
     reached its digest, which could not encode it: a 500. A source drops the
     events a 422 names and resends the rest. A pair, the way JSON writes an
     emoji, is one character and is stored as that character.

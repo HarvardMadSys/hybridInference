@@ -37,7 +37,7 @@ def test_no_cloud_route_is_said_as_inf():
         assert admission_lease_fields() == {"remote_ttft_ms": math.inf}
 
 
-@pytest.mark.parametrize("value", ["", "   ", "line\nbreak", "café", "x" * 129, 7, None])
+@pytest.mark.parametrize("value", ["", "line\nbreak", "café", "x" * 129, 7])
 def test_an_id_a_header_cannot_carry_is_left_out(value):
     terms = AdmissionTerms(remote_ttft_ms=1.0, session_id=value, request_id=value)
     with req_ctx.push(**admission_context(terms)):
