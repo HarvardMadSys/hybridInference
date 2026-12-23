@@ -36,7 +36,12 @@ import time
 from datetime import UTC, timedelta
 from typing import TYPE_CHECKING, Any
 
-from serving.storage.user_usage_rollup import NO_JIT_SQL, SETTLED_DAY_SQL
+from serving.storage.user_usage_rollup import (
+    FILL_DAY_TIMEOUT_SEC,
+    NO_JIT_SQL,
+    SETTLED_DAY_SQL,
+    fill_each_day,
+)
 from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -54,6 +59,9 @@ ADVISORY_LOCK_KEY = 0x6461696C7961  # ascii "dailya" packed
 # Days kept: the growth series' longest range, 90 days, plus slack so a late
 # hourly run never purges a day it still shows.
 RETENTION_DAYS = 95
+
+# Day -> (failures in a row, monotonic time before which it is not tried again).
+_failed_days: dict[date, tuple[int, float]] = {}
 
 # What a day stores, as aggregates over that day's api_logs rows (alias l).
 # The fill and the live part of a read use these same expressions.
@@ -197,17 +205,24 @@ async def load_days(
 
 
 async def fill_days(conn: asyncpg.Connection, days: Iterable[date]) -> int:
-    """Count *days* into the table, one transaction each under the lock."""
-    written = 0
-    for day in days:
-        async with conn.transaction():
-            await conn.execute(NO_JIT_SQL)
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
-            if not await conn.fetchval(_DAY_DUE_SQL, day):
-                continue
-            await conn.execute(_FILL_DAY_SQL, day)
-            written += 1
-    return written
+    """Count *days* into the table, one transaction each under the lock.
+
+    A day that fails is passed over, as in the user usage rollup
+    (:func:`user_usage_rollup.fill_each_day`). Returns how many days it wrote.
+    """
+    return await fill_each_day(conn, days, _fill_day, _failed_days, job="rollup_daily_activity")
+
+
+async def _fill_day(conn: asyncpg.Connection, day: date) -> int:
+    """Fill one day, in a transaction of its own; 1 if it wrote it, 0 if it was not due."""
+    timeout = FILL_DAY_TIMEOUT_SEC
+    async with conn.transaction():
+        await conn.execute(NO_JIT_SQL)
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY, timeout=timeout)
+        if not await conn.fetchval(_DAY_DUE_SQL, day):
+            return 0
+        await conn.execute(_FILL_DAY_SQL, day, timeout=timeout)
+    return 1
 
 
 async def backfill_missing(pool: asyncpg.Pool) -> int:
@@ -233,15 +248,17 @@ async def invalidate_days(conn: asyncpg.Connection, days: list[date]) -> None:
 
 
 async def hourly_job(pool: asyncpg.Pool) -> None:
-    """Store the day that completed, refill dropped days, and purge old ones."""
+    """Purge old days, store the day that completed, and refill dropped ones."""
     started_at = time.monotonic()
     written = 0
     outcome = "error"
     try:
-        written = await backfill_missing(pool)
+        # The purge first: it is one short delete, and no fill that fails or
+        # runs long then holds it back.
         async with pool.acquire() as conn, conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", ADVISORY_LOCK_KEY)
             await conn.execute(_PURGE_SQL)
+        written = await backfill_missing(pool)
         outcome = "ok"
     except Exception as exc:
         logger.exception(f"rollup_daily_activity failed: {exc}")
