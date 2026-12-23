@@ -29,6 +29,7 @@ expired while it is validated ends ``cancelled``/``expired`` with nothing run.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import json
 from typing import TYPE_CHECKING, Any
@@ -140,6 +141,9 @@ def _too_deep(line_no: int) -> _Invalid:
 
 
 def _parse_line(line_no: int, raw: bytes, endpoint: str) -> dict[str, Any]:
+    if line_no == 1:
+        # Windows tools start a UTF-8 file with a byte-order mark; it is no part of the JSON.
+        raw = raw.removeprefix(codecs.BOM_UTF8)
     counted = counted_values(raw)
     if counted is not None:
         # Counted before it is decoded, as a request body is: a line is one.
