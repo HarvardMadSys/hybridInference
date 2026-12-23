@@ -54,7 +54,7 @@ _REQUIRED_ROUTER_METHODS = (
 
 
 def _adapters_in_router(router: Any, model_id: str | None = None) -> tuple[Any, ...]:
-    """Return every adapter the wrapped router currently routes to.
+    """Return the adapters the wrapped router routes to, for one model if named.
 
     Two supported shapes. ``FixedRouter`` *is* the table, so it answers
     ``iter_effective_routes()`` itself. ``RouteWiseRouter`` holds its table in
@@ -64,10 +64,7 @@ def _adapters_in_router(router: Any, model_id: str | None = None) -> tuple[Any, 
     construction.
     """
     source = _effective_route_source(router)
-    routes = _routes_from(source)
-    if model_id is not None:
-        canonical = source.canonical_id(model_id)
-        routes = tuple(route for route in routes if route.canonical_model_id == canonical)
+    routes = _routes_from(source) if model_id is None else _model_routes_from(source, model_id)
     return tuple(adapter for route in routes for adapter, _weight in route.adapters)
 
 
@@ -88,6 +85,25 @@ def _routes_from(source: Any) -> tuple[Any, ...]:
         return tuple(source.iter_effective_routes())
     except Exception:  # pragma: no cover - a router with an unusable view
         return ()
+
+
+def _model_routes_from(source: Any, model_id: str) -> tuple[Any, ...]:
+    """Return ``source``'s route for one model, without a table scan if it can.
+
+    Every request asks this several times, and a scan computes the weights of
+    the whole catalog. A view without the lookup is scanned.
+    """
+    if source is None:
+        return ()
+    lookup = getattr(source, "effective_route_for_model", None)
+    if callable(lookup):
+        try:
+            route = lookup(model_id)
+        except Exception:  # pragma: no cover - a router with an unusable view
+            return ()
+        return () if route is None else (route,)
+    canonical = source.canonical_id(model_id)
+    return tuple(route for route in _routes_from(source) if route.canonical_model_id == canonical)
 
 
 def _resolve_endpoint_scope(

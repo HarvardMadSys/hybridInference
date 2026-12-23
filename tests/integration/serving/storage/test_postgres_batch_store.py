@@ -30,6 +30,7 @@ from serving.storage.batch_store import (
     BatchOwnerUnavailable,
     BatchStore,
 )
+from serving.storage.pools import SingleConnectionPool
 from tests.fixtures import batch_results, postgres
 
 pytestmark = [pytest.mark.dbtest, pytest.mark.asyncio]
@@ -726,6 +727,67 @@ async def test_queued_items_are_told_apart_from_claimed_and_finished_ones(store)
     # Another model's queue is its own, and a model with no items has none.
     assert await store.has_queued_items(other) is True
     assert await store.has_queued_items(_model()) is False
+
+
+async def test_queued_items_count_only_in_a_batch_that_may_still_run_them(store, pool):
+    model = _model()
+    batch = await _create(store, _items(model, 1))
+
+    async def queued_in(status: str, phase: str = "runnable", paused: str = "NULL") -> bool:
+        await _execute(
+            pool,
+            f"UPDATE batch_jobs SET status = $2, phase = $3, paused_until = {paused} WHERE id = $1",
+            batch["id"],
+            status,
+            phase,
+        )
+        return await store.has_queued_items(model)
+
+    assert await queued_in("validating", "validating") is True
+    assert await queued_in("validating") is True
+    assert await queued_in("in_progress") is True
+    assert await queued_in("in_progress", paused="now() + interval '1 hour'") is True
+    assert await queued_in("cancelling") is True
+    # Staged items of a batch that expired before its file was validated.
+    assert await queued_in("expired", "validating") is False
+    # An item waiting for its retry is queued; a batch with none left has no work.
+    assert await queued_in("in_progress") is True
+    [item] = await _claim(store, model)
+    assert await store.has_queued_items(model) is False
+    assert await _retry(store, item, when=datetime.now(UTC) + timedelta(hours=1)) is True
+    assert await store.has_queued_items(model) is True
+
+
+async def test_asking_for_queued_items_never_reads_another_models_backlog(store, pool):
+    """The scheduler asks between claims, so the answer must not cost a pass over the table."""
+    big, small = _model(), _model()
+    backlog = await _create(store, _items(big, 1))
+    await _create(store, _items(small, 1))
+    async with pool.acquire() as conn:
+        # Enough rows that the planner has a real choice to make.
+        await conn.execute(
+            "INSERT INTO batch_items (batch_id, custom_id, model_id, request) "
+            "SELECT $1, 'more-' || g, $2, '{}'::jsonb FROM generate_series(1, 20000) AS g",
+            backlog["id"],
+            big,
+        )
+        await conn.execute("ANALYZE batch_jobs, batch_items")
+
+    statements: list[tuple[str, tuple[Any, ...]]] = []
+    async with pool.acquire() as conn:
+
+        class Recording:
+            async def fetchval(self, sql: str, *args: Any) -> Any:
+                statements.append((sql, args))
+                return await conn.fetchval(sql, *args)
+
+        recorded = BatchStore(SingleConnectionPool(Recording()))
+        for model, expected in ((small, True), (_model(), False), (big, True)):
+            assert await recorded.has_queued_items(model) is expected
+        for sql, args in statements:
+            plan = "\n".join(r[0] for r in await conn.fetch(f"EXPLAIN {sql}", *args))
+            assert "Seq Scan on batch_items" not in plan, plan
+    assert len(statements) == 3
 
 
 async def test_a_claim_hands_the_worker_what_it_needs(pool, store):

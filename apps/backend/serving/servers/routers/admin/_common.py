@@ -30,6 +30,21 @@ DECISIONS_RANGE_SECONDS: dict[str, tuple[int, int]] = {
 }
 
 
+#: The most rows one page of a list may have.
+MAX_PAGE_ROWS = 1000
+#: The largest ``OFFSET`` PostgreSQL reads, a ``bigint``.
+_MAX_OFFSET = 2**63 - 1
+
+
+def clamp_page(limit: int, offset: int) -> tuple[int, int]:
+    """*limit* and *offset* within what one page may ask of the database.
+
+    Clamped rather than refused, so that no caller of an endpoint that took
+    any number gets a new error.
+    """
+    return min(max(limit, 0), MAX_PAGE_ROWS), min(max(offset, 0), _MAX_OFFSET)
+
+
 def require_db_pool(pool: asyncpg.Pool | None) -> asyncpg.Pool:
     """Enforce the admin analytics routes' existing missing-database response."""
     if pool is None:

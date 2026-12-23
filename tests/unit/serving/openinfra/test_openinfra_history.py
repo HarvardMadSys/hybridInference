@@ -152,3 +152,17 @@ async def test_without_a_limit_any_window_is_computed_from_the_samples():
     assert conn.reads("rollups") == []
     since = NOW - 168 * HOUR
     assert all(args[1] == since for _, args in conn.reads("samples"))
+
+
+async def test_a_fine_history_is_converted_in_turns(monkeypatch):
+    rows = [{"id": "gpu-1", "gpu_id": "gpu-1", "ts": i} for i in range(3 * store.ROWS_PER_TURN)]
+    turns = 0
+
+    async def sleep(delay):
+        nonlocal turns
+        turns += 1
+
+    monkeypatch.setattr(store.asyncio, "sleep", sleep)
+    points = await store._points(rows)
+    assert points == [{"gpu_id": "gpu-1", "ts": i} for i in range(len(rows))]
+    assert turns == 3

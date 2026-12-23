@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from typing import Any
 
@@ -64,11 +65,9 @@ _INJECTED_USER_TAGS = frozenset(
     }
 )
 _INJECTED_TAG_ALTERNATION = "|".join(sorted(re.escape(t) for t in _INJECTED_USER_TAGS))
-# A well-formed injected block ``<tag ...>...</tag>`` (non-greedy, spans lines).
-_INJECTED_BLOCK_RE = re.compile(
-    rf"<(?P<tag>{_INJECTED_TAG_ALTERNATION})\b[^>]*>.*?</(?P=tag)>",
-    re.DOTALL | re.IGNORECASE,
-)
+# The two ends of a well-formed injected block ``<tag ...>...</tag>``.
+_INJECTED_OPEN_RE = re.compile(rf"<(?P<tag>{_INJECTED_TAG_ALTERNATION})\b", re.IGNORECASE)
+_INJECTED_CLOSE_RE = re.compile(rf"</(?P<tag>{_INJECTED_TAG_ALTERNATION})>", re.IGNORECASE)
 # A leading injected open tag with no matching close (e.g. a truncated block):
 # treat the whole remainder as injected.
 _INJECTED_OPEN_LEAD_RE = re.compile(
@@ -85,6 +84,47 @@ _INJECTED_LEAD_RES = (
 # ``<system-reminder>`` carrying this exact marker. It is a genuine human turn,
 # so it counts despite the wrapper that would otherwise exclude it.
 _QUEUED_USER_MSG_MARKER = "The user sent the following message:"
+
+
+def _tag_key(name: str) -> str:
+    """Fold a matched tag name as ``re.IGNORECASE`` does, for comparing two of them."""
+    # ``İ`` matches ``i``, but lower() makes it two characters.
+    return name.replace("\u0130", "i").lower()
+
+
+def _strip_injected_blocks(text: str) -> str:
+    """Remove each ``<tag ...>...</tag>`` block of an injected tag, in linear time.
+
+    A block runs from an open tag to the first close of the same tag after it.
+    One regex for the whole block scans to the end of the text for every open
+    tag that is never closed, and this runs on the event loop for every logged
+    request.
+    """
+    closes: dict[str, list[int]] = {}
+    for close in _INJECTED_CLOSE_RE.finditer(text):
+        closes.setdefault(_tag_key(close["tag"]), []).append(close.start())
+    if not closes:
+        return text
+    kept: list[str] = []
+    pos = 0
+    head_end = -1
+    opened = _INJECTED_OPEN_RE.search(text)
+    while opened is not None:
+        # An open tag with no close is text, and its attributes may hold
+        # another open tag: go on right after its name.
+        resume = opened.end()
+        if head_end < resume:
+            head_end = text.find(">", resume)
+            if head_end == -1:
+                break
+        starts = closes.get(_tag_key(opened["tag"]), [])
+        i = bisect_left(starts, head_end + 1)
+        if i < len(starts):
+            kept.append(text[pos : opened.start()])
+            pos = resume = starts[i] + len(opened["tag"]) + len("</>")
+        opened = _INJECTED_OPEN_RE.search(text, resume)
+    kept.append(text[pos:])
+    return "".join(kept)
 
 
 def _is_genuine_user_turn(message: dict[str, Any]) -> bool:
@@ -126,7 +166,7 @@ def _is_genuine_user_turn(message: dict[str, Any]) -> bool:
         return False
     if _QUEUED_USER_MSG_MARKER in text:
         return True
-    stripped = _INJECTED_BLOCK_RE.sub("", text)
+    stripped = _strip_injected_blocks(text)
     lead = stripped.lstrip()
     if any(pat.match(lead) for pat in _INJECTED_LEAD_RES):
         return False

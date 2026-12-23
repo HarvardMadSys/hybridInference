@@ -51,11 +51,9 @@ def _key(client: ClientIpInfo) -> str | None:
     return normalize_ip_bucket(client.client_ip) if client.resolved else None
 
 
-def _window(key: str, cutoff: float) -> deque[float]:
-    bucket = _failures.setdefault(key, deque())
+def _prune(bucket: deque[float], cutoff: float) -> None:
     while bucket and bucket[0] < cutoff:
         bucket.popleft()
-    return bucket
 
 
 async def exchange_refused(client: ClientIpInfo) -> bool:
@@ -64,7 +62,14 @@ async def exchange_refused(client: ClientIpInfo) -> bool:
     if key is None:
         return False
     async with _lock:
-        return len(_window(key, _now() - _HOUR_SECONDS)) >= FAILURES_PER_HOUR
+        # Never adds an entry: only a recorded failure sweeps old ones out.
+        bucket = _failures.get(key)
+        if bucket is None:
+            return False
+        _prune(bucket, _now() - _HOUR_SECONDS)
+        if not bucket:
+            del _failures[key]
+        return len(bucket) >= FAILURES_PER_HOUR
 
 
 async def record_exchange_failure(client: ClientIpInfo) -> None:
@@ -82,7 +87,9 @@ async def record_exchange_failure(client: ClientIpInfo) -> None:
                 k for k, bucket in _failures.items() if not bucket or bucket[-1] < cutoff
             ]:
                 del _failures[stale]
-        _window(key, cutoff).append(now)
+        bucket = _failures.setdefault(key, deque())
+        _prune(bucket, cutoff)
+        bucket.append(now)
 
 
 def reset_key_exchange_rate_limit_state() -> None:
