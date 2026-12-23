@@ -2,7 +2,7 @@
 
 ``tests/unit/`` and ``tests/integration/`` hold the same tree. ``serving/``,
 ``routing/`` and ``migrations/`` follow the packages under ``apps/backend``, and
-``deploy/``, ``ops/`` and ``repo/`` cover the rest of the repository
+``benchmark/``, ``deploy/``, ``ops/`` and ``repo/`` cover the rest of the repository
 (docs/developer/contributing.md, "Tests"). It replaced ``tests/servers/``,
 ``tests/api/``, ``tests/observability/`` and the loose modules at the top of
 both tiers. A new test placed the old way still runs and passes, so nothing but
@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 REPO = Path(__file__).resolve().parents[3]
 TIERS = ("unit", "integration")
 #: The only directories directly under a tier.
-TOP_LEVEL = frozenset({"serving", "routing", "migrations", "deploy", "ops", "repo"})
+TOP_LEVEL = frozenset({"serving", "routing", "migrations", "benchmark", "deploy", "ops", "repo"})
 #: The ones that follow a package under apps/backend.
 MIRRORED = frozenset({"serving", "routing", "migrations"})
 

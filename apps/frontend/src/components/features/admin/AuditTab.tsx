@@ -31,6 +31,7 @@ import {
 } from './adminStyles';
 
 const AUDIT_PAGE_SIZE = 50;
+const USER_FILTER_DEBOUNCE_MS = 300;
 
 // The user and key actions, always offered first. Every other action the log
 // has recorded (configuration, settings, routing, alerts, ...) is offered
@@ -351,18 +352,50 @@ export function AuditTab() {
   const auditOffset = Number.parseInt(searchParams.get('offset') ?? '0', 10) || 0;
   const filtered = auditFilter !== '' || auditUserFilter !== '';
 
+  // The user filter as typed. It reaches the URL, and so the log, after a
+  // pause; a box bound to the URL itself would lose the keys typed before the
+  // router catches up.
+  const [userInput, setUserInput] = useState(auditUserFilter);
+  const urlQuery = searchParams.toString();
+  // The queries this tab sent to the URL that have not shown up there yet.
+  const sentQueriesRef = useRef<string[]>([]);
+  /** The query as last asked for, which the URL may not show yet. */
+  const requestedParams = useCallback(
+    () => new URLSearchParams(sentQueriesRef.current.at(-1) ?? urlQuery),
+    [urlQuery],
+  );
+
   const setQueryParams = useCallback(
     (updates: Record<string, string | null>) => {
-      const params = new URLSearchParams(searchParams.toString());
+      const params = requestedParams();
       for (const [key, value] of Object.entries(updates)) {
         if (value === null || value === '') params.delete(key);
         else params.set(key, value);
       }
       const qs = params.toString();
+      sentQueriesRef.current.push(qs);
       router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
     },
-    [pathname, router, searchParams],
+    [pathname, requestedParams, router],
   );
+
+  // Follow the URL when it changes from elsewhere (the back button, a link).
+  // This tab's own update arriving leaves the box alone: it already shows that
+  // text, or more typed since.
+  useEffect(() => {
+    const sent = sentQueriesRef.current.indexOf(urlQuery);
+    sentQueriesRef.current = sent === -1 ? [] : sentQueriesRef.current.slice(sent + 1);
+    if (sent === -1) setUserInput(new URLSearchParams(urlQuery).get('user_id') ?? '');
+  }, [urlQuery]);
+
+  useEffect(() => {
+    if (userInput === (requestedParams().get('user_id') ?? '')) return undefined;
+    const timer = setTimeout(
+      () => setQueryParams({ user_id: userInput || null, offset: null }),
+      USER_FILTER_DEBOUNCE_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [userInput, requestedParams, setQueryParams]);
 
   // The page on screen, with the query that produced it. When the filters or
   // offset change, these rows belong to the old query until the new one
@@ -424,8 +457,14 @@ export function AuditTab() {
   const shownOffset = current ? shown.offset : 0;
   const pending = auditLoading || !current;
   const hasPages = current && auditTotal > AUDIT_PAGE_SIZE;
-  const clearFilters = () => setQueryParams({ action: null, user_id: null, offset: null });
-  const filterByUser = (userId: string) => setQueryParams({ user_id: userId, offset: null });
+  const clearFilters = () => {
+    setUserInput('');
+    setQueryParams({ action: null, user_id: null, offset: null });
+  };
+  const filterByUser = (userId: string) => {
+    setUserInput(userId);
+    setQueryParams({ user_id: userId, offset: null });
+  };
 
   return (
     <AdminSection
@@ -476,10 +515,8 @@ export function AuditTab() {
         <input
           id={userFilterId}
           type="text"
-          value={auditUserFilter}
-          onChange={(e) => {
-            setQueryParams({ user_id: e.target.value || null, offset: null });
-          }}
+          value={userInput}
+          onChange={(e) => setUserInput(e.target.value)}
           placeholder="Filter by affected user ID…"
           spellCheck={false}
           className={`${CONTROL} w-full min-w-0 font-mono sm:w-72`}

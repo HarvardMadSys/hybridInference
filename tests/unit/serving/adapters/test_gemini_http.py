@@ -330,7 +330,9 @@ async def _stream(upstream: Upstream, lines: list[str], **params: Any) -> list[d
     upstream.lines = lines
     chunks = [c async for c in _adapter(upstream).stream_chat_completion(USER, **params)]
     assert chunks[-1] == "data: [DONE]\n\n"
-    return [json.loads(c[len("data: ") :]) for c in chunks[:-1]]
+    payloads = [c for c in chunks[:-1] if isinstance(c, dict)]
+    assert len(payloads) == len(chunks) - 1
+    return payloads
 
 
 async def test_streamed_parallel_calls_get_increasing_indices_and_distinct_ids(upstream):

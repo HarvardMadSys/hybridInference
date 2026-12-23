@@ -202,8 +202,9 @@ async def test_lease_reports_raw_tokens_but_only_relays_final_usage():
     # passed as a delta would report 3 + 5 + 6 here, even with the right final usage.
     progress = [n for e in events if isinstance(e, leases.Progress) for _, n in e.items]
     assert max([end.dirty_tokens, *progress]) == 6
-    assert chunks[-1].strip() == "data: [DONE]"
-    payloads = [json.loads(s.removeprefix("data: ")) for s in chunks[:-1]]
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
+    payloads = [s for s in chunks[:-1] if isinstance(s, dict)]
+    assert len(payloads) == len(chunks) - 1
     assert [p["usage"]["completion_tokens"] for p in payloads if p.get("usage")] == [6]
     assert payloads[0]["choices"][0]["delta"]["reasoning_content"] == "think"
 
@@ -350,7 +351,9 @@ async def test_abandoned_or_failed_stream_closes_http_and_aborts_lease(mode):
             with pytest.raises(aiohttp.ClientError):
                 await anext(stream)
         else:
-            assert "partial" in await anext(stream)
+            first = await anext(stream)
+            assert isinstance(first, dict)
+            assert first["choices"][0]["delta"]["content"] == "partial"
             if mode == "control_disconnect":
                 # The next token must not reach the caller after the lease connection closes.
                 await close_nimbus_lease_clients()

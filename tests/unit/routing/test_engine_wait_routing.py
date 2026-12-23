@@ -100,7 +100,7 @@ class _Engine(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         self._record()
         async with upstream_slot(self.config.provider, KEY, base_url=self.config.base_url):
             if self.fail_with is not None:
@@ -115,12 +115,15 @@ class _Engine(BaseAdapter):
             yield _chunk({"content": self.config.provider})
 
 
-def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
-    payload = {
+def _chunk(delta: dict[str, str], finish_reason: str | None = None) -> dict[str, Any]:
+    return {
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _sse_chunk(delta: dict[str, str], finish_reason: str | None = None) -> str:
+    return f"data: {json.dumps(_chunk(delta, finish_reason))}\n\n"
 
 
 class _Policies:
@@ -160,19 +163,15 @@ def _first_draw_wins(monkeypatch):
     monkeypatch.setattr("random.random", lambda: 0.0)
 
 
-async def _collect(stream) -> list[str]:
+async def _collect(stream) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
-def _payloads(chunks: list[str]) -> list[dict[str, Any]]:
-    return [
-        json.loads(chunk.removeprefix("data: ").strip())
-        for chunk in chunks
-        if chunk.strip() != "data: [DONE]"
-    ]
+def _payloads(chunks: list[Any]) -> list[dict[str, Any]]:
+    return [chunk for chunk in chunks if isinstance(chunk, dict)]
 
 
-def _content(chunks: list[str]) -> str:
+def _content(chunks: list[Any]) -> str:
     return "".join(
         (choice.get("delta") or {}).get("content") or ""
         for payload in _payloads(chunks)
@@ -180,7 +179,7 @@ def _content(chunks: list[str]) -> str:
     )
 
 
-def _routing(chunks: list[str]) -> list[dict[str, Any]]:
+def _routing(chunks: list[Any]) -> list[dict[str, Any]]:
     return [payload["_routing"] for payload in _payloads(chunks) if "_routing" in payload]
 
 
@@ -211,13 +210,13 @@ async def test_output_a_processor_holds_back_is_not_an_engine_wait(monkeypatch):
     thinker.http = AsyncHTTPClient()
 
     async def upstream(*_args: Any, **_kwargs: Any) -> AsyncGenerator[str, None]:
-        yield _chunk({"role": "assistant", "content": ""})
-        yield _chunk({"content": "<think>"})
+        yield _sse_chunk({"role": "assistant", "content": ""})
+        yield _sse_chunk({"content": "<think>"})
         for _ in range(6):
             await asyncio.sleep(0.05)  # 0.3s of thinking against a 0.1s wait
-            yield _chunk({"content": "still thinking. "})
-        yield _chunk({"content": "</think>answer"})
-        yield _chunk({}, finish_reason="stop")
+            yield _sse_chunk({"content": "still thinking. "})
+        yield _sse_chunk({"content": "</think>answer"})
+        yield _sse_chunk({}, finish_reason="stop")
         yield "data: [DONE]\n\n"
 
     monkeypatch.setattr(thinker.http, "stream_post", upstream)
@@ -287,7 +286,7 @@ class _SlowThenFailing(_Engine):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[dict[str, Any] | str, None]:
         if self.calls:
             self.fail_with = RuntimeError("engine 503")
         async for chunk in super().stream_chat_completion(messages, **params):

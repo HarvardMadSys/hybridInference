@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import _uncharged_failure_event, http_status_of
@@ -89,8 +88,8 @@ def routing_chunk(
     failed_attempts: list[dict[str, Any]] | None = None,
     offload: str | None = None,
     offload_endpoint_id: str | None = None,
-) -> str:
-    """Build a synthetic SSE chunk carrying ``_routing`` metadata for streaming.
+) -> dict[str, Any]:
+    """Build a synthetic structured chunk carrying ``_routing`` metadata for streaming.
 
     Mirrors the ``resp["_routing"]`` injection used by ``chat_completion`` so
     the ``completions`` router can recover the actual upstream provider,
@@ -125,4 +124,4 @@ def routing_chunk(
         routing["offload"] = offload
     if offload_endpoint_id:
         routing["offload_endpoint_id"] = offload_endpoint_id
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+    return {"choices": [], "_routing": routing}

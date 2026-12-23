@@ -42,12 +42,12 @@ async def _aiter(items: list[Any]) -> AsyncIterator[Any]:
         yield item
 
 
-async def _consume(stream: AsyncIterator[str]) -> list[str]:
+async def _consume(stream: AsyncIterator[Any]) -> list[Any]:
     return [chunk async for chunk in stream]
 
 
-def _content_chunk(model: str, content: str, finish: str | None = None) -> str:
-    payload = {
+def _content_chunk(model: str, content: str, finish: str | None = None) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1234567890,
@@ -60,11 +60,10 @@ def _content_chunk(model: str, content: str, finish: str | None = None) -> str:
             }
         ],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
-def _usage_chunk(model: str, usage: dict[str, int]) -> str:
-    payload = {
+def _usage_chunk(model: str, usage: dict[str, int]) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1234567890,
@@ -72,11 +71,10 @@ def _usage_chunk(model: str, usage: dict[str, int]) -> str:
         "choices": [],
         "usage": usage,
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
-def _routing_chunk(provider: str, *, fallback: bool = False) -> str:
-    """Synthetic ``_routing`` SSE chunk mirroring ``routing.telemetry.routing_chunk``."""
+def _routing_chunk(provider: str, *, fallback: bool = False) -> dict[str, Any]:
+    """Synthetic ``_routing`` chunk mirroring ``routing.telemetry.routing_chunk``."""
     routing: dict[str, Any] = {
         "provider": provider,
         "base_url": f"https://api.{provider}.example/v1",
@@ -92,7 +90,7 @@ def _routing_chunk(provider: str, *, fallback: bool = False) -> str:
                 "error": "boom",
             }
         ]
-    return f"data: {json.dumps({'choices': [], '_routing': routing})}\n\n"
+    return {"choices": [], "_routing": routing}
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +150,7 @@ async def test_two_completions_do_not_share_an_id():
     for _ in range(2):
         session = _make_session()
         out = await _consume(session.stream(_aiter([_content_chunk("gpt-4", "hi")])))
-        ids.append(json.loads(out[0][6:])["id"])
+        ids.append(out[0]["id"])
 
     assert ids[0] != ids[1]
 
@@ -184,15 +182,14 @@ async def test_finalization_tool_call_only_response_not_flagged_empty():
     cl_logger = MagicMock(spec=CompletionsLogger)
     session = _make_session(completions_logger=cl_logger)
 
-    def _tc_chunk(deltas: list[dict[str, Any]], finish: str | None = None) -> str:
-        payload = {
+    def _tc_chunk(deltas: list[dict[str, Any]], finish: str | None = None) -> dict[str, Any]:
+        return {
             "id": "x",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": "gpt-4",
             "choices": [{"index": 0, "delta": {"tool_calls": deltas}, "finish_reason": finish}],
         }
-        return f"data: {json.dumps(payload)}\n\n"
 
     chunks = [
         _tc_chunk(
@@ -220,12 +217,14 @@ async def test_finalization_does_not_restore_invalid_cache_usage():
     """The persisted usage stays normalized when an invalid cache field is stripped."""
     cl_logger = MagicMock(spec=CompletionsLogger)
     session = _make_session(completions_logger=cl_logger)
-    routed_chunk = (
-        'data: {"id": "x", "object": "chat.completion.chunk", "created": 1, '
-        '"model": "gpt-4", "choices": [{"index": 0, "delta": {"content": "ok"}, '
-        '"finish_reason": "stop"}], '
-        '"_routing": {"provider": "openai", "base_url": "https://api.openai.com/v1"}}\n\n'
-    )
+    routed_chunk = {
+        "id": "x",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4",
+        "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "_routing": {"provider": "openai", "base_url": "https://api.openai.com/v1"},
+    }
     invalid_usage = _usage_chunk(
         "gpt-4",
         {"prompt_tokens": 5, "completion_tokens": 2, "cache_read_tokens": True},
@@ -285,9 +284,9 @@ async def test_a_row_served_by_its_first_upstream_gains_no_entry_ttft():
     assert "ttft_from_entry_ms" not in log_data["metadata"]
 
 
-def _adapter_final_chunk(provider: str) -> str:
+def _adapter_final_chunk(provider: str) -> dict[str, Any]:
     """Final chunk carrying the adapter's own ``_routing`` block, as openai_compat emits."""
-    payload = {
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1234567890,
@@ -299,7 +298,6 @@ def _adapter_final_chunk(provider: str) -> str:
             "endpoint_id": f"{provider}:api:443",
         },
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 @pytest.mark.asyncio
@@ -312,11 +310,11 @@ async def test_router_routing_keys_survive_the_adapters_own_routing_block():
     """
     cl_logger = MagicMock(spec=CompletionsLogger)
     session = _make_session(completions_logger=cl_logger)
-    offload_attempt = json.loads(_routing_chunk("anthropic", fallback=True)[len("data: ") :])
+    offload_attempt = _routing_chunk("anthropic", fallback=True)
     offload_attempt["_routing"]["offload"] = "queue_wait"
     chunks = [
         _routing_chunk("openai"),
-        f"data: {json.dumps(offload_attempt)}\n\n",
+        offload_attempt,
         _content_chunk("gpt-4", "hello"),
         _adapter_final_chunk("anthropic"),
     ]
@@ -334,10 +332,10 @@ async def test_a_new_attempt_does_not_inherit_the_last_attempts_offload_marker()
     """An offload primary that failed must not label the ordinary route that served."""
     cl_logger = MagicMock(spec=CompletionsLogger)
     session = _make_session(completions_logger=cl_logger)
-    last_resort_primary = json.loads(_routing_chunk("openai")[len("data: ") :])
+    last_resort_primary = _routing_chunk("openai")
     last_resort_primary["_routing"]["offload"] = "last_resort"
     chunks = [
-        f"data: {json.dumps(last_resort_primary)}\n\n",
+        last_resort_primary,
         _routing_chunk("anthropic", fallback=True),
         _content_chunk("gpt-4", "hello"),
         _adapter_final_chunk("anthropic"),
@@ -394,7 +392,7 @@ async def test_empty_stream_still_answers_with_the_role_chunk():
     session = _make_session()
     out = await _consume(session.stream(_aiter([])))
     assert len(out) == 1
-    assert json.loads(out[0][6:])["choices"][0]["delta"] == {"role": "assistant"}
+    assert out[0]["choices"][0]["delta"] == {"role": "assistant"}
     assert session.yielded_first_chunk is True
 
 
@@ -454,15 +452,14 @@ async def test_failure_log_scheduled_even_when_observation_raises():
 _UNPARSEABLE_EVENT = "tool_call_arguments_unparseable"
 
 
-def _tool_call_chunk(deltas: list[dict[str, Any]], finish: str | None = None) -> str:
-    payload = {
+def _tool_call_chunk(deltas: list[dict[str, Any]], finish: str | None = None) -> dict[str, Any]:
+    return {
         "id": "x",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "gpt-4",
         "choices": [{"index": 0, "delta": {"tool_calls": deltas}, "finish_reason": finish}],
     }
-    return f"data: {json.dumps(payload)}\n\n"
 
 
 def _tool_call_stream(
@@ -471,7 +468,7 @@ def _tool_call_stream(
     name: str = "phone_away",
     call_id: str = "call_eff0b25a44c543059151a2c7",
     finish: str = "tool_calls",
-) -> list[str]:
+) -> list[dict[str, Any]]:
     """Chunks for a stream that emits exactly one tool call with ``arguments``."""
     return [
         _routing_chunk("sglang"),
@@ -648,9 +645,9 @@ async def test_detection_does_not_alter_what_the_client_receives(
         out = await _consume(session.stream(_aiter(chunks)))
 
     forwarded = [
-        json.loads(line[6:])
-        for line in out[1:]  # skip the synthesized role chunk
-        if line.startswith("data: ")
+        chunk
+        for chunk in out[1:]  # skip the synthesized role chunk
+        if isinstance(chunk, dict)
     ]
     tool_deltas = [
         tc
@@ -743,7 +740,9 @@ async def test_arguments_json_loads_cannot_handle_still_finish_the_stream():
     session = _make_session(completions_logger=cl_logger)
     out = await _consume(session.stream(_aiter(_tool_call_stream(arguments))))
 
-    assert not any('"error"' in chunk for chunk in out)
+    assert not any(
+        ("error" in chunk if isinstance(chunk, dict) else '"error"' in chunk) for chunk in out
+    )
     log_data = cl_logger.schedule_log.call_args.args[1]
     assert log_data["status_code"] == 200
     message = log_data["response"]["choices"][0]["message"]
@@ -805,9 +804,9 @@ async def test_a_quote_that_fails_leaves_the_stream_and_its_charge_alone(caplog)
     with caplog.at_level(logging.WARNING):
         out = await _consume(session.stream(_aiter(chunks)))
 
-    assert not any('"error"' in c for c in out)
+    assert not any(("error" in c if isinstance(c, dict) else '"error"' in c) for c in out)
     assert out[-1] == "data: [DONE]\n\n"
-    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    usage = next(c["usage"] for c in out if isinstance(c, dict) and "usage" in c)
     assert "cost_usd" not in usage
     session._cost_tracker.charge.assert_called_once()
     assert any(record.__dict__.get("event") == "usage_billing_failed" for record in caplog.records)
@@ -853,7 +852,7 @@ async def test_usage_repeated_on_every_chunk_reads_the_spend_once_and_ends_on_th
 
     out = await _consume(session.stream(_aiter(chunks)))
 
-    usages = [json.loads(c[6:])["usage"] for c in out if '"usage"' in c]
+    usages = [c["usage"] for c in out if isinstance(c, dict) and "usage" in c]
     assert [u["completion_tokens"] for u in usages] == [1, 2, 3]
     assert all(u["cost_usd"] == 0.007 for u in usages)
     assert [u["quota"]["spent_usd"] for u in usages] == [1.007, 1.007, 1.007]
@@ -934,14 +933,14 @@ async def test_the_row_the_ledger_and_the_quote_state_one_cost(in_context, annou
     assert calculate_cost(row["usage"], row["pricing"]) == expected
     charged = [call.args[1] for call in op_store.increment_user_cost.call_args_list]
     assert charged == ([] if expected is None else [pytest.approx(expected)])
-    usage = next(json.loads(c[6:])["usage"] for c in out if '"usage"' in c)
+    usage = next(c["usage"] for c in out if isinstance(c, dict) and "usage" in c)
     assert usage.get("cost_usd") == (None if expected is None else pytest.approx(expected))
 
 
 async def test_a_failure_nobody_attributed_names_the_attempt_that_took_over():
     """After a fallback, the error row names the last upstream, not the first."""
 
-    async def _fails_after_a_fallback() -> AsyncIterator[str]:
+    async def _fails_after_a_fallback() -> AsyncIterator[Any]:
         yield _routing_chunk("openai")
         yield _routing_chunk("deepseek", fallback=True)
         exc = RuntimeError("boom")
@@ -1009,7 +1008,7 @@ async def test_a_request_the_upstream_refused_logs_no_stream_failure(
     with caplog.at_level(logging.INFO, logger=_STREAM_LOGGER):
         out = await _consume(session.stream(_raising(_upstream_error(400))))
 
-    assert '"code": 400' in "".join(out)
+    assert any(isinstance(c, dict) and c.get("error", {}).get("code") == 400 for c in out)
     assert not _events(caplog, "stream_failed")
     (refused,) = _events(caplog, "stream_refused")
     assert refused.levelno == logging.INFO

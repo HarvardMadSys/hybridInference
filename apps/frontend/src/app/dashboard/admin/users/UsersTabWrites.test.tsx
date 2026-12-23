@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import toast from 'react-hot-toast';
 import { APIError } from '@/lib/utils/errors';
 import UsersTab from './index';
+import { USERS_SUMMARY_QUERY_KEY } from './hooks/useUsersSummary';
 import {
   approveUser,
   batchApproveUsers,
@@ -189,8 +190,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function renderUsers() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderUsers(client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={client}>
       <UsersTab />
@@ -290,6 +290,25 @@ it('approves on the click and toasts a failure, then approves on the next click'
   expect(approveUser).toHaveBeenCalledTimes(2);
   expect(approveUser).toHaveBeenLastCalledWith('fixture-user');
   expect(toast.error).toHaveBeenCalledTimes(1);
+});
+
+it('reads the summary cards again after a write, as it does the list', async () => {
+  mockList('pending_approval');
+  vi.mocked(approveUser).mockResolvedValue({
+    user_id: 'fixture-user',
+    email: 'fixture@example.test',
+    status: 'active',
+    message: 'ok',
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const summaryKey = [...USERS_SUMMARY_QUERY_KEY, 'USD'];
+  client.setQueryData(summaryKey, {});
+  renderUsers(client);
+
+  const approve = await screen.findByRole('button', { name: 'Approve' });
+  expect(client.getQueryState(summaryKey)?.isInvalidated).toBe(false);
+  fireEvent.click(approve);
+  await waitFor(() => expect(client.getQueryState(summaryKey)?.isInvalidated).toBe(true));
 });
 
 it('shows a failed rejection inside its confirmation instead of a toast', async () => {

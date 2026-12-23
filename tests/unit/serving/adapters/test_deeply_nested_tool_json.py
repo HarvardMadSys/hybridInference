@@ -98,9 +98,9 @@ def test_a_translated_reply_with_such_arguments_can_be_sent(depth):
 
 
 def test_a_translated_stream_with_such_arguments_finishes():
-    def frame(delta: dict, finish: str | None = None) -> bytes:
+    def frame(delta: dict, finish: str | None = None) -> dict:
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
-        return f"data: {json.dumps({'choices': [choice]})}\n\n".encode()
+        return {"choices": [choice]}
 
     def call(index: int, arguments: str) -> dict:
         function = {"name": f"f{index}", "arguments": arguments}
@@ -123,19 +123,30 @@ def test_a_translated_stream_with_such_arguments_finishes():
     assert b"message_stop" in out
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("feed", ["messages", "responses"])
-def test_a_stream_frame_nested_too_deeply_is_skipped(feed):
-    bad = f'data: {{"x": {_nested(200_000)}}}\n\n'
-    good = 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}\n\n'
+async def test_a_stream_frame_nested_too_deeply_is_skipped(feed):
+    adapter = OpenAICompatAdapter(
+        ModelConfig(id="m", name="m", provider="mock", base_url="https://mock.example", api_key="k")
+    )
+
+    async def frames(*_args, **_kwargs):
+        yield f'data: {{"x": {_nested(200_000)}}}\n\n'
+        yield 'data: {"choices": [{"index": 0, "delta": {"content": "answer"}}]}\n\n'
+        yield 'data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}\n\n'
+        yield "data: [DONE]\n\n"
+
+    adapter.http = MagicMock(stream_post=frames)
+    chunks = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
+
     if feed == "messages":
         translator = OpenAIToAnthropicStreamTranslator(model="m")
-        out = b"".join(translator.feed((bad + good).encode())).decode()
+        out = b"".join(event for chunk in chunks for event in translator.feed(chunk)).decode()
     else:
-        out = "".join(
-            ResponsesStreamTranslator(
-                response_id="r", model="m", created_at=0, request_body={}
-            ).feed(bad + good)
+        translator = ResponsesStreamTranslator(
+            response_id="r", model="m", created_at=0, request_body={}
         )
+        out = "".join(event for chunk in chunks for event in translator.feed(chunk))
     assert "answer" in out
 
 
@@ -155,8 +166,15 @@ async def test_an_upstream_frame_nested_too_deeply_does_not_end_the_stream():
 
     adapter.http = MagicMock(stream_post=frames)
     out = [c async for c in adapter.stream_chat_completion([{"role": "user", "content": "x"}])]
-    assert any("answer" in chunk for chunk in out)
-    assert out[-1].strip() == "data: [DONE]"
+    assert any(
+        isinstance(chunk, dict)
+        and any(
+            (choice.get("delta") or {}).get("content") == "answer"
+            for choice in chunk.get("choices") or ()
+        )
+        for chunk in out
+    )
+    assert isinstance(out[-1], str) and out[-1].strip() == "data: [DONE]"
 
 
 @pytest.mark.parametrize("depth", DEPTHS)

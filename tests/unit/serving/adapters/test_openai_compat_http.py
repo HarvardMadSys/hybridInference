@@ -131,7 +131,7 @@ def _chunk(delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
     }
 
 
-async def _stream(adapter: OpenAICompatAdapter, **params: Any) -> list[str]:
+async def _stream(adapter: OpenAICompatAdapter, **params: Any) -> list[dict[str, Any] | str]:
     return [c async for c in adapter.stream_chat_completion(USER, **params)]
 
 
@@ -357,7 +357,7 @@ async def test_a_frame_with_a_tool_call_and_the_finish_ends_the_stream_once(upst
 
     chunks = await _stream(_adapter(upstream))
 
-    data = [json.loads(c[6:]) for c in chunks if "[DONE]" not in c]
+    data = [c for c in chunks if isinstance(c, dict)]
     assert [c["choices"][0]["finish_reason"] for c in data] == [None, "tool_calls"]
     assert "usage" not in data[0]
     assert data[-1]["usage"]["completion_tokens"] == 1
@@ -404,15 +404,22 @@ async def test_a_stream_that_stalls_after_its_first_frame_is_an_error(
         _chunk({"content": " rest"}, "stop"),
         "[DONE]",
     ]
-    seen: list[str] = []
+    seen: list[dict[str, Any] | str] = []
 
     with pytest.raises(UpstreamStreamIdleError) as caught:
         async for chunk in _adapter(upstream).stream_chat_completion(USER):
             seen.append(chunk)
 
     assert caught.value.idle_seconds == pytest.approx(fired_after)
-    assert any("partial" in c for c in seen)
-    assert not any("[DONE]" in c for c in seen)
+    assert any(
+        isinstance(c, dict)
+        and any(
+            "partial" in ((choice.get("delta") or {}).get("content") or "")
+            for choice in c.get("choices") or ()
+        )
+        for c in seen
+    )
+    assert not any(isinstance(c, str) and "[DONE]" in c for c in seen)
 
 
 async def test_a_stream_that_never_sends_its_first_byte_in_time_fails_before_any_output(
@@ -422,7 +429,7 @@ async def test_a_stream_that_never_sends_its_first_byte_in_time_fails_before_any
     monkeypatch.setenv("STREAM_FIRST_BYTE_TIMEOUT_SECONDS", "0.2")
     upstream.first_byte_delay = 1.0
     upstream.frames = [_chunk({"content": "late"}, "stop"), "[DONE]"]
-    seen: list[str] = []
+    seen: list[dict[str, Any] | str] = []
 
     with pytest.raises(asyncio.TimeoutError):
         async for chunk in _adapter(upstream).stream_chat_completion(USER):

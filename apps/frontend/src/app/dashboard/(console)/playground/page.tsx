@@ -22,6 +22,7 @@ import { Markdown } from '@/components/ui/Markdown';
 import { Select } from '@/components/ui/Select';
 import { config } from '@/config/env';
 import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 import { drawInterval } from '@/lib/utils/drawInterval';
 import { sortModelsById } from '@/lib/utils/modelOrder';
 import { ModelPicker, type PlaygroundModel } from './ModelPicker';
@@ -200,32 +201,6 @@ function routingLines(routing: RoutingInfo): string[] {
     lines.push(`failed: ${attempt.endpointId || attempt.provider} (${attempt.errorType})`);
   }
   return lines;
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    if (window.isSecureContext && navigator.clipboard) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Permission denied: fall through to the legacy path.
-  }
-  // A plain-http console (a LAN address) has no async clipboard at all.
-  const el = document.createElement('textarea');
-  el.value = text;
-  el.setAttribute('readonly', '');
-  el.style.position = 'fixed';
-  el.style.opacity = '0';
-  document.body.appendChild(el);
-  el.select();
-  try {
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    el.remove();
-  }
 }
 
 /** From this width Configuration is a panel beside the conversation; below it, a drawer. */
@@ -754,10 +729,12 @@ export default function PlaygroundPage() {
       systemPrompt: sysPrompt,
       temperature: temp,
       maxTokens: maxTok,
+      reasoningEffort,
+      api: sessionApi,
     };
     setSessions((p) => [ns, ...p]);
     setActiveSessionId(id);
-  }, [models, modelId, selectedProvider, sysPrompt, temp, maxTok]);
+  }, [models, modelId, selectedProvider, sysPrompt, temp, maxTok, reasoningEffort, sessionApi]);
 
   const deleteSession = useCallback(
     (id: string) => {

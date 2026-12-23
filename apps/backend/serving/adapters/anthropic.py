@@ -30,7 +30,7 @@ from serving.http import (
     upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
-from serving.stream import done_sentinel, new_completion_id
+from serving.stream import StreamChunk, done_sentinel, new_completion_id
 from serving.utils import context as req_ctx
 from serving.utils.errors import echoed_value
 from serving.utils.logging import get_logger
@@ -46,6 +46,7 @@ from .claude_format import (
     ToolCallAccumulator,
     build_final_usage,
     convert_messages,
+    convert_stop,
     convert_tool_choice,
     convert_tools,
     extract_system,
@@ -998,7 +999,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = validated["stop"]
+            payload["stop_sequences"] = convert_stop(validated["stop"])
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])
@@ -1032,13 +1033,13 @@ class AnthropicAdapter(BaseAdapter):
 
     async def stream_chat_completion(
         self, messages: list[dict[str, Any]], **params: Any
-    ) -> AsyncGenerator[str, None]:
+    ) -> AsyncGenerator[StreamChunk, None]:
         """Execute a streaming chat completion request.
 
         Translates OpenAI-format input to Anthropic SSE upstream format and
         converts Anthropic SSE events to OpenAI-compatible delta chunks.
 
-        Yields SSE-formatted chunks compatible with OpenAI clients.
+        Yields structured chunk dicts and the terminal ``[DONE]`` sentinel.
         """
         validated = self.validate_params(params)
         # One id for every chunk this stream builds, not a uuid4 per frame.
@@ -1065,7 +1066,7 @@ class AnthropicAdapter(BaseAdapter):
             payload["top_k"] = params["top_k"]
 
         if "stop" in validated:
-            payload["stop_sequences"] = validated["stop"]
+            payload["stop_sequences"] = convert_stop(validated["stop"])
 
         if params.get("tools") and self.config.supports_tools:
             converted_tools = convert_tools(params["tools"])
@@ -1146,7 +1147,7 @@ class AnthropicAdapter(BaseAdapter):
 
         # Always emit final usage chunk and [DONE] after upstream closes,
         # even if message_stop was never received (truncated upstream).
-        completed_tools = accum.get_completed()
+        completed_tools = accum.get_completed(finish_reason)
         if completed_tools:
             yield self.format_tool_chunk(completed_tools, self.config.id)
             # Do NOT override a "length" finish: a tool call truncated at
@@ -1171,7 +1172,7 @@ class AnthropicAdapter(BaseAdapter):
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             "usage": usage_obj,
         }
-        yield f"data: {json.dumps(final_chunk)}\n\n"
+        yield final_chunk
         yield done_sentinel()
 
     # ------------------------------------------------------------------

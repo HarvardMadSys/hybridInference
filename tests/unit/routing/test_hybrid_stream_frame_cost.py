@@ -1,26 +1,25 @@
-"""The hybrid streaming path parses only the frames that can carry ``_routing``.
+"""The hybrid streaming path inspects and tags structured chunks with zero JSON work.
 
-Every chunk of a stream served through ``HybridRouter`` used to be parsed as
-JSON two or three times -- once to remember the dispatch, once to decide whether
-the client could see it, once to tag it with its backend -- although nearly all
-of them are content deltas carrying nothing either step reads. The frame helpers
-now skip a frame whose text cannot hold the key, and the dispatch record stops
-reading content once the stream is committed.
+Every chunk of a stream served through ``HybridRouter`` is a structured ``dict``
+(with non-JSON SSE control lines such as ``"data: [DONE]\\n\\n"`` passed
+through as ``str``). Neither the frame helpers nor ``HybridRouter`` parses or
+re-serializes JSON for content or routing chunks.
 
-What must not change: which frames are visible, how frames are tagged (and that
-every other frame goes out byte for byte), and the dispatch record that routes
-feedback -- including a routing frame that arrives after the content.
+What must hold: which chunks are client-visible, how ``_routing`` dicts are
+tagged without mutating inputs (while every other chunk goes out untouched),
+and that zero ``json.loads`` or ``json.dumps`` calls occur across the entire
+hybrid streaming path.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from routing import hybrid_stream_frames as frames_module, pool_attempts as attempts_module
 from routing.decisions import RoutingDecision
 from routing.hybrid import HybridRouter
 from routing.hybrid_stream_frames import carries_routing, is_client_visible, tag_backend_chunk
@@ -32,92 +31,132 @@ _MODEL_ID = "frames-model"
 _MESSAGES = [{"role": "user", "content": "hi"}]
 
 
-def _frame(payload: Any) -> str:
-    return f"data: {json.dumps(payload)}\n\n"
-
-
-# Every shape a stream can carry, the awkward ones included.
-_CORPUS: list[Any] = [
-    _frame({"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:a"}}),
-    _frame({"choices": [], "usage": {"prompt_tokens": 1}, "_routing": {"upstream_cost_usd": 0.1}}),
-    _frame({"choices": [], "_routing": "not-a-dict"}),
-    _frame({"choices": [{"delta": {"content": "hello"}}]}),
-    _frame({"choices": [{"delta": {"content": 'quoting "_routing" in prose'}}]}),
-    _frame({"model": "_routing", "choices": []}),
-    _frame([1, 2, 3]),
-    "data: [DONE]\n\n",
-    'data: {"choices": [], "_routing": {"provider": broken}\n\n',
-    "data: not json at all\n\n",
-    "",
-    b'data: {"choices": [], "_routing": {}}\n\n',
-    {"choices": [], "_routing": {"provider": "p"}},
+# Every shape a stream can carry, the awkward ones included:
+# (chunk, expected_carries_routing, expected_visible, expected_tagged_or_same)
+_CORPUS: list[tuple[Any, bool, bool, Any]] = [
+    (
+        {"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:a"}},
+        True,
+        False,
+        {"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:a", "backend": "cloud"}},
+    ),
+    (
+        {"choices": [], "usage": {"prompt_tokens": 1}, "_routing": {"upstream_cost_usd": 0.1}},
+        True,
+        True,
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 1},
+            "_routing": {"upstream_cost_usd": 0.1, "backend": "cloud"},
+        },
+    ),
+    (
+        {"choices": [], "_routing": {"provider": "p", "backend": "local"}},
+        True,
+        False,
+        {"choices": [], "_routing": {"provider": "p", "backend": "local"}},
+    ),
+    (
+        {"choices": [], "_routing": "not-a-dict"},
+        True,
+        False,
+        {"choices": [], "_routing": "not-a-dict"},
+    ),
+    (
+        {"choices": [{"delta": {"content": "hello"}}]},
+        False,
+        True,
+        {"choices": [{"delta": {"content": "hello"}}]},
+    ),
+    (
+        {"choices": [{"delta": {"content": 'quoting "_routing" in prose'}}]},
+        False,
+        True,
+        {"choices": [{"delta": {"content": 'quoting "_routing" in prose'}}]},
+    ),
+    (
+        {"model": "_routing", "choices": []},
+        False,
+        True,
+        {"model": "_routing", "choices": []},
+    ),
+    ([1, 2, 3], False, True, [1, 2, 3]),
+    ("data: [DONE]\n\n", False, True, "data: [DONE]\n\n"),
+    (
+        'data: {"choices": [], "_routing": {"provider": "p"}}\n\n',
+        False,
+        True,
+        'data: {"choices": [], "_routing": {"provider": "p"}}\n\n',
+    ),
+    (
+        'data: {"choices": [], "_routing": {"provider": broken}\n\n',
+        False,
+        True,
+        'data: {"choices": [], "_routing": {"provider": broken}\n\n',
+    ),
+    ("data: not json at all\n\n", False, True, "data: not json at all\n\n"),
+    ("", False, True, ""),
+    (
+        b'data: {"choices": [], "_routing": {}}\n\n',
+        False,
+        True,
+        b'data: {"choices": [], "_routing": {}}\n\n',
+    ),
 ]
 
 
-def _reference_is_client_visible(chunk: Any) -> bool:
-    """The helper as it was before the pre-check."""
-    if not isinstance(chunk, str) or not chunk.startswith("data: "):
-        return True
-    raw = chunk[6:].strip()
-    if raw == "[DONE]":
-        return True
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return True
-    if not isinstance(payload, dict):
-        return True
-    if "_routing" not in payload:
-        return True
-    return bool(payload.get("choices")) or payload.get("usage") is not None
-
-
-def _reference_tag_backend_chunk(chunk: Any, backend_name: str) -> Any:
-    """The helper as it was before the pre-check."""
-    if not isinstance(chunk, str) or not chunk.startswith("data: "):
-        return chunk
-    raw = chunk[6:].strip()
-    if raw == "[DONE]":
-        return chunk
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        return chunk
-    if not isinstance(payload, dict):
-        return chunk
-    routing = payload.get("_routing")
-    if not isinstance(routing, dict):
-        return chunk
-    routing.setdefault("backend", backend_name)
-    return f"data: {json.dumps(payload)}\n\n"
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("chunk", "expected_carries", "expected_visible", "_expected_tagged"),
+    _CORPUS,
+    ids=[repr(entry[0]) for entry in _CORPUS],
+)
+def test_visibility_and_routing_detection(
+    chunk, expected_carries, expected_visible, _expected_tagged
+):
+    assert carries_routing(chunk) is expected_carries
+    assert is_client_visible(chunk) is expected_visible
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("chunk", _CORPUS, ids=repr)
-def test_visibility_is_unchanged(chunk):
-    assert is_client_visible(chunk) == _reference_is_client_visible(chunk)
+@pytest.mark.parametrize(
+    ("chunk", "_expected_carries", "_expected_visible", "expected_tagged"),
+    _CORPUS,
+    ids=[repr(entry[0]) for entry in _CORPUS],
+)
+def test_tagging_preserves_behavior_without_mutating_input(
+    chunk, _expected_carries, _expected_visible, expected_tagged
+):
+    original = copy.deepcopy(chunk)
+    tagged = tag_backend_chunk(chunk, "cloud")
+    assert tagged == expected_tagged
+    assert chunk == original
+    if not (isinstance(chunk, dict) and isinstance(chunk.get("_routing"), dict)):
+        assert tagged is chunk
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("chunk", _CORPUS, ids=repr)
-def test_tagging_is_unchanged(chunk):
-    expected = _reference_tag_backend_chunk(
-        json.loads(json.dumps(chunk)) if isinstance(chunk, dict) else chunk, "cloud"
-    )
-    assert tag_backend_chunk(chunk, "cloud") == expected
-
-
-@pytest.mark.unit
-def test_a_content_frame_is_not_parsed(monkeypatch):
+def test_helpers_perform_zero_json_work_on_content_and_routing_chunks(monkeypatch):
     def refuse(*args, **kwargs):
-        raise AssertionError("a content frame was parsed")
+        raise AssertionError("structured chunk triggered JSON parsing or encoding")
 
-    monkeypatch.setattr(frames_module.json, "loads", refuse)
-    content = _frame({"choices": [{"delta": {"content": "hello"}}]})
+    monkeypatch.setattr(json, "loads", refuse)
+    monkeypatch.setattr(json, "dumps", refuse)
 
+    content = {"choices": [{"delta": {"content": "hello"}}]}
     assert not carries_routing(content)
     assert is_client_visible(content) is True
     assert tag_backend_chunk(content, "cloud") is content
+
+    routing = {"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:a"}}
+    assert carries_routing(routing) is True
+    assert is_client_visible(routing) is False
+    tagged = tag_backend_chunk(routing, "cloud", stamp=lambda r: r.update({"extra": True}))
+    assert tagged == {
+        "choices": [],
+        "_routing": {"provider": "p", "endpoint_id": "m:a", "backend": "cloud", "extra": True},
+    }
+    assert routing["_routing"] == {"provider": "p", "endpoint_id": "m:a"}
 
 
 # ---------------------------------------------------------------------------
@@ -138,10 +177,10 @@ class _ForceBackend:
 
 @dataclass
 class _ScriptedBackend:
-    """Streams a fixed list of frames and records the observations it is given."""
+    """Streams a fixed list of chunks and records the observations it is given."""
 
     backend_name: str
-    frames: tuple[str, ...] = ()
+    frames: tuple[dict[str, Any] | str, ...] = ()
     observations: list[str] = field(default_factory=list)
 
     @property
@@ -151,7 +190,9 @@ class _ScriptedBackend:
     async def chat_completion(self, model_id, messages, **kwargs) -> dict[str, Any]:
         raise AssertionError("not used")
 
-    async def stream_chat_completion(self, model_id, messages, **kwargs) -> AsyncGenerator[str]:
+    async def stream_chat_completion(
+        self, model_id, messages, **kwargs
+    ) -> AsyncGenerator[dict[str, Any] | str]:
         for frame in self.frames:
             yield frame
 
@@ -168,13 +209,15 @@ class _ScriptedBackend:
         return True
 
 
-def _stream_frames(content_chunks: int, *, trailing: dict[str, Any] | None = None) -> tuple:
-    frames = [_frame({"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:primary"}})]
-    frames += [
-        _frame({"choices": [{"delta": {"content": f"t{i}"}}]}) for i in range(content_chunks)
+def _stream_frames(
+    content_chunks: int, *, trailing: dict[str, Any] | None = None
+) -> tuple[dict[str, Any] | str, ...]:
+    frames: list[dict[str, Any] | str] = [
+        {"choices": [], "_routing": {"provider": "p", "endpoint_id": "m:primary"}}
     ]
+    frames += [{"choices": [{"delta": {"content": f"t{i}"}}]} for i in range(content_chunks)]
     if trailing is not None:
-        frames.append(_frame({"choices": [], "_routing": trailing}))
+        frames.append({"choices": [], "_routing": trailing})
     frames.append("data: [DONE]\n\n")
     return tuple(frames)
 
@@ -190,28 +233,36 @@ async def _drain(router: HybridRouter, request_id: str) -> list[Any]:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_parsing_does_not_grow_with_the_stream(monkeypatch):
-    calls = {"loads": 0}
+async def test_hybrid_router_performs_zero_json_parses_or_encodes(monkeypatch):
+    calls = {"loads": 0, "dumps": 0}
     real_loads = json.loads
+    real_dumps = json.dumps
 
-    def counting(*args, **kwargs):
+    def counting_loads(*args, **kwargs):
         calls["loads"] += 1
         return real_loads(*args, **kwargs)
 
-    monkeypatch.setattr(frames_module.json, "loads", counting)
-    # The dispatch record's parsing, which the attempt runner now does.
-    monkeypatch.setattr(attempts_module.json, "loads", counting)
+    def counting_dumps(*args, **kwargs):
+        calls["dumps"] += 1
+        return real_dumps(*args, **kwargs)
 
-    counts = []
-    for content_chunks in (10, 200):
+    monkeypatch.setattr(json, "loads", counting_loads)
+    monkeypatch.setattr(json, "dumps", counting_dumps)
+
+    for content_chunks, trailing in (
+        (10, None),
+        (200, {"provider": "p", "endpoint_id": "m:primary", "upstream_cost_usd": 0.1}),
+    ):
         calls["loads"] = 0
-        cloud = _ScriptedBackend("cloud", frames=_stream_frames(content_chunks))
+        calls["dumps"] = 0
+        cloud = _ScriptedBackend("cloud", frames=_stream_frames(content_chunks, trailing=trailing))
         router = HybridRouter(
             policy=_ForceBackend("cloud"), local=_ScriptedBackend("local"), cloud=cloud
         )
         chunks = await _drain(router, f"req-{content_chunks}")
-        assert len(chunks) == content_chunks + 2
-        counts.append(calls["loads"])
-
-    # Only the routing frame is parsed (to remember, to test, to tag), however long the answer.
-    assert counts[0] == counts[1] <= 3
+        expected_len = content_chunks + (3 if trailing is not None else 2)
+        assert len(chunks) == expected_len
+        assert chunks[0]["_routing"]["backend"] == "cloud"
+        if trailing is not None:
+            assert chunks[-2]["_routing"]["backend"] == "cloud"
+        assert calls == {"loads": 0, "dumps": 0}

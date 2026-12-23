@@ -11,6 +11,8 @@ whom to contact, and quotes user-controlled text escaped in the HTML part.
 from __future__ import annotations
 
 import ssl
+from email.header import decode_header, make_header
+from email.utils import getaddresses
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar
 
@@ -100,6 +102,20 @@ def test_a_delivery_failure_is_reported_not_raised(smtp):
     smtp.fail_with = OSError("connection reset")
 
     assert email_mod.send_email("owner@example.com", "Hi", "<p>x</p>", "x") is False
+
+
+@pytest.mark.parametrize("name", ["Acme", "自由推理", "Acme, Inc.", 'The "Acme" Gateway', ""])
+def test_any_sender_name_leaves_one_readable_sender_address(smtp, monkeypatch, name):
+    monkeypatch.setattr(email_mod.settings, "smtp_from_name", name)
+
+    assert email_mod.send_email("owner@example.com", "Hi", "<p>x</p>", "x") is True
+
+    [msg] = smtp.sent
+    # As it goes over the wire: the address is read before any decoding.
+    [header] = [line for line in msg.as_string().splitlines() if line.startswith("From: ")]
+    [(shown, address)] = getaddresses([header.removeprefix("From: ")])
+    assert address == "noreply@acme.test"
+    assert str(make_header(decode_header(shown))) == name
 
 
 # --- the notices -----------------------------------------------------------------

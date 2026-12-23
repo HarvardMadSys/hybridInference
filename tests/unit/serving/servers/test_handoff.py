@@ -617,15 +617,14 @@ async def test_the_playground_badge_wrapper_closes_the_stream_it_wraps():
 # -- Responses: the events own the chat stream they re-frame ----------------------------
 
 
-def _chat_frame(text: str) -> str:
-    chunk = {
+def _chat_frame(text: str) -> dict[str, Any]:
+    return {
         "id": "chatcmpl-1",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "m",
         "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
     }
-    return f"data: {json.dumps(chunk)}\n\n"
 
 
 class _Session:
@@ -822,7 +821,7 @@ async def _responses_route(chat_stream):
     from serving.servers.routers import responses
 
     events = responses._response_events(
-        chat_stream.frames(),
+        chat_stream.chunks(),
         response_store=None,
         body={"model": "m"},
         model="m",

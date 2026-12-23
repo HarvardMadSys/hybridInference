@@ -60,6 +60,7 @@ from serving.adapters.anthropic_translator import (
     ROUTING_SINK_KEY,
     OpenAIToAnthropicStreamTranslator,
     UntranslatableRequest,
+    has_unreadable_document,
     merge_stream_routing_chunk,
     normalize_inline_system,
     openai_response_to_anthropic,
@@ -914,12 +915,7 @@ class _RoutedMessagesDispatcher:
         async with contextlib.aclosing(upstream) as upstream_iter:
             try:
                 async for openai_chunk in upstream_iter:
-                    data = (
-                        openai_chunk.encode("utf-8")
-                        if isinstance(openai_chunk, str)
-                        else openai_chunk
-                    )
-                    frames = list(translator.feed(data))
+                    frames = list(translator.feed(openai_chunk))
                     if usage_sink is not None:
                         if translator.routing is not None:
                             usage_sink[ROUTING_SINK_KEY] = translator.routing
@@ -2632,6 +2628,14 @@ def _text_block_problem(blocks: Any, where: str) -> str | None:
     return None
 
 
+def _unreadable_document_message(model_id: str) -> str:
+    """The 400 for a document an OpenAI-compatible model has no text of."""
+    return (
+        f"Model '{model_id}' reads documents as text only, not from a PDF, URL or file source: "
+        "send the document's text instead"
+    )
+
+
 #: The answer to a body nested too deeply to copy (:func:`_copy_of`).
 _NESTED_TOO_DEEPLY = "Request body is nested too deeply"
 
@@ -3676,6 +3680,21 @@ async def execute_messages(
         if services.dispatch is not None
         else router_exec.endpoint_health_registry
     )
+    if adapter.native_format == "openai" and has_unreadable_document(body):
+        # Before the claim, as the refusals below, so a streamed request gets a 400 too.
+        unreadable = _unreadable_document_message(model_id)
+        if carry is None:
+            _log_rejection(  # its row is written after the 4xx is sent
+                ctx,
+                services,
+                status_code=400,
+                error_code="invalid_request",
+                reason=unreadable,
+                user=user_ctx,
+                model_id=model_id,
+                prompt=body.get("messages") or "",
+            )
+        return _messages_error(400, unreadable)
     owns_endpoint_lifecycle = dispatcher is None
     dispatch_target: Any = dispatcher if dispatcher is not None else adapter
     dispatch_endpoint_id = endpoint_id_for_adapter(adapter)
@@ -4995,9 +5014,15 @@ async def anthropic_count_tokens(
                 req_ctx.mark_model_not_found()
                 raise HTTPException(404, model_not_found_detail(model_id, user_ctx=user_ctx))
         else:
-            await _resolve(
+            _canonical, route, _adapter = await _resolve(
                 model_id, router_exec, user_ctx, model_visibility_resolver, for_dispatch=False
             )
+            # /v1/messages refuses this body on every route of the model, so no
+            # count of it would be right. A native route reads the document.
+            if has_unreadable_document(body) and all(
+                entry[0].native_format == "openai" for entry in route.adapters
+            ):
+                return _anthropic_error(400, _unreadable_document_message(model_id))
     except HTTPException as exc:
         # Visibility check only, and _resolve's messages are static contract
         # text; see the note on the same call in the messages handler.

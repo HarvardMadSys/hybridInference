@@ -146,7 +146,8 @@ async def test_unresolved_identity_stays_nonsticky_after_stream_abandonment(monk
 
     stream = adapter.stream_chat_completion([{"role": "user", "content": "hi"}])
     first_chunk = await asyncio.wait_for(stream.__anext__(), timeout=1)
-    assert "first" in first_chunk
+    assert isinstance(first_chunk, dict)
+    assert first_chunk["choices"][0]["delta"]["content"] == "first"
     assert adapter._key_pool is not None
     assert adapter._key_pool.affinity_count() == 0
 

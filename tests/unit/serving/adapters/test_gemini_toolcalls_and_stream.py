@@ -65,12 +65,9 @@ async def test_stream_survives_frames_without_candidates():
     text_pieces: list[str] = []
     # Must complete without raising NameError/IndexError.
     async for chunk in adapter.stream_chat_completion([{"role": "user", "content": "hi"}]):
-        raw = chunk[6:] if chunk.startswith("data: ") else chunk
-        raw = raw.strip()
-        if not raw or raw == "[DONE]":
+        if not isinstance(chunk, dict):
             continue
-        obj = json.loads(raw)
-        for choice in obj.get("choices", []):
+        for choice in chunk.get("choices", []):
             content = choice.get("delta", {}).get("content")
             if content:
                 text_pieces.append(content)

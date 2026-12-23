@@ -174,6 +174,14 @@ async def test_sampling_parameters_reach_the_upstream_clamped(upstream, kind, mo
 
 
 @pytest.mark.parametrize(("kind", "mode"), PATHS)
+async def test_a_bare_stop_string_is_sent_as_a_list(upstream, kind, mode):
+    """OpenAI's ``stop`` may be a string; Anthropic refuses a ``stop_sequences`` that is one."""
+    await _send(kind, mode, upstream, USER, stop="END")
+
+    assert upstream.sent["stop_sequences"] == ["END"]
+
+
+@pytest.mark.parametrize(("kind", "mode"), PATHS)
 async def test_system_messages_become_the_system_prompt(upstream, kind, mode):
     await _send(
         kind,
@@ -434,15 +442,20 @@ async def test_an_error_event_mid_stream_fails_the_stream(upstream):
         delta,
         {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}},
     ]
-    chunks: list[str] = []
+    chunks: list[dict[str, Any] | str] = []
 
     with pytest.raises(UpstreamStreamError, match="Overloaded") as raised:
         async for chunk in _adapter("anthropic", upstream).stream_chat_completion(USER):
             chunks.append(chunk)
 
     assert raised.value.status == 529
-    assert "Partial ans" in "".join(chunks)
-    assert "finish_reason" not in "".join(chunks).replace('"finish_reason": null', "")
+    data = _data_chunks(chunks)
+    assert any(
+        "Partial ans" in ((c["choices"][0].get("delta") or {}).get("content") or "")
+        for c in data
+        if c.get("choices")
+    )
+    assert all(c["choices"][0].get("finish_reason") is None for c in data if c.get("choices"))
 
 
 async def test_a_vertex_error_body_is_raised_not_returned_as_text(upstream):
@@ -483,12 +496,8 @@ async def test_an_anthropic_stream_refused_upfront_is_classified_like_a_reply(up
     assert "cannot identify image file" in caught.value.error_body
 
 
-def _data_chunks(chunks: list[str]) -> list[dict[str, Any]]:
-    return [
-        json.loads(chunk[len("data: ") :])
-        for chunk in chunks
-        if chunk.startswith("data: ") and "[DONE]" not in chunk
-    ]
+def _data_chunks(chunks: list[dict[str, Any] | str]) -> list[dict[str, Any]]:
+    return [chunk for chunk in chunks if isinstance(chunk, dict)]
 
 
 async def test_an_anthropic_tool_stream_ends_with_tool_calls_and_cache_usage(upstream):
@@ -549,10 +558,10 @@ async def test_an_anthropic_tool_stream_ends_with_tool_calls_and_cache_usage(ups
         "cache_read_tokens": 100,
         "cache_write_tokens": 20,
     }
-    assert chunks[-1].strip() == "data: [DONE]"
+    assert isinstance(chunks[-1], str) and chunks[-1].strip() == "data: [DONE]"
 
 
-def _tool_events(stop_reason: str | None) -> list[dict[str, Any]]:
+def _tool_events(stop_reason: str | None, partial_json: str = "{}") -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = [
         {"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 0}}},
         {
@@ -563,7 +572,7 @@ def _tool_events(stop_reason: str | None) -> list[dict[str, Any]]:
         {
             "type": "content_block_delta",
             "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": "{}"},
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
         },
         {"type": "content_block_stop", "index": 0},
     ]
@@ -594,3 +603,44 @@ async def test_an_anthropic_stream_with_a_tool_call_says_so(upstream, stop_reaso
     chunks = [c async for c in _adapter("anthropic", upstream).stream_chat_completion(USER)]
 
     assert _data_chunks(chunks)[-1]["choices"][0]["finish_reason"] == finish_reason
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "arguments"),
+    [("tool_use", "{}"), (None, "{}"), ("max_tokens", "")],
+    ids=["tool-use", "no-stop-reason", "max-tokens"],
+)
+async def test_a_streamed_call_without_arguments_carries_an_empty_object(
+    upstream, stop_reason, arguments
+):
+    """Such a call streams one empty fragment; ``""`` is not JSON a client can parse."""
+    upstream.sse = _tool_events(stop_reason, partial_json="")
+
+    chunks = [c async for c in _adapter("anthropic", upstream).stream_chat_completion(USER)]
+
+    [call] = [
+        call
+        for chunk in _data_chunks(chunks)
+        for call in chunk["choices"][0]["delta"].get("tool_calls") or []
+    ]
+    assert call["function"] == {"name": "weather", "arguments": arguments}
+
+
+@pytest.mark.parametrize("mode", ["chat", "stream"])
+@pytest.mark.parametrize(
+    ("stop_reason", "finish_reason"),
+    [("refusal", "content_filter"), ("model_context_window_exceeded", "length")],
+)
+async def test_an_unfinished_answer_does_not_end_with_stop(
+    upstream, mode, stop_reason, finish_reason
+):
+    adapter = _adapter("anthropic", upstream)
+    if mode == "chat":
+        upstream.reply = _message_reply(stop_reason=stop_reason)
+        final = await adapter.chat_completion(USER)
+    else:
+        upstream.sse = _text_events()
+        upstream.sse[-2]["delta"]["stop_reason"] = stop_reason
+        final = _data_chunks([c async for c in adapter.stream_chat_completion(USER)])[-1]
+
+    assert final["choices"][0]["finish_reason"] == finish_reason

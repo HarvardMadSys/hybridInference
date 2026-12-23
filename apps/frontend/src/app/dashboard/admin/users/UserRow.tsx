@@ -4,10 +4,10 @@ import { CHECKBOX } from '@/components/features/admin/adminStyles';
 import { useMoney } from '@/lib/hooks/useMoney';
 import { SpendCells } from '@/components/features/console-shared/SpendCells';
 import { StatusPill } from '@/components/features/console-shared/StatusPill';
-import { moneyAmount } from '@/lib/utils/money';
 import { isAnomalous } from './lib/anomaly';
 import { bandStyle } from './lib/automation';
 import { cacheHitRatio, formatHitRatio } from './lib/cacheHit';
+import { trendCosts } from './lib/costHistory';
 import { ROLE_STYLE, STATUS_STYLE } from './ui';
 import { NoteIcon } from './UserDetailPanel';
 import { LabelChip } from '@/components/features/admin/LabelChip';
@@ -23,7 +23,7 @@ import { userAccountLabel } from '@/lib/utils/userLabel';
 
 interface UserRowProps {
   user: User;
-  history: CostHistoryPoint[] | undefined; // 7d
+  history: CostHistoryPoint[] | undefined; // today and the 7 days before
   turns: UserTurnAverages | undefined;
   askQuestion: UserAskQuestionFraction | undefined;
   automation: UserAutomationScore | undefined;
@@ -107,15 +107,8 @@ export function UserRow({
   const today = money.amount(user, 'usage_today') ?? 0;
   const month = money.amount(user, 'usage_month') ?? 0;
   const alltime = money.amount(user, 'usage_alltime') ?? 0;
-  // Exclude today's data point: cost-history is returned ascending and includes
-  // today. The anomaly rule compares today vs the *prior* 7-day average, so we
-  // must drop the last point (today) before passing to isAnomalous.
   const todayIso = new Date().toISOString().slice(0, 10);
-  const prior = (history ?? [])
-    .filter((p) => p.day < todayIso)
-    .slice(-7)
-    .map((p) => Number(p.cost_usd));
-  const anomalous = isAnomalous(Number(user.usage_today_usd), prior);
+  const anomalous = user.status === 'active' && isAnomalous(history ?? [], todayIso);
   const compact = density === 'compact';
   const rowHeight = compact ? 'h-10' : 'h-14';
   const edge = (id: ColumnId) => (groupStarts.has(id) ? 'border-l border-gray-100' : '');
@@ -314,7 +307,7 @@ export function UserRow({
           amount: today,
           text: money.value(user, 'usage_today', { maximumFractionDigits: 2 }),
         }}
-        trend={(history ?? []).map((point) => moneyAmount(point, 'cost'))}
+        trend={trendCosts(history ?? [], todayIso)}
         trendLabel="7-day cost trend"
         month={{
           amount: month,

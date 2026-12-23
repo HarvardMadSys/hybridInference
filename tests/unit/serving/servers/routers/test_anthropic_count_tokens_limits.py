@@ -147,3 +147,24 @@ def test_count_tokens_counts_the_thinking_sent_back():
     )
 
     assert with_thinking - without >= 100
+
+
+def test_count_tokens_counts_a_document_sent_as_text():
+    text = "Refunds are paid within five working days of the request. " * 20
+    with_document = _body()
+    with_document["messages"] = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "document", "source": {"type": "text", "data": text}},
+                {"type": "text", "text": "Sum it up."},
+            ],
+        }
+    ]
+    as_text = _body()
+    as_text["messages"] = [{"role": "user", "content": f"{text}\n\nSum it up."}]
+
+    counted = anthropic_messages._count_request_tokens(with_document)
+
+    assert counted == anthropic_messages._count_request_tokens(as_text)
+    assert counted >= 200

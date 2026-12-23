@@ -9,6 +9,7 @@ FixedRouter.
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
@@ -81,18 +82,16 @@ async def test_a_stopped_watch_ignores_every_report():
 # ----------------------------------------------------- awaiting the first token
 
 
-def _chunk(content: str | None = None, role: str | None = None) -> str:
-    import json
-
+def _chunk(content: str | None = None, role: str | None = None) -> dict[str, Any]:
     delta: dict[str, str] = {}
     if role is not None:
         delta["role"] = role
     if content is not None:
         delta["content"] = content
-    return f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n"
+    return {"choices": [{"index": 0, "delta": delta}]}
 
 
-async def _stream(*chunks: str, stall_after: int | None = None, closed: list | None = None):
+async def _stream(*chunks: Any, stall_after: int | None = None, closed: list | None = None):
     try:
         for index, chunk in enumerate(chunks):
             if stall_after is not None and index == stall_after:

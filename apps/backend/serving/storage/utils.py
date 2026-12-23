@@ -30,6 +30,11 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+def like_escape(text: str) -> str:
+    """*text* with the ``LIKE`` wildcards and the backslash escape taken literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 # User-role messages that coding agents -- Claude Code especially -- inject
 # into the conversation but the human never typed. They arrive wrapped in one of
 # these XML-ish tags (harness context, reminders, environment dumps, slash
