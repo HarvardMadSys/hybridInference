@@ -239,8 +239,8 @@ _STRUCTURED_LOG_KEYS = (
     "handoff_in_flight",
     "handoff_refused_after_seal",
     # A model whose local route is kept by an admission process beside its
-    # engine (routing/nimbus.py, and the Messages surface). ``route_offload`` says which ``router`` and
-    # ``surface`` sent a request to the cloud; after a decline, the process's
+    # engine (routing/nimbus.py, and the Messages surface). ``route_offload``
+    # says which ``router`` and ``surface`` sent a request to the cloud; after a decline, the process's
     # own id for it (``engine_request_id``) and the first-token budget it had
     # left (``ttft_left_ms``); or what in the request the route could not serve
     # as asked (``unsupported``). ``engine_admission_sent``

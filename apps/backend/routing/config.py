@@ -212,7 +212,7 @@ def _drop_unset_deployments(expanded: dict[str, Any]) -> dict[str, Any]:
             models = entry.get("models") if isinstance(entry, dict) else None
             log = _logger.warning if _first_sighting(section, models) else _logger.debug
             log(
-                "routing.yaml %s entry has unset/blank endpoint; dropping it. "
+                "The routing policy's %s entry has unset/blank endpoint; dropping it. "
                 "Check the env var for this endpoint. Orphaned models: %s",
                 section,
                 models or "(none)",

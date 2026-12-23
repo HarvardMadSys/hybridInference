@@ -5,7 +5,7 @@ Each routing strategy lives in a sibling module (``fixed.py``, ``routewise.py``,
 ``register_strategy(name)((Router, Params))`` at import time.
 
 ``build_router(name, params_dict)`` is the single dispatch point used by
-``ModelRouterRegistry`` to translate a YAML ``router: <name>`` declaration
+``ModelRouterRegistry`` to translate a model's ``router: <name>``
 into a concrete ``RouterProtocol`` implementation.
 
 Import-order contract:

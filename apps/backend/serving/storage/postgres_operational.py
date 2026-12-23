@@ -6063,10 +6063,7 @@ class PostgresOperationalStore(
 
         **The predicate is the enforcer's** — ``spend +
         ESTIMATED_REQUEST_COST_USD > quota``, on the constants of
-        :mod:`serving.quota`. Both doors, a grant and an API key, count the
-        same estimate; ``verify_api_key`` keeps its own copy of the default an
-        unset quota stands for, which must stay equal to
-        :data:`serving.quota.DEFAULT_DAILY_QUOTA_USD`.
+        :mod:`serving.quota`, which both doors, a grant and an API key, use.
 
         Note also that a user can appear here *just under* their cap (19.991
         against 20.00): that is not an off-by-one, it is the optimistic

@@ -194,7 +194,7 @@ _AUTH_ALERT_COOLDOWN_SEC = 300
 # comparison the breaker needs.
 _MIN_ALERT_GAP_SEC = MIN_ALERT_GAP.total_seconds()
 
-# The ``state_changes.circuit_open`` block of alerts.yaml, installed at startup
+# The ``state_changes.circuit_open`` block of the alert rules, installed at startup
 # by ``serving.servers.bootstrap`` and read here on every page. Four fields
 # matter to this module:
 #
@@ -208,7 +208,7 @@ _MIN_ALERT_GAP_SEC = MIN_ALERT_GAP.total_seconds()
 #   window running dry.
 # ``enabled`` — whether the circuit-open page is raised at all.
 # ``cooldown_sec`` — the spacing between repeats of one provider's page, which
-#   until now was a literal 300 here and ignored whatever alerts.yaml asked for.
+#   until now was a literal 300 here and ignored whatever the alert rules asked for.
 # ``settle_sec`` — how long a circuit must stay closed before its incident
 #   closes and "Recovered" is posted, so a flapping endpoint is one incident.
 

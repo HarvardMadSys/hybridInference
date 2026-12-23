@@ -1735,7 +1735,7 @@ def register_from_models_document(
                 # pair as an override provider and switch to local quota state.
                 #
                 # setdefault, not assignment: an explicit route_metadata in the
-                # The catalog is the operator declaring the upstream themselves, which
+                # catalog is the operator declaring the upstream themselves, which
                 # is how the override-provider quota pattern is configured
                 # (route_provider != upstream_provider). Overwriting it here
                 # would silently undo that declaration.

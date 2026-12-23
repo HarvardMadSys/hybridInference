@@ -99,7 +99,7 @@ class RouterRuntimeOverride:
 
 
 class ModelRouterRegistry:
-    """Maps ``model_id -> RouterProtocol`` via per-model YAML configuration.
+    """Maps ``model_id -> RouterProtocol`` from each model's catalog entry.
 
     Args:
         models_config: Mapping ``{model_id: per_model_dict}``.  Each
