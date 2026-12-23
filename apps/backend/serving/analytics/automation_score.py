@@ -137,7 +137,8 @@ _CLIENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"cursor[-_ ]?(?:ide|agent|cli)?/", re.I), "cursor"),
     (re.compile(r"aider/", re.I), "aider"),
     (re.compile(r"continue/", re.I), "continue"),
-    (re.compile(r"codex[-_ ]?cli/", re.I), "codex"),
+    # Codex names itself `codex_cli_rs/`, `codex-tui/`, `Codex Desktop/` and so on.
+    (re.compile(r"^codex[-_ ]|codex[-_ ]?cli/", re.I), "codex"),
     (re.compile(r"openai[-_ ]?python/|openai/python", re.I), "openai-python"),
     (re.compile(r"openai[-_ ]?node/|openai/(?:javascript|js)\b", re.I), "openai-node"),
     (re.compile(r"anthropic[-_ ]?python/", re.I), "anthropic-python"),

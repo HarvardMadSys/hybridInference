@@ -1,4 +1,4 @@
-"""An upstream error response and its body, as ``_upstream_status_error`` reads them.
+"""An upstream error response and its body, as ``upstream_status_error`` reads them.
 
 They lived in ``tests/unit/serving/test_http.py``, which other test modules imported.
 Imported from a test module, the helpers loaded a second copy of it; from here there is
@@ -23,7 +23,7 @@ class _BodyStream:
 
 
 class _ErrorResp:
-    """An upstream error response as ``_upstream_status_error`` reads it."""
+    """An upstream error response as ``upstream_status_error`` reads it."""
 
     def __init__(self, status: int, body: str, reason: str = "Internal Server Error"):
         self.status = status

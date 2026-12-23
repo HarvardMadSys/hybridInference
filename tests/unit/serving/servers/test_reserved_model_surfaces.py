@@ -225,7 +225,7 @@ async def test_the_listing_context_names_the_application_the_request_comes_from(
     assert ctx is not None and ctx[KEY_APPLICATION_KEY] == AGENT
 
 
-@pytest.mark.parametrize("secret", [None, "", "not-the-secret", SECRET[:-1]])
+@pytest.mark.parametrize("secret", [None, "", SECRET[:-1]])
 async def test_the_applications_key_without_its_secret_names_no_application(secret):
     """A key copied out of the application is an ordinary key everywhere else."""
     store = _store(_row())

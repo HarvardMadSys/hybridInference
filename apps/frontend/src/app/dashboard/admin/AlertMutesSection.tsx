@@ -269,7 +269,7 @@ export function AlertMutesSection({ onToast }: AlertMutesSectionProps) {
                           aria-label={`Mute ${type.label}`}
                           value=""
                           placeholder={type.muted ? 'Change…' : 'Mute for…'}
-                          options={MUTE_OPTIONS}
+                          options={muteOptionsFor(type)}
                           disabled={isSaving}
                           onValueChange={(value) => onMute(type, value)}
                           className="w-36"

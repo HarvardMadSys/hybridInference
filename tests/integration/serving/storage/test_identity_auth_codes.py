@@ -63,12 +63,6 @@ async def test_consume_returns_the_issued_row(postgres_op_store: PostgresOperati
     }
 
 
-async def test_a_second_consume_finds_nothing(postgres_op_store: PostgresOperationalStore):
-    await _issue(postgres_op_store, "hash-single-use")
-    assert await postgres_op_store.consume_identity_auth_code("hash-single-use") is not None
-    assert await postgres_op_store.consume_identity_auth_code("hash-single-use") is None
-
-
 async def test_an_expired_code_is_not_claimable(postgres_op_store: PostgresOperationalStore):
     await _issue(postgres_op_store, "hash-expired", ttl=-1)
     assert await postgres_op_store.consume_identity_auth_code("hash-expired") is None

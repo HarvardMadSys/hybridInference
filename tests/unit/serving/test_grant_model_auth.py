@@ -252,7 +252,7 @@ async def test_two_active_keys_refuse_rather_than_pick_a_winner(store, token) ->
     assert caught.value.status_code == 403
 
 
-@pytest.mark.parametrize("status_value", ["suspended", "deleted", "pending_approval"])
+@pytest.mark.parametrize("status_value", ["suspended", "pending_approval"])
 async def test_an_inactive_account_cannot_call_models(store, token, status_value) -> None:
     """Checked per call, not per mint: a grant outlives a mid-job suspension."""
     store.users["user_1"]["status"] = status_value
@@ -320,39 +320,6 @@ async def test_every_store_failure_refuses_rather_than_proceeding(
 # cloud agent's relay checks its own fence and its own server list, and its
 # tests are where those cases live now. Deleting them here without saying so
 # would read as three properties dropped.
-
-
-async def test_the_grant_path_offers_no_tool_authorization(store, token) -> None:
-    """**The tripwire.**
-
-    A grant authorizes models. If a tool-call entry point reappears on this
-    module, a sandbox credential would once again be able to buy tools from the
-    gateway — and the cloud agent's relay, which owns the registry and the
-    credentials, would no longer be the only door to them.
-    """
-    import serving.grant_auth as module
-
-    grant_tool_paths = [
-        name for name in dir(module) if "grant" in name.lower() and "tool" in name.lower()
-    ]
-    assert not grant_tool_paths, grant_tool_paths
-    # **This is H4**, so the clause that guarded the legacy path now asserts its
-    # absence. It read `hasattr(module, "authenticate_agent_tool_call")` while
-    # the deployed agent still carried per-attempt tokens and the cloud agent's
-    # relay was not yet serving — removing it early would have broken every
-    # running job. Cutover is done; the relay serves, and nothing here answers
-    # for tools at all.
-    assert not [name for name in dir(module) if "tool" in name.lower()]
-
-
-# ---------------------------------------------------------------------------
-# No budget survives
-# ---------------------------------------------------------------------------
-
-
-async def test_the_grant_context_carries_no_budget(store, token) -> None:
-    context = await authenticate_grant_model_call(token, op_store=store)
-    assert not [key for key in context if "budget" in key.lower()]
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,7 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
         {},
     ),
     ("update_user_fields", ("u1",), {"role": "pro"}),
+    ("update_user_fields", ("u1",), {"max_concurrent_requests": 1}),
     (
         "promote_listed_account",
         ("u1",),
@@ -63,6 +64,11 @@ _ACCOUNT_WRITES: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = [
     ),
     ("update_key_settings", ("u1", "pfx", {"budget_daily_usd": 2}), {}),
     ("create_key", (), {"key_hash": "n", "key_prefix": "p", "user_id": "u1"}),
+    # A project's budgets, models and state are in the lookups of its keys,
+    # which are all its owner's.
+    ("create_project", (), {"project_id": "p1", "user_id": "u1", "name": "Example"}),
+    ("update_project", ("u1", "p1", {"name": "Another"}), {}),
+    ("archive_project", ("u1", "p1"), {}),
     ("bind_user_phone", ("u1", "+15550100"), {}),
     ("bind_user_email", ("u1", "a@example.test"), {}),
     ("mark_user_email_verified", ("u1",), {}),

@@ -41,7 +41,7 @@ Every request (chat, Responses, Anthropic `/v1/messages`, embeddings, playground
 2. The request **reserves** an estimate between the flat minimum and the reservation ceiling.
 3. When it finishes, its **cost** goes to the account, key and project counters.
 
-A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks.
+A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks. A non-streamed request cut off by the gateway's timeout after it went upstream, embeddings included, pays for its estimated input.
 
 The gateway can't see hidden reasoning (Anthropic thinking, or reasoning an OpenAI-compatible upstream doesn't stream), so a stream cut off after it is charged at least the output cap the gateway sent or, if lower, `HIDDEN_REASONING_TOKENS_PER_SECOND` (**Admin → Settings → Routing**, 2,000 by default) per second since the request went upstream. A completed stream pays the usage the upstream reports, so routes that hide reasoning need `include_usage_in_stream`. See [Authentication and quota](../developer/architecture.md#2-authentication-and-quota).
 
@@ -49,31 +49,12 @@ Per-key and per-project budgets: {download}`2026-11-01-projects-and-api-keys-des
 
 ## Cost and quota in each response
 
-`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the charge and remaining quota in `usage` (for streams, in the usage chunk or `response.completed` event).
+`/v1/chat/completions`, `/v1/responses` and `/v1/embeddings` report the charge and remaining quota in `usage`. [What the gateway adds to a response](../user/api.md#what-the-gateway-adds-to-a-response) shows the fields to users. For operators:
 
-```json
-"usage": {
-  "prompt_tokens": 1000,
-  "completion_tokens": 500,
-  "total_tokens": 1500,
-  "cost_usd": 0.002,
-  "quota": {
-    "scope": "account",
-    "window": "day",
-    "quota_usd": 10.0,
-    "spent_usd": 2.502,
-    "remaining_usd": 7.498,
-    "reset_at": "2026-12-01T00:00:00+00:00"
-  }
-}
-```
-
-- `cost_usd` is the charge, including any structured-output retry, as the request log shows it, but capped at the per-request ceiling. Free models report `0`; unknown prices omit it.
-- `quota` is the key, project or account limit (daily or monthly) with the least left after this charge, with that limit's 429 fields. Organization limits are never reported; without user authentication there is no `quota`.
+- `cost_usd` includes any structured-output retry, as the request log shows it, but is capped at the per-request ceiling.
+- `quota` describes the key, project or account limit with the least left after the charge, with the fields of that limit's 429. Without user authentication there is no `quota`.
 - `quota` counts spend as admission does, without running requests' estimates; back-to-back requests may count a cost twice, never miss one. In shared mode it is the counters as read.
-- On a CNY ledger, `usage` adds `cost` and `currency`, and `quota` adds `quota`, `spent`, `remaining` and `currency`.
-
-Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's `cost_usd` and `quota`) are stripped. Anthropic `/v1/messages` responses have none.
+- Upstream cost fields in `usage` (OpenRouter's `cost`, another gateway's `cost_usd` and `quota`) are stripped.
 
 ## Shared accounting
 

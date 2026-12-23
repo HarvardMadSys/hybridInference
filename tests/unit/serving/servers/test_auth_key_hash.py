@@ -8,13 +8,12 @@ affinity key.
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import Request
 
-from serving.servers.auth import hash_api_key, verify_api_key
+from serving.servers.auth import _extract_api_key, hash_api_key, verify_api_key
 
 
 @pytest.fixture
@@ -65,38 +64,6 @@ async def test_verify_api_key_returns_auth_key_hash_matching_input(
         "verify_api_key must surface the request's key_hash so the multi-key "
         "adapter pool can use it as the affinity key"
     )
-
-
-def test_completions_handler_propagates_auth_key_hash_to_context():
-    """The chat handler updates ``req_ctx`` with ``auth_key_hash`` from the user context.
-
-    Exercises the same code path the request flow takes: ``req_ctx.update`` is
-    a contextvar mutation, so we set a baseline context, run the snippet from
-    ``chat_completions``, and read it back. This catches regressions where the
-    field is renamed or stops being propagated.
-    """
-    from serving.utils import context as req_ctx
-
-    user_ctx = {"user_id": "u-1", "auth_key_hash": "deadbeef"}
-
-    # Mirror the handler's plumbing exactly (see
-    # serving/servers/routers/completions.py near line 226).
-    req_ctx.set({})
-    req_ctx.update({"auth_key_hash": user_ctx.get("auth_key_hash") or "_anon"})
-
-    assert req_ctx.get().get("auth_key_hash") == "deadbeef"
-
-
-def test_completions_handler_falls_back_to_anon_sentinel():
-    """When ``auth_key_hash`` is missing from user context, the handler uses ``_anon``."""
-    from serving.utils import context as req_ctx
-
-    user_ctx_without_hash: dict[str, Any] = {"user_id": "u-2"}
-
-    req_ctx.set({})
-    req_ctx.update({"auth_key_hash": user_ctx_without_hash.get("auth_key_hash") or "_anon"})
-
-    assert req_ctx.get().get("auth_key_hash") == "_anon"
 
 
 def test_encrypt_api_key_round_trips_plaintext(monkeypatch):
@@ -183,3 +150,20 @@ def test_request_scope_reset_clears_a_stale_caller_role():
     ctx = req_ctx.get()
     assert req_ctx.USER_ROLE not in ctx
     assert ctx["durable"] == "keep"
+
+
+@pytest.mark.parametrize(
+    ("authorization", "x_api_key", "read"),
+    [
+        ("bearer hyi-a", None, "hyi-a"),
+        # A Bearer header wins over X-API-Key, whatever its case.
+        ("Bearer hyi-a", "hyi-b", "hyi-a"),
+        ("bearer hyi-a", "hyi-b", "hyi-a"),
+        ("Bearer ", "hyi-b", ""),
+        ("Basic abc", "hyi-b", "hyi-b"),
+        (None, "hyi-b", "hyi-b"),
+        (None, "", None),
+    ],
+)
+def test_which_header_the_key_is_read_from(authorization, x_api_key, read):
+    assert _extract_api_key(authorization, x_api_key) == read

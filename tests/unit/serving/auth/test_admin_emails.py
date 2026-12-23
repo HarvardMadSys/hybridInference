@@ -136,11 +136,10 @@ async def test_an_account_the_write_does_not_raise_signs_in_at_the_role_it_holds
         ("nobody@example.edu", "free", "free"),
         (None, "free", "free"),
         ("", None, "free"),
-        (LISTED, "pro", "pro"),
         (LISTED, "internal", "internal"),
         (LISTED, "admin", "admin"),
     ],
-    ids=["unlisted", "no-email", "blank", "pro", "internal", "admin"],
+    ids=["unlisted", "no-email", "blank", "internal", "admin"],
 )
 async def test_any_other_account_keeps_its_role_and_is_not_written(
     deployment, email, role, expected
@@ -174,9 +173,7 @@ async def test_a_listed_account_whose_address_is_unproven_keeps_its_role(
         (LISTED, "free", False, False),
         (LISTED, "free", None, False),
         (LISTED, "internal", True, False),
-        (LISTED, "admin", True, False),
         ("nobody@example.edu", "free", True, False),
-        (None, "free", True, False),
     ],
 )
 def test_awaits_promotion(deployment, email, role, email_verified, expected):

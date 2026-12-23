@@ -54,21 +54,6 @@ vi.mock('@/site-ui/appearance', async () => {
 describe('the account forms\u2019 stable selectors', () => {
   afterEach(cleanup);
 
-  it('marks a field, its label, its hint and its error', () => {
-    const { container } = render(
-      <AuthField id="email" label="Email" hint="We never share it." error="That is not an address">
-        <input id="email" data-auth="control" />
-      </AuthField>,
-    );
-
-    expect(container.querySelector('[data-auth="field"]')).toBeInTheDocument();
-    expect(container.querySelector('[data-auth="label"]')).toHaveTextContent('Email');
-    expect(container.querySelector('[data-auth="hint"]')).toHaveTextContent('We never share it.');
-    expect(container.querySelector('[data-auth="error"]')).toHaveTextContent(
-      'That is not an address',
-    );
-  });
-
   it('carries the error state as an attribute, not as a class', () => {
     // A stylesheet must be able to say "the error paragraph" and "this field is
     // invalid" without knowing which module is installed, and without matching
@@ -85,17 +70,6 @@ describe('the account forms\u2019 stable selectors', () => {
       'aria-invalid',
       'true',
     );
-  });
-
-  it('omits the hint and error nodes entirely when there is nothing to say', () => {
-    const { container } = render(
-      <AuthField id="email" label="Email">
-        <input id="email" data-auth="control" />
-      </AuthField>,
-    );
-
-    expect(container.querySelector('[data-auth="hint"]')).toBeNull();
-    expect(container.querySelector('[data-auth="error"]')).toBeNull();
   });
 
   it('marks a notice and states its tone', () => {

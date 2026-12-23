@@ -4,8 +4,6 @@ Talks api.anthropic.com using x-api-key auth (no Vertex, no OAuth subscription).
 
 Provides:
   - messages() / stream_messages()        Anthropic-format identity passthrough
-                                          (Task 8 fills these in; placeholders
-                                          raise NotImplementedError until then).
   - chat_completion() / stream_chat_completion()
                                           OpenAI-format northbound -> translates
                                           OpenAI -> Anthropic upstream using the
@@ -29,6 +27,7 @@ from serving.http import (
     UpstreamPayloadTooLarge,
     read_error_text,
     stream_timeout,
+    upstream_status_error,
 )
 from serving.servers.sse import SSEFrameTooLarge, SSEMessage, SSEParser
 from serving.stream import done_sentinel, new_completion_id
@@ -58,7 +57,7 @@ from .claude_format import (
     parse_usage,
 )
 from .dispatch_watch import report_first_token, report_hidden_reasoning
-from .openai_compat import completion_timeout_s
+from .openai_compat import completion_timeout_s, idle_bounded
 from .upstream_limiter import UpstreamSlot, single_key_upstream_slot
 
 logger = get_logger(__name__)
@@ -1010,17 +1009,12 @@ class AnthropicAdapter(BaseAdapter):
                     convert_tool_choice(params["tool_choice"], payload)
 
         http = AsyncHTTPClient.shared()
-        # retries=1 => exactly one attempt, NO retry: a messages POST is
-        # non-idempotent (re-sending after a post-generation timeout or on a
-        # deterministic 4xx double-bills / hammers a 429'd provider). Resilience
-        # comes from the router's fallback chain (same policy as openai_compat).
         async with self._upstream_slot():
-            upstream = await http.json_post_with_retry(
+            upstream = await http.json_post(
                 self._upstream_url(),
                 json=payload,
                 headers=self._upstream_headers(streaming=False),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
         # Translate Anthropic response -> OpenAI Chat Completion shape.
@@ -1096,7 +1090,6 @@ class AnthropicAdapter(BaseAdapter):
         cache_creation_input_tokens = 0
         cache_read_reported = False
         finish_reason = "stop"
-        total_content = ""
         saw_output = False
 
         # The slot is chained onto the response context manager so it is held for
@@ -1112,15 +1105,9 @@ class AnthropicAdapter(BaseAdapter):
             ) as resp,
         ):
             if resp.status >= 400:
-                error_body = await read_error_text(resp)
-                raise aiohttp.ClientResponseError(
-                    request_info=resp.request_info,
-                    history=resp.history,
-                    status=resp.status,
-                    message=error_body[:500],
-                    headers=resp.headers,
-                )
-            async for message in _sse_events(resp.content.iter_any()):
+                raise upstream_status_error(resp, await read_error_text(resp))
+            # The clock wraps the parsed events, so a ping counts as a sign of life.
+            async for message in idle_bounded(_sse_events(resp.content.iter_any()), self.config):
                 for payload in _data_lines(message):
                     try:
                         evt = json.loads(payload)
@@ -1149,7 +1136,6 @@ class AnthropicAdapter(BaseAdapter):
                         cache_creation_input_tokens = result.cache_write_tokens
 
                     if result.text_delta:
-                        total_content += result.text_delta
                         yield self.format_stream_chunk(
                             result.text_delta, self.config.id, completion_id=completion_id
                         )
@@ -1216,14 +1202,12 @@ class AnthropicAdapter(BaseAdapter):
             forward["messages"] = await self._inline_remote_anthropic_media(body["messages"])
 
         http = AsyncHTTPClient.shared()
-        # retries=1: non-idempotent POST, see chat_completion.
         async with self._upstream_slot():
-            return await http.json_post_with_retry(
+            return await http.json_post(
                 self._upstream_url(),
                 json=forward,
                 headers=self._upstream_headers(streaming=False, extra_headers=extra_headers),
                 timeout=aiohttp.ClientTimeout(total=completion_timeout_s()),
-                retries=1,
             )
 
     async def stream_messages(
@@ -1284,14 +1268,7 @@ class AnthropicAdapter(BaseAdapter):
             ) as resp,
         ):
             if resp.status >= 400:
-                error_body = await read_error_text(resp)
-                raise aiohttp.ClientResponseError(
-                    request_info=resp.request_info,
-                    history=resp.history,
-                    status=resp.status,
-                    message=error_body[:500],
-                    headers=resp.headers,
-                )
+                raise upstream_status_error(resp, await read_error_text(resp))
             parser = SSEParser()
             saw_output = False
             reasoning_reported = False

@@ -2,7 +2,7 @@
 
 ``list_users`` summed each user's ``api_logs`` costs straight off the table:
 today's and this month's for every page, and over every filtered user to sort
-by spend today, this month or all time. ``cost_amount`` is in no index, so each
+by spend today, this month or all time, or to filter by this month's. ``cost_amount`` is in no index, so each
 row summed was read from the table: every row of the month for each page, and
 the whole log for an all-time sort. The spend now comes from the days the daily
 rollup stored plus the rest counted live
@@ -22,7 +22,7 @@ see the same ``NOW()`` and the same rows.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import combinations
 
@@ -328,3 +328,101 @@ async def test_the_list_shows_and_sorts_by_the_spend_it_replaced(db, stored):
     for row in rows:
         assert str(row["usage_alltime"]) == _shown(oracle, row["id"], "alltime_cost")
         assert str(row["usage_alltime_amount"]) == _shown(oracle, row["id"], "alltime_cost_amount")
+
+
+async def _state_nothing(pool) -> None:
+    """No day is stored: every one is counted live."""
+
+
+async def _state_every_day(pool) -> None:
+    await user_usage_rollup.backfill_missing(pool)
+
+
+async def _state_every_other_day(pool) -> None:
+    await user_usage_rollup.backfill_missing(pool)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM user_usage_daily_coverage WHERE extract(doy FROM day)::int % 2 = 0"
+        )
+
+
+@pytest.mark.parametrize("store_days", [_state_nothing, _state_every_other_day, _state_every_day])
+async def test_the_month_filter_keeps_whom_the_sums_it_replaced_kept(db, store_days):
+    await _seed(db)
+    await store_days(db)
+    async with db.acquire() as conn, conn.transaction(isolation="repeatable_read"):
+        oracle = await _oracle(conn, ("month",))
+    spent = {uid: Decimal(_shown(oracle, uid, "month_cost_amount")) for uid in _USERS}
+    assert len(set(spent.values())) >= 3  # heavy, light and those who spent nothing
+    store = PostgresOperationalStore(db)
+
+    # At each account's own spend, and just above it. 0 keeps every account,
+    # those without a row this month or at all included.
+    step = Decimal("0.00000001")
+    for threshold in {Decimal(0), *spent.values(), *(value + step for value in spent.values())}:
+        kept = [uid for uid in _USERS[::-1] if spent[uid] >= threshold]
+        for sort_by in ("created", "cost_today", "cost_month", "cost_alltime", "requests"):
+            total, rows, _ = await store.list_users(
+                sort_by=sort_by, min_cost_month=threshold, include_usage_totals=False
+            )
+            assert (total, {row["id"] for row in rows}) == (len(kept), set(kept)), (
+                threshold,
+                sort_by,
+            )
+            if sort_by == "created":
+                assert [row["id"] for row in rows] == kept
+            if sort_by == "cost_month":
+                assert [spent[row["id"]] for row in rows] == sorted(
+                    (spent[uid] for uid in kept), reverse=True
+                )
+            # The spend beside each account is the one it was filtered by.
+            for row in rows:
+                assert row["usage_month_amount"] == spent[row["id"]]
+
+
+async def test_the_month_filter_applies_with_the_others_and_before_the_page(db):
+    await _seed(db)
+    await user_usage_rollup.backfill_missing(db)
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE users SET status = 'suspended' WHERE id = 'light'")
+        await _log(conn, "absent", datetime.now(UTC), Decimal("8"), native=False)
+    store = PostgresOperationalStore(db)
+    filters = {"status": "active", "search": "@example.test", "min_cost_month": Decimal("1")}
+
+    for sort_by, expected in (
+        ("created", ["absent", "heavy"]),
+        ("cost_month", ["heavy", "absent"]),
+    ):
+        pages = [
+            await store.list_users(sort_by=sort_by, limit=1, offset=offset, **filters)
+            for offset in range(3)
+        ]
+        assert [total for total, _, _ in pages] == [2, 2, 2]
+        assert [row["id"] for _, rows, _ in pages for row in rows] == expected
+
+    # With the filter on today's spend, which still sums the rows themselves.
+    total, rows, _ = await store.list_users(min_cost_today=Decimal("8"), **filters)
+    assert total == len(rows) and "absent" in {row["id"] for row in rows}
+
+
+async def test_the_month_filter_reads_the_stored_days(db):
+    """The rows of a stored day are not read again: only its stored sum decides."""
+    await _seed(db)
+    await user_usage_rollup.backfill_missing(db)
+    async with db.acquire() as conn:
+        first_day = await conn.fetchval(
+            "SELECT date_trunc('month', NOW() AT TIME ZONE 'UTC')::date"
+        )
+        settled = await conn.fetchval(f"SELECT {user_usage_rollup.SETTLED_DAY_SQL}")
+        if first_day >= settled:
+            pytest.skip("no day of this month is settled yet")
+        await conn.execute(
+            "INSERT INTO user_usage_daily (user_id, day, request_count, total_tokens, cost_usd, "
+            "cost_amount) VALUES ('absent', $1, 1, 0, 70000, 70000)",
+            first_day,
+        )
+    store = PostgresOperationalStore(db)
+
+    total, rows, _ = await store.list_users(min_cost_month=Decimal("70000"))
+
+    assert (total, [row["id"] for row in rows]) == (1, ["absent"])

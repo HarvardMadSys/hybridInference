@@ -331,6 +331,13 @@ async def admin_client(monkeypatch):
         verify_mock,
     )
 
+    async def live_view(services, _op_store, _model_id):
+        return services, None, None
+
+    # A test can attach an in-memory configuration store, which has no database
+    # to read a routing snapshot from. The PostgreSQL tests cover the snapshot.
+    monkeypatch.setattr(provider_routes, "_committed_view", live_view)
+
     async def fake_openrouter_endpoint_payload(_model_id: str):
         return OPENROUTER_ENDPOINT_PAYLOAD
 

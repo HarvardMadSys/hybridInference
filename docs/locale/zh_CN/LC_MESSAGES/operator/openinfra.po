@@ -963,11 +963,11 @@ msgstr "采集端点没有自己的速率限制，令牌是唯一的门槛：请
 #: ../operator/openinfra.md:378
 msgid ""
 "Served totals are estimates: they sum sampled rates, the last day from "
-"20-minute rollups, and a bucket where a reporter started or stopped "
-"counts as if it reported throughout."
+"20-minute rollups. An engine that stopped and came back inside one "
+"20-minute bucket counts there as if it had served in between."
 msgstr ""
-"服务总量是估算值：它们累加采样得到的速率，最近一天的总量来自 20 分钟汇总，reporter "
-"在某个时间桶内启动或停止时，该时间桶仍按全程上报计算。"
+"服务总量是估算值：它们累加采样得到的速率，最近一天的总量来自 20 分钟汇总。如果引擎在同一个 20 "
+"分钟时间桶内停止后又恢复，该桶会把中间停止的时间也按持续服务计算。"
 
 #: ../operator/openinfra.md:381
 msgid ""

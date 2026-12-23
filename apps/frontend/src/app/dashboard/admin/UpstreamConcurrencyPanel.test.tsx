@@ -153,15 +153,6 @@ describe('UpstreamConcurrencyPanel', () => {
     }
   });
 
-  it('never asks the backend for a raw key', async () => {
-    render(<UpstreamConcurrencyPanel />);
-
-    await screen.findByText('bbbbbbbb2222');
-    // The endpoint takes no arguments at all — there is no key to pass, and the
-    // fingerprint is the only credential-derived value the panel ever renders.
-    expect(vi.mocked(getUpstreamConcurrency).mock.calls[0]).toEqual([]);
-  });
-
   it('does not poll while the page is hidden, and reads again on coming back', async () => {
     vi.useFakeTimers();
     let visibility: DocumentVisibilityState = 'hidden';

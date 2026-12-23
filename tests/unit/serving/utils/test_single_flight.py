@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 
 import pytest
 
@@ -97,3 +98,58 @@ async def test_invalid_settings_are_refused():
         SingleFlightCache(0)
     with pytest.raises(ValueError):
         SingleFlightCache(1.0, max_entries=0)
+
+
+async def _timers_due(loop: asyncio.AbstractEventLoop, monkeypatch, seconds: float) -> None:
+    """Let the loop run every timer due within *seconds*, without waiting for them."""
+    now = loop.time()
+    monkeypatch.setattr(loop, "time", lambda: now + seconds)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    monkeypatch.undo()
+
+
+class _Document:
+    """A value whose release a weak reference shows."""
+
+
+async def test_a_lapsed_value_is_freed_without_being_asked_for(monkeypatch):
+    cache: SingleFlightCache[_Document] = SingleFlightCache(30.0)
+
+    async def compute() -> _Document:
+        return _Document()
+
+    kept = weakref.ref(await cache.get("k", compute))
+    loop = asyncio.get_running_loop()
+    await _timers_due(loop, monkeypatch, 29.0)
+    assert kept() is not None
+    await _timers_due(loop, monkeypatch, 31.0)
+    assert kept() is None
+
+
+async def test_the_timer_of_a_replaced_value_leaves_its_successor(monkeypatch):
+    cache: SingleFlightCache[int] = SingleFlightCache(30.0)
+    compute = _Counter()
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+
+    assert await cache.get("k", compute) == 1
+    cache.clear()
+    # The successor is stored 20 s later, so only the first timer is due at 31 s.
+    monkeypatch.setattr(loop, "time", lambda: start + 20.0)
+    assert await cache.get("k", compute) == 2
+    monkeypatch.undo()
+    await _timers_due(loop, monkeypatch, 31.0)
+    assert await cache.get("k", compute) == 2
+
+
+async def test_no_timer_holds_a_cleared_value():
+    cache: SingleFlightCache[_Document] = SingleFlightCache(30.0)
+
+    async def compute() -> _Document:
+        return _Document()
+
+    kept = weakref.ref(await cache.get("k", compute))
+    await asyncio.sleep(0)  # the task that computed it finishes
+    cache.clear()
+    assert kept() is None

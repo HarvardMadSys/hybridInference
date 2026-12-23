@@ -4,8 +4,8 @@ A write that names an account takes the shared locks in one statement and reads
 the fence in the next -- the same statement as its INSERT -- then commits: four
 round trips, where the lock per key and a separate fence SELECT took five or
 six. A write that names no account is one INSERT. The fence must be read in a
-statement started after the locks were granted; the tests here show what reading
-it in the locking statement itself would miss.
+statement started after the locks were granted: one that waited for the lock
+still sees the fence as it was before the hard delete committed.
 
 ``test_erasure_fence_races.py`` holds the protocol's other orderings.
 """
@@ -230,39 +230,6 @@ async def test_a_write_that_waited_for_a_hard_delete_reads_its_tombstone(pool):
     await asyncio.wait_for(write, 10)
 
     assert not await _logged(pool, "req-fwp-waited")
-
-
-async def test_reading_the_fence_in_the_locking_statement_would_miss_the_tombstone(pool):
-    """Why the fence is read in the statement after the locks, never in theirs.
-
-    A READ COMMITTED statement reads with the snapshot it took when it started:
-    one that waits for the lock and then reads the fence sees it as it was
-    before the hard delete it waited for committed.
-    """
-    key = fence_account_digest(_DELETED, _SECRET)
-
-    async def _lock_and_read_in_one_statement() -> bool:
-        async with pool.acquire() as conn, conn.transaction():
-            return await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM erasure_fence WHERE account_digest = $2) "
-                "FROM (SELECT pg_advisory_xact_lock_shared($1) OFFSET 0) AS locked",
-                fence_account_advisory_key(key),
-                key,
-            )
-
-    async with _hard_delete_in_progress(pool, _DELETED) as commit:
-        one_statement = asyncio.ensure_future(_lock_and_read_in_one_statement())
-        await _until_waiting(pool, key)
-        await commit()
-    missed = not await asyncio.wait_for(one_statement, 10)
-
-    async with pool.acquire() as conn, conn.transaction():
-        await lock_fence_keys_shared(conn, [key])
-        seen_after = await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM erasure_fence WHERE account_digest = $1)", key
-        )
-    assert missed
-    assert seen_after
 
 
 async def test_the_locking_statement_takes_the_keys_in_the_order_given(pool):

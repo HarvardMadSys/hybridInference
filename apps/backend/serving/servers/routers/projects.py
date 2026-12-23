@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from serving.accounting import get_accounting_policy
+from serving.accounting import get_accounting_policy, money_decimal
 from serving.audit import AuditTarget
 from serving.exceptions import AccountKeysSuspendedError
 from serving.quota import native_limit
@@ -104,6 +104,16 @@ def _native_budgets(payload: BaseModel) -> dict[str, Decimal | None]:
     }
 
 
+def _in_ledger(usd: Decimal | float | None, amount: Decimal | None) -> Decimal | None:
+    """One budget in the ledger currency: *amount*, or *usd* where no native one is known."""
+    policy = get_accounting_policy()
+    if policy.native and amount is not None:
+        return amount
+    if usd is None:
+        return None
+    return policy.from_usd(usd) if policy.native else money_decimal(usd)
+
+
 async def _check_budgets(
     op_store: Any,
     user_id: str,
@@ -126,12 +136,10 @@ async def _check_budgets(
         _validate_budgets(account_daily, account_monthly, daily_usd, monthly_usd)
         return
     ceiling_daily, ceiling_monthly = await op_store.get_account_budget_amounts(user_id)
-    for window, budget, usd, ceiling in (
-        ("daily", daily_amount, daily_usd, ceiling_daily),
-        ("monthly", monthly_amount, monthly_usd, ceiling_monthly),
+    for window, budget, ceiling in (
+        ("daily", _in_ledger(daily_usd, daily_amount), ceiling_daily),
+        ("monthly", _in_ledger(monthly_usd, monthly_amount), ceiling_monthly),
     ):
-        if budget is None and usd is not None:
-            budget = policy.from_usd(usd)
         if budget is not None and ceiling is not None and budget > ceiling:
             raise HTTPException(
                 status_code=422,
@@ -284,15 +292,21 @@ async def update_project(
     native = _native_budgets(payload)
     changes.update(native)
 
-    def kept(name: str) -> tuple[Any, Any]:
-        """The budget after the change: (USD, native), the native None where not sent."""
-        if f"{name}_usd" in changes:
-            return changes[f"{name}_usd"], changes.get(f"{name}_amount")
-        return existing.get(f"{name}_usd"), existing.get(f"{name}_amount")
+    def new_budget(name: str) -> tuple[Any, Any]:
+        """The (USD, native) budget the request sets, or no budget when it changes none.
+
+        A stored budget may be above a ceiling lowered since. It is not judged
+        again: the console sends every budget back, also when only the name or
+        the allowlist changes.
+        """
+        columns = (f"{name}_usd", f"{name}_amount")
+        budget = changes.get(columns[0]), changes.get(columns[1])
+        stored = existing.get(columns[0]), existing.get(columns[1])
+        return (None, None) if _in_ledger(*budget) == _in_ledger(*stored) else budget
 
     (daily_usd, daily_amount), (monthly_usd, monthly_amount) = (
-        kept("budget_daily"),
-        kept("budget_monthly"),
+        new_budget("budget_daily"),
+        new_budget("budget_monthly"),
     )
     await _check_budgets(
         op_store,

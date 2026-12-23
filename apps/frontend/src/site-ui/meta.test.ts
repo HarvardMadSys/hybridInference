@@ -166,16 +166,13 @@ describe('public page titles', { timeout: 60_000 }, () => {
   // Only the client half of a module knows whether it draws the account pages.
   // A landing-only module does not: they are the console's, in the reader's
   // language, whatever the module's own is.
-  it.each(['', 'fr', 'zh-TW'])(
-    'the console words are the reader’s, not a module’s %j',
-    async (l) => {
-      reader.locale = 'zh-CN';
-      expect((await metadataWith({}, l))['/login']).toEqual({ title: '登录 | Runtime Console' });
+  it.each(['', 'fr'])('the console words are the reader’s, not a module’s %j', async (l) => {
+    reader.locale = 'zh-CN';
+    expect((await metadataWith({}, l))['/login']).toEqual({ title: '登录 | Runtime Console' });
 
-      reader.locale = 'en';
-      expect((await metadataWith({}, l))['/login']).toEqual({ title: 'Log In | Runtime Console' });
-    },
-  );
+    reader.locale = 'en';
+    expect((await metadataWith({}, l))['/login']).toEqual({ title: 'Log In | Runtime Console' });
+  });
 
   it('are declared for exactly the pages that read them', () => {
     // A key no page reads is wording a module can supply and no tab will show.

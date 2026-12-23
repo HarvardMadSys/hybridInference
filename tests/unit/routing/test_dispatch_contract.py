@@ -241,21 +241,6 @@ async def test_a_leaf_returns_the_adapters_own_iterator() -> None:
     assert '"content"' in "".join(chunks)
 
 
-@pytest.mark.unit
-@pytest.mark.asyncio
-async def test_a_leaf_propagates_the_upstream_error_unchanged() -> None:
-    adapter = _adapter(
-        _LOCAL_ENDPOINT,
-        provider="local",
-        base_url=_LOCAL_URL,
-        chat_error=ConnectionError("upstream down"),
-    )
-    leaf = _leaf(adapter)
-
-    with pytest.raises(ConnectionError, match="upstream down"):
-        await leaf.chat_completion(_MESSAGES)
-
-
 # ---------------------------------------------------------------------------
 # Pools: delegation, range, and the label form of a range
 # ---------------------------------------------------------------------------

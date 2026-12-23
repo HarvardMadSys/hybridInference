@@ -128,12 +128,9 @@ describe('marking a variable secret', () => {
     updated_at: STORED_AT,
   };
 
-  it.each(['discovered', 'numbered', 'custom'] as const)(
-    'applies to a stored %s variable',
-    (origin) => {
-      expect(canMarkSecret(entry({ ...stored, origin }))).toBe(true);
-    },
-  );
+  it.each(['discovered', 'custom'] as const)('applies to a stored %s variable', (origin) => {
+    expect(canMarkSecret(entry({ ...stored, origin }))).toBe(true);
+  });
 
   it('applies to a reset row too, which keeps the flag', () => {
     // No value stored: the environment's applies, and the row is a reset.
