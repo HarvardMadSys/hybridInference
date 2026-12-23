@@ -1178,20 +1178,24 @@ def try_acquire_upstream_slot(
 #: Matched on the message, because the providers that send it as a 403 give it
 #: the error type they also use for a terminated account.
 _CONCURRENCY_REFUSAL_RE = re.compile(
-    r"\bconcurren(?:t|cy)(?:[ _-][a-z]+)?[ _-]limit|\btoo many concurrent\b", re.IGNORECASE
+    r"concurren(?:t|cy)(?:[ _-][a-z]+)?[ _-]limit"
+    r"|too[ _-]many[ _-]concurrent"
+    r"|(?:max|limit)[a-z0-9 _-]{0,30}concurrent[ _-]request",
+    re.IGNORECASE,
 )
 
 
-def _names_a_concurrency_limit(exc: aiohttp.ClientResponseError) -> bool:
-    """Whether an upstream's refusal says its concurrency limit was reached.
+def refusal_status(status: int, *texts: str | None) -> int:
+    """Return the status the AIMD controller should see for an upstream's refusal.
 
-    Reads ``error_body``, where ``serving.http`` keeps the upstream's answer,
-    and the exception's own message, where the adapters that read the response
-    themselves put it.
+    The upstream's own *status*, except that a 403 whose *texts* (its body or
+    message) name a concurrency limit is 429. For an error frame inside a
+    stream, whose exception :func:`outcome_status` cannot read; every other
+    failure goes through that function.
     """
-    body = getattr(exc, "error_body", None)
-    texts = (body if isinstance(body, str) else "", exc.message or "")
-    return any(_CONCURRENCY_REFUSAL_RE.search(text) for text in texts)
+    if status == 403 and any(text and _CONCURRENCY_REFUSAL_RE.search(text) for text in texts):
+        return 429
+    return status
 
 
 def outcome_status(exc: BaseException | None) -> int | None:
@@ -1213,9 +1217,10 @@ def outcome_status(exc: BaseException | None) -> int | None:
     if exc is None:
         return 200
     if isinstance(exc, aiohttp.ClientResponseError):
-        if exc.status == 403 and _names_a_concurrency_limit(exc):
-            return 429
-        return exc.status
+        # ``serving.http`` keeps the upstream's answer in ``error_body``; the
+        # adapters that read the response themselves put it in the message.
+        body = getattr(exc, "error_body", None)
+        return refusal_status(exc.status, body if isinstance(body, str) else None, exc.message)
     if isinstance(exc, Exception):
         return 0
     return None

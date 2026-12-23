@@ -69,6 +69,7 @@ from .upstream_limiter import (
     UpstreamSlot,
     acquire_upstream_slot,
     outcome_status,
+    refusal_status,
     try_acquire_upstream_slot,
 )
 
@@ -1935,6 +1936,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # never mute either.
         stream_error = False
         stream_error_status: int | None = None
+        stream_error_text = ""
         # The stream was abandoned before it finished: the client went away, or
         # the router cancelled the attempt -- an engine that never started
         # answering is cancelled by the router's first-token wait. Released
@@ -2107,6 +2109,7 @@ class OpenAICompatAdapter(BaseAdapter):
             # is how an error frame reaches this handler at all.
             if isinstance(exc, UpstreamStreamError):
                 stream_error_status = exc.status
+                stream_error_text = str(exc)
             raise
         except (asyncio.CancelledError, GeneratorExit):
             abandoned = True
@@ -2124,7 +2127,8 @@ class OpenAICompatAdapter(BaseAdapter):
             elif stream_error:
                 # An error frame's own status, so a 429 one shrinks the AIMD
                 # limit as a 429 response would; 0 for everything statusless.
-                slot_status = release_status = stream_error_status if stream_error_status else 0
+                release_status = stream_error_status if stream_error_status else 0
+                slot_status = refusal_status(release_status, stream_error_text)
             else:
                 slot_status = release_status = 200
             if active_slot is not None:
