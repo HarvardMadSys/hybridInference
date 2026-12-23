@@ -225,6 +225,76 @@ describe('BroadcastsTab', () => {
       expect(getBroadcastDetail).toHaveBeenCalledTimes(2);
     });
 
+    describe('with more recipients than it opens with', () => {
+      const recipients = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          user_id: `u${from + i}`,
+          email: `r${from + i}@example.com`,
+          status: 'sent',
+          error: null,
+          sent_at: null,
+        }));
+      const answer = (from: number, count: number, broadcast = BROADCAST) => ({
+        broadcast,
+        total_recipients: 103,
+        recipients: recipients(from, count),
+      });
+      const open = (history: HTMLElement, subject = BROADCAST.subject) =>
+        fireEvent.click(
+          within(history).getByRole('button', { name: `Show recipients of ${subject}` }),
+        );
+
+      it('says how many it shows and loads the rest', async () => {
+        vi.mocked(getBroadcastDetail).mockResolvedValueOnce(answer(1, 100));
+        render(<BroadcastsTab />);
+        const history = await screen.findByRole('region', { name: 'Email broadcasts' });
+        open(history);
+        expect(await within(history).findByText('Showing 100 of 103')).toBeInTheDocument();
+
+        // A failure keeps the rows, and the button to try again.
+        vi.mocked(getBroadcastDetail).mockRejectedValueOnce(new Error('timeout'));
+        fireEvent.click(within(history).getByRole('button', { name: 'Load more' }));
+        expect(await within(history).findByRole('alert')).toHaveTextContent(
+          'More recipients could not be loaded: timeout',
+        );
+        expect(within(history).getByText('r100@example.com')).toBeInTheDocument();
+
+        vi.mocked(getBroadcastDetail).mockResolvedValueOnce(answer(101, 3));
+        fireEvent.click(within(history).getByRole('button', { name: 'Load more' }));
+        expect(await within(history).findByText('Showing 103 of 103')).toBeInTheDocument();
+        expect(getBroadcastDetail).toHaveBeenLastCalledWith('b1', 500, 100);
+        expect(within(history).getByText('r1@example.com')).toBeInTheDocument();
+        expect(within(history).getByText('r103@example.com')).toBeInTheDocument();
+        expect(within(history).queryByRole('alert')).toBeNull();
+        expect(within(history).queryByRole('button', { name: 'Load more' })).toBeNull();
+      });
+
+      it('drops more recipients that arrive after another broadcast is opened', async () => {
+        const other = { ...BROADCAST, id: 'b3', subject: 'Other news' };
+        vi.mocked(listBroadcasts).mockResolvedValue({ total: 2, broadcasts: [BROADCAST, other] });
+        vi.mocked(getBroadcastDetail).mockResolvedValueOnce(answer(1, 100));
+        render(<BroadcastsTab />);
+        const history = await screen.findByRole('region', { name: 'Email broadcasts' });
+        open(history);
+        await within(history).findByText('Showing 100 of 103');
+
+        let arrive!: (page: ReturnType<typeof answer>) => void;
+        vi.mocked(getBroadcastDetail).mockImplementationOnce(
+          () => new Promise((resolve) => (arrive = resolve)),
+        );
+        fireEvent.click(within(history).getByRole('button', { name: 'Load more' }));
+
+        vi.mocked(getBroadcastDetail).mockResolvedValueOnce(answer(201, 100, other));
+        open(history, 'Other news');
+        expect(await within(history).findByText('r201@example.com')).toBeInTheDocument();
+        await act(async () => arrive(answer(101, 3)));
+
+        expect(within(history).getByText('Showing 100 of 103')).toBeInTheDocument();
+        expect(within(history).queryByText('r101@example.com')).toBeNull();
+        expect(within(history).getByRole('button', { name: 'Load more' })).toBeEnabled();
+      });
+    });
+
     it('keeps the draft when the current template is chosen again', async () => {
       render(<BroadcastsTab />);
       await screen.findByText('Maintenance tonight');
