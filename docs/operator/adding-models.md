@@ -232,7 +232,7 @@ clients can't send, such as a chat-template switch, go in `extra_body`.
 - Set `quantization`, or the listing shows `bf16`.
 - Name the model, never a host, cluster or machine.
 - Check ids and aliases against every existing one. A clash serves whichever
-  model loads last, with at most a warning. Avoid `auto` and `auto-*`: a name
+  model loads last, with only a warning in the log. Avoid `auto` and `auto-*`: a name
   matching an [auto model](routing.md#auto-models) tier turns auto mode off at
   the next start.
 

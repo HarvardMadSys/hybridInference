@@ -570,11 +570,11 @@ msgstr "用模型命名，绝不用主机、集群或机器命名。"
 #: ../operator/adding-models.md:232
 msgid ""
 "Check ids and aliases against every existing one. A clash serves "
-"whichever model loads last, with at most a warning. Avoid `auto` and "
+"whichever model loads last, with only a warning in the log. Avoid `auto` and "
 "`auto-*`: a name matching an [auto model](routing.md#auto-models) tier "
 "turns auto mode off at the next start."
 msgstr ""
-"把 id 和别名与所有已有的 id 和别名对照。发生冲突时，名称会指向最后加载的模型，最多只记录一条警告。不要使用 `auto` 和 "
+"把 id 和别名与所有已有的 id 和别名对照。发生冲突时，名称会指向最后加载的模型，只在日志中记录一条警告。不要使用 `auto` 和 "
 "`auto-*`：与某个 [Auto 模型](routing.md#auto-models)层级同名的名称会在下次启动时关闭 Auto 模式。"
 
 #: ../operator/adding-models.md:237

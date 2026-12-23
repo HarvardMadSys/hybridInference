@@ -84,8 +84,9 @@ class ModelLoadReport:
     """What :func:`register_from_models_document` had to leave out, for callers to surface.
 
     Attributes:
-        skipped_models: Models skipped because a setting their routes need is
-            unset, each with its aliases.
+        skipped_models: Models left out because a setting their routes need is
+            unset, their entry is invalid or no route can take traffic, each
+            with its aliases.
         unset_env_vars: The settings those models were waiting for, where the
             template names one.
     """
@@ -1316,11 +1317,11 @@ def register_from_models_document(
     # typo. Collect what was dropped and say so once, plainly, at the end.
     skipped_for_missing_env: list[str] = []
     unset_env_vars: set[str] = set()
-    # Every alias seen so far, and the model that claimed it. `register_route`
-    # writes aliases into the route table unconditionally, so without this the
-    # second model to claim a name silently wins and the first one's alias
-    # resolves to somebody else's model — with nothing anywhere saying so.
-    alias_owner: dict[str, str] = {}
+    # Every id and alias seen so far, and the position and id of the entry that
+    # claimed it, to report a name two entries claim.
+    name_owner: dict[str, tuple[int, str]] = {}
+    # Chat models none of whose routes can take traffic.
+    unserved: set[str] = set()
     for index, m in enumerate(models):
         try:
             if skip_invalid_entries:
@@ -1872,30 +1873,26 @@ def register_from_models_document(
             model_id = str(top_cfg["id"])  # type: ignore
             aliases = (top_cfg.get("aliases") or []) or []
 
-            # An ambiguous alias is a configuration error, and it is reported
-            # rather than enforced. `register_route` writes aliases into the
-            # route table unconditionally, so the second model to claim a name
-            # already wins today — and refusing to start would turn a
+            # A name two entries claim is a configuration error, and it is
+            # reported rather than enforced. `register_route` writes ids and
+            # aliases into the route table unconditionally, so the second entry
+            # to claim a name already wins -- and refusing to start would turn a
             # deployment that has been serving that way into one that will not
-            # boot, from a change whose whole purpose is to hand the cloud
-            # agent a translation table.
-            #
-            # So: warn here, and make it fail-closed at startup only once the
-            # live configs are known clean. Routing is untouched either way.
-            for alias in aliases:
-                previous = alias_owner.get(str(alias))
-                if previous is not None and previous != model_id:
-                    import logging as _logging
-
-                    _logging.getLogger(__name__).warning(
-                        "alias %r is claimed by both %r and %r; it resolves to "
-                        "whichever loads last, so the same request means "
-                        "different things depending on YAML order",
-                        alias,
+            # boot. Routing is untouched either way.
+            for name in dict.fromkeys((model_id, *map(str, aliases))):
+                previous_index, previous = name_owner.get(name, (index, model_id))
+                if previous_index != index:
+                    logger.warning(
+                        "model name %r is claimed by both %r (models[%d]) and %r (models[%d]); "
+                        "it resolves to whichever loads last, so the same request means "
+                        "different things depending on the catalog's order",
+                        name,
                         previous,
+                        previous_index,
                         model_id,
+                        index,
                     )
-                alias_owner[str(alias)] = model_id
+                name_owner[name] = (index, model_id)
 
             if model_type == "embedding" and embedding_adapters is not None:
                 # Embedding models bypass the weighted FixedRouter. Register
@@ -1941,7 +1938,18 @@ def register_from_models_document(
                         required_role=required_role,
                     )
                 )
-                count += 1 + len(aliases)
+                if sum(weight for _, weight in adapters_with_weights) > 0:
+                    count += 1 + len(aliases)
+                else:
+                    # register_route leaves such a model out. Its entry stays in
+                    # model_infos: a route added in Admin can still serve it.
+                    logger.warning(
+                        "Model %r is not served: every route has weight 0 or was skipped",
+                        model_id,
+                    )
+                    unserved.add(model_id)
+                    if report is not None:
+                        report.skipped_models[model_id] = [str(alias) for alias in aliases]
 
             registrations.append(
                 partial(
@@ -2007,7 +2015,7 @@ def register_from_models_document(
     for register in registrations:
         register()
     if report is not None and report.skipped_models:
-        served_ids = {info.model_id for info in model_infos}
+        served_ids = {info.model_id for info in model_infos} - unserved
         for served_id in served_ids:
             report.skipped_models.pop(served_id, None)
 
