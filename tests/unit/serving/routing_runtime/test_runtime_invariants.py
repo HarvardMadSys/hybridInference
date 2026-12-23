@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import socket
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -309,7 +308,7 @@ async def test_chat_and_messages_sse_draining_and_exclusive_adapter_close() -> N
             "model": adapter.config.id,
             "choices": [{"index": 0, "delta": {"content": "hello "}, "finish_reason": None}],
         }
-        yield f"data: {json.dumps(first)}\n\n"
+        yield first
         started_count += 1
         if started_count >= 2:
             stream_started.set()
@@ -321,7 +320,7 @@ async def test_chat_and_messages_sse_draining_and_exclusive_adapter_close() -> N
             "model": adapter.config.id,
             "choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": None}],
         }
-        yield f"data: {json.dumps(second)}\n\n"
+        yield second
         done = {
             "id": f"chatcmpl-{adapter.config.endpoint_id}",
             "object": "chat.completion.chunk",
@@ -330,7 +329,7 @@ async def test_chat_and_messages_sse_draining_and_exclusive_adapter_close() -> N
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
         }
-        yield f"data: {json.dumps(done)}\n\n"
+        yield done
         yield "data: [DONE]\n\n"
 
     created_adapters: list[ControlledAdapter] = []
@@ -476,7 +475,7 @@ async def test_routewise_losing_hedge_leg_releases_forked_lease() -> None:
             "model": MODEL_ID,
             "choices": [{"index": 0, "delta": {"content": "backup-won"}, "finish_reason": None}],
         }
-        yield f"data: {json.dumps(chunk)}\n\n"
+        yield chunk
         yield "data: [DONE]\n\n"
 
     _services, db, _store, rec = make_default_world()
@@ -507,7 +506,12 @@ async def test_routewise_losing_hedge_leg_releases_forked_lease() -> None:
         item async for item in hedged.stream_chat_completion([{"role": "user", "content": "hi"}])
     ]
     assert hedged.backup_won is True
-    assert any("backup-won" in c for c in chunks)
+    assert any(
+        choice["delta"].get("content") == "backup-won"
+        for chunk in chunks
+        if isinstance(chunk, dict)
+        for choice in chunk["choices"]
+    )
 
     # Retire the bundle and release the caller's main lease while primary cleanup is still closing.
     bundle.mark_retired()

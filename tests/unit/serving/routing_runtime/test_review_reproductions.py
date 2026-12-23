@@ -714,7 +714,7 @@ async def test_consecutive_publish_a_b_c_keeps_draining_hedge_primary_adapter_op
             "model": MODEL_ID,
             "choices": [{"index": 0, "delta": {"content": "backup-won"}, "finish_reason": None}],
         }
-        yield f"data: {json.dumps(chunk)}\n\n"
+        yield chunk
         yield "data: [DONE]\n\n"
 
     def _adapter_factory(_kind: str, cfg: Any) -> ControlledAdapter:
@@ -934,7 +934,7 @@ async def test_fixed_streaming_preserves_first_token_watch_through_bundle_lease_
                 {"index": 0, "delta": {"content": "served-by-primary"}, "finish_reason": None}
             ],
         }
-        yield f"data: {json.dumps(chunk)}\n\n"
+        yield chunk
         yield "data: [DONE]\n\n"
 
     async def _offload_stream(_adapter: ControlledAdapter, _messages: Any, _params: Any):
@@ -947,7 +947,7 @@ async def test_fixed_streaming_preserves_first_token_watch_through_bundle_lease_
                 {"index": 0, "delta": {"content": "served-by-offload"}, "finish_reason": None}
             ],
         }
-        yield f"data: {json.dumps(chunk)}\n\n"
+        yield chunk
         yield "data: [DONE]\n\n"
 
     def _adapter_factory(_kind: str, cfg: Any) -> ControlledAdapter:
