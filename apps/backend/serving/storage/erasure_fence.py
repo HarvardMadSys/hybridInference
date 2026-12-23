@@ -168,12 +168,7 @@ def fence_account_advisory_key(digest: str) -> int:
     Postgres a native integer key (no ``hashtext`` 32-bit reduction).
     """
     raw = bytes.fromhex(digest[:16])
-    key = int.from_bytes(raw, byteorder="big", signed=True)
-    return key
-
-    # The PRIMARY KEY already creates the unique index; this is just a
-    # comment-friendly anchor for future schema work. Kept separate from the
-    # table DDL so the PK's implicit index is never accidentally dropped.
+    return int.from_bytes(raw, byteorder="big", signed=True)
 
 
 async def check_erasure_fence(

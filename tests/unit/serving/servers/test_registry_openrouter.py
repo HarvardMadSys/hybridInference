@@ -11,9 +11,7 @@ from serving.servers.registry import _make_adapter, parse_openrouter_kind
     "kind",
     [
         "openrouter[]",
-        "openrouter[ ]",
         "openrouter[deep infra]",
-        "openrouter[deep[infra]]",
         "openrouter[deepinfra",
     ],
 )

@@ -80,7 +80,7 @@ def _gemini(reply: dict[str, Any]) -> GeminiAdapter:
         ModelConfig(id="g", name="g", provider="gemini", base_url="https://mock", api_key="k")
     )
     adapter.http = MagicMock()
-    adapter.http.json_post_with_retry = AsyncMock(return_value=reply)
+    adapter.http.json_post = AsyncMock(return_value=reply)
     return adapter
 
 

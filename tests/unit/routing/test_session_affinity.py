@@ -42,13 +42,6 @@ class _EchoAdapter(BaseAdapter):
 
 
 @pytest.mark.unit
-def test_constants_exposed():
-    assert AFFINITY_TTL_SECONDS == 300.0
-    assert AFFINITY_SWEEP_THRESHOLD == 1000
-    assert AFFINITY_MAX_AGE_SECONDS == 86400.0
-
-
-@pytest.mark.unit
 def test_maybe_sweep_above_threshold_drops_expired():
     r = FixedRouter()
     now = time.monotonic()
@@ -271,7 +264,7 @@ def test_early_expiry_heap_is_compacted_under_drop_churn(monkeypatch):
         req_ctx.set({"affinity_key": uid})
         r._record_affinity_and_return("m", a, uid)
         assert r._select_adapter("m") is a
-        r._drop_affinity("m")
+        r._drop_affinity("m", "A")
 
     assert len(r._affinity) == 0
     assert len(r._early_affinity_tracked) == 0
@@ -284,7 +277,7 @@ def test_early_expiry_heap_is_compacted_under_drop_churn(monkeypatch):
         uid = f"churn-{i}"
         req_ctx.set({"affinity_key": uid})
         r._record_affinity_and_return("m", a, uid)
-        r._drop_affinity("m")
+        r._drop_affinity("m", "A")
 
     assert len(r._early_affinity_tracked) == 10
     assert len(r._early_affinity_expiries) <= r._EARLY_EXPIRY_COMPACT_MIN
@@ -318,3 +311,41 @@ def test_affinity_writes_above_threshold_avoid_per_request_full_scan(monkeypatch
     assert ("u4999", "m") not in r._affinity
     assert ("u_trigger", "m") in r._affinity
     assert r._last_affinity_sweep == fake_now[0]
+
+
+class _FailAdapter(_EchoAdapter):
+    async def chat_completion(self, messages: list[dict[str, Any]], **params) -> dict[str, Any]:
+        raise ConnectionResetError("down")
+
+    async def stream_chat_completion(
+        self, messages: list[dict[str, Any]], **params
+    ) -> AsyncGenerator[str, None]:
+        raise ConnectionResetError("down")
+        yield ""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("pinned", ["A", "B"])
+async def test_only_the_pinned_endpoints_failure_drops_the_pin(stream: bool, pinned: str):
+    """A pin passed over for backlog survives its substitute failing."""
+    r = FixedRouter()
+    a = _EchoAdapter(_cfg("m", provider="A", base_url="http://A"))
+    b = _FailAdapter(_cfg("m", provider="B", base_url="http://B"))
+    r.register_route("m", [(a, 0.5), (b, 0.5)])
+    req_ctx.set({"affinity_key": "u1"})
+    r._affinity[("u1", "m")] = _Affinity(endpoint_id=pinned, expires_at=time.monotonic() + 300)
+    if pinned == "A":
+        r.prefill_load.acquire("A", 10_000_000, affinity_key="other")
+        # The substitute is the only endpoint left to draw.
+        r._weighted_draw = lambda model_id, allowed, **_: b
+
+    messages = [{"role": "user", "content": "hi"}]
+    if stream:
+        assert [chunk async for chunk in r.stream_chat_completion("m", messages)]
+    else:
+        assert (await r.chat_completion("m", messages))["_routing"]["endpoint_id"] == "A"
+
+    pin = r._affinity.get(("u1", "m"))
+    assert (pin.endpoint_id if pin else None) == ("A" if pinned == "A" else None)

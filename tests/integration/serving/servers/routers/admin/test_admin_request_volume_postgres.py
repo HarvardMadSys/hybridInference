@@ -630,6 +630,21 @@ async def test_backfill_stores_every_completed_hour_once(pool: asyncpg.Pool):
 
 
 @pytest.mark.asyncio
+async def test_the_hourly_job_keeps_every_hour_it_counts(pool: asyncpg.Pool):
+    """The purge must not drop hours the backfill fills again on the next run."""
+    async with pool.acquire() as conn:
+        now = await conn.fetchval("SELECT NOW()")
+        too_old = request_volume.settled_before(now) - timedelta(days=2, hours=1)
+        await request_volume.fill_hours(conn, [too_old])
+
+    await request_volume.hourly_job(pool, retention_days=2)
+
+    stored = await _stored_hours(pool)
+    assert too_old not in stored
+    assert len(stored) == 48
+
+
+@pytest.mark.asyncio
 async def test_a_bar_lists_the_requests_it_counted(client: AsyncClient, pool: asyncpg.Pool):
     """A day bar of the month card, older than the list's week, lists its own rows."""
     now_minute = await _db_minute(pool)

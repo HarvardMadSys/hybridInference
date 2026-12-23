@@ -19,13 +19,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from typing import TYPE_CHECKING
 
 from serving.config.settings import settings
-from serving.utils.request_ip import ClientIpInfo, get_client_ip_info, normalize_ip_bucket
-
-if TYPE_CHECKING:
-    from fastapi import Request
+from serving.utils.request_ip import ClientIpInfo, normalize_ip_bucket
 
 _HOUR_SECONDS = 3600
 _DAY_SECONDS = 86400
@@ -51,7 +47,7 @@ def _sweep_inactive(cutoff: float) -> None:
 
 
 async def check_and_record_signup(
-    provenance: str | ClientIpInfo | Request,
+    provenance: str | ClientIpInfo,
 ) -> tuple[bool, str | None]:
     """Record a signup attempt and return whether it should be allowed.
 
@@ -68,13 +64,10 @@ async def check_and_record_signup(
     global _sweep_counter
 
     if isinstance(provenance, str):
-        # Preserve the unit-level string API for known source addresses.
+        # Phone sign-up passes the resolved address, or "unknown".
         resolved_ip = provenance if provenance != "unknown" else None
     else:
-        ip_info = (
-            provenance if isinstance(provenance, ClientIpInfo) else get_client_ip_info(provenance)
-        )
-        resolved_ip = ip_info.client_ip if ip_info.resolved else None
+        resolved_ip = provenance.client_ip if provenance.resolved else None
 
     # When client provenance is unresolved, we cannot distinguish clients
     # behind a shared proxy. The canonical resolver already emitted the

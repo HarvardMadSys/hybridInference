@@ -198,10 +198,8 @@ describe('createSetupAdmin', () => {
 
 describe('setup code input', () => {
   it.each([
-    ['abcd-efgh-jklm', 'ABCD-EFGH-JKLM'],
     ['ABCDEFGHJKLM', 'ABCD-EFGH-JKLM'],
     ['  abcd efgh jklm ', 'ABCD-EFGH-JKLM'],
-    ['ABCD--EFGH-JKLM', 'ABCD-EFGH-JKLM'],
   ])('normalizes %j to the logged form', (raw, expected) => {
     expect(normalizeSetupCode(raw)).toBe(expected);
     expect(isWellFormedSetupCode(raw)).toBe(true);

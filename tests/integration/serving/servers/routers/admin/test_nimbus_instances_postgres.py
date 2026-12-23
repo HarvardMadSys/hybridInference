@@ -40,8 +40,7 @@ def version(revision):
 @pytest.fixture
 async def database():
     """Include the routing source revision seeded by the migrations."""
-    async with mig.scratch_database() as db:
-        await mig.upgrade(db)
+    async with mig.migrated_database() as db:
         yield db
 
 

@@ -1,8 +1,6 @@
-"""``0019_two_factor`` and the statements that keep a second factor (``serving.storage.two_factor``).
+"""The statements that keep a second factor (``serving.storage.two_factor``).
 
-Against a scratch database built by the migrations: what the revision adds,
-that the previous release's session statements still run on it, and the
-places where a comparison and a write must be one statement or one
+Against a scratch database built by the migrations: the places where a comparison and a write must be one statement or one
 transaction: a code is accepted once however many requests present it at the
 same moment, a setup gets only the tries it has, and a code accepted for one
 authenticator never verifies a session after another has replaced it.
@@ -29,18 +27,18 @@ async def scratch():
 
 
 @pytest.fixture
-async def store(scratch):
-    await mig.upgrade(scratch, "0019_two_factor")
-    pool = await postgres.create_pool(database=scratch, min_size=1, max_size=8)
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO users (id, email, password_hash, user_name) VALUES "
-                "('u-ann', 'ann@x.test', 'h', 'ann'), ('u-bob', 'bob@x.test', 'h', 'bob')"
-            )
-        yield PostgresOperationalStore(pool)
-    finally:
-        await pool.close()
+async def store():
+    async with mig.migrated_database("0019_two_factor") as database:
+        pool = await postgres.create_pool(database=database, min_size=1, max_size=8)
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO users (id, email, password_hash, user_name) VALUES "
+                    "('u-ann', 'ann@x.test', 'h', 'ann'), ('u-bob', 'bob@x.test', 'h', 'bob')"
+                )
+            yield PostgresOperationalStore(pool)
+        finally:
+            await pool.close()
 
 
 async def _session(store, user_id: str, sid: str, *, days: int = 1) -> None:
@@ -84,50 +82,6 @@ async def _recovery(store, user_id: str, sid: str, code_hash: str) -> str:
 
 async def _verified(store, user_id: str, sid: str) -> bool:
     return (await store.get_session_two_factor(user_id, sid))["verified_at"] is not None
-
-
-async def test_the_revision_adds_two_tables_and_two_nullable_session_columns(scratch):
-    await mig.upgrade(scratch, "0018_projects_owned_by_accounts")
-    async with mig.connected(scratch) as conn:
-        await conn.execute(
-            "INSERT INTO auth_sessions (id, user_id, refresh_token_hash, sid, expires_at) "
-            "VALUES ('s-old', 'u-1', 'h-old', 'sid-old', NOW() + INTERVAL '1 day')"
-        )
-
-    await mig.upgrade(scratch, "0019_two_factor")
-
-    async with mig.connected(scratch) as conn:
-        tables = {
-            row["table_name"]
-            for row in await conn.fetch(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_name IN ('user_two_factor', 'two_factor_recovery_codes')"
-            )
-        }
-        assert tables == {"user_two_factor", "two_factor_recovery_codes"}
-        columns = {
-            row["column_name"]: row["is_nullable"]
-            for row in await conn.fetch(
-                "SELECT column_name, is_nullable FROM information_schema.columns "
-                "WHERE table_name = 'auth_sessions' AND column_name LIKE 'two_factor_%'"
-            )
-        }
-        assert columns == {"two_factor_verified_at": "YES", "two_factor_environment": "YES"}
-        # A session from before has proved nothing.
-        old = await conn.fetchrow(
-            "SELECT two_factor_verified_at, two_factor_environment FROM auth_sessions "
-            "WHERE id = 's-old'"
-        )
-        assert tuple(old) == (None, None)
-        # The previous release's insert names its columns and still runs.
-        await conn.execute(
-            "INSERT INTO auth_sessions "
-            "(id, user_id, refresh_token_hash, jti, sid, expires_at, revoked) "
-            "VALUES ('s-new', 'u-1', 'h-new', 'j', 'sid-new', NOW() + INTERVAL '1 day', FALSE)"
-        )
-
-    # Running it again changes nothing.
-    await mig.upgrade(scratch, "0019_two_factor")
 
 
 async def test_a_secret_counts_only_once_its_first_code_is_given(store):

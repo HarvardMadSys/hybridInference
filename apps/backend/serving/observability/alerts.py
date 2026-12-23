@@ -2006,6 +2006,8 @@ async def sweep_stale_breaches() -> None:
             # for and the retry counting below would only keep the key coming
             # back for a card that will never be sent.
             _STALE_RETRY_ATTEMPTS.pop(key, None)
+            # Nor may a recovery still queued for the key announce it again.
+            _PENDING_RESOLUTIONS.pop(key, None)
             _TRANSITIONS.forget(key)
             _forget_resolution_detail(key, history_episode=episode_id)
             continue

@@ -343,12 +343,10 @@ async def auth_app(auth_test_env, monkeypatch):
     from serving.config import settings as settings_module
     from serving.config.settings import get_settings
     from serving.servers.app import create_app
-    from serving.servers.routers import auth_routes
 
     get_settings.cache_clear()
     test_settings = get_settings()
     monkeypatch.setattr(settings_module, "settings", test_settings)
-    monkeypatch.setattr(auth_routes, "settings", test_settings)
 
     app = create_app()
 

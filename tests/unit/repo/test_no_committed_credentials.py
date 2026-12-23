@@ -83,10 +83,8 @@ def _read_text(path: Path) -> str | None:
     return (head + rest).decode("utf-8", errors="replace")
 
 
-@pytest.mark.parametrize("label", sorted(SECRET_SHAPES))
-def test_no_tracked_file_carries_a_credential(label: str) -> None:
-    """One case per shape, so a failure names which kind of key leaked."""
-    pattern = SECRET_SHAPES[label]
+def test_no_tracked_file_carries_a_credential() -> None:
+    """Each finding names which kind of key leaked."""
     findings: list[str] = []
 
     for path in _tracked_files():
@@ -95,15 +93,16 @@ def test_no_tracked_file_carries_a_credential(label: str) -> None:
             continue
         if not text:
             continue
-        for match in pattern.finditer(text):
-            value = match.group()
-            if value in KNOWN_FIXTURES:
-                continue
-            line = text.count("\n", 0, match.start()) + 1
-            findings.append(f"{path.relative_to(REPO)}:{line} ({value[:12]}...)")
+        for label, pattern in SECRET_SHAPES.items():
+            for match in pattern.finditer(text):
+                value = match.group()
+                if value in KNOWN_FIXTURES:
+                    continue
+                line = text.count("\n", 0, match.start()) + 1
+                findings.append(f"{label}: {path.relative_to(REPO)}:{line} ({value[:12]}...)")
 
     assert not findings, (
-        f"{label} committed to the repository. Revoke it — everyone with "
+        f"Credential committed to the repository. Revoke it — everyone with "
         f"repository access has been able to read it — then remove it here: "
         f"{findings}"
     )

@@ -196,7 +196,7 @@ def normalize_inline_system(body: dict[str, Any]) -> dict[str, Any]:
     normalized["messages"] = kept
     if hoisted:
         existing = body.get("system")
-        if isinstance(existing, str):
+        if isinstance(existing, str) and existing:
             hoisted.insert(0, {"type": "text", "text": existing})
         elif isinstance(existing, list):
             hoisted[:0] = existing
@@ -1675,26 +1675,34 @@ class OpenAIToAnthropicStreamTranslator:
 # ---------------------------------------------------------------------------
 
 
+_ANTHROPIC_PROMPT_COUNTS = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
 def extract_anthropic_usage_from_event(obj: dict[str, Any], usage: dict[str, int]) -> None:
-    """Fold usage counters from one parsed Anthropic SSE event object into *usage*."""
+    """Fold usage counters from one parsed Anthropic SSE event object into *usage*.
+
+    ``message_delta`` may carry the prompt's counts too: an Anthropic-compatible
+    server that did not know them at ``message_start`` reports them there.
+    """
     event_type = obj.get("type", "")
     if event_type == "message_start":
-        msg = obj.get("message")
-        msg_usage = msg.get("usage") if isinstance(msg, dict) else None
-        if not isinstance(msg_usage, dict):
-            return
-        if "input_tokens" in msg_usage:
-            usage["input_tokens"] = int(msg_usage["input_tokens"])
-        if "cache_creation_input_tokens" in msg_usage:
-            usage["cache_creation_input_tokens"] = int(msg_usage["cache_creation_input_tokens"])
-        if "cache_read_input_tokens" in msg_usage:
-            usage["cache_read_input_tokens"] = int(msg_usage["cache_read_input_tokens"])
+        message = obj.get("message")
+        reported = message.get("usage") if isinstance(message, dict) else None
+        # Its output count is a placeholder; the real one ends the stream.
+        fields = _ANTHROPIC_PROMPT_COUNTS
     elif event_type == "message_delta":
-        delta_usage = obj.get("usage")
-        if not isinstance(delta_usage, dict):
-            return
-        if "output_tokens" in delta_usage:
-            usage["output_tokens"] = int(delta_usage["output_tokens"])
-        for k in ("cache_read_input_tokens", "cache_creation_input_tokens"):
-            if k in delta_usage:
-                usage[k] = int(delta_usage[k])
+        reported = obj.get("usage")
+        fields = ("output_tokens", *_ANTHROPIC_PROMPT_COUNTS)
+    else:
+        return
+    if not isinstance(reported, dict):
+        return
+    for field in fields:
+        count = optional_token_count(reported.get(field))
+        # Counts are cumulative, so a later 0 never replaces an earlier count.
+        if count or (count == 0 and field not in usage):
+            usage[field] = count

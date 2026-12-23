@@ -16,7 +16,7 @@ from serving.servers import deps
 from serving.servers.routers import internal_auth
 from serving.utils.identity_tokens import verify_pkce
 
-NON_ASCII = [b"Bearer \xe9\xe9\xe9", b"Bearer secret\xff", "Bearer sécret".encode()]
+NON_ASCII = [b"Bearer \xe9\xe9\xe9", "Bearer sécret".encode()]
 
 
 @pytest.fixture

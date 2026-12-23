@@ -46,8 +46,9 @@ from serving.auth.cookies import (
     only_cookie,
 )
 from serving.auth.request_origin import require_console_origin
+from serving.auth.signup_policy import notify_admins_of_signup
 from serving.config import sso as sso_config
-from serving.config.settings import get_settings, get_signup_notify_emails
+from serving.config.settings import get_settings
 from serving.schemas_auth import (
     SsoDiscoverRequest,
     SsoIdentitiesResponse,
@@ -68,7 +69,6 @@ from serving.servers.routers.auth_routes import start_user_session
 from serving.servers.routers.reauth import confirm_account_owner
 from serving.setup_state import refresh_setup_state
 from serving.storage import sso as sso_store
-from serving.utils.email import is_email_enabled, send_new_registration_admin_email
 from serving.utils.jwt import generate_ulid
 from serving.utils.logging import get_logger
 from serving.utils.request_ip import get_client_ip, get_client_ip_info
@@ -523,26 +523,14 @@ async def _finish_login(
                 "sso_provider": provider.id,
             },
         )
-        if created.get("status") == "pending_approval" and is_email_enabled():
-            notify = get_settings().signup_admin_notify_enabled
-            try:
-                from serving.config.runtime_settings import get_runtime_settings_instance
-
-                notify = await get_runtime_settings_instance().get_bool(
-                    "signup_admin_notify_enabled"
-                )
-            except (RuntimeError, KeyError):
-                pass
-            if notify:
-                for notify_email in get_signup_notify_emails():
-                    background_tasks.add_task(
-                        send_new_registration_admin_email,
-                        to_email=notify_email,
-                        user_email=created.get("email") or "",
-                        user_name=created.get("user_name"),
-                        user_id=created["id"],
-                        use_case=f"Single sign-on ({provider.display_name})",
-                    )
+        if created.get("status") == "pending_approval":
+            await notify_admins_of_signup(
+                background_tasks,
+                user_email=created.get("email") or "",
+                user_name=created.get("user_name"),
+                user_id=created["id"],
+                use_case=f"Single sign-on ({provider.display_name})",
+            )
 
     if resolution.joined_organization is not None:
         member = resolution.created or resolution.user or {}

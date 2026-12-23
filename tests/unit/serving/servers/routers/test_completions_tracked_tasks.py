@@ -73,7 +73,7 @@ async def test_schedule_cost_increment_emits_tracked_task_completed(
     tracker = _make_cost_tracker(op_store)
 
     with caplog.at_level(logging.DEBUG, logger="serving.observability.tracked_tasks"):
-        await tracker.schedule_increment(
+        tracker.charge(
             user_id="user-1",
             routing=_routing_for_cost(),
             prompt_tokens=100,

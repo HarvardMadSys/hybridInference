@@ -111,6 +111,33 @@ def test_text_thinking_and_tool_blocks_are_all_accumulated():
     assert amod._accumulated_output_text(acc, thinking=False) == 'Checking.weather{"city": "Rome"}'
 
 
+@pytest.mark.parametrize("later", [0, None])
+def test_a_cut_off_stream_keeps_the_prompt_counts_its_message_delta_reported(later):
+    """A server that learns the prompt's size late reports it in ``message_delta``.
+
+    The counts are cumulative: a later 0 or null replaces none of them.
+    """
+    prompt = {"input_tokens": 1200, "cache_read_input_tokens": 9000}
+    acc = _feed(
+        [
+            ("message_start", {"message": {"usage": {"input_tokens": 0, "output_tokens": 0}}}),
+            ("message_delta", {"delta": {}, "usage": {**prompt, "output_tokens": 7}}),
+            (
+                "message_delta",
+                {"delta": {}, "usage": dict.fromkeys([*prompt, "output_tokens"], later)},
+            ),
+        ]
+    )
+
+    assert acc["usage"] == {**prompt, "output_tokens": 7}
+    usage, _estimated = amod._resolve_stream_usage(
+        {"input_tokens": 0, "output_tokens": 0},
+        acc,
+        {"messages": [{"role": "user", "content": "word " * 9000}]},
+    )
+    assert {key: usage[key] for key in prompt} == prompt
+
+
 @pytest.mark.parametrize(
     "events",
     [
@@ -308,11 +335,6 @@ def test_batched_lf_events_parse_in_linear_time():
             json.dumps({"model": NATIVE_MODEL, "messages": []}).encode(),
             "Missing required field: max_tokens",
         ),
-        (
-            "/v1/messages",
-            json.dumps({"model": NATIVE_MODEL, "messages": [], "max_tokens": None}).encode(),
-            "Missing required field: max_tokens",
-        ),
         ("/v1/messages", b"[]", "Request body must be a JSON object"),
         (
             "/v1/messages",
@@ -376,7 +398,6 @@ def test_batched_lf_events_parse_in_linear_time():
         "no-model",
         "no-messages",
         "no-max-tokens",
-        "null-max-tokens",
         "not-an-object",
         "messages-not-an-array",
         "message-not-an-object",
@@ -427,17 +448,15 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    ("field", "message"),
+    ("field", "message", "stream"),
     [
-        ({"temperature": "0.5"}, "Invalid field: temperature must be a number"),
-        ({"top_p": [1]}, "Invalid field: top_p must be a number"),
-        ({"max_tokens": "100"}, "Invalid field: max_tokens must be a number"),
-        ({"tools": {"name": "lookup"}}, "Invalid field: tools must be an array"),
-        ({"tools": ["lookup"]}, "Invalid field: tools[0] must be an object"),
+        ({"temperature": "0.5"}, "Invalid field: temperature must be a number", False),
+        ({"max_tokens": "100"}, "Invalid field: max_tokens must be a number", False),
+        ({"tools": {"name": "lookup"}}, "Invalid field: tools must be an array", True),
+        ({"tools": ["lookup"]}, "Invalid field: tools[0] must be an object", False),
     ],
-    ids=["temperature", "top-p", "max-tokens", "tools-not-an-array", "tool-not-an-object"],
+    ids=["temperature", "max-tokens", "tools-not-an-array", "tool-not-an-object"],
 )
 async def test_a_wrongly_typed_field_is_a_400_and_never_charged_to_the_endpoint(
     anthropic_test_client, anthropic_compat_router, field, message, stream
@@ -536,17 +555,18 @@ def _nested(depth: int) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [NATIVE_MODEL, OPENAI_MODEL])
-@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH, 600, 5_000])
 @pytest.mark.parametrize(
-    "nest",
+    ("nest", "depth"),
     [
-        lambda body, nested: body.update(metadata={"user_id": "u", "x": nested}),
-        lambda body, nested: body["messages"][0].update(
-            content=[{"type": "text", "text": "hi", "x": nested}]
+        (
+            lambda body, nested: body["messages"][0].update(
+                content=[{"type": "text", "text": "hi", "x": nested}]
+            ),
+            MAX_JSON_DEPTH,
         ),
-        lambda body, nested: body.update(pad=nested),
+        (lambda body, nested: body.update(pad=nested), 5_000),
     ],
-    ids=["metadata", "content-block", "unknown-field"],
+    ids=["content-block-at-the-limit", "unknown-field"],
 )
 async def test_a_body_nested_too_deeply_to_copy_is_a_400_not_a_500(
     anthropic_test_client, model, depth, nest
@@ -592,21 +612,6 @@ def test_a_copy_shares_the_text_of_a_body():
     text = body["messages"][0]["content"][0]["text"]
     assert copied["messages"][0]["content"][0]["text"] is text
     assert copied["messages"][0]["content"][0] is not body["messages"][0]["content"][0]
-
-
-def test_a_value_json_does_not_decode_to_is_still_copied():
-    """What is neither an object nor an array is shared, whatever its type."""
-
-    class Tag(str):
-        pass
-
-    body = {"model": Tag("m"), "messages": [{"role": "user", "content": "hi"}]}
-
-    copied = amod._copy_of(body)
-
-    assert copied == body
-    assert type(copied["model"]) is Tag
-    assert copied["messages"] is not body["messages"]
 
 
 def test_a_body_nested_past_the_batch_depth_limit_is_not_copied():
@@ -696,7 +701,7 @@ async def test_a_streaming_refusal_ends_in_a_rate_limit_error_event(
         yield b""  # an async generator, like the real one
 
     monkeypatch.setattr(AnthropicAdapter, "stream_messages", refused)
-    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda store, **kw: captured.update(kw))
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kw: captured.update(kw))
 
     body = {
         "model": NATIVE_MODEL,

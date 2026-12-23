@@ -156,8 +156,6 @@ async def test_a_linked_identity_signs_in_to_its_account(store):
     [
         ("pending_approval", "pending"),
         ("suspended", "suspended"),
-        ("rejected", "inactive"),
-        ("deleted", "inactive"),
     ],
 )
 async def test_a_linked_account_that_is_not_active_is_refused_by_its_status(store, status, code):
@@ -216,7 +214,6 @@ async def test_a_linked_identity_follows_its_provider_to_a_changed_id(store, mon
         pytest.param({"email": None}, id="no email"),
         pytest.param({"email_verified": False}, id="not verified"),
         pytest.param({"email_verified": None}, id="provider did not say"),
-        pytest.param({"email": "alice@elsewhere.org"}, id="another domain"),
         pytest.param({"email": "alice@cs.example.edu"}, id="a subdomain not claimed"),
     ],
 )

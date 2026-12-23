@@ -203,19 +203,17 @@ class AccountingPolicy:
         """
         return currency in (self.currency, USD)
 
-    def logged(
-        self, amount: Any, *, usd_key: str = "cost_usd", amount_key: str = "cost_amount"
-    ) -> dict[str, str]:
+    def logged(self, amount: Any) -> dict[str, str]:
         """How a log record or a report states a ledger *amount*.
 
-        A USD ledger states it as it always has (*usd_key* only); another as
+        A USD ledger states it as it always has (``cost_usd`` only); another as
         its USD equivalent, its native amount and the currency.
         """
         if not self.native:
-            return {usd_key: str(amount)}
+            return {"cost_usd": str(amount)}
         return {
-            usd_key: str(self.to_usd(amount)),
-            amount_key: str(amount),
+            "cost_usd": str(self.to_usd(amount)),
+            "cost_amount": str(amount),
             "currency": self.currency,
         }
 

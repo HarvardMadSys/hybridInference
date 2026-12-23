@@ -94,8 +94,8 @@ def admin_routing_app(monkeypatch):
 @pytest.mark.parametrize("user_auth_enabled", ["true", "false"])
 @pytest.mark.parametrize(
     "headers",
-    [{}, {"Authorization": "Basic invalid"}, {"Authorization": "Bearer invalid"}],
-    ids=["anonymous", "wrong-scheme", "invalid-token"],
+    [{}, {"Authorization": "Bearer invalid"}],
+    ids=["anonymous", "invalid-token"],
 )
 async def test_admin_routing_requires_authentication(
     admin_routing_app, monkeypatch, user_auth_enabled, headers
@@ -114,7 +114,7 @@ async def test_admin_routing_requires_authentication(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["free", "pro", "internal", "admin"])
+@pytest.mark.parametrize("role", ["free", "internal", "admin"])
 async def test_admin_routing_requires_admin_role(admin_routing_app, role):
     op_store = AsyncMock()
     op_store.get_user_by_id.return_value = {

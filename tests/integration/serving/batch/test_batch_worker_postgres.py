@@ -584,7 +584,9 @@ async def test_a_worker_never_reclaims_an_item_it_is_still_running(
         release_first.set()
         await _until(lambda: _status_is(store, batch_id, "completed"), what="the item to settle")
         await asyncio.wait_for(asyncio.gather(*(e.task for e in tracked)), timeout=20)
-        assert not worker._in_flight
+        # A done callback forgets the item, one loop pass after its task ends;
+        # gather over a finished task returns without that pass.
+        await _until(lambda: not worker._in_flight, what="the worker to forget the item")
         assert dict(worker._running) == {}
     finally:
         release_first.set()

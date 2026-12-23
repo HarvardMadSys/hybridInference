@@ -17,6 +17,7 @@ from serving.schemas_config import (
 from serving.servers import restart
 from serving.servers.auth import log_admin_action
 from serving.servers.deps import get_admin_audit_actor, get_operational_store, verify_admin_access
+from serving.servers.routers.admin._common import security_action
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 from serving.utils.logging import get_logger
 
@@ -47,15 +48,6 @@ def _expected(if_match: str | None) -> SourceVersion | None:
         raise HTTPException(400, "If-Match must be the ETag GET /admin/config returned") from None
 
 
-def _security_action(verb: str, keys: list[str]) -> str:
-    """Name what a password confirms: "Changing SMTP_HOST", "Changing A, B and 3 more"."""
-    shown = keys[:3]
-    named = ", ".join(shown)
-    if len(keys) > len(shown):
-        named = f"{named} and {len(keys) - len(shown)} more"
-    return f"{verb} {named}"
-
-
 async def _confirm_security_change(
     request: Request, op_store, keys: list[str], password: str | None, *, verb: str
 ) -> None:
@@ -71,7 +63,7 @@ async def _confirm_security_change(
     guarded = sorted(key for key in keys if app_config.security_relevant(key))
     if guarded:
         await confirm_administrator(
-            request, op_store, password, action=_security_action(verb, guarded)
+            request, op_store, password, action=security_action(verb, guarded)
         )
 
 

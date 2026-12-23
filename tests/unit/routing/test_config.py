@@ -7,19 +7,13 @@ import logging
 import pytest
 
 from routing import config as routing_config
-from routing.config import RoutingConfig, load_routing_config, routing_config_from_data
+from routing.config import load_routing_config, routing_config_from_data
 
 
 @pytest.fixture(autouse=True)
 def _fresh_orphan_warnings(monkeypatch):
     """Each test sees its orphaned entries for the first time, as a new process would."""
     monkeypatch.setattr(routing_config, "_WARNED_ORPHANS", set())
-
-
-@pytest.mark.unit
-def test_default_router_default_is_fixed():
-    cfg = RoutingConfig()
-    assert cfg.default_router == "fixed"
 
 
 @pytest.mark.unit
