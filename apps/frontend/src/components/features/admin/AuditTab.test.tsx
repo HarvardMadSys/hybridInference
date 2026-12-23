@@ -168,10 +168,12 @@ describe('AuditTab', () => {
       scroll: false,
     });
 
+    // The URL still lags behind the user filter: both apply.
     chooseOption('Filter by action', 'Delete key');
-    expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?action=delete_key', {
-      scroll: false,
-    });
+    expect(replace).toHaveBeenLastCalledWith(
+      `/dashboard/admin/log?user_id=${USER_ID}&action=delete_key`,
+      { scroll: false },
+    );
   });
 
   it('separates a signed-in actor from the affected user and source address', async () => {
