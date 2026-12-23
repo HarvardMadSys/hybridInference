@@ -2366,6 +2366,8 @@ export async function exportRequests(params: ExportRequestsParams): Promise<void
 // ========================================
 
 export interface ProviderQuotaUsage {
+  display_label?: string | null;
+  display_unit?: string | null;
   label: string;
   used: number | null;
   limit: number | null;
