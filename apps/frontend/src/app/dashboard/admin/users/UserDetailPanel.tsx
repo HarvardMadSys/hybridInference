@@ -501,9 +501,7 @@ function AccountSettings({
                     checked={!isDisabled}
                     onChange={() => toggleDisabledModel(model.model_id)}
                     disabled={busy}
-                    aria-label={
-                      isDisabled ? `Enable ${model.model_id}` : `Disable ${model.model_id}`
-                    }
+                    aria-label={`Allow ${model.model_id}`}
                   />
                   <span
                     className={`truncate font-medium ${
