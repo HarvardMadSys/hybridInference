@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { ApiKeyListItem, Project } from '@/lib/api/user';
 import { ApiKeyManager } from './ApiKeyManager';
@@ -126,6 +126,7 @@ beforeEach(() => {
     value: { writeText },
     configurable: true,
   });
+  Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
 });
 
 afterEach(() => {
@@ -198,6 +199,28 @@ describe('ApiKeyManager reveal + copy', () => {
 
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  // A LAN address over plain HTTP: `navigator.clipboard` does not exist there.
+  it('copies a key on a plain-http console', async () => {
+    Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    let copied: string | undefined;
+    document.execCommand = vi.fn(() => {
+      copied = document.querySelector('textarea')?.value;
+      return true;
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(document, 'execCommand');
+    });
+    mockList(makeItem());
+    render(<ApiKeyManager />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy key' }));
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    expect(copied).toBe(FULL_KEY);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it('does not render reveal/copy controls for a legacy key without a saved value', () => {

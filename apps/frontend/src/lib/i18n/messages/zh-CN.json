@@ -5007,6 +5007,10 @@
     "source": "Copy model ID",
     "text": "复制模型 ID"
   },
+  "dashboard.models.copy_failed": {
+    "source": "Could not copy the model ID. Select it and copy it yourself.",
+    "text": "无法复制模型 ID：请选中后手动复制。"
+  },
   "dashboard.models.count_one": {
     "source": "{count} model",
     "text": "共 {count} 个模型"
