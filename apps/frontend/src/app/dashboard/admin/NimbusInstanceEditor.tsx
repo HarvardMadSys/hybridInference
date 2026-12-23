@@ -76,6 +76,7 @@ export function NimbusInstanceEditor({
   onCancel: () => void;
 }) {
   const [managed, setManaged] = useState(!engine || !!instance);
+  const [engineUrl, setEngineUrl] = useState(instance?.engine_url ?? engine?.base_url ?? '');
   const [providerModel, setProviderModel] = useState(engine?.provider_model_id);
   const [enabled, setEnabled] = useState(instance?.enabled ?? false);
   const [policy, setPolicy] = useState<NimbusPolicy>(instance?.policy ?? 'certified_commit');
@@ -206,7 +207,8 @@ export function NimbusInstanceEditor({
               type="url"
               name="engine_url"
               readOnly={editing}
-              defaultValue={instance?.engine_url ?? engine?.base_url}
+              value={engineUrl}
+              onChange={(event) => setEngineUrl(event.target.value)}
               required
               pattern="https?://.+"
               placeholder="http://gpu-1:30000"
@@ -215,6 +217,10 @@ export function NimbusInstanceEditor({
               {editing
                 ? 'To switch hosts, remove this engine and add a new one.'
                 : 'Use an address reachable from the gateway and manager.'}
+              {/^https?:\/\/(?:localhost|127(?:\.\d+){3}|\[::1\])(?=[:/]|$)/i.test(
+                engineUrl.trim(),
+              ) &&
+                ' In Docker, this address points to the container itself. For SGLang on the host, use host.docker.internal and a port reachable from Docker.'}
             </span>
           </div>
           {!catalog && (

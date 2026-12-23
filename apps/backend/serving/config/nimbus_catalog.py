@@ -6,6 +6,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
+from llm_nimbus.manager.contract import lease_path, managed_id
 
 from serving.adapters.upstream_limiter import resolve_deployment_type
 from serving.config import app_config, documents, nimbus_routes
@@ -13,7 +14,6 @@ from serving.config.offload_routes import (
     MODEL_OFFLOAD_ROUTE_SETTING_PREFIX,
     offload_route_setting_key,
 )
-from serving.nimbus_manager.contract import lease_path, managed_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping

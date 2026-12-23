@@ -84,4 +84,4 @@ def test_nimbus_manager_survives_gateway_restarts_and_owns_a_private_runtime() -
     assert "KillMode=mixed" in manager
     assert not any("hybrid_inference.service" in line for line in manager)
     (command,) = [line for line in manager if line.startswith("ExecStart=")]
-    assert command.endswith("python -m serving.nimbus_manager --runtime-dir /run/nimbus")
+    assert command.endswith("python -m llm_nimbus.manager --runtime-dir /run/nimbus")

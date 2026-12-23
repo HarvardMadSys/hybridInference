@@ -17,6 +17,7 @@ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from llm_nimbus.manager.contract import managed_id
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
@@ -64,7 +65,6 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
-from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,

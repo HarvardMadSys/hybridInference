@@ -15,10 +15,10 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException, Request, Response
+from llm_nimbus.manager.contract import lease_path
 
 from serving.config import app_config, nimbus_instances, nimbus_routes
 from serving.config.app_config_store import AppConfigStore, ConfigRow
-from serving.nimbus_manager.contract import lease_path
 from serving.schemas_config import ConfigBackupPayload, ConfigRestoreRequest
 from serving.servers.routers.admin import config_backup
 from serving.storage.batch_store import BatchStore
