@@ -221,6 +221,7 @@ _PARAMS: dict[str, Any] = {
         }
     ],
     "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+    "parallel_tool_calls": False,
     "response_format": {"type": "json_object"},
 }
 

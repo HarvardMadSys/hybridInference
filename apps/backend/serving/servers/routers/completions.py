@@ -1427,6 +1427,8 @@ async def execute_chat(
         params["tools"] = payload.tools
     if payload.tool_choice is not None:
         params["tool_choice"] = payload.tool_choice
+    if payload.parallel_tool_calls is not None:
+        params["parallel_tool_calls"] = payload.parallel_tool_calls
     if payload.response_format is not None:
         params["response_format"] = payload.response_format.model_dump(
             by_alias=True, exclude_none=True
