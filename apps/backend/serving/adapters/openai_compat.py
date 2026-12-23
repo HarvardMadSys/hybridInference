@@ -90,6 +90,7 @@ from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
+    outcome_status,
     try_acquire_upstream_slot,
 )
 
