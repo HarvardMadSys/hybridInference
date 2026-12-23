@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BatchesView } from './BatchesView';
 import { progress } from './batchText';
 import { WebhookSettings } from './WebhookSettings';
+import { LocaleProvider } from '@/components/providers/LocaleProvider';
+import catalog from '@/lib/i18n/messages/zh-CN.json';
 import { AccountToastContext } from '@/lib/hooks/useAccountToast';
 import type { BatchAccess } from '@/lib/hooks/queries/useBatchCapabilities';
 import {
@@ -173,12 +175,24 @@ describe('BatchesView', () => {
     render(<BatchesView />);
     const kept = await screen.findByTestId('batch-batch_kept');
     expect(kept).toHaveTextContent(
-      `Created ${new Date(1_790_000_000_000).toLocaleString()} · Results kept until ${new Date(
+      `Created ${new Date(1_790_000_000_000).toLocaleString('en-US')} · Results kept until ${new Date(
         1_790_086_400_000,
-      ).toLocaleString()}`,
+      ).toLocaleString('en-US')}`,
     );
     expect(screen.getByTestId('batch-batch_undated')).not.toHaveTextContent('Results kept until');
     expect(screen.getByTestId('batch-batch_gone')).not.toHaveTextContent('Results kept until');
+  });
+
+  it("writes its times in the console's language, not the browser's", async () => {
+    vi.mocked(listMyBatches).mockResolvedValue(page([batch('batch_dated')]));
+    render(
+      <LocaleProvider locale="zh-CN" catalog={catalog} moduleLocale="">
+        <BatchesView />
+      </LocaleProvider>,
+    );
+    expect(await screen.findByTestId('batch-batch_dated')).toHaveTextContent(
+      new Date(1_790_000_000_000).toLocaleString('zh-CN'),
+    );
   });
 
   it('shows the first input problem and how many more the details list', async () => {
@@ -861,11 +875,8 @@ describe('WebhookSettings', () => {
 });
 
 describe('the category labels in Chinese', () => {
-  it('are the agreed five', async () => {
-    const catalog = (await import('@/lib/i18n/messages/zh-CN.json')).default as unknown as Record<
-      string,
-      { text: string }
-    >;
+  it('are the agreed five', () => {
+    const slots = catalog as unknown as Record<string, { text: string }>;
     expect(
       [
         'batches.filter.all',
@@ -873,11 +884,11 @@ describe('the category labels in Chinese', () => {
         'batches.category.completed',
         'batches.category.issues',
         'batches.category.cancelled',
-      ].map((slot) => catalog[slot].text),
+      ].map((slot) => slots[slot].text),
     ).toEqual(['全部', '处理中', '已完成', '有异常', '已取消']);
     expect(
       ['batches.note.partial', 'batches.note.expired', 'batches.note.cancelling'].map(
-        (slot) => catalog[slot].text,
+        (slot) => slots[slot].text,
       ),
     ).toEqual(['部分请求失败', '超过执行期限', '正在取消，进行中的请求会完成']);
   });

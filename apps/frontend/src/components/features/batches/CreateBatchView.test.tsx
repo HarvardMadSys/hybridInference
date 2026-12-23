@@ -16,9 +16,12 @@ import {
   type PreflightReport,
 } from '@/lib/api/batches';
 
+import { LocaleProvider } from '@/components/providers/LocaleProvider';
+import catalog from '@/lib/i18n/messages/zh-CN.json';
+
 import { CreateBatchView } from './CreateBatchView';
 import { emptyDraft, type CreateDraft } from './createDraft';
-import { ReviewStep } from './createSteps';
+import { ConfigureStep, ReviewStep } from './createSteps';
 
 let currentUser: string | null = 'alice';
 vi.mock('@/components/providers', () => ({
@@ -803,5 +806,34 @@ describe('ReviewStep: the parameters it confirms', () => {
     expect(
       screen.getByText('temperature = 0.7 on every request · max_tokens = 64 on every request'),
     ).toBeInTheDocument();
+  });
+});
+
+describe('ConfigureStep in Chinese', () => {
+  it("translates how many lines carry each of the file's values", () => {
+    render(
+      <LocaleProvider locale="zh-CN" catalog={catalog} moduleLocale="">
+        <ConfigureStep
+          draft={{ ...emptyDraft(), name: 'run' }}
+          update={vi.fn()}
+          identified={report({
+            params: { temperature: { values: { '0': 1, '0.7': 1200 }, other: 0, unset: 0 } },
+          })}
+          target="chat"
+          models={[
+            {
+              id: 'model-z',
+              name: 'Model Z',
+              max_output_length: 4096,
+              supported_sampling_parameters: ['temperature'],
+            },
+          ]}
+          checking={false}
+          onBack={vi.fn()}
+          onCheck={vi.fn()}
+        />
+      </LocaleProvider>,
+    );
+    expect(screen.getByText('0 (1 行) · 0.7 (1,200 行)')).toBeInTheDocument();
   });
 });

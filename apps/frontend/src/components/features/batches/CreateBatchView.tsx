@@ -21,6 +21,7 @@ import {
 } from '@/lib/api/batches';
 import { useBatchCapabilities } from '@/lib/hooks/queries/useBatchCapabilities';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { roleLabel } from '@/lib/utils/roleLabel';
 
@@ -709,6 +710,7 @@ function SubmissionBanner({
   onDiscard: () => void;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   if (state.phase === 'sending' || state.phase === 'confirming') {
     return (
       <div
@@ -740,7 +742,7 @@ function SubmissionBanner({
               'A submission from {when} ("{name}") never got an answer, and it is too old to send again safely: the gateway no longer guarantees to recognise it. No batch from it can be found now; one may have been created, finished and removed since.',
             ),
             {
-              when: formatTime(Math.floor(state.intent.createdAt / 1000)),
+              when: formatTime(Math.floor(state.intent.createdAt / 1000), fmt),
               name: state.intent.body.name,
             },
           )}

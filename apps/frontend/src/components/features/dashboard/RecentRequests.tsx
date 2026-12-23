@@ -68,17 +68,17 @@ function formatTimestamp(iso: string, t: Translate, fmt: Formatter): string {
   return fmt.date(d, { month: 'short', day: 'numeric' });
 }
 
-function formatTokens(n: number | null | undefined): string {
+function formatTokens(n: number | null | undefined, fmt: Formatter): string {
   if (n == null) return '—';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return n.toLocaleString();
+  return fmt.number(n);
 }
 
-function formatLatency(latencyMs: number | null | undefined): string {
+function formatLatency(latencyMs: number | null | undefined, fmt: Formatter): string {
   if (latencyMs == null) return '—';
   if (latencyMs >= 1000) return `${(latencyMs / 1000).toFixed(1)}s`;
-  return `${Math.round(latencyMs).toLocaleString()}ms`;
+  return `${fmt.number(Math.round(latencyMs))}ms`;
 }
 
 function DetailStat({ label, value }: { label: string; value: ReactNode }): JSX.Element {
@@ -94,6 +94,7 @@ function DetailStat({ label, value }: { label: string; value: ReactNode }): JSX.
 
 /** A compact Copy button for a value that overflows on a narrow screen. */
 function CopyButton({ value, label }: { value: string; label: string }): JSX.Element {
+  const t = useT();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -104,12 +105,13 @@ function CopyButton({ value, label }: { value: string; label: string }): JSX.Ele
       // No clipboard on a plain-http console: the id is still selectable.
     }
   };
+  const shownLabel = copied ? t('dashboard.requests.copied', 'Copied') : label;
   return (
     <button
       type="button"
       onClick={() => void copy()}
-      title={copied ? 'Copied' : label}
-      aria-label={copied ? 'Copied' : label}
+      title={shownLabel}
+      aria-label={shownLabel}
       className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
     >
       {copied ? (
@@ -240,10 +242,10 @@ function RequestRow({
         <td className="whitespace-nowrap px-3 py-3 text-sm tabular-nums text-gray-600">
           <div className="flex items-center gap-1">
             <span className="text-gray-500">↑</span>
-            {formatTokens(req.prompt_tokens)}
+            {formatTokens(req.prompt_tokens, fmt)}
             <span className="mx-0.5 text-gray-300">/</span>
             <span className="text-gray-500">↓</span>
-            {formatTokens(req.completion_tokens)}
+            {formatTokens(req.completion_tokens, fmt)}
             {req.reasoning_tokens != null && req.reasoning_tokens > 0 && (
               <>
                 <span className="mx-0.5 text-gray-300">/</span>
@@ -256,7 +258,7 @@ function RequestRow({
                     },
                   )}
                 >
-                  R {formatTokens(req.reasoning_tokens)}
+                  R {formatTokens(req.reasoning_tokens, fmt)}
                 </span>
               </>
             )}
@@ -272,7 +274,7 @@ function RequestRow({
                     { count: fmt.number(cachedTokens) },
                   )}
                 >
-                  C {formatTokens(cachedTokens)}
+                  C {formatTokens(cachedTokens, fmt)}
                 </span>
               </>
             )}
@@ -317,16 +319,16 @@ function RequestRow({
                   <DetailStat label={t('dashboard.requests.model', 'Model')} value={req.model_id} />
                   <DetailStat
                     label={t('dashboard.requests.latency', 'Latency')}
-                    value={formatLatency(req.latency_ms)}
+                    value={formatLatency(req.latency_ms, fmt)}
                   />
-                  <DetailStat label="TTFT" value={formatLatency(req.ttft_ms)} />
+                  <DetailStat label="TTFT" value={formatLatency(req.ttft_ms, fmt)} />
                   <DetailStat
                     label={t('dashboard.requests.total_tokens', 'Total Tokens')}
-                    value={formatTokens(req.total_tokens)}
+                    value={formatTokens(req.total_tokens, fmt)}
                   />
                   <DetailStat
                     label={t('dashboard.requests.cached_tokens', 'Cached Tokens')}
-                    value={formatTokens(cachedTokens)}
+                    value={formatTokens(cachedTokens, fmt)}
                   />
                   <DetailStat
                     label={t('dashboard.requests.streaming', 'Streaming')}
@@ -340,7 +342,7 @@ function RequestRow({
                   />
                   <DetailStat
                     label={t('dashboard.requests.prompt_output', 'Prompt / Output')}
-                    value={`${formatTokens(req.prompt_tokens)} / ${formatTokens(req.completion_tokens)}`}
+                    value={`${formatTokens(req.prompt_tokens, fmt)} / ${formatTokens(req.completion_tokens, fmt)}`}
                   />
                   {throughputTps != null && (
                     <DetailStat

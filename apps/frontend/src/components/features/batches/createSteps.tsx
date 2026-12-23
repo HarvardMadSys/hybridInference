@@ -13,6 +13,7 @@ import type {
   PreflightError,
   PreflightReport,
 } from '@/lib/api/batches';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 import { consoleTypeLabel, formatBytes, formatTime } from './batchText';
@@ -63,6 +64,7 @@ export function Stepper({ step }: { step: 1 | 2 | 3 }) {
 
 function ErrorList({ report }: { report: PreflightReport }) {
   const t = useT();
+  const fmt = useFormatter();
   const shown = report.errors.slice(0, 200);
   return (
     <div role="alert" className="space-y-2">
@@ -77,7 +79,7 @@ function ErrorList({ report }: { report: PreflightReport }) {
                 'batches.create.errors.count_other',
                 '{count} problems: nothing can be submitted until every one is fixed.',
               ),
-          { count: report.error_count.toLocaleString() },
+          { count: fmt.number(report.error_count) },
         )}
       </p>
       <div className="flex flex-wrap gap-2">
@@ -145,7 +147,7 @@ function ErrorList({ report }: { report: PreflightReport }) {
             ),
             {
               shown: String(shown.length),
-              total: report.error_count.toLocaleString(),
+              total: fmt.number(report.error_count),
               listed: String(report.errors.length),
             },
           )}
@@ -183,6 +185,7 @@ export function UploadStep({
   children?: ReactNode;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   const typeGroup = useId();
   const input = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -263,7 +266,7 @@ export function UploadStep({
             {
               file: formatBytes(limits.max_file_bytes),
               line: formatBytes(limits.max_line_bytes),
-              requests: limits.max_requests.toLocaleString(),
+              requests: fmt.number(limits.max_requests),
               uploads: String(limits.uploads_per_hour),
               used: formatBytes(context.usage.stored_bytes),
               storage: formatBytes(limits.files_max_total_bytes),
@@ -318,7 +321,7 @@ export function UploadStep({
               identified.source.lines === 1
                 ? t('batches.create.rows_one', '{count} line')
                 : t('batches.create.rows_other', '{count} lines'),
-              { count: identified.source.lines.toLocaleString() },
+              { count: fmt.number(identified.source.lines) },
             )}
             {identified.source.sha256 && (
               <span className="ml-1 font-normal text-gray-500">
@@ -344,9 +347,7 @@ export function UploadStep({
                   : t('batches.create.recognized_other', 'Recognized: {type} · {count} requests'),
                 {
                   type: consoleTypeLabel(detected.type, t),
-                  count: (
-                    detected.rows[detected.type] + detected.rows.undetermined
-                  ).toLocaleString(),
+                  count: fmt.number(detected.rows[detected.type] + detected.rows.undetermined),
                 },
               )}
             </p>
@@ -382,7 +383,7 @@ export function UploadStep({
                 <li key={index}>
                   {fill(t('batches.create.model_rows', 'Model {model}: {count} lines'), {
                     model: model.name,
-                    count: model.rows.toLocaleString(),
+                    count: fmt.number(model.rows),
                   })}
                   {!model.available && (
                     <span className="ml-1 text-amber-700">
@@ -396,14 +397,14 @@ export function UploadStep({
                 <li>
                   {fill(
                     t('batches.create.model_other', 'Other models, not listed here: {count} lines'),
-                    { count: detected.models_other_rows.toLocaleString() },
+                    { count: fmt.number(detected.models_other_rows) },
                   )}
                 </li>
               )}
               {detected.model_unset_rows > 0 && (
                 <li>
                   {fill(t('batches.create.model_unset', 'No model: {count} lines'), {
-                    count: detected.model_unset_rows.toLocaleString(),
+                    count: fmt.number(detected.model_unset_rows),
                   })}
                 </li>
               )}
@@ -421,7 +422,7 @@ export function UploadStep({
           {draft.source.expires_at && (
             <p className="text-xs text-gray-500">
               {fill(t('batches.create.source_kept', 'The file is kept until {date}.'), {
-                date: formatTime(draft.source.expires_at),
+                date: formatTime(draft.source.expires_at, fmt),
               })}
             </p>
           )}
@@ -447,9 +448,16 @@ export function UploadStep({
 
 function Distribution({ values }: { values: ParamDistribution | undefined }) {
   const t = useT();
+  const fmt = useFormatter();
   if (!values) return null;
   const parts = Object.entries(values.values).map(
-    ([value, count]) => `${value} (${count} ${count === 1 ? 'line' : 'lines'})`,
+    ([value, count]) =>
+      `${value} (${fill(
+        count === 1
+          ? t('batches.create.rows_one', '{count} line')
+          : t('batches.create.rows_other', '{count} lines'),
+        { count: fmt.number(count) },
+      )})`,
   );
   if (values.other) parts.push(`${t('batches.create.other_values', 'other')}: ${values.other}`);
   if (values.unset) parts.push(`${t('batches.create.unset', 'not set')}: ${values.unset}`);
@@ -476,6 +484,7 @@ export function ConfigureStep({
   onCheck: () => void;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   const base = useId();
   const fileModels = identified.detected.models;
   const fileModelUsable =
@@ -543,7 +552,7 @@ export function ConfigureStep({
             : t('batches.create.recognized_other', 'Recognized: {type} · {count} requests'),
           {
             type: consoleTypeLabel(target, t),
-            count: identified.source.lines.toLocaleString(),
+            count: fmt.number(identified.source.lines),
           },
         )}
       </p>
@@ -695,7 +704,7 @@ export function ConfigureStep({
                 {maxOutput > 0 && (
                   <span className="text-xs text-gray-500">
                     {fill(t('batches.create.max_output', 'at most {max} for this model'), {
-                      max: maxOutput.toLocaleString(),
+                      max: fmt.number(maxOutput),
                     })}
                   </span>
                 )}
@@ -713,7 +722,7 @@ export function ConfigureStep({
           {otherParamsOtherRows > 0 &&
             ` · ${fill(
               t('batches.create.other_params_more', 'and others not listed here, on {count} lines'),
-              { count: otherParamsOtherRows.toLocaleString() },
+              { count: fmt.number(otherParamsOtherRows) },
             )}`}
         </p>
       )}
@@ -754,6 +763,7 @@ export function ReviewStep({
   onSubmit: () => void;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   const [open, setOpen] = useState<number | null>(null);
   const resolution = report.model_resolution;
   const limits = context?.limits;
@@ -784,7 +794,7 @@ export function ReviewStep({
                 'batches.create.valid',
                 '{count} requests are valid. Checking is free and does not guarantee that every request will succeed.',
               ),
-              { count: report.request_count.toLocaleString() },
+              { count: fmt.number(report.request_count) },
             )}
           </p>
           <dl className="divide-y divide-gray-100 text-sm" data-testid="confirmation">
@@ -793,7 +803,7 @@ export function ReviewStep({
               <dd className="sm:col-span-2">
                 {draft.name} · {consoleTypeLabel(target, t)} ·{' '}
                 {fill(t('batches.create.summary.count', '{count} requests'), {
-                  count: report.request_count.toLocaleString(),
+                  count: fmt.number(report.request_count),
                 })}
                 {report.detected.source === 'choice' && (
                   <span className="block text-xs text-gray-500">
@@ -909,7 +919,10 @@ export function ReviewStep({
                   ),
                   {
                     days: String(limits?.result_retention_days ?? 7),
-                    date: formatTime(report.source.expires_at ?? draft.source?.expires_at ?? null),
+                    date: formatTime(
+                      report.source.expires_at ?? draft.source?.expires_at ?? null,
+                      fmt,
+                    ),
                   },
                 )}
                 {report.stores_copy && (

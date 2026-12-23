@@ -24,6 +24,7 @@ import {
 import { useBatchCapabilities } from '@/lib/hooks/queries/useBatchCapabilities';
 import { useVisiblePolling } from '@/lib/hooks/useVisiblePolling';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 import {
@@ -81,6 +82,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 /** One of the signed-in user's batches: its counts, configuration, downloads and actions. */
 export function BatchDetailView({ batchId }: { batchId: string }) {
   const t = useT();
+  const fmt = useFormatter();
   const router = useRouter();
   const toast = useAccountToast();
   const { state } = useAuth();
@@ -175,7 +177,7 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
   }
 
   const counts = outcomeCounts(detail);
-  const paused = pauseText(detail, t);
+  const paused = pauseText(detail, t, fmt);
   const mayCreate = capabilities?.role_may_submit !== false;
   const copyBlocked = copyBlockedText(detail, t);
   const exportable =
@@ -318,7 +320,7 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
             <div key={key} className="rounded-lg bg-gray-50 p-3">
               <dt className="text-xs text-gray-500">{label}</dt>
               <dd className="mt-1 text-lg font-semibold text-gray-900" data-testid={`count-${key}`}>
-                {counts[key].toLocaleString()}
+                {fmt.number(counts[key])}
               </dd>
             </div>
           ))}
@@ -337,8 +339,8 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
           </Row>
           <Row label={t('batches.row.tokens', 'Tokens')}>
             {fill(t('batches.row.tokens_value', '{input} in · {output} out'), {
-              input: detail.usage.input_tokens.toLocaleString(),
-              output: detail.usage.output_tokens.toLocaleString(),
+              input: fmt.number(detail.usage.input_tokens),
+              output: fmt.number(detail.usage.output_tokens),
             })}
           </Row>
           <Row label={t('batches.detail.id', 'Batch ID')}>
@@ -347,15 +349,17 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
           <Row label={t('batches.detail.how', 'How it was submitted')}>
             {inputLabel(detail, t)} · {originLabel(detail, t)}
           </Row>
-          <Row label={t('batches.row.created', 'Created')}>{formatTime(detail.created_at)}</Row>
+          <Row label={t('batches.row.created', 'Created')}>
+            {formatTime(detail.created_at, fmt)}
+          </Row>
           <Row label={t('batches.detail.window', 'Start requests by')}>
             {detail.expires_at
-              ? formatTime(detail.expires_at)
+              ? formatTime(detail.expires_at, fmt)
               : t('batches.detail.window_none', 'No limit')}
           </Row>
-          <Row label={t('batches.detail.ended', 'Ended')}>{formatTime(detail.ended_at)}</Row>
+          <Row label={t('batches.detail.ended', 'Ended')}>{formatTime(detail.ended_at, fmt)}</Row>
           <Row label={t('batches.row.results_until', 'Results kept until')}>
-            {formatTime(detail.results_expires_at)}
+            {formatTime(detail.results_expires_at, fmt)}
           </Row>
           {detail.error?.message && (
             <Row label={t('batches.detail.error', 'Error')}>{detail.error.message}</Row>
@@ -397,7 +401,7 @@ export function BatchDetailView({ batchId }: { batchId: string }) {
               {sourceStateText(detail.source.state, t)}
               {detail.source.state === 'available' && detail.source.expires_at
                 ? ` · ${fill(t('batches.detail.source_until', 'kept until {date}'), {
-                    date: formatTime(detail.source.expires_at),
+                    date: formatTime(detail.source.expires_at, fmt),
                   })}`
                 : ''}
               {detail.source.sha256 && (
