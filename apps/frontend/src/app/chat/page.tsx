@@ -249,6 +249,9 @@ function ChatView() {
           maxLength={MAX_TURN_CHARS}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
+            // This Enter accepts an input method's candidate. Safari reports it
+            // after the composition ended, by key code alone.
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               send(input);
