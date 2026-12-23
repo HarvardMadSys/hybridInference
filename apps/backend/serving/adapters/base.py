@@ -1,13 +1,15 @@
 """Base adapter interface and shared utilities for LLM providers."""
 
+import functools
 import json
 import time
+import traceback
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 from urllib.parse import urlsplit
 
 from serving.http import AsyncHTTPClient
@@ -16,6 +18,47 @@ from serving.stream import make_stream_chunk
 from serving.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def converts_client_body(convert: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Answer a chat body that *convert* cannot read as the caller's 400.
+
+    For a pure function that only rewrites the client's messages, tools or
+    ``tool_choice`` for an upstream: an error it raises is about that body, not
+    about the endpoint. Raised as it was, three such requests opened the
+    endpoint's circuit for every caller with nothing sent upstream. The error
+    becomes an ``UntranslatableRequest``, as on ``/v1/messages``. Never put it
+    on code that reads an upstream's response, whose errors are the endpoint's.
+
+    A bug in the conversion surfaces the same way, so each is logged with the
+    error's type and where it was raised, and nothing of the body.
+    """
+
+    @functools.wraps(convert)
+    def converted(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+        try:
+            return convert(*args, **kwargs)
+        except (AttributeError, LookupError, TypeError, ValueError, RecursionError) as exc:
+            from serving.adapters.anthropic_translator import UntranslatableRequest
+
+            raised_at = traceback.extract_tb(exc.__traceback__)[-1]
+            logger.warning(
+                "untranslatable_request",
+                extra={
+                    "event": "untranslatable_request",
+                    "source": f"{convert.__name__}, raised in {raised_at.name}:{raised_at.lineno}",
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise UntranslatableRequest(
+                "Invalid request: a message, tool or tool_choice has an unsupported shape"
+            ) from exc
+
+    return converted
+
 
 ExplicitDeploymentType = Literal["self_hosted", "provider_api"]
 DeploymentType = Literal["auto", "self_hosted", "provider_api"]

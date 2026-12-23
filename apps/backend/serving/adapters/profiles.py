@@ -20,10 +20,10 @@ from serving.utils.token_utils import (
     optional_token_count,
 )
 
+from .base import UsageInfo, converts_client_body
+
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from .base import UsageInfo
 
 logger = get_logger(__name__)
 
@@ -110,6 +110,7 @@ def default_chat_path(profile: ProviderProfile) -> str | None:
     return None
 
 
+@converts_client_body
 def normalize_tools_for_profile(
     profile: ProviderProfile, tools: list[dict[str, Any]] | None
 ) -> list[dict[str, Any]] | None:
@@ -191,6 +192,7 @@ def _ensure_minimax_parameters(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@converts_client_body
 def normalize_messages_for_profile(
     profile: ProviderProfile, messages: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -419,8 +421,6 @@ def normalize_usage_default(
     ``null_cache_details_means_miss`` comes from the route config and licenses
     reading a null details block as a reported 0.
     """
-    from .base import UsageInfo
-
     cache_read, cache_write = extract_cache_tokens(
         usage_data, null_details_means_miss=null_cache_details_means_miss
     )
