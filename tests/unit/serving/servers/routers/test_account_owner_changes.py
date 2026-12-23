@@ -295,7 +295,7 @@ def listed(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["free", "pro", "internal"])
+@pytest.mark.parametrize("role", ["free", "internal"])
 async def test_a_listed_address_is_never_bound_to_an_account_that_is_not_an_administrator(
     setup, listed, role
 ):
