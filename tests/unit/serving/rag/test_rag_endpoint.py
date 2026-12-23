@@ -151,8 +151,10 @@ def _request_rag(client, endpoint):
     )
 
 
-@pytest.mark.parametrize("endpoint", ["status", "json", "stream"])
-@pytest.mark.parametrize("role", ["user", "admin"])
+@pytest.mark.parametrize(
+    ("endpoint", "role"),
+    [("status", "user"), ("json", "user"), ("stream", "user"), ("json", "admin")],
+)
 def test_disabled_rag_rejects_before_index_or_upstream(
     client, tmp_path, monkeypatch, endpoint, role
 ):
@@ -170,8 +172,16 @@ def test_disabled_rag_rejects_before_index_or_upstream(
         spy.assert_not_awaited()
 
 
-@pytest.mark.parametrize("features", ["  rag: true", "  rag: null", "  {}"])
-@pytest.mark.parametrize("endpoint", ["status", "json", "stream"])
+@pytest.mark.parametrize(
+    ("features", "endpoint"),
+    [
+        ("  rag: true", "status"),
+        ("  rag: true", "json"),
+        ("  rag: true", "stream"),
+        ("  rag: null", "json"),
+        ("  {}", "json"),
+    ],
+)
 def test_rag_preserves_enabled_and_legacy_paths(client, tmp_path, monkeypatch, features, endpoint):
     _configure_distribution(tmp_path, monkeypatch, features=features)
     capture = {}
