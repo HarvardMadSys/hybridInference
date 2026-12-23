@@ -405,6 +405,45 @@ describe('RequestsTab session labelling', () => {
     expect(clearErrorRequests).toHaveBeenCalledWith(24, 'interactive');
   });
 
+  it('says that the deletion ignores the filters on the list', async () => {
+    render(<RequestsTab />);
+    const warning = /filters don't apply/;
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear errors…' }));
+    let dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent("Every user's requests that ended in an error");
+    expect(dialog).not.toHaveTextContent('listed here');
+    expect(dialog).not.toHaveTextContent(warning);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    fireEvent.change(screen.getByPlaceholderText('Filter by model…'), {
+      target: { value: 'gemma' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear errors…' }));
+    dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent(warning);
+  });
+
+  it('exports the whole of the end date', async () => {
+    vi.mocked(exportRequests).mockResolvedValue(undefined);
+    render(<RequestsTab />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Export JSONL' }));
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-09-01' } });
+    fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-09-02' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+
+    // The log's timestamps have microseconds, and the gateway's end is inclusive.
+    await waitFor(() =>
+      expect(exportRequests).toHaveBeenCalledWith(
+        expect.objectContaining({
+          startTime: '2026-09-01T00:00:00.000Z',
+          endTime: '2026-09-02T23:59:59.999999Z',
+        }),
+      ),
+    );
+  });
+
   it("shows a row's session, shortened, with the full value and its source in the title", async () => {
     render(<RequestsTab />);
 

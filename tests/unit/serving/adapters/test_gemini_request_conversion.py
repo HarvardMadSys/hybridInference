@@ -7,6 +7,7 @@ settings have no field of the same name. Most of these conversions had no test.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -209,6 +210,157 @@ def test_tools_become_one_set_of_function_declarations(adapter):
     assert adapter._convert_tools([{"type": "retrieval"}]) == []
 
 
+def _declared(adapter, parameters: dict[str, Any]) -> dict[str, Any]:
+    [group] = adapter._convert_tools(
+        [{"type": "function", "function": {"name": "f", "parameters": parameters}}]
+    )
+    return group["functionDeclarations"][0]["parameters"]
+
+
+def test_optional_and_nested_parameters_keep_their_types(adapter):
+    """Pydantic writes an optional as ``anyOf`` with null and a nested model as a ``$ref``.
+
+    Each was declared as a string, so the model sent strings and the client's
+    validation of the call failed.
+    """
+    declared = _declared(
+        adapter,
+        {
+            "type": "object",
+            "$defs": {
+                "Filter": {
+                    "type": "object",
+                    "description": "What to keep.",
+                    "properties": {
+                        "year": {"type": "integer"},
+                        "sort": {"$ref": "#/$defs/Sort"},
+                    },
+                    "required": ["year"],
+                },
+                "Sort": {"type": "string", "enum": ["asc", "desc"]},
+                "a/b~c": {"type": "boolean"},
+            },
+            "properties": {
+                "limit": {
+                    "anyOf": [{"type": "integer", "maximum": 50}, {"type": "null"}],
+                    "default": 10,
+                    "description": "How many.",
+                },
+                "tags": {
+                    "oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "string"}}]
+                },
+                "filter": {"$ref": "#/$defs/Filter"},
+                "other": {
+                    "anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}],
+                    "description": "What to drop.",
+                },
+                "filters": {"type": "array", "items": {"$ref": "#/$defs/Filter"}},
+                "escaped": {"$ref": "#/$defs/a~1b~0c"},
+                "missing": {"$ref": "#/$defs/Nowhere"},
+                "remote": {"$ref": "https://example.com/schema.json"},
+                "anything": {},
+            },
+            "required": ["filter"],
+        },
+    )
+
+    filter_ = {
+        "type": "object",
+        "description": "What to keep.",
+        "properties": {
+            "year": {"type": "integer"},
+            "sort": {"type": "string", "enum": ["asc", "desc"]},
+        },
+        "required": ["year"],
+    }
+    assert declared == {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "maximum": 50,
+                "default": 10,
+                "description": "How many.",
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "filter": filter_,
+            "other": {**filter_, "description": "What to drop."},
+            "filters": {"type": "array", "items": filter_},
+            "escaped": {"type": "boolean"},
+            "missing": {"type": "string"},
+            "remote": {"type": "string"},
+            "anything": {"type": "string"},
+        },
+        "required": ["filter"],
+    }
+
+
+def test_a_schema_that_refers_to_itself_stops_there(adapter):
+    node = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+        },
+    }
+
+    declared = _declared(adapter, {"$ref": "#/$defs/Node", "$defs": {"Node": node}})
+    loop = _declared(
+        adapter,
+        {
+            "type": "object",
+            "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"anyOf": [{"$ref": "#/$defs/A"}]}},
+            "properties": {"a": {"$ref": "#/$defs/A"}},
+        },
+    )
+
+    assert declared == {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "children": {"type": "array", "items": {"type": "object", "properties": {}}},
+        },
+    }
+    assert loop["properties"] == {"a": {"type": "string"}}
+
+
+@pytest.mark.parametrize(("depth", "width"), [(60, 2), (3, 400)], ids=["deep", "wide"])
+def test_nested_refs_cannot_multiply_a_small_request(adapter, depth, width):
+    """Each definition names the next ``width`` times: ``width ** depth`` copies in full."""
+    defs: dict[str, Any] = {
+        f"D{n}": {
+            "type": "object",
+            "properties": {f"p{i}": {"$ref": f"#/$defs/D{n + 1}"} for i in range(width)},
+        }
+        for n in range(depth)
+    }
+    defs[f"D{depth}"] = {"type": "object", "description": "x" * 1_000}
+
+    declared = _declared(adapter, {"$ref": "#/$defs/D0", "$defs": defs})
+
+    assert declared["properties"]["p0"]["type"] == "object"
+    assert len(json.dumps(declared)) < 5_000_000
+
+
+def test_keywords_gemini_has_no_field_for_are_left_out(adapter):
+    """Its ``enum`` is a list of strings and it has no ``uniqueItems``: it refuses either."""
+    declared = _declared(
+        adapter,
+        {
+            "type": "object",
+            "properties": {
+                "level": {"anyOf": [{"type": "integer", "enum": [1, 2]}, {"type": "null"}]},
+                "ids": {"type": "array", "items": {"type": "integer"}, "uniqueItems": True},
+            },
+        },
+    )
+
+    assert declared["properties"] == {
+        "level": {"type": "integer"},
+        "ids": {"type": "array", "items": {"type": "integer"}},
+    }
+
+
 # --- sampling and tool choice --------------------------------------------------------
 
 
@@ -234,6 +386,14 @@ def test_sampling_parameters_map_to_generation_config(adapter):
         "stopSequences": ["a", "b"]
     }
     assert adapter._apply_generation_config({"top_k": "many"}) == {}
+
+
+@pytest.mark.parametrize("name", ["max_tokens", "max_completion_tokens"])
+def test_the_output_limit_is_capped_at_the_routes(adapter, name):
+    adapter.config.max_output_length = 8192
+
+    assert adapter._apply_generation_config({name: 100_000}) == {"maxOutputTokens": 8192}
+    assert adapter._apply_generation_config({name: 100}) == {"maxOutputTokens": 100}
 
 
 @pytest.mark.parametrize(

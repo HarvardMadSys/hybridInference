@@ -440,16 +440,33 @@ const CLEAR_ERROR_SPANS = [
   { hours: 24, label: 'The past day (24 hours)' },
 ] as const;
 
-/** The confirmation's body: what is deleted, and from how far back. */
-function ClearErrorsSpan({ onChange }: { onChange: (hours: number) => void }) {
+/**
+ * The confirmation's body: what is deleted, and from how far back. The gateway
+ * deletes by period alone, so `filtered` warns that the list's filters, on
+ * screen behind the dialog, do not narrow it.
+ */
+function ClearErrorsSpan({
+  filtered,
+  onChange,
+}: {
+  filtered: boolean;
+  onChange: (hours: number) => void;
+}) {
   const [hours, setHours] = useState<number>(CLEAR_ERROR_SPANS[0].hours);
   const name = useId();
   return (
     <div className="space-y-3">
       <p>
-        Every request listed here that ended in an error is permanently removed from the request log
-        and its metrics. Batch requests are kept. This cannot be undone.
+        Every user&apos;s requests that ended in an error in the period chosen below, client
+        disconnects included, are permanently removed from the request log and its metrics. Batch
+        requests are kept. This cannot be undone.
       </p>
+      {filtered ? (
+        <AdminNotice tone="warning">
+          The list&apos;s filters don&apos;t apply here: errors of every user, model and session are
+          deleted, not only the ones listed.
+        </AdminNotice>
+      ) : null}
       <fieldset className="space-y-1.5">
         <legend className="mb-1 text-[12px] font-medium text-gray-700">Delete errors from</legend>
         {CLEAR_ERROR_SPANS.map((span) => (
@@ -863,6 +880,14 @@ export function RequestsTab({
     }
   }, [toast]);
 
+  const listFiltered =
+    reqUserFilter !== '' ||
+    reqModelFilter !== '' ||
+    reqSessionFilter !== '' ||
+    reqOutcome !== 'all' ||
+    reqType !== 'all' ||
+    reqWindow !== null;
+
   const handleClearErrors = useCallback(() => {
     // The dialog's choice, read when the admin confirms. A mutable object, not
     // state: the dialog's body is built once, here, so its radios report to it.
@@ -874,6 +899,7 @@ export function RequestsTab({
       tone: 'danger',
       body: (
         <ClearErrorsSpan
+          filtered={listFiltered}
           onChange={(hours) => {
             span.hours = hours;
           }}
@@ -889,6 +915,7 @@ export function RequestsTab({
     });
   }, [
     requestClearConfirmation,
+    listFiltered,
     toast,
     loadRequests,
     reqUserFilter,
@@ -1280,9 +1307,9 @@ export function RequestsTab({
                   try {
                     await exportRequests({
                       startTime: new Date(`${exportStartDate}T00:00:00Z`).toISOString(),
-                      endTime: exportEndDate
-                        ? new Date(`${exportEndDate}T23:59:59Z`).toISOString()
-                        : undefined,
+                      // To the last microsecond the log records, which a Date
+                      // cannot hold: the gateway takes the end as inclusive.
+                      endTime: exportEndDate ? `${exportEndDate}T23:59:59.999999Z` : undefined,
                       userId: reqUserFilter || undefined,
                       sessionId: reqSessionFilter || undefined,
                       modelId: reqModelFilter || undefined,

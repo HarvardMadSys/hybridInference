@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { useAuth } from '@/components/providers';
 import { useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { useT, type Translate } from '@/components/providers/useT';
 import { HeroArt } from './HeroArt';
@@ -15,6 +16,7 @@ function trustPoints(t: Translate): string[] {
 
 export function Hero(): JSX.Element {
   const { branding, features } = useSiteConfig();
+  const { state: auth } = useAuth();
   const t = useT();
   return (
     <section className="relative isolate w-full pb-10 pt-6 sm:pb-14 sm:pt-10">
@@ -55,32 +57,43 @@ export function Hero(): JSX.Element {
           </p>
 
           <div className="mt-8 flex flex-wrap items-center gap-3">
-            {features.publicSignup && (
+            {auth.isAuthenticated ? (
               <Link
-                href="/signup"
-                className="group inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-crimson px-5 text-sm font-medium text-white shadow-subtle transition-colors duration-200 hover:bg-crimson-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-crimson focus-visible:ring-offset-2"
+                href="/dashboard"
+                className="inline-flex h-11 items-center justify-center rounded-lg bg-crimson px-5 text-sm font-medium text-white shadow-subtle transition-colors duration-200 hover:bg-crimson-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-crimson focus-visible:ring-offset-2"
               >
-                {t('landing.hero.signup', 'Sign up free')}
-                <svg
-                  className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  aria-hidden
-                >
-                  <path
-                    fillRule="evenodd"
-                    d="M3 10a.75.75 0 0 1 .75-.75h8.69L9.22 6.03a.75.75 0 1 1 1.06-1.06l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H3.75A.75.75 0 0 1 3 10Z"
-                    clipRule="evenodd"
-                  />
-                </svg>
+                {t('chrome.header.dashboard', 'Dashboard')}
               </Link>
+            ) : (
+              <>
+                {features.publicSignup && (
+                  <Link
+                    href="/signup"
+                    className="group inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-crimson px-5 text-sm font-medium text-white shadow-subtle transition-colors duration-200 hover:bg-crimson-dark focus:outline-none focus-visible:ring-2 focus-visible:ring-crimson focus-visible:ring-offset-2"
+                  >
+                    {t('landing.hero.signup', 'Sign up free')}
+                    <svg
+                      className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      aria-hidden
+                    >
+                      <path
+                        fillRule="evenodd"
+                        d="M3 10a.75.75 0 0 1 .75-.75h8.69L9.22 6.03a.75.75 0 1 1 1.06-1.06l4.5 4.5a.75.75 0 0 1 0 1.06l-4.5 4.5a.75.75 0 1 1-1.06-1.06l3.22-3.22H3.75A.75.75 0 0 1 3 10Z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                  </Link>
+                )}
+                <Link
+                  href="/login"
+                  className="inline-flex h-11 items-center justify-center rounded-lg border border-gray-300 bg-white px-5 text-sm font-medium text-gray-900 transition-colors duration-200 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2"
+                >
+                  {t('landing.hero.signin', 'Sign in')}
+                </Link>
+              </>
             )}
-            <Link
-              href="/login"
-              className="inline-flex h-11 items-center justify-center rounded-lg border border-gray-300 bg-white px-5 text-sm font-medium text-gray-900 transition-colors duration-200 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2"
-            >
-              {t('landing.hero.signin', 'Sign in')}
-            </Link>
           </div>
 
           <ul className="mt-8 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-gray-500">

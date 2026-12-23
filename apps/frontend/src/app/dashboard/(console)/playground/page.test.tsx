@@ -560,6 +560,31 @@ describe('PlaygroundPage', () => {
     expect(screen.getByLabelText('System prompt')).toHaveValue('Be terse.');
   });
 
+  it('keeps the API format and reasoning effort in a new session', async () => {
+    fetchWithAuth.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'glm-4.6',
+            name: 'GLM 4.6',
+            provider: 'zai',
+            providers: [],
+            reasoning_efforts: ['low', 'high'],
+          },
+        ],
+      }),
+    });
+    render(<PlaygroundPage />);
+    await screen.findByRole('button', { name: 'Model: GLM 4.6' });
+    chooseOption('API', 'Responses');
+    chooseOption('Reasoning effort', 'high');
+
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+    expect(screen.getByRole('combobox', { name: 'API' })).toHaveTextContent('Responses');
+    expect(screen.getByRole('combobox', { name: 'Reasoning effort' })).toHaveTextContent('high');
+  });
+
   it('keeps reasoning expansion to the message it was opened on', async () => {
     mockStream([
       frame({ choices: [{ index: 0, delta: { reasoning_content: 'pondering' } }] }),

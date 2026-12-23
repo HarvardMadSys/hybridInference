@@ -249,6 +249,36 @@ async def test_cost_sorts_order_the_whole_filtered_set(admin_store):
     assert by_alltime[0]["usage_alltime"] == Decimal("51")
 
 
+async def test_search_takes_wildcards_and_surrounding_spaces_literally(admin_store):
+    store, pool = admin_store
+    for name in ["john_doe", "john.doe", "johnxdoe", "50%off", "50-off"]:
+        await _user(store, name)
+    # The key prefixes differ from the ids, so each is found by its own.
+    async with pool.acquire() as conn:
+        for name, prefix in [("john.doe", "sk-adml_k"), ("johnxdoe", "sk-admlxk")]:
+            await conn.execute(
+                "INSERT INTO api_keys (key_hash, key_prefix, user_id, account_id, status) "
+                "VALUES ($1, $2, $3, $3, 'active')",
+                f"hash-{prefix}",
+                prefix,
+                f"u-adml-{name}",
+            )
+
+    async def found(search: str) -> tuple[int, list[str]]:
+        total, rows, _counts = await store.list_users(search=search)
+        return total, sorted(row["id"].removeprefix("u-adml-") for row in rows)
+
+    assert await found(f"john_doe@{_DOMAIN}") == (1, ["john_doe"])
+    assert await found(f"50%off@{_DOMAIN}") == (1, ["50%off"])
+    # The prefix matches, on the id and on an active key.
+    assert await found("u-adml-john_") == (1, ["john_doe"])
+    assert await found("sk-adml_") == (1, ["john.doe"])
+    # A backslash is a character too, not the start of an escape.
+    assert await found(f"john\\_doe@{_DOMAIN}") == (0, [])
+
+    assert await found(f" john_doe@{_DOMAIN}\t") == (1, ["john_doe"])
+
+
 async def test_filters_combine_and_the_count_matches_the_page(admin_store):
     """Filters that each add placeholders, together, with a page smaller than the total."""
     store, pool = admin_store

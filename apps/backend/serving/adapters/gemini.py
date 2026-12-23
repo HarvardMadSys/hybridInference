@@ -31,6 +31,64 @@ from .upstream_limiter import (
     single_key_upstream_slot,
 )
 
+# What replacing the ``$ref``s of one request's tools may add. A few nested
+# definitions that each name the next twice would otherwise grow without bound.
+_MAX_REF_DEPTH = 20
+_MAX_REF_CHARS = 1_000_000
+
+
+class _SchemaRefs:
+    """Replace the ``$ref``s and nullable unions of one tool's schema, which Gemini lacks."""
+
+    def __init__(self, root: dict[str, Any], chars_left: int) -> None:
+        self._root = root
+        self._sizes: dict[str, int] = {}
+        self.chars_left = chars_left
+
+    def resolve(
+        self, schema: dict[str, Any], open_refs: tuple[str, ...]
+    ) -> tuple[dict[str, Any], tuple[str, ...]]:
+        """Return ``schema`` with a type of its own, and the refs its children are inside.
+
+        A keyword beside the ``$ref`` or the union, such as ``description``,
+        wins over the one it leads to. A ref inside itself, or past the limits,
+        keeps only its type and description.
+        """
+        while True:
+            if isinstance(ref := schema.get("$ref"), str):
+                target = self._target(ref)
+                rest = {k: v for k, v in schema.items() if k != "$ref"}
+                if not self._affords(ref, target, open_refs):
+                    target = {k: target[k] for k in ("type", "description") if k in target}
+                open_refs = (*open_refs, ref)
+            elif "type" not in schema and (union := schema.get("anyOf") or schema.get("oneOf")):
+                target = next(
+                    (b for b in union if isinstance(b, dict) and b.get("type") != "null"), {}
+                )
+                rest = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf")}
+            else:
+                return schema, open_refs
+            schema = {**target, **rest}
+
+    def _target(self, ref: str) -> dict[str, Any]:
+        """Return the schema a local ``$ref`` such as ``#/$defs/Filter`` names, or an empty one."""
+        if not ref.startswith("#"):
+            return {}
+        node: Any = self._root
+        for part in ref[1:].split("/")[1:]:
+            node = node.get(part.replace("~1", "/").replace("~0", "~"), {})
+            if not isinstance(node, dict):
+                return {}
+        return node
+
+    def _affords(self, ref: str, target: dict[str, Any], open_refs: tuple[str, ...]) -> bool:
+        if ref in open_refs or len(open_refs) >= _MAX_REF_DEPTH or self.chars_left <= 0:
+            return False
+        if ref not in self._sizes:
+            self._sizes[ref] = len(json.dumps(target))
+        self.chars_left -= self._sizes[ref]
+        return self.chars_left >= 0
+
 
 def _usage_so_far(
     *,
@@ -254,8 +312,9 @@ class GeminiAdapter(BaseAdapter):
     def _apply_generation_config(self, params: dict[str, Any]) -> dict[str, Any]:
         config = {}
 
-        if "max_tokens" in params:
-            config["maxOutputTokens"] = params["max_tokens"]
+        validated = self.validate_params(params)
+        if "max_tokens" in validated:
+            config["maxOutputTokens"] = validated["max_tokens"]
 
         if "temperature" in params:
             config["temperature"] = params["temperature"]
@@ -291,12 +350,16 @@ class GeminiAdapter(BaseAdapter):
           Gemini validation (avoids 400 INVALID_ARGUMENT on arrays).
         - Recursively maps nested object/array schemas and preserves
           useful keywords like ``enum``, ``description``, ``default``.
+        - Replaces local ``$ref``s and nullable unions, as Pydantic writes them.
         """
 
-        def _to_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
+        def _to_gemini_schema(
+            schema: dict[str, Any], refs: _SchemaRefs, open_refs: tuple[str, ...] = ()
+        ) -> dict[str, Any]:
             """Recursively normalize OpenAI JSON schema to Gemini-compatible."""
             if not isinstance(schema, dict):
                 return {"type": "string"}
+            schema, open_refs = refs.resolve(schema, open_refs)
 
             out: dict[str, Any] = {}
 
@@ -313,8 +376,10 @@ class GeminiAdapter(BaseAdapter):
             # Preserve common annotations
             if "description" in schema:
                 out["description"] = schema["description"]
-            if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
-                out["enum"] = schema["enum"]
+            enum = schema.get("enum")
+            # Gemini's enum holds strings only.
+            if isinstance(enum, list) and enum and all(isinstance(v, str) for v in enum):
+                out["enum"] = enum
             if "default" in schema:
                 out["default"] = schema["default"]
             for k in ("minimum", "maximum", "minLength", "maxLength", "pattern"):
@@ -326,7 +391,7 @@ class GeminiAdapter(BaseAdapter):
                 props = schema.get("properties") or {}
                 out_props: dict[str, Any] = {}
                 for name, subschema in props.items():
-                    out_props[name] = _to_gemini_schema(subschema)
+                    out_props[name] = _to_gemini_schema(subschema, refs, open_refs)
                 out["properties"] = out_props
                 req = schema.get("required") or []
                 if req:
@@ -335,16 +400,19 @@ class GeminiAdapter(BaseAdapter):
                 items = schema.get("items")
                 # Gemini requires items; default to string if absent
                 out["items"] = (
-                    _to_gemini_schema(items) if isinstance(items, dict) else {"type": "string"}
+                    _to_gemini_schema(items, refs, open_refs)
+                    if isinstance(items, dict)
+                    else {"type": "string"}
                 )
-                # Optional: minItems/maxItems
-                for k in ("minItems", "maxItems", "uniqueItems"):
+                # Optional: minItems/maxItems (Gemini has no uniqueItems)
+                for k in ("minItems", "maxItems"):
                     if k in schema:
                         out[k] = schema[k]
 
             return out
 
         declarations: list[dict[str, Any]] = []
+        chars_left = _MAX_REF_CHARS
         for tool in tools:
             if tool.get("type") != "function":
                 continue
@@ -358,10 +426,12 @@ class GeminiAdapter(BaseAdapter):
 
             if "parameters" in func and isinstance(func["parameters"], dict):
                 params_schema = func["parameters"] or {}
-                gemini_func["parameters"] = _to_gemini_schema(params_schema) or {
+                refs = _SchemaRefs(params_schema, chars_left)
+                gemini_func["parameters"] = _to_gemini_schema(params_schema, refs) or {
                     "type": "object",
                     "properties": {},
                 }
+                chars_left = refs.chars_left
 
             declarations.append(gemini_func)
 

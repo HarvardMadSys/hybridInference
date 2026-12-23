@@ -129,6 +129,11 @@ Set the `SITE_BRANDING` document in Admin Settings, shaped like
 `/site-config`, so a change needs no new image. You can mount public images
 read-only through `SITE_ASSETS_DIR`.
 
+Readers see `data_policy_notice` as written, in every language. To give it in
+Chinese too, add `data_policy_notice_translations`, such as
+`{"zh-CN": "..."}`. Add it only once the console and the gateway both run a
+release that has it: an older one refuses the document.
+
 When `logo_url` or `favicon_url` is empty, the console uses a conventionally
 named file from `SITE_ASSETS_DIR` instead, if `/site-assets` serves it: the
 first of `logo.svg`, `logo.png` and `logo.webp` for the logo, and of

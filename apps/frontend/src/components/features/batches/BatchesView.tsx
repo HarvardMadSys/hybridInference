@@ -21,6 +21,7 @@ import {
 } from '@/lib/api/batches';
 import { useBatchCapabilities } from '@/lib/hooks/queries/useBatchCapabilities';
 import { getErrorMessage } from '@/lib/utils/errors';
+import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { roleLabel } from '@/lib/utils/roleLabel';
 
@@ -43,30 +44,31 @@ function BatchRow({
   onDownload: (batch: ConsoleBatch, kind: ResultKind) => void;
 }) {
   const t = useT();
+  const fmt = useFormatter();
   const counts = outcomeCounts(batch);
-  const paused = pauseText(batch, t);
+  const paused = pauseText(batch, t, fmt);
   const name = batch.name || batch.id;
   const outcome = [
     counts.total > 0 &&
       fill(t('batches.row.success_fraction', '{succeeded} / {total} succeeded'), {
-        succeeded: counts.succeeded.toLocaleString(),
-        total: counts.total.toLocaleString(),
+        succeeded: fmt.number(counts.succeeded),
+        total: fmt.number(counts.total),
       }),
     counts.failed > 0 &&
       fill(t('batches.row.failed_nonzero', '{count} failed'), {
-        count: counts.failed.toLocaleString(),
+        count: fmt.number(counts.failed),
       }),
     counts.expired > 0 &&
       fill(t('batches.row.expired_nonzero', '{count} expired unrun'), {
-        count: counts.expired.toLocaleString(),
+        count: fmt.number(counts.expired),
       }),
     counts.cancelled > 0 &&
       fill(t('batches.row.cancelled_nonzero', '{count} cancelled'), {
-        count: counts.cancelled.toLocaleString(),
+        count: fmt.number(counts.cancelled),
       }),
     counts.unfinished > 0 &&
       fill(t('batches.row.unfinished_nonzero', '{count} unfinished'), {
-        count: counts.unfinished.toLocaleString(),
+        count: fmt.number(counts.unfinished),
       }),
   ]
     .filter(Boolean)
@@ -86,12 +88,12 @@ function BatchRow({
   const timeline = [
     batch.created_at &&
       fill(t('batches.row.created_compact', 'Created {time}'), {
-        time: formatTime(batch.created_at),
+        time: formatTime(batch.created_at, fmt),
       }),
     batch.results_available &&
       batch.results_expires_at &&
       fill(t('batches.row.results_until_compact', 'Results kept until {time}'), {
-        time: formatTime(batch.results_expires_at),
+        time: formatTime(batch.results_expires_at, fmt),
       }),
   ]
     .filter(Boolean)
@@ -126,7 +128,7 @@ function BatchRow({
           {batch.cost_unknown_attempts > 0 && (
             <p role="note" className="mt-2 text-xs text-amber-800">
               {fill(t('batches.row.unknown_cost_visible', 'Cost is unknown for {count} attempts'), {
-                count: batch.cost_unknown_attempts.toLocaleString(),
+                count: fmt.number(batch.cost_unknown_attempts),
               })}
             </p>
           )}
@@ -140,7 +142,7 @@ function BatchRow({
                 : (problems[0].message ?? '')}
               {problems.length > 1 &&
                 ` · ${fill(t('batches.row.more_problems', 'and {count} more errors'), {
-                  count: (problems.length - 1).toLocaleString(),
+                  count: fmt.number(problems.length - 1),
                 })}`}
             </p>
           ) : null}

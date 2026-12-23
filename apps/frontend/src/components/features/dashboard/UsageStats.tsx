@@ -7,6 +7,7 @@ import Link from 'next/link';
 import clsx from 'clsx';
 import { useUsageStats } from '@/lib/hooks';
 import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
+import { useDataPolicyNotice } from '@/components/providers/useDataPolicyNotice';
 import { useT } from '@/components/providers/useT';
 import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
@@ -163,6 +164,7 @@ function StatMetric({
 export function UsageStats(): JSX.Element {
   const money = useMoney();
   const branding = useBranding();
+  const dataPolicyNotice = useDataPolicyNotice();
   const { researchConsent } = useSiteConfig().features;
   const [period, setPeriod] = useState<'today' | 'month' | 'all'>('today');
   const { data: stats, isLoading, error } = useUsageStats(period);
@@ -478,8 +480,8 @@ export function UsageStats(): JSX.Element {
               and that states no notice of its own gets the reminder that
               matches the terms they accepted. */}
           <p className="text-xs leading-relaxed text-gray-500">
-            {branding.dataPolicyNotice
-              ? `${branding.dataPolicyNotice} `
+            {dataPolicyNotice
+              ? `${dataPolicyNotice} `
               : researchConsent
                 ? `${t(
                     'dashboard.usage.research_notice',

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseStreamEvent } from './api';
 import { decodeRate, finishNote, lastRequestHistory, requestHistory, type Message } from './turns';
 
 let n = 0;
@@ -86,6 +87,24 @@ describe('finishNote', () => {
     expect(
       finishNote(reply('', { finishReason: 'length', reasoningContent: 'long thoughts' })),
     ).toMatch(/reasoning and never answered/);
+  });
+
+  it('explains a reply cut short on the Responses and Anthropic Messages APIs', () => {
+    const note = (event: ReturnType<typeof parseStreamEvent>) =>
+      finishNote(reply('partial', { finishReason: event?.finishReason }));
+    const responses = (reason: string) =>
+      parseStreamEvent('responses', {
+        type: 'response.incomplete',
+        response: { status: 'incomplete', incomplete_details: { reason } },
+      });
+    const messages = (reason: string) =>
+      parseStreamEvent('messages', { type: 'message_delta', delta: { stop_reason: reason } });
+
+    expect(note(responses('max_output_tokens'))).toMatch(/Cut off at the Max Tokens limit/);
+    expect(note(messages('max_tokens'))).toMatch(/Cut off at the Max Tokens limit/);
+    expect(note(responses('content_filter'))).toMatch(/content filter/);
+    expect(note(messages('refusal'))).toMatch(/content filter/);
+    expect(note(messages('end_turn'))).toBeNull();
   });
 });
 

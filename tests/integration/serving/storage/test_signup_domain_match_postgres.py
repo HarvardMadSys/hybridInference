@@ -73,6 +73,17 @@ async def store():
             {"alice@acme.com": True, "alice@x.acme.com": True},
             id="exact-and-wildcard-coexist",
         ),
+        # EmailStr hands over the Unicode form; entries are stored as xn--.
+        pytest.param(
+            [("xn--bcher-kva.de", False), ("xn--fsqu00a.xn--fiqs8s", True)],
+            {
+                "ana@bücher.de": True,
+                "ana@xn--bcher-kva.de": True,
+                "ana@mail.例子.中国": True,
+                "ana@bucher.de": False,
+            },
+            id="internationalized-domain-in-either-form",
+        ),
     ],
 )
 async def test_an_email_domain_is_matched_against_the_allowlist(

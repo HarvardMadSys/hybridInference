@@ -24,6 +24,7 @@ from serving.servers.deps import (
     verify_admin_access,
 )
 from serving.servers.routers.admin.reauthentication import confirm_administrator
+from serving.utils.domain_names import ascii_domain
 
 router = APIRouter(prefix="/admin")
 
@@ -36,16 +37,19 @@ def _entry_label(domain: str, is_wildcard: bool) -> str:
 # Domain label charset; matches RFC-1035 LDH plus the dot separator. Each
 # label must start and end with an alphanumeric character (no leading or
 # trailing hyphens), with optional alphanumeric/hyphen characters in between.
-# The TLD must be at least two alpha-only characters.
-_DOMAIN_RE = re.compile(r"^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$")
+# The TLD must be at least two alpha-only characters, or internationalized (xn--).
+_DOMAIN_RE = re.compile(
+    r"^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$"
+)
 
 
 def _normalize_signup_domain(raw: str) -> tuple[str, bool]:
     """Validate and normalize an admin-supplied signup domain entry.
 
     Strips whitespace, lowercases, peels a leading ``*.`` to flag wildcard
-    intent, and enforces the LDH-plus-dot syntax. Raises ``HTTPException(400)``
-    on any validation failure.
+    intent, puts an internationalized domain in its ``xn--`` form, and enforces
+    the LDH-plus-dot syntax. Raises ``HTTPException(400)`` on any validation
+    failure.
 
     Returns ``(domain_without_prefix, is_wildcard)``.
     """
@@ -72,6 +76,7 @@ def _normalize_signup_domain(raw: str) -> tuple[str, bool]:
                 detail="Domain must not contain '*', '@', or whitespace.",
             )
 
+    cleaned = ascii_domain(cleaned)
     if not _DOMAIN_RE.match(cleaned):
         raise HTTPException(
             status_code=400,
@@ -126,11 +131,12 @@ async def add_signup_allowed_domain_endpoint(
     actor: AuditActor = Depends(get_admin_audit_actor),
     op_store=Depends(get_operational_store),
 ) -> SignupAllowedDomain:
-    r"""Add a domain (or ``*.subdomain`` wildcard) to the signup allowlist.
+    """Add a domain (or ``*.subdomain`` wildcard) to the signup allowlist.
 
     Validation: strip + lowercase, ``*.`` prefix flips ``is_wildcard``,
-    remainder must match ``^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$``
-    (each label must start and end with an alphanumeric character).
+    remainder must be a domain name (each label must start and end with an
+    alphanumeric character). An internationalized one is stored in its
+    ``xn--`` form, whichever form it was sent in.
 
     Returns 409 if the (domain, is_wildcard) composite key already exists.
 
@@ -219,7 +225,7 @@ async def remove_signup_allowed_domain_endpoint(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
-    normalized = (domain or "").strip().lower()
+    normalized = ascii_domain((domain or "").strip().lower())
     if not normalized:
         raise HTTPException(status_code=400, detail="Domain is required")
 

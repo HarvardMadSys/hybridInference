@@ -1,5 +1,6 @@
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
+import { initialsOf } from '@/lib/utils/initials';
 import { fill } from '@/lib/utils/interpolate';
 import { requestTranslator } from '@/lib/i18n/request.server';
 import { loadRuntimeSiteConfig } from '@/config/site-config.server';
@@ -14,15 +15,6 @@ export async function generateMetadata(): Promise<Metadata> {
       app_name: siteConfig.branding.appName,
     }),
   );
-}
-
-function initials(name: string): string {
-  return name
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? '')
-    .join('');
 }
 
 export default async function TeamPage(): Promise<JSX.Element> {
@@ -84,7 +76,7 @@ export default async function TeamPage(): Promise<JSX.Element> {
                   })}
                   className="flex h-full w-full items-center justify-center bg-gradient-to-br from-crimson/15 to-crimson/5 text-2xl font-semibold tracking-wide text-crimson"
                 >
-                  {initials(member.name)}
+                  {initialsOf(member.name, /\s+/)}
                 </span>
               )}
             </div>

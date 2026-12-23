@@ -5,14 +5,15 @@ import toast from 'react-hot-toast';
 import { useModels } from '@/lib/hooks';
 import type { ModelCatalogItem } from '@/lib/api/user';
 import { useT } from '@/components/providers/useT';
-import { useFormatter } from '@/lib/i18n/useFormatter';
+import { useFormatter, type Formatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 import { CopyIcon } from '@/components/ui/icons';
+import { copyToClipboard } from '@/lib/utils/clipboard';
 
-function formatTokenLimit(value: number): string {
+function formatTokenLimit(value: number, fmt: Formatter): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${Math.round(value / 1_000)}K`;
-  return value.toLocaleString();
+  return fmt.number(value);
 }
 
 function ModelPricing({ model }: { model: ModelCatalogItem }): JSX.Element {
@@ -73,9 +74,17 @@ export function ModelsSection(): JSX.Element {
   const t = useT();
   const fmt = useFormatter();
 
-  const copyModelId = (modelId: string): void => {
-    void navigator.clipboard.writeText(modelId);
-    toast.success(t('dashboard.models.copied_toast', 'Model ID copied to clipboard'));
+  const copyModelId = async (modelId: string): Promise<void> => {
+    if (await copyToClipboard(modelId)) {
+      toast.success(t('dashboard.models.copied_toast', 'Model ID copied to clipboard'));
+    } else {
+      toast.error(
+        t(
+          'dashboard.models.copy_failed',
+          'Could not copy the model ID. Select it and copy it yourself.',
+        ),
+      );
+    }
   };
 
   return (
@@ -141,7 +150,7 @@ export function ModelsSection(): JSX.Element {
                       </span>
                       <button
                         type="button"
-                        onClick={() => copyModelId(model.id)}
+                        onClick={() => void copyModelId(model.id)}
                         aria-label={t('dashboard.models.copy', 'Copy model ID')}
                         title={t('dashboard.models.copy', 'Copy model ID')}
                         className="-my-1.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-400"
@@ -152,13 +161,13 @@ export function ModelsSection(): JSX.Element {
                     <div className="text-xs text-gray-500 sm:truncate">{model.name}</div>
                     <div className="text-xs tabular-nums text-gray-700 sm:hidden">
                       {t('dashboard.models.col_limits', 'Ctx / out')}{' '}
-                      {formatTokenLimit(model.context_length)} /{' '}
-                      {formatTokenLimit(model.max_output_length)}
+                      {formatTokenLimit(model.context_length, fmt)} /{' '}
+                      {formatTokenLimit(model.max_output_length, fmt)}
                     </div>
                   </td>
                   <td className="hidden whitespace-nowrap py-2 pr-2 align-top tabular-nums text-gray-700 sm:table-cell">
-                    {formatTokenLimit(model.context_length)} /{' '}
-                    {formatTokenLimit(model.max_output_length)}
+                    {formatTokenLimit(model.context_length, fmt)} /{' '}
+                    {formatTokenLimit(model.max_output_length, fmt)}
                   </td>
                   <td className="py-2 align-top text-right text-xs text-gray-600">
                     <ModelPricing model={model} />
