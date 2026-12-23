@@ -26,6 +26,7 @@ import { UserTable } from './UserTable';
 import { ServiceAccountCreate } from './ServiceAccountCreate';
 import { Pagination, PAGE_SIZE_OPTIONS } from './Pagination';
 import { useUsers, USERS_LIST_QUERY_KEY } from './hooks/useUsers';
+import { USERS_SUMMARY_QUERY_KEY } from './hooks/useUsersSummary';
 import { useBulkUsageTotals, USAGE_TOTALS_QUERY_KEY } from './hooks/useUserUsageTotals';
 import { useBulkCostHistory } from './hooks/useUserCostHistory';
 import { useBulkTurnAverages } from './hooks/useUserTurnAverages';
@@ -33,6 +34,7 @@ import { useBulkAskQuestionFractions } from './hooks/useUserAskQuestionFractions
 import { useBulkAutomationScores } from './hooks/useUserAutomationScores';
 import { useBulkUserLabels } from './hooks/useUserLabels';
 import { compareByScore } from './lib/automation';
+import { COST_HISTORY_DAYS } from './lib/costHistory';
 import { DEFAULT_FILTER_STATE, filterStateFromUrl, filterStateToUrl } from './lib/filterTypes';
 import { useOrganizations } from './hooks/useOrganizations';
 import { OPEN_USER_PARAM } from './lib/userLink';
@@ -126,6 +128,9 @@ export default function UsersTab() {
     [pathname, router, currency],
   );
 
+  // A filter or sort changed by hand: the list is no longer the chosen view's.
+  const changeFilters = (next: FilterState) => applyFilterState({ ...next, view: null });
+
   // The link has done its work once the account is open: the same address
   // without `open`, so a reload or a copy of it opens nothing.
   const dropOpenUser = useCallback(() => {
@@ -176,6 +181,7 @@ export default function UsersTab() {
       Promise.all([
         queryClient.invalidateQueries({ queryKey: USERS_LIST_QUERY_KEY }),
         queryClient.invalidateQueries({ queryKey: USAGE_TOTALS_QUERY_KEY }),
+        queryClient.invalidateQueries({ queryKey: USERS_SUMMARY_QUERY_KEY }),
       ]),
     [queryClient],
   );
@@ -264,7 +270,8 @@ export default function UsersTab() {
   }));
 
   const userIds = users.map((u) => u.id);
-  const histQuery = useBulkCostHistory(userIds, 7, density === 'comfortable');
+  // Read in the compact view too: it has no trend column, but marks anomalies.
+  const histQuery = useBulkCostHistory(userIds, COST_HISTORY_DAYS);
   const costHistories = histQuery.data ?? {};
   // The figures of a hidden column are not fetched, nor before the saved choice is known.
   const columnShown = (id: ColumnId) => hiddenColumnsLoaded && !hiddenColumns.includes(id);
@@ -431,7 +438,7 @@ export default function UsersTab() {
 
       <UserTagsPanel
         activeTag={filterState.tag ?? null}
-        onShowMembers={(tag) => applyFilterState({ ...filterState, tag, view: null })}
+        onShowMembers={(tag) => changeFilters({ ...filterState, tag })}
       />
 
       <DuplicateAccountsPanel />
@@ -461,7 +468,7 @@ export default function UsersTab() {
           </div>
           <FilterBar
             state={filterState}
-            onChange={applyFilterState}
+            onChange={changeFilters}
             density={density}
             onDensityChange={setDensity}
             hiddenColumns={hiddenColumns}
@@ -519,7 +526,7 @@ export default function UsersTab() {
               density={density}
               hiddenColumns={hiddenColumns}
               filterState={filterState}
-              onSortChange={(sortBy) => applyFilterState({ ...filterState, sortBy })}
+              onSortChange={(sortBy) => changeFilters({ ...filterState, sortBy })}
               // Also for a row of an organization that the list above did not name.
               showOrganization={
                 organizations.length > 0 || users.some((user) => user.organization != null)

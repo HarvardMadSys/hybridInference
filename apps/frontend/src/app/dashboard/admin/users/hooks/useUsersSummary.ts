@@ -6,10 +6,12 @@ import { getUsersSummary } from '@/lib/api/admin';
 
 const THIRTY_S = 30 * 1000;
 
+export const USERS_SUMMARY_QUERY_KEY = ['admin', 'users', 'summary'] as const;
+
 export function useUsersSummary() {
   const { currency } = useMoney();
   return useQuery({
-    queryKey: ['admin', 'users', 'summary', currency],
+    queryKey: [...USERS_SUMMARY_QUERY_KEY, currency],
     queryFn: getUsersSummary,
     staleTime: THIRTY_S,
   });
