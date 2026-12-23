@@ -18,7 +18,7 @@ from starlette.requests import Request
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.config.experiments import EXPERIMENTS_ENABLED_KEY
 from serving.experiments import edge
-from serving.experiments.context import ExperimentFork, is_shadow_request_id
+from serving.experiments.context import SHADOW_REQUEST_PREFIX, ExperimentFork
 from serving.experiments.edge import batch_copy
 from serving.servers.concurrency import enforce_user_concurrency
 from serving.surfaces.context import BatchAttribution, ClientOrigin
@@ -89,7 +89,7 @@ async def test_a_sampled_request_is_answered_as_ever_and_paired_with_its_shadow(
         await gw.close()
     tag = row["metadata"]["experiment"]
     assert (tag["id"], tag["version"]) == (EXPERIMENT_ID, 1)
-    assert is_shadow_request_id(tag["shadow_request_id"])
+    assert tag["shadow_request_id"].startswith(SHADOW_REQUEST_PREFIX)
     # One row: the shadow logged none.
     assert len(gw.log_store.rows) == 1
     [call] = candidate.calls

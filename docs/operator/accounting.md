@@ -41,7 +41,7 @@ Every request (chat, Responses, Anthropic `/v1/messages`, embeddings, playground
 2. The request **reserves** an estimate between the flat minimum and the reservation ceiling.
 3. When it finishes, its **cost** goes to the account, key and project counters.
 
-A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks.
+A failed or cancelled request pays what the billing point recorded, or nothing; a cut-off stream pays for what the upstream did, including stripped `<think>` blocks. A non-streamed request cut off by the gateway's timeout after it went upstream, embeddings included, pays for its estimated input.
 
 The gateway can't see hidden reasoning (Anthropic thinking, or reasoning an OpenAI-compatible upstream doesn't stream), so a stream cut off after it is charged at least the output cap the gateway sent or, if lower, `HIDDEN_REASONING_TOKENS_PER_SECOND` (**Admin → Settings → Routing**, 2,000 by default) per second since the request went upstream. A completed stream pays the usage the upstream reports, so routes that hide reasoning need `include_usage_in_stream`. See [Authentication and quota](../developer/architecture.md#2-authentication-and-quota).
 

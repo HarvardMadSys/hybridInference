@@ -9,7 +9,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: HybridInference \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-12 21:41+0000\n"
+"POT-Creation-Date: 2026-12-23 02:59+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language: zh_CN\n"
@@ -18,7 +18,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #: ../operator/accounting.md:1
 msgid "Accounting Currency"
@@ -38,85 +38,85 @@ msgstr ""
 msgid "How amounts are kept"
 msgstr "金额如何保存"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:7
 msgid "USD ledger (default)"
 msgstr "USD 账本（默认）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:7
 msgid "CNY ledger"
 msgstr "CNY 账本"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "Ledger columns"
 msgstr "账本列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "the `*_usd` columns"
 msgstr "`*_usd` 列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:9
 msgid "the native `*_amount` columns (`NUMERIC(24, 12)`)"
 msgstr "原币 `*_amount` 列（`NUMERIC(24, 12)`）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid "`*_usd` columns"
 msgstr "`*_usd` 列"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid "the ledger itself"
 msgstr "即账本本身"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:10
 msgid ""
 "USD equivalents at the fixed rate, kept by the `accounting_sync_amounts` "
 "triggers"
 msgstr "按固定汇率折算的 USD 等值，由 `accounting_sync_amounts` 触发器维护"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "Arithmetic of a charge, a gate and a reservation"
 msgstr "费用、额度检查和预留的计算方式"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "binary floats"
 msgstr "二进制浮点数"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:11
 msgid "exact decimals of the configured prices"
 msgstr "按所配置价格的精确十进制数计算"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "One counter or reservation increment rounds to"
 msgstr "每次计数器或预留增量舍入到"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "`0.000001` (half away from zero)"
 msgstr "`0.000001`（四舍五入，远离零）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:12
 msgid "`0.000000000001` (half away from zero)"
 msgstr "`0.000000000001`（四舍五入，远离零）"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "Request log `cost_usd`"
 msgstr "请求日志 `cost_usd`"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "`DECIMAL(12, 8)`"
 msgstr "`DECIMAL(12, 8)`"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:13
 msgid "the USD equivalent of `cost_amount`"
 msgstr "`cost_amount` 的美元等值"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "Flat estimate, reservation ceiling, per-request ceiling"
 msgstr "固定预估、预留上限、单次请求上限"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "`0.01`, `5`, `1000` USD"
 msgstr "`0.01`、`5`、`1000` USD"
 
-#: ../operator/accounting.md
+#: ../operator/accounting.md:14
 msgid "the same USD constants at the fixed rate"
 msgstr "相同的 USD 常量按固定汇率换算"
 
@@ -259,8 +259,11 @@ msgstr "请求结束后，其**费用**计入账户、密钥和项目的计数�
 msgid ""
 "A failed or cancelled request pays what the billing point recorded, or "
 "nothing; a cut-off stream pays for what the upstream did, including "
-"stripped `<think>` blocks."
+"stripped `<think>` blocks. A non-streamed request cut off by the "
+"gateway's timeout after it went upstream, embeddings included, pays for "
+"its estimated input."
 msgstr "失败或被取消的请求按计费点记录的金额计费，没有则不计费；被中断的流按上游已完成的工作计费，包括被剥离的 `<think>` 块。"
+"非流式请求（包括 embeddings）若在发往上游之后因网关超时而中断，按估算的输入计费。"
 
 #: ../operator/accounting.md:46
 msgid ""

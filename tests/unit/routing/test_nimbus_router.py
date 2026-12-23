@@ -384,6 +384,34 @@ async def test_a_declined_request_goes_to_the_cloud_once(mode, params):
 
 
 @pytest.mark.parametrize("mode", ["stream", "chat"])
+@pytest.mark.parametrize("offloaded", [False, True], ids=["local", "offloaded"])
+@pytest.mark.parametrize("params", [{}, {"routewise": {}}], ids=["fixed", "routewise"])
+async def test_a_request_never_scans_the_catalog(mode, offloaded, params, monkeypatch):
+    process = _Process(answer_with=_declined() if offloaded else None)
+    cloud = _Cloud()
+    table = _fixed(process, cloud)
+    router = build_router("nimbus", {"cloud_ttft": CLOUD_TTFT, **params})
+    router.attach_route_table(table, model_scope={MODEL})
+    await router.start()
+    scans = []
+    scan = table._effective_routes_locked
+    monkeypatch.setattr(
+        table, "_effective_routes_locked", lambda **kwargs: scans.append(1) or scan(**kwargs)
+    )
+
+    try:
+        if mode == "stream":
+            await _stream(router)
+        else:
+            await router.chat_completion(MODEL, MESSAGES)
+    finally:
+        await router.stop()
+
+    assert (process.calls, cloud.calls) == (1, int(offloaded))
+    assert len(scans) == 0
+
+
+@pytest.mark.parametrize("mode", ["stream", "chat"])
 @pytest.mark.parametrize("fail_primary", [False, True], ids=["primary", "fallback"])
 async def test_fixed_cloud_preserves_local_gpu_affinity(mode, fail_primary, monkeypatch):
     monkeypatch.setattr("routing.routers.AFFINITY_ENABLED", True)

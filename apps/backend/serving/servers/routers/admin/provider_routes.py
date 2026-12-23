@@ -17,6 +17,7 @@ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import aiohttp
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from llm_nimbus.manager.contract import managed_id
 
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
 from routing.model_router_registry import StaleRouterStrategyChangeError
@@ -64,7 +65,6 @@ from serving.exceptions import AdminConfirmationRequiredError
 from serving.http import UpstreamRedirectRefused, probe_session
 from serving.model_access import baseline_required_role
 from serving.model_effort_capabilities import adapter_effort_domain, model_effort_domain
-from serving.nimbus_manager.contract import managed_id
 from serving.reserved_models import reserved_for
 from serving.schemas_admin import (
     CreateProviderRouteModelRequest,
@@ -2634,6 +2634,7 @@ async def _api_key_ref(
     key_provider: str,
     api_key_id: str | None,
     sends_no_key: bool = False,
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> ProviderRouteApiKeyRef:
     """The key a route lists: the one it is bound to, or its provider's.
 
@@ -2641,7 +2642,12 @@ async def _api_key_ref(
     (:func:`_sends_no_key`), as a route to a custom provider serving without
     one does; a route bound to no key then lists ``No key``, which is what it
     sends, rather than its provider's keys.
+
+    *key_lists* keeps the keys read for each provider through one request, so
+    a listing of many routes reads each provider's once.
     """
+    if key_lists is None:
+        key_lists = {}
     if api_key_id is None:
         if sends_no_key:
             return ProviderRouteApiKeyRef(
@@ -2659,7 +2665,11 @@ async def _api_key_ref(
             source="default",
         )
     if api_key_id.startswith("env:"):
-        for raw in await _active_env_keys_for_provider(op_store, key_provider):
+        env_keys = key_lists.get(("env", key_provider))
+        if env_keys is None:
+            env_keys = await _active_env_keys_for_provider(op_store, key_provider)
+            key_lists["env", key_provider] = env_keys
+        for raw in env_keys:
             if dynamic_keys.env_key_id(raw) == api_key_id:
                 return ProviderRouteApiKeyRef(
                     id=api_key_id,
@@ -2676,7 +2686,9 @@ async def _api_key_ref(
             source="missing",
         )
 
-    rows = await op_store.list_provider_keys(key_provider)
+    rows = key_lists.get(("db", key_provider))
+    if rows is None:
+        rows = key_lists["db", key_provider] = await op_store.list_provider_keys(key_provider)
     for row in rows:
         if row.id == api_key_id:
             return ProviderRouteApiKeyRef(
@@ -5730,6 +5742,7 @@ async def _route_row(
     endpoint_id: str,
     override_row: dict[str, Any] | None,
     removed: bool = False,
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> ProviderRouteItem:
     is_runtime = _is_runtime_candidate(adapter)
     route_metadata = getattr(adapter.config, "route_metadata", None)
@@ -5774,6 +5787,7 @@ async def _route_row(
         key_provider=target.key_provider,
         api_key_id=api_key_id,
         sends_no_key=_sends_no_key(adapter),
+        key_lists=key_lists,
     )
     base_url = (
         str(effective_override["base_url"]) if effective_override else str(adapter.config.base_url)
@@ -5869,8 +5883,10 @@ async def _build_routes_for_model(
     model_id: str,
     route,
     overrides: dict[str, dict[str, Any]],
+    key_lists: dict[tuple[str, str], Any] | None = None,
 ) -> list[ProviderRouteItem]:
     strategy = _strategy_for_model(services, model_id)
+    key_lists = {} if key_lists is None else key_lists
     rows: list[ProviderRouteItem] = []
     removed_entries = _removed_baseline_entries(route)
     for adapter, yaml_weight, endpoint_id in [*_raw_route_entries(route), *removed_entries]:
@@ -5891,6 +5907,7 @@ async def _build_routes_for_model(
                 override_row=overrides.get(route_id),
                 # Listed so it can be restored; it shows its models.yaml target.
                 removed=any(entry[0] is adapter for entry in removed_entries),
+                key_lists=key_lists,
             )
         )
     return rows
@@ -6040,6 +6057,7 @@ async def list_all_provider_routes(
         overrides_by_model.setdefault(model_id, {})[str(row["route_id"])] = row
 
     all_rows: list[ProviderRouteItem] = []
+    key_lists: dict[tuple[str, str], Any] = {}
     for model_id in sorted(services.router.routes):
         route = services.router.routes[model_id]
         if not _is_canonical_model(model_id, route):
@@ -6051,6 +6069,7 @@ async def list_all_provider_routes(
                 model_id=model_id,
                 route=route,
                 overrides=overrides_by_model.get(model_id, {}),
+                key_lists=key_lists,
             )
         )
     return ListAllProviderRoutesResponse(

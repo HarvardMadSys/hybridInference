@@ -22,6 +22,7 @@ import contextlib
 import gc
 import json
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -151,7 +152,7 @@ from serving.servers.routewise_compat import RouteWiseRouter
 from serving.servers.sse import MAX_FRAME_CHARS, SSEMessage, SSEParser
 from serving.servers.surface_http import client_origin, timeout_probe
 from serving.spend_ledger import ledger_for
-from serving.storage.bounded_log import bound_rejected_log_payload
+from serving.storage.bounded_log import bound_log_payload
 from serving.storage.utils import calculate_cost, json_safe
 from serving.stream import StreamQueue, StreamText, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -1770,7 +1771,7 @@ def _schedule_log_store_task(
         # member of app services and must not be used by request handlers.
         async def _log() -> None:
             try:
-                await log_store.log_request(**bound_rejected_log_payload(log_payload))
+                await log_store.log_request(**bound_log_payload(log_payload))
             except Exception:
                 from serving.observability.rejection_log import record_lost_row
 
@@ -3012,7 +3013,9 @@ async def execute_messages(
     elif ctx.shadow is not None:
         request_id = ctx.shadow.request_id
     else:
-        request_id = f"amsg_{int(time.time() * 1_000_000)}"
+        # In order of arrival, and unique between processes: a second row under
+        # one id is dropped.
+        request_id = f"amsg_{int(time.time() * 1_000_000)}_{uuid.uuid4().hex[:16]}"
     start = carry.start if carry is not None else time.time()
     # The log row's id, for a batch attempt running this request.
     note_request_id(request_id)

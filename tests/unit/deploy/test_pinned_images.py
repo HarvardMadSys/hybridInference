@@ -69,7 +69,7 @@ def test_every_base_image_is_an_exact_release(dockerfile: Path) -> None:
         assert _is_exact(image), f"{dockerfile.name}: {image}"
 
 
-@pytest.mark.parametrize("image", ["backend", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend"])
 def test_both_stages_run_one_python_release(image: str) -> None:
     """The virtualenv built in the first stage runs on the second's interpreter."""
     images = _from_images(DOCKER / f"Dockerfile.{image}")
@@ -87,7 +87,7 @@ def test_every_compose_image_is_an_exact_release(compose: Path) -> None:
         assert _is_exact(image), f"{compose.name}: {name}: {image}"
 
 
-@pytest.mark.parametrize("image", ["backend", "nimbus-manager"])
+@pytest.mark.parametrize("image", ["backend"])
 def test_the_python_image_installs_ci_s_uv_release_by_hash(image: str) -> None:
     folded = (DOCKER / f"Dockerfile.{image}").read_text().replace("\\\n", " ")
     (install,) = [line for line in folded.splitlines() if "pip install" in line]
@@ -104,8 +104,14 @@ def test_the_python_image_installs_ci_s_uv_release_by_hash(image: str) -> None:
     assert len(re.findall(r"--hash=sha256:[0-9a-f]{64}", pin)) >= 2, pin
 
 
-def test_only_the_manager_image_installs_the_nimbus_server() -> None:
-    assert "--extra nimbus-manager" in (DOCKER / "Dockerfile.nimbus-manager").read_text()
+def test_manager_runs_the_official_image_outside_the_backend() -> None:
+    manager = yaml.safe_load((DOCKER / "docker-compose.yml").read_text())["services"][
+        "nimbus-manager"
+    ]
+    assert "build" not in manager
+    assert manager["image"] == "${NIMBUS_MANAGER_IMAGE:-ghcr.io/harvardmadsys/nimbus:v0.4.0}"
+    assert manager["command"] == ["manager", "--runtime-dir", "/run/nimbus"]
+    assert manager["healthcheck"]["test"] == ["CMD", "python", "-m", "llm_nimbus.manager.health"]
     assert "--extra" not in (DOCKER / "Dockerfile.backend").read_text()
 
 

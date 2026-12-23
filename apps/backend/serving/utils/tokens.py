@@ -15,23 +15,128 @@ import itertools
 import json
 import math
 import random
+import threading
+import time
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import tiktoken
 
+from serving.utils.logging import get_logger
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
+logger = get_logger(__name__)
+
 T = TypeVar("T")
 
+_ENCODING_NAME = "cl100k_base"
 
-def _get_tiktoken_encoding():
-    """Get tiktoken encoding, with fallback handling.
 
-    Returns:
-        tiktoken.Encoding object or None if tiktoken is not available.
+#: How long a failed load is left alone where no loader runs, and the longest
+#: the loader waits between two attempts.
+_LOAD_RETRY_SECONDS = 60.0
+_LOADER_MAX_BACKOFF_SECONDS = 300.0
+_LOADER_FIRST_BACKOFF_SECONDS = 5.0
+
+# The encoding once it is loaded, the loader while one is running, and when a
+# caller may try again after its own load failed.
+_encoding: tiktoken.Encoding | None = None
+_loader: _EncodingLoader | None = None
+_retry_at = 0.0
+
+
+class _EncodingLoader:
+    """Loads the encoding in a daemon thread, retrying until it has it or is stopped.
+
+    tiktoken reads the encoding's file from its cache directory or downloads
+    it, with no timeout. A thread of its own rather than an executor's: the
+    interpreter waits for an executor's threads when it exits, and a download
+    that hangs would hold the exit up.
     """
-    return tiktoken.get_encoding("cl100k_base")
+
+    def __init__(self) -> None:
+        self._stopped = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="tiktoken-loader", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def _run(self) -> None:
+        global _encoding
+        delay = _LOADER_FIRST_BACKOFF_SECONDS
+        warned = False
+        while not self._stopped.is_set():
+            try:
+                encoding = tiktoken.get_encoding(_ENCODING_NAME)
+            except Exception as exc:
+                if not warned:
+                    _warn_not_loaded(exc)
+                    warned = True
+                self._stopped.wait(delay)
+                delay = min(delay * 2, _LOADER_MAX_BACKOFF_SECONDS)
+                continue
+            if not self._stopped.is_set():
+                _encoding = encoding
+                if warned:
+                    logger.info("The tiktoken encoding is loaded; token estimates use it again")
+            return
+
+
+def _warn_not_loaded(exc: Exception) -> None:
+    logger.warning(
+        "Could not load the tiktoken encoding %s (%s: %s); token estimates count "
+        "4 bytes of UTF-8 per token until it loads",
+        _ENCODING_NAME,
+        type(exc).__name__,
+        exc,
+    )
+
+
+def start_encoding_loader() -> None:
+    """Load the encoding in the background, as the gateway does while it starts.
+
+    Until :func:`stop_encoding_loader`, estimates never load it themselves:
+    they run on the event loop, which a load would block for as long as its
+    download takes, and they use the byte heuristic until the loader is done.
+    """
+    global _loader
+    if _encoding is not None or _loader is not None:
+        return
+    _loader = _EncodingLoader()
+    _loader.start()
+
+
+def stop_encoding_loader() -> None:
+    """Stop the loader, without waiting for a download it is in the middle of."""
+    global _loader
+    if _loader is not None:
+        _loader.stop()
+        _loader = None
+
+
+def _get_tiktoken_encoding() -> tiktoken.Encoding | None:
+    """The encoding, or None while it is not available. Never raises.
+
+    With no loader running (scripts, tests) it is loaded here; a load that
+    fails is not tried again for :data:`_LOAD_RETRY_SECONDS`. With one running,
+    this must not even ask tiktoken: ``get_encoding`` takes a lock the loader
+    holds for the whole download.
+    """
+    global _encoding, _retry_at
+    if _encoding is not None or _loader is not None:
+        return _encoding
+    if time.monotonic() < _retry_at:
+        return None
+    try:
+        _encoding = tiktoken.get_encoding(_ENCODING_NAME)
+    except Exception as exc:
+        _retry_at = time.monotonic() + _LOAD_RETRY_SECONDS
+        _warn_not_loaded(exc)
+    return _encoding
 
 
 # Passed to every ``Encoding.encode()`` call in this module.
@@ -61,8 +166,9 @@ _DISALLOWED_SPECIAL: tuple[str, ...] = ()
 def _count_with_tiktoken(text: str) -> int:
     """Count tokens for a string using tiktoken when available.
 
-    Falls back to a simple character-based heuristic when tiktoken is not
-    installed. The heuristic assumes approximately 4 characters per token.
+    Falls back to a token for every 4 bytes of UTF-8 while the encoding is not
+    loaded. Bytes rather than characters: a CJK character is about a token,
+    and 4 characters to a token would bill such text for a fraction of it.
 
     Args:
       text: Input string to count.
@@ -71,42 +177,9 @@ def _count_with_tiktoken(text: str) -> int:
       Estimated token count (>= 1 for non-empty strings).
     """
     encoding = _get_tiktoken_encoding()
-    if encoding:
-        return len(encoding.encode(text, disallowed_special=_DISALLOWED_SPECIAL))
-    else:
-        # 4 characters ≈ 1 token (rough heuristic)
-        return max(1, len(text) // 4)
-
-
-def tokenize_text(text: str) -> list[int]:
-    """Tokenize text into token IDs using tiktoken.
-
-    Falls back to character-based chunking if tiktoken is not available.
-
-    Args:
-        text: Input string to tokenize.
-
-    Returns:
-        List of token IDs. If tiktoken is unavailable, returns character codes
-        grouped by 4 (simulating tokens).
-    """
-    if not text:
-        return []
-
-    encoding = _get_tiktoken_encoding()
-    if encoding:
-        return encoding.encode(text, disallowed_special=_DISALLOWED_SPECIAL)
-    else:
-        # Fallback: use character codes grouped by 4 as pseudo-tokens
-        # This ensures consistent behavior even without tiktoken
-        chars = text.encode("utf-8")
-        tokens = []
-        for i in range(0, len(chars), 4):
-            # Combine 4 bytes into a single "token" ID
-            chunk = chars[i : i + 4]
-            token_id = int.from_bytes(chunk, byteorder="big", signed=False)
-            tokens.append(token_id)
-        return tokens
+    if encoding is None:
+        return max(1, _utf8_size(text) // 4)
+    return len(encoding.encode(text, disallowed_special=_DISALLOWED_SPECIAL))
 
 
 def token_limit(value: Any) -> int:
@@ -192,7 +265,7 @@ def dispatched_output_cap(payload: Any, *fields: str, route_limit: Any) -> int:
 def estimate_text_tokens(text: str) -> int:
     """Estimate token count for a plain text string.
 
-    Uses tiktoken when available; otherwise a character-based heuristic.
+    Uses tiktoken when available; otherwise a byte-based heuristic.
 
     Args:
       text: Input string to estimate.
@@ -530,11 +603,13 @@ def default_output_limit(
     margin the prompt was sized with, whereas a smaller limit computed from an
     estimate could still be refused, or cut short an answer the window has room
     for. 0 as well for a prompt whose size cannot be told, and when either
-    count is unknown or 0, as an embedding model's output limit is. Never raises.
+    count is unknown or 0, as an embedding model's output limit is; and while
+    the encoding is not loaded, since the heuristic can count less than the
+    engine does by more than the headroom allows. Never raises.
     """
     limit = token_limit(max_output_length)
     window = token_limit(context_length)
-    if not limit or not window:
+    if not limit or not window or _get_tiktoken_encoding() is None:
         return 0
     try:
         prompt = _prompt_bound(messages, tools)
@@ -576,5 +651,6 @@ __all__ = [
     "estimate_text_tokens",
     "estimate_texts_tokens_bounded",
     "run_tokenization",
-    "tokenize_text",
+    "start_encoding_loader",
+    "stop_encoding_loader",
 ]

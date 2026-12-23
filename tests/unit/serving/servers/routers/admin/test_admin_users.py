@@ -369,6 +369,27 @@ async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "limit", "offset"),
+    [
+        ("", 50, 0),
+        ("?limit=1000&offset=5", 1000, 5),
+        (f"?limit={10**20}&offset={10**20}", 1000, 2**63 - 1),
+        ("?limit=-1&offset=-1", 0, 0),
+    ],
+)
+async def test_list_audit_log_clamps_its_page(admin_client, query, limit, offset):
+    client, op_store, _log_store, _log = admin_client
+    op_store.list_audit_log.return_value = (0, [])
+
+    response = await client.get(f"/admin/audit-log{query}", headers=AUTH)
+
+    assert response.status_code == 200
+    call_kwargs = op_store.list_audit_log.await_args.kwargs
+    assert (call_kwargs["limit"], call_kwargs["offset"]) == (limit, offset)
+
+
+@pytest.mark.asyncio
 async def test_list_audit_log_filter_by_action(admin_client):
     """GET /admin/audit-log?action=approve_user filters correctly."""
     client, op_store, _log_store, _log = admin_client

@@ -842,6 +842,23 @@ def test_failed_exchanges_are_limited_per_address(client, store, monkeypatch) ->
     assert _exchange(client, code).status_code == 200
 
 
+def test_checking_an_address_never_leaves_an_entry_behind(client, monkeypatch) -> None:
+    """Only a failure sweeps old entries, so a check alone must not add one."""
+    now = 0.0
+    monkeypatch.setattr(key_exchange_rate_limit, "_now", lambda: now)
+    code = _issued_code(client)
+    _from(monkeypatch, "203.0.113.7")
+    assert _exchange(client, code).status_code == 200
+    assert key_exchange_rate_limit._failures == {}
+
+    assert _exchange(client, "guess").status_code == 400
+    assert len(key_exchange_rate_limit._failures) == 1
+    # An hour later the next check drops the entry that aged out.
+    now = 3601.0
+    assert _exchange(client, _issued_code(client)).status_code == 200
+    assert key_exchange_rate_limit._failures == {}
+
+
 def test_successful_exchanges_are_not_counted(client, monkeypatch) -> None:
     monkeypatch.setattr(key_exchange_rate_limit, "FAILURES_PER_HOUR", 2)
     _from(monkeypatch, "203.0.113.7")

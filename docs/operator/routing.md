@@ -549,6 +549,12 @@ on its cloud input limit.
 
 #### Start the manager
 
+On a standard source checkout, `make up` starts the manager and waits for its control socket. It starts no engine until you enable one in Admin. Use `make up NIMBUS_MANAGER=0` to skip startup. This leaves a running manager alone. `make down` stops it with the stack.
+
+Example, distribution and pinned-image deployments manage this service separately. For a prebuilt image, pin `ghcr.io/harvardmadsys/nimbus` via `NIMBUS_MANAGER_IMAGE` to the signed digest in the Nimbus release job summary. Keep that pin across gateway upgrades. Drain active leases before replacing the manager to avoid interrupting streams.
+
+To migrate an existing manager, disable its engines in Admin and wait for them to stop. Reuse the same volume and run `docker compose -f deploy/docker/docker-compose.yml up -d --no-deps --wait nimbus-manager` with the new image. Verify its state before enabling engines again. For rollback, drain again and restore the previous Compose service definition and image. Never start a second manager on another volume for the same engine.
+
 With Docker Compose, recreate existing backend containers during the upgrade
 to mount `nimbus_run` read-only. For rollouts across Compose projects, set
 `NIMBUS_RUN_VOLUME` to the same name in both `.env` files. Start a single
@@ -556,7 +562,7 @@ manager from the repository root.
 
 ```sh
 docker compose -f deploy/docker/docker-compose.yml --env-file .env \
-  --profile nimbus up -d --build nimbus-manager
+  --profile nimbus up -d --no-recreate --wait nimbus-manager
 ```
 
 With systemd, run these commands from `/srv/hybridInference`. The supplied

@@ -1660,13 +1660,6 @@ def register_from_models_document(
                 # claim about which values one server accepts, and a model-level
                 # map would ride along to every fallback, translating levels for
                 # a server that never takes those names.
-                if EFFORT_MAP_FIELD in m:
-                    raise ValueError(
-                        f"{EFFORT_MAP_FIELD} for model {top_cfg.get('id')!r} must be "
-                        "declared on a route, not on the model (including shorthand "
-                        "models without a route list): it states which values one "
-                        "server accepts."
-                    )
                 if EFFORT_MAP_FIELD in r:
                     try:
                         adapter_cfg[EFFORT_MAP_FIELD] = validate_effort_map(r[EFFORT_MAP_FIELD])

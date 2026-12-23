@@ -866,7 +866,10 @@ class TestRouteWiseLayer2:
         assert results == []
         assert router._last_probe_results == []
         assert router._latency_profiles["test-model:api-a"].sample_count(time.time()) == 1
-        store.list_routewise_probe_samples.assert_awaited_once_with(after_id=0, limit=10_000)
+        store.list_routewise_probe_samples.assert_awaited_once()
+        query = store.list_routewise_probe_samples.await_args.kwargs
+        assert query.keys() == {"since", "after_id", "limit"}
+        assert (query["after_id"], query["limit"]) == (0, 10_000)
         store.try_acquire_routewise_probe_lease.assert_awaited_once()
 
     async def test_probe_cycle_leader_tracks_self_sample_ids(self):
@@ -938,6 +941,58 @@ class TestRouteWiseLayer2:
         assert counts["latency_events"] == 1
         assert router._probe_sample_watermark_id == 3
         assert router._mean_ttft_sec("test-model:api-a", time.time()) == pytest.approx(0.25)
+
+    @pytest.mark.parametrize(
+        ("history_sec", "live_sec", "lookback_sec"),
+        [
+            (86_400.0, 900.0, 86_400.0),
+            (600.0, 900.0, 900.0),
+            (0.0, 0.0, 1.0),
+            (float("inf"), 900.0, None),
+        ],
+    )
+    async def test_sync_probe_samples_reads_no_further_back_than_the_history_window(
+        self, history_sec, live_sec, lookback_sec
+    ):
+        """A zero watermark does not ask for the whole table."""
+        router, _api_a, _api_b = _make_router_with_two_api(
+            RouteWiseConfig(
+                latency_history_prior_window_sec=history_sec, latency_window_sec=live_sec
+            )
+        )
+        store = MagicMock()
+        store.list_routewise_probe_samples = AsyncMock(return_value=[])
+        router.attach_operational_store(store)
+
+        before = dt.datetime.now(dt.UTC)
+        await router.sync_probe_samples_once()
+        after = dt.datetime.now(dt.UTC)
+
+        since = store.list_routewise_probe_samples.await_args.kwargs["since"]
+        if lookback_sec is None:
+            assert since is None
+        else:
+            lookback = dt.timedelta(seconds=lookback_sec)
+            assert before - lookback <= since <= after - lookback
+
+    def test_probe_rows_older_than_the_live_window_feed_only_the_prior(self):
+        """Replayed next to a live sample, they would outlive the window behind it."""
+        router, _api_a, _api_b = _make_router_with_two_api()
+        endpoint_id = "test-model:api-a"
+        now = time.time()
+        profile = router._latency_profiles[endpoint_id]
+        profile.record(now, 100.0)
+        old = {"endpoint_id": endpoint_id, "checked_at": now - 7200.0}
+
+        counts = router.bootstrap_from_probe_rows(
+            [{**old, "ok": True, "ttft_ms": 9000.0}, {**old, "ok": False, "error": "timeout"}]
+        )
+
+        assert counts == {"rows": 2, "latency_events": 0, "latency_prior_samples": 1}
+        assert profile.total_count(now) == 1
+        assert profile.mean_ttft_sec(now) == pytest.approx(0.1)
+        assert profile.last_event_time(now) == now
+        assert router._latency_history_priors_ms[endpoint_id] == 9000.0
 
     def test_bootstrap_from_log_rows_warms_latency_and_envelope(self):
         """Startup history replay warms profiles with the same online semantics."""

@@ -1315,3 +1315,43 @@ class TestPendingTagLen:
     )
     def test_pending_tag_len(self, text, tags, held):
         assert _pending_tag_len(text, tags) == held
+
+
+# ---------------------------------------------------------------------------
+# Output the engine parsed itself, on a model whose processor reads XML
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+@pytest.mark.parametrize("content", [{}, {"content": None}, {"content": ""}])
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        {"reasoning_content": "hmm"},
+        {"reasoning": "hmm"},
+        {"thinking": "hmm"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "a", "type": "function", "function": {"name": "f"}},
+            ]
+        },
+    ],
+    ids=lambda parsed: next(iter(parsed)),
+)
+def test_a_delta_without_text_keeps_its_parsed_output(processor, content, parsed):
+    """An engine run with its own reasoning or tool parser sends them beside empty content."""
+    chunk = _make_stream_chunk(None, finish_reason="length")
+    chunk["choices"][0]["delta"] = {**content, **parsed}
+    proc = processor()
+
+    assert proc.process_stream_chunk(chunk) == [chunk]
+    assert proc.upstream_finish_reason == "length"
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+def test_an_empty_delta_with_empty_parsed_fields_stays_dropped(processor):
+    """Engines fill the fields they do not use with null or an empty list."""
+    chunk = _make_stream_chunk("", tool_calls=[])
+    chunk["choices"][0]["delta"].update(reasoning_content=None, reasoning="")
+
+    assert processor().process_stream_chunk(chunk) == []

@@ -39,7 +39,7 @@ from serving.servers.deps import (
     get_operational_store,
     verify_admin_access,
 )
-from serving.servers.routers.admin._common import _serialize_for_audit
+from serving.servers.routers.admin._common import _serialize_for_audit, clamp_page
 from serving.servers.routers.admin.reauthentication import confirm_administrator
 
 router = APIRouter(prefix="/admin")
@@ -185,7 +185,7 @@ async def list_api_keys(
 
     Query Parameters:
     - status: Filter by status (active|suspended|revoked)
-    - limit: Max results (default: 100)
+    - limit: Max results (default: 100, at most 1000)
     - offset: Pagination offset
 
     Requires: Authorization: Bearer {ADMIN_TOKEN}
@@ -193,6 +193,7 @@ async def list_api_keys(
     if not op_store:
         raise HTTPException(500, "Database not configured")
 
+    limit, offset = clamp_page(limit, offset)
     total, rows = await op_store.list_keys(status=status, limit=limit, offset=offset)
 
     if not rows:
