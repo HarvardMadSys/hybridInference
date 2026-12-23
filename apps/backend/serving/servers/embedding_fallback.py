@@ -125,8 +125,18 @@ class FallbackEmbeddingAdapter:
         """
         return _serving_config.get() or self.config
 
-    async def embeddings(self, input_data: str | list[str], **params: Any) -> dict[str, Any]:
+    async def embeddings(
+        self,
+        input_data: str | list[str],
+        *,
+        caller_role: str | None = None,
+        model_role_exempt: bool = False,
+        **params: Any,
+    ) -> dict[str, Any]:
         """Return embeddings from the first backend that succeeds.
+
+        The caller role and application reservation apply to every attempt and
+        send check. Only embedding parameters are forwarded to the providers.
 
         Tries each adapter in order; a failure is logged and falls through to
         the next, except a rejection of the request's input
@@ -147,25 +157,22 @@ class FallbackEmbeddingAdapter:
             try:
                 if self._dispatch_gate is not None:
                     target_model = self._model_id or getattr(config, "id", "")
-                    ctx_now = req_ctx.get()
-                    emb_role = ctx_now.get("_embedding_caller_role")
-                    emb_exempt = bool(ctx_now.get("_embedding_model_role_exempt", False))
                     self._dispatch_gate.check_attempt(
                         model_id=target_model,
                         endpoint_id=endpoint,
                         adapter=adapter,
-                        caller_role=emb_role,
-                        model_role_exempt=emb_exempt,
+                        caller_role=caller_role,
+                        model_role_exempt=model_role_exempt,
                     )
                     with req_ctx.push(
                         **{
-                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None, tm=target_model, ep=endpoint, cr=emb_role, ex=emb_exempt: (
+                            req_ctx.UPSTREAM_SEND_VALIDATOR: lambda a, k=None, tm=target_model, ep=endpoint: (
                                 self._dispatch_gate.check_attempt(
                                     model_id=tm,
                                     endpoint_id=ep,
                                     adapter=a,
-                                    caller_role=cr,
-                                    model_role_exempt=ex,
+                                    caller_role=caller_role,
+                                    model_role_exempt=model_role_exempt,
                                     selected_api_key=k,
                                 )
                             )

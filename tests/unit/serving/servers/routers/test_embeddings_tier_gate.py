@@ -516,3 +516,48 @@ async def test_missing_gate_error_names_model_internally(caplog):
     # the chat surface's denial — no authorization wording leaks.
     assert "authorization" not in resp.text.lower()
     assert "policy" not in resp.text.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authorized", [True, False])
+async def test_reserved_embedding_fallback_checks_each_attempt_and_send(monkeypatch, authorized):
+    """An application reservation covers both backends, but only for that application."""
+    from serving import reserved_models
+    from serving.routing_runtime.fence import RoutingSecurityGate
+    from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
+    from serving.utils import context as req_ctx
+
+    monkeypatch.setattr(
+        reserved_models, "reserved_models", lambda: {"emb-pro": frozenset({"example"})}
+    )
+    gate = RoutingSecurityGate()
+    gate.observe_local_role_tightening("emb-pro", "pro")
+    attempts = []
+
+    class Backend(_FakeAdapter):
+        async def embeddings(self, input_data, **params):
+            req_ctx.validate_upstream_send(self)
+            attempts.append((self.config.endpoint_id, params))
+            if self is primary:
+                raise TimeoutError("primary unavailable")
+            return await super().embeddings(input_data, **params)
+
+    primary, secondary = Backend(), Backend()
+    primary.config.endpoint_id = "emb-pro:primary"
+    secondary.config.endpoint_id = "emb-pro:secondary"
+    router = FixedRouter(dispatch_gate=gate)
+    router.register_embedding_route(
+        "emb-pro", [(primary, 1.0), (secondary, 1.0)], required_role="pro"
+    )
+    chain = FallbackEmbeddingAdapter([primary, secondary], dispatch_gate=gate, model_id="emb-pro")
+    app = _build_app(router, _CapturingLogger(), user_role="free")
+    app.dependency_overrides[get_embedding_adapters] = lambda: {"emb-pro": chain}
+    caller = app.dependency_overrides[verify_api_key]()
+    caller[reserved_models.KEY_APPLICATION_KEY] = "example" if authorized else "other"
+    app.dependency_overrides[verify_api_key] = lambda: caller
+
+    with req_ctx.push(**{req_ctx.USER_ROLE: caller["role"]}):
+        resp = await _post(app, "emb-pro")
+
+    assert resp.status_code == (200 if authorized else 404), resp.text
+    assert attempts == ([("emb-pro:primary", {}), ("emb-pro:secondary", {})] if authorized else [])
