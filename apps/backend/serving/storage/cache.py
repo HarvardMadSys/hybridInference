@@ -360,10 +360,10 @@ class CachedOperationalStore(OperationalStore):
     # -- user writes (invalidate user cache) ---------------------------------
 
     async def update_user_fields(self, user_id: str, **fields: Any) -> None:
-        """Delegate then invalidate user cache (and auth caches if role/status changed)."""
+        """Delegate then invalidate the user, and its auth entries if a field they carry changed."""
         await self._store.update_user_fields(user_id, **fields)
         await self._cache.delete(self._user_key(user_id))
-        if fields.keys() & {"role", "status"}:
+        if fields.keys() & {"role", "status", "max_concurrent_requests"}:
             await self.invalidate_user_auth_caches(user_id)
 
     async def promote_listed_account(
