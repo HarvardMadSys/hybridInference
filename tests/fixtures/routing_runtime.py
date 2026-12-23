@@ -17,6 +17,7 @@ from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter
 from serving.config import nimbus_routes, revisions
+from serving.reserved_models import KEY_APPLICATION_KEY
 from serving.routing_runtime.bundle import LiveRoutingTable
 from serving.routing_runtime.fence import RoutingSecurityGate
 from serving.routing_runtime.reconciler import RoutingReconciler
@@ -645,6 +646,7 @@ async def completions_client(
     services: AppServices,
     *,
     role: str = "free",
+    application: str | None = None,
     include_messages: bool = False,
 ) -> AsyncGenerator[AsyncClient, None]:
     app = FastAPI()
@@ -658,6 +660,7 @@ async def completions_client(
         "user_id": "test-user",
         "role": role,
         "is_admin": role == "admin",
+        KEY_APPLICATION_KEY: application,
     }
     async with AsyncClient(
         transport=ASGITransport(app=app),
