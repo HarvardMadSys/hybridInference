@@ -149,6 +149,35 @@ async def test_an_upstream_refusing_the_gateways_account_is_retried_on_every_tar
     assert result.retryable is True
 
 
+@pytest.mark.parametrize("target", ["messages", "responses"])
+async def test_a_connection_that_timed_out_opening_is_retried_not_timed_out(target):
+    # ``aiohttp.ConnectionTimeoutError`` is a ``TimeoutError`` too, but nothing
+    # was sent: the item is retried, not failed at once as one whose generation
+    # ran past its limit. The chat target is in test_batch_dispatch.py.
+    import aiohttp
+
+    app, services, upstream, _ = _setup()
+
+    async def unreachable(messages: list[dict[str, Any]], **params: Any) -> dict:
+        raise aiohttp.ConnectionTimeoutError("Connection timeout to host")
+
+    upstream.chat_completion = unreachable  # type: ignore[method-assign]
+
+    result = await dispatch_item(
+        app=app,
+        services=services,
+        user_ctx=_owner(),
+        body=_BODIES[target],
+        batch_id="batch-connect",
+        target=target,
+        protocol_profile="2023-06-01" if target == "messages" else None,
+    )
+
+    assert result.error["code"] == "upstream_error"
+    assert result.timed_out is False
+    assert result.retryable is True
+
+
 @pytest.mark.parametrize("status", [401, 402, 407])
 async def test_an_embedding_provider_refusing_the_gateways_account_is_retried(status):
     # The same refusal on the embeddings target, which relays the provider's

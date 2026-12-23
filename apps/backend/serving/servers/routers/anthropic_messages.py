@@ -65,6 +65,7 @@ from serving.adapters.anthropic_translator import (
     openai_response_to_anthropic,
     openai_usage_record,
 )
+from serving.adapters.claude_format import stream_error
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
     DispatchRecord,
@@ -1297,7 +1298,7 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
     if isinstance(sysval, str):
         parts.append(sysval[:4000])
     elif isinstance(sysval, list):
-        parts.append(" ".join(b.get("text", "") for b in sysval if isinstance(b, dict))[:4000])
+        parts.append(" ".join(b.get("text") or "" for b in sysval if isinstance(b, dict))[:4000])
     for msg in body.get("messages", []) or []:
         if isinstance(msg, dict) and msg.get("role") == "user":
             content = msg.get("content")
@@ -1306,7 +1307,7 @@ def _is_tool_safety_check(body: dict[str, Any]) -> bool:
             elif isinstance(content, list):
                 parts.append(
                     " ".join(
-                        b.get("text", "")
+                        b.get("text") or ""
                         for b in content
                         if isinstance(b, dict) and b.get("type") == "text"
                     )[:4000]
@@ -3854,6 +3855,8 @@ async def execute_messages(
                     was delivered.
                     """
                     nonlocal response_acc, health_success_recorded, usage_reported
+                    nonlocal stream_failed, stream_exception, stream_status_code
+                    nonlocal stream_error_message, stream_error_operator
                     well_formed = bool(events)
                     for event_type, data in events:
                         # Parsed once, here, for all three uses: the
@@ -3885,6 +3888,33 @@ async def execute_messages(
                                 # is resident, so the endpoint is decoding and
                                 # its prefix is safe to remember.
                                 prefill_load.release(prefill_lease, prefill_confirmed=True)
+                        if (
+                            not stream_failed
+                            and isinstance(payload, dict)
+                            and "error" in (event_type, payload.get("type"))
+                        ):
+                            # The upstream failed after its 200: a failed
+                            # stream, as on the chat surface. Its event reaches
+                            # the client as sent, so no error event is added.
+                            stream_failed = True
+                            stream_exception = exc = stream_error(payload.get("error"))
+                            stream_status_code, _ = _map_upstream_status(exc.status)
+                            stream_error_message = scrub_error_for_user(
+                                exc if stream_status_code == exc.status else None,
+                                request_id,
+                                stream_status_code,
+                            )
+                            stream_error_operator = operator_safe_error(exc)
+                            logger.warning(
+                                f"[{request_id}] Upstream reported an error inside the "
+                                f"stream, status {exc.status}"
+                            )
+                            _record_dispatch_failure(
+                                dispatch_endpoint_id,
+                                reason="messages_stream_error_event",
+                                detail=stream_error_operator,
+                                exc=exc,
+                            )
                     return well_formed
 
                 # The adapter runs in the reader's copy of this context.
@@ -4013,10 +4043,16 @@ async def execute_messages(
                         _account_events(sse_parser.feed(chunk))
                         if renamer is not None:
                             chunk = renamer.feed(chunk)
-                            if not chunk:
-                                continue
-                        sent_frames = True
-                        yield chunk
+                            if stream_failed:
+                                chunk += renamer.flush()
+                        if chunk:
+                            sent_frames = True
+                            yield chunk
+                        if stream_failed:
+                            # The error event ends the message. Reading on could
+                            # only fail a second time, as a dropped connection
+                            # or an idle timeout with an error event of its own.
+                            break
                 finally:
                     reader_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -4176,6 +4212,9 @@ async def execute_messages(
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
             except (asyncio.CancelledError, GeneratorExit):
+                if stream_failed:
+                    # Failed before the client left: it keeps that status.
+                    raise
                 stream_cancelled = True
                 # The client went away (its task is cancelled, or this
                 # generator closed), or the gateway's own deadline cancelled
@@ -4550,8 +4589,12 @@ async def execute_messages(
             headers={"retry-after": str(NO_ROUTE_RETRY_AFTER_SECONDS)},
         )
     except TimeoutError as exc:
-        error_message = scrub_error_for_user(None, request_id, 504)
-        logger.warning(f"[{request_id}] Adapter messages() timed out")
+        # A connection that timed out opening is a TimeoutError too, but nothing
+        # was sent: an unreachable upstream (502), as a refused connection is,
+        # which a batch retries. A 504 it takes for a generation past its limit.
+        timeout_status = 502 if isinstance(exc, aiohttp.ConnectionTimeoutError) else 504
+        error_message = scrub_error_for_user(None, request_id, timeout_status)
+        logger.warning(f"[{request_id}] Adapter messages() timed out: {type(exc).__name__}")
         _record_dispatch_failure(
             dispatch_endpoint_id,
             reason="messages_exception",
@@ -4560,11 +4603,11 @@ async def execute_messages(
         )
         _log_and_observe_ns_failure(
             exc,
-            status_code=504,
+            status_code=timeout_status,
             error_message=error_message,
             operator_error=operator_safe_error(exc),
         )
-        return _messages_error(504, error_message)
+        return _messages_error(timeout_status, error_message)
     except Exception as exc:
         error_message = scrub_error_for_user(exc, request_id, 502)
         logger.exception(f"[{request_id}] Adapter messages() failed")
