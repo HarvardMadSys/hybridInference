@@ -108,7 +108,8 @@ export function parseClientTool(ua: string | null | undefined): string | null {
     [/cursor[-_ ]?(ide|agent|cli)?\//i, 'cursor'],
     [/aider\//i, 'aider'],
     [/continue\//i, 'continue'],
-    [/codex[-_ ]?cli\//i, 'codex'],
+    // Codex names itself `codex_cli_rs/`, `codex-tui/`, `Codex Desktop/` and so on.
+    [/^codex[-_ ]|codex[-_ ]?cli\//i, 'codex'],
     [/openai[-_ ]?python\/|openai\/python/i, 'openai-python'],
     // The official OpenAI Node SDK sends `User-Agent: OpenAI/JS x.y.z` — match
     // that real-world form (`OpenAI/JS`) as well as the explicit `openai-node`/

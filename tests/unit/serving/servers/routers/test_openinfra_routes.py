@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
 from serving.config.distribution import get_distribution_config
@@ -157,6 +159,84 @@ async def test_a_burst_of_readers_costs_one_build(monkeypatch, tmp_path, builds)
             assert (await client.get("/public-openinfra")).status_code == 200
             assert (await client.get("/public-openinfra/history?hours=24")).status_code == 200
     assert [kind for kind, _ in builds] == ["dashboard", "history"]
+
+
+_POINT = {"gpu_id": "gpu-é-\u2028", "ts": 1, "power_w": 0.1, "fan_speed_pct": None, "ok": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "document",
+    [
+        {},
+        {"generated_at": 1, "grain_ms": 5_000, "gpu": [], "sglang": [], "cpu": []},
+        {"generated_at": 1, "gpu": [_POINT] * 1_203, "sglang": [_POINT] * 500, "cpu": [_POINT]},
+        {"days": 1, "retention": {}, "history": {"grain_ms": 1, "gpu": [_POINT] * 501, "cpu": []}},
+        {'quoted "é"': "ü\n", "nested": [[], [1, 2.5e-300], {"a": [{}]}], "none": None},
+    ],
+)
+async def test_a_document_reads_as_a_json_response(document):
+    assert await openinfra.render_document(document) == JSONResponse(document).body
+
+
+@pytest.mark.asyncio
+async def test_a_large_history_is_rendered_in_turns_after_its_connection_is_released(
+    monkeypatch, tmp_path
+):
+    _publish(monkeypatch, tmp_path)
+    held = 0
+    held_while_encoding = []
+    turns = 0
+    encode = openinfra._encode
+
+    @asynccontextmanager
+    async def acquire():
+        nonlocal held
+        held += 1
+        try:
+            yield FakeConn()
+        finally:
+            held -= 1
+
+    def watched_encode(value):
+        held_while_encoding.append(held)
+        return encode(value)
+
+    async def fake_history(conn, hours, **kwargs):
+        assert held == 1
+        return {"grain_ms": 5_000, "gpu": [_POINT] * 5_000, "sglang": [], "cpu": []}
+
+    async def other_requests():
+        nonlocal turns
+        while True:
+            if held_while_encoding:
+                turns += 1
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(openinfra, "_encode", watched_encode)
+    monkeypatch.setattr(dashboard, "build_history", fake_history)
+    db = MagicMock()
+    db.acquire = acquire
+    others = asyncio.create_task(other_requests())
+    try:
+        body = await openinfra.history_document(db, 6.0, 5_000, "")
+    finally:
+        others.cancel()
+    assert len(json.loads(body)["gpu"]) == 5_000
+    assert set(held_while_encoding) == {0}
+    # Ten slices of 500 points, and a turn for everyone else after each.
+    assert turns >= 10
+
+
+@pytest.mark.asyncio
+async def test_a_history_with_a_nan_is_a_503(monkeypatch, tmp_path):
+    _publish(monkeypatch, tmp_path)
+
+    async def fake_history(conn, hours, **kwargs):
+        return {"grain_ms": 60_000, "gpu": [{"power_w": float("nan")}], "sglang": [], "cpu": []}
+
+    monkeypatch.setattr(dashboard, "build_history", fake_history)
+    assert (await _call(_db(), "GET", "/public-openinfra/history")).status_code == 503
 
 
 PASSWORD = "test-history-password"
@@ -584,7 +664,12 @@ async def test_ingest_refuses_a_missing_or_wrong_token(monkeypatch, headers):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "headers", [{"Authorization": f"Bearer {TOKEN}"}, {"x-ingest-token": TOKEN}]
+    "headers",
+    [
+        {"Authorization": f"Bearer {TOKEN}"},
+        {"Authorization": f"bearer {TOKEN}"},
+        {"x-ingest-token": TOKEN},
+    ],
 )
 async def test_ingest_stores_a_snapshot(monkeypatch, headers):
     _settings(monkeypatch, OPENINFRA_INGEST_TOKEN=f"  {TOKEN}  ")

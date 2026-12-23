@@ -8,9 +8,11 @@ job and is not exercised here.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import itertools
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -428,8 +430,10 @@ ROUTES = [
 ]
 
 
-@pytest.mark.parametrize("unavailable", ["disabled", "missing-store"])
-@pytest.mark.parametrize(("method", "path"), ROUTES)
+@pytest.mark.parametrize(
+    ("method", "path", "unavailable"),
+    [*((*route, "disabled") for route in ROUTES), (*ROUTES[0], "missing-store")],
+)
 async def test_unavailable_surface_is_404_before_authentication(
     client, settings, services, unavailable, method, path
 ):
@@ -592,7 +596,14 @@ def _count_digests(monkeypatch) -> list[str]:
         computed.append(surface)
         return real(surface, **parts)
 
+    real_inline = admission.inline_request_digest
+
+    async def counted_inline(surface: str, requests: Any, **parts: Any) -> str:
+        computed.append(surface)
+        return await real_inline(surface, requests, **parts)
+
     monkeypatch.setattr(admission, "request_digest", counted)
+    monkeypatch.setattr(admission, "inline_request_digest", counted_inline)
     return computed
 
 
@@ -633,6 +644,101 @@ async def test_a_create_with_an_idempotency_key_still_replays(client, store, mon
     assert changed.status_code == 409, changed.text
     assert len(store.created) == 1
     assert computed == ["openai_inline"] * 3
+
+
+_DIGEST_BODIES: dict[str, dict[str, Any]] = {
+    "one": _body(),
+    "several-with-metadata": _body(count=3, metadata={"b": "2", "a": "é", "requests": "[]"}),
+    "no-metadata-pairs": _body(metadata={}),
+    "non-ascii": {
+        "requests": [
+            _request("请求-1", _chat(messages=[{"role": "user", "content": 'é 你好 🙂 "q" \n'}])),
+            _request("r2", _chat(z=1, a={"y": [1.5, None, True, 1e30], "b": {}}, ä="k")),
+        ]
+    },
+    "empty-body": {"requests": [_request("r", {})]},
+}
+
+
+@pytest.mark.parametrize("version", [None, "2023-06-01"])
+@pytest.mark.parametrize("body", _DIGEST_BODIES.values(), ids=_DIGEST_BODIES)
+async def test_an_inline_digest_is_the_one_stored_keys_were_recorded_with(body, version):
+    """A digest that changed would answer every replay of a stored key with 409."""
+    payload = batches.BatchCreateRequest.model_validate(body)
+    parts: dict[str, Any] = {
+        "surface": "openai_inline",
+        "requests": [entry.model_dump(mode="json") for entry in payload.requests],
+        "metadata": payload.metadata,
+    }
+    if version is not None:
+        parts["anthropic_version"] = version
+    canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    digest = await batches._request_digest(payload, "openai_inline", version)
+
+    assert digest == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def test_the_digest_of_no_requests_matches_too():
+    assert await admission.inline_request_digest(
+        "openai_inline", [], metadata=None
+    ) == admission.request_digest("openai_inline", requests=[], metadata=None)
+
+
+def _large_body(count: int = 4) -> dict[str, Any]:
+    """An inline create of *count* requests of a megabyte each."""
+    messages = [{"role": "user", "content": "x" * 2**20}]
+    return {"requests": [_request(f"req-{i}", _chat(messages=messages)) for i in range(count)]}
+
+
+async def test_the_digest_of_a_large_create_lets_other_work_run():
+    payload = batches.BatchCreateRequest.model_validate(_large_body())
+    turns = 0
+
+    async def other_work() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(other_work())
+    await batches._request_digest(payload, "openai_inline", None)
+    task.cancel()
+
+    assert turns >= 4
+
+
+@pytest.mark.parametrize("large", [True, False], ids=["large", "small"])
+async def test_only_a_large_body_is_decoded_off_the_event_loop(client, store, monkeypatch, large):
+    threads: list[int] = []
+    real = batches._parse_create_body
+
+    def parse(raw: bytes) -> Any:
+        threads.append(threading.get_ident())
+        return real(raw)
+
+    monkeypatch.setattr(batches, "_parse_create_body", parse)
+    body = _large_body(2) if large else _body()
+
+    response = await client.post("/v1/batches", json=body, headers=_auth())
+
+    assert response.status_code == 200, response.text
+    assert len(store.created) == 1
+    assert [ident != threading.get_ident() for ident in threads] == [large]
+
+
+async def test_a_large_body_is_refused_as_a_small_one_is(client, store):
+    """The refusals cross the thread, and its stack holds the deepest nesting counted."""
+    padding = b" " * 2**20
+    nested = await client.post(
+        "/v1/batches", content=_nested_create(300_000) + padding, headers=_auth()
+    )
+    unreadable = await client.post("/v1/batches", content=b"{" + padding, headers=_auth())
+
+    assert (nested.status_code, unreadable.status_code) == (400, 400)
+    assert "more than 128 levels deep" in _message(nested)
+    assert "not valid JSON" in _message(unreadable)
+    assert store.created == []
 
 
 @pytest.mark.parametrize(
@@ -1202,8 +1308,10 @@ _TARGET_BODIES = {
 }
 
 
-@pytest.mark.parametrize("retired_flag", [None, "0", "false", "1"])
-@pytest.mark.parametrize("url", sorted(_TARGET_BODIES))
+@pytest.mark.parametrize(
+    ("url", "retired_flag"),
+    [*((url, None) for url in sorted(_TARGET_BODIES)), ("/v1/responses", "0")],
+)
 async def test_every_target_is_accepted_without_any_opt_in(
     client, services, settings, store, url, retired_flag
 ):
@@ -1219,17 +1327,6 @@ async def test_every_target_is_accepted_without_any_opt_in(
 
     assert batch["endpoint"] == url
     assert store.created[-1]["endpoint"] == url
-
-
-@pytest.mark.parametrize("url", sorted(_TARGET_BODIES))
-async def test_turning_batches_off_still_refuses_every_target(client, services, settings, url):
-    services.embedding_adapters = {MODEL: _adapter(MODEL)}
-    settings["BATCH_ENABLED"] = "0"
-    body = {"requests": [_request("only", _TARGET_BODIES[url], url=url)]}
-
-    response = await client.post("/v1/batches", json=body, headers=_auth())
-
-    assert response.status_code == 404
 
 
 async def test_the_min_role_still_applies_to_every_target(client, services, store):

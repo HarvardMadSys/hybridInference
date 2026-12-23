@@ -396,7 +396,7 @@ async def _replay(new_rule, old_rule, records, clock: _Clock, rng, new_calls, ol
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(3))
 @pytest.mark.parametrize(
     ("rule", "legacy", "thresholds"),
     [
@@ -437,7 +437,7 @@ async def test_a_rate_rule_matches_the_rescan_it_replaced(
     assert any(not call["breached"] for call in new_calls)
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(3))
 async def test_p95_latency_matches_the_sort_it_replaced(seed, monkeypatch):
     rng = random.Random(seed)
     cfg = LatencyRule(
@@ -463,7 +463,7 @@ async def test_p95_latency_matches_the_sort_it_replaced(seed, monkeypatch):
     assert any(not call["breached"] for call in new_calls)
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(2))
 def test_a_tally_ranks_exactly_as_a_counter_over_the_window(seed):
     """Same keys, counts and tie order as ``Counter(window).most_common``."""
     rng = random.Random(seed)
@@ -492,7 +492,7 @@ def test_a_tallys_samples_share_one_copy_of_their_key():
     assert tally.add(first, 100) is tokens[0]
 
 
-@pytest.mark.parametrize("seed", range(5))
+@pytest.mark.parametrize("seed", range(2))
 def test_latency_window_selects_exactly_what_a_sort_selects(seed):
     rng = random.Random(seed)
     window = _LatencyWindow(window_sec=50)

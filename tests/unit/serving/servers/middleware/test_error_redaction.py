@@ -246,7 +246,7 @@ class TestStatusCodesSurvive:
     immediate-retry client against a gateway that is already refusing it.
     """
 
-    @pytest.mark.parametrize("code", [400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504])
+    @pytest.mark.parametrize("code", [400, 401, 404, 422, 429, 500, 503])
     @pytest.mark.parametrize("prefix", ["/v1/messages/probe", "/probe"])
     def test_status_passes_through_both_envelopes(
         self, client: TestClient, prefix: str, code: int

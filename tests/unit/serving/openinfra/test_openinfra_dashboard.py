@@ -7,7 +7,7 @@ import json
 import pytest
 
 from serving.config.settings import get_settings
-from serving.openinfra import dashboard, fields, store
+from serving.openinfra import config, dashboard, fields, store
 
 
 def _engine(engine_id: str, name: str | None = None) -> dict:
@@ -146,6 +146,47 @@ def live_rows(monkeypatch):
     monkeypatch.setattr(store, "load_recent_requests", nothing)
     monkeypatch.setattr(store, "load_request_shapes", nothing)
     return rows
+
+
+async def test_an_offline_engines_last_figures_are_not_live(live_rows):
+    live_rows["engine"].update(status="offline", num_queue_reqs=3000.0, num_running_reqs=77.0)
+    doc = await dashboard.build_dashboard(None, now=_NOW)
+    assert doc["fleet"] == "healthy"
+    live = ("queue_reqs", "running_reqs", "used_tokens", "max_tokens")
+    live += ("active_tokens", "waiting_tokens")
+    assert {key: doc["kpis"][key] for key in live} == dict.fromkeys(live, 0)
+    # The engine itself still shows what it last reported.
+    assert doc["sglang"][0]["num_queue_reqs"] == 3000.0
+
+
+@pytest.mark.parametrize(
+    ("days", "archive", "unarchived", "hours"),
+    [
+        ("", "/archive", "", 7 * 24),
+        ("3", "", "1", 3 * 24),
+        ("3", "", "", None),
+        ("0", "/archive", "1", None),
+    ],
+)
+async def test_the_export_says_how_long_samples_are_kept(
+    live_rows, monkeypatch, days, archive, unarchived, hours
+):
+    async def history(conn, hours, **kwargs):
+        return {"grain_ms": 1_000, "gpu": [], "sglang": [], "cpu": []}
+
+    monkeypatch.setattr(store, "load_history", history)
+    settings = {
+        config.RETENTION_DAYS: days,
+        config.DELETE_UNARCHIVED: unarchived,
+    }
+    monkeypatch.setattr(config, "config_value", settings.get)
+    monkeypatch.setenv(config.ARCHIVE_DIR, archive)
+    export = await dashboard.build_export(None, 1, now=_NOW)
+    assert export["retention"] == {
+        "samples_hours": hours,
+        "rollup_20m_hours": None,
+        "rollup_1h_hours": None,
+    }
 
 
 async def test_a_column_a_later_migration_adds_is_not_published(live_rows):

@@ -360,10 +360,10 @@ class CachedOperationalStore(OperationalStore):
     # -- user writes (invalidate user cache) ---------------------------------
 
     async def update_user_fields(self, user_id: str, **fields: Any) -> None:
-        """Delegate then invalidate user cache (and auth caches if role/status changed)."""
+        """Delegate then invalidate the user, and its auth entries if a field they carry changed."""
         await self._store.update_user_fields(user_id, **fields)
         await self._cache.delete(self._user_key(user_id))
-        if fields.keys() & {"role", "status"}:
+        if fields.keys() & {"role", "status", "max_concurrent_requests"}:
             await self.invalidate_user_auth_caches(user_id)
 
     async def promote_listed_account(
@@ -490,9 +490,9 @@ class CachedOperationalStore(OperationalStore):
         await self.invalidate_user_auth_caches(user_id)
         return counts
 
-    async def approve_user(self, user_id: str, *, admin_id: str, note: str | None = None) -> None:
+    async def approve_user(self, user_id: str, *, admin_id: str, note: str | None = None) -> bool:
         """Delegate then invalidate user + auth caches."""
-        await self._store.approve_user(user_id, admin_id=admin_id, note=note)
+        approved = await self._store.approve_user(user_id, admin_id=admin_id, note=note)
         await self._cache.delete(self._user_key(user_id))
         # These two move ``users.status``, so they invalidate the auth
         # namespace like every other status write. It used to be enough to drop
@@ -502,6 +502,7 @@ class CachedOperationalStore(OperationalStore):
         # state the account is in -- so without this a decision leaves rejection
         # rows labelled ``user_pending_approval`` for the rest of the TTL.
         await self.invalidate_user_auth_caches(user_id)
+        return approved
 
     async def approve_users(
         self, user_ids: list[str], *, admin_id: str, note: str | None = None
@@ -515,12 +516,13 @@ class CachedOperationalStore(OperationalStore):
             await self.invalidate_user_auth_caches(row["id"])
         return approved
 
-    async def reject_user(self, user_id: str, *, admin_id: str, reason: str) -> None:
+    async def reject_user(self, user_id: str, *, admin_id: str, reason: str) -> bool:
         """Delegate then invalidate user + auth caches."""
-        await self._store.reject_user(user_id, admin_id=admin_id, reason=reason)
+        rejected = await self._store.reject_user(user_id, admin_id=admin_id, reason=reason)
         await self._cache.delete(self._user_key(user_id))
         # Same reason as approve_user above.
         await self.invalidate_user_auth_caches(user_id)
+        return rejected
 
     async def invalidate_auth_caches(self) -> None:
         """Evict all cached auth-context entries (cache-only, no DB write).
@@ -622,7 +624,7 @@ class CachedOperationalStore(OperationalStore):
             budget_daily_amount=budget_daily_amount,
             budget_monthly_amount=budget_monthly_amount,
         )
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return row
 
     list_projects = _forward(OperationalStore.list_projects)
@@ -634,13 +636,13 @@ class CachedOperationalStore(OperationalStore):
     ) -> Row | None:
         """Delegate, then invalidate auth caches."""
         row = await self._store.update_project(user_id, project_id, changes)
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return row
 
     async def archive_project(self, user_id: str, project_id: str) -> int:
         """Delegate, then invalidate auth caches."""
         revoked = await self._store.archive_project(user_id, project_id)
-        await self.invalidate_auth_caches()
+        await self.invalidate_user_auth_caches(user_id)
         return revoked
 
     get_project_spend = _forward(OperationalStore.get_project_spend)
@@ -1480,6 +1482,7 @@ class CachedOperationalStore(OperationalStore):
     list_provider_definitions = _forward(OperationalStore.list_provider_definitions)
     get_provider_definition = _forward(OperationalStore.get_provider_definition)
     upsert_provider_definition = _forward(OperationalStore.upsert_provider_definition)
+    update_provider_definition = _forward(OperationalStore.update_provider_definition)
     delete_provider_definition = _forward(OperationalStore.delete_provider_definition)
     delete_provider_keys_for_provider = _forward(OperationalStore.delete_provider_keys_for_provider)
     list_provider_keys = _forward(OperationalStore.list_provider_keys)

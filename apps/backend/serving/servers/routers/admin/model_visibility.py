@@ -229,8 +229,9 @@ async def update_model_reservation(
 
     Raises:
         HTTPException: 404 for an unknown model, 400 for an application that
-            is not listed, a refused confirmation or an invalid value, and the
-            configuration store's own refusals.
+            is not listed, a refused confirmation or an invalid value, 409
+            when the configuration changed meanwhile, and the configuration
+            store's own refusals.
     """
     if op_store is None:
         raise HTTPException(status_code=500, detail="Database not configured")
@@ -257,11 +258,16 @@ async def update_model_reservation(
         action=f"Changing which applications {model_id} is reserved for",
     )
 
+    # Both read before anything is awaited: the value holds every model's
+    # reservation, so one written from a stale copy would drop another's.
+    version = app_config.source_version()
     raw = config_value(ENV_RESERVED_MODELS) or ""
     value = with_reservation(raw, model_id, wanted)
     if not same_entries(value, raw):
         try:
-            changes = await app_config.update({ENV_RESERVED_MODELS: value}, updated_by=admin_id)
+            changes = await app_config.update(
+                {ENV_RESERVED_MODELS: value}, updated_by=admin_id, expected_version=version
+            )
         except app_config.ConfigUpdateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
         await log_config_changes(op_store, changes, actor=actor)

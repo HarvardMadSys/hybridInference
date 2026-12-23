@@ -21,6 +21,9 @@ from routing.routers import FixedRouter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import live, revisions
+from serving.config.batch_routes import BatchRouteResolver
+from serving.config.disabled_providers import DisabledProviderResolver
+from serving.config.route_states import RouteState, RouteStateResolver
 from serving.config.routing_sync import RoutingSynchronizer
 from serving.servers.deps import AppServices
 from serving.servers.routers.admin import provider_definitions, provider_routes
@@ -1098,3 +1101,171 @@ async def test_a_provider_that_cannot_be_unregistered_holds_back_no_revocation(
     assert sync.state == "applied"
     assert GPU_BOX not in dynamic_keys.get_known_providers()
     assert sync.undefined_providers == set()
+
+
+def _state_row(model_id: str, route_id: str) -> dict:
+    return {"model_id": model_id, "route_id": route_id, "disabled": False, "removed": True}
+
+
+def _batch_row(model_id: str, route_id: str, *, allowed: bool) -> dict:
+    return {"model_id": model_id, "route_id": route_id, "batch_allowed": allowed}
+
+
+REMOVED = RouteState(removed=True)
+
+#: Per resolver: its store's list method, the rows before and after another
+#: process changed one item and this process another, this process's write to
+#: its snapshot, and what both leave in force.
+OVERLAPPING_WRITES = [
+    pytest.param(
+        DisabledProviderResolver,
+        "list_disabled_providers",
+        [{"provider": "theirs"}],
+        [{"provider": "ours"}],
+        lambda resolver: resolver.set_disabled("ours"),
+        lambda resolver: (resolver.is_disabled("ours"), resolver.is_disabled("theirs")),
+        (True, False),
+        id="provider-disabled",
+    ),
+    pytest.param(
+        DisabledProviderResolver,
+        "list_disabled_providers",
+        [{"provider": "ours"}],
+        [{"provider": "theirs"}],
+        lambda resolver: resolver.clear_disabled("ours"),
+        lambda resolver: (resolver.is_disabled("ours"), resolver.is_disabled("theirs")),
+        (False, True),
+        id="provider-enabled",
+    ),
+    pytest.param(
+        RouteStateResolver,
+        "list_all_provider_route_states",
+        [_state_row("y", "r")],
+        [_state_row("x", "r")],
+        lambda resolver: resolver.set_state("x", "r", REMOVED),
+        lambda resolver: resolver.removed_routes(),
+        [("x", "r")],
+        id="route-removed",
+    ),
+    pytest.param(
+        RouteStateResolver,
+        "list_all_provider_route_states",
+        [_state_row("x", "r")],
+        [_state_row("y", "r")],
+        lambda resolver: resolver.clear_model("x"),
+        lambda resolver: resolver.removed_routes(),
+        [("y", "r")],
+        id="route-states-cleared",
+    ),
+    pytest.param(
+        BatchRouteResolver,
+        "list_all_provider_route_batch_policies",
+        [_batch_row("y", "r", allowed=True)],
+        [_batch_row("x", "r", allowed=False)],
+        lambda resolver: resolver.set_choice("x", "r", False),
+        lambda resolver: (resolver.choice("x", "r"), resolver.choice("y", "r")),
+        (False, None),
+        id="batch-choice",
+    ),
+    pytest.param(
+        BatchRouteResolver,
+        "list_all_provider_route_batch_policies",
+        [_batch_row("x", "r", allowed=True)],
+        [_batch_row("y", "r", allowed=False)],
+        lambda resolver: resolver.clear_model("x"),
+        lambda resolver: (resolver.choice("x", "r"), resolver.choice("y", "r")),
+        (None, False),
+        id="batch-choices-cleared",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("resolver_type", "list_method", "before", "after", "write", "in_force", "expected"),
+    OVERLAPPING_WRITES,
+)
+async def test_a_reload_overlapping_a_local_write_applies_both_changes(
+    resolver_type, list_method, before, after, write, in_force, expected
+):
+    """The local write stays, and a change made elsewhere is not left out until a later poll."""
+    store = SimpleNamespace(**{list_method: AsyncMock(return_value=before)})
+    resolver = resolver_type(store)
+    await resolver.load_all()
+
+    async def overlapped_read():
+        if store_reads.await_count == 1:
+            write(resolver)
+            return before
+        return after
+
+    store_reads = AsyncMock(side_effect=overlapped_read)
+    setattr(store, list_method, store_reads)
+
+    assert await resolver.load_all() is True
+    assert store_reads.await_count == 2
+    assert in_force(resolver) == expected
+
+
+@pytest.mark.parametrize(
+    ("resolver_type", "list_method", "before", "after", "write", "in_force", "expected"),
+    OVERLAPPING_WRITES,
+)
+async def test_a_reload_local_writes_keep_overlapping_fails_rather_than_report_no_change(
+    resolver_type, list_method, before, after, write, in_force, expected
+):
+    async def overlapped_read():
+        write(resolver)
+        return before
+
+    resolver = resolver_type(SimpleNamespace(**{list_method: overlapped_read}))
+    with pytest.raises(RuntimeError, match="local writes"):
+        await resolver.load_all()
+    assert resolver_type is DisabledProviderResolver or resolver.ready
+
+
+@pytest.mark.parametrize("overlaps", [1, None], ids=["one-local-write", "never-settles"])
+async def test_a_refresh_applies_a_model_only_with_the_route_states_it_was_changed_with(
+    monkeypatch, overlaps
+):
+    """Another process restores route r of "one" while this one keeps writing "two"."""
+    states = RouteStateResolver(
+        SimpleNamespace(
+            list_all_provider_route_states=AsyncMock(return_value=[_state_row("one", "r")])
+        )
+    )
+    await states.load_all()
+
+    async def restored_elsewhere():
+        if overlaps is None or reads.await_count <= overlaps:
+            states.set_state("two", "r", REMOVED)
+        return [_state_row("two", "r")]
+
+    reads = AsyncMock(side_effect=restored_elsewhere)
+    states._store.list_all_provider_route_states = reads
+    services = SimpleNamespace(
+        operational_store=SimpleNamespace(on_connection=lambda _: "snapshot"),
+        model_router_transition_locks={},
+        route_state_resolver=states,
+    )
+    reconciled_with = []
+
+    async def reconcile(*_args):
+        reconciled_with.append(states.removed_routes())
+
+    monkeypatch.setattr(live.COORDINATOR, "reporter", Mock())
+    _stub_steps(monkeypatch, reconcile)
+    conn = _snapshot_connection({"one": 2})
+    sync = RoutingSynchronizer(
+        services,
+        SimpleNamespace(acquire=lambda: Context(conn)),
+        applied={"one": 1},
+        version=revisions.SourceVersion("same", 1),
+    )
+
+    await sync.refresh()
+    if overlaps is None:
+        assert (sync.state, sync.applied, reconciled_with) == ("failed", {"one": 1}, [])
+        overlaps = 0
+        await sync.refresh()
+    assert (sync.state, sync.applied["one"]) == ("applied", 2)
+    assert reconciled_with == [[("two", "r")]]

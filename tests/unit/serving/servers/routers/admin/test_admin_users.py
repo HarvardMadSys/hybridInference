@@ -369,6 +369,27 @@ async def test_list_audit_log_returns_attribution_and_legacy_rows_as_stored(admi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "limit", "offset"),
+    [
+        ("", 50, 0),
+        ("?limit=1000&offset=5", 1000, 5),
+        (f"?limit={10**20}&offset={10**20}", 1000, 2**63 - 1),
+        ("?limit=-1&offset=-1", 0, 0),
+    ],
+)
+async def test_list_audit_log_clamps_its_page(admin_client, query, limit, offset):
+    client, op_store, _log_store, _log = admin_client
+    op_store.list_audit_log.return_value = (0, [])
+
+    response = await client.get(f"/admin/audit-log{query}", headers=AUTH)
+
+    assert response.status_code == 200
+    call_kwargs = op_store.list_audit_log.await_args.kwargs
+    assert (call_kwargs["limit"], call_kwargs["offset"]) == (limit, offset)
+
+
+@pytest.mark.asyncio
 async def test_list_audit_log_filter_by_action(admin_client):
     """GET /admin/audit-log?action=approve_user filters correctly."""
     client, op_store, _log_store, _log = admin_client
@@ -1357,8 +1378,20 @@ async def test_reject_a_pending_user_records_and_tells_them_why(admin_client, se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("decision", ["approve", "reject"])
-@pytest.mark.parametrize("status", ["active", "suspended", "rejected", "deleted"])
+@pytest.mark.parametrize(
+    ("decision", "status"),
+    [
+        ("approve", "active"),
+        ("approve", "suspended"),
+        ("approve", "rejected"),
+        ("approve", "deleted"),
+        # reject_user has a status check of its own.
+        ("reject", "active"),
+        ("reject", "suspended"),
+        ("reject", "rejected"),
+        ("reject", "deleted"),
+    ],
+)
 async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, decision, status):
     client, op_store, _log_store, log_action = admin_client
     op_store.get_user_by_id.return_value = _user_row(status=status)
@@ -1371,6 +1404,23 @@ async def test_only_a_pending_user_can_be_decided(admin_client, sent_emails, dec
     assert status in resp.json()["detail"]
     op_store.approve_user.assert_not_awaited()
     op_store.reject_user.assert_not_awaited()
+    log_action.assert_not_awaited()
+    assert sent_emails == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_a_decision_that_lost_to_another_is_a_conflict(admin_client, sent_emails, decision):
+    """Pending when read, decided by someone else before the write: no audit entry, no mail."""
+    client, op_store, _log_store, log_action = admin_client
+    op_store.get_user_by_id.return_value = _user_row(status="pending_approval")
+    getattr(op_store, f"{decision}_user").return_value = False
+
+    resp = await client.post(
+        f"/admin/users/u1/{decision}", headers=AUTH, json={"reason": "r", "note": "n"}
+    )
+
+    assert resp.status_code == 409
     log_action.assert_not_awaited()
     assert sent_emails == []
 

@@ -121,7 +121,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 router = APIRouter()
-_background_tasks: set[asyncio.Task[Any]] = set()
 
 
 def unreadable_body_detail(exc: Exception) -> str:
@@ -1732,6 +1731,37 @@ async def execute_chat(
     # A batch attempt cut off at its deadline is settled by the batch worker.
     bill_cancellation = ctx.batch is None
 
+    def _log_failure(exc: Exception, status_code: int, provider: str) -> None:
+        """Queue the log row of a request answered with an error."""
+        if not log_store or suppress_synthetic_logging:
+            return
+        exc_routing = getattr(exc, "_routing", None)
+        metadata_for_error = metadata
+        if isinstance(exc_routing, dict):
+            metadata_for_error = {
+                **metadata,
+                **json_safe({k: v for k, v in exc_routing.items() if k != "upstream_cost_usd"}),
+            }
+        completions_logger.schedule_log(
+            request_id,
+            {
+                "request_id": request_id,
+                "model_id": model,
+                "served_model_id": served_model_id,
+                "provider": provider,
+                "prompt": messages,
+                "response": None,
+                "usage": None,
+                "latency_ms": int((time.time() - start_time) * 1000),
+                "status_code": status_code,
+                "error": format_exception_for_db(exc),
+                "params": params,
+                "metadata": metadata_for_error,
+                "pricing": None,  # Error case - no pricing available
+                "request_payload": body,
+            },
+        )
+
     async def _send(call_messages: list[dict[str, Any]]) -> Any:
         return await active_router.chat_completion(model, call_messages, **router_params)
 
@@ -1847,8 +1877,6 @@ async def execute_chat(
                     "request_payload": body,
                 },
             )
-            _background_tasks.clear()
-            _background_tasks.update(completions_logger._background_tasks)
 
         # Emit token counters when usage is available, with anomaly checks
         # Normalize usage to extract reasoning_tokens from nested locations
@@ -1949,7 +1977,10 @@ async def execute_chat(
             )
         raise
 
+    # The refusals below are logged like any failed request, but recorded as no
+    # routing observation: routing refused before any upstream was tried.
     except ProviderPinError as exc:
+        _log_failure(exc, 400, "router")
         raise HTTPException(
             status_code=400,
             detail=scrub_error_for_user(exc, request_id, 400),
@@ -1959,6 +1990,7 @@ async def execute_chat(
         # No enabled route takes the request's media: a 400 the client must not
         # retry. Caught here because it is a ValueError, which the generic
         # handler below would answer 500.
+        _log_failure(exc, 400, "router")
         raise unsupported_modality_refusal(
             response_model or model, exc.modalities, request_id
         ).http_exception() from exc
@@ -1972,6 +2004,7 @@ async def execute_chat(
         # Surface this as 503 Service Unavailable so clients can distinguish
         # "we're temporarily overloaded / all upstreams down" from a generic
         # 500 server error, with a message that says so and ``Retry-After``.
+        _log_failure(exc, 503, "router")
         raise no_route_refusal(response_model or model, request_id).http_exception() from exc
 
     except Exception as exc:
@@ -2028,32 +2061,7 @@ async def execute_chat(
             # Not a failure: the failed-request alert leaves it out.
             req_ctx.mark_model_queued()
 
-        if log_store and not suppress_synthetic_logging:
-            metadata_for_error = metadata
-            if isinstance(exc_routing, dict):
-                metadata_for_error = {
-                    **metadata,
-                    **json_safe({k: v for k, v in exc_routing.items() if k != "upstream_cost_usd"}),
-                }
-            completions_logger.schedule_log(
-                request_id,
-                {
-                    "request_id": request_id,
-                    "model_id": model,
-                    "served_model_id": served_model_id,
-                    "provider": provider_for_error,
-                    "prompt": messages,
-                    "response": None,
-                    "usage": None,
-                    "latency_ms": int((time.time() - start_time) * 1000),
-                    "status_code": exc_status_code,
-                    "error": format_exception_for_db(exc),
-                    "params": params,
-                    "metadata": metadata_for_error,
-                    "pricing": None,  # Error case - no pricing available
-                    "request_payload": body,
-                },
-            )
+        _log_failure(exc, exc_status_code, provider_for_error)
         raise HTTPException(
             exc_status_code,
             scrub_error_for_user(exc, request_id, exc_status_code),

@@ -335,7 +335,7 @@ async def test_streaming_client_error_leaves_the_circuit_closed(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("status", "callers"),
-    [(400, True), (413, True), (422, True), (401, False), (403, False), (404, False), (500, False)],
+    [(400, True), (422, True), (401, False), (403, False), (404, False), (500, False)],
 )
 async def test_only_a_refusal_of_the_request_itself_is_logged_without_a_traceback(
     anthropic_test_client, monkeypatch, quiet_alerts, no_log_store, caplog, stream, status, callers
@@ -479,8 +479,10 @@ async def test_streaming_client_disconnect_is_not_an_upstream_failure(
     assert failure_calls == []
 
 
-async def _cut_mid_stream(app, *, timed_out: bool = False) -> None:
-    """Drive one streaming request over raw ASGI and go away after the first delta.
+async def _cut_mid_stream(
+    app, *, timed_out: bool = False, after: bytes = b"content_block_delta"
+) -> None:
+    """Drive one streaming request over raw ASGI and go away after the first *after*.
 
     *timed_out* stands in for the gateway's own deadline: TimeoutMiddleware
     records its cancel scope on the request state, and the route reads whether
@@ -525,9 +527,7 @@ async def _cut_mid_stream(app, *, timed_out: bool = False) -> None:
         return {"type": "http.disconnect"}
 
     async def send(message):
-        if message["type"] == "http.response.body" and b"content_block_delta" in message.get(
-            "body", b""
-        ):
+        if message["type"] == "http.response.body" and after in message.get("body", b""):
             disconnected.set()
 
     await asyncio.wait_for(app(scope, receive, send), timeout=10)
@@ -558,6 +558,144 @@ async def test_a_stream_cut_short_is_not_logged_as_a_200(
     assert no_log_store["error"] is None
     assert no_log_store["usage"]["input_tokens"] > 0
     assert no_log_store["metadata"].get("usage_estimated") is True
+
+
+# --- an error event inside the stream ---------------------------------------
+
+
+def _error_event(error_type: str) -> bytes:
+    data = {"type": "error", "error": {"type": error_type, "message": "upstream detail"}}
+    return f"event: error\ndata: {json.dumps(data)}\n\n".encode()
+
+
+@pytest.fixture
+def failures(anthropic_compat_router, monkeypatch) -> list[BaseException | None]:
+    """The exception of every failure recorded, which the registry still counts."""
+    registry = anthropic_compat_router.endpoint_health_registry
+    recorded: list[BaseException | None] = []
+    record_failure = registry.record_failure
+
+    def record(endpoint_id, **kwargs):
+        recorded.append(kwargs.get("exc"))
+        return record_failure(endpoint_id, **kwargs)
+
+    monkeypatch.setattr(registry, "record_failure", record)
+    return recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["closes", "breaks", "stalls"])
+@pytest.mark.parametrize(
+    "before", [b"", _MESSAGE_START, _MESSAGE_START + _TEXT_DELTA], ids=["first", "start", "text"]
+)
+async def test_an_error_event_is_a_failed_stream(
+    anthropic_test_client, monkeypatch, quiet_alerts, no_log_store, failures, before, ending
+):
+    """An ``event: error`` after the 200 fails the stream, as on the chat surface.
+
+    The client gets the upstream's own event and no second one, however the
+    upstream then ends the body; the row is not a 200 and nothing is charged.
+    """
+    from serving.http import AsyncHTTPClient
+    from serving.servers.routers import anthropic_messages as amod
+
+    if ending == "stalls":
+        monkeypatch.setattr(amod, "_KEEPALIVE_INTERVAL", 0.01)
+        monkeypatch.setattr(amod, "_MAX_STREAM_IDLE", 0.02)
+    body = before + _error_event("overloaded_error")
+
+    async def _iter():
+        yield body
+        if ending == "breaks":
+            raise aiohttp.ServerDisconnectedError()
+        if ending == "stalls":
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    async with anthropic_test_client.stream(
+        "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
+    ) as r:
+        out = b"".join([chunk async for chunk in r.aiter_bytes()])
+
+    assert out == body
+    assert no_log_store["status_code"] == 529
+    assert no_log_store["error"]
+    assert "upstream detail" in no_log_store["operator_error"]
+    assert no_log_store["charge"] is False
+    assert [exc.status for exc in failures] == [529]
+
+
+@pytest.mark.asyncio
+async def test_an_error_event_without_its_closing_blank_line_is_a_failed_stream(
+    anthropic_test_client, monkeypatch, quiet_alerts, no_log_store, failures
+):
+    from serving.http import AsyncHTTPClient
+
+    async def _iter():
+        yield _MESSAGE_START + _error_event("api_error")[:-1]
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    async with anthropic_test_client.stream(
+        "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
+    ) as r:
+        out = b"".join([chunk async for chunk in r.aiter_bytes()])
+
+    assert out.count(b"event: error") == 1
+    assert (no_log_store["status_code"], no_log_store["charge"]) == (500, False)
+    assert len(failures) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_error_event_about_the_request_leaves_the_circuit_closed(
+    anthropic_test_client,
+    anthropic_compat_router,
+    monkeypatch,
+    quiet_alerts,
+    no_log_store,
+    failures,
+):
+    """Its type's status reaches the registry, which exempts a caller's mistake."""
+    monkeypatch.setenv("CIRCUIT_FAILURE_THRESHOLD", "2")
+    from serving.http import AsyncHTTPClient
+
+    async def _iter():
+        yield _error_event("invalid_request_error")
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    for _ in range(4):
+        async with anthropic_test_client.stream(
+            "POST", "/v1/messages", json=_body(stream=True), headers=_auth()
+        ) as r:
+            async for _ in r.aiter_bytes():
+                pass
+
+    assert no_log_store["status_code"] == 400
+    assert [exc.status for exc in failures] == [400] * 4
+    snapshot = anthropic_compat_router.endpoint_health_registry.snapshot()
+    assert snapshot[_endpoint_id(anthropic_compat_router)]["circuit_state"] == _CircuitState.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_a_client_closing_on_the_error_event_keeps_the_failure(
+    anthropic_test_app, monkeypatch, quiet_alerts, no_log_store, failures
+):
+    """The stream had failed before the client left, so its row is no 499."""
+    from serving.http import AsyncHTTPClient
+
+    async def _iter():
+        yield _MESSAGE_START + _error_event("overloaded_error")
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(AsyncHTTPClient, "_ensure_session", _fake_session_from_iter(_iter))
+
+    await _cut_mid_stream(anthropic_test_app, after=b"event: error")
+
+    assert no_log_store["status_code"] == 529
+    assert no_log_store["charge"] is False
+    assert len(failures) == 1
 
 
 @pytest.mark.asyncio

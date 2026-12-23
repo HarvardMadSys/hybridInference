@@ -855,6 +855,9 @@ class RetentionWrite:
     client_rows: tuple[tuple[date, str, str, str, int, int], ...]
     country_weeks: tuple[date, ...] = ()
     country_rows: tuple[tuple[date, str, str, int], ...] = ()
+    # Weeks whose sample failed: their message count goes, so that the next run
+    # does not take an earlier, partial checkpoint for the whole week's.
+    language_unsampled_weeks: tuple[date, ...] = ()
 
 
 def account_key(user_id: str | None) -> str:
@@ -954,6 +957,7 @@ def merge_language_weeks(
     replace: list[date] = []
     rows: list[tuple[date, str, str]] = []
     message_rows: list[tuple[date, int]] = []
+    unsampled: list[date] = []
     from_checkpoint = 0
 
     def _take_live(week: date, *, checkpoint: bool) -> None:
@@ -980,6 +984,8 @@ def merge_language_weeks(
             total += retained_messages.get(week, 0)
             from_checkpoint += 1
             continue
+        if not sampled and coverage == "full" and week in retained_messages:
+            unsampled.append(week)
         if _prefer_live_languages(
             coverage, sampled, sample.messages_by_week.get(week, 0), bool(retained), prompts_stored
         ):
@@ -1005,6 +1011,7 @@ def merge_language_weeks(
         language_messages=tuple(message_rows),
         client_weeks=(),
         client_rows=(),
+        language_unsampled_weeks=tuple(unsampled),
     )
     return languages_by_week, total, write, from_checkpoint
 
@@ -1118,6 +1125,33 @@ def _retained_client(row: Mapping[str, Any]) -> ClientRow:
     )
 
 
+def largest_continent(requests_by_continent: Mapping[str, int]) -> str:
+    """The continent to keep for a country seen under several: a known one, then the most requests.
+
+    A GeoIP file can place a country on another continent than the one before it
+    did, while a checkpoint has one row per week and country.
+    """
+    return max(
+        requests_by_continent, key=lambda code: (code != "?", requests_by_continent[code], code)
+    )
+
+
+def _one_row_per_country(week: date, rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Sum the rows of one week that name the same country under different continents."""
+    by_country: dict[str, Counter[str]] = defaultdict(Counter)
+    for row in rows:
+        by_country[row["country_code"]][row["continent_code"]] += int(row["requests"])
+    return [
+        {
+            "week": week,
+            "country_code": country,
+            "continent_code": largest_continent(continents),
+            "requests": sum(continents.values()),
+        }
+        for country, continents in by_country.items()
+    ]
+
+
 def merge_country_checkpoint(
     live_rows: Iterable[Mapping[str, Any]],
     retained_rows: Iterable[Mapping[str, Any]],
@@ -1136,7 +1170,8 @@ def merge_country_checkpoint(
     """
     live: dict[date, list[dict[str, Any]]] = defaultdict(list)
     for row in live_rows:
-        live[_as_date(row["week"])].append(dict(row, week=_as_date(row["week"])))
+        live[_as_date(row["week"])].append(dict(row))
+    live = {week: _one_row_per_country(week, found) for week, found in live.items()}
     retained: dict[date, list[dict[str, Any]]] = defaultdict(list)
     for row in retained_rows:
         retained[_as_date(row["week"])].append(dict(row, week=_as_date(row["week"])))
@@ -1240,6 +1275,10 @@ async def write_retained_facts(conn: Any, retention: RetentionWrite) -> None:
             await conn.execute(
                 INSERT_RETAINED_LANGUAGE_SAMPLE_SQL, list(message_weeks), list(message_counts)
             )
+    if retention.language_unsampled_weeks:
+        await conn.execute(
+            DELETE_RETAINED_LANGUAGE_SAMPLE_WEEKS_SQL, list(retention.language_unsampled_weeks)
+        )
     if retention.client_weeks:
         await conn.execute(DELETE_RETAINED_CLIENT_WEEKS_SQL, list(retention.client_weeks))
         if retention.client_rows:
@@ -1464,6 +1503,7 @@ async def compute_snapshot(
                 client_rows=tuple(client_write),
                 country_weeks=country_weeks,
                 country_rows=country_write,
+                language_unsampled_weeks=language_write.language_unsampled_weeks,
             )
         )
     payload = build_payload(

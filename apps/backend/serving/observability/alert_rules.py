@@ -75,7 +75,7 @@ _LATENCY_BLOCK_BITS = 10
 _DRAIN_YIELD_EVERY = 100
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
 
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -867,7 +867,7 @@ class AuthFailureSpikeRule:
     records themselves — they are emitted at the auth sites in
     ``servers/auth.py``, independently of this rule, so a disabled rule costs
     an operator no evidence. A deployment that wants the page sets
-    ``enabled: true`` in its alerts.yaml.
+    ``enabled: true`` in its alert rules.
 
     When it does page, the card answers the two questions the operator opens it
     with — *where from* and *whose* — rather than a count they cannot act on.
@@ -1684,8 +1684,8 @@ class UserCostOverrunJob:
 
     Reports accounts the quota gate has started refusing — spend measured
     against ``api_keys.quota_daily_cost_usd``, the number actually enforced.
-    It used to compare spend against ``thresholds_per_role`` from
-    ``alerts.yaml``, which could not fire in either direction: the gate caps
+    It used to compare spend against the rule's ``thresholds_per_role``,
+    which could not fire in either direction: the gate caps
     spend at the *key's* limit, so a role threshold above that limit is
     unreachable, and one below it names users nothing ever refused. Caps vary
     per key even within one role (pro keys sit at 20/40/80/160/200 here), so no
@@ -1823,6 +1823,10 @@ class UserCostOverrunJob:
         return held
 
 
+#: How many past hours the hourly-spend job keeps while the database cannot be read.
+_SPEND_HOURS_KEPT = 24
+
+
 class ProviderHourlySpendJob:
     """Periodic job 9: per-provider hourly spend over budget."""
 
@@ -1831,22 +1835,40 @@ class ProviderHourlySpendJob:
     def __init__(self, cfg: ProviderHourlySpend, log_store: Any) -> None:
         self._cfg = cfg
         self._log_store = log_store
+        #: The hours still to judge, oldest first, each with the providers already
+        #: reported in it: the current one, and past ones whose last check failed.
+        self._pending: dict[dt.datetime, set[str]] = {}
 
     async def run(self) -> None:
         """Query per-provider hourly spend and emit alerts when budgets are exceeded."""
         if not self._cfg.enabled or self._log_store is None:
             return
-        now = dt.datetime.now(dt.UTC).replace(minute=0, second=0, microsecond=0)
-        hour_iso = now.isoformat()
+        hour = dt.datetime.now(dt.UTC).replace(minute=0, second=0, microsecond=0)
+        # The last run saw a past hour unfinished: what was spent after it is
+        # judged once more, and the hour kept until a query for it succeeds.
+        # Providers it reported are not repeated.
+        for past in [pending for pending in self._pending if pending != hour]:
+            if await self._check(past, skip=self._pending[past]):
+                del self._pending[past]
+        # Of a long outage the last day is enough, and bounds the queries.
+        for past in list(self._pending)[:-_SPEND_HOURS_KEPT]:
+            del self._pending[past]
+        self._pending.setdefault(hour, set())
+        await self._check(hour)
+
+    async def _check(self, hour: dt.datetime, skip: Collection[str] = ()) -> bool:
+        """Report the providers over budget in *hour*; False when it could not be read."""
+        hour_iso = hour.isoformat()
         try:
             spends = await self._log_store.query_provider_hourly_spend(hour_iso)
         except Exception:
             log.exception("provider_hourly_spend query failed")
-            return
+            return False
         for provider, spend in spends.items():
             budget = self._cfg.budgets.get(provider)
-            if budget is None or spend < budget:
+            if budget is None or spend < budget or provider in skip:
                 continue
+            self._pending[hour].add(provider)
             # As with the daily cost job: the key embeds the hour, so the stale
             # sweep is the only thing that can ever close this incident and the
             # tracker has to know about it.
@@ -1864,6 +1886,7 @@ class ProviderHourlySpendJob:
                 cooldown_sec=self._cfg.cooldown_sec,
                 stale_after=self._cfg.check_interval_sec * _STALE_WINDOW_FACTOR,
             )
+        return True
 
 
 class AlertEngine:

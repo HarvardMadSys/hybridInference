@@ -420,7 +420,7 @@ async def prepare_databases(workers: int = 0, *, owner: str | None = None) -> li
             continue
         await prepare_schema(name)
     if owner is not None:
-        await _record_owner(names, owner)
+        await record_owner(names, owner)
     return names
 
 
@@ -447,7 +447,8 @@ async def _refuse_another_owner(names: list[str], owner: str) -> None:
             )
 
 
-async def _record_owner(names: list[str], owner: str) -> None:
+async def record_owner(names: list[str], owner: str) -> None:
+    """Mark databases as the checkout *owner*'s, for :func:`drop_orphaned_databases`."""
     # COMMENT takes no parameters; the names were checked by ensure_database.
     literal = (OWNER_COMMENT_PREFIX + owner).replace("'", "''")
     admin = await connect_maintenance()

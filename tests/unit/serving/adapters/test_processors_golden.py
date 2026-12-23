@@ -326,6 +326,23 @@ class TestGLMProcessor:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("upstream", "expected"), [("stop", "tool_calls"), ("length", "length")])
+def test_glm_nonstream_converts_tool_calls(upstream, expected):
+    content = (
+        "<think>hm</think>Looking.\n<tool_call>ls\n"
+        "<arg_key>path</arg_key>\n<arg_value>/tmp</arg_value>\n</tool_call>"
+    )
+    response = {"choices": [{"message": {"content": content}, "finish_reason": upstream}]}
+
+    choice = GLMProcessor().process_response(response)["choices"][0]
+
+    [call] = choice["message"]["tool_calls"]
+    assert call["function"]["name"] == "ls"
+    assert json.loads(call["function"]["arguments"]) == {"path": "/tmp"}
+    assert choice["message"]["content"] == "hmLooking."
+    assert choice["finish_reason"] == expected
+
+
 class TestQwenCoderProcessor:
     """Tests for QwenCoderProcessor — Qwen3-Coder XML tool call conversion."""
 
@@ -472,6 +489,16 @@ class TestQwenCoderProcessor:
         assert msg["content"] == "Here you go."
         assert msg["tool_calls"][0]["function"]["name"] == "search"
         assert result["choices"][0]["finish_reason"] == "tool_calls"
+
+    def test_nonstream_truncated_call_stays_length(self):
+        """A call cut off at max_tokens must not look complete, as in a stream."""
+        content = "<tool_call><function=write><parameter=content>partial"
+        response = {"choices": [{"message": {"content": content}, "finish_reason": "length"}]}
+
+        choice = QwenCoderProcessor().process_response(response)["choices"][0]
+
+        assert choice["message"]["tool_calls"][0]["function"]["name"] == "write"
+        assert choice["finish_reason"] == "length"
 
     def test_q12_nonstream_no_tool_calls(self):
         """Q-12: Non-streaming — no tool calls, returned unchanged."""
@@ -789,9 +816,21 @@ class TestThinkBlockProcessor:
                 "prompt_tokens_details": {"cached_tokens": 80},
             },
         }
-        result = proc.process_stream_chunk(chunk)
-        assert result == [chunk]
-        assert result[0] is chunk
+        [result] = proc.process_stream_chunk(chunk)
+        assert result["usage"] == chunk["usage"]
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_thinking_is_hidden_in_chunks_that_carry_usage(self):
+        """Some servers attach the usage so far to every chunk."""
+        chunks = [
+            {**_make_stream_chunk(text), "usage": {"completion_tokens": n}}
+            for n, text in enumerate(["<think>sec", "ret</think>ans", "wer"], start=1)
+        ]
+
+        emitted, flushed = _feed_stream(ThinkBlockProcessor(), chunks)
+
+        assert _concat_content(emitted + flushed) == "answer"
+        assert [c["usage"]["completion_tokens"] for c in emitted] == [1, 2, 3]
 
     @pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
     def test_native_reasoning_fields_preserved(self, field: str):
@@ -1315,3 +1354,43 @@ class TestPendingTagLen:
     )
     def test_pending_tag_len(self, text, tags, held):
         assert _pending_tag_len(text, tags) == held
+
+
+# ---------------------------------------------------------------------------
+# Output the engine parsed itself, on a model whose processor reads XML
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+@pytest.mark.parametrize("content", [{}, {"content": None}, {"content": ""}])
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        {"reasoning_content": "hmm"},
+        {"reasoning": "hmm"},
+        {"thinking": "hmm"},
+        {
+            "tool_calls": [
+                {"index": 0, "id": "a", "type": "function", "function": {"name": "f"}},
+            ]
+        },
+    ],
+    ids=lambda parsed: next(iter(parsed)),
+)
+def test_a_delta_without_text_keeps_its_parsed_output(processor, content, parsed):
+    """An engine run with its own reasoning or tool parser sends them beside empty content."""
+    chunk = _make_stream_chunk(None, finish_reason="length")
+    chunk["choices"][0]["delta"] = {**content, **parsed}
+    proc = processor()
+
+    assert proc.process_stream_chunk(chunk) == [chunk]
+    assert proc.upstream_finish_reason == "length"
+
+
+@pytest.mark.parametrize("processor", [GLMProcessor, QwenCoderProcessor])
+def test_an_empty_delta_with_empty_parsed_fields_stays_dropped(processor):
+    """Engines fill the fields they do not use with null or an empty list."""
+    chunk = _make_stream_chunk("", tool_calls=[])
+    chunk["choices"][0]["delta"].update(reasoning_content=None, reasoning="")
+
+    assert processor().process_stream_chunk(chunk) == []

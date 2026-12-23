@@ -136,6 +136,70 @@ async def test_log_request_stores_a_model_name_without_its_nul(log_store: Postgr
 
 
 @pytest.mark.asyncio
+async def test_numbers_past_32_bits_do_not_lose_the_row(log_store: PostgresLogStore):
+    """An OpenAI-style 64-bit seed is left out; a limit or a count is held to the column's most."""
+    most = 2**31 - 1
+    for request_id, seed in (("req-int64", 2**53), ("req-int32", 42)):
+        await log_store.log_request(
+            request_id=request_id,
+            model_id="integration-model",
+            provider="openai",
+            prompt=[{"role": "user", "content": "hi"}],
+            response={"message": "ok"},
+            usage={"prompt_tokens": 2**33, "completion_tokens": 7},
+            latency_ms=1,
+            status_code=200,
+            params={"seed": seed, "max_tokens": 2**40},
+            metadata={"user_id": "integration-user"},
+        )
+
+    async with log_store.pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT request_id, seed, max_tokens, prompt_tokens, completion_tokens FROM api_logs"
+        )
+
+    assert {row["request_id"]: tuple(row)[1:] for row in rows} == {
+        "req-int64": (None, most, most, 7),
+        "req-int32": (42, most, most, 7),
+    }
+
+
+@pytest.mark.parametrize("as_text", [False, True], ids=["structured", "text"])
+@pytest.mark.asyncio
+async def test_an_unpaired_surrogate_does_not_lose_the_row(log_store: PostgresLogStore, as_text):
+    """Text a provider cut inside a surrogate pair is stored with U+FFFD in its place."""
+    cut, stored = "ok \ud83d", "ok \ufffd"
+    store = PostgresLogStore(log_store.pool, store_full_prompts=True)
+    await store.log_request(
+        request_id="req-surrogate",
+        model_id="integration-model",
+        provider="openai",
+        prompt=cut if as_text else [{"role": "user", "content": cut}],
+        response=cut if as_text else {"message": cut},
+        usage=None,
+        latency_ms=1,
+        status_code=502,
+        error=cut,
+        params={"tools": [{"name": cut}]},
+        metadata={"user_id": "integration-user", "note": cut},
+        request_payload={"system": cut, "emoji": "\U0001f600"},
+    )
+
+    async with store.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT prompt, response, error, metadata->>'note' AS note, tools->0->>'name' AS tool, "
+            "request_payload->>'system' AS system, request_payload->>'emoji' AS emoji "
+            "FROM api_logs WHERE request_id = 'req-surrogate'"
+        )
+
+    assert row is not None
+    prompt, response = row["prompt"], row["response"]
+    if not as_text:
+        prompt, response = json.loads(prompt)[0]["content"], json.loads(response)["message"]
+    assert [prompt, response, *tuple(row)[2:]] == [stored] * 6 + ["\U0001f600"]
+
+
+@pytest.mark.asyncio
 async def test_log_request_persists_cost_and_usage(log_store: PostgresLogStore):
     usage: dict[str, Any] = {
         "prompt_tokens": 1000,

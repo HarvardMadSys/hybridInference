@@ -125,10 +125,12 @@ class UnsupportedInputModalityError(ValueError):
 # - excluded: this request was already refused a dispatch claim for it and
 #   passed it over.
 # - no_capacity: the concurrency pool or quota it draws from has nothing left.
+# - quota_snapshot_missing: its provider's quota usage has not been read yet.
 ROUTE_REFUSAL_CIRCUIT_OPEN = "circuit_open"
 ROUTE_REFUSAL_WEIGHT_0 = "weight_0"
 ROUTE_REFUSAL_EXCLUDED = "excluded"
 ROUTE_REFUSAL_NO_CAPACITY = "no_capacity"
+ROUTE_REFUSAL_QUOTA_SNAPSHOT_MISSING = "quota_snapshot_missing"
 
 
 def describe_route_refusals(
@@ -1300,9 +1302,11 @@ class FixedRouter:
         if self._early_affinity_tracked.pop(key, None) is not None:
             self._compact_early_expiries_locked()
 
-    def _drop_affinity(self, model_id: str) -> None:
-        """Drop affinity entry for the current request's affinity_key + model.
+    def _drop_affinity(self, model_id: str, endpoint_id: str) -> None:
+        """Drop the current request's pin for ``model_id`` if it names ``endpoint_id``.
 
+        ``endpoint_id`` is the endpoint that failed. A pin on another one was
+        passed over for backlog and is kept, as its endpoint did not fail.
         No-op if affinity_key is missing from req_ctx or no entry exists.
         """
         affinity_key = req_ctx.get().get("affinity_key")
@@ -1310,7 +1314,10 @@ class FixedRouter:
             return
         with self._lock:
             key = (affinity_key, model_id)
-            self._affinity.pop(key, None)
+            entry = self._affinity.get(key)
+            if entry is None or entry.endpoint_id != endpoint_id:
+                return
+            del self._affinity[key]
             self._untrack_early_expiry_locked(key)
 
     def _maybe_sweep_affinity_locked(self, now: float) -> None:
@@ -2008,6 +2015,27 @@ class FixedRouter:
         """Return a stable effective-route snapshot built under the route lock."""
         with self._lock:
             return self._effective_routes_locked()
+
+    def effective_route_for_model(self, model_id: str) -> EffectiveRoute | None:
+        """Return the entry ``iter_effective_routes`` has for ``model_id``, or None.
+
+        Finds the entry as that scan does, not with ``routes[model_id]``: an
+        alias two models claim, or a removed canonical key, would name a
+        different one. Only this entry's weights are computed.
+        """
+        with self._lock:
+            canonical_model_id = self.canonical_id(model_id)
+            for route_key, route in self.routes.items():
+                if (
+                    route.published
+                    and (route.canonical_model_id or route_key) == canonical_model_id
+                ):
+                    return EffectiveRoute(
+                        route_key=route_key,
+                        canonical_model_id=canonical_model_id,
+                        adapters=tuple(self._get_effective_adapters(route_key, route)),
+                    )
+        return None
 
     def snapshot_for_transition(self, model_id: str) -> RouteTableSnapshot:
         """Capture published routes plus one staged canonical model privately."""
@@ -3264,7 +3292,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             refused_window = _widest_refused_window(None, primary, primary_error)
             # Every other route in declaration order, bounded by the dispatch
             # scope and the request's modalities exactly as selection was. The
@@ -3630,7 +3658,7 @@ class FixedRouter:
                 # same candidate twice, once here and once from the caller.
                 raise primary_error
             if use_affinity:
-                self._drop_affinity(model_id)
+                self._drop_affinity(model_id, endpoint_id_for_adapter(primary))
             # Once any chunk has been yielded to the client the SSE stream
             # has committed to a single provider. Falling back here would
             # produce a corrupt response: duplicate role/system events from

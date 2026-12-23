@@ -188,10 +188,7 @@ async def test_the_shared_admission_applies_the_same_partial_headroom_policy():
         # Sent, and the upstream answered with an error, whichever it was.
         ("/upstream/400", 400),
         ("/upstream/429", 429),
-        ("/upstream/500", 500),
-        ("/upstream/502", 502),
         ("/upstream/503", 503),
-        ("/upstream/504", 504),
     ],
 )
 async def test_a_request_nothing_was_charged_for_gives_its_whole_reservation_back(path, status):

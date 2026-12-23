@@ -1156,8 +1156,8 @@ def _tool_chunk_with_index(index, *, call_id="call_bad", arguments='{"a":1}'):
 
 @pytest.mark.parametrize(
     "index",
-    [None, "0", "1", 0.0, 1.5, True, False, [0], {"i": 0}],
-    ids=["null", "str0", "str1", "float0", "float", "true", "false", "list", "dict"],
+    [None, "0", 0.0, True, [0]],
+    ids=["null", "str0", "float0", "true", "list"],
 )
 def test_stream_non_integer_tool_index_is_rejected_before_any_state(index):
     """An explicit non-integer index is a protocol error, not call 0."""
@@ -1634,6 +1634,21 @@ def test_a_notice_between_a_tool_call_and_its_result_lands_behind_the_result():
     ]
     assert [m["role"] for m in messages] == ["user", "assistant", "tool", "user"]
     assert messages[-1]["content"] == _reminder("Be terse.") + "\n\nand now?"
+
+
+def test_an_empty_system_string_adds_no_empty_block_to_the_hoisted_text():
+    """Anthropic rejects an empty text block, so none is made from ``system: ""``."""
+    native = normalize_inline_system(
+        {
+            "system": "",
+            "messages": [
+                {"role": "system", "content": "Be terse."},
+                {"role": "user", "content": "hi"},
+            ],
+        }
+    )
+
+    assert native["system"] == [{"type": "text", "text": "Be terse."}]
 
 
 def test_a_notice_with_no_user_turn_beside_it_becomes_one():

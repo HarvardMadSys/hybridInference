@@ -363,3 +363,42 @@ async def test_the_hourly_job_purges_days_older_than_kept(db):
     stored = await _stored(pool)
     assert old not in stored
     assert len(stored) == daily_activity_rollup.RETENTION_DAYS
+
+
+async def test_a_day_that_fails_keeps_neither_the_older_days_nor_the_purge_waiting(db, monkeypatch):
+    pool, _, settled, today = db
+    await _seed(pool, settled)
+    monkeypatch.setattr(daily_activity_rollup, "_failed_days", {})
+    failing = settled - timedelta(days=5)
+    old = settled - timedelta(days=daily_activity_rollup.RETENTION_DAYS + 30)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO daily_activity (day, requests, tokens, user_ids, definition) "
+            "VALUES ($1, 1, 1, '{someone}', $2)",
+            old,
+            daily_activity_rollup.DEFINITION,
+        )
+        await conn.execute(
+            "CREATE FUNCTION refuse_day() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'this day cannot be stored'; END $$"
+        )
+        await conn.execute(
+            "CREATE TRIGGER refuse_day BEFORE INSERT ON daily_activity FOR EACH ROW "
+            f"WHEN (NEW.day = '{failing}') EXECUTE FUNCTION refuse_day()"
+        )
+
+    await daily_activity_rollup.hourly_job(pool)
+
+    stored = await _stored(pool)
+    assert old not in stored
+    assert failing not in stored
+    assert len(stored) == daily_activity_rollup.RETENTION_DAYS - 1
+    await _assert_matches_oracle(pool, today)
+
+    # Backed off: the next run leaves it alone; once due, it is filled.
+    async with pool.acquire() as conn:
+        await conn.execute("DROP TRIGGER refuse_day ON daily_activity")
+    assert await daily_activity_rollup.backfill_missing(pool) == 0
+    daily_activity_rollup._failed_days[failing] = (1, 0.0)
+    assert await daily_activity_rollup.backfill_missing(pool) == 1
+    await _assert_matches_oracle(pool, today)

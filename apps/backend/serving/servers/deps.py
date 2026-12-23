@@ -23,6 +23,7 @@ from serving.config.settings import get_settings
 from serving.config.site_identity import get_site_identity
 from serving.user_tags import tag_context
 from serving.utils import shared_secrets
+from serving.utils.bearer import bearer_token
 from serving.utils.logging import get_logger
 from serving.utils.phone_auth import phone_identity_unverified
 from serving.utils.request_ip import get_client_ip
@@ -164,6 +165,8 @@ class AppServices:
     route_state_refresh_task: Any | None = None
     offload_route_refresh_task: Any | None = None
     experiment_refresh_task: Any | None = None
+    lab_machine_refresh_task: Any | None = None
+    batch_route_refresh_task: Any | None = None
     nimbus_refresh_task: Any | None = None
     routing_sync: Any | None = None
     # Models whose stored routes start could not build for a fault that can pass;
@@ -455,13 +458,12 @@ async def _session_account(
     """Verify a console token and return the context of its account."""
     from serving.utils.jwt import verify_access_token
 
-    if not authorization or not authorization.startswith("Bearer "):
+    token = bearer_token(authorization)
+    if token is None:
         raise HTTPException(
             status_code=401,
             detail="Missing authentication token. Use 'Authorization: Bearer {token}' header.",
         )
-
-    token = authorization[7:]  # Strip "Bearer " prefix
 
     try:
         payload = verify_access_token(token)
@@ -660,13 +662,12 @@ async def verify_admin_access(
     """
     from serving.utils.jwt import verify_access_token
 
-    if not authorization or not authorization.startswith("Bearer "):
+    token = bearer_token(authorization)
+    if token is None:
         raise HTTPException(
             status_code=401,
             detail="Missing authentication. Provide a JWT or admin token via Authorization header.",
         )
-
-    token = authorization[7:]
 
     try:
         payload = verify_access_token(token)

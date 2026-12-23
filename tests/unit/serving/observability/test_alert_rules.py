@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import time
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -1015,6 +1016,92 @@ async def test_provider_hourly_spend_job_fires(monkeypatch):
         assert mock_alert.await_count == 1
         args, _ = mock_alert.call_args
         assert "openai" in args[1]
+
+
+async def test_spend_late_in_an_hour_is_judged_once_the_hour_has_turned(monkeypatch):
+    from serving.observability import alert_rules
+    from serving.observability.alerts import reset_dedupe_state
+
+    reset_dedupe_state()
+    clock = {"now": datetime(2026, 5, 3, 12, 57, tzinfo=UTC)}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(alert_rules.dt, "datetime", _Clock)
+    spends = {"12": {"early": 20.0, "late": 1.0}, "13": {}}
+
+    class _Store:
+        async def query_provider_hourly_spend(self, hour_iso):
+            return dict(spends[hour_iso[11:13]])
+
+    cfg = AlertConfig().cost.provider_hourly_spend
+    cfg.budgets = {"early": 10.0, "late": 10.0}
+    job = alert_rules.ProviderHourlySpendJob(cfg, _Store())
+    with patch(
+        "serving.observability.alerts.alert_on_transition", new=AsyncMock()
+    ) as mock_transition:
+        await job.run()
+        spends["12"]["late"] = 50.0  # spent at 12:58, between two checks
+        for now in ((13, 2), (13, 7)):
+            clock["now"] = datetime(2026, 5, 3, *now, tzinfo=UTC)
+            await job.run()
+
+    keys = [call.kwargs["key"] for call in mock_transition.await_args_list]
+    assert keys == [
+        "provider_spend:early:2026-05-03T12:00:00+00:00",
+        "provider_spend:late:2026-05-03T12:00:00+00:00",
+    ]
+
+
+async def test_an_hour_whose_last_check_failed_is_judged_by_a_later_one(monkeypatch):
+    from serving.observability import alert_rules
+
+    clock = {"now": datetime(2026, 5, 3, 12, 57, tzinfo=UTC)}
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    monkeypatch.setattr(alert_rules.dt, "datetime", _Clock)
+    spends = {"12": {"early": 20.0, "late": 1.0}, "13": {"next": 20.0}, "14": {}}
+    down: set[str] = set()
+
+    class _Store:
+        async def query_provider_hourly_spend(self, hour_iso):
+            if hour_iso[11:13] in down:
+                raise ConnectionError("database down")
+            return dict(spends[hour_iso[11:13]])
+
+    cfg = AlertConfig().cost.provider_hourly_spend
+    cfg.budgets = {"early": 10.0, "late": 10.0, "next": 10.0}
+    job = alert_rules.ProviderHourlySpendJob(cfg, _Store())
+    with patch(
+        "serving.observability.alerts.alert_on_transition", new=AsyncMock()
+    ) as mock_transition:
+        await job.run()
+        spends["12"]["late"] = 50.0
+        down.update(spends)
+        clock["now"] = datetime(2026, 5, 3, 13, 57, tzinfo=UTC)
+        await job.run()
+        # Another hour turns before the database answers again.
+        clock["now"] = datetime(2026, 5, 3, 14, 2, tzinfo=UTC)
+        await job.run()
+        down.clear()
+        for minute in (7, 12):
+            clock["now"] = datetime(2026, 5, 3, 14, minute, tzinfo=UTC)
+            await job.run()
+
+    keys = [call.kwargs["key"] for call in mock_transition.await_args_list]
+    # Each once: "early" was reported while its hour ran.
+    assert keys == [
+        "provider_spend:early:2026-05-03T12:00:00+00:00",
+        "provider_spend:late:2026-05-03T12:00:00+00:00",
+        "provider_spend:next:2026-05-03T13:00:00+00:00",
+    ]
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,7 @@ Their rows, samples and rollups are kept.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from typing import TYPE_CHECKING, Any
@@ -688,50 +689,63 @@ _ENGINE_IDS = (
 _NODE_IDS = "ARRAY(SELECT id FROM openinfra_nodes WHERE $3 = '' OR id = $3)"
 
 
-def _without_id(row: Any) -> dict[str, Any]:
-    """A history row without the join's ``id``."""
-    item = dict(row)
-    del item["id"]
-    return item
+#: The history rows converted before the event loop gets a turn: a fine history
+#: has hundreds of thousands.
+ROWS_PER_TURN = 2_000
+
+
+async def _points(rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """History rows as dicts, without the ``id`` a join added."""
+    points: list[dict[str, Any]] = []
+    for i, row in enumerate(rows, 1):
+        point = dict(row)
+        point.pop("id", None)
+        points.append(point)
+        if i % ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
+    return points
 
 
 async def _served_from_samples(
     conn: Any, since: int, retired: Sequence[str]
 ) -> dict[str, dict[str, Any]]:
-    """Requests and tokens per engine since *since*: each sample's rates times their spacing."""
+    """Requests and tokens per engine since *since*: each sample's rates times the time it covers.
+
+    A sample covers the time to the engine's next one, but no more than three
+    of its median spacings: a longer gap is an engine that was stopped, not one
+    that kept serving. The median follows the reporter, whatever its flush
+    interval, and three spacings leave room for a late or lost sample. The last
+    sample covers one spacing, or one bucket when it is the only one.
+    """
     rows = await conn.fetch(
-        "SELECT sv.id AS server_id, sv.name, t.reqs, t.cached_tps, t.prefill_tps, t.decode_tps, "
-        "t.n, t.t0, t.t1 FROM ("
-        "SELECT s.engine_id, "
-        "SUM(COALESCE(s.req_per_min, 0)) AS reqs, "
-        "SUM(COALESCE(s.cached_prefill_tps, 0)) AS cached_tps, "
-        f"SUM({_uncached_prefill('s')}) AS prefill_tps, "
-        "SUM(COALESCE(s.gen_throughput, 0)) AS decode_tps, "
-        "COUNT(*) AS n, MIN(s.ts) AS t0, MAX(s.ts) AS t1 "
+        "WITH spaced AS ("
+        "SELECT s.engine_id, COALESCE(s.req_per_min, 0) AS reqs, "
+        "COALESCE(s.cached_prefill_tps, 0) AS cached_tps, "
+        f"{_uncached_prefill('s')} AS prefill_tps, "
+        "COALESCE(s.gen_throughput, 0) AS decode_tps, "
+        "LEAD(s.ts) OVER (PARTITION BY s.engine_id ORDER BY s.ts) - s.ts AS gap "
         "FROM openinfra_engine_samples s "
-        f"WHERE s.engine_id = ANY({_ENGINE_IDS}) AND s.bucket >= $1 AND s.ts >= $2 "
-        "GROUP BY s.engine_id"
-        ") t JOIN openinfra_engines sv ON sv.id = t.engine_id",
+        f"WHERE s.engine_id = ANY({_ENGINE_IDS}) AND s.bucket >= $1 AND s.ts >= $2"
+        "), usual AS ("
+        "SELECT engine_id, COALESCE("
+        "percentile_disc(0.5) WITHIN GROUP (ORDER BY gap), $5::bigint) AS spacing "
+        "FROM spaced GROUP BY engine_id"
+        "), covered AS ("
+        "SELECT p.*, LEAST(COALESCE(p.gap, u.spacing), 3 * u.spacing) AS ms "
+        "FROM spaced p JOIN usual u USING (engine_id)"
+        ") "
+        "SELECT sv.id AS server_id, sv.name, "
+        "SUM(c.reqs * c.ms) AS reqs, SUM(c.cached_tps * c.ms) AS cached_tps, "
+        "SUM(c.prefill_tps * c.ms) AS prefill_tps, SUM(c.decode_tps * c.ms) AS decode_tps "
+        "FROM covered c JOIN openinfra_engines sv ON sv.id = c.engine_id "
+        "GROUP BY sv.id, sv.name",
         since // SAMPLE_MS,
         since,
         "",
         list(retired),
+        SAMPLE_MS,
     )
-    out: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        n, t0, t1 = row["n"], row["t0"], row["t1"]
-        # The samples' average spacing, or one bucket for a single sample.
-        dt = (t1 - t0) / 1000 / (n - 1) if n > 1 and t1 > t0 else SAMPLE_MS / 1000
-        out[row["server_id"]] = {
-            "name": row["name"],
-            **_served(
-                (row["reqs"] or 0) * dt / 60,
-                (row["cached_tps"] or 0) * dt,
-                (row["prefill_tps"] or 0) * dt,
-                (row["decode_tps"] or 0) * dt,
-            ),
-        }
-    return out
+    return _served_by_engine(rows)
 
 
 async def _served_from_rollups(
@@ -743,7 +757,9 @@ async def _served_from_rollups(
     window: from its first sample (or *since*) to a sample spacing past its
     last (or the bucket's end), and up to *now* for the bucket still filling.
     A reporter that started or stopped inside a bucket is counted for the time
-    it reported, and no bucket is extrapolated past *now*. A rollup without a
+    it reported, and no bucket is extrapolated past *now*. One that stopped and
+    came back inside a bucket is counted for the gap too, at the bucket's mean
+    rates: a rollup does not record where its samples were. A rollup without a
     recorded span (the history imported from the old dashboard has none)
     covers its whole bucket.
     """
@@ -774,7 +790,11 @@ async def _served_from_rollups(
         list(retired),
         SAMPLE_MS,
     )
-    # Rates per minute and per second, weighted by milliseconds.
+    return _served_by_engine(rows)
+
+
+def _served_by_engine(rows: Iterable[Any]) -> dict[str, dict[str, Any]]:
+    """Each row's sums as an engine's totals: rates per minute and per second times milliseconds."""
     return {
         row["server_id"]: {
             "name": row["name"],
@@ -958,9 +978,9 @@ async def _history_from_samples(
         bucket_ms,
     )
     return {
-        "gpu": [_without_id(row) for row in gpu],
-        "sglang": [_without_id(row) for row in engine],
-        "cpu": [_without_id(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 
@@ -1019,9 +1039,9 @@ async def _history_rebucketed(
         grain,
     )
     return {
-        "gpu": [_without_id(row) for row in gpu],
-        "sglang": [_without_id(row) for row in engine],
-        "cpu": [_without_id(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 
@@ -1073,9 +1093,9 @@ async def _history_from_rollups(
         node,
     )
     return {
-        "gpu": [dict(row) for row in gpu],
-        "sglang": [dict(row) for row in engine],
-        "cpu": [dict(row) for row in cpu],
+        "gpu": await _points(gpu),
+        "sglang": await _points(engine),
+        "cpu": await _points(cpu),
     }
 
 

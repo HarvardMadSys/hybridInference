@@ -559,14 +559,29 @@ class ModelRouterRegistry:
         return list(self._cache.values())
 
     def refresh_route_tables(self) -> None:
-        """Refresh each unique cached router that exposes the capability."""
+        """Refresh each unique cached router that exposes the capability.
+
+        A router that refuses its new routes keeps the old ones. Every other
+        router is still refreshed before the first error is raised, so one
+        model's bad route cannot hold back another's weights or disabled
+        providers.
+        """
         seen_ids: set[int] = set()
+        first_error: Exception | None = None
         for router in tuple(self._cache.values()):
             if id(router) in seen_ids:
                 continue
             seen_ids.add(id(router))
             if isinstance(router, RouteTableRefreshable):
-                router.refresh_route_table()
+                try:
+                    router.refresh_route_table()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                    else:
+                        logger.exception("Another router failed to refresh its routes")
+        if first_error is not None:
+            raise first_error
 
     def configured_model_ids(self) -> list[str]:
         """Return model ids known to the registry config."""

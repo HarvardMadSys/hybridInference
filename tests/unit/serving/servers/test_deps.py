@@ -132,3 +132,23 @@ async def test_a_console_session_carries_its_accounts_research_consent(consented
     user = await get_current_user("Bearer " + token, op_store)
 
     assert user["research_consent_at"] == consent
+
+
+async def test_a_console_token_is_read_whatever_the_case_of_its_scheme(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from serving.config.settings import get_settings
+    from serving.utils.jwt import create_access_token
+
+    monkeypatch.setattr(get_settings(), "jwt_secret_key", "test-secret-for-the-scheme-case-long")
+    op_store = AsyncMock()
+    op_store.get_user_by_id.return_value = {
+        "id": "u1",
+        "email": "u1@example.com",
+        "role": "free",
+        "status": "active",
+        "email_verified": True,
+    }
+    token, _ = create_access_token(user_id="u1", email="u1@example.com")
+
+    assert (await get_current_user("bearer " + token, op_store))["user_id"] == "u1"

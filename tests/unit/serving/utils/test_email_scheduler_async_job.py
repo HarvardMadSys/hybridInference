@@ -44,3 +44,23 @@ async def test_scheduled_job_registers_coroutine_and_fires_once(monkeypatch) -> 
         assert calls == ["b-1"]
     finally:
         scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_an_overdue_broadcast_is_still_sent(monkeypatch) -> None:
+    """A time already past, or a busy event loop, delays a broadcast; it never drops it."""
+    calls: list[str] = []
+
+    async def _recorder(broadcast_id: str) -> None:
+        calls.append(broadcast_id)
+
+    monkeypatch.setattr(email_scheduler, "execute_broadcast", _recorder)
+    scheduler = AsyncIOScheduler(timezone=UTC)
+    monkeypatch.setattr(email_scheduler, "_scheduler", scheduler)
+    scheduler.start()
+    try:
+        email_scheduler.schedule_broadcast("b-late", datetime.now(UTC) - timedelta(minutes=5))
+        await asyncio.sleep(0.2)
+        assert calls == ["b-late"]
+    finally:
+        scheduler.shutdown(wait=False)

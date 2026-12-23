@@ -2030,6 +2030,8 @@ ENVIRONMENT_ONLY: Mapping[str, str] = {
     "GEOIP_COUNTRY_DB": "process wiring",
     "GEOIP_COUNTRY_PROVIDER": "process wiring",
     "OPENINFRA_ARCHIVE_DIR": "process wiring: a directory on the gateway's filesystem",
+    "NIMBUS_RUNTIME_DIR": "process wiring: a directory on the gateway's filesystem",
+    "NIMBUS_TOKENIZER_ROOT": "process wiring: a directory on the gateway's filesystem",
     "WEB_CONCURRENCY": "process wiring",
     "UVICORN_WORKERS": "process wiring",
     "GUNICORN_WORKERS": "process wiring",

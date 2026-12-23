@@ -223,6 +223,26 @@ async def test_a_key_for_another_account_needs_the_administrators_password(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "limit", "offset"),
+    [
+        ("", 100, 0),
+        (f"?limit={10**20}&offset={10**20}", 1000, 2**63 - 1),
+        ("?limit=-1&offset=-1", 0, 0),
+    ],
+)
+async def test_list_api_keys_clamps_its_page(admin_client, query, limit, offset):
+    client, op_store, _log_store, _log_action = admin_client
+
+    response = await client.get(
+        f"/admin/api-keys{query}", headers={"Authorization": "Bearer test-admin"}
+    )
+
+    assert response.status_code == 200, response.text
+    op_store.list_keys.assert_awaited_once_with(status=None, limit=limit, offset=offset)
+
+
+@pytest.mark.asyncio
 async def test_list_api_keys_batches_usage(admin_client):
     client, op_store, _log_store, _log_action = admin_client
     created_at = datetime(2025, 1, 1, tzinfo=UTC)

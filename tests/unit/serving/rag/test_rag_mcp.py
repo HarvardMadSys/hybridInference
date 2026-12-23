@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 
 from serving.config.distribution import get_distribution_config
 from serving.config.settings import get_settings
+from serving.rag import ingest
 from serving.rag.chunker import Chunk
+from serving.rag.config import load_rag_settings
 from serving.rag.embedder import HashEmbedder
 from serving.rag.store import VectorStore
 from serving.servers.auth import verify_api_key
@@ -273,3 +275,17 @@ def test_holds_the_intake_slot_only_while_it_reads_the_message(client, monkeypat
     assert result["isError"] is False
     assert during == {"read": 1, "search": 0}
     assert _intake_in_use(limiter) == 0
+
+
+def test_a_page_in_a_corpus_subdirectory_is_read(tmp_path, monkeypatch, client):
+    corpus = tmp_path / "nested"
+    for name in ("a", "b"):
+        (corpus / name).mkdir(parents=True)
+        (corpus / name / "index.md").write_text(f"# Page {name}\n\nText.\n", encoding="utf-8")
+    monkeypatch.setenv("RAG_CORPUS_DIR", str(corpus))
+    monkeypatch.setenv("RAG_EMBEDDER", "hash")
+    store = ingest.build_index(load_rag_settings())
+    monkeypatch.setattr(rag_module, "_load_store", AsyncMock(return_value=store))
+
+    assert _text(_call(client, "list_docs")) == "a/index.md: Page a\nb/index.md: Page b"
+    assert _text(_call(client, "read_doc", {"name": "b/index"})) == "# Page b\n\nText.\n"

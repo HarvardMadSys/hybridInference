@@ -393,6 +393,31 @@ async def test_cancelling_a_users_batch_audits_it_against_its_owner(admin_client
     assert kwargs["details"] == {"batch_id": "batch_1"}
 
 
+async def test_a_cancel_that_cannot_be_audited_is_not_made(admin_client):
+    client, store = admin_client
+    client.audit.side_effect = RuntimeError("audit write failed")
+
+    with pytest.raises(RuntimeError, match="audit write failed"):
+        await client.post("/admin/batch/jobs/batch_1/cancel", headers=ADMIN)
+
+    assert store.writes == []
+
+
+async def test_a_batch_deleted_before_its_cancel_is_audited_as_not_cancelled(
+    admin_client, monkeypatch
+):
+    client, store = admin_client
+    monkeypatch.setattr(store, "cancel_batch", AsyncMock(return_value=None))
+
+    response = await client.post("/admin/batch/jobs/batch_1/cancel", headers=ADMIN)
+
+    assert response.status_code == 404
+    attempted, refused = (call.kwargs for call in client.audit.await_args_list)
+    assert attempted.get("success", True) is True
+    assert refused["success"] is False
+    assert refused["details"] == {"batch_id": "batch_1", "error": "not made (HTTP 404)"}
+
+
 async def test_the_batch_list_names_each_owner(admin_client, monkeypatch):
     client, store = admin_client
     monkeypatch.setattr(

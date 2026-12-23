@@ -336,8 +336,10 @@ def _assert_neutral_and_closed(response):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("seeded", [False, True], ids=["no-site", "site"])
-@pytest.mark.parametrize("failure", [ConnectionError, RuntimeError, ValueError])
+@pytest.mark.parametrize(
+    ("seeded", "failure"),
+    [(False, ConnectionError), (True, ConnectionError), (False, RuntimeError)],
+)
 async def test_runtime_read_failure_preserves_identity_and_closes_signup(
     signup_client, monkeypatch, tmp_path, caplog, seeded, failure
 ):

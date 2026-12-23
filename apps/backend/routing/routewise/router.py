@@ -58,6 +58,7 @@ from routing.route_scope import CanonicalEndpointIds, adapter_in_endpoint_scope
 from routing.routers import (
     ROUTE_REFUSAL_CIRCUIT_OPEN,
     ROUTE_REFUSAL_NO_CAPACITY,
+    ROUTE_REFUSAL_QUOTA_SNAPSHOT_MISSING,
     AllCircuitsOpenError,
     TargetUnavailableError,
     UnsupportedInputModalityError,
@@ -1050,6 +1051,22 @@ class RouteWiseRouter:
             return "routewise-probe:" + ",".join(model_ids)
         return "routewise-probe:endpoints:" + ",".join(sorted(self._endpoint_adapter))
 
+    def _probe_history_start(self) -> dt.datetime | None:
+        """Return the oldest probe time the history prior may use, or None for no bound.
+
+        The id watermark is no bound by itself: it starts at 0 when startup
+        replayed no rows, and the table keeps older ones.
+        """
+        lookback_sec = max(
+            float(self.config.latency_history_prior_window_sec),
+            float(self.config.latency_window_sec),
+            1.0,
+        )
+        try:
+            return dt.datetime.now(dt.UTC) - dt.timedelta(seconds=lookback_sec)
+        except OverflowError:  # an infinite window, or one longer than the calendar
+            return None
+
     async def sync_probe_samples_once(self) -> dict[str, int]:
         """Replay probe samples persisted by another worker into local memory."""
         store = self._operational_store
@@ -1057,6 +1074,7 @@ class RouteWiseRouter:
             return {"rows": 0, "applied_rows": 0, "latency_events": 0}
         try:
             rows = await store.list_routewise_probe_samples(
+                since=self._probe_history_start(),
                 after_id=self._probe_sample_watermark_id,
                 limit=_PROBE_READBACK_MAX_ROWS,
             )
@@ -1823,6 +1841,7 @@ class RouteWiseRouter:
         context: dict[str, Any] | None = None,
         admission_refused: set[str] | None = None,
         capacity_refused: set[str] | None = None,
+        quota_unread: set[str] | None = None,
         modality_refused: set[str] | None = None,
     ) -> list[FeasibleProviderCandidate]:
         model_id = self.canonical_model_id(model_id)
@@ -1904,9 +1923,13 @@ class RouteWiseRouter:
                     continue
                 quota_pool_id = route_candidate.quota_pool
                 quota_pool = self.quota_pools.get(quota_pool_id) if quota_pool_id else None
-                if quota_pool is None or not quota_pool.ready:
+                if quota_pool is None:
+                    continue
+                if not quota_pool.ready:
                     # Snapshot-backed pools are skipped until the first provider
                     # snapshot lands rather than priced off invented state.
+                    if quota_unread is not None:
+                        quota_unread.add(endpoint_id)
                     continue
                 if quota_pool.remaining <= 0:
                     if capacity_refused is not None:
@@ -2555,9 +2578,10 @@ class RouteWiseRouter:
 
         An exact dispatch adds a third case: the caller named one endpoint, it is
         configured, and it cannot be dispatched *right now* -- its circuit is
-        open, its probe is held, or its capacity is spent. That is
-        ``TargetUnavailableError``, which says "nothing was sent, try the next
-        candidate" instead of "the deployment is wrong" or "an upstream failed".
+        open, its probe is held, its capacity is spent, or its provider's quota
+        usage has not been read yet. That is ``TargetUnavailableError``, which
+        says "nothing was sent, try the next candidate" instead of "the
+        deployment is wrong" or "an upstream failed".
         An endpoint that is not configured for this model at all is still the
         configuration error the ValueError describes.
 
@@ -2567,10 +2591,10 @@ class RouteWiseRouter:
         the request's to change, answered 400, and never a retryable 503.
 
         Whichever type is chosen, the message names every endpoint the solve
-        passed over with its reason -- an open circuit, spent capacity, or input
-        modalities the route does not accept -- so one refused endpoint cannot
-        hide the others: a busy local server is not reported as missing just
-        because a cloud endpoint's circuit is open.
+        passed over with its reason -- an open circuit, spent capacity, a quota
+        not read yet, or input modalities the route does not accept -- so one
+        refused endpoint cannot hide the others: a busy local server is not
+        reported as missing just because a cloud endpoint's circuit is open.
         """
         detail = self._no_decision_detail(model_id, trace, required_modalities)
         if required_endpoint_id is not None and required_endpoint_id in {
@@ -2601,6 +2625,10 @@ class RouteWiseRouter:
             return TargetUnavailableError(
                 f"no candidate for model {model_id} has capacity right now: {detail}"
             )
+        if trace.quota_unread:
+            return TargetUnavailableError(
+                f"no candidate for model {model_id} can be dispatched right now: {detail}"
+            )
         if trace.modality_refused:
             return ValueError(f"No route configured for model {model_id}: {detail}")
         return ValueError(f"No route configured for model {model_id}")
@@ -2630,6 +2658,7 @@ class RouteWiseRouter:
             )
 
         reasons = dict.fromkeys(trace.capacity_refused, ROUTE_REFUSAL_NO_CAPACITY)
+        reasons.update(dict.fromkeys(trace.quota_unread, ROUTE_REFUSAL_QUOTA_SNAPSHOT_MISSING))
         reasons.update(dict.fromkeys(trace.admission_refused, ROUTE_REFUSAL_CIRCUIT_OPEN))
         return describe_route_refusals(
             [(endpoint_id, reasons[endpoint_id]) for endpoint_id in in_route_order(set(reasons))],
@@ -2672,6 +2701,7 @@ class RouteWiseRouter:
 
         admission_refused: set[str] = set()
         capacity_refused: set[str] = set()
+        quota_unread: set[str] = set()
         modality_refused: set[str] = set()
         candidates = self._build_candidates(
             model_id,
@@ -2682,10 +2712,12 @@ class RouteWiseRouter:
             context=context,
             admission_refused=admission_refused,
             capacity_refused=capacity_refused,
+            quota_unread=quota_unread,
             modality_refused=modality_refused,
         )
         trace.admission_refused = admission_refused
         trace.capacity_refused = capacity_refused
+        trace.quota_unread = quota_unread
         trace.modality_refused = modality_refused
         excluded_endpoint_ids = trace.excluded_endpoint_ids
         if excluded_endpoint_ids:
@@ -2979,8 +3011,12 @@ class RouteWiseRouter:
         self,
         rows: Iterable[Mapping[str, Any]],
     ) -> dict[str, int]:
-        """Warm latency profiles and history priors from persisted probe rows."""
+        """Warm latency profiles and history priors from persisted probe rows.
+
+        A row older than the live window feeds only the prior.
+        """
         counts = {"rows": 0, "latency_events": 0, "latency_prior_samples": 0}
+        now = time.time()
         prior_samples: dict[str, list[float]] = {}
         for row in rows:
             counts["rows"] += 1
@@ -2990,6 +3026,10 @@ class RouteWiseRouter:
             endpoint_id = self._string_or_none(row.get("endpoint_id"))
             if endpoint_id is None or endpoint_id not in self._latency_profiles:
                 continue
+            profile = self._latency_profiles[endpoint_id]
+            # The profile prunes from its oldest-first head, so a row already
+            # outside the window would linger behind a newer live sample.
+            in_live_window = ts >= now - profile.window_sec
             ok = bool(row.get("ok"))
             ttft_ms = None
             try:
@@ -2998,13 +3038,14 @@ class RouteWiseRouter:
             except (TypeError, ValueError):
                 ttft_ms = None
             if ok and ttft_ms is not None and ttft_ms > 0:
-                self._latency_profiles[endpoint_id].record(ts, ttft_ms, None)
                 prior_samples.setdefault(endpoint_id, []).append(ttft_ms)
-                counts["latency_events"] += 1
                 counts["latency_prior_samples"] += 1
-            elif not ok:
+                if in_live_window:
+                    profile.record(ts, ttft_ms, None)
+                    counts["latency_events"] += 1
+            elif not ok and in_live_window:
                 error_type = self._string_or_none(row.get("error")) or "probe_error"
-                self._latency_profiles[endpoint_id].record(ts, -1.0, error_type)
+                profile.record(ts, -1.0, error_type)
                 counts["latency_events"] += 1
         for endpoint_id, samples in prior_samples.items():
             if samples:
