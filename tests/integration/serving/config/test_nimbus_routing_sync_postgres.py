@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import asyncpg
 import pytest
 from fastapi import FastAPI, HTTPException
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 
 from routing.model_router_registry import ModelRouterRegistry
 from routing.routers import AllCircuitsOpenError, FixedRouter
@@ -36,6 +36,7 @@ from serving.servers.routers.admin.strategy_snapshot import StrategySnapshot
 from serving.servers.routewise_compat import routewise_router_for
 from serving.storage.postgres_operational import PostgresOperationalStore
 from tests.fixtures import migrations as mig, postgres
+from tests.fixtures.admin_routes import _compat_adapter
 from tests.fixtures.nimbus import NIMBUS_PROFILE_JSON
 
 pytestmark = [pytest.mark.integration, pytest.mark.dbtest, pytest.mark.asyncio]
@@ -1357,3 +1358,121 @@ async def test_a_provider_edit_does_not_undo_what_happened_during_its_probe(
             assert row.display_name == ("Renamed" if meanwhile == "rename" else "Acme")
     finally:
         provider_registry.unregister_provider_definition("acme")
+
+
+def _between_check_and_write(monkeypatch, edit):
+    """Run *edit*, another process's, after the next edit's check and before its write."""
+    transaction = AppConfigStore.transaction
+
+    @asynccontextmanager
+    async def interleave(self, **kwargs):
+        monkeypatch.setattr(AppConfigStore, "transaction", transaction)
+        assert (await edit()).status_code == 200
+        async with transaction(self, **kwargs) as tx:
+            yield tx
+
+    monkeypatch.setattr(AppConfigStore, "transaction", interleave)
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize("other", ["disable", "delete"])
+async def test_two_workers_cannot_delete_a_models_last_routes(
+    workers, missing_hosts, monkeypatch, other, concurrent
+):
+    processes, store, _ = workers
+    await _add_canary(store, weight=1)
+    for worker in processes:
+        worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+        assert await worker.routing_sync.refresh()
+    primary = f"{MODEL}:local-9001"
+    candidates = f"/admin/routing/provider-route-candidates/{MODEL}"
+    writer, reader = processes
+    async with (
+        _client(writer, provider_routes.router) as a,
+        _client(reader, provider_routes.router) as b,
+    ):
+
+        async def take_out_primary():
+            if other == "delete":
+                return await a.delete(f"{candidates}/{primary}")
+            return await a.patch(
+                f"/admin/routing/provider-route-states/{MODEL}/{primary}", json={"disabled": True}
+            )
+
+        if concurrent:
+            _between_check_and_write(monkeypatch, take_out_primary)
+        else:
+            assert (await take_out_primary()).status_code == 200
+        refused = await b.delete(f"{candidates}/{CANARY}")
+        assert refused.status_code == 409, refused.text
+    rows = await store.list_provider_route_candidates_for_model(MODEL)
+    assert CANARY in {row["route_id"] for row in rows}
+    assert len(rows) == (1 if other == "delete" else 2)
+    for worker in processes:
+        assert await worker.routing_sync.refresh()
+        eligible = worker.router.eligible_adapters(MODEL)
+        assert [adapter.config.endpoint_id for adapter, _ in eligible] == [CANARY]
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_a_model_is_not_removed_with_a_route_another_worker_joined(
+    workers, missing_hosts, monkeypatch, concurrent
+):
+    (_, reader), store, _ = workers
+
+    async def join():
+        await _add_canary(store, weight=1)
+        return Response(200)
+
+    async with _client(reader, provider_routes.router) as client:
+        if concurrent:
+            _between_check_and_write(monkeypatch, join)
+        else:
+            await join()
+        path = f"/admin/routing/provider-route-candidates/{MODEL}/{MODEL}:local-9001"
+        refused = await client.delete(path)
+    assert refused.status_code == 409, refused.text
+    assert MODEL in reader.router.routes
+    assert len(await store.list_provider_route_candidates_for_model(MODEL)) == 2
+
+
+@pytest.mark.parametrize("concurrent", [False, True])
+async def test_two_workers_cannot_remove_a_catalog_models_last_routes(
+    workers, monkeypatch, concurrent
+):
+    processes, store, _ = workers
+    model_id = "catalog-model"
+    for worker in processes:
+        entries = [
+            (
+                _compat_adapter(
+                    model_id=model_id,
+                    provider="chutes",
+                    endpoint_id=f"{model_id}:{name}",
+                    base_url=f"https://{name}.example/v1",
+                    provider_model_id="example",
+                ),
+                1.0,
+            )
+            for name in ("one", "two")
+        ]
+        worker.router.register_route(model_id, entries)
+        worker.route_state_resolver = await bootstrap._attach_route_states(worker.router, store)
+    writer, reader = processes
+    path = f"/admin/routing/provider-route-removals/{model_id}/{model_id}"
+    async with (
+        _client(writer, provider_routes.router) as a,
+        _client(reader, provider_routes.router) as b,
+    ):
+
+        async def remove_first():
+            return await a.post(f"{path}:one")
+
+        if concurrent:
+            _between_check_and_write(monkeypatch, remove_first)
+        else:
+            assert (await remove_first()).status_code == 200
+        refused = await b.post(f"{path}:two")
+        assert refused.status_code == 409, refused.text
+    states = await bootstrap._attach_route_states(FixedRouter(), store)
+    assert states.removed_routes() == [(model_id, f"{model_id}:one")]

@@ -9,6 +9,7 @@ import re
 import socket
 import time
 from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -2050,6 +2051,69 @@ class _StoredRouteUnbuildable(Exception):
         super().__init__(
             f"stored route {route_id!r} cannot be built ({reason}). Fix or delete that route first."
         )
+
+
+async def _committed_view(
+    services: AppServices, op_store, model_id: str
+) -> tuple[AppServices, str | None, StrategySnapshot | None]:
+    """The model's stored routes and strategy, and the snapshot to write them under.
+
+    For an edit that takes a route out of service: another gateway process may
+    already have taken out the others. Pass the snapshot to
+    :func:`_fenced_store`, which refuses the write if the model changed since.
+    Without a configuration store there is one process: its live routes, and None.
+    """
+    store = app_config.attached_store()
+    if store is None:
+        if services.routing_sync is not None:
+            raise HTTPException(503, "Could not verify the current routing policy. Retry.")
+        return services, None, None
+    snapshot = await StrategySnapshot.read(store, op_store, model_id)
+    view, _ = await _strategy_view(services, op_store, snapshot, strict=False)
+    strategy = committed_model_strategy(
+        services,
+        model_id,
+        nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
+        snapshot.settings.get(_model_strategy_setting_key(model_id)),
+    )
+    return view, strategy, snapshot
+
+
+@asynccontextmanager
+async def _fenced_store(op_store, snapshot: StrategySnapshot | None):
+    """The store to write with; 409 when the model's routes changed since *snapshot*."""
+    store = app_config.attached_store() if snapshot is not None else None
+    if snapshot is None or store is None:
+        yield op_store
+        return
+    async with store.transaction() as tx, tx.connection() as conn:
+        await snapshot.lock_for_write(conn)
+        yield op_store.on_connection(conn)
+
+
+async def _check_route_delete(
+    services: AppServices, op_store, model_id: str, route, route_id: str
+) -> StrategySnapshot | None:
+    """Refuse a delete the stored routes do not allow; return the snapshot to write it under."""
+    # Deleting the only route removes the model, which this process must not
+    # decide from a table another process has since changed.
+    only_route = all(
+        _route_id_for_entry(adapter, endpoint_id) == route_id
+        for adapter, _weight, endpoint_id in _raw_route_entries(route)
+    )
+    view, strategy, snapshot = await _committed_view(services, op_store, model_id)
+    stored = view.router.routes[model_id]
+    if not only_route:
+        _ensure_not_last_usable_route(view, model_id, stored, route_id, "delete", strategy=strategy)
+    if snapshot is not None:
+        others = {
+            _route_id_for_entry(adapter, endpoint_id)
+            for adapter, _weight, endpoint_id in _raw_route_entries(stored)
+        } - {route_id}
+        others = {other for other in others if not snapshot.states.get(model_id, other).removed}
+        if only_route == bool(others):
+            raise HTTPException(409, "The model's routes changed. Reload before deleting one.")
+    return snapshot
 
 
 def _normalize_base_url(base_url: str) -> str:
@@ -7883,8 +7947,12 @@ async def _delete_unserved_candidate(
                 "route before deleting it"
             ),
         )
+    route = services.router.routes[model_id]
+    snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
     endpoint_id = str(row.get("endpoint_id") or route_id)
-    if not await op_store.delete_provider_route_candidate_with_config(model_id, route_id):
+    async with _fenced_store(op_store, snapshot) as bound:
+        deleted = await bound.delete_provider_route_candidate_with_config(model_id, route_id)
+    if not deleted:
         raise HTTPException(status_code=404, detail="Provider route candidate not found")
     await _forget_deleted_candidate(
         services, op_store, model_id=model_id, route_id=route_id, endpoint_id=endpoint_id
@@ -7999,8 +8067,7 @@ async def delete_provider_route_candidate(
         # Decide last-route teardown only after acquiring the same lock used by
         # candidate creation and strategy changes.
         deleting_model = len(current_entries) == 1
-        if not deleting_model:
-            _ensure_not_last_usable_route(services, model_id, route, route_id, "delete")
+        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         if deleting_model and _is_config_model(route):
             # The last live route of a catalog model is this runtime route: the
             # catalog entry is what a restart would serve, so it has to go too.
@@ -8037,25 +8104,29 @@ async def delete_provider_route_candidate(
         ).get(route_id)
 
         async def persist_and_remove() -> tuple[object, float, str]:
-            live_removed = False
+            live_removed = refused = False
             try:
                 if deleting_model:
                     # The validated live route is authoritative here. Treat a
                     # zero-row result as an idempotent cleanup so bulk policy
                     # deletion cannot return 404 while leaving the model live.
                     try:
-                        await op_store.delete_runtime_model_state(
-                            model_id,
-                            (
-                                _model_required_role_setting_key(model_id),
-                                _model_strategy_setting_key(model_id),
-                                *model_routewise_setting_keys(model_id),
-                                offload_route_setting_key(model_id),
-                            ),
-                        )
+                        async with _fenced_store(op_store, snapshot) as bound:
+                            await bound.delete_runtime_model_state(
+                                model_id,
+                                (
+                                    _model_required_role_setting_key(model_id),
+                                    _model_strategy_setting_key(model_id),
+                                    *model_routewise_setting_keys(model_id),
+                                    offload_route_setting_key(model_id),
+                                ),
+                            )
                     except nimbus_routes.NimbusRouteConflict as exc:
                         # Definite refusal, never tombstone the still committed model.
                         raise HTTPException(409, str(exc)) from exc
+                    except HTTPException:
+                        # The model changed meanwhile, and nothing was written.
+                        raise
                     except BaseException:
                         # A transport error cannot tell us whether the database
                         # transaction committed. Tombstone the live model even
@@ -8094,10 +8165,15 @@ async def delete_provider_route_candidate(
                             )
                         raise
                 else:
-                    deleted = await op_store.delete_provider_route_candidate_with_config(
-                        model_id,
-                        route_id,
-                    )
+                    try:
+                        async with _fenced_store(op_store, snapshot) as bound:
+                            deleted = await bound.delete_provider_route_candidate_with_config(
+                                model_id,
+                                route_id,
+                            )
+                    except HTTPException:
+                        refused = True
+                        raise
                     if not deleted:
                         raise HTTPException(
                             status_code=404,
@@ -8124,7 +8200,12 @@ async def delete_provider_route_candidate(
                 live_removed = True
             except BaseException:
                 live_removed = live_removed or services.router.routes.get(model_id) is not route
-                if not deleting_model and not live_removed and candidate_snapshot is not None:
+                if (
+                    not deleting_model
+                    and not live_removed
+                    and not refused
+                    and candidate_snapshot is not None
+                ):
                     try:
                         await _restore_provider_route_candidate_snapshot(
                             op_store,
@@ -8319,27 +8400,15 @@ async def update_provider_route_state(
                 status_code=409,
                 detail=f"route {route_id!r} is deleted from this deployment; restore it first",
             )
-        store = app_config.attached_store() if payload.disabled else None
         snapshot = None
         if payload.disabled:
             # Another worker may already have zeroed the only other cloud route.
             # Keep the target's original CAS as well as fencing the whole pool.
-            view = services
-            strategy = None
-            if store is None and services.routing_sync is not None:
-                raise HTTPException(503, "Could not verify the current routing policy. Retry.")
-            if store is not None:
-                snapshot = await StrategySnapshot.read(store, op_store, model_id)
-                view, _ = await _strategy_view(services, op_store, snapshot, strict=False)
-                _route_index_for_id(_raw_route_entries(view.router.routes[model_id]), route_id)
-                strategy = committed_model_strategy(
-                    services,
-                    model_id,
-                    nimbus_routes.decode(snapshot.settings.get(nimbus_routes.SETTING_KEY)),
-                    snapshot.settings.get(_model_strategy_setting_key(model_id)),
-                )
+            view, strategy, snapshot = await _committed_view(services, op_store, model_id)
+            stored = view.router.routes[model_id]
+            _route_index_for_id(_raw_route_entries(stored), route_id)
             _ensure_not_last_usable_route(
-                view, model_id, view.router.routes[model_id], route_id, "disable", strategy=strategy
+                view, model_id, stored, route_id, "disable", strategy=strategy
             )
         state = RouteState(disabled=payload.disabled)
         weight_overrides = getattr(services, "weight_override_resolver", None)
@@ -8350,18 +8419,11 @@ async def update_provider_route_state(
             and get_snapshot(model_id).get(endpoint_id) == 0
         )
 
-        async def persist(bound) -> None:
-            await _store_route_state(
-                bound, model_id, route_id, state, expected=previous, updated_by=admin_id
-            )
-
         async def persist_and_apply() -> None:
-            if snapshot is None:
-                await persist(op_store)
-            else:
-                async with store.transaction() as tx, tx.connection() as conn:
-                    await snapshot.lock_for_write(conn)
-                    await persist(op_store.on_connection(conn))
+            async with _fenced_store(op_store, snapshot) as bound:
+                await _store_route_state(
+                    bound, model_id, route_id, state, expected=previous, updated_by=admin_id
+                )
             zero_cleared = False
             try:
                 if legacy_zero:
@@ -8852,6 +8914,7 @@ async def remove_config_provider_route(
                 detail="Runtime-added provider routes must be deleted as candidates",
             )
         if len(entries) == 1:
+            await _check_route_delete(services, op_store, model_id, route, route_id)
             await _remove_config_model_locked(
                 request,
                 services,
@@ -8872,7 +8935,7 @@ async def remove_config_provider_route(
                     "route before deleting it"
                 ),
             )
-        _ensure_not_last_usable_route(services, model_id, route, route_id, "delete")
+        snapshot = await _check_route_delete(services, op_store, model_id, route, route_id)
         previous = resolver.get(model_id, route_id)
         # The baseline must hold the route before it leaves the live table.
         _baseline_route_entries(route)
@@ -8880,9 +8943,10 @@ async def remove_config_provider_route(
         removed_state = RouteState(disabled=previous.disabled, removed=True)
 
         async def persist_and_remove() -> None:
-            await _store_route_state(
-                op_store, model_id, route_id, removed_state, expected=previous, updated_by=admin_id
-            )
+            async with _fenced_store(op_store, snapshot) as bound:
+                await _store_route_state(
+                    bound, model_id, route_id, removed_state, expected=previous, updated_by=admin_id
+                )
             try:
                 resolver.set_state(model_id, route_id, removed_state)
                 _install_config_route_removal(
