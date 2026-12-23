@@ -28,6 +28,7 @@ from .upstream_limiter import (
     UpstreamSlot,
     acquire_single_key_slot,
     outcome_status,
+    refusal_status,
     single_key_upstream_slot,
 )
 
@@ -839,7 +840,9 @@ class GeminiAdapter(BaseAdapter):
         except Exception as exc:
             # An error frame names its status; a 429 one shrinks the limit.
             upstream_outcome = (
-                exc.status if isinstance(exc, UpstreamStreamError) else outcome_status(exc)
+                refusal_status(exc.status, str(exc))
+                if isinstance(exc, UpstreamStreamError)
+                else outcome_status(exc)
             )
             raise
         finally:

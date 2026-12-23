@@ -23,6 +23,7 @@ from serving.adapters.upstream_limiter import (
     UpstreamQueueWaitExpired,
     UpstreamSaturated,
     key_fingerprint,
+    outcome_status,
     reset_upstream_limiter,
     upstream_slot,
 )
@@ -621,6 +622,110 @@ async def test_slot_guard_feeds_a_429_to_the_controller(installed_limiter):
     assert _state(limiter)["in_flight"] == 0
     assert _state(limiter)["limit"] == 1  # floor
     assert _state(limiter)["successes_since_probe"] == 0
+
+
+# Some providers refuse the surplus with a 403 that says so. The limiter has to
+# learn from it as from a 429, and nothing else may (#2172).
+
+_CONCURRENCY_403 = (
+    '{"error":{"message":"You\'ve reached your concurrent request limit. Please wait for your '
+    'ongoing requests to finish and try again.","type":"access_terminated_error"}}'
+)
+
+
+def _refusal(status: int, body: str | None, message: str = "Forbidden"):
+    error = aiohttp.ClientResponseError(
+        request_info=None, history=(), status=status, message=message
+    )
+    if body is not None:
+        error.error_body = body
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (_refusal(403, _CONCURRENCY_403), 429),
+        (_refusal(403, '{"error": {"code": "concurrency_limit_exceeded"}}'), 429),
+        (_refusal(403, "Too many concurrent requests"), 429),
+        (_refusal(403, '{"error": {"code": "too_many_concurrent_requests"}}'), 429),
+        (_refusal(403, '{"error": {"code": "account_concurrency_limit_exceeded"}}'), 429),
+        (_refusal(403, "Maximum number of concurrent requests reached"), 429),
+        (_refusal(403, "You are over your limit of 5 concurrent requests"), 429),
+        # The Messages adapter reads the answer itself and puts it in the message.
+        (_refusal(403, None, message=_CONCURRENCY_403), 429),
+        # Every other 403 says nothing about concurrency.
+        (_refusal(403, '{"error": {"message": "This API key has been disabled"}}'), 403),
+        (_refusal(403, '{"error": {"message": "Blocked by our content policy"}}'), 403),
+        (_refusal(403, '{"error": {"message": "Your spending limit was reached"}}'), 403),
+        (_refusal(403, None), 403),
+        # Only a 403 is reinterpreted.
+        (_refusal(400, _CONCURRENCY_403), 400),
+        (_refusal(503, _CONCURRENCY_403), 503),
+    ],
+)
+def test_a_403_naming_a_concurrency_limit_is_a_429_to_the_limiter(error, expected):
+    assert outcome_status(error) == expected
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_concurrency_403_shrinks_the_limit_and_reaches_the_caller_as_a_403(
+    monkeypatch, installed_limiter, stream, pooled
+):
+    limiter = _limiter()
+    reset_upstream_limiter(limiter)  # room to shrink; the fixture puts it back
+    adapter = _adapter(**({"api_keys": [KEY_A]} if pooled else {}))
+
+    async def refuse(**_kwargs):
+        raise _refusal(403, _CONCURRENCY_403)
+
+    async def refuse_stream(**_kwargs):
+        raise _refusal(403, _CONCURRENCY_403)
+        yield ""
+
+    monkeypatch.setattr(adapter.http, "json_post", refuse)
+    monkeypatch.setattr(adapter.http, "json_post_with_retry", refuse)
+    monkeypatch.setattr(adapter.http, "stream_post", refuse_stream)
+
+    messages = [{"role": "user", "content": "x"}]
+    with pytest.raises(aiohttp.ClientResponseError) as caught:
+        if stream:
+            [chunk async for chunk in adapter.stream_chat_completion(messages)]
+        else:
+            await adapter.chat_completion(messages)
+
+    assert caught.value.status == 403
+    assert _state(limiter)["in_flight"] == 0
+    assert _state(limiter)["limit"] == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "limit"),
+    [
+        ("You've reached your concurrent request limit", 1),
+        ("Blocked by our content policy", 2),
+    ],
+)
+async def test_a_concurrency_403_frame_inside_a_stream_shrinks_the_limit(
+    monkeypatch, installed_limiter, message, limit
+):
+    limiter = _limiter()
+    reset_upstream_limiter(limiter)
+    adapter = _adapter()
+
+    async def answer_then_refuse(**_kwargs):
+        yield _chunk({"content": "partial"})
+        yield f"data: {json.dumps({'error': {'message': message, 'code': 403}})}\n\n"
+
+    monkeypatch.setattr(adapter.http, "stream_post", answer_then_refuse)
+    with pytest.raises(aiohttp.ClientError) as caught:
+        async for _ in adapter.stream_chat_completion([{"role": "user", "content": "x"}]):
+            pass
+
+    assert caught.value.status == 403
+    assert _state(limiter)["in_flight"] == 0
+    assert _state(limiter)["limit"] == limit
 
 
 async def test_saturation_does_not_count_against_endpoint_health():

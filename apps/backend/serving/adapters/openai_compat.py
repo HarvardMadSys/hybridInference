@@ -67,6 +67,8 @@ from .upstream_limiter import (
     UpstreamSaturated,
     UpstreamSlot,
     acquire_upstream_slot,
+    outcome_status,
+    refusal_status,
     try_acquire_upstream_slot,
 )
 
@@ -1127,9 +1129,7 @@ class OpenAICompatAdapter(BaseAdapter):
                     **limit,
                 )
             except (TimeoutError, aiohttp.ClientError) as e:
-                slot.release(
-                    status_code=e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                )
+                slot.release(status_code=outcome_status(e))
                 raise
             else:
                 slot.release(status_code=200)
@@ -1208,7 +1208,7 @@ class OpenAICompatAdapter(BaseAdapter):
                 )
             except (TimeoutError, aiohttp.ClientError) as e:
                 status = e.status if isinstance(e, aiohttp.ClientResponseError) else 0
-                slot.release(status_code=status)
+                slot.release(status_code=outcome_status(e))
                 outcome = self._key_pool.release(lease, status_code=status, tried=tried)
                 if outcome is ReleaseOutcome.PROPAGATE:
                     # Either a request-scoped client error (fails identically on
@@ -1338,7 +1338,9 @@ class OpenAICompatAdapter(BaseAdapter):
                 # status error is the AIMD signal that matters (429); anything
                 # else — I/O failure, cancellation — is a neutral release.
                 slot.release(
-                    status_code=exc.status if isinstance(exc, aiohttp.ClientResponseError) else None
+                    status_code=outcome_status(exc)
+                    if isinstance(exc, aiohttp.ClientResponseError)
+                    else None
                 )
                 raise
             yield stream_iter, None, first, slot
@@ -1418,7 +1420,7 @@ class OpenAICompatAdapter(BaseAdapter):
             except aiohttp.ClientResponseError as e:
                 # A single-use Nimbus grant cannot rotate after a POST. Tell
                 # the pool to cool down a failed key for the next grant instead.
-                slot.release(status_code=e.status)
+                slot.release(status_code=outcome_status(e))
                 outcome = self._key_pool.release(
                     lease, status_code=e.status, tried=() if grant is not None else tried
                 )
@@ -1953,6 +1955,7 @@ class OpenAICompatAdapter(BaseAdapter):
         # never mute either.
         stream_error = False
         stream_error_status: int | None = None
+        stream_error_text = ""
         # The stream was abandoned before it finished: the client went away, or
         # the router cancelled the attempt -- an engine that never started
         # answering is cancelled by the router's first-token wait. Released
@@ -2125,6 +2128,7 @@ class OpenAICompatAdapter(BaseAdapter):
             # is how an error frame reaches this handler at all.
             if isinstance(exc, UpstreamStreamError):
                 stream_error_status = exc.status
+                stream_error_text = str(exc)
             raise
         except (asyncio.CancelledError, GeneratorExit):
             abandoned = True
@@ -2142,7 +2146,8 @@ class OpenAICompatAdapter(BaseAdapter):
             elif stream_error:
                 # An error frame's own status, so a 429 one shrinks the AIMD
                 # limit as a 429 response would; 0 for everything statusless.
-                slot_status = release_status = stream_error_status if stream_error_status else 0
+                release_status = stream_error_status if stream_error_status else 0
+                slot_status = refusal_status(release_status, stream_error_text)
             else:
                 slot_status = release_status = 200
             if active_slot is not None:
