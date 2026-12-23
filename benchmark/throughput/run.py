@@ -13,7 +13,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -191,8 +191,8 @@ async def inspect_auth(name, db):
     }
 
 
-async def snapshot(mon, name, disk):
-    """Read PostgreSQL and host disk counters at a trial boundary."""
+async def snapshot(mon, name):
+    """Read PostgreSQL counters at a trial boundary."""
     stats = dict(
         await mon.fetchrow(
             """SELECT xact_commit,xact_rollback,tup_inserted,tup_updated,tup_deleted,
@@ -207,8 +207,11 @@ async def snapshot(mon, name, disk):
         FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname=$1)""",
         name,
     )
-    io = list(map(int, disk.read_text().split()))
-    return stats, {r["queryid"]: r for r in sql}, io
+    return stats, {r["queryid"]: r for r in sql}
+
+
+def _disk_sample(block):
+    return list(map(int, block.read_text().split())), time.monotonic()
 
 
 def db_stats(before, after, seconds):
@@ -276,46 +279,112 @@ async def counters(db):
     }
 
 
-def reconcile(rows, logs, samples, owners, before, after, args):
-    """Compare independently per client ID, internal row ID, account and key."""
+def _estimated_usage(uid, args, chars):
+    # Reconstruct the Go driver's exact ASCII payload and the mock's relayed
+    # prefix. Never derive the expected price from the observed database charge.
+    from serving.utils.tokens import (
+        INLINE_ESTIMATE_MAX_CHARS,
+        estimate_prompt_tokens_bounded,
+        estimate_texts_tokens_bounded,
+    )
+
+    tag = f"[bench_id:{uid}]"
+    content = tag + ("bench text " * (args.size // 11 + 1))[: args.size - len(tag)]
+    prompt = estimate_prompt_tokens_bounded([{"role": "user", "content": content}])
+    frames = "".join(f"[{i:06d}]" for i in range(args.frames))
+    output = estimate_texts_tokens_bounded([frames[:chars]], max_chars=INLINE_ESTIMATE_MAX_CHARS)
+    return prompt, output
+
+
+def reconcile(rows, logs, samples, owners, before, after, args, *, upstream=None):
+    """Audit settlement independently of whether the client received the reply."""
     expected = Counter()
     amounts = Counter()
     issues = Counter()
-    unit = 16 + max(1, args.frames)
-    index = {r["ID"]: r for r in rows}
-    seen = set()
+    upstream = upstream or {}
+    busy = set(samples.get("busy", ()))
+    persisted = defaultdict(list)
     lag = []
     for log in logs:
         uid = log["client"]
-        if uid in seen:
+        if uid in persisted:
             issues["duplicate"] += 1
-        seen.add(uid)
-        if uid not in index:
-            issues["unexpected"] += 1
-            continue
-        r = index[uid]
-        owner, key, project = owners[r["Account"]]
-        if log["user_id"] != owner or log["kid"] != str(key):
-            issues["identity"] += 1
-        if log["status_code"] != r["Status"]:
-            issues["status"] += 1
-        if r["Result"] == "ok":
-            if (
-                log["amount"] != unit
-                or log["prompt_tokens"] != 16
-                or log["completion_tokens"] != unit - 16
-            ):
-                issues["usage_or_cost"] += 1
-            if log["has_content"] != args.store_full_content:
-                issues["content_mode"] += 1
-            if log["request_id"] in samples["writes"]:
-                lag.append(samples["writes"][log["request_id"]] - r["Finish"])
-        elif log["amount"]:
-            issues["error_cost"] += 1
-    for uid, r in index.items():
+        persisted[uid].append(log)
+
+    for r in rows:
+        uid = r["ID"]
+        matches = persisted.pop(uid, ())
         owner, key, project = owners[r["Account"]]
         success = r["Result"] == "ok"
+        interrupted = r["Result"] in {"timeout", "read", "transport"}
+        cancellation = samples.get("cancelled", {}).get(uid)
+        observed = samples["charges"].get(uid, [])
+        status = r["Status"]
+        usage = None
+        estimated = False
         if success:
+            if cancellation:
+                issues["unexpected_cancellation"] += 1
+            usage = (16, max(1, args.frames))
+        elif cancellation and (interrupted or status in (499, 504)):
+            if not interrupted and status != cancellation["status"]:
+                issues["status"] += 1
+            status = cancellation["status"]
+            estimated = cancellation["estimated"]
+            if estimated:
+                chars = cancellation["chars"]
+                if chars > args.frames * 8 or chars % 8:
+                    issues["invalid_prefix"] += 1
+                if not cancellation["usage"]:
+                    issues["missing_usage"] += 1
+                usage = _estimated_usage(uid, args, chars)
+            elif cancellation["usage"]:
+                # The mock already reported its final usage before the client left.
+                usage = (16, max(1, args.frames))
+                if uid not in upstream:
+                    issues["missing_upstream"] += 1
+            elif uid in upstream:
+                issues["missing_usage"] += 1
+        elif interrupted:
+            # No client status is authoritative here, even a 200 from SSE headers.
+            # A later successful completion still needs the full mock charge.
+            status = matches[0]["status_code"] if matches else None
+            if status == 200 or (status is None and uid in upstream):
+                usage = (16, max(1, args.frames))
+                if uid not in upstream:
+                    issues["missing_upstream"] += 1
+            elif status in (499, 504):
+                issues["missing_cancellation"] += 1
+
+        amount = sum(usage) if usage else 0
+        for log in matches:
+            if log["user_id"] != owner or log["kid"] != str(key):
+                issues["identity"] += 1
+            if log["status_code"] != status:
+                issues["status"] += 1
+            if usage:
+                if (
+                    log["amount"] != amount
+                    or (log["prompt_tokens"], log["completion_tokens"]) != usage
+                    or bool(log.get("estimated")) != estimated
+                ):
+                    issues["usage_or_cost"] += 1
+            elif log["amount"]:
+                issues["error_cost"] += 1
+            if success:
+                if log["has_content"] != args.store_full_content:
+                    issues["content_mode"] += 1
+                if log["request_id"] in samples["writes"]:
+                    lag.append(samples["writes"][log["request_id"]] - r["Finish"])
+        if not matches and args.request_probe != "no-log":
+            if usage or cancellation or observed:
+                issues["missing"] += 1
+            elif r["Status"] >= 500 and not (
+                r["Status"] == 503 and uid in busy and uid not in upstream
+            ):
+                issues["unlogged_5xx"] += 1
+
+        if usage:
             for scope in (
                 ("user", owner),
                 ("key", str(key)),
@@ -323,15 +392,11 @@ def reconcile(rows, logs, samples, owners, before, after, args):
                 ("scope", project + "m:"),
             ):
                 expected[scope] += 1
-                amounts[scope] += unit
-            if uid not in seen and args.request_probe != "no-log":
-                issues["missing"] += 1
-        elif r["Status"] >= 500 and uid not in seen:
-            issues["unlogged_5xx"] += 1
-        if args.request_probe != "light" and samples["charges"].get(uid, []) != (
-            [[key, unit]] if success else []
-        ):
+                amounts[scope] += amount
+        if args.request_probe != "light" and observed != ([[key, amount]] if usage else []):
             issues["charge"] += 1
+    if persisted:
+        issues["unexpected"] += len(persisted)
     for k in before.keys() | after.keys() | expected.keys():
         n, c = after.get(k, (0, 0))
         n0, c0 = before.get(k, (0, 0))
@@ -360,11 +425,12 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     report = {"target": rate, "seconds": seconds, "prefix": prefix}
     if gw:
         prior = await counters(db)
+        last_id = await db.fetchval("SELECT coalesce(max(id), 0) FROM api_logs")
         probe = gw + "/__bench__/"
         await get(probe + "reset", "POST")
         if (await get(probe + "begin", "POST"))["mode"] != args.mode:
             raise RuntimeError("accounting mode mismatch")
-        before = await snapshot(mon, args.db, args.block)
+        before = await snapshot(mon, args.db)
         rss = base._RssPoller(args.pid)
         rss.start()
     await get(mock + "/__mock__/drain")
@@ -393,7 +459,8 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
     ]
     if gw:
         cmd.extend(["--keys", str(args.keys)])
-    start = time.monotonic()
+    if gw:
+        disk_start, start = _disk_sample(args.block)
     pg = []
     analytics = []
     with tempfile.TemporaryFile() as output:
@@ -443,17 +510,20 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
                 if time.monotonic() > until:
                     raise TimeoutError("writes did not drain")
                 await asyncio.sleep(0.05)
-            elapsed = time.monotonic() - start
+            disk_end, stop = _disk_sample(args.block)
+            elapsed = stop - start
             report.update(
                 analytics_ms=distribution(analytics),
                 drain_s=max(0, elapsed - seconds),
+                disk_sample_s=elapsed,
                 pg_samples=pg,
                 rss=rss.stop(),
                 gateway=await get(probe + "telemetry"),
                 final=progress,
             )
             await asyncio.sleep(1.1)  # PG15 cumulative stats flush, outside the load window
-            report["db"] = db_stats(before, await snapshot(mon, args.db, args.block), elapsed + 1.1)
+            after = await snapshot(mon, args.db)
+            report["db"] = db_stats((*before, disk_start), (*after, disk_end), elapsed)
             samples = await get(probe + "samples")
             report.update(
                 timeline=samples["timeline"],
@@ -468,11 +538,22 @@ async def trial(args, engine, mock, rate, seconds, prefix, gw=None, db=None, mon
             """SELECT request_id,user_id,metadata->>'api_key_id' kid,
              coalesce(metadata->>'client_request_id',metadata->>'user_agent') client,
              status_code, (cost_usd*1000000)::bigint amount,prompt_tokens,completion_tokens,
+             coalesce((metadata->>'usage_estimated')::boolean,false) AS estimated,
              prompt IS NOT NULL has_content FROM api_logs
-             WHERE coalesce(metadata->>'client_request_id',metadata->>'user_agent') LIKE $1""",
+             WHERE id > $2 AND coalesce(metadata->>'client_request_id',metadata->>'user_agent') LIKE $1""",
             prefix + "-%",
+            last_id,
         )
-        report["audit"] = reconcile(rows, logs, samples, owners, prior, await counters(db), args)
+        report["audit"] = reconcile(
+            rows,
+            logs,
+            samples,
+            owners,
+            prior,
+            await counters(db),
+            args,
+            upstream=drained["timings_us"],
+        )
         report["reservations"] = await db.fetchval("SELECT count(*) FROM spend_reservations")
         report["relations"] = [
             dict(r)
@@ -548,115 +629,114 @@ async def run(args, tmp):
             or load["scheduler_ms"]["p99"] > 5
         ):
             raise RuntimeError("insufficient direct headroom")
-        with private_db(args) as name:
-            args.db = name
-            args.keys = tmp / "synthetic"
-            api, jwt = secrets.token_hex(32), secrets.token_hex(32)
-            await base._seed_db(
-                db_name=name,
-                mock_url=mock,
-                num_accounts=args.accounts,
-                api_key_secret=api,
-                jwt_secret=jwt,
-                keys_path=args.keys,
-                price_per_million="1",
-                fault_models=args.cases,
-                stream_usage=bool(args.frames),
-                single_project=args.single_project,
-            )
-            db, mon = await connect(name), await connect("postgres")
-            try:
-                await mon.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
-                await db.execute("UPDATE spend_accounting SET mode=$1 WHERE id", args.mode)
-                settings = dict(
-                    await db.fetch(
-                        "SELECT name,setting FROM pg_settings WHERE name=ANY($1)",
-                        [
-                            "fsync",
-                            "full_page_writes",
-                            "synchronous_commit",
-                            "server_version",
-                            "shared_buffers",
-                            "max_connections",
-                        ],
-                    )
-                )
-                if any(
-                    settings[k] != "on" for k in ("fsync", "full_page_writes", "synchronous_commit")
-                ):
-                    raise RuntimeError("durability disabled")
-                owners = await db.fetch("SELECT user_id,id,project_id FROM api_keys ORDER BY id")
-                if len(owners) != args.accounts:
-                    raise RuntimeError("seed mismatch")
-                if args.prefill:
-                    await db.execute(
-                        """INSERT INTO api_logs (request_id,model_id,provider,user_id,status_code,cost_usd,prompt_tokens,completion_tokens)
-                        SELECT 'synthetic-'||i,'bench-chat','mock','user-'||(i%1000),200,0.000017,16,1
-                        FROM generate_series(1,$1::int) i""",
-                        args.prefill,
-                    )
-                    await db.execute("ANALYZE api_logs")
-                if args.cases:
-                    from benchmark.throughput.cases import exercise
-
-                    proc, url, _ = base._start_gateway(tmp, name, api, jwt, args)
-                    try:
-                        subprocess.run(
-                            ["taskset", "-apc", args.gateway_cpu, str(proc.pid)],
-                            check=True,
-                            stdout=subprocess.DEVNULL,
-                        )
-                        cases = await exercise(
-                            db,
-                            url,
-                            mock,
-                            args.keys.read_text().splitlines(),
-                            list(owners),
-                            proc,
-                            get,
-                            counters,
-                        )
-                        (args.output / "cases.json").write_text(json.dumps(cases, indent=1))
-                    finally:
-                        base._terminate(proc)
-                    await db.execute("UPDATE api_keys SET budget_daily_usd=NULL")
-                gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args)
-                try:
-                    args.pid = gw_proc.pid
-                    subprocess.run(
-                        ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                    )
-                    (args.output / "config.json").write_text(
-                        json.dumps(
-                            dict(
-                                settings=settings,
-                                runtime=runtime,
-                                **{
-                                    k: v
-                                    for k, v in vars(args).items()
-                                    if k not in {"keys", "output", "pid", "db", "block"}
-                                },
-                            ),
-                            indent=1,
-                        )
-                    )
-                    for i, rate in enumerate(args.rates):
-                        for phase, sec in [("warm", args.warm), ("run", args.seconds)]:
-                            await trial(
-                                args, engine, mock, rate, sec, f"{phase}{i}", gw, db, mon, owners
-                            )
-                    (args.output / "auth-plan.json").write_text(
-                        json.dumps(await inspect_auth(name, db), indent=1)
-                    )
-                finally:
-                    base._terminate(gw_proc)
-            finally:
-                await db.close()
-                await mon.close()
+        if args.cases:
+            await _gateway_trials(args, tmp, engine, mock, faults=True)
+        await _gateway_trials(args, tmp, engine, mock, faults=False)
     finally:
         base._terminate(mock_proc)
+
+
+async def _gateway_trials(args, tmp, engine, mock, *, faults):
+    # A separate disposable database keeps the fault-only timeout, model
+    # catalog, quota edits and request history out of the measured workload.
+    with private_db(args) as name:
+        args.db = name
+        args.keys = tmp / "synthetic"
+        api, jwt = secrets.token_hex(32), secrets.token_hex(32)
+        await base._seed_db(
+            db_name=name,
+            mock_url=mock,
+            num_accounts=args.accounts,
+            api_key_secret=api,
+            jwt_secret=jwt,
+            keys_path=args.keys,
+            price_per_million="1",
+            fault_models=faults,
+            stream_usage=bool(args.frames),
+            single_project=args.single_project,
+        )
+        db, mon = await connect(name), await connect("postgres")
+        try:
+            await mon.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+            await db.execute("UPDATE spend_accounting SET mode=$1 WHERE id", args.mode)
+            settings = dict(
+                await db.fetch(
+                    "SELECT name,setting FROM pg_settings WHERE name=ANY($1)",
+                    [
+                        "fsync",
+                        "full_page_writes",
+                        "synchronous_commit",
+                        "server_version",
+                        "shared_buffers",
+                        "max_connections",
+                    ],
+                )
+            )
+            if any(
+                settings[k] != "on" for k in ("fsync", "full_page_writes", "synchronous_commit")
+            ):
+                raise RuntimeError("durability disabled")
+            owners = await db.fetch("SELECT user_id,id,project_id FROM api_keys ORDER BY id")
+            if len(owners) != args.accounts:
+                raise RuntimeError("seed mismatch")
+            if args.prefill and not faults:
+                await db.execute(
+                    """INSERT INTO api_logs (request_id,model_id,provider,user_id,status_code,cost_usd,prompt_tokens,completion_tokens)
+                    SELECT 'synthetic-'||i,'bench-chat','mock','user-'||(i%1000),200,0.000017,16,1
+                    FROM generate_series(1,$1::int) i""",
+                    args.prefill,
+                )
+                await db.execute("ANALYZE api_logs")
+            gw_proc, gw, runtime = base._start_gateway(tmp, name, api, jwt, args)
+            try:
+                args.pid = gw_proc.pid
+                subprocess.run(
+                    ["taskset", "-apc", args.gateway_cpu, str(args.pid)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+                if faults:
+                    from benchmark.throughput.cases import exercise
+
+                    cases = await exercise(
+                        db,
+                        gw,
+                        mock,
+                        args.keys.read_text().splitlines(),
+                        list(owners),
+                        gw_proc,
+                        get,
+                        counters,
+                    )
+                    (args.output / "cases.json").write_text(json.dumps(cases, indent=1))
+                    return
+                (args.output / "config.json").write_text(
+                    json.dumps(
+                        dict(
+                            settings=settings,
+                            runtime=runtime,
+                            **{
+                                k: v
+                                for k, v in vars(args).items()
+                                if k not in {"keys", "output", "pid", "db", "block"}
+                            },
+                        ),
+                        indent=1,
+                    )
+                )
+                for i, rate in enumerate(args.rates):
+                    for phase, sec in [("warm", args.warm), ("run", args.seconds)]:
+                        await trial(
+                            args, engine, mock, rate, sec, f"{phase}{i}", gw, db, mon, owners
+                        )
+                (args.output / "auth-plan.json").write_text(
+                    json.dumps(await inspect_auth(name, db), indent=1)
+                )
+            finally:
+                base._terminate(gw_proc)
+        finally:
+            await db.close()
+            await mon.close()
 
 
 def main():

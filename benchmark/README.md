@@ -42,3 +42,17 @@ reports for the direct mock baseline and gateway trials. The runner creates
 and removes a private PostgreSQL container for each invocation. It uses tmpfs
 by default. Pass `--disk` to measure disk-backed writes. Keep storage mode,
 CPU placement and workload settings fixed across comparisons.
+
+With `--cases`, the fault checks run in a separate disposable PostgreSQL
+container before the rate ladder. Inspect `cases.json` for per-case issues.
+The 1-second upstream deadline and quota edits apply only to those checks.
+
+`accounted` checks logs and settlement after drain. A client can time out
+while the gateway still completes or bills an interrupted request. Such a
+request can reconcile but never counts toward `complete`. A confirmed
+database refusal before upstream work can have no request log. Other
+unlogged 5xx responses fail the audit. The diagnostic `no-log` mode skips
+persistence checks and cannot qualify as a complete trial.
+
+Host disk rates use `disk_sample_s` from load start through drain. The extra
+wait for PostgreSQL statistics to refresh falls outside this interval.

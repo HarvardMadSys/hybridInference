@@ -8,6 +8,18 @@ import aiohttp
 from serving.utils.tokens import estimate_prompt_tokens_bounded
 
 
+async def _wait_for_close(get, mock, expected):
+    # Both requests must still be in flight when the worker receives SIGTERM.
+    for _ in range(100):
+        stats = await get(mock + "/__mock__/stats")
+        if stats["completed_streams"] or stats["client_disconnects"]:
+            return False
+        if stats["total_requests"] == expected:
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
 async def exercise(db, gw, mock, keys, owners, process, get, counters):
     """Check cancellation, retries, admission, backpressure and a graceful stop."""
     results = {}
@@ -41,6 +53,8 @@ async def exercise(db, gw, mock, keys, owners, process, get, counters):
                     return uid, res.status
             except TimeoutError:
                 return uid, 0
+            except aiohttp.ClientError:
+                return uid, -1
 
         async def check(case, ids):
             await get(mock + "/__mock__/drain")
@@ -55,13 +69,13 @@ async def exercise(db, gw, mock, keys, owners, process, get, counters):
                     await asyncio.sleep(0.4)
                     backlog = (await get(gw + "/__bench__/progress"))["logs"]
             if case == "close":
-                for _ in range(100):
-                    if (await get(mock + "/__mock__/stats"))["total_requests"]:
-                        break
-                    await asyncio.sleep(0.01)
-                process.terminate()
+                ready = await _wait_for_close(get, mock, len(ids))
+                if ready:
+                    process.terminate()
             replies = dict(await asyncio.gather(*tasks))
             if case == "close":
+                if not ready:
+                    process.terminate()
                 await asyncio.to_thread(process.wait, timeout=30)
             else:
                 await asyncio.sleep(0.6 if case.startswith("client") else 0.1)
@@ -87,6 +101,8 @@ async def exercise(db, gw, mock, keys, owners, process, get, counters):
             cut = case.startswith("client") and stats["client_disconnects"] == 1
             remaining = await db.fetchval("SELECT count(*) FROM spend_reservations")
             problems = Counter()
+            if case == "close" and not ready:
+                problems["close_not_in_flight"] += 1
             expected = Counter()
             n_requests = Counter()
             if case == "clientstream" and not cut:
@@ -115,7 +131,9 @@ async def exercise(db, gw, mock, keys, owners, process, get, counters):
                     "down": [500, 502, 503, 504],
                     "hot": [200, 429],
                 }.get(case, [200])
-                if http not in allowed:
+                if http == -1:
+                    problems["client_error"] += 1
+                elif http not in allowed:
                     problems["http"] += 1
                 cost = 17 if http == 200 else 0
                 if case == "retry":

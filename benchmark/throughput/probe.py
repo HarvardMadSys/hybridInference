@@ -10,6 +10,7 @@ from serving.servers.routers.completions_cost import CostTracker
 from serving.servers.routers.completions_logging import CompletionsLogger
 from serving.shared_spend import mode
 from serving.shared_spend.store import SharedSpendStore
+from serving.storage.pools import DatabaseBusyError
 from serving.storage.postgres_log import PostgresLogStore
 from serving.storage.postgres_operational import PostgresOperationalStore
 from serving.utils import context
@@ -25,6 +26,16 @@ def install(app, detail, skip_log):
     enqueued = {}
     timeline = []
     origin = perf_counter_ns()
+
+    busy = set()
+    cancelled = {}
+    busy_handler = app.exception_handlers[DatabaseBusyError]
+
+    async def refused(request, exc):
+        busy.add(request.headers.get("x-request-id"))
+        return await busy_handler(request, exc)
+
+    app.exception_handlers[DatabaseBusyError] = refused
 
     def time_async(owner, method, label):
         original = getattr(owner, method)
@@ -71,21 +82,37 @@ def install(app, detail, skip_log):
 
         PostgresLogStore.log_request = persist
 
-    if detail or skip_log:
-        schedule = CompletionsLogger.schedule_log
+    schedule = CompletionsLogger.schedule_log
 
-        def enqueue(self, request_id, log_data):
-            if not skip_log:
+    def enqueue(self, request_id, log_data):
+        # Keep only evidence of cancellation, even when persistence is disabled.
+        # The synthetic stream consists exclusively of numbered ASCII frames.
+        status = log_data.get("status_code")
+        if status in (499, 504):
+            metadata = log_data.get("metadata") or {}
+            response = log_data.get("response") or {}
+            choices = response.get("choices") or [{}]
+            message = choices[0].get("message") or {}
+            uid = metadata.get("client_request_id") or context.get().get("client_request_id")
+            if uid:
+                cancelled[uid] = {
+                    "status": status,
+                    "estimated": bool(metadata.get("usage_estimated")),
+                    "usage": bool(log_data.get("usage")),
+                    "chars": len(message.get("content") or ""),
+                }
+        if not skip_log:
+            if detail:
                 enqueued[request_id] = perf_counter_ns()
-                schedule(self, request_id, log_data)
+            schedule(self, request_id, log_data)
 
-        CompletionsLogger.schedule_log = enqueue
+    CompletionsLogger.schedule_log = enqueue
 
     @app.post("/__bench__/begin")
     async def begin():
         nonlocal origin
         origin = perf_counter_ns()
-        for collection in (samples, writes, charges, enqueued, timeline):
+        for collection in (samples, writes, charges, enqueued, timeline, busy, cancelled):
             collection.clear()
         return {"mode": mode.current()}
 
@@ -113,5 +140,12 @@ def install(app, detail, skip_log):
     @app.get("/__bench__/samples")
     async def snapshot():
         return JSONResponse(
-            {"us": samples, "writes": writes, "charges": charges, "timeline": timeline}
+            {
+                "us": samples,
+                "writes": writes,
+                "charges": charges,
+                "timeline": timeline,
+                "busy": list(busy),
+                "cancelled": cancelled,
+            }
         )
