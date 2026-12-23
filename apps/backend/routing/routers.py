@@ -2009,6 +2009,27 @@ class FixedRouter:
         with self._lock:
             return self._effective_routes_locked()
 
+    def effective_route_for_model(self, model_id: str) -> EffectiveRoute | None:
+        """Return the entry ``iter_effective_routes`` has for ``model_id``, or None.
+
+        Finds the entry as that scan does, not with ``routes[model_id]``: an
+        alias two models claim, or a removed canonical key, would name a
+        different one. Only this entry's weights are computed.
+        """
+        with self._lock:
+            canonical_model_id = self.canonical_id(model_id)
+            for route_key, route in self.routes.items():
+                if (
+                    route.published
+                    and (route.canonical_model_id or route_key) == canonical_model_id
+                ):
+                    return EffectiveRoute(
+                        route_key=route_key,
+                        canonical_model_id=canonical_model_id,
+                        adapters=tuple(self._get_effective_adapters(route_key, route)),
+                    )
+        return None
+
     def snapshot_for_transition(self, model_id: str) -> RouteTableSnapshot:
         """Capture published routes plus one staged canonical model privately."""
         with self._lock:

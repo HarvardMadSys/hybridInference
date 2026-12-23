@@ -139,6 +139,15 @@ def test_local_backend_without_a_scope_claims_every_endpoint() -> None:
 
 
 @pytest.mark.unit
+def test_a_scoped_local_backend_without_a_route_table_grants_nothing() -> None:
+    """An error here would be read as "no restriction" by the hybrid layer."""
+    backend = LocalBackend(RouteWiseRouter(), endpoint_scope={_LOCAL_ENDPOINT})
+
+    assert backend.dispatch_scope(_MODEL_ID) == frozenset()
+    assert backend.scope_endpoints({_LOCAL_ENDPOINT}, _MODEL_ID) == frozenset()
+
+
+@pytest.mark.unit
 def test_cloud_backend_role_cannot_be_implemented_without_ownership() -> None:
     """An incomplete cloud backend must fail at construction, not at feedback.
 
