@@ -175,6 +175,9 @@ import {
 } from '@/lib/api/admin';
 import type { ListProviderApiKeysResponse, ProviderRoute } from '@/lib/api/admin';
 import { chooseValue, openOptions } from '@/test-utils/select';
+// Loaded with next/dynamic: imported here so that no test waits for the chart library.
+import './NimbusDecisionsPanel';
+import './RoutewiseDecisionsPanel';
 import toast from 'react-hot-toast';
 import { APIError } from '@/lib/utils/errors';
 

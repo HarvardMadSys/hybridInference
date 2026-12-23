@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 
@@ -68,7 +69,6 @@ import { ROUTING_MODELS_PATH } from '@/components/features/admin/routingRoutes';
 import { APIError, getErrorMessage } from '@/lib/utils/errors';
 import { saveNimbusModel, type NimbusInstances } from '@/lib/api/nimbus';
 import { DecisionDisclosure } from './DecisionTimeline';
-import { NimbusDecisionsPanel } from './NimbusDecisionsPanel';
 import { NimbusLocalEngines, useNimbusModel } from './NimbusLocalEngines';
 import {
   NimbusRemoteSettings,
@@ -95,7 +95,6 @@ import {
   type DeclaredChoice,
 } from './RouteCapabilityFields';
 import type { OffloadQueueInfo } from './OffloadRoutePanel';
-import { RoutewiseDecisionsPanel } from './RoutewiseDecisionsPanel';
 import {
   OPENROUTER_PROVIDER_AUTO,
   openRouterProviderLabel,
@@ -106,6 +105,20 @@ import {
   routeTargetLabel,
 } from './routeTargetLabel';
 import { Select } from '@/components/ui/Select';
+
+// The two panels carry the recharts bundle, and most models show neither.
+const NimbusDecisionsPanel = dynamic(
+  () => import('./NimbusDecisionsPanel').then((m) => m.NimbusDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+const RoutewiseDecisionsPanel = dynamic(
+  () => import('./RoutewiseDecisionsPanel').then((m) => m.RoutewiseDecisionsPanel),
+  { ssr: false, loading: () => <DecisionsLoading /> },
+);
+
+function DecisionsLoading() {
+  return <div className="h-[280px] animate-pulse rounded-lg bg-gray-50" />;
+}
 
 type RouteForm = {
   upstreamProvider: string;

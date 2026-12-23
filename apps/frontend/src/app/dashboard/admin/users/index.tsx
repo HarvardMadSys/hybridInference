@@ -266,9 +266,14 @@ export default function UsersTab() {
   const userIds = users.map((u) => u.id);
   const histQuery = useBulkCostHistory(userIds, 7, density === 'comfortable');
   const costHistories = histQuery.data ?? {};
-  const turnQuery = useBulkTurnAverages(userIds);
+  // The figures of a hidden column are not fetched, nor before the saved choice is known.
+  const columnShown = (id: ColumnId) => hiddenColumnsLoaded && !hiddenColumns.includes(id);
+  const turnQuery = useBulkTurnAverages(
+    userIds,
+    columnShown('avgTurns') || columnShown('avgUserTurns'),
+  );
   const turnAverages = turnQuery.data ?? {};
-  const askQuestionQuery = useBulkAskQuestionFractions(userIds);
+  const askQuestionQuery = useBulkAskQuestionFractions(userIds, columnShown('askQuestion'));
   const askQuestionFractions = askQuestionQuery.data ?? {};
   // Labels show only in the comfortable view, so the compact one need not fetch them.
   const labelsQuery = useBulkUserLabels(userIds, density === 'comfortable');

@@ -22,6 +22,7 @@ import { Markdown } from '@/components/ui/Markdown';
 import { Select } from '@/components/ui/Select';
 import { config } from '@/config/env';
 import { fetchWithAuth, jsonOrThrow } from '@/lib/api/client';
+import { drawInterval } from '@/lib/utils/drawInterval';
 import { sortModelsById } from '@/lib/utils/modelOrder';
 import { ModelPicker, type PlaygroundModel } from './ModelPicker';
 import {
@@ -611,6 +612,9 @@ export default function PlaygroundPage() {
     routing: RoutingInfo | null;
     toolCalls: ToolCallDelta[];
     raf: number | null;
+    /** Characters of the reply so far, and when it was last drawn. */
+    length: number;
+    drawnAt: number;
   }
 
   const flushDelta = useCallback(
@@ -646,8 +650,14 @@ export default function PlaygroundPage() {
   const scheduleFlush = useCallback(
     (sessionId: string, turn: TurnDeltas) => {
       if (turn.raf !== null) return;
-      turn.raf = requestAnimationFrame(() => {
+      const draw = () => {
+        const now = performance.now();
+        if (now - turn.drawnAt < drawInterval(turn.length)) {
+          turn.raf = requestAnimationFrame(draw);
+          return;
+        }
         turn.raf = null;
+        turn.drawnAt = now;
         flushDelta(sessionId, turn);
         // Only the session the reader is looking at follows the stream: a
         // background turn still lands its deltas in its own session, but it
@@ -657,7 +667,8 @@ export default function PlaygroundPage() {
         if (visibleSessionRef.current === sessionId) {
           scrollDown('auto');
         }
-      });
+      };
+      turn.raf = requestAnimationFrame(draw);
     },
     [flushDelta, scrollDown],
   );
@@ -816,6 +827,8 @@ export default function PlaygroundPage() {
         routing: null,
         toolCalls: [],
         raf: null,
+        length: 0,
+        drawnAt: 0,
       };
       let sawToolCall = false;
       const timing = {
@@ -931,6 +944,7 @@ export default function PlaygroundPage() {
               }
               if (event.content) {
                 turn.content += event.content;
+                turn.length += event.content.length;
                 scheduleFlush(turnSessionId, turn);
               }
               if (event.reasoning) {
@@ -1143,33 +1157,37 @@ export default function PlaygroundPage() {
   const codeBase =
     branding.exampleApiBase || (isAbsoluteUrl(config.apiBase) ? config.apiBase : pageOrigin);
   const showCode = !branding.exampleHidden;
-  const typedHistory = input.trim()
-    ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
-    : requestHistory(msgs);
-  // Nothing to send yet: the snippet shows a sample question and says so,
-  // rather than an empty `messages` list described as your own request.
-  const codeIsSample = typedHistory.length === 0;
-  const codeHistory = codeIsSample
-    ? [{ role: 'user' as const, content: 'Hello! What can you help me with?' }]
-    : typedHistory;
-  const codeText = buildCode(
-    codeLang,
-    sessionApi,
-    codeBase,
-    {
-      model: modelId || 'your-model-id',
-      history: codeHistory,
-      systemPrompt: sysPrompt,
-      temperature: temp,
-      maxTokens: maxTok,
-      reasoningEffort,
-      provider: selectedProvider,
-      tools: toolDefs,
-    },
-    branding.exampleApiKeyEnvVar,
-  );
+  // Built only while the dialog shows it: it serialises the whole conversation.
+  const buildCodeView = () => {
+    const typedHistory = input.trim()
+      ? [...requestHistory(msgs), { role: 'user' as const, content: input.trim() }]
+      : requestHistory(msgs);
+    // Nothing to send yet: the snippet shows a sample question and says so,
+    // rather than an empty `messages` list described as your own request.
+    const isSample = typedHistory.length === 0;
+    const text = buildCode(
+      codeLang,
+      sessionApi,
+      codeBase,
+      {
+        model: modelId || 'your-model-id',
+        history: isSample
+          ? [{ role: 'user' as const, content: 'Hello! What can you help me with?' }]
+          : typedHistory,
+        systemPrompt: sysPrompt,
+        temperature: temp,
+        maxTokens: maxTok,
+        reasoningEffort,
+        provider: selectedProvider,
+        tools: toolDefs,
+      },
+      branding.exampleApiKeyEnvVar,
+    );
+    return { text, isSample };
+  };
+  const codeView = codeOpen ? buildCodeView() : null;
   const copyCode = async () => {
-    setCodeCopied(await copyToClipboard(codeText));
+    if (codeView) setCodeCopied(await copyToClipboard(codeView.text));
   };
 
   return (
@@ -2257,7 +2275,7 @@ export default function PlaygroundPage() {
           <McpConnectDialog onClose={closeMcpDialog} onConnect={connectMcpServer} />
         )}
 
-        {codeOpen && (
+        {codeView && (
           <div
             className="fixed inset-0 !m-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[10vh]"
             role="presentation"
@@ -2277,7 +2295,7 @@ export default function PlaygroundPage() {
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-gray-900">View code</h2>
                   <p className="mt-0.5 text-xs text-gray-500">
-                    {codeIsSample
+                    {codeView.isSample
                       ? 'A sample request against the public API, using your own key. Send a message and it shows your own.'
                       : 'The same request against the public API, using your own key.'}
                   </p>
@@ -2348,7 +2366,7 @@ export default function PlaygroundPage() {
                 aria-labelledby={`code-language-${codeLang}`}
                 className="min-h-0 flex-1 overflow-auto bg-gray-50 p-4"
               >
-                <CodeBlock code={codeText} language={codeLang} />
+                <CodeBlock code={codeView.text} language={codeLang} />
               </div>
               <div className="flex items-center justify-between gap-3 border-t border-gray-100 px-5 py-3">
                 <span className="min-w-0 text-[11px] leading-4 text-gray-500">
