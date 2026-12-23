@@ -133,6 +133,11 @@ def pytest_configure(config: pytest.Config) -> None:
 
     os.environ["ERASURE_FENCE_SECRET"] = FENCE_SECRET
 
+    # Before any test builds an app: route compilation is shared between apps.
+    from tests.fixtures import route_contexts
+
+    route_contexts.install()
+
 
 def pytest_sessionstart(session: pytest.Session) -> None:
     if hasattr(session.config, "workerinput"):
