@@ -245,6 +245,7 @@ class UserConcurrencyLimiter:
                     "event": "concurrency_rejected",
                     "user_id": user_id,
                     "role": label,
+                    "limit": slot.capacity,
                 },
             )
         return granted, slot.capacity, label
@@ -893,15 +894,6 @@ async def enforce_user_concurrency(
         if intake_key is not None:
             limiter.release(intake_key)
     if not granted:
-        logger.info(
-            "per-user concurrency limit hit",
-            extra={
-                "user_id": user_id,
-                "role": role_label,
-                "limit": limit,
-                "route": request.url.path,
-            },
-        )
         detached_tasks.rejection_log(  # its row is written after the 4xx is sent
             log_rejection(
                 request=request,

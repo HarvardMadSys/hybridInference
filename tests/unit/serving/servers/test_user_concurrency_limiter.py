@@ -1,6 +1,7 @@
 """Unit tests for UserConcurrencyLimiter and _UserSlot."""
 
 import asyncio
+import logging
 
 import pytest
 
@@ -92,3 +93,15 @@ def test_user_slot_zero_capacity_never_rejects():
     for _ in range(1000):
         assert slot.try_acquire() is True
     assert slot.in_use == 1000
+
+
+async def test_a_refusal_logs_one_line_with_the_limit(caplog):
+    limiter = _limiter()
+    await limiter.try_acquire("u1", "free", False)
+    with caplog.at_level(logging.INFO, logger="serving.servers.concurrency"):
+        granted, _, _ = await limiter.try_acquire("u1", "free", False)
+
+    assert granted is False
+    [record] = caplog.records
+    assert record.getMessage() == "concurrency_rejected"
+    assert (record.user_id, record.role, record.limit) == ("u1", "free", 1)
