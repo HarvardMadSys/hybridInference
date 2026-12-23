@@ -6,10 +6,7 @@ from typing import Any
 
 import pytest
 
-from routing.route_scope import (
-    endpoint_ids_in_view,
-    scope_view_for_endpoints,
-)
+from routing.route_scope import RouteScopeView
 from routing.route_table import RouteTableView
 from routing.routers import FixedRouter
 
@@ -48,7 +45,7 @@ def test_scope_view_filters_adapters_and_drops_empty_routes() -> None:
     other = _adapter("other:cloud-api", provider="zai")
     table = _table(("model", [local, cloud]), ("other", [other]))
 
-    view = scope_view_for_endpoints(table, {"model:cloud-api"})
+    view = RouteScopeView(table, filter=lambda adapter, _weight: adapter is cloud)
     snapshot = view.iter_effective_routes()
 
     assert isinstance(view, RouteTableView)
@@ -68,24 +65,9 @@ def test_scope_view_narrows_to_the_declared_model_scope() -> None:
         ("model-b", [_adapter("model-b:cloud-api")]),
     )
 
-    view = scope_view_for_endpoints(
-        table,
-        {"model-a:cloud-api", "model-b:cloud-api"},
-        model_scope={"model-a"},
-    )
+    view = RouteScopeView(table, filter=lambda _adapter, _weight: True, model_scope={"model-a"})
 
     assert view.model_scope == frozenset({"model-a"})
     assert [route.canonical_model_id for route in view.iter_effective_routes()] == ["model-a"]
     assert view.includes_model("model-a")
     assert not view.includes_model("model-b")
-
-
-@pytest.mark.unit
-def test_scope_view_narrows_endpoint_ids_to_the_declared_range() -> None:
-    local = _adapter("model:local-12003", provider="local")
-    cloud = _adapter("model:cloud-api", provider="zai")
-    table = _table(("model", [local, cloud]))
-
-    view = scope_view_for_endpoints(table, {"model:cloud-api"})
-
-    assert endpoint_ids_in_view(view) == frozenset({"model:cloud-api"})

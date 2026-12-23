@@ -1,6 +1,6 @@
 """Effective ``state_changes`` alert policy, applied once at startup.
 
-The ``rules:`` block of ``alerts.yaml`` is read by ``AlertEngine``, which owns
+The ``rules:`` block of the alert rules is read by ``AlertEngine``, which owns
 the rules it configures. The ``state_changes:`` block has no such owner: both
 alerts it configures are raised from outside the engine — ``circuit_open`` by
 the breaker in ``routing/endpoint_health.py``, ``db_disconnect`` by the health
@@ -15,7 +15,7 @@ Module-level rather than threaded through constructors because the breakers are
 created per endpoint across the routing layer, long after config is loaded, and
 the policy is deployment-wide by definition.
 
-Defaults are the pydantic models' own, so a deployment with no ``alerts.yaml``
+Defaults are the pydantic models' own, so a deployment with no alert rules
 behaves exactly as it did before.
 
 Applied once at startup and not re-read: a config change takes effect on the

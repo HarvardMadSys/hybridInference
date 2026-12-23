@@ -298,12 +298,21 @@ function isHistory(value: unknown): value is OpenInfraHistory {
   );
 }
 
+/**
+ * How long one read may take. The page asks again only once a read has
+ * answered, so a connection that hangs must not hold its refreshes forever.
+ */
+const READ_TIMEOUT_MS = 60_000;
+
 async function getDocument<T>(
   path: string,
   valid: (value: unknown) => value is T,
 ): Promise<OpenInfraResult<T>> {
   try {
-    const resp = await fetch(`${API_BASE}${path}`, { headers: { Accept: 'application/json' } });
+    const resp = await fetch(`${API_BASE}${path}`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    });
     // The deployment does not publish the page.
     if (resp.status === 404) return { status: 'unavailable' };
     if (!resp.ok) return { status: 'error' };
@@ -391,6 +400,7 @@ export async function getOpenInfraHistory(
     try {
       const resp = await fetchWithAuth(API_BASE, `/admin/openinfra/history?${query.toString()}`, {
         headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(READ_TIMEOUT_MS),
       });
       // The session ended, or the account is no longer an administrator.
       if (resp.status === 401 || resp.status === 403) return { status: 'admin' };
@@ -408,6 +418,7 @@ export async function getOpenInfraHistory(
   try {
     const resp = await fetch(`${API_BASE}/public-openinfra/history?${query.toString()}`, {
       headers,
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });
     if (resp.status === 401) return { status: 'password' };
     if (resp.status === 403) {

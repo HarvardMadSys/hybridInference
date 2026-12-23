@@ -2,7 +2,7 @@
 
 Seeds registrations (``admin_audit_log``), sign-ins (``login_events``),
 requests (``api_logs``), multi-account browsers and email aliases in a schema
-of their own, and runs :func:`serving.analytics.duplicate_accounts.scan_duplicate_accounts`
+of their own, and runs :func:`serving.analytics.duplicate_accounts.gather_duplicate_scan`
 over them: the queries, the row mapping and the hour-by-hour read for the
 accounts a link reaches.
 """
@@ -19,7 +19,7 @@ import pytest_asyncio
 
 from migrations.baseline.api_logs import ensure_api_logs_schema
 from serving.analytics import duplicate_accounts
-from serving.analytics.duplicate_accounts import scan_duplicate_accounts
+from serving.analytics.duplicate_accounts import gather_duplicate_scan
 from serving.storage.postgres_log import PostgresLogStore
 from tests.fixtures import postgres
 from tests.fixtures.accounting_schema import add_native_columns
@@ -195,7 +195,7 @@ def _evidence(group):
 
 async def test_the_scan_reads_every_kind_of_evidence(pool):
     async with pool.acquire() as conn:
-        report = await scan_duplicate_accounts(conn, days=14, now=NOW)
+        report = (await gather_duplicate_scan(conn, days=14, now=NOW)).report()
 
     assert sorted(group["user_ids"] for group in report["groups"]) == [
         ["alias-a", "alias-b"],
@@ -232,7 +232,7 @@ async def test_the_scan_reads_every_kind_of_evidence(pool):
 
 async def test_the_scan_leaves_out_what_is_not_a_persons_own(pool):
     async with pool.acquire() as conn:
-        report = await scan_duplicate_accounts(conn, days=14, now=NOW)
+        report = (await gather_duplicate_scan(conn, days=14, now=NOW)).report()
 
     linked = {user_id for group in report["groups"] for user_id in group["user_ids"]}
     # The admin and the admin-created service account share HOME but are the
@@ -246,7 +246,7 @@ async def test_the_scan_leaves_out_what_is_not_a_persons_own(pool):
 
 async def test_a_short_window_drops_older_evidence(pool):
     async with pool.acquire() as conn:
-        report = await scan_duplicate_accounts(conn, days=1, now=NOW)
+        report = (await gather_duplicate_scan(conn, days=1, now=NOW)).report()
 
     # The registrations are two days old, the shared hours but one are older
     # than a day, and alias-a was last active 30 hours ago. The browser holds:
@@ -276,7 +276,7 @@ async def test_a_scan_is_one_read_only_snapshot_within_its_budget(pool, monkeypa
     async with pool.acquire() as conn:
         before = await conn.fetchval("SHOW statement_timeout")
         with pytest.raises(asyncpg.QueryCanceledError):
-            await scan_duplicate_accounts(conn, days=14, now=NOW, budget_sec=0.5)
+            await gather_duplicate_scan(conn, days=14, now=NOW, budget_sec=0.5)
         # The timeout was local to the scan's transaction.
         assert await conn.fetchval("SHOW statement_timeout") == before
 
@@ -290,5 +290,5 @@ async def test_a_scan_cannot_write(pool, monkeypatch):
     )
     async with pool.acquire() as conn:
         with pytest.raises(asyncpg.ReadOnlySQLTransactionError):
-            await scan_duplicate_accounts(conn, days=14, now=NOW)
+            await gather_duplicate_scan(conn, days=14, now=NOW)
         assert await conn.fetchval("SELECT count(*) FROM users WHERE id = 'intruder'") == 0

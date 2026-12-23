@@ -17,7 +17,7 @@ import { useFormatter } from '@/lib/i18n/useFormatter';
 import { fill } from '@/lib/utils/interpolate';
 
 import { consoleTypeLabel, formatBytes, formatTime } from './batchText';
-import { draftOverrides, type CreateDraft } from './createDraft';
+import { draftOverrides, fileModelUsable, type CreateDraft } from './createDraft';
 import { errorReportFile, saveText } from './errorReport';
 import { FormatExample } from './FormatExample';
 
@@ -487,12 +487,7 @@ export function ConfigureStep({
   const fmt = useFormatter();
   const base = useId();
   const fileModels = identified.detected.models;
-  const fileModelUsable =
-    fileModels.length > 0 &&
-    identified.detected.model_unset_rows === 0 &&
-    identified.detected.models_other_rows === 0 &&
-    fileModels.every((model) => model.available) &&
-    new Set(fileModels.map((model) => model.canonical)).size === 1;
+  const usable = fileModelUsable(identified);
   const chosen = models.find((model) => model.id === draft.model);
   const effectiveModel =
     draft.modelMode === 'override'
@@ -518,7 +513,7 @@ export function ConfigureStep({
   const others = Object.entries(identified.other_params);
   const otherParamsOtherRows = identified.other_params_other_rows;
   const nameInvalid = !draft.name.trim() || draft.name.length > 128;
-  const modelMissing = draft.modelMode === 'override' ? !draft.model : !fileModelUsable;
+  const modelMissing = draft.modelMode === 'override' ? !draft.model : !usable;
   return (
     <StepCard title={t('batches.create.step.configure', 'Configure')}>
       <div className="grid gap-4 sm:grid-cols-2">
@@ -563,11 +558,11 @@ export function ConfigureStep({
             type="radio"
             name={`${base}-model`}
             checked={draft.modelMode === 'file'}
-            disabled={!fileModelUsable}
+            disabled={!usable}
             onChange={() => update({ modelMode: 'file' })}
             className="mt-0.5"
           />
-          {fileModelUsable
+          {usable
             ? fill(t('batches.create.model_file', "Use the file's model ({model})"), {
                 model: fileModels[0]?.canonical ?? '',
               })

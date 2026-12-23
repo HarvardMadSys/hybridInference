@@ -40,7 +40,14 @@ doesn't ask again.
 For a research dataset, export from Admin → Recent Requests with
 **Research consent only** (`research_consent=true` on `/admin/export/requests`).
 It includes only the requests each account sent at or after its consent, and
-identifies accounts by id alone, without name or email.
+identifies accounts by id alone, without name or email. With **Include
+prompt & response**, it also leaves out client addresses, user agents, session,
+key and project ids, and the request fields in which a client names its own
+users (such as `user` and `metadata`).
+
+Prompt, response, tool and error text is not sanitised: it goes out as stored,
+with any names, addresses or secrets it contains. Review and clean it before you
+share the dataset.
 
 ## Configuration-only customization
 

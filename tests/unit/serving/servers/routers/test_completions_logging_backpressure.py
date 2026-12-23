@@ -401,10 +401,9 @@ async def test_fixed_pool_drains_concurrent_rows_faster_than_one_writer():
 async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatch):
     """`/v1/messages` no longer creates its own unbounded logging task.
 
-    The helper still accepts a store for compatibility with direct callers,
-    but when the route supplies the shared CompletionsLogger its payload must
-    go through the same bounded queue and shutdown drain as chat and
-    embeddings. The quota cost increment stays outside this assertion.
+    Its payload goes through the shared CompletionsLogger: the same bounded
+    queue and shutdown drain as chat and embeddings. The quota cost increment
+    stays outside this assertion.
     """
     from serving.servers.routers import anthropic_messages as amod
 
@@ -420,7 +419,6 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
 
     monkeypatch.setattr(amod.asyncio, "create_task", _capture_create_task)
     amod._schedule_log_store_task(
-        store,
         request_id="amsg-1",
         model_id="claude",
         provider="anthropic",
@@ -458,8 +456,8 @@ async def test_messages_surface_uses_bounded_queue_and_shutdown_drain(monkeypatc
         error=None,
         request_payload=None,
     )
-    # Every task was a fixed-pool request-log worker; the Messages helper's
-    # legacy one-off task branch created none.
+    # Every task was a fixed-pool request-log worker; the Messages helper
+    # created none of its own.
     assert 1 <= len(created) <= _LOG_WORKERS
     assert all(task.get_name().startswith("request_log_worker") for task in created)
 
@@ -472,7 +470,6 @@ async def test_messages_stream_log_survives_shutdown_before_store_cleanup():
     store = _store()
     cl = CompletionsLogger(log_store=store)
     amod._schedule_log_store_task(
-        store,
         request_id="amsg-stream",
         model_id="claude",
         provider="anthropic",

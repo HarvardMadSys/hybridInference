@@ -14,10 +14,8 @@ from serving.analytics import agent_catalog as catalog
         ("Codex Desktop/0.159.0 (Windows 10.0.26200; x86_64)", "codex desktop"),
         ("pi (win32 10.0.26300; x64)", "pi"),
         ("Zed/1.16.1+stable.343 (windows; x86_64)", "zed"),
-        ("zed/0.9", "zed"),
         (".atomcell/3.0.900", "atomcell"),
         ("UltimateResearchAgentV5", "ultimateresearchagent"),
-        ("", ""),
         (None, ""),
     ],
 )

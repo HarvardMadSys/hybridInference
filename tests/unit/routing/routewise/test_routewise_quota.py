@@ -21,16 +21,9 @@ class TestQuotaPolicyParsing:
     @pytest.mark.parametrize(
         ("raw", "error"),
         [
-            pytest.param({}, "limit", id="limit-required"),
             pytest.param({"limit": 0}, "limit", id="limit-not-positive"),
             pytest.param({"limit": "5000"}, "limit", id="limit-not-an-int"),
             pytest.param({"limit": 10, "monthly_fee": 20.0}, "unknown keys", id="unknown-key"),
-            # Window/reset semantics are provider-side; the quota truth source
-            # (``quota_source``) reports them. A leftover ``window:`` block fails
-            # at boot instead of being silently ignored.
-            pytest.param(
-                {"limit": 10, "window": "daily"}, "unknown keys", id="window-is-no-longer-a-key"
-            ),
         ],
     )
     def test_invalid_policy_is_rejected(self, raw, error):

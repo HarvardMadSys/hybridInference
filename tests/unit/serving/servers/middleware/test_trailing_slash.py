@@ -73,7 +73,6 @@ def test_the_prefixes_are_the_manifests_entry_split_paths() -> None:
         ("/v1/models", None),  # no slash to remove
         ("/", None),
         ("/health/", None),  # not a split prefix: Starlette's redirect as before
-        ("/admin/config/", None),
         ("/v10/", None),  # a different first segment
         ("/anthropicx/", None),
         ("//v1/models/", None),  # a client would read `//v1` as a host

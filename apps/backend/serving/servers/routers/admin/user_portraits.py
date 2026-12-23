@@ -64,8 +64,6 @@ router = APIRouter(prefix="/admin")
 
 #: How far back a manual run may go; ``api_logs`` rarely keeps more.
 MAX_RUN_AGE_DAYS = 31
-#: A run that started this recently and has not finished is taken as running.
-RUNNING_FOR = timedelta(hours=3)
 
 #: Manual runs in flight in this process, kept so they are not collected.
 _RUN_TASKS: set[asyncio.Task[Any]] = set()
@@ -162,6 +160,7 @@ async def list_user_portrait_runs(
 ) -> list[UserPortraitRun]:
     """The most recent days' sweeps, newest first."""
     async with require_db_pool(pool).acquire() as conn:
+        await portraits.close_interrupted_runs(conn)
         rows = await conn.fetch(
             "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
             "triggered_by, error FROM user_portrait_runs ORDER BY day DESC LIMIT $1",
@@ -185,6 +184,7 @@ async def list_user_portraits(
             )
         if day is None:
             day = datetime.now(UTC).date()
+        await portraits.close_interrupted_runs(conn)
         run = await conn.fetchrow(
             "SELECT day, started_at, finished_at, users_total, users_done, users_failed, "
             "triggered_by, error FROM user_portrait_runs WHERE day = $1",
@@ -373,13 +373,14 @@ async def run_user_portraits(
         engine = await portraits.analysis_engine(conn, config)
         if engine.problem:
             raise HTTPException(400, engine.problem)
-        running = await conn.fetchval(
-            "SELECT day FROM user_portrait_runs WHERE finished_at IS NULL "
-            "AND started_at > NOW() - $1::interval ORDER BY started_at DESC LIMIT 1",
-            RUNNING_FOR,
-        )
-    if running is not None:
-        raise HTTPException(409, f"A sweep of {running.isoformat()} is still running.")
+        if await portraits.sweep_running(conn):
+            swept = await conn.fetchval(
+                "SELECT day FROM user_portrait_runs WHERE finished_at IS NULL "
+                "ORDER BY started_at DESC LIMIT 1"
+            )
+            # A sweep that has just started has no row yet.
+            of_day = f" of {swept.isoformat()}" if swept else ""
+            raise HTTPException(409, f"A sweep{of_day} is still running.")
 
     await log_admin_action(
         op_store,

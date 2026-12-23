@@ -8,6 +8,8 @@ by ``tests/integration/serving/analytics/test_duplicate_accounts_postgres.py``.
 
 from __future__ import annotations
 
+import threading
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from typing import Any
@@ -668,3 +670,70 @@ async def test_no_statement_starts_once_the_budget_is_spent() -> None:
         await dup._budgeted(conn, 0.0)("SELECT 1")
 
     assert conn.executed == []
+
+
+def test_an_address_repeated_in_many_rows_is_parsed_once_per_pass(monkeypatch) -> None:
+    parsed: list[str | None] = []
+
+    def address_key(raw: str | None) -> str | None:
+        parsed.append(raw)
+        return raw
+
+    monkeypatch.setattr(dup, "address_key", address_key)
+    scan = DuplicateAccountScan(
+        _accounts("a", "b"),
+        signups=[("a", HOME, NOW), ("b", HOME, NOW)],
+        requests=[("a", HOME, 5), ("b", HOME, 5), ("a", None, 5), ("b", None, 5)],
+    )
+    assert parsed == [HOME, None]
+
+    parsed.clear()
+    scan.add_activity(hours=[*_hours("a", HOME, *range(50)), *_hours("b", HOME, *range(50))])
+    assert parsed == [HOME]
+    assert "co_active" in _kinds(scan, "a", "b")
+
+
+def test_a_report_reads_the_links_as_often_for_many_groups_as_for_one() -> None:
+    class Pairs(dict):
+        reads = 0
+
+        def __iter__(self):
+            Pairs.reads += 1
+            return super().__iter__()
+
+    def reads(groups: int) -> int:
+        accounts = _accounts(*(f"u{i}" for i in range(2 * groups)))
+        scan = DuplicateAccountScan(
+            accounts, signups=[(f"u{i}", f"198.51.100.{i // 2}", NOW) for i in range(2 * groups)]
+        )
+        scan.pairs = Pairs(scan.pairs)
+        Pairs.reads = 0
+        assert len(_groups(scan)) == groups
+        return Pairs.reads
+
+    assert reads(20) == reads(1)
+
+
+async def test_the_activity_is_added_off_the_event_loop_after_the_transaction(monkeypatch) -> None:
+    in_transaction = False
+    added: list[tuple[bool, bool]] = []
+
+    class Conn(_Conn):
+        @asynccontextmanager
+        async def transaction(self, **_kwargs: Any) -> Any:
+            nonlocal in_transaction
+            in_transaction = True
+            yield
+            in_transaction = False
+
+    add_activity = DuplicateAccountScan.add_activity
+
+    def watched(self: DuplicateAccountScan, **kwargs: Any) -> None:
+        added.append((in_transaction, threading.current_thread() is threading.main_thread()))
+        add_activity(self, **kwargs)
+
+    monkeypatch.setattr(DuplicateAccountScan, "add_activity", watched)
+    window = await dup.gather_duplicate_scan(Conn(), now=NOW)
+
+    assert added == [(False, False)]
+    assert window.report()["groups"] == []

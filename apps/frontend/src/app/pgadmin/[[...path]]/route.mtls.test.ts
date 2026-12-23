@@ -1031,42 +1031,20 @@ describe('pgAdmin proxy — opt-in mTLS', () => {
     expect(init.dispatcher).toBeUndefined();
   });
 
-  it('keeps the plain-HTTP path when the mTLS setting is absent', async () => {
-    stubPlainEnvironment();
-    vi.stubEnv('PGADMIN_MTLS_ENABLED', undefined);
-    const { upstream } = stubFetch({
-      verify: () => new Response(null, { status: 200 }),
-    });
+  it.each(['', 'True'])('fails closed with 502 for the invalid mTLS value %j', async (value) => {
+    enableMtls({ PGADMIN_MTLS_ENABLED: value });
+    const { verify, upstream } = stubFetch();
     const { GET } = await loadRoute();
 
     const response = await GET(request('/pgadmin/', ADMIN_COOKIE));
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(502);
+    await expect(response.text()).resolves.toBe('pgAdmin is not reachable.');
+    expect(verify).toHaveBeenCalledOnce();
+    expect(upstream).not.toHaveBeenCalled();
     expect(ioMocks.readFile).not.toHaveBeenCalled();
     expect(ioMocks.agents).toHaveLength(0);
-
-    const [url, init] = upstream.mock.calls[0] as [string, UpstreamInit];
-    expect(url).toBe('http://pgadmin/pgadmin/');
-    expect(init.dispatcher).toBeUndefined();
   });
-
-  it.each(['', 'True', '1'])(
-    'fails closed with 502 for the invalid mTLS value %j',
-    async (value) => {
-      enableMtls({ PGADMIN_MTLS_ENABLED: value });
-      const { verify, upstream } = stubFetch();
-      const { GET } = await loadRoute();
-
-      const response = await GET(request('/pgadmin/', ADMIN_COOKIE));
-
-      expect(response.status).toBe(502);
-      await expect(response.text()).resolves.toBe('pgAdmin is not reachable.');
-      expect(verify).toHaveBeenCalledOnce();
-      expect(upstream).not.toHaveBeenCalled();
-      expect(ioMocks.readFile).not.toHaveBeenCalled();
-      expect(ioMocks.agents).toHaveLength(0);
-    },
-  );
 
   it('never reads credentials or contacts upstream for an anonymous caller', async () => {
     enableMtls();

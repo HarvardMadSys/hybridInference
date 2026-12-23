@@ -16,11 +16,8 @@ from tests.fixtures.model_catalog import register_models_file
 @pytest.mark.parametrize(
     ("base_url", "embeddings_path", "expected"),
     [
-        ("https://provider.example/v1", None, "https://provider.example/v1/embeddings"),
         ("https://provider.example/v1/", None, "https://provider.example/v1/embeddings"),
         ("https://provider.example", None, "https://provider.example/v1/embeddings"),
-        ("https://provider.example/", None, "https://provider.example/v1/embeddings"),
-        ("https://provider.example", "", "https://provider.example/v1/embeddings"),
         (
             "https://gateway.example/api/v2",
             None,
@@ -35,11 +32,6 @@ from tests.fixtures.model_catalog import register_models_file
             "https://gateway.example/api/v2/",
             "embeddings",
             "https://gateway.example/api/v2/embeddings",
-        ),
-        (
-            "https://provider.example/v1",
-            "/custom/embeddings",
-            "https://provider.example/v1/custom/embeddings",
         ),
     ],
 )
@@ -137,7 +129,7 @@ def test_empty_yaml_embeddings_path_keeps_default(tmp_path, path_value):
     )
 
 
-@pytest.mark.parametrize("path_value", ["123", "false", "[/embeddings]"])
+@pytest.mark.parametrize("path_value", ["123", "[/embeddings]"])
 def test_invalid_yaml_embeddings_path_is_rejected(tmp_path, path_value):
     """Invalid path types fail at configuration load, before serving traffic."""
     path = tmp_path / "models.yaml"

@@ -8,7 +8,7 @@ All three send sampled user prompts, or text derived from them, to the engine yo
 
 ## What runs the analyses
 
-Choose one engine for all three in **Admin → Settings → Usage Insights**:
+Choose one engine for all three under **Usage Insights** in **Admin → Settings → Analytics**:
 
 | Engine | What it calls |
 |---|---|

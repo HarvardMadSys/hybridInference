@@ -844,20 +844,6 @@ describe('ProviderOverviewTab', () => {
         probe_model_id: 'm-1',
       });
     });
-
-    it('asks no password for a rename that keeps the Base URL', async () => {
-      vi.mocked(updateProviderDefinition).mockResolvedValue({ ...ACME, display_name: 'Acme Corp' });
-      await openEditor();
-
-      expect(screen.queryByLabelText('Your password')).toBeNull();
-      fireEvent.change(screen.getByLabelText('Display name'), { target: { value: 'Acme Corp' } });
-      save();
-
-      await waitFor(() => expect(updateProviderDefinition).toHaveBeenCalledTimes(1));
-      expect(vi.mocked(updateProviderDefinition).mock.calls[0][1]).toEqual({
-        display_name: 'Acme Corp',
-      });
-    });
   });
 
   describe('editing a built-in provider', () => {

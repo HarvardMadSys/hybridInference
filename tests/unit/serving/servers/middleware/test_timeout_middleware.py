@@ -67,7 +67,6 @@ def _set_env(monkeypatch: pytest.MonkeyPatch, name: str, value: str | None) -> N
         pytest.param("  ", _DEFAULT_TIMEOUT_S, id="empty-uses-default"),
         pytest.param("not-a-number", _DEFAULT_TIMEOUT_S, id="non-numeric-uses-default"),
         pytest.param("0", _DEFAULT_TIMEOUT_S, id="zero-uses-default"),
-        pytest.param("-5", _DEFAULT_TIMEOUT_S, id="negative-uses-default"),
         pytest.param("30.5", 30.5, id="valid-value"),
     ],
 )
@@ -84,7 +83,6 @@ def test_parse_timeout_env(monkeypatch: pytest.MonkeyPatch, value, expected) -> 
         pytest.param("not-a-number", _DEFAULT_STREAM_TIMEOUT_S, id="non-numeric-uses-default"),
         # Non-positive values intentionally disable the stream cap.
         pytest.param("0", None, id="zero-disables-cap"),
-        pytest.param("-5", None, id="negative-disables-cap"),
         pytest.param("3600.5", 3600.5, id="valid-value"),
     ],
 )

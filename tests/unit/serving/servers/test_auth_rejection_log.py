@@ -281,7 +281,6 @@ async def _blocked_call(app) -> None:
     [
         (_audit_row(key_status="revoked"), "revoked"),
         (_audit_row(key_expired=True), "expired"),
-        (_audit_row(user_status="suspended"), "user_suspended"),
         # Suspending a user also revokes their key, so this pair is what a
         # suspended account actually looks like — and the account is the
         # blocker, since rotating the credential cannot lift it.
@@ -474,6 +473,8 @@ async def test_blocked_ip_identity_lookup_is_skipped_when_the_budget_is_spent(
     assert log_calls[0]["user"] is None
     assert log_calls[0]["prompt"] == ""
     op.get_key_owner_for_audit.assert_not_awaited()
+    # Nor is the toggle read: an expired TTL would turn a flood into one query a request.
+    app.state.services.runtime_settings.get_bool.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -567,39 +568,6 @@ async def test_blocked_ip_queued_log_retains_no_body_bytes(monkeypatch, blocked_
     queued_request = log_calls[0]["request"]
     assert not getattr(queued_request, "_body", b"")
     assert getattr(queued_request, "_json", None) is None
-
-
-@pytest.mark.asyncio
-async def test_blocked_ip_settings_read_is_bounded_too(monkeypatch, blocked_localhost):
-    """A spent budget skips even the toggle read, not just the lookups.
-
-    ``RuntimeSettings._get`` has no single-flight, so an expired 30 s TTL under a
-    flood would otherwise turn one expiry into a query per arriving request.
-    """
-    import serving.observability.rejection_log as mod
-
-    app, _log_calls, op = _build_blocked_app(monkeypatch, audit_row=_audit_row(), logging_on=True)
-    rs = app.state.services.runtime_settings
-    await blocked_localhost("127.0.0.1")
-
-    exhausted = asyncio.Semaphore(1)
-    await exhausted.acquire()
-    monkeypatch.setattr(mod, "_enrichment_slots", exhausted)
-
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": "Bearer hyi-valid"},
-            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        await asyncio.sleep(0)
-
-    assert resp.status_code == 429
-    # Not consulted at all on the inline path. log_rejection is faked out here,
-    # so this asserts the enrichment gate specifically.
-    rs.get_bool.assert_not_awaited()
-    op.get_key_owner_for_audit.assert_not_awaited()
 
 
 @pytest.mark.asyncio

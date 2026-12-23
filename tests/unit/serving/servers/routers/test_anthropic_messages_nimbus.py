@@ -177,9 +177,7 @@ def logged(monkeypatch) -> list[dict[str, Any]]:
     from serving.servers.routers import anthropic_messages as amod
 
     rows: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        amod, "_schedule_log_store_task", lambda _log_store, **kwargs: rows.append(kwargs)
-    )
+    monkeypatch.setattr(amod, "_schedule_log_store_task", lambda **kwargs: rows.append(kwargs))
     return rows
 
 

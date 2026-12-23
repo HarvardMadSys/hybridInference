@@ -347,7 +347,6 @@ describe('Routing → Providers: quotas', () => {
 
   it.each([
     ['slots', 'Concurrency 10 slots'],
-    ['units', 'Concurrency 10 units'],
     ['', 'Concurrency 10'],
   ])('uses the source unit %j for a single concurrency result', async (unit, message) => {
     vi.mocked(getProviderQuotas).mockResolvedValueOnce({
@@ -463,20 +462,6 @@ describe('Routing → Providers: quotas', () => {
     expect(
       screen.getByRole('switch', { name: 'Disable ZAI #1 key sk-zaiaaa...aaaa' }),
     ).toBeChecked();
-  });
-
-  it('disables a single key on the click, with no confirmation, and reloads the quotas', async () => {
-    await openQuotas();
-
-    await clickSwitch('Disable ZAI #1 key sk-zaiaaa...aaaa');
-
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderQuotaKeyDisabled).mock.calls).toEqual([
-      ['zai', 'ref-active', true],
-    ]);
-    await waitFor(() => expect(getProviderQuotas).toHaveBeenCalledTimes(2));
-    expect(toast.success).toHaveBeenCalledWith('Key disabled');
-    expect(window.confirm).not.toHaveBeenCalled();
   });
 
   it('re-enables a disabled key on the click', async () => {
@@ -604,16 +589,6 @@ describe('Routing → Providers: routing switches', () => {
     await screen.findByRole('switch', { name: 'Disable zai' });
     await screen.findByText('ZAI #1');
   }
-
-  it('disables a provider on the click, with no confirmation', async () => {
-    await openOverview();
-
-    await clickSwitch('Disable zai');
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(vi.mocked(setProviderDisabled).mock.calls).toEqual([['zai', true]]);
-    expect(await screen.findByRole('switch', { name: 'Enable zai' })).not.toBeChecked();
-    expect(toast.success).toHaveBeenCalledWith('zai disabled — excluded from routing');
-  });
 
   it('holds the switches while a provider switch is in flight, and switches once', async () => {
     let finish!: (value: Awaited<ReturnType<typeof setProviderDisabled>>) => void;

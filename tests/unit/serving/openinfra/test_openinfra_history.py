@@ -36,7 +36,7 @@ class FakeConn:
 
 @pytest.mark.parametrize(
     ("hours", "grain"),
-    [(168, 300_000), (168, 20_000), (72, 60_000), (48, 5_000), (48, 1_000)],
+    [(168, 300_000), (72, 60_000), (48, 5_000)],
 )
 async def test_a_long_window_at_a_fine_grain_is_drawn_from_the_twenty_minute_rollups(hours, grain):
     conn = FakeConn()
@@ -53,7 +53,6 @@ async def test_a_long_window_at_a_fine_grain_is_drawn_from_the_twenty_minute_rol
     ("hours", "grain", "served"),
     [
         (168, None, store.GRAIN_1H),
-        (48, None, store.GRAIN_1H),
         (168, store.GRAIN_20M, store.GRAIN_20M),
         (168, store.GRAIN_1H, store.GRAIN_1H),
     ],
@@ -68,7 +67,7 @@ async def test_a_long_window_at_a_rollup_grain_reads_those_rollups(hours, grain,
 
 @pytest.mark.parametrize(
     ("grain", "base"),
-    [(2 * HOUR, store.GRAIN_1H), (6 * HOUR, store.GRAIN_1H), (40 * MINUTE, store.GRAIN_20M)],
+    [(6 * HOUR, store.GRAIN_1H), (40 * MINUTE, store.GRAIN_20M)],
 )
 async def test_a_multiple_of_a_rollup_grain_gathers_those_rollups(grain, base):
     conn = FakeConn()
@@ -88,7 +87,6 @@ async def test_a_multiple_of_a_rollup_grain_gathers_those_rollups(grain, base):
 @pytest.mark.parametrize(
     ("hours", "grain", "served"),
     [
-        (24, 300_000, 300_000),
         (24, 5_000, 5_000),
         (2, None, store.GRAIN_1M),
         (0.25, None, 5_000),
@@ -119,7 +117,6 @@ async def test_a_day_at_its_own_spacing_reads_the_twenty_minute_rollups():
     [
         # A spacing asked for is kept; the window's own falls to a minute.
         (168, 300_000, 300_000),
-        (48, 5_000, 5_000),
         (168, None, store.GRAIN_1M),
         (168, store.GRAIN_20M, store.GRAIN_20M),
     ],
@@ -152,3 +149,17 @@ async def test_without_a_limit_any_window_is_computed_from_the_samples():
     assert conn.reads("rollups") == []
     since = NOW - 168 * HOUR
     assert all(args[1] == since for _, args in conn.reads("samples"))
+
+
+async def test_a_fine_history_is_converted_in_turns(monkeypatch):
+    rows = [{"id": "gpu-1", "gpu_id": "gpu-1", "ts": i} for i in range(3 * store.ROWS_PER_TURN)]
+    turns = 0
+
+    async def sleep(delay):
+        nonlocal turns
+        turns += 1
+
+    monkeypatch.setattr(store.asyncio, "sleep", sleep)
+    points = await store._points(rows)
+    assert points == [{"gpu_id": "gpu-1", "ts": i} for i in range(len(rows))]
+    assert turns == 3

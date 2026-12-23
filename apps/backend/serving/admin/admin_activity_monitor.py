@@ -63,6 +63,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from serving.admin.daily_alert_report import _moment, _plural
 from serving.audit import AuditActor, AuditTarget, audit_columns
 from serving.observability.alert_config import AdminActivity
 from serving.observability.alerts import AlertSeverity, alert_on_transition, configured_sink
@@ -246,17 +247,9 @@ class _Use:
     client: str | None = None
 
 
-def _plural(count: int, one: str, many: str | None = None) -> str:
-    return f"{count} {one if count == 1 else (many or one + 's')}"
-
-
 def _clip(text: str, limit: int = 80) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def _moment(at: datetime) -> str:
-    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def new_address_findings(

@@ -76,6 +76,7 @@ async def test_execute_broadcast_sends_and_updates_recipients():
 
     conn = AsyncMock()
     conn.fetchrow.return_value = _broadcast_row("bc1")
+    conn.fetchval.return_value = "sending"
     conn.fetch.return_value = [
         {"user_id": "u1", "email": "a@example.com"},
         {"user_id": "u2", "email": "b@example.com"},
@@ -124,6 +125,7 @@ async def test_execute_broadcast_partial_failure():
 
     conn = AsyncMock()
     conn.fetchrow.return_value = _broadcast_row("bc2")
+    conn.fetchval.return_value = "sending"
     conn.fetch.return_value = [
         {"user_id": "u1", "email": "ok@example.com"},
         {"user_id": "u2", "email": "fail@example.com"},
@@ -150,6 +152,7 @@ async def test_execute_broadcast_persists_exception_message():
 
     conn = AsyncMock()
     conn.fetchrow.return_value = _broadcast_row("bc-exc")
+    conn.fetchval.return_value = "sending"
     conn.fetch.return_value = [{"user_id": "u1", "email": "boom@example.com"}]
     conn.execute = AsyncMock()
     pool = _make_pool(conn)

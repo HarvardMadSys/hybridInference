@@ -49,6 +49,7 @@ from serving.storage.erasure_fence import (
     fence_account_advisory_key,
     fence_account_digest,
 )
+from serving.storage.utils import command_tag_count
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -404,10 +405,7 @@ async def purge_subject(conn: Any, digest: str) -> int:
         "WHERE subject_digests <> '{}' AND subject_digests @> ARRAY[$1]::text[]",
         digest,
     )
-    try:
-        return int(status.rsplit(" ", 1)[-1])
-    except (ValueError, IndexError):
-        return 0
+    return command_tag_count(status)
 
 
 # -- reading ------------------------------------------------------------------

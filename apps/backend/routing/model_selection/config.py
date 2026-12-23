@@ -1,4 +1,4 @@
-"""The ``auto:`` section of ``models.yaml``: tiers, their candidates, session settings.
+"""The ``auto:`` section of ``MODEL_CATALOG``: tiers, their candidates, session settings.
 
 ::
 
