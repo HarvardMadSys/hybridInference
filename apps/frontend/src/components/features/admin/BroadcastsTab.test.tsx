@@ -236,6 +236,44 @@ describe('BroadcastsTab', () => {
       expect(screen.queryByText(/Showing the first/)).toBeNull();
     });
 
+    it('drops a page asked for before the recipients were closed and opened again', async () => {
+      const recipient = (n: number) => ({
+        user_id: `u${n}`,
+        email: `r${n}@example.com`,
+        status: 'sent',
+        error: null,
+        sent_at: null,
+      });
+      let answerLate!: () => void;
+      vi.mocked(getBroadcastDetail).mockImplementation((_id, _limit, offset = 0) => {
+        const page = {
+          broadcast: BROADCAST,
+          total_recipients: 3,
+          recipients: [recipient(offset)],
+        };
+        return offset < 2
+          ? Promise.resolve(page)
+          : new Promise((resolve) => {
+              answerLate = () => resolve(page);
+            });
+      });
+      render(<BroadcastsTab />);
+      const show = { name: 'Show recipients of Maintenance tonight' };
+      fireEvent.click(await screen.findByRole('button', show));
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      await screen.findByText('r1@example.com');
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Hide recipients of Maintenance tonight' }),
+      );
+      fireEvent.click(screen.getByRole('button', show));
+      await screen.findByText('r0@example.com');
+
+      await act(async () => answerLate());
+      expect(screen.queryByText('r2@example.com')).toBeNull();
+      expect(screen.getByText(/Showing the first 1\./)).toBeInTheDocument();
+    });
+
     it('shows a failed recipients load in place and retries it', async () => {
       vi.mocked(getBroadcastDetail).mockRejectedValueOnce(new Error('timeout'));
       render(<BroadcastsTab />);
@@ -403,6 +441,9 @@ describe('BroadcastsTab', () => {
         [{ ...BASE_REQUEST, scheduled_at: null }],
       ]);
       expect(toast.success).toHaveBeenCalledWith('Broadcast queued');
+      // What was sent is no draft: the composer is empty and leaving asks nothing.
+      expect(screen.getByLabelText('Subject')).toHaveValue('');
+      expect(guarded()).toBe(false);
       expect(listBroadcasts).toHaveBeenCalledTimes(2);
       expect(nativeConfirm).not.toHaveBeenCalled();
     });

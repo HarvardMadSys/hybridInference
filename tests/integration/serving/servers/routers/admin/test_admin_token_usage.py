@@ -262,11 +262,12 @@ async def test_token_usage_24h_happy_path(pool):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_token_usage_order_counts_cached_and_reasoning_tokens_once(pool):
-    """Input holds the cached tokens and output the reasoning ones already."""
+    """Reasoning counts when it is reported beside the output, not inside it."""
     bucket = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
     for model_id, input_tokens, cached, reasoning in (
         ("cache-heavy", 1_000, 900, 100),
         ("larger", 1_100, 0, 0),
+        ("thinking", 1_000, 0, 5_000),
     ):
         await _seed(
             pool,
@@ -286,7 +287,11 @@ async def test_token_usage_order_counts_cached_and_reasoning_tokens_once(pool):
         resp = await client.get("/admin/api/provider-token-usage", params={"range": "24h"})
 
     assert resp.status_code == 200, resp.text
-    assert [row["model_id"] for row in resp.json()["rows"]] == ["larger", "cache-heavy"]
+    assert [row["model_id"] for row in resp.json()["rows"]] == [
+        "thinking",
+        "larger",
+        "cache-heavy",
+    ]
 
 
 @pytest.mark.integration

@@ -312,6 +312,12 @@ export function BroadcastsTab() {
       run: async () => {
         await createBroadcast({ ...request, scheduled_at: scheduledAt });
         toast.success(later ? 'Broadcast scheduled' : 'Broadcast queued');
+        // Sent, so no draft is left to keep, or to send twice.
+        setBcTemplateKey('custom');
+        setBcTemplateVars({});
+        setBcSubject('');
+        setBcBodyMarkdown('');
+        setBcPreview(null);
         await loadBroadcasts();
       },
     });
@@ -388,7 +394,11 @@ export function BroadcastsTab() {
       const next = await getBroadcastDetail(id, 500, offset);
       if (openIdRef.current !== id) return;
       setBroadcastDetail(
-        (shown) => shown && { ...next, recipients: [...shown.recipients, ...next.recipients] },
+        // Closed and opened again meanwhile, the list may have started over.
+        (shown) =>
+          shown?.recipients.length === offset
+            ? { ...next, recipients: [...shown.recipients, ...next.recipients] }
+            : shown,
       );
     } catch (err) {
       toast.error(getErrorMessage(err));

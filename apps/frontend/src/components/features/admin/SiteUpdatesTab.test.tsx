@@ -167,6 +167,7 @@ describe('SiteUpdatesTab', () => {
       }),
     );
     await waitFor(() => expect(screen.queryByLabelText('Title')).not.toBeInTheDocument());
+    expect(guarded()).toBe(false);
     expect(createSiteUpdate).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('button', { name: 'New update' })).toHaveFocus();
   });

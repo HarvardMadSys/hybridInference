@@ -163,6 +163,40 @@ describe('AuditTab', () => {
     await waitFor(() => expect(field).toHaveValue(USER_ID));
   });
 
+  it('sends the user text with an action chosen before the text was applied', async () => {
+    const { rerender } = render(<AuditTab />);
+    const field = screen.getByLabelText('Filter by affected user ID');
+    fireEvent.change(field, { target: { value: 'abc' } });
+    chooseOption('Filter by action', 'Delete key');
+    expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?action=delete_key&user_id=abc', {
+      scroll: false,
+    });
+    chooseOption('Filter by action', 'Update user');
+    expect(replace).toHaveBeenLastCalledWith(
+      '/dashboard/admin/log?action=update_user&user_id=abc',
+      { scroll: false },
+    );
+
+    // The first answer comes after the second request: the next change still
+    // builds on the second, and the field keeps its text.
+    search = new URLSearchParams('action=delete_key&user_id=abc');
+    rerender(<AuditTab />);
+    fireEvent.change(field, { target: { value: 'abcd' } });
+    await waitFor(() =>
+      expect(replace).toHaveBeenLastCalledWith(
+        '/dashboard/admin/log?action=update_user&user_id=abcd',
+        { scroll: false },
+      ),
+    );
+    expect(field).toHaveValue('abcd');
+
+    // An address asked for elsewhere (Back) replaces it all, unsent text included.
+    fireEvent.change(field, { target: { value: 'abcde' } });
+    search = new URLSearchParams('user_id=abc');
+    rerender(<AuditTab />);
+    await waitFor(() => expect(field).toHaveValue('abc'));
+  });
+
   it('filters by the target user and by action through the URL', async () => {
     vi.mocked(listAuditLog).mockResolvedValue(
       page(
@@ -188,9 +222,11 @@ describe('AuditTab', () => {
     });
 
     chooseOption('Filter by action', 'Delete key');
-    expect(replace).toHaveBeenLastCalledWith('/dashboard/admin/log?action=delete_key', {
-      scroll: false,
-    });
+    // The address has not answered yet: the action is added to the user just chosen.
+    expect(replace).toHaveBeenLastCalledWith(
+      `/dashboard/admin/log?user_id=${USER_ID}&action=delete_key`,
+      { scroll: false },
+    );
   });
 
   it('separates a signed-in actor from the affected user and source address', async () => {

@@ -654,9 +654,14 @@ async def admin_provider_token_usage(
             WHERE hour_bucket >= $1 AND hour_bucket < $2
               AND provider NOT IN ('', 'router')
             GROUP BY provider, model_id
+            -- Approximate: input holds the cached tokens, but providers differ
+            -- on whether output includes the reasoning tokens.
             ORDER BY (
                   COALESCE(SUM(total_prompt_tokens), 0)
-                + COALESCE(SUM(total_completion_tokens), 0)
+                + GREATEST(
+                      COALESCE(SUM(total_completion_tokens), 0),
+                      COALESCE(SUM(total_reasoning_tokens), 0)
+                  )
             ) DESC
             """,
             start,

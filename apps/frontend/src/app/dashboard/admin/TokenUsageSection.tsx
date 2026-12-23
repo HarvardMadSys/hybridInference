@@ -39,9 +39,10 @@ function fmtUtcRange(fromIso: string, toIso: string): string {
   return `${fmt(from)}–${fmt(to)} UTC`;
 }
 
-// Cached tokens are part of the input and reasoning tokens part of the output.
+// For ordering only, and approximate: cached tokens are part of the input, but
+// providers differ on whether the output includes the reasoning tokens.
 function rowTotal(r: ProviderTokenUsageRow): number {
-  return r.input_tokens + r.output_tokens;
+  return r.input_tokens + Math.max(r.output_tokens, r.reasoning_tokens);
 }
 
 function groupByProvider(

@@ -368,39 +368,48 @@ export function AuditTab() {
   const auditOffset = Number.parseInt(searchParams.get('offset') ?? '0', 10) || 0;
   const filtered = auditFilter !== '' || auditUserFilter !== '';
 
+  // The parameters last asked for, and the addresses asked for that the router
+  // has not shown yet. A navigation answers late, so the next change builds on
+  // the last request, not on the address.
+  const address = searchParams.toString();
+  const requested = useRef(address);
+  const unanswered = useRef<string[]>([]);
   const setQueryParams = useCallback(
     (updates: Record<string, string | null>) => {
-      const params = new URLSearchParams(searchParams.toString());
+      const params = new URLSearchParams(requested.current);
       for (const [key, value] of Object.entries(updates)) {
         if (value === null || value === '') params.delete(key);
         else params.set(key, value);
       }
       const qs = params.toString();
+      requested.current = qs;
+      unanswered.current.push(qs);
       router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
     },
-    [pathname, router, searchParams],
+    [pathname, router],
   );
 
-  // What is typed stays in the field and goes to the URL once typing stops: a
-  // navigation answers later than the next key. A user chosen elsewhere (a
-  // row, Back) replaces it.
+  // What is typed stays in the field and goes to the URL once typing stops, or
+  // with an action chosen before that. A user chosen elsewhere (a row, Back)
+  // replaces it.
   const [userInput, setUserInput] = useState(auditUserFilter);
-  const sentUser = useRef(auditUserFilter);
-  const applyUser = useRef<(userId: string) => void>(() => {});
-  applyUser.current = (userId) => {
-    sentUser.current = userId;
-    setQueryParams({ user_id: userId, offset: null });
-  };
   useEffect(() => {
-    if (auditUserFilter === sentUser.current) return;
-    sentUser.current = auditUserFilter;
-    setUserInput(auditUserFilter);
-  }, [auditUserFilter]);
+    const answered = unanswered.current.indexOf(address);
+    if (answered >= 0) {
+      unanswered.current.splice(0, answered + 1);
+      return;
+    }
+    if (address === requested.current) return;
+    unanswered.current = [];
+    requested.current = address;
+    setUserInput(new URLSearchParams(address).get('user_id') ?? '');
+  }, [address]);
   useEffect(() => {
-    if (userInput === sentUser.current) return undefined;
-    const timer = setTimeout(() => applyUser.current(userInput), 300);
+    const asked = new URLSearchParams(requested.current).get('user_id') ?? '';
+    if (userInput === asked) return undefined;
+    const timer = setTimeout(() => setQueryParams({ user_id: userInput, offset: null }), 300);
     return () => clearTimeout(timer);
-  }, [userInput]);
+  }, [userInput, setQueryParams]);
 
   // The page on screen, with the query that produced it. When the filters or
   // offset change, these rows belong to the old query until the new one
@@ -463,13 +472,12 @@ export function AuditTab() {
   const pending = auditLoading || !current;
   const hasPages = current && auditTotal > AUDIT_PAGE_SIZE;
   const clearFilters = () => {
-    sentUser.current = '';
     setUserInput('');
     setQueryParams({ action: null, user_id: null, offset: null });
   };
   const filterByUser = (userId: string) => {
     setUserInput(userId);
-    applyUser.current(userId);
+    setQueryParams({ user_id: userId, offset: null });
   };
 
   return (
@@ -485,7 +493,9 @@ export function AuditTab() {
         <Select
           id={actionFilterId}
           value={auditFilter}
-          onValueChange={(next) => setQueryParams({ action: next || null, offset: null })}
+          onValueChange={(next) =>
+            setQueryParams({ action: next || null, user_id: userInput, offset: null })
+          }
           options={[
             { value: '', label: 'All actions' },
             {
