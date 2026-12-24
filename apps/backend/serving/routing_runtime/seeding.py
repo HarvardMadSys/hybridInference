@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
@@ -382,31 +382,19 @@ def _seed_one_chat_model(
         affinity_owner=shared_router,
     )
     boot_table.batch_route_resolver = getattr(shared_router, "batch_route_resolver", None)
-    boot_pairs = [(ep.adapter, ep.spec.weight) for ep in compiled_eps]
-    boot_triples = [(ep.adapter, ep.spec.weight, ep.spec.endpoint_id) for ep in compiled_eps]
-    if boot_pairs:
-        boot_table.register_route(
-            canonical,
-            boot_pairs,
-            aliases=list(aliases),
-            admin_only=(role_for_route == "admin"),
-            required_role=role_for_route,
-            published=route.published,
-        )
-        boot_route = boot_table.routes[canonical]
-        boot_route.raw_adapters = boot_triples
-    else:
-        boot_route = RouteConfig(
-            adapters=[],
-            raw_adapters=boot_triples,
-            canonical_model_id=canonical,
-            admin_only=(role_for_route == "admin"),
-            required_role=role_for_route,
-            published=route.published,
-        )
-        boot_table.routes[canonical] = boot_route
-        for alias in aliases:
-            boot_table.routes[alias] = boot_route
+    # RoutingManager may reorder adapters and change their weights at startup.
+    # FixedRouter uses those pairs without a resolver, and raw weights with one.
+    boot_route = replace(
+        route,
+        adapters=list(route.adapters),
+        raw_adapters=live_entries,
+        canonical_model_id=canonical,
+        admin_only=(role_for_route == "admin"),
+        required_role=role_for_route,
+    )
+    boot_table.routes[canonical] = boot_route
+    for alias in aliases:
+        boot_table.routes[alias] = boot_route
     setattr(boot_route, BASELINE_ENTRIES_ATTR, list(baseline_entries))
     boot_route._catalog_or_runtime_baseline_role = role_for_route
     if route_cap_overrides:

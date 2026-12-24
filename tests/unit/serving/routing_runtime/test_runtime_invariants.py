@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from routing.config import Deployment, RoutingConfig, RoutingParameter
 from routing.endpoint_health import EndpointHealthRegistry
+from routing.manager import RoutingManager
 from routing.routewise.hedging import HedgedAdapter
 from routing.routewise.router import RouteWiseRouter
 from serving.adapters import dynamic_keys, provider_registry
@@ -60,6 +62,38 @@ def _clean_registries(monkeypatch: pytest.MonkeyPatch):
     for row in provider_registry.list_provider_definitions():
         provider_registry.unregister_provider_definition(row.provider)
     get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("local_fraction", [0.0, 1.0])
+def test_boot_weights_preserve_routing_manager_and_raw_catalog(local_fraction: float) -> None:
+    services, _, _, rec = make_default_world()
+    local = make_catalog_endpoint("local", 9101)
+    remote = make_catalog_endpoint("remote", 9102)
+    router = services.router
+    router.register_route(MODEL_ID, [(local, 0.5), (remote, 0.5)], aliases=["alias"])
+    manager = RoutingManager(router)
+    manager.load_config(
+        RoutingConfig(
+            routing_parameter=RoutingParameter(local_fraction=local_fraction),
+            local_deployment=[Deployment(endpoint=local.config.base_url, models=[MODEL_ID])],
+            remote_deployment=[Deployment(endpoint=remote.config.base_url, models=[MODEL_ID])],
+        )
+    )
+    assert manager.apply() == 1
+    expected = [(local if local_fraction else remote, 1.0)]
+    assert router.eligible_adapters(MODEL_ID) == expected
+    original = router.routes[MODEL_ID]
+
+    rec.seed_from_services()
+
+    bundle = rec.live_table.resolve(MODEL_ID)
+    assert bundle is not None
+    assert bundle.route.adapters is not original.adapters
+    assert bundle.route.raw_adapters is not original.raw_adapters
+    assert bundle.route_table.eligible_adapters(MODEL_ID) == expected
+    assert router.eligible_adapters("alias") == expected
+    assert [w for _, w, _ in bundle.route.raw_adapters] == [0.5, 0.5]
+    assert [r.yaml_weight for r in rec.catalog_seeds[MODEL_ID].routes] == [0.5, 0.5]
 
 
 @pytest.mark.asyncio
