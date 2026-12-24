@@ -1452,11 +1452,11 @@ msgid ""
 "sign-in, failed sign-in or session action from an address the account "
 "hadn't used in 30 days, or the admin token acting from a new address. A "
 "session acting from an address the account never signed in from is "
-"flagged, as a stolen cookie would."
+"flagged, as a stolen cookie would. The card lists failed sign-ins last."
 msgstr ""
 "**Administrator access from a new address**（`admin_new_address`）：从该账号 30 "
 "天内没有用过的地址登录、登录失败或执行会话操作，或者管理员令牌从新地址执行操作。会话从该账号从未登录过的地址执行操作时会被标注，因为被盗的 "
-"cookie 就是这样。"
+"cookie 就是这样。卡片把失败的登录排在最后。"
 
 #: ../operator/deployment.md:529
 msgid ""

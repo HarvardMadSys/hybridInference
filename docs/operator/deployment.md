@@ -529,6 +529,7 @@ internal accounts can't open Admin) did, in up to two separately mutable cards:
 failed sign-in or session action from an address the account hadn't used in 30
 days, or the admin token acting from a new address. A session acting from an
 address the account never signed in from is flagged, as a stolen cookie would.
+The card lists failed sign-ins last.
 
 **Dangerous administrator actions** (`admin_dangerous_action`), including
 refused attempts:

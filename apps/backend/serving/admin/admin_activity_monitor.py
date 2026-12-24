@@ -258,7 +258,8 @@ def new_address_findings(
     ``action``. ``who`` is ``user:<id>`` for an account and ``token`` for the
     admin token. *known* maps each ``who`` to the address keys it used in the
     lookback. An event whose address has no key (it was not recorded) is
-    never new.
+    never new. Findings come in the order of their first event, but failed
+    attempts after everything that got in.
     """
     events = [(row["at"], True, row) for row in sign_ins]
     events += [(row["at"], False, row) for row in actions]
@@ -282,12 +283,13 @@ def new_address_findings(
             use.failures += 1
         if is_sign_in and use.client is None and row.get("user_agent"):
             use.client = row["user_agent"]
-    findings = [
-        Finding(use.first_at, _describe_use(labels[who], who, key, use))
+    # Failed attempts last: a card lists the first MAX_LISTED, and they must not
+    # take the place of a sign-in or an action.
+    ordered = sorted(
+        (not (use.sign_ins or use.actions), use.first_at, _describe_use(labels[who], who, key, use))
         for (who, key), use in uses.items()
-    ]
-    findings.sort(key=lambda finding: (finding.at, finding.text))
-    return findings
+    )
+    return [Finding(at, text) for _, at, text in ordered]
 
 
 def _describe_use(label: str, who: str, key: str, use: _Use) -> str:
