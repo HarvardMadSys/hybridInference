@@ -17,6 +17,7 @@ goes on to serve the request for long (a stream) takes it with
 
 from __future__ import annotations
 
+import contextlib
 import email.message
 import functools
 import json
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from fastapi import Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
+from pydantic_core import from_json
 
 from serving.protocols.request_limits import body_values_problem
 from serving.servers.middleware.body_limit import too_large_detail
@@ -80,6 +82,12 @@ async def decode_json_body(request: Request) -> Any:
                 HTTPException, status_code=413, detail=too_large_detail(problem)
             )
         else:
+            # Reads text that is mostly ASCII in less time than json.loads. What
+            # it refuses (a lone surrogate, deep nesting, a body that is not JSON)
+            # json.loads reads or refuses below, with its own error.
+            with contextlib.suppress(Exception):
+                request._json = from_json(raw, cache_strings="keys")
+                return request._json
             try:
                 return await request.json()
             except json.JSONDecodeError as exc:
