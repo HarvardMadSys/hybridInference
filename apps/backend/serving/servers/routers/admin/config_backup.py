@@ -46,6 +46,7 @@ from serving.config.provider_labels import (
     DISPLAY_NAME_SETTING_PREFIX,
     provider_from_display_name_setting_key,
 )
+from serving.config.provider_names import current_provider_name
 from serving.config.route_states import RouteState
 from serving.config.runtime_settings import (
     RUNTIME_SETTINGS_REGISTRY,
@@ -1035,7 +1036,9 @@ def _route_target_changed(current: Any, target: Any, *, allow_none_deployment_ty
     current_base_url = str(current.get("base_url") or "")
     return (
         current_base_url != target.base_url
-        or str(current.get("provider") or "") != target.provider
+        # A backup from before a kind was given to a provider holds the kind's name.
+        or current_provider_name(str(current.get("provider") or ""))
+        != current_provider_name(target.provider)
         or current.get("api_key_id") != target.api_key_id
         or _normalized_backup_deployment_classification(
             current.get("deployment_type"),

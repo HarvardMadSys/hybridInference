@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 from serving.adapters.key_pool import DEFAULT_MIN_ROLE, normalize_min_role
 from serving.config.app_config import config_value
+from serving.config.provider_names import assigned_kinds, current_provider_name
 from serving.config.settings import ROLE_RANK
 from serving.utils.logging import get_logger
 
@@ -910,7 +911,8 @@ def env_key_id(key: str) -> str:
 
 def normalize_key_provider(provider: str) -> str:
     """Return the provider name used for shared API-key management."""
-    return _KEY_PROVIDER_ALIASES.get(provider, provider)
+    current = current_provider_name(provider)
+    return _KEY_PROVIDER_ALIASES.get(provider, _KEY_PROVIDER_ALIASES.get(current, current))
 
 
 def aliased_key_providers() -> frozenset[str]:
@@ -919,7 +921,7 @@ def aliased_key_providers() -> frozenset[str]:
     These are reserved: a custom provider by such a name would have its keys
     and routes grouped under the alias target everywhere else.
     """
-    return frozenset(_KEY_PROVIDER_ALIASES)
+    return frozenset(_KEY_PROVIDER_ALIASES) | assigned_kinds()
 
 
 def provider_env_key_setting_names(provider: str) -> list[str]:

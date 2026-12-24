@@ -31,6 +31,7 @@ from openai.types import CompletionUsage
 
 from routing.routers import FixedRouter, ProviderPinError
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.config import provider_names
 from serving.servers.auth import verify_api_key
 from serving.servers.deps import AppServices
 from serving.servers.middleware.error import install_error_handlers
@@ -166,6 +167,17 @@ async def test_an_admin_pin_to_an_unknown_backend_is_a_clean_400(monkeypatch, st
     assert response.status_code == 400
     assert "ghost" in response.text
     assert alpha.calls == []
+
+
+async def test_a_pin_to_an_assigned_kind_reaches_its_provider(monkeypatch):
+    monkeypatch.setattr(provider_names, "_PROVIDER_BY_KIND", {"beta_plan": "beta"})
+    alpha, beta = RecordingAdapter("alpha"), RecordingAdapter("beta")
+    app = _app(monkeypatch, [alpha, beta], user=_user(admin=True))
+
+    for _ in range(4):
+        assert (await _post(app, headers={"X-Route-Pin": "beta_plan"})).status_code == 200
+
+    assert (len(alpha.calls), len(beta.calls)) == (0, 4)
 
 
 async def test_with_auth_disabled_the_caller_is_an_admin_and_may_pin(monkeypatch):
