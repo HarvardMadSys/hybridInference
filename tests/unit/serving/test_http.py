@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -456,6 +457,61 @@ def test_other_errors_are_not_upstream_timeouts(status, body):
     assert not isinstance(
         upstream_status_error(_ErrorResp(status, body), body), UpstreamRequestTimedOut
     )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "scheme"),
+    [("Authorization", "Bearer "), ("x-api-key", ""), ("x-goog-api-key", ""), ("api-key", "")],
+)
+async def test_an_upstream_error_does_not_repeat_the_key_it_was_sent(header, scheme):
+    """Each header an adapter sends its key in; this key has no prefix a scrubber knows."""
+    from aiohttp import web
+
+    carried = "0123456789abcdef.lab-server"
+
+    async def refuse(request: web.Request) -> web.Response:
+        seen = request.headers[header].removeprefix("Bearer ")
+        return web.json_response(
+            {"error": {"message": f"{seen} may not use this model"}},
+            status=403,
+            reason=f"{seen} refused",
+        )
+
+    app = web.Application()
+    app.router.add_post("/", refuse)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"
+    client = AsyncHTTPClient()
+    try:
+        with pytest.raises(aiohttp.ClientResponseError) as answered:
+            await client.json_post(url, json={}, headers={header: scheme + carried})
+        with pytest.raises(aiohttp.ClientResponseError) as streamed:
+            async for _ in client.stream_post(url, json={}, headers={header: scheme + carried}):
+                pass
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+    for error in (answered.value, streamed.value):
+        assert json.loads(error.error_body)["error"]["message"] == "*** may not use this model"
+        assert (error.status, error.message) == (403, "*** refused")
+
+
+@pytest.mark.unit
+def test_a_placeholder_sent_as_a_key_is_left_in_an_upstream_error():
+    """``EMPTY`` goes to servers that ask for no key; messages use the word."""
+    from serving.http import upstream_status_error
+
+    body = '{"error": {"message": "messages must not be EMPTY"}}'
+    resp = _ErrorResp(400, body)
+    resp.request_info = SimpleNamespace(headers={"Authorization": "Bearer EMPTY"})
+
+    assert upstream_status_error(resp, body).error_body == body
 
 
 @pytest.mark.unit
