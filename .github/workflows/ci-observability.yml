@@ -4,16 +4,31 @@ on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
+  schedule:
+    - cron: '17 3 * * 1'
 
 permissions:
   actions: read
   contents: read
 
 jobs:
-  summarize-push:
+  weekly:
+    name: Weekly CI trends
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Report latency and recovered failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m ops.ci.weekly_ci >> "${GITHUB_STEP_SUMMARY}"
+
+  summarize:
     name: Summarize CI Timing
-    if: github.event.workflow_run.event == 'push'
-    # It runs only after dev/main push CI completes.
+    if: github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Check out trusted metrics code
@@ -23,31 +38,32 @@ jobs:
           # code from the triggering SHA with this workflow's token.
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Download Actions jobs metadata
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
+          TARGET_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        # The unqualified /jobs endpoint may already describe a later rerun.
         run: |
           gh api --paginate --slurp \
-            "/repos/${GITHUB_REPOSITORY}/actions/runs/${TARGET_RUN_ID}/jobs?per_page=100" \
+            "/repos/${GITHUB_REPOSITORY}/actions/runs/${TARGET_RUN_ID}/attempts/${TARGET_RUN_ATTEMPT}/jobs?per_page=100" \
             > "${RUNNER_TEMP}/jobs.json"
 
       - name: Summarize queue and execution time
-        env:
-          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
-          TARGET_RUN_CREATED_AT: ${{ github.event.workflow_run.created_at }}
+        id: metrics
         run: |
           python3 ops/ci/summarize_actions_run.py \
             --jobs "${RUNNER_TEMP}/jobs.json" \
-            --run-id "${TARGET_RUN_ID}" \
-            --run-created-at "${TARGET_RUN_CREATED_AT}" \
+            --event "${GITHUB_EVENT_PATH}" \
             --output "${RUNNER_TEMP}/ci-metrics.json" \
             --markdown "${RUNNER_TEMP}/ci-metrics.md"
           cat "${RUNNER_TEMP}/ci-metrics.md" >> "${GITHUB_STEP_SUMMARY}"
 
+      # A PR can produce arbitrary artifacts. Only its Actions metadata is input.
       - name: Download pytest duration shards
-        if: github.event.workflow_run.conclusion == 'success'
+        if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
         continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -58,7 +74,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
 
       - name: Merge pytest duration shards
-        if: github.event.workflow_run.conclusion == 'success'
+        if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
         run: |
           shopt -s nullglob
           timing_files=("${RUNNER_TEMP}"/pytest-file-durations/*.json)
@@ -75,11 +91,13 @@ jobs:
             >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload CI metrics
+        if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ci-metrics-${{ github.event.workflow_run.id }}
+          name: ci-metrics-v2-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
           path: |
             ${{ runner.temp }}/ci-metrics.json
+            ${{ runner.temp }}/ci-metrics.md
             ${{ runner.temp }}/pytest-file-durations.json
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
