@@ -1822,3 +1822,115 @@ def test_legacy_throughput_output_and_report_dir_handling(
     assert trial_doc["verdict"]["valid"] is True
     assert trial_doc["verdict"]["accounted"] is True
     assert (shared_out / "timeline.ndjson").read_text(encoding="utf-8").strip() != ""
+
+
+@pytest.mark.unit
+def test_unified_throughput_accepts_existing_empty_dir_and_protects_non_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Unified throughput accepts an existing empty directory (``mktemp -d``) and rejects non-empty dirs."""
+    empty_dir = tmp_path / "mktemp_empty"
+    empty_dir.mkdir()
+    spec_empty = preset_run_spec("throughput-smoke", output_dir=empty_dir)
+    alloc_empty = validate_run_spec(spec_empty)
+    assert (
+        bench_cli_main(["--suite", "throughput-smoke", "--output", str(empty_dir), "--plan-only"])
+        == 0
+    )
+
+    async def fake_run(args: Namespace, _tmp: Path) -> None:
+        (args.output / "run0.json").write_text('{"raw": true}\n', encoding="utf-8")
+        args._engine_info = _fake_engine_info()
+        args._direct_report = {
+            "load": {
+                "scheduled": 50,
+                "ok": 50,
+                "scheduled_rps": 50.0,
+                "sent_rps": 50.0,
+                "scheduler_ms": {"p99": 0.5},
+                "added_ms": {"n": 50},
+            }
+        }
+        args._run_meta = {
+            "settings": {"fsync": "on"},
+            "runtime": {"event_loop_class": "uvloop.Loop"},
+            "warmup_idle_rss_mb": 120.0,
+            "worker_pid": 1234,
+            "sampled_device": None,
+            "io_available": False,
+            "run_reports": [
+                (
+                    "rps10-r1",
+                    1,
+                    {
+                        "target": 10,
+                        "seconds": 3,
+                        "prefix": "run0",
+                        "drain_s": 0.01,
+                        "load": {
+                            "scheduled": 30,
+                            "sent": 30,
+                            "ok": 30,
+                            "dropped": 0,
+                            "late_writes": 0,
+                            "scheduled_rps": 10.0,
+                            "sent_rps": 10.0,
+                            "complete_rps": 10.0,
+                            "cohort_rps": 10.0,
+                            "goodput": 10.0,
+                            "peak": 1,
+                            "e2e_ms": {"n": 30, "p50": 12.0, "p95": 15.0, "p99": 16.0, "max": 18.0},
+                            "added_ms": {"n": 30, "p50": 2.0, "p95": 4.0, "p99": 5.0, "max": 6.0},
+                            "scheduler_ms": {
+                                "n": 30,
+                                "p50": 0.1,
+                                "p95": 0.2,
+                                "p99": 0.3,
+                                "max": 0.4,
+                            },
+                            "outcomes": {"200/ok": 30},
+                        },
+                        "gateway": _sample_telemetry(cpu_pct=5.0, wall_sec=3.0),
+                        "rss": {
+                            "avg_mb": 120.0,
+                            "peak_mb": 120.0,
+                            "end_mb": 120.0,
+                            "steady_sample_count": 3,
+                        },
+                        "rss_timeline": [{"elapsed_s": 1.0, "rss_mb": 120.0}],
+                        "timeline": [{"elapsed_ms": 1000, "persisted": 10}],
+                        "audit": {
+                            "issues": {},
+                            "rows": 30,
+                            "expected_micro_usd": 510,
+                            "charged_micro_usd": 510,
+                        },
+                        "reservations": 0,
+                        "accounted": True,
+                        "complete": True,
+                    },
+                )
+            ],
+        }
+
+    monkeypatch.setattr(throughput_run, "run", fake_run)
+    root_trial = throughput_run.run_from_spec(spec_empty, alloc_empty)
+    assert root_trial["verdict"]["valid"] is True
+    assert (empty_dir / "run0.json").is_file()
+    manifest, _ = load_run_bundle(empty_dir)
+    assert manifest["calibration_status"] == "calibrated"
+
+    # Reusing the now-populated report directory must fail both preflight and direct run_from_spec.
+    with pytest.raises(ConfigError, match="must not be reused"):
+        validate_run_spec(spec_empty)
+    with pytest.raises(ConfigError, match="must not be reused"):
+        throughput_run.run_from_spec(spec_empty, alloc_empty)
+
+    # An existing regular file path must also be rejected before execution.
+    regular_file = tmp_path / "existing_file.txt"
+    regular_file.write_text("keep", encoding="utf-8")
+    spec_file = preset_run_spec("throughput-smoke", output_dir=regular_file)
+    with pytest.raises(ConfigError, match="must not be reused"):
+        validate_run_spec(spec_file)
+    with pytest.raises(ConfigError, match="must not be reused"):
+        throughput_run.run_from_spec(spec_file, alloc_empty)

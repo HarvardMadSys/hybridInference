@@ -840,6 +840,8 @@ def write_run_bundle(
     allow_existing: bool = False,
 ) -> dict[str, Any]:
     """Atomically write the unified versioned report bundle into *output_dir*."""
+    if output_dir.exists() and output_dir.is_file():
+        raise ValueError(f"report output path is a file, expected a directory: {output_dir}")
     if not allow_existing and output_dir.exists() and any(output_dir.iterdir()):
         raise ValueError(f"report output directory already exists and is non-empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)

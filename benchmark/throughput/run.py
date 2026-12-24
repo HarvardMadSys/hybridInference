@@ -856,7 +856,11 @@ def run_from_spec(spec: RunSpec, allocation: CpuAllocation) -> dict[str, Any]:
     )
     if obs.output_dir is None:
         raise ValueError("throughput run_from_spec requires observability.output_dir")
-    obs.output_dir.mkdir(parents=True, exist_ok=False)
+    if obs.output_dir.exists() and (obs.output_dir.is_file() or any(obs.output_dir.iterdir())):
+        raise ConfigError(
+            f"output directory already exists and must not be reused: {obs.output_dir}"
+        )
+    obs.output_dir.mkdir(parents=True, exist_ok=True)
 
     gw_cpus = allocation.active_roles.get("gateway", ())
     mock_cpus = allocation.active_roles.get("mock", ())
