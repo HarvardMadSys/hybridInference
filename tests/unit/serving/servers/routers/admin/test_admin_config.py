@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from routing.routers import FixedRouter
+from serving.accounting import MIGRATION_KEY, POLICY_KEY
 from serving.audit import AuditActor, AuditTarget
 from serving.config import app_config
 from serving.config.experiments import (
@@ -1288,6 +1289,46 @@ async def test_backup_leaves_out_the_retired_routewise_latency_threshold(config_
     assert {call.args[0] for call in op_store.delete_setting.await_args_list} == {
         row["key"] for row in retired
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_the_file", [False, True], ids=["not-in-the-file", "in-the-file"])
+async def test_a_restore_keeps_this_deployments_ledger_currency(config_client, in_the_file) -> None:
+    # Only the offline currency migration writes these two rows. A backup names
+    # them, as an earlier release deletes them when its file does not.
+    client, _store, _audit = config_client
+    ledger = dict.fromkeys((POLICY_KEY, MIGRATION_KEY), '{"currency": "CNY"}')
+    stored = {**ledger, "analytics_growth_rate_enabled": "False"}
+
+    async def list_settings() -> list[dict[str, str]]:
+        return [{"key": k, "value": v, "value_type": "str"} for k, v in stored.items()]
+
+    async def set_setting(key: str, value: str, _value_type: str, _updated_by: str) -> None:
+        stored[key] = value
+
+    op_store = client._transport.app.state.services.operational_store
+    op_store.list_settings = list_settings
+    op_store.set_setting = set_setting
+    op_store.delete_setting = AsyncMock(side_effect=stored.pop)
+
+    exported = await _exported(client)
+    assert {s["key"]: s["value"] for s in exported["site_settings"]} == stored
+
+    bundle = {
+        **exported,
+        "site_settings": [
+            {"key": "analytics_growth_rate_enabled", "value": "true", "value_type": "bool"},
+            *(
+                {"key": key, "value": '{"currency": "USD"}', "value_type": "json"}
+                for key in ledger
+                if in_the_file
+            ),
+        ],
+    }
+    response = await client.post("/admin/config/restore", headers=AUTH, json=bundle)
+
+    assert response.status_code == 200
+    assert stored == {**ledger, "analytics_growth_rate_enabled": "True"}
 
 
 @pytest.mark.asyncio
