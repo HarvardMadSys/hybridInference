@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import weakref
 from typing import TYPE_CHECKING, Any
 
+import aiohttp
 import pytest
+from fastapi import HTTPException, Request
 
 from routing.routers import FixedRouter
 from serving.adapters.base import ModelConfig
@@ -37,13 +40,22 @@ class _Prompt(str):
 
 
 class _Provider:
-    """The adapter's HTTP client: serves a request, or lets its client wait and leave."""
+    """The adapter's HTTP client: serves a request, fails it, or lets its client wait and leave.
+
+    A frame here keeps the error it raises, as the HTTP library's own frames do.
+    """
 
     def __init__(self, fails: str | None) -> None:
         self.fails = fails
         self.asked = asyncio.Event()
 
+    def _fail(self, when: str) -> None:
+        if self.fails == when:
+            error = aiohttp.ClientConnectionError("connection lost")
+            raise error
+
     async def json_post(self, **_kw: Any) -> dict[str, Any]:
+        self._fail("at_once")
         self.asked.set()
         if self.fails == "client_leaves":
             await asyncio.Event().wait()
@@ -54,7 +66,9 @@ class _Provider:
         }
 
     async def stream_post(self, **_kw: Any) -> AsyncIterator[str]:
+        self._fail("at_once")
         yield 'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}'
+        self._fail("midway")
         yield 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
         yield "data: [DONE]"
 
@@ -159,7 +173,15 @@ async def _request(
         "messages": [{"role": "user", "content": prompt}],
     }
 
-    task = asyncio.create_task(surface(services, body))
+    async def send() -> str:
+        try:
+            return await surface(services, body)
+        except HTTPException as exc:
+            request = Request({"type": "http", "path": "/", "method": "POST", "headers": []})
+            handle = anthropic_messages.anthropic_aware_http_exception_handler
+            return (await handle(request, exc)).body.decode()
+
+    task = asyncio.create_task(send())
     if provider.fails == "client_leaves":
         await provider.asked.wait()
         task.cancel()
@@ -172,9 +194,12 @@ async def _request(
 def no_collector() -> Iterator[None]:
     gc.collect()
     gc.disable()
+    # pytest keeps every log record, and with it the frames of a logged error.
+    logging.disable(logging.CRITICAL)
     try:
         yield
     finally:
+        logging.disable(logging.NOTSET)
         gc.enable()
 
 
@@ -182,8 +207,22 @@ def no_collector() -> Iterator[None]:
 @pytest.mark.usefixtures("no_collector")
 @pytest.mark.parametrize(
     ("stream", "fails"),
-    [(False, None), (True, None), (False, "client_leaves")],
-    ids=["plain", "stream", "client-leaves"],
+    [
+        (False, None),
+        (True, None),
+        (False, "at_once"),
+        (True, "at_once"),
+        (True, "midway"),
+        (False, "client_leaves"),
+    ],
+    ids=[
+        "plain",
+        "stream",
+        "plain-fails",
+        "stream-fails",
+        "stream-breaks-off",
+        "client-leaves",
+    ],
 )
 @pytest.mark.parametrize("surface", [_chat, _messages])
 async def test_a_finished_request_releases_its_prompt(

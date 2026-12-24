@@ -195,9 +195,10 @@ class _ClientLeaves(_StubAdapter):
         ([_Down, _StubAdapter], None),
         ([_Unreachable, _Unreachable, _StubAdapter], None),
         ([_Down, _Down], aiohttp.ClientResponseError),
+        ([_Unreachable, _Down], aiohttp.ClientResponseError),
         ([_Down, _ClientLeaves], asyncio.CancelledError),
     ],
-    ids=["second_serves", "third_serves", "every_route_fails", "cancelled"],
+    ids=["second_serves", "third_serves", "every_route_fails", "first_unreachable", "cancelled"],
 )
 async def test_a_request_with_a_failed_route_releases_its_input(monkeypatch, routes, outcome):
     """A failed route's error, kept, would hold the input until a full garbage collection."""

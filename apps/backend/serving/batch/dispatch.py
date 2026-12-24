@@ -61,7 +61,7 @@ import anyio
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from routing.routers import AllCircuitsOpenError, TargetUnavailableError
+from routing.routers import AllCircuitsOpenError, TargetUnavailableError, drop_tracebacks
 from serving.adapters.key_pool import KeyPoolEmpty
 from serving.adapters.upstream_limiter import EngineDeclined
 from serving.batch.admission import has_invalid_unicode
@@ -367,6 +367,7 @@ async def _dispatch(
                 outcome = _failure(503, _no_route_message(request_body))
             else:
                 outcome = _failure(exc.status_code, _detail_message(exc.detail, exc.status_code))
+            drop_tracebacks([exc])
         except Exception as exc:
             uncertain = True
             if deadline.cancel_called:

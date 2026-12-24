@@ -33,8 +33,7 @@ from typing import Any
 
 import aiohttp
 
-from routing.routers import AllCircuitsOpenError, release_errors
-from serving.http import tries
+from routing.routers import AllCircuitsOpenError, drop_tracebacks
 from serving.utils import context as req_ctx
 from serving.utils.logging import get_logger
 
@@ -148,8 +147,7 @@ class FallbackEmbeddingAdapter:
         (e.g. cancellation) is intentionally not caught.
         """
         total = len(self._adapters)
-        for index, failed in tries(total):
-            adapter = self._adapters[index]
+        for index, adapter in enumerate(self._adapters):
             config = getattr(adapter, "config", self.config)
             # Until another backend is asked, this one's answer or error is the
             # request's, and a cancellation cuts this one off.
@@ -210,7 +208,7 @@ class FallbackEmbeddingAdapter:
                     endpoint,
                     exc,
                 )
-                failed.append(exc)
+                drop_tracebacks([exc])
                 continue
             # A non-raising response counts as served. Fallback is scoped to
             # transport-level failures (connection errors, timeouts, HTTP 5xx
@@ -223,6 +221,5 @@ class FallbackEmbeddingAdapter:
             # validation per request and avoids coupling this wrapper to the
             # response schema; revisit if degraded-but-200 backends become a
             # real failure mode.
-            release_errors(failed)
             return response
         raise AssertionError("unreachable: the last backend answers or raises")
