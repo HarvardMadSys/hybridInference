@@ -21,8 +21,8 @@ from serving.config.routing_sync import RoutingSynchronizer
 from serving.config.settings import get_settings
 from serving.config.weight_overrides import WeightOverrideResolver
 from serving.routing_runtime import (
+    compiler as runtime_compiler,
     provider_specs as runtime_provider_specs,
-    reconciler as runtime_reconciler,
     specs as runtime_specs,
 )
 from serving.routing_runtime.errors import BaseUrlNotResolvedError
@@ -412,7 +412,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
         # equal weights, 422 when 99:1 canary weights).
         dead_url = "http://dead-gpu.internal:30000/v1"
         real_validate = provider_routes._validate_base_url
-        real_runtime_validate = runtime_reconciler.validate_base_url
+        real_runtime_validate = runtime_compiler.validate_base_url
         dns_broken = False
 
         async def fake_validate(url: str, **kwargs) -> str:
@@ -433,7 +433,7 @@ async def test_multi_worker_zeroed_weight_rebuild_and_dead_dns_exit(workers, mon
 
         monkeypatch.setattr(provider_routes, "_validate_base_url", fake_validate)
         monkeypatch.setattr(nimbus, "_validate_base_url", fake_validate)
-        monkeypatch.setattr(runtime_reconciler, "validate_base_url", fake_runtime_validate)
+        monkeypatch.setattr(runtime_compiler, "validate_base_url", fake_runtime_validate)
 
         snap = (await client.get("/admin/nimbus/instances", params={"model_id": MODEL})).json()
         enter = await client.put(
@@ -720,7 +720,7 @@ async def test_failed_nimbus_build_blocks_stale_cloud_dispatch_until_retry(
         assert (await _save(client, cap=1)).status_code == 200
     with monkeypatch.context() as patch:
         patch.setattr(
-            reader.routing_reconciler,
+            runtime_compiler,
             "_build_strategy_router_offline",
             MagicMock(side_effect=RuntimeError("nimbus build failed")),
         )

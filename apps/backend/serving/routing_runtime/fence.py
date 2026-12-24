@@ -36,7 +36,7 @@ from serving.utils import context as req_ctx
 from .provider_specs import credential_owner
 
 if TYPE_CHECKING:
-    from .reconciler import CatalogModelSeed
+    from .seeding import CatalogModelSeed
     from .snapshot import RoutingModelSnapshot, SnapshotStamp
 
 __all__ = [

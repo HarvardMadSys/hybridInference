@@ -28,6 +28,7 @@ __all__ = [
     "ProviderTarget",
     "apply_target_adapter_defaults",
     "base_url_with_provider_default",
+    "catalog_model_ids",
     "config_managed_provider_names",
     "config_route_provider_labels",
     "configured_provider_specs",
@@ -706,15 +707,20 @@ def stored_catalog_model_ids() -> set[str] | None:
     that would drop the deployment's models. A saved empty catalog is an empty set.
     """
     from serving.config import app_config
-    from serving.config.documents import DocumentError, parse
 
     if not app_config.loaded_from_database():
         return None
     if app_config.validation_problem("MODEL_CATALOG"):
         return None
-    raw = app_config.configured_value("MODEL_CATALOG") or ""
+    return catalog_model_ids(app_config.configured_value("MODEL_CATALOG") or "")
+
+
+def catalog_model_ids(raw: str) -> set[str] | None:
+    """Read model IDs from a resolved catalog, distinguishing empty from invalid documents."""
+    from serving.config.documents import DocumentError, parse
+
     try:
-        document = parse(raw) if raw.strip() else {}
+        document = parse(raw)
     except DocumentError:
         return None
     models = document.get("models")
