@@ -1,9 +1,6 @@
 """Optional phone registration, login, and explicit account binding."""
 
-import asyncio
 import secrets
-import time
-from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
@@ -70,14 +67,6 @@ from serving.utils.turnstile import verify_turnstile_token
 router = APIRouter(prefix="/phone")
 logger = get_logger(__name__)
 
-# How long recent code sends took, the provider's call included. A request
-# that sends nothing -- a login code for a number with no account, a signup
-# code for one that has an account -- waits as long as one of them, so the
-# time to answer does not tell whether a number is registered.
-_recent_send_seconds: deque[float] = deque(maxlen=32)
-# Before any send has been timed.
-_DEFAULT_SEND_SECONDS = 0.3
-
 
 def _limit_key(request: Request) -> str | None:
     """The client address the code quotas count by: an IPv6 address by its /64.
@@ -89,12 +78,6 @@ def _limit_key(request: Request) -> str | None:
     """
     client = get_client_ip_info(request)
     return normalize_ip_bucket(client.client_ip) if client.resolved else None
-
-
-async def _wait_like_a_send() -> None:
-    await asyncio.sleep(
-        secrets.choice(_recent_send_seconds) if _recent_send_seconds else _DEFAULT_SEND_SECONDS
-    )
 
 
 def _require_enabled(op_store) -> None:
@@ -162,11 +145,36 @@ async def verify_phone_code(
         raise HTTPException(400, "Invalid or expired verification code.")
 
 
+async def _send_reserved_code(op_store, challenge_id: str, phone: str, code: str) -> str | None:
+    """Text a reserved code and make it usable; what went wrong, or None once it is."""
+    try:
+        sent = await run_in_threadpool(send_verification_sms, phone, code)
+    except Exception:
+        # The provider may expose credentials or OTP values in exceptions.
+        sent = False
+    if not sent:
+        await op_store.invalidate_phone_code(challenge_id)
+        return "Could not send verification code. Please try again later."
+    if not await op_store.activate_phone_code(challenge_id):
+        return "Verification code expired. Please request another code."
+    return None
+
+
 @router.post("/code", response_model=PhoneCodeResponse)
 async def send_phone_code(
-    request: Request, body: PhoneCodeRequest, op_store=Depends(get_operational_store)
+    request: Request,
+    body: PhoneCodeRequest,
+    background_tasks: BackgroundTasks,
+    op_store=Depends(get_operational_store),
 ) -> PhoneCodeResponse:
-    """Send a purpose-bound code after policy, captcha, and durable quota checks."""
+    """Send a purpose-bound code after policy, captcha, and durable quota checks.
+
+    A number to sign in, sign up or bind with may be anyone's: the request is
+    answered before the provider is asked, so neither a wait nor a refusal
+    tells whether the number has an account. A text that was not sent is
+    reported to the operator (:func:`send_verification_sms`). A code to the
+    account's own number is waited for, and answers 503 when it was not sent.
+    """
     _require_enabled(op_store)
     user_id = None
     if body.purpose == "signup":
@@ -188,7 +196,6 @@ async def send_phone_code(
     ):
         # Only the number verified on this very account can confirm its owner.
         # Any other number's allowance is not this account's to use.
-        await _wait_like_a_send()
         return answer
     if body.purpose == "login":
         user_id = _sign_in_account(existing_user)
@@ -235,22 +242,14 @@ async def send_phone_code(
         eligible = existing_user is None
     elif existing_user and existing_user["id"] != user_id:
         eligible = False
-    if eligible:
-        started = time.monotonic()
-        try:
-            sent = await run_in_threadpool(send_verification_sms, body.phone, code)
-        except Exception:
-            # The provider may expose credentials or OTP values in exceptions.
-            sent = False
-        if not sent:
-            await op_store.invalidate_phone_code(challenge_id)
-            raise HTTPException(503, "Could not send verification code. Please try again later.")
-        _recent_send_seconds.append(time.monotonic() - started)
-        if not await op_store.activate_phone_code(challenge_id):
-            raise HTTPException(503, "Verification code expired. Please request another code.")
+    if body.purpose in OWNER_PURPOSES:
+        problem = await _send_reserved_code(op_store, challenge_id, body.phone, code)
+        if problem:
+            raise HTTPException(503, problem)
+    elif eligible:
+        background_tasks.add_task(_send_reserved_code, op_store, challenge_id, body.phone, code)
     else:
-        await op_store.invalidate_phone_code(challenge_id)
-        await _wait_like_a_send()
+        background_tasks.add_task(op_store.invalidate_phone_code, challenge_id)
     return answer
 
 

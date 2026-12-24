@@ -789,6 +789,7 @@ async def test_owner_codes_go_only_to_the_accounts_own_number(
     await phone_auth_routes.send_phone_code(
         request(authorization=f"Bearer {token}"),
         PhoneCodeRequest(phone=PHONE, purpose=purpose),
+        BackgroundTasks(),
         store,
     )
     # Any other number is sent nothing, and nothing is counted against it.

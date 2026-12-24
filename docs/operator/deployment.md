@@ -498,8 +498,10 @@ the sockets that forwarded the addresses. `(capped)` counts are lower bounds.
 
 ### When email or SMS stops going out
 
-A failed email or SMS doesn't fail the sign-up, password reset or approval that
-triggered it. `outbound_delivery:<channel>:<provider>`
+A failed email or SMS doesn't fail the sign-up, password reset, approval or
+phone code request that triggered it. Only a phone code that confirms a change
+to an account answers 503 when it can't be sent.
+`outbound_delivery:<channel>:<provider>`
 (`rules.outbound_delivery`, on by default) pages at once when the provider
 refuses the gateway's settings, such as a revoked API token, and after three
 failures in a row in one backend process otherwise. A bounce or a suppressed
