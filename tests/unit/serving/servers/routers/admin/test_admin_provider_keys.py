@@ -28,7 +28,7 @@ from serving.admin.provider_key_probe import (
     probe_error_detail,
     probe_error_reason,
 )
-from serving.config import app_config
+from serving.config import app_config, nimbus_routes
 from serving.config.app_config import ConfigUpdateError
 from serving.config.app_config_store import ConfigRow
 from serving.config.settings import ROLE_RANK
@@ -41,6 +41,7 @@ from serving.servers.registry import (
 from serving.servers.routers import admin as admin_router
 from serving.servers.routers.admin import provider_keys as provider_keys_routes
 from serving.storage.base import ProviderDefinitionRow, ProviderKeyRow
+from tests.fixtures.nimbus import nimbus_backup_setting
 
 pytestmark = pytest.mark.unit
 
@@ -105,6 +106,7 @@ class _StubStore:
         self.route_configs: list[dict] = []
         self.route_candidates: list[dict] = []
         self.audit: list[dict] = []
+        self.site_settings: dict[str, str] = {}
         self.fail_full_for: set[str] = set()
         self.fail_min_roles_for: set[str] = set()
         self.fail_disabled_for: set[str] = set()
@@ -208,7 +210,12 @@ class _StubStore:
                     return (provider, raw)
         return None
 
+    async def get_setting(self, key: str) -> dict | None:
+        value = self.site_settings.get(key)
+        return None if value is None else {"key": key, "value": value}
+
     async def delete_provider_key(self, key_id: str) -> bool:
+        await nimbus_routes.refuse_pinned_key(self, key_id)
         row = self.rows.pop(key_id, None)
         if row is None:
             return False
@@ -2408,37 +2415,137 @@ async def test_reservation_survives_promotion_by_a_db_key(client):
     assert roles["sk-zai-promote-jjjjjjjjjjjj"] == "free"
 
 
-@pytest.mark.asyncio
-async def test_removing_a_reserved_duplicate_restores_the_env_tier(client):
-    """A pool holds one entry per raw value — a dropped row's tier must not stick.
-
-    Adding a ``pro`` DB row that duplicates a shared env credential re-tiers the
-    single pool entry. Disabling or deleting that row has to hand the value back
-    at the tier its surviving source (the env key) justifies, not leave it
-    ``pro``-only until the next restart.
-    """
-    http, store = client
-    shared = "env-zai-dup-kkkkkkkkkkkk"
-    adapter = _env_adapter("zai", [shared])
-    assert adapter._key_pool.snapshot_min_roles()[shared] == "free"
-
+async def _reserved_duplicate(http, shared: str) -> tuple[KeyPool, str]:
+    """A shared env key that a DB row reserves for ``pro``; its pool and the row's id."""
+    pool = _env_adapter("zai", [shared])._key_pool
+    assert pool.snapshot_min_roles()[shared] == "free"
     add = await http.post(
         "/admin/provider-keys",
         json={"provider": "zai", "api_key": shared, "min_role": "pro"},
         headers=AUTH,
     )
-    key_id = add.json()["key"]["id"]
-    assert adapter._key_pool.snapshot_min_roles()[shared] == "pro"
+    assert pool.snapshot_min_roles()[shared] == "pro"
+    return pool, add.json()["key"]["id"]
 
-    dis = await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
-    assert dis.status_code == 200, dis.text
-    # The value survives via the env key, so it stays in the pool...
-    assert shared in adapter._key_pool.snapshot_keys()
-    # ...at the env key's tier, not the disabled row's.
-    assert adapter._key_pool.snapshot_min_roles()[shared] == "free"
 
-    entry = next(e for e in store.audit if e.get("action") == "disable_provider_key")
-    assert entry["details"]["reconciled_min_role"] == "free"
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, path", [("POST", "/disable"), ("DELETE", "")])
+async def test_removing_a_reserved_duplicate_keeps_the_env_copy_reserved(
+    client, confirmed_admin, method, path
+):
+    """The env copy stays in service, for the roles the row served.
+
+    Only a confirmed change opens a reserved key to more roles, and turning a row
+    off asks for no confirmation. So its tier passes to the env copy, where it is
+    listed and can be lifted.
+    """
+    http, store = client
+    shared = "env-zai-dup-kkkkkkkkkkkk"
+    pool, key_id = await _reserved_duplicate(http, shared)
+
+    gone = await http.request(method, f"/admin/provider-keys/{key_id}{path}", headers=AUTH)
+    assert gone.status_code == 200, gone.text
+    assert pool.snapshot_min_roles()[shared] == "pro"
+    details = store.audit[-1]["details"]
+    assert details["reconciled_min_role"] == details["env_copy_min_role"] == "pro"
+
+    env_id = dynamic_keys.env_key_id(shared)
+    listing = await http.get("/admin/provider-keys?provider=zai", headers=AUTH)
+    assert next(k for k in listing.json()["keys"] if k["id"] == env_id)["min_role"] == "pro"
+
+    lifted = await http.post(
+        "/admin/provider-keys/min-role-env",
+        json={"provider": "zai", "env_key_id": env_id, "min_role": "free"},
+        headers=AUTH,
+    )
+    assert lifted.status_code == 200, lifted.text
+    assert pool.snapshot_min_roles()[shared] == "free"
+    # A row that was already off has no reservation left to pass on.
+    await http.delete(f"/admin/provider-keys/{key_id}", headers=AUTH)
+    assert pool.snapshot_min_roles()[shared] == "free"
+
+
+@pytest.mark.asyncio
+async def test_an_env_copy_disabled_with_its_reserved_row_returns_reserved(client):
+    """The quota card turns off both; the env copy can be turned on by itself."""
+    http, _store = client
+    shared = "env-zai-dup-mmmmmmmmmmmm"
+    pool, _key_id = await _reserved_duplicate(http, shared)
+
+    off = await http.post(
+        "/admin/provider-keys/by-ref/disable",
+        json={"provider": "zai", "key_ref": dynamic_keys.env_key_hash(shared)[:32]},
+        headers=AUTH,
+    )
+    assert off.status_code == 200, off.text
+    assert shared not in pool.snapshot_keys()
+
+    on = await http.post(
+        "/admin/provider-keys/enable-env",
+        json={"provider": "zai", "env_key_id": dynamic_keys.env_key_id(shared)},
+        headers=AUTH,
+    )
+    assert on.status_code == 200, on.text
+    assert pool.snapshot_min_roles()[shared] == "pro"
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_row_never_relaxes_its_env_copy(client, confirmed_admin):
+    """A copy that is reserved for a higher role than the row keeps its own tier."""
+    http, store = client
+    shared = "env-zai-dup-pppppppppppp"
+    pool, key_id = await _reserved_duplicate(http, shared)
+    await http.post(
+        "/admin/provider-keys/min-role-env",
+        json={
+            "provider": "zai",
+            "env_key_id": dynamic_keys.env_key_id(shared),
+            "min_role": "internal",
+        },
+        headers=AUTH,
+    )
+
+    await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    assert pool.snapshot_min_roles()[shared] == "internal"
+    assert store.audit[-1]["details"]["env_copy_min_role"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_delete_does_not_reserve_the_env_copy(client):
+    """A key that a Nimbus engine uses cannot be deleted, and the refusal changes nothing."""
+    http, store = client
+    shared = "env-zai-dup-qqqqqqqqqqqq"
+    _pool, key_id = await _reserved_duplicate(http, shared)
+    models = json.loads(nimbus_backup_setting()["value"])
+    models["chat"]["engines"][0]["api_key_id"] = key_id
+    store.site_settings[nimbus_routes.SETTING_KEY] = json.dumps(models)
+
+    refused = await http.delete(f"/admin/provider-keys/{key_id}", headers=AUTH)
+
+    assert refused.status_code == 409, refused.text
+    assert key_id in store.rows
+    assert store.env_min_roles == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reserved_row_leaves_no_reservation_on_a_removed_env_copy(client):
+    """A removed env key serves nobody and is off the list; a reservation would list it."""
+    http, store = client
+    shared = "env-zai-dup-nnnnnnnnnnnn"
+    pool, key_id = await _reserved_duplicate(http, shared)
+    await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    removed = await http.post(
+        "/admin/provider-keys/remove-env",
+        json={"provider": "zai", "env_key_id": dynamic_keys.env_key_id(shared)},
+        headers=AUTH,
+    )
+    assert removed.status_code == 200, removed.text
+    await http.post(f"/admin/provider-keys/{key_id}/enable", headers=AUTH)
+    assert pool.snapshot_min_roles()[shared] == "pro"
+
+    await http.post(f"/admin/provider-keys/{key_id}/disable", headers=AUTH)
+    assert shared not in pool.snapshot_keys()
+    assert store.env_min_roles == {}
 
 
 @pytest.mark.asyncio
