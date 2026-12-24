@@ -462,10 +462,11 @@ def _repaired_tool_arguments(raw: Any) -> str | None:
         # and RecursionError from a deeply nested argument string, which a
         # client can reach in a few kilobytes because the request body's own
         # parse saw `arguments` as an opaque string and never decoded its
-        # contents. TypeError is belt and braces for a non-str slipping past
-        # the guard.
+        # contents. An integer of more than 4,300 digits, which Python does not
+        # convert, raises a plain ValueError. TypeError is belt and braces for
+        # a non-str slipping past the guard.
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else None
-    except (json.JSONDecodeError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError):
         parsed = None
     return None if isinstance(parsed, dict) else "{}"
 

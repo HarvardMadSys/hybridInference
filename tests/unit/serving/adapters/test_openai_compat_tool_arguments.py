@@ -172,6 +172,16 @@ async def test_a_deeply_nested_argument_string_is_repaired_not_raised():
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_an_integer_too_long_to_convert_is_repaired_not_raised():
+    # Python converts no integer of more than 4,300 digits. `json.loads` then
+    # raises a plain ValueError, not a JSONDecodeError.
+    sent = await _sent_messages(_adapter(), _transcript('{"n": ' + "1" * 5_000 + "}"))
+
+    assert _sent_arguments(sent) == "{}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_the_callers_message_list_is_never_mutated():
     # The list handed in is the router's ``self._messages``: it is written
     # verbatim to ``api_logs.prompt`` and re-read on every fallback attempt, so
