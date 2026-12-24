@@ -463,9 +463,10 @@ jobs:
         run: uv python install ${{ env.DOCS_PYTHON_VERSION }}
 
       - name: Install dependencies
-        # `dev`, not `docs`: the published site's build command, which lives in
-        # its Cloudflare Pages project, installs `dev`. Installing the same
-        # group here fails the PR when that group can no longer build the site.
+        # `dev`, not `docs`: the published site builds in a Cloudflare Pages
+        # project whose settings aren't in this repository, and its last good
+        # builds needed `dev` to carry the docs packages. Installing `dev` here
+        # fails the PR when that group can no longer build the site.
         run: |
           set -euo pipefail
           uv venv --python "${DOCS_PYTHON_VERSION}"

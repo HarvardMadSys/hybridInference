@@ -151,8 +151,9 @@ dev = [
   # (CVE-2026-112940 and related advisories, fixed in 4.2.1, which needs Python 3.11;
   # lock directories other local accounts can write, fixed in 4.3.0).
   "filelock>=4.3.0",
-  # The published docs site installs this group: its build command is set in the
-  # Cloudflare Pages project, not in this repository. Adds nothing before 3.13.
+  # The published docs site builds from this group. Its build command is set in
+  # the Cloudflare Pages project, so moving these packages out breaks the site
+  # after the merge. Adds nothing before Python 3.13.
   {include-group = "docs"},
 ]
 
