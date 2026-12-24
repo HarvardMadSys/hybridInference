@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -189,15 +190,34 @@ async def test_a_request_not_sampled_or_filtered_out_leaves_no_trace():
         assert not gw.runner.counts
 
 
-async def test_no_research_replay_after_the_site_removes_its_platform():
+@pytest.mark.parametrize(
+    ("installed", "filtered", "consented"),
+    [(False, True, True), (True, False, True), (True, True, False)],
+)
+async def test_research_replay_requires_platform_filter_and_consent(
+    installed, filtered, consented, consent_policy, monkeypatch
+):
+    from fastapi import APIRouter
+    from serving import site_reports
+
+    if installed:
+        monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))
     candidate = _candidate()
-    gw = await _gateway(candidate, _experiment(experiment_id="oe-historical"))
+    experiment = _experiment(
+        experiment_id="oe-synthetic",
+        filters=ExperimentFilters(research_consent_only=filtered),
+    )
+    gw = await _gateway(candidate, experiment)
     try:
-        assert await gw.runner.capture(_capture()) is None
+        user = dict(CALLER)
+        if consented:
+            user["research_consent_at"] = datetime(2000, 1, 1, tzinfo=UTC)
+        assert await gw.runner.capture(_capture(user_ctx=user)) is None
     finally:
         await gw.close()
     assert candidate.calls == []
     assert gw.store.rows == []
+    assert not gw.runner.counts
 
 
 async def test_only_a_routed_model_an_experiment_runs_on_is_sampled():

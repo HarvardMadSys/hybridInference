@@ -426,3 +426,48 @@ def _reset_request_context():
     req_ctx.set({})
     yield
     req_ctx.set(saved)
+
+
+@pytest.fixture
+def consent_policy(monkeypatch):
+    """A distribution using the existing consent timestamps and account flows."""
+    from serving.auth import research_consent
+
+    async def pending(store, account):
+        if account.get("research_consent_at") is not None:
+            return False
+        return await store.get_research_consent_at(account["id"]) is None
+
+    terms = {
+        "en": {
+            "header": "Updated today",
+            "overview": "Example service",
+            "data_use": ["Example policy"],
+            "signup": {
+                "kicker": "Before signup",
+                "title": "Review the terms",
+                "intro": "Read and accept",
+                "confirmations": ["age", "terms", "extra"],
+                "submit": "Continue",
+            },
+            "sign_in": {
+                "kicker": "Before continuing",
+                "title": "Account terms",
+                "intro": "Read and accept",
+                "confirmations": ["terms", "extra"],
+                "submit": "Agree",
+                "decline": "Sign out",
+            },
+            "notice": "Example notice",
+            "items": [{"id": "extra", "title": "Extra", "body": ["Details"], "label": "Agree"}],
+        }
+    }
+    monkeypatch.setattr(research_consent, "_policy", None)
+    research_consent.register_consent_policy(
+        terms=terms,
+        refusal="Consent required",
+        signup=lambda given: "research" if given else None,
+        pending=pending,
+        eligible=lambda consent, request: consent <= request,
+    )
+    return terms

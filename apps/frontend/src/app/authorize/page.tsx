@@ -15,7 +15,7 @@ import { Suspense, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { useAuth } from '@/components/providers';
-import { useBranding } from '@/components/providers/SiteConfigProvider';
+import { useBranding, useSiteConfig } from '@/components/providers/SiteConfigProvider';
 import { switchAccount as accountToken, type AccountSummary } from '@/lib/api/auth';
 import { createAuthorizationCode } from '@/lib/api/identity';
 import { getErrorMessage } from '@/lib/utils/errors';
@@ -28,21 +28,7 @@ import { Card } from '@/components/ui/Card';
 import { useT } from '@/components/providers/useT';
 import type { Translate } from '@/lib/i18n/translate';
 
-// The one client this gateway federates identity to. The server enforces this
-// independently; checking here too means an unknown client gets a plain answer
-// instead of a form that fails on submit — and this page never has to render
-// an attacker-chosen application name to the user.
-const KNOWN_CLIENTS: Record<string, string> = {
-  'cloud-agent': 'Cloud Agent',
-  openeval: 'openEval',
-};
-
-/**
- * The applications this deployment's Cloud Agent access policy governs: an
- * account the policy denies is not offered to them. Every other application
- * decides for itself whom it lets in (openEval checks each account with the
- * gateway), so the policy rules nobody out there.
- */
+// Only the built-in agent uses the gateway's agent access policy.
 const AGENT_ACCESS_CLIENTS = new Set(['cloud-agent']);
 
 interface AuthorizeRequest {
@@ -55,7 +41,11 @@ interface AuthorizeRequest {
 }
 
 /** Parse and vet the query, returning a request or the reason there is none. */
-function parseRequest(searchParams: URLSearchParams, t: Translate): AuthorizeRequest | string {
+function parseRequest(
+  searchParams: URLSearchParams,
+  t: Translate,
+  clients?: Readonly<Record<string, string>>,
+): AuthorizeRequest | string {
   const clientId = searchParams.get('client_id');
   const redirectUri = searchParams.get('redirect_uri');
   const codeChallenge = searchParams.get('code_challenge');
@@ -66,7 +56,13 @@ function parseRequest(searchParams: URLSearchParams, t: Translate): AuthorizeReq
       'This sign-in link is incomplete. Please start again from the application.',
     );
   }
-  const clientLabel = KNOWN_CLIENTS[clientId];
+  // Never render an application name from the request or an inherited key.
+  const clientLabel =
+    clientId === 'cloud-agent'
+      ? 'Cloud Agent'
+      : clients && Object.prototype.hasOwnProperty.call(clients, clientId)
+        ? clients[clientId]
+        : undefined;
   if (!clientLabel) {
     return t(
       'auth.authorize.unknown_client',
@@ -95,6 +91,7 @@ function parseRequest(searchParams: URLSearchParams, t: Translate): AuthorizeReq
 function AuthorizeContent() {
   const t = useT();
   const branding = useBranding();
+  const { identityClients } = useSiteConfig();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -104,8 +101,8 @@ function AuthorizeContent() {
   const [picked, setPicked] = useState<string | null>(null);
 
   const request = useMemo(
-    () => parseRequest(new URLSearchParams(searchParams.toString()), t),
-    [searchParams, t],
+    () => parseRequest(new URLSearchParams(searchParams.toString()), t, identityClients),
+    [searchParams, t, identityClients],
   );
   const requestInvalid = typeof request === 'string';
   const here = `${pathname}?${searchParams.toString()}`;

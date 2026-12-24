@@ -453,6 +453,20 @@ async def test_every_endpoint_needs_an_administrator(api, method, path, body):
     api.audit.assert_not_awaited()
 
 
+async def test_only_a_registered_deployment_names_the_research_source(api, monkeypatch):
+    from serving.servers.routers.admin import experiments
+
+    monkeypatch.setattr(experiments, "_research_source", None)
+    assert (await api.client.get(PATH, headers=ADMIN_TOKEN)).json().get("research_source") is None
+    with pytest.raises(ValueError):
+        experiments.register_research_source("  ")
+    experiments.register_research_source("Study Lab")
+    with pytest.raises(ValueError):
+        experiments.register_research_source("Replacement")
+    listing = await api.client.get(PATH, headers=ADMIN_TOKEN)
+    assert listing.json()["research_source"] == "Study Lab"
+
+
 async def test_the_settings_path_is_not_an_experiment_id(api):
     settings_read = await api.client.get(f"{PATH}/settings", headers=ADMIN_TOKEN)
     saved = await api.client.put(f"{PATH}/settings", headers=ADMIN_TOKEN, json=_body())
@@ -1521,7 +1535,20 @@ async def test_no_save_of_a_research_experiment_breaks_its_policy(console_admin,
     assert console_admin.stored("oe-study").state == "stopped"
 
 
-async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin):
+async def test_a_disabled_platform_rejects_starting_a_stored_experiment(console_admin):
+    console_admin.seed(_research())
+    response = await console_admin.client.put(
+        f"{PATH}/oe-study", json=_research_body(state="running", password=PASSWORD)
+    )
+    assert response.status_code == 409, response.text
+    assert console_admin.stored("oe-study").state == "stopped"
+
+
+async def test_an_administrator_starts_a_research_prompt_experiment_as_proposed(console_admin, monkeypatch):
+    from serving import site_reports
+    from fastapi import APIRouter
+    monkeypatch.setattr(site_reports, "_reports", site_reports.SiteReports(research_platform=APIRouter()))
+
     change = PromptVariant(
         EngineTarget(mode="route", model=LAB, route_id="lab"),
         user=PromptEdit(at="end", text="Be concise."),

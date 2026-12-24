@@ -1748,15 +1748,6 @@ _STATIC_ENTRIES: tuple[ConfigEntry, ...] = (
         type="list",
     ),
     ConfigEntry(
-        "IDENTITY_OPENEVAL_REDIRECTS",
-        "integrations",
-        "Comma-separated callback URLs of the research platform (identity client openeval) an "
-        "authorization code may be delivered to, matched exactly, such as "
-        "https://research.example.org/auth/callback. Empty means researchers cannot sign in "
-        "to it with their accounts here.",
-        type="list",
-    ),
-    ConfigEntry(
         "API_KEY_AUTHORIZATION_CALLBACKS",
         "integrations",
         "Comma-separated callback URLs of the applications that may ask a signed-in user to "

@@ -30,7 +30,11 @@ anything that identifies a user, a request or an endpoint.
 
 ## Turn it on
 
-1. Turn on research consent, `signup_research_consent`, on the Sign-up tab
+1. Install a distribution extension with a consent policy
+   and an [identity client](../developer/backend-extensions.md#additional-identity-clients)
+   for openEval. The contract below uses client id `openeval`, label `openEval`,
+   callback setting `IDENTITY_OPENEVAL_REDIRECTS` and `include_email=True`.
+   Restart the backend. Turn on research consent, `signup_research_consent`, on the Sign-up tab
    ([Distribution Customization](distribution-customization.md)). Without it,
    the gateway takes no research experiment.
 2. Give openEval a credential in `RESEARCH_PLATFORM_CREDENTIALS`

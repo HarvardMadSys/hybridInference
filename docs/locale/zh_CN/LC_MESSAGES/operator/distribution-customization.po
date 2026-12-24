@@ -71,19 +71,19 @@ msgid ""
 "`SITE_ASSETS_DIR`"
 msgstr "Admin 中的 `SITE_BRANDING`；可选的图片通过 `SITE_ASSETS_DIR` 挂载"
 
-#: ../operator/distribution-customization.md
-msgid ""
-"Research consent: research terms with participation and data-sharing "
-"confirmations"
-msgstr "研究同意：带有研究参与和数据共享确认项的研究版条款"
+#: ../operator/distribution-customization.md:30
+msgid "Research consent"
+msgstr "研究同意"
 
-#: ../operator/distribution-customization.md
+#: ../operator/distribution-customization.md:16
 msgid ""
-"`signup_research_consent` on the Sign-up tab in Admin, seeded by the "
-"`SIGNUP_RESEARCH_CONSENT` environment variable"
-msgstr ""
-"Admin 中 Sign-up 标签页上的 `signup_research_consent`，由环境变量 "
-"`SIGNUP_RESEARCH_CONSENT` 提供初始值"
+"A [consent policy](../developer/backend-extensions.md#consent-policy) and"
+" the Admin sign-up switch"
+msgstr "[授权策略](../developer/backend-extensions.md#consent-policy)及管理后台的注册开关"
+
+#: ../operator/distribution-customization.md:16
+msgid "Restart to install the policy. The switch applies on settings refresh."
+msgstr "安装策略需要重启。开关在配置刷新后生效。"
 
 #: ../operator/distribution-customization.md
 msgid "Models, endpoints, aliases, weights and router settings"
@@ -176,13 +176,32 @@ msgstr ""
 "config` 传递，所以镜像显示什么由固定的那一对源码提交决定。它的依赖来自应用的 lockfile，而不是模块自己的 "
 "`node_modules`。"
 
-#: ../operator/distribution-customization.md:30
-msgid "Research consent"
-msgstr "研究同意"
-
 #: ../operator/distribution-customization.md:32
 msgid ""
-"With `signup_research_consent` on, sign-up requires research consent, "
+"Install the distribution extension before upgrading a site that collects "
+"consent. Upgrade the gateway before its console. While a new console sees"
+" an old gateway's opt-in flag without the terms, its default checklist "
+"cannot be accepted. To roll back, restore the previous console and "
+"gateway together before reverting the extension. No database migration or"
+" timestamp backfill is needed."
+msgstr "已收集授权的站点应先安装发行版扩展，再依次升级网关和控制台。如果新版控制台只收到旧网关的开关，未收到条款，则无法提交默认确认清单。回滚时先同时还原旧版控制台和网关，再还原扩展。无需迁移数据库或回填时间戳。"
+
+#: ../operator/distribution-customization.md:39
+msgid ""
+"The existing `signup_research_consent` switch in Admin → Sign-up still "
+"uses `SIGNUP_RESEARCH_CONSENT` as its seed. A stored value wins. If it is"
+" on but no policy is registered, registration closes and the consent "
+"endpoint refuses writes. Without a policy, research exports and consent-"
+"filtered experiments admit no requests. Switching off collection "
+"preserves previous grants and a registered policy can still evaluate "
+"those grants."
+msgstr ""
+"管理后台的注册设置仍用 `SIGNUP_RESEARCH_CONSENT` 为 `signup_research_consent` "
+"提供初值，已存储的值优先。开关开启但未注册策略时，站点关闭注册，授权接口拒绝写入。没有策略时，科研导出和要求授权的实验都不会接收任何请求。关闭授权收集后，历史授权保留，已注册的策略仍可判断这些授权是否适用。"
+
+#: ../operator/distribution-customization.md:46
+msgid ""
+"With the switch and policy active, sign-up requires research consent, "
 "recorded with the account. Any account without it, including those that "
 "signed up earlier and those created by single sign-on or first-run setup,"
 " is asked at its next console sign-in, can open only Admin until it "
@@ -190,10 +209,8 @@ msgid ""
 "way. Consent is recorded once, with no terms version; nothing withdraws "
 "it, and changing the research terms doesn't ask again."
 msgstr ""
-"开启 `signup_research_consent` "
-"时，注册必须给出研究同意，同意会记录在账号上。任何没有给出同意的账号，包括更早注册的账号以及由单点登录或首次运行设置创建的账号，都会在下一次登录控制台时被询问；回答之前除"
-" Admin 外打不开任何页面，拒绝则会被退出登录。无论如何，API key "
-"都照常可用。同意只记录一次，不带条款版本；没有任何操作会撤回它，修改研究条款也不会再次询问。"
+"开关和策略均生效时，注册必须获得科研授权并记录在账户中。尚未同意的账户（包括早期注册、单点登录或首次设置时创建的账户）下次登录控制台时需要确认。在此之前只能打开管理后台，拒绝则退出登录。API"
+" 密钥始终可用。授权只记录一次，不保存条款版本，不提供撤回操作，条款变更也不会再次询问。"
 
 #: ../operator/distribution-customization.md:40
 msgid ""
@@ -550,4 +567,3 @@ msgid ""
 "Promote the tested image and configuration together, and keep the "
 "previous pair for rollback."
 msgstr "只把一起测试过的镜像和配置一并推广，并保留上一对以便回滚。"
-

@@ -350,6 +350,12 @@ class ExperimentRunner:
         request_id = (req_ctx.get() or {}).get("request_id") or secrets.token_hex(12)
         features: RequestFeatures | None = None
         for experiment in experiments:
+            # An old row may still be running when a site removes the platform.
+            # Never replay it without both a mounted platform and a consent filter.
+            if is_research_id(experiment.experiment_id) and (
+                site_reports().research_platform is None or not experiment.filters.research_consent_only
+            ):
+                continue
             unit = unit_key(
                 experiment.sample_by,
                 request_id=str(request_id),
@@ -373,12 +379,6 @@ class ExperimentRunner:
                     source="batch" if capture.batch is not None else "interactive",
                     prompt_chars=prompt_chars(capture.surface, dict(capture.body)),
                 )
-            # An old row may still be running when a site removes the platform.
-            # Never replay it without both a mounted platform and a consent filter.
-            if is_research_id(experiment.experiment_id) and (
-                site_reports().research_platform is None or not experiment.filters.research_consent_only
-            ):
-                continue
             if rejection(experiment.filters, features) is not None:
                 continue
             return await self._start(

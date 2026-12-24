@@ -340,7 +340,7 @@ async def signup(
         )
     signup_consent = research_consent.signup_consent(research_consent=body.research_consent)
     if signup_consent is None:
-        raise HTTPException(status_code=400, detail=research_consent.SIGNUP_REFUSAL)
+        raise HTTPException(status_code=400, detail=research_consent.signup_refusal())
 
     if not await verify_turnstile_token(
         body.turnstile_token,

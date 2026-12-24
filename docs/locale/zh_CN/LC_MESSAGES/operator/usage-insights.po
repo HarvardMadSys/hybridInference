@@ -76,15 +76,11 @@ msgstr "本网关提供的模型，通过网关自己的 API 调用，使用该�
 msgid "External agent on this host"
 msgstr "本主机上的外部代理"
 
-#: ../operator/usage-insights.md:5
+#: ../operator/usage-insights.md:16
 msgid ""
-"An agent CLI signed in on the deployment's host, such as Claude Code "
-"(`claude-p`), Antigravity (`agy`) or Grok, with a model it offers. The "
-"prompts go to that agent's provider, under the account the CLI is signed "
-"in with."
-msgstr ""
-"部署主机上已登录的代理 CLI，例如 Claude Code（`claude-p`）、Antigravity（`agy`）或 "
-"Grok，并使用它提供的某个模型。提示词会以该 CLI 所登录的账号发送给这个代理的提供方。"
+"A CLI selected from the deployment's agent bridge. The prompts go to that"
+" agent's provider, under the account the CLI is signed in with."
+msgstr "从发行版的 Agent Bridge 选择命令行工具。提示词会通过该工具登录的账户发送给相应的服务提供商。"
 
 #: ../operator/usage-insights.md:18
 msgid ""
@@ -98,26 +94,19 @@ msgstr "外部代理"
 
 #: ../operator/usage-insights.md:22
 msgid ""
-"An agent bridge on the host runs the CLIs for the backend; "
-"freeInference's `ops/agent_bridge` is one. It runs each agent headless in"
-" a fresh private directory with every tool disabled, so a sampled prompt "
-"can't run commands or read files."
+"Your distribution installs and configures the host bridge and the CLIs it"
+" offers. The gateway has no default discovery directory. Set "
+"`USAGE_INSIGHTS_AGENTS_DIR` to the directory containing the bridge's "
+"`url` and `token` files, or supply `USAGE_INSIGHTS_AGENTS_URL` and "
+"`USAGE_INSIGHTS_AGENTS_TOKEN` directly. The latter override their "
+"respective files. Check this wiring before upgrading a site that relied "
+"on automatic discovery. Without both values the agent engine stays "
+"unavailable."
 msgstr ""
-"主机上的代理桥（agent bridge）替后端运行这些 CLI；freeInference 的 `ops/agent_bridge` "
-"就是一个。它以无界面方式在全新的私有目录中运行每个代理，并禁用所有工具，因此抽样的提示词无法执行命令或读取文件。"
-
-#: ../operator/usage-insights.md:24
-msgid ""
-"The bridge writes its address and token to `url` and `token` in `var/data"
-"/agent-bridge/` (`/app/var/data/agent-bridge/` in the container), and the"
-" backend reads them on every call, opening a fresh connection each time. "
-"Without that directory, set `USAGE_INSIGHTS_AGENTS_URL` and "
-"`USAGE_INSIGHTS_AGENTS_TOKEN`; neither is ever taken from a request."
-msgstr ""
-"代理桥把自己的地址和令牌写入 `var/data/agent-bridge/` 下的 `url` 和 `token`（容器内为 "
-"`/app/var/data/agent-bridge/`），后端每次调用都会读取它们，并每次新建连接。没有这个目录时，请设置 "
+"发行版负责安装和配置宿主机上的 Agent Bridge 及命令行工具。网关没有默认的自动发现目录。可用 "
+"`USAGE_INSIGHTS_AGENTS_DIR` 指定存放 `url` 和 `token` 文件的目录，也可直接设置 "
 "`USAGE_INSIGHTS_AGENTS_URL` 和 "
-"`USAGE_INSIGHTS_AGENTS_TOKEN`；这两项都绝不会从请求中读取。"
+"`USAGE_INSIGHTS_AGENTS_TOKEN`。后两项分别覆盖对应文件的值。依赖自动发现的站点升级前请先核对配置。缺少任一值时，外部智能体引擎不可用。"
 
 #: ../operator/usage-insights.md:26
 msgid ""

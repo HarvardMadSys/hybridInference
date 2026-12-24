@@ -196,6 +196,60 @@ const phoneAuthPolicySchema = z.object({
 // public. A top-level sibling of `features` for the reason given above.
 const ssoStateSchema = z.object({ enabled: z.boolean() });
 
+// Deployment-owned terms are structured text, never HTML or executable UI.
+const text = z.string().trim().min(1);
+const confirmation = z.object({
+  id: text,
+  title: text,
+  body: z
+    .array(z.union([text, z.array(text).min(1), z.object({ contact: text, fallback: text })]))
+    .min(1),
+  label: text,
+});
+const consentScreen = z.object({
+  kicker: text,
+  title: text,
+  intro: text,
+  confirmations: z.array(text).min(1),
+  submit: text,
+});
+const consentCopy = z.object({
+  header: text,
+  overview: text,
+  data_use: z.array(text).min(1),
+  signup: consentScreen,
+  sign_in: consentScreen.extend({ decline: text }),
+  notice: text,
+  items: z.array(confirmation).min(1),
+});
+export type ConsentCopy = z.infer<typeof consentCopy>;
+const consentTerms = z
+  .object({ en: consentCopy, 'zh-CN': consentCopy.optional() })
+  .refine((terms) => {
+    const ids = terms.en.items.map((item) => item.id);
+    const all = new Set(['age', 'terms', ...ids]);
+    if (all.size !== ids.length + 2) return false;
+    const translation = terms['zh-CN'];
+    if (
+      translation &&
+      (translation.items.length !== ids.length ||
+        translation.items.some((item, index) => item.id !== ids[index]))
+    )
+      return false;
+    return (['signup', 'sign_in'] as const).every((surface) => {
+      const order = terms.en[surface].confirmations;
+      const required =
+        surface === 'sign_in' && !order.includes('age') ? ['terms', ...ids] : [...all];
+      if (order.length !== required.length || required.some((id) => !order.includes(id)))
+        return false;
+      const translated = translation?.[surface].confirmations;
+      return (
+        !translated ||
+        (translated.length === order.length && translated.every((id, index) => id === order[index]))
+      );
+    });
+  });
+
 const versionedSiteConfigDocumentSchema = z
   .object({
     schema_version: z.literal(1),
@@ -211,6 +265,8 @@ const versionedSiteConfigDocumentSchema = z
     phone_auth_policy: phoneAuthPolicySchema.nullish(),
     sso: ssoStateSchema.nullish(),
     accounting: accountingSchema,
+    consent_terms: consentTerms.optional(),
+    identity_clients: z.record(z.string(), text).optional(),
   })
   // Unknown *top-level* keys are ignored rather than refused, and the asymmetry
   // with the branding object below is deliberate. This envelope is what a
@@ -293,6 +349,10 @@ export function resolveRuntimeSiteConfig(input: unknown): RuntimeSiteConfig {
   return {
     branding,
     accounting: document.accounting,
+    ...(document.features.research_consent && document.consent_terms
+      ? { consentTerms: document.consent_terms }
+      : {}),
+    ...(document.identity_clients ? { identityClients: document.identity_clients } : {}),
     agentsUrl: '',
     openinfraUrl: '',
     distribution: {

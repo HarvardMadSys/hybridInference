@@ -13,7 +13,7 @@ customization that does what you need.
 |---|---|---|
 | Site name, public URL, support email, and feature restrictions such as public registration and RAG | `SITE_CONFIGURATION` in Admin | Applies on settings refresh |
 | Logo, favicon, links, API example, team and sponsors, data-policy notice | `SITE_BRANDING` in Admin; optional images mounted through `SITE_ASSETS_DIR` | Applies on settings refresh |
-| Research consent: research terms with participation and data-sharing confirmations | `signup_research_consent` on the Sign-up tab in Admin, seeded by the `SIGNUP_RESEARCH_CONSENT` environment variable | Applies on settings refresh |
+| Research consent | A [consent policy](../developer/backend-extensions.md#consent-policy) and the Admin sign-up switch | Restart to install the policy. The switch applies on settings refresh. |
 | Models, endpoints, aliases, weights and router settings | Admin Routing, `MODEL_CATALOG` and `ROUTING_POLICY` (see [Configuration](configuration.md)) | Catalog and policy changes need a backend restart; route edits apply online |
 | Cloud Agent link and `/agents` proxy | Frontend environment: `AGENT_PUBLIC_URL`, `AGENT_WEB_INTERNAL_URL`, `AGENT_CONTROL_PLANE_INTERNAL_URL` | Recreate the frontend container |
 | Link to another deployment's OpenInfra page | Frontend environment: `OPENINFRA_PUBLIC_URL` | Recreate the frontend container |
@@ -29,7 +29,21 @@ application's lockfile, not the module's own `node_modules`.
 
 ### Research consent
 
-With `signup_research_consent` on, sign-up requires research consent, recorded
+Install the distribution extension before upgrading a site that collects
+consent. Upgrade the gateway before its console. While a new console sees an
+old gateway's opt-in flag without the terms, its default checklist cannot be
+accepted. To roll back, restore the previous console and gateway together
+before reverting the extension. No database migration or timestamp backfill
+is needed.
+
+The existing `signup_research_consent` switch in Admin → Sign-up still uses
+`SIGNUP_RESEARCH_CONSENT` as its seed. A stored value wins. If it is on but
+no policy is registered, registration closes and the consent endpoint refuses
+writes. Without a policy, research exports and consent-filtered experiments
+admit no requests. Switching off collection preserves previous grants and a
+registered policy can still evaluate those grants.
+
+With the switch and policy active, sign-up requires research consent, recorded
 with the account. Any account without it, including those that signed up
 earlier and those created by single sign-on or first-run setup, is asked at its
 next console sign-in, can open only Admin until it answers, and is signed out
