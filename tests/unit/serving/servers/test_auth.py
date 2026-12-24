@@ -32,7 +32,7 @@ from tests.fixtures.on_behalf import (
     on_behalf_request,
     with_claims,
 )
-from tests.fixtures.request_bodies import with_too_many_values
+from tests.fixtures.request_bodies import record_decodes, with_too_many_values
 
 
 @pytest.fixture
@@ -1040,7 +1040,7 @@ async def test_the_service_key_alone_acts_for_nobody(monkeypatch, mock_op_store,
 
     assert exc.value.status_code == 403
     store.get_user_by_id.assert_not_awaited()
-    request.json.assert_not_awaited()
+    request.body.assert_not_awaited()
 
 
 def _expired() -> str:
@@ -1090,7 +1090,7 @@ async def test_on_behalf_of_holds_only_for_the_user_route_and_model_asserted(
 
     assert exc.value.status_code == 403
     store.get_user_by_id.assert_not_awaited()
-    assert request.json.await_count == (1 if body_read else 0)
+    assert request.body.await_count == (1 if body_read else 0)
 
 
 @pytest.mark.asyncio
@@ -1100,6 +1100,7 @@ async def test_on_behalf_of_a_body_that_names_no_model_is_refused(
     store = _on_behalf_store(mock_op_store, quota_rows=[])
     _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
     request = on_behalf_request("end-user-1")
+    request.body = AsyncMock(return_value=b"not JSON")
     request.json = AsyncMock(side_effect=ValueError("not JSON"))
 
     with pytest.raises(HTTPException) as exc:
@@ -1121,12 +1122,14 @@ async def test_on_behalf_of_a_body_of_too_many_values_is_refused_before_it_is_de
     _hashed_key(monkeypatch, "hyi-rag-service")  # the secret an assertion is made with
     request = on_behalf_request("end-user-1")
     request.body = AsyncMock(return_value=with_too_many_values({"model": MODEL}))
+    decoded = record_decodes(monkeypatch)
 
     with pytest.raises(HTTPException) as exc:
         await _on_behalf(monkeypatch, store, mock_ls, request=request)
 
     assert exc.value.status_code == 413
     assert "too many JSON values" in exc.value.detail["error"]["message"]
+    assert decoded == []
     request.json.assert_not_awaited()
     store.get_user_by_id.assert_not_awaited()
 
