@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+    from collections.abc import AsyncIterator, Callable, Container, Iterable, Sequence
 
     from routing.protocols import RoutingRequestOptions
     from serving.adapters.base import BaseAdapter
@@ -482,28 +482,40 @@ def _select_surfaced_error(attempts: Sequence[_RouteAttempt]) -> _RouteAttempt:
     return attempts[select_surfaced_error([attempt.error for attempt in attempts])]
 
 
-def drop_tracebacks(errors: Iterable[BaseException | None]) -> None:
-    """Drop the tracebacks of these errors, and of the errors that led to them."""
+def drop_tracebacks(
+    errors: Iterable[BaseException | None], *, keep: Container[int] = frozenset()
+) -> None:
+    """Drop the tracebacks of these errors, and of the errors that led to them.
+
+    For errors nothing reports any more: see :func:`release_errors` for what a
+    traceback keeps. Those whose ids are in *keep* stay as they are.
+    """
     links = [*errors]
     while links:
         link = links.pop()
-        if link is not None and link.__traceback__ is not None:
+        if link is not None and link.__traceback__ is not None and id(link) not in keep:
             link.__traceback__ = None
             links += (link.__cause__, link.__context__)
 
 
 def release_errors(errors: Iterable[BaseException]) -> None:
-    """Drop the tracebacks of failed attempts' errors, unless the request ends with one.
+    """Drop the tracebacks of failed attempts' errors, but not of one the request ends with.
 
     A traceback keeps every frame its error passed through, with the prompt in
     some of them, and the HTTP library can keep an error in one of those frames:
-    a cycle that would hold the request until a full garbage collection. A
-    request that ends with an error keeps them all for the log, where the earlier
-    ones are chained behind it.
+    a cycle that would hold the request until a full garbage collection. The error
+    a request ends with, and those that led to it, are left to the log. The surface
+    that answers with it drops them after that (:func:`drop_tracebacks`).
     """
-    if isinstance(sys.exception(), Exception):
-        return
-    drop_tracebacks(errors)
+    ending = sys.exception()
+    keep: set[int] = set()
+    links = [ending if isinstance(ending, Exception) else None]
+    while links:
+        link = links.pop()
+        if link is not None and id(link) not in keep:
+            keep.add(id(link))
+            links += (link.__cause__, link.__context__)
+    drop_tracebacks(errors, keep=keep)
 
 
 def _reported_attempts(attempts: Sequence[_RouteAttempt]) -> list[_RouteAttempt]:

@@ -18,7 +18,7 @@ import pytest
 
 from routing.backends import FixedCloudBackend, LocalBackend
 from routing.hybrid import HybridRouter
-from routing.routers import FixedRouter
+from routing.routers import FixedRouter, drop_tracebacks, release_errors
 from routing.routewise.hedging import HedgedAdapter
 from routing.strategies import build_router
 from serving.adapters.base import BaseAdapter, ModelConfig
@@ -201,8 +201,13 @@ def planned(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     return hedges
 
 
-async def _request(router: Any, streaming: bool) -> tuple[bool, weakref.ref[_Prompt]]:
-    """Send one request; return whether it was served, and what is left of its prompt."""
+async def _request(
+    router: Any, streaming: bool, *, surface_drops: bool = False
+) -> tuple[bool, weakref.ref[_Prompt]]:
+    """Send one request; return whether it was served, and what is left of its prompt.
+
+    With *surface_drops* its error ends as at a surface, which drops the tracebacks it logged.
+    """
     prompt = _Prompt([{"role": "user", "content": "hi"}])
     served = True
     try:
@@ -211,8 +216,10 @@ async def _request(router: Any, streaming: bool) -> tuple[bool, weakref.ref[_Pro
                 pass
         else:
             await router.chat_completion(MODEL, prompt, max_tokens=5)
-    except (_Down, asyncio.CancelledError):
+    except (_Down, asyncio.CancelledError) as exc:
         served = False
+        if surface_drops:
+            drop_tracebacks([exc])
     # The event loop closes an unfinished async generator a few turns later.
     for _ in range(5):
         await asyncio.sleep(0)
@@ -240,15 +247,36 @@ async def test_a_failed_over_request_releases_its_prompt(
 @pytest.mark.parametrize("streaming", [False, True], ids=["chat", "stream"])
 @pytest.mark.parametrize("build", [_fixed, _hybrid, _routewise, _hedged])
 @pytest.mark.parametrize("error", [_unreachable, _unreachable_unexplained])
+@pytest.mark.parametrize("last_fails", [False, True], ids=["second_serves", "every_route_fails"])
 async def test_an_error_its_own_traceback_keeps_does_not_keep_the_prompt(
-    no_collector: None, error: _Error, build: Any, streaming: bool
+    no_collector: None, last_fails: bool, error: _Error, build: Any, streaming: bool
 ) -> None:
-    router = await build(error, None)
+    router = await build(error, error if last_fails else None)
 
-    served, prompt = await _request(router, streaming)
+    served, prompt = await _request(router, streaming, surface_drops=True)
 
-    assert served
+    assert served is not last_fails
     assert prompt() is None
+
+
+@pytest.mark.unit
+def test_the_error_that_ends_a_request_keeps_its_traceback_for_the_log() -> None:
+    try:
+        raise _Down
+    except _Down as exc:
+        earlier = exc
+    try:
+        try:
+            raise _Down
+        except _Down as exc:
+            led_to_it = exc
+            raise _Down from None
+    except _Down as ending:
+        release_errors([earlier, led_to_it, ending])
+
+        assert earlier.__traceback__ is None
+        assert led_to_it.__traceback__ is not None
+        assert ending.__traceback__ is not None
 
 
 @pytest.mark.unit

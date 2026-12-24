@@ -47,6 +47,7 @@ from routing.routers import (
     TargetUnavailableError,
     UnsupportedInputModalityError,
     adapter_supports_modalities,
+    drop_tracebacks,
 )
 from routing.telemetry import http_status_of, is_uncharged_failure
 from serving.accounting import Money, get_accounting_policy
@@ -444,6 +445,7 @@ async def anthropic_aware_http_exception_handler(request: Request, exc: HTTPExce
     # every path, not only this router's. The detail is logged whatever the
     # response below carries.
     log_http_error(request, exc, err_type)
+    drop_tracebacks([exc])
 
     # ``safe_detail_text`` rather than ``str(exc.detail)`` on both arms below.
     # A string detail is developer-authored contract text and is kept verbatim
@@ -4678,6 +4680,7 @@ async def execute_messages(
                             success=not stream_failed and not is_empty_completion,
                             exc=stream_exception if stream_failed else None,
                         )
+                drop_tracebacks([stream_exception])
             if spilled and admission_spill is not None:
                 # Nothing but keepalives has reached the client: the cloud's
                 # answer is this stream's.
@@ -4774,6 +4777,7 @@ async def execute_messages(
             pricing=err_pricing,
             served_model_id=served_model_id,
         )
+        drop_tracebacks([exc])
 
     spilled_to_cloud = False
     try:

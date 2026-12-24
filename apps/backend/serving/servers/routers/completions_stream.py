@@ -33,6 +33,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from routing.endpoint_health import http_status_of
+from routing.routers import drop_tracebacks
 from routing.telemetry import is_uncharged_failure
 from serving.adapters.dispatch_watch import (
     NO_FLOOR,
@@ -853,6 +854,7 @@ class StreamSession:
                     },
                 )
             await self._finalize_failure(exc)
+            drop_tracebacks([exc])
             if self._refusal is not None:
                 # Nothing was sent: say why in the client's terms, naming no
                 # endpoint, rather than as an internal error.
