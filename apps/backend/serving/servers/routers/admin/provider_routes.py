@@ -925,7 +925,7 @@ def _target_provider_from_request(
     upstream_provider: str,
     openrouter_provider: str | None,
 ) -> str:
-    provider = current_provider_name(upstream_provider.strip())
+    provider = current_provider_name(upstream_provider.strip().lower())
     pin = openrouter_provider.strip().lower() if openrouter_provider else None
     if not provider:
         raise HTTPException(status_code=422, detail="upstream_provider must not be blank")

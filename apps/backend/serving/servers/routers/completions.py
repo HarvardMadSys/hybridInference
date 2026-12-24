@@ -1622,7 +1622,7 @@ async def execute_chat(
     if pin_provider and not user_ctx.get("is_admin", False):
         pin_provider = None  # silently ignore for non-admin
     if pin_provider:
-        pin_provider = current_provider_name(pin_provider)
+        pin_provider = current_provider_name(pin_provider.strip())
 
     # Typed routing context. Enriched once the adapter response surfaces its
     # ``_routing`` dict via ``merge_adapter_routing``. Frozen — every
