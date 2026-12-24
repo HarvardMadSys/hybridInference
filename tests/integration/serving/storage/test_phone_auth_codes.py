@@ -109,6 +109,43 @@ async def test_shared_ip_send_limit_is_atomic_across_phone_numbers(phone_store):
     assert sum(retry == 0 for retry, _challenge in results) == 3
 
 
+@pytest.mark.parametrize(
+    ("asked", "same_kind", "other_kinds"),
+    [
+        ("login", "login", ("signup", "set_password")),
+        ("signup", "bind", ("login", "delete_account")),
+        ("bind_email", "set_password", ("login", "bind")),
+    ],
+)
+async def test_a_number_has_an_allowance_for_each_kind_of_code(
+    phone_store, asked, same_kind, other_kinds
+):
+    """Signing in, registering a number, and the owner's confirmations are counted apart."""
+
+    async def ask(purpose, **limits):
+        retry, _ = await _reserve(phone_store, purpose=purpose, **limits)
+        return retry
+
+    assert await ask(asked) == 0
+    assert 0 < await ask(same_kind) <= 61
+    assert await ask(same_kind, cooldown=0, phone_hour=1) == 3600
+    assert await ask(same_kind, cooldown=0, phone_day=1) == 86400
+    assert [await ask(kind, phone_hour=1, phone_day=1) for kind in other_kinds] == [0, 0]
+    # The client's address is counted for all three together.
+    assert await ask(asked, cooldown=0, ip_hour=3) == 3600
+
+
+async def test_a_send_recorded_without_a_purpose_counts_for_every_kind(phone_store):
+    """An earlier release records none, before an upgrade and while both releases run."""
+    async with phone_store._pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO phone_auth_attempts(phone, ip, kind) VALUES ($1, $2, 'send')", PHONE, IP
+        )
+    for purpose in ("login", "signup", "set_password"):
+        retry, _ = await _reserve(phone_store, purpose=purpose, cooldown=0, phone_day=1)
+        assert retry == 86400
+
+
 async def test_concurrent_consumes_from_separate_stores_have_one_winner(phone_store):
     await _issue(phone_store)
     other = PostgresOperationalStore(phone_store._pool)

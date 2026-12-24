@@ -347,8 +347,11 @@ async def test_delete_account_code_goes_only_to_the_accounts_own_number(
         PhoneCodeRequest(phone=PHONE, purpose="delete_account"),
         store,
     )
-    assert store.reserve_phone_code.call_args.kwargs["user_id"] == "owner"
-    assert store.reserve_phone_code.call_args.kwargs["purpose"] == "delete_account"
+    # Any other number is sent nothing, and nothing is counted against it.
+    reserved = [call.kwargs for call in store.reserve_phone_code.await_args_list]
+    assert [(code["user_id"], code["purpose"]) for code in reserved] == (
+        [("owner", "delete_account")] if sent else []
+    )
     assert sender.await_count == (1 if sent else 0)
 
 

@@ -20,7 +20,7 @@ from serving.schemas_auth import (
 from serving.servers.deps import get_current_user
 from serving.servers.routers import auth_routes, phone_auth_routes as routes, reauth, user_routes
 from serving.setup_state import init_setup_state
-from serving.storage.phone_auth import UNRESOLVED_IP
+from serving.storage.phone_auth import OWNER_PURPOSES, UNRESOLVED_IP
 from serving.utils import login_rate_limit
 from serving.utils.jwt import create_access_token, verify_access_token
 from serving.utils.phone_auth import hash_phone_code
@@ -427,6 +427,37 @@ async def test_bind_code_requires_authenticated_user(enabled):
         )
     assert exc.value.status_code == 401
     store.reserve_phone_code.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose", OWNER_PURPOSES)
+async def test_a_confirmation_code_for_another_number_is_answered_but_not_counted(
+    enabled, monkeypatch, purpose
+):
+    """A number's allowance is for its owner; the answer is the same for any number."""
+    sender = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes, "run_in_threadpool", sender)
+    wait = AsyncMock()
+    monkeypatch.setattr(routes, "_wait_like_a_send", wait)
+    store = Store(user())
+    store.session_is_live = AsyncMock(return_value=True)
+    token, _ = create_access_token(user_id="existing-user", email=None)
+
+    async def ask(holder):
+        store.get_user_by_phone.return_value = holder
+        return await routes.send_phone_code(
+            request("Bearer " + token), PhoneCodeRequest(phone=PHONE, purpose=purpose), store
+        )
+
+    others = [await ask({**user(), "id": "someone-else"}), await ask(None)]
+    store.reserve_phone_code.assert_not_called()
+    sender.assert_not_called()
+    assert wait.await_count == 2
+
+    own = await ask(user())
+    assert others == [own, own]
+    assert store.reserve_phone_code.await_args.kwargs["purpose"] == purpose
+    sender.assert_awaited_once()
 
 
 @pytest.mark.asyncio
