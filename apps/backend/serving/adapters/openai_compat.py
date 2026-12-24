@@ -605,6 +605,17 @@ def _pool_affinity_key() -> str | None:
     return ctx.get("auth_key_hash") or "_anon"
 
 
+def _let_go_of_request(replaced: list[BaseException]) -> None:
+    """Drop the tracebacks of errors that a request no longer ends with.
+
+    The HTTP library keeps the error of a connection it could not open, and its
+    traceback would keep the request.
+    """
+    from routing.routers import drop_tracebacks
+
+    drop_tracebacks(replaced)
+
+
 def unpack_first_choice(
     response: dict[str, Any], provider: str
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1310,6 +1321,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         except UpstreamSaturated as saturated:
                             lease_pool.release(lease, status_code=None)
                             lease_released = True
+                            _let_go_of_request(refused)
                             refused.append(saturated)
                             continue
 
@@ -1352,13 +1364,8 @@ class OpenAICompatAdapter(BaseAdapter):
                             if refused:
                                 policy_exc.prior_upstream_error = refused[-1]  # type: ignore[attr-defined]
                         raise
-                    if refused:
-                        # Whatever this key brings replaces them. The HTTP library keeps the
-                        # error of a connection it could not open, and its traceback would
-                        # keep the request.
-                        from routing.routers import release_errors
-
-                        release_errors(refused)
+                    # Whatever this key brings replaces them.
+                    _let_go_of_request(refused)
                     try:
                         sent_any_upstream = True
                         response = await self.http.json_post(

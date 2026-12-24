@@ -96,6 +96,17 @@ def _adapter(upstream: Any) -> OpenAICompatAdapter:
     return adapter
 
 
+def _saturate(monkeypatch: pytest.MonkeyPatch, adapter: OpenAICompatAdapter, busy: str) -> None:
+    """Leave no slot free at once, and none at all for the key *busy*."""
+    take_slot = adapter._acquire_upstream_slot
+
+    async def slot_for(key: str) -> Any:
+        return await (_no_free_slot() if key == busy else take_slot(key))
+
+    monkeypatch.setattr(adapter, "_try_upstream_slot", lambda _key: None)
+    monkeypatch.setattr(adapter, "_acquire_upstream_slot", slot_for)
+
+
 async def _request(
     adapter: OpenAICompatAdapter | LeafBackend, streaming: bool
 ) -> tuple[type[Exception] | None, weakref.ref[_Prompt]]:
@@ -128,14 +139,7 @@ async def test_a_request_that_changed_keys_releases_its_prompt(
     upstream = _Upstream({"first"} if second_serves else {"first", "second"})
     adapter = _adapter(upstream)
     if first == "saturated":
-        take_slot = adapter._acquire_upstream_slot
-
-        async def slot_for(key: str) -> Any:
-            return await (_no_free_slot() if key == "first" else take_slot(key))
-
-        # No key has a slot free at once, so each one's is waited for.
-        monkeypatch.setattr(adapter, "_try_upstream_slot", lambda _key: None)
-        monkeypatch.setattr(adapter, "_acquire_upstream_slot", slot_for)
+        _saturate(monkeypatch, adapter, "first")
 
     failure, prompt = await _request(adapter, streaming)
 
@@ -146,9 +150,10 @@ async def test_a_request_that_changed_keys_releases_its_prompt(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_collector")
-@pytest.mark.parametrize("second_serves", [True, False], ids=["second_serves", "second_fails"])
+@pytest.mark.parametrize("handling", [False, True], ids=["alone", "after_another_error"])
+@pytest.mark.parametrize("second", ["serves", "fails", "saturated"])
 async def test_a_request_whose_first_key_got_no_connection_releases_its_prompt(
-    second_serves: bool,
+    monkeypatch: pytest.MonkeyPatch, second: str, handling: bool
 ) -> None:
     class _FirstUnreachable(_Upstream):
         def _admit(self, headers: dict[str, str]) -> None:
@@ -158,12 +163,22 @@ async def test_a_request_whose_first_key_got_no_connection_releases_its_prompt(
                 refused = aiohttp.ClientConnectionError("connection refused")
                 raise refused
 
-    upstream = _FirstUnreachable(set() if second_serves else {"second"})
+    upstream = _FirstUnreachable({"second"} if second == "fails" else set())
+    adapter = _adapter(upstream)
+    if second == "saturated":
+        _saturate(monkeypatch, adapter, "second")
 
-    failure, prompt = await _request(_adapter(upstream), streaming=False)
+    try:
+        if handling:  # the caller asks while it still handles another error
+            raise RuntimeError("another route failed")
+    except RuntimeError:
+        failure, prompt = await _request(adapter, streaming=False)
+    else:
+        failure, prompt = await _request(adapter, streaming=False)
 
-    assert upstream.keys == ["first", "second"]
-    assert failure is (None if second_serves else aiohttp.ClientResponseError)
+    assert upstream.keys == ["first"] + ["second"] * (second != "saturated")
+    expected = {"fails": aiohttp.ClientResponseError, "saturated": UpstreamSaturated}
+    assert failure is expected.get(second)
     assert prompt() is None
 
 
