@@ -45,6 +45,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
+from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.utils.ip_classification import is_public_unicast, parse_ip, reachable_addresses
 from serving.utils.logging import get_logger
 from serving.utils.metadata_addresses import is_metadata_address, is_metadata_hostname
@@ -168,17 +169,16 @@ async def check_resolves_public(url: str, *, allow_private: bool) -> None:
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
         raise WebhookTargetRefused("The webhook URL is malformed.") from None
-    loop = asyncio.get_running_loop()
     try:
         host.encode("idna")
     except UnicodeError:
         raise WebhookTargetRefused("The webhook URL is malformed.") from None
     try:
-        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = await CALLER_HOST_RESOLVER.resolve(host, port, socket.AF_UNSPEC)
     except OSError as exc:
         raise WebhookTargetRefused("The webhook host does not resolve.") from exc
     for info in infos:
-        if _refused_address(info[4][0], allow_private=allow_private):
+        if _refused_address(info["host"], allow_private=allow_private):
             raise WebhookTargetRefused(
                 "The webhook host resolves to an address that is not allowed."
             )
@@ -273,7 +273,9 @@ async def deliver(
     except WebhookTargetRefused as exc:
         return False, None, str(exc)
     connector = aiohttp.TCPConnector(
-        socket_factory=guarded_socket(allow_private=allow_private), force_close=True
+        socket_factory=guarded_socket(allow_private=allow_private),
+        resolver=CALLER_HOST_RESOLVER,
+        force_close=True,
     )
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
     make_session = session_factory or aiohttp.ClientSession

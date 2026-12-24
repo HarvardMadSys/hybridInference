@@ -171,6 +171,8 @@ _DNS_TIMEOUT_S = 5.0
 #: admin configured: apart from the media fetches', so callers' lookups never
 #: delay a verdict.
 _ROUTE_HOST_DNS_THREADS = 4
+#: Threads for the host names callers give other features (:data:`CALLER_HOST_RESOLVER`).
+_CALLER_HOST_DNS_THREADS = 8
 
 #: Bytes of media base64-encoded between two turns of the event loop: a
 #: multiple of 3, so the pieces' encodings join into the whole one's.
@@ -333,7 +335,7 @@ class _MediaResolver(AbstractResolver):
         except TimeoutError:
             # Not a bare TimeoutError: aiohttp lets that through unwrapped. An
             # OSError is wrapped as the DNS failure it is.
-            raise OSError(errno.ETIMEDOUT, "media host lookup timed out") from None
+            raise OSError(errno.ETIMEDOUT, "host lookup timed out") from None
         hosts: list[ResolveResult] = []
         for info_family, _, proto, _, address in infos:
             if info_family == socket.AF_INET6:
@@ -352,7 +354,7 @@ class _MediaResolver(AbstractResolver):
                 )
             )
         if not hosts:
-            raise OSError(errno.EACCES, f"{host} has no address a media fetch may use")
+            raise OSError(errno.EACCES, f"{host} has no address a fetch may use")
         return hosts
 
     async def _admit(self, caller: str | None) -> Callable[[], None]:
@@ -399,6 +401,10 @@ _RESOLVER = _MediaResolver(_DNS_THREADS, "media-dns")
 #: The route hosts' resolver: their names are an admin's, and their verdicts
 #: everyone's, so no caller's lookups are counted, or can hold its threads.
 _ROUTE_HOST_RESOLVER = _MediaResolver(_ROUTE_HOST_DNS_THREADS, "route-host-dns", per_caller=False)
+#: The resolver of the names callers give other features: a batch webhook's
+#: host, an MCP server's. Apart from the default executor, which looks up the
+#: model providers.
+CALLER_HOST_RESOLVER = _MediaResolver(_CALLER_HOST_DNS_THREADS, "caller-host-dns", per_caller=False)
 
 
 class _FetchSlots:
