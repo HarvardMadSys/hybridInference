@@ -910,6 +910,29 @@ def test_parse_openrouter_endpoint_pricing_from_endpoints():
     assert highspeed.pricing == OPENROUTER_HIGHSPEED_PRICING
 
 
+@pytest.mark.parametrize(
+    ("listed", "price"),
+    [
+        ("0.000000375", "2.375"),  # Gemini: the storage, charged on top of the input price.
+        ("0.000002", "2"),
+        ("0.0000025", "2.5"),
+        ("0", "0"),
+        (None, "0"),
+    ],
+)
+def test_an_openrouter_price_for_cache_writes_covers_the_whole_write(listed, price):
+    from serving.routing_runtime.specs import _parse_openrouter_endpoint_pricing
+
+    listing = {"prompt": "0.000002", "completion": "0.000012", "input_cache_write": listed}
+    endpoint = {"tag": "google-vertex/global", "pricing": listing}
+    parsed = _parse_openrouter_endpoint_pricing(
+        {"data": {"endpoints": [endpoint]}}, "google-vertex"
+    )
+
+    assert parsed.pricing["prompt"] == "2"
+    assert parsed.pricing["input_cache_writes"] == price
+
+
 #: A custom OpenAI-compatible provider, whose routes ask for no stream usage.
 PLAIN_PROVIDER = RuntimeProviderDefinition(
     provider="acme",
