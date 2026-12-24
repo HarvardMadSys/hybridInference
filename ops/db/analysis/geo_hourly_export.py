@@ -51,14 +51,13 @@ from serving.analytics.geo_demand import build_hours_index, floor_hour
 from serving.utils.geo_resolver import ALPHA2_TO_ALPHA3, GeoResolver
 
 BUCKET_COLS = ["c", "cc", "cont", "n", "err", "users", "tin", "tout", "gs", "p50", "p90"]
-FLOW_COLS = ["c", "p", "e", "n"]
+FLOW_COLS = ["c", "p", "n"]
 
 ROWS_QUERY = """
 SELECT
   date_trunc('hour', timestamp AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS hour,
   metadata->>'ip'               AS ip,
   provider,
-  served_endpoint_id,
   prompt_tokens,
   completion_tokens,
   latency_ms,
@@ -140,7 +139,7 @@ def _normalize_window(since: datetime, until: datetime) -> tuple[datetime, datet
 def _finalize_geo_demand(
     hours_index: list[datetime],
     buckets: dict[tuple[datetime, str, str, str], GeoBucket],
-    flows: dict[tuple[datetime, str, str, str], int],
+    flows: dict[tuple[datetime, str, str], int],
     providers_seen: set[str],
     meta: dict[str, Any],
 ) -> dict[str, Any]:
@@ -170,11 +169,11 @@ def _finalize_geo_demand(
             ]
         )
 
-    for (hour, alpha3, provider, endpoint_id), count in sorted(
+    for (hour, alpha3, provider), count in sorted(
         flows.items(), key=lambda item: (item[0][0], -item[1])
     ):
         if hour in hour_positions:
-            hours_out[hour_positions[hour]]["f"].append([alpha3, provider, endpoint_id, count])
+            hours_out[hour_positions[hour]]["f"].append([alpha3, provider, count])
 
     providers_out = []
     for provider in sorted(providers_seen):
@@ -204,13 +203,12 @@ def _add_geo_row(
     row: Any,
     resolver: GeoResolver,
     buckets: dict[tuple[datetime, str, str, str], GeoBucket],
-    flows: dict[tuple[datetime, str, str, str], int],
+    flows: dict[tuple[datetime, str, str], int],
     providers_seen: set[str],
 ) -> bool:
     ip = row["ip"]
     alpha3, alpha2, continent = resolver.resolve(ip)
     provider = row["provider"] or "unknown"
-    endpoint_id = row["served_endpoint_id"] or provider
     providers_seen.add(provider)
 
     bucket = buckets[(row["hour"], alpha3, alpha2, continent)]
@@ -225,7 +223,7 @@ def _add_geo_row(
     if row["ttft_ms"] is not None:
         bucket.ttfts.append(int(row["ttft_ms"]))
 
-    flows[(row["hour"], alpha3, provider, endpoint_id)] += 1
+    flows[(row["hour"], alpha3, provider)] += 1
     return bool(ip)
 
 
@@ -239,7 +237,7 @@ async def _aggregate_geo_demand(
 ) -> dict[str, Any]:
     since, until = _normalize_window(since, until)
     buckets: dict[tuple[datetime, str, str, str], GeoBucket] = defaultdict(GeoBucket)
-    flows: dict[tuple[datetime, str, str, str], int] = defaultdict(int)
+    flows: dict[tuple[datetime, str, str], int] = defaultdict(int)
     providers_seen: set[str] = set()
     rows_total = 0
     rows_with_ip = 0
@@ -351,7 +349,7 @@ def generate_demo(days: int) -> dict:
     hours_index = [start + timedelta(hours=index) for index in range(days * 24)]
 
     buckets: dict[tuple[datetime, str, str, str], GeoBucket] = defaultdict(GeoBucket)
-    flows: dict[tuple[datetime, str, str, str], int] = defaultdict(int)
+    flows: dict[tuple[datetime, str, str], int] = defaultdict(int)
     providers_seen: set[str] = set()
 
     for hour in hours_index:
@@ -373,7 +371,7 @@ def generate_demo(days: int) -> dict:
             for provider, weight in _DEMO_PROVIDER_WEIGHTS[continent]:
                 provider_count = round(count * weight * rng.uniform(0.8, 1.2))
                 if provider_count > 0:
-                    flows[(hour, alpha3, provider, provider)] += provider_count
+                    flows[(hour, alpha3, provider)] += provider_count
                     providers_seen.add(provider)
 
     total = sum(bucket.n for bucket in buckets.values())
