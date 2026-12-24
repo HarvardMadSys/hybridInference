@@ -22,10 +22,11 @@ sends up to two cards to the configured Slack or WeCom channel
   :data:`SENSITIVE_SETTINGS` or to a secret one, a model created or removed or
   a route pointed at a new target, or an experiment started or widened, or
   experiments turned on or their limits raised, by an administrator or the
-  admin token. Refused attempts count too. So does ``ADMIN_EMAILS`` giving an
-  account the admin role, which no administrator did: the gateway records it
-  as the system (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a
-  card names it ``ADMIN_EMAILS``, with no address.
+  admin token. Refused attempts count too, and so does any refused
+  confirmation. So does ``ADMIN_EMAILS`` giving an account the admin role,
+  which no administrator did: the gateway records it as the system
+  (:data:`~serving.storage.base.ADMIN_EMAILS_PROMOTION`), and a card names it
+  ``ADMIN_EMAILS``, with no address.
 
 **Each finding is reported once.** A run holds an advisory lock, so replicas
 take turns, and starts where the last report ended: once a card is delivered,
@@ -155,6 +156,10 @@ DANGEROUS_ACTIONS: dict[str, str] = {
     ADMIN_EMAILS_PROMOTION: "gave an account the admin role",
 }
 
+#: A guarded change whose confirmation was refused; its details name the change
+#: (``serving.servers.routers.admin.reauthentication``).
+_CONFIRMATION_REFUSED = "confirmation.refused"
+
 #: Route saves that are dangerous when they send a model's requests somewhere:
 #: a new model's first route, and an edit that changed a route's target (a
 #: runtime route's audit row says ``verified``, as the save checked the new
@@ -162,6 +167,9 @@ DANGEROUS_ACTIONS: dict[str, str] = {
 _MODEL_CREATE = "routing.provider_routes.model.create"
 _ROUTE_EDIT = "routing.provider_routes.candidate.update"
 _CATALOG_ROUTE_EDIT = "routing.provider_routes.update"
+#: The check such a save makes of its new target. A refused confirmation of the
+#: save is audited as the check it did not make (``confirmation_refused``).
+_ROUTE_CHECK = "routing.provider_routes.verify"
 #: The Nimbus saves that can do the same, by what each one points elsewhere.
 #: Their audit rows say ``target_changed`` too, by the rule that decides
 #: whether the save is confirmed.
@@ -324,6 +332,8 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
     # a status change (with the role the same request sets, if it sets one), a
     # resume and an approval; absent from older rows.
     held = details.get("role")
+    if action == _CONFIRMATION_REFUSED:
+        return f"tried a guarded change: {_clip(str(details.get('action')))}"
     if action == "update_user":
         values = details.get("values")
         values = values if isinstance(values, dict) else {}
@@ -349,7 +359,9 @@ def dangerous_description(action: str, details: Mapping[str, Any] | None) -> str
         if details.get("required_role", "admin") != "admin" or details.get("reserved_for"):
             return "created a model that accounts other than administrators may use"
         return "created a model with a route to its target"
-    if action == _ROUTE_EDIT and details.get("verified") is True:
+    if (action == _ROUTE_EDIT and details.get("verified") is True) or (
+        action == _ROUTE_CHECK and details.get("confirmation_refused") is True
+    ):
         return "pointed a route at a new target"
     # A row from before ``target_changed`` was recorded cannot tell a limit
     # edit from a new target, so it is reported.
@@ -391,7 +403,10 @@ def dangerous_findings(rows: Iterable[Mapping[str, Any]]) -> list[Finding]:
         description = dangerous_description(row["action"], row["details"])
         if description is None:
             continue
-        target = f" ({row['target_label']})" if row.get("target_label") else ""
+        label = row.get("target_label")
+        if label and row["action"] == _CONFIRMATION_REFUSED and label in description:
+            label = None  # A refused confirmation names its account in its own words.
+        target = f" ({label})" if label else ""
         refused = ", refused," if row["success"] is False else ""
         where = (
             ""

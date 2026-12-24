@@ -150,7 +150,9 @@ async def _confirm_against_administrator(
     :func:`_confirm_restoring`'s.
     """
     if _is_administrator(user_row):
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 def _role_given_back(user_row: dict, role: str | None = None) -> str:
@@ -255,7 +257,9 @@ async def _confirm_restoring(
     """
     action = _restoring(verb, user_row)
     if action is not None:
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, target=AuditTarget.user(user_row["id"])
+        )
 
 
 async def _refuse_restoring_without_authenticator(op_store: Any, user_row: dict) -> None:
@@ -995,6 +999,7 @@ async def rotate_service_account_key(
         op_store,
         payload.password,
         action=f"Rotating the API key of service account {label}",
+        target=AuditTarget.user(user_id),
     )
 
     plaintext_key = generate_api_key()
@@ -1500,6 +1505,7 @@ async def unlink_user_sso_identity(
         op_store,
         payload.password if payload else None,
         action=f"Unlinking single sign-on from {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unlink_user_identity(
         identity_id=identity_id, user_id=user_id, keep_last_sign_in=False
@@ -1704,9 +1710,16 @@ async def update_user(
             op_store,
             payload.password,
             action=f"Giving {label} the {new_role} role",
+            target=AuditTarget.user(user_id),
         )
     elif confirming is not None:
-        await ask_then_confirm_administrator(request, op_store, payload.password, action=confirming)
+        await ask_then_confirm_administrator(
+            request,
+            op_store,
+            payload.password,
+            action=confirming,
+            target=AuditTarget.user(user_id),
+        )
 
     # Collect all users-table fields for a single round-trip
     user_table_updates: dict[str, object] = {}
@@ -1861,6 +1874,7 @@ async def reset_user_two_factor(
         op_store,
         payload.password if payload else None,
         action=f"Removing the authenticator of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     removed = await op_store.delete_two_factor(user_id)
     await log_admin_action(
@@ -1911,6 +1925,7 @@ async def remove_user_phone(
         op_store,
         payload.password if payload else None,
         action=f"Removing the phone number of {_user_label(user_row)}",
+        target=AuditTarget.user(user_id),
     )
     outcome = await op_store.unbind_user_phone(user_id, phone, keep_last_sign_in=False)
     if outcome != phone_store.PHONE_UNBOUND:

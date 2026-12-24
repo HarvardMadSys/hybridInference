@@ -550,6 +550,8 @@ refused attempts:
   and any secret.
 - An administrator's own sign-in: authenticator, recovery-code, single sign-on,
   email or mobile changes.
+- Any change that needs confirming, when the confirmation is refused: a wrong
+  password, too many attempts, or `ADMIN_TOKEN`, which can't confirm.
 
 An address is an IPv4 address or an IPv6 /64. A card lists up to 20 findings
 (who, what, from where, when) and counts the rest. Each finding is reported

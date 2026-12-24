@@ -877,7 +877,9 @@ async def _confirm_recording_refusal(
     would hide.
     """
     try:
-        await ask_then_confirm_administrator(request, op_store, password, action=action)
+        await ask_then_confirm_administrator(
+            request, op_store, password, action=action, record_refusal=False
+        )
     except HTTPException as exc:
         await log_admin_action(
             op_store,

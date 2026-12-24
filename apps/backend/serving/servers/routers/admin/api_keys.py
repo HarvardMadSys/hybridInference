@@ -78,6 +78,7 @@ async def create_api_key(
             op_store,
             payload.password,
             action=f"Creating an API key for {payload.user_id}",
+            target=AuditTarget.user(payload.user_id),
         )
 
     # A key row's target is the user who owns the key, so filtering by that

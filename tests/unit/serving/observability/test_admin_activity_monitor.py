@@ -375,6 +375,27 @@ def test_changing_who_may_use_a_model_is_dangerous(action, details, description)
     assert dangerous_description(action, details) == description
 
 
+@pytest.mark.parametrize(
+    ("action", "details", "description"),
+    [
+        (
+            "confirmation.refused",
+            {"action": "Exporting secret values", "status": 400},
+            "tried a guarded change: Exporting secret values",
+        ),
+        # A route save audits its refused confirmation as the check it did not make.
+        (
+            "routing.provider_routes.verify",
+            {"model_id": "m", "confirmation_refused": True},
+            "pointed a route at a new target",
+        ),
+        ("routing.provider_routes.verify", {"model_id": "m", "error": "Provider said no"}, None),
+    ],
+)
+def test_a_refused_confirmation_is_dangerous(action, details, description) -> None:
+    assert dangerous_description(action, details) == description
+
+
 @pytest.mark.parametrize("action", ["approve_user", "create_key"])
 def test_routine_actions_are_not_dangerous(action) -> None:
     assert dangerous_description(action, {"values": {"role": "admin"}}) is None
@@ -417,6 +438,48 @@ def test_dangerous_findings_read_as_who_did_what_from_where() -> None:
         "root@example.org permanently deleted an account (u1@example.org) "
         "from 203.0.113.9 at 2026-11-28 13:10 UTC",
     ]
+
+
+def test_a_refused_confirmation_names_its_account_once() -> None:
+    [finding] = dangerous_findings(
+        [
+            {
+                "at": AT,
+                "action": "confirmation.refused",
+                "actor_label": "root@example.org",
+                "ip": "203.0.113.9",
+                "target_label": "u1@example.org",
+                "success": False,
+                "details": {"action": "Giving u1@example.org the admin role", "status": 400},
+            }
+        ]
+    )
+
+    assert finding.text == (
+        "root@example.org tried a guarded change: Giving u1@example.org the admin role, refused, "
+        "from 203.0.113.9 at 2026-11-28 13:05 UTC"
+    )
+
+
+def test_a_finding_names_an_account_whose_name_is_a_word_of_it() -> None:
+    [finding] = dangerous_findings(
+        [
+            {
+                "at": AT,
+                "action": "update_user",
+                "actor_label": "root@example.org",
+                "ip": "203.0.113.9",
+                "target_label": "admin",
+                "success": True,
+                "details": {"values": {"status": "suspended"}, "role": "admin"},
+            }
+        ]
+    )
+
+    assert finding.text == (
+        "root@example.org suspended an administrator account (admin) "
+        "from 203.0.113.9 at 2026-11-28 13:05 UTC"
+    )
 
 
 def test_admin_emails_giving_an_account_the_admin_role_is_named_without_an_address() -> None:
