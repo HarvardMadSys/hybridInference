@@ -31,7 +31,11 @@ from typing import TYPE_CHECKING, Any
 
 from routing.routers import RoutingObservation
 from serving.experiments import isolation
-from serving.observability.tracked_tasks import tracked_task
+from serving.observability.tracked_tasks import (
+    record_tracked_task_outcome,
+    tracked_batch_task,
+    tracked_task,
+)
 from serving.servers.routers.routing_info import RoutingInfo, merge_strategy_metadata
 from serving.storage.bounded_log import bound_log_payload
 from serving.utils import context as req_ctx
@@ -455,7 +459,7 @@ class CompletionsLogger:
                     )
                 else:
                     write = contextvars.Context().run(
-                        tracked_task, self._log_batch_to_db(batch), name="request_log"
+                        tracked_batch_task, self._log_batch_to_db(batch), name="request_log"
                     )
                 await write
             finally:
@@ -479,6 +483,8 @@ class CompletionsLogger:
 
     async def _log_to_db(self, request_id: str, log_data: dict[str, Any]) -> None:
         try:
+            if isolation.breach(isolation.API_LOG):
+                return
             # In the row's own context (see _drain_loop): the request's
             # reservation, and what was charged to it by now.
             await self._log_store.log_request(**_with_spend_reservation(log_data))
@@ -494,26 +500,37 @@ class CompletionsLogger:
     async def _log_batch_to_db(
         self, batch: list[tuple[str, dict[str, Any], contextvars.Context]]
     ) -> None:
+        start = time.monotonic()
+        debug_on = logger.isEnabledFor(logging.DEBUG)
         eligible: list[tuple[str, dict[str, Any], contextvars.Context]] = []
         payloads: list[dict[str, Any]] = []
         for item in batch:
-            _, log_data, ctx = item
-            if ctx.run(isolation.breach, isolation.API_LOG):
+            request_id, log_data, ctx = item
+            try:
+                if ctx.run(isolation.breach, isolation.API_LOG):
+                    ctx.run(record_tracked_task_outcome, "request_log", start=start)
+                    continue
+                payload = ctx.run(_with_spend_reservation, log_data)
+            except Exception as prep_exc:
+                self._failed_count += 1
+                ctx.run(
+                    logger.error,
+                    f"Background DB logging failed for request {request_id}: {prep_exc}",
+                    exc_info=prep_exc,
+                )
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=start,
+                    error=prep_exc,
+                )
                 continue
             eligible.append(item)
-            payloads.append(ctx.run(_with_spend_reservation, log_data))
+            payloads.append(payload)
         if not eligible:
             return
-        debug_on = logger.isEnabledFor(logging.DEBUG)
         try:
             await self._log_store.log_requests(payloads)
-            if debug_on:
-                for request_id, _, ctx in eligible:
-                    ctx.run(
-                        logger.debug,
-                        f"Background DB logging completed for request {request_id}",
-                    )
-            return
         except Exception as exc:
             if _store_unavailable(exc):
                 self._failed_count += len(eligible)
@@ -523,31 +540,51 @@ class CompletionsLogger:
                         f"Background DB logging failed for request {request_id}: {exc}",
                         exc_info=exc,
                     )
-                raise
-
-        # A data/constraint error on one row must not discard valid siblings in
-        # the same batch: replay one by one so only the bad row(s) fail.
-        last_error: Exception | None = None
-        for (request_id, _, ctx), payload in zip(eligible, payloads, strict=True):
-            try:
-                await asyncio.create_task(
-                    self._log_store.log_request(**payload), context=ctx.copy()
-                )
+                    ctx.run(
+                        record_tracked_task_outcome,
+                        "request_log",
+                        start=start,
+                        error=exc,
+                    )
+                return
+        else:
+            for request_id, _, ctx in eligible:
                 if debug_on:
                     ctx.run(
                         logger.debug,
                         f"Background DB logging completed for request {request_id}",
                     )
+                ctx.run(record_tracked_task_outcome, "request_log", start=start)
+            return
+
+        # A data/constraint error on one row must not discard valid siblings in
+        # the same batch: replay one by one so only the bad row(s) fail.
+        for (request_id, _, ctx), payload in zip(eligible, payloads, strict=True):
+            row_start = time.monotonic()
+            try:
+                await asyncio.create_task(
+                    self._log_store.log_request(**payload), context=ctx.copy()
+                )
             except Exception as row_exc:
                 self._failed_count += 1
-                last_error = row_exc
                 ctx.run(
                     logger.error,
                     f"Background DB logging failed for request {request_id}: {row_exc}",
                     exc_info=row_exc,
                 )
-        if last_error is not None:
-            raise last_error
+                ctx.run(
+                    record_tracked_task_outcome,
+                    "request_log",
+                    start=row_start,
+                    error=row_exc,
+                )
+            else:
+                if debug_on:
+                    ctx.run(
+                        logger.debug,
+                        f"Background DB logging completed for request {request_id}",
+                    )
+                ctx.run(record_tracked_task_outcome, "request_log", start=row_start)
 
     def pending(self) -> dict[str, Any]:
         """Rows still to be written, for the release handoff (:mod:`serving.servers.handoff`).

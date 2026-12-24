@@ -186,5 +186,13 @@ async def test_batched_writes_attribute_logs_per_row_and_block_shadow_rows(json_
         _assert_attributed_to(_row_line(json_lines, "req-A"), "req-A")
         _assert_attributed_to(_row_line(json_lines, "req-B"), "req-B")
         assert not any("for request req-shadow" in line["message"] for line in json_lines)
+        tracked_by_req = {
+            event["request_id"]: event
+            for event in _tracked_events(json_lines)
+            if event.get("request_id") in {"req-A", "req-B"}
+        }
+        assert set(tracked_by_req) == {"req-A", "req-B"}
+        _assert_attributed_to(tracked_by_req["req-A"], "req-A")
+        _assert_attributed_to(tracked_by_req["req-B"], "req-B")
     finally:
         isolation.reset_breaches()
