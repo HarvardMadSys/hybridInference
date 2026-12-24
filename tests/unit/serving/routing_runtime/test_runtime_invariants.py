@@ -549,6 +549,26 @@ async def test_disabled_local_sglang_provider_enforces_nimbus_cloud_cap() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("switched_off", "answer"), [("vllm", (200, 1)), ("local-b", (503, 0))])
+async def test_a_route_labelled_apart_from_its_kind_has_a_switch_of_its_own(
+    switched_off: str, answer: tuple[int, int]
+) -> None:
+    services, db, store, rec = make_default_world()
+    box = make_catalog_endpoint("box", 9101)
+    box.config.provider = "local-b"
+    box.config.route_metadata = {"key_provider": "vllm", "upstream_provider": "vllm"}
+    services.router.register_route(MODEL_ID, [(box, 1.0)])
+    rec.seed_from_services()
+    db.disabled_providers.add(switched_off)
+    db.bump(PROVIDERS_SCOPE)
+    await rec.reconcile_all(op_store=store, start_managed=False)
+
+    async with completions_client(services) as client:
+        response = await client.post(CHAT_PATH, json=chat_request())
+    assert (response.status_code, box.chat_calls) == answer
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["conflict", "epoch"])
 async def test_stale_build_and_epoch_change_preserve_revoked_key_and_newer_fence(
     monkeypatch: pytest.MonkeyPatch,
