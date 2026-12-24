@@ -54,6 +54,7 @@ from routing.route_table import EffectiveRoute, RouteTableSnapshot
 from routing.streaming import (
     PRE_CONTENT_BUFFER_MAX_BYTES,
     chunk_buffer_size,
+    close_stream,
     has_non_empty_content,
 )
 from routing.telemetry import adapter_pricing_snapshot, failed_attempt, routing_chunk
@@ -3585,6 +3586,8 @@ class FixedRouter:
         # For every stream of this request, whatever its offload plan says.
         engine_queue_limit = self._engine_queue_limit(model_id)
         chunks_yielded = False
+        # The latest attempt's upstream stream; closed when this generator ends.
+        stream: AsyncIterator[Any] | None = None
         primary_report = _DispatchReport(self._prefill_load)
         primary_report.attach(lease)
         try:
@@ -3954,3 +3957,9 @@ class FixedRouter:
             # hung-up client costs a *healthy* single-route model a full cooldown
             # of 503s.
             self._health_registry.end_dispatch(primary_claim)
+            # A caller that stops between chunks leaves the stream suspended, not
+            # ended. Closing it here ends the upstream request and gives back its
+            # outbound slot at once. Dropping it would not after a failed attempt:
+            # that error's traceback keeps this frame, and the stream in it, until
+            # a full garbage collection.
+            await close_stream(stream)
