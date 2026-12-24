@@ -402,9 +402,10 @@ trying factories from [backend extensions](backend-extensions.md) first.
 
 An `api_keys:` list gives a route a key pool. On 429, 401, 402, 403, 408, 425,
 a 5xx or a timeout the request moves to the next key, muting the failed key for
-20 seconds only when no untried key is left. Errors such as 400 and 422 aren't
-rotated. A completion is never re-sent to the same key, which would bill it
-twice.
+20 seconds only when no untried key is left. A 402 or 403 may be about the
+request, so it mutes the key for that caller alone until a second caller has met
+one there. Errors such as 400 and 422 aren't rotated. A completion is never
+re-sent to the same key, which would bill it twice.
 
 ### Streaming timeouts
 

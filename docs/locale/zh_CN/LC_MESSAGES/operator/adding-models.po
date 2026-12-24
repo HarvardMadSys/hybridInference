@@ -1810,10 +1810,14 @@ msgstr ""
 
 #: ../operator/adding-models.md:647
 msgid ""
-"402 and 403 don't count by themselves, but in an `api_keys:` pool they "
-"rotate and then mute the key, so an account out of credit soon opens the "
-"circuit."
-msgstr "402 和 403 本身不计入熔断，但在 `api_keys:` 池中会轮换并随后停用该 key，所以余额耗尽的账户很快会让熔断器打开。"
+"402 and 403 don't count against the circuit. Providers also use them to "
+"refuse a single request, so in an `api_keys:` pool the request tries the "
+"other keys, and a key is muted for that caller alone until a second caller"
+" has been refused too. When the account is out of credit, the route answers"
+" 429 until a mute ends."
+msgstr ""
+"402 和 403 不计入熔断。provider 也会用它们拒绝单个请求，所以在 `api_keys:` 池中，请求会改试其他 "
+"key；在第二个调用方也被拒绝之前，该 key 只对这一个调用方暂时停用。账户余额耗尽时，路由会返回 429，直到停用结束。"
 
 #: ../operator/adding-models.md:649
 msgid "403 doesn't page, because providers also use it to refuse single requests."

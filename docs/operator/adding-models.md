@@ -661,8 +661,11 @@ Errors follow the normal fallback and
 - 401 (a rejected key) and 407 (an egress proxy) count against the circuit and
   page. If every request gets 401, fix the key in
   **Admin → Routing → Providers**.
-- 402 and 403 don't count by themselves, but in an `api_keys:` pool they rotate
-  and then mute the key, so an account out of credit soon opens the circuit.
+- 402 and 403 don't count against the circuit. Providers also use them to
+  refuse a single request, so in an `api_keys:` pool the request tries the other
+  keys, and a key is muted for that caller alone until a second caller has been
+  refused too. When the account is out of credit, the route answers 429 until a
+  mute ends.
 - 403 doesn't page, because providers also use it to refuse single requests.
 
 ## OpenCode Go routes
