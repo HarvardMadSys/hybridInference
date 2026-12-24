@@ -369,7 +369,7 @@ async def test_a_source_filtered_count_is_an_index_only_scan(db, source, batch_i
             "SELECT relallvisible, relpages FROM pg_class WHERE oid = 'api_logs'::regclass"
         )
         assert visible == pages > 0
-    clauses, params, _ = metrics._build_recent_requests_filters(
+    clauses, params = metrics._build_recent_requests_filters(
         days=7, source=source, batch_id=batch_id
     )
     count_sql = "SELECT COUNT(*) AS total FROM api_logs l WHERE " + " AND ".join(clauses)

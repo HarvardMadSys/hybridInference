@@ -7,6 +7,7 @@ that has only one caller is a smell — move it.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,6 +19,8 @@ from routing.endpoints import endpoint_id_for_adapter
 from serving.schemas_admin import AdminHistogramBucket
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     import asyncpg
 
     from serving.config.runtime_settings import RuntimeSettings
@@ -129,6 +132,45 @@ def _build_histogram(
 def _escape_ilike_substring_term(term: str) -> str:
     """Escape LIKE wildcards so ``ILIKE`` performs literal substring matching."""
     return term.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+
+# The accounts a typed search names, by any identifier the console shows (the first-run
+# administrator has a login name and no email).
+_NAMED_ACCOUNTS_SQL = "SELECT id FROM users WHERE " + " OR ".join(
+    f"{column} ILIKE '%' || $1 || '%' ESCAPE '\\'"
+    for column in ("id", "user_name", "email", "login_name")
+)
+
+
+async def accounts_named(pool: asyncpg.Pool, typed: str | None) -> tuple[str, ...] | None:
+    """The ids to look for in ``api_logs`` for a typed user search; None without one.
+
+    The accounts whose id, name, email or login name contains *typed*, and *typed*
+    itself, for the requests of an id that has no account. Looked up first, on
+    their own: as one condition over ``api_logs`` and the joined ``users`` the
+    search could use no index, so every request of the period was read and joined,
+    and a search that matched little took longest. Bind the ids as a parameter. The
+    planner cannot tell how many a subquery returns.
+    """
+    if not typed:
+        return None
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(_NAMED_ACCOUNTS_SQL, _escape_ilike_substring_term(typed))
+    return tuple(sorted({*(row["id"] for row in rows), typed}))
+
+
+@contextlib.asynccontextmanager
+async def planned_reads(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Connection]:
+    """A connection whose reads of ``api_logs`` are each planned for their own values.
+
+    A connection keeps its statements prepared, and after five runs PostgreSQL may
+    plan one once, for any accounts and times. Such a plan read every request of the
+    period for an account that had one, and all requests that were left for each page
+    of an export. The setting ends with the read-only transaction the reads are in.
+    """
+    async with pool.acquire() as conn, conn.transaction(readonly=True):
+        await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
+        yield conn
 
 
 def _round_or_none(value: Any, digits: int = 2) -> float | None:

@@ -1242,8 +1242,8 @@ export async function listRecentRequests(
   // backend widens `days` to reach its start.
   window: RequestWindow | null = null,
   // One account's requests: its exact id, not the substring search `userId`
-  // runs over ids, names and emails. The backend reads them through that
-  // account's own rows, where the search reads every account's of the lookback.
+  // runs over ids, names and emails, which can name several accounts. The
+  // backend reads them through that account's own rows.
   accountId?: string,
 ): Promise<AdminRecentRequestsResponse> {
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
