@@ -87,6 +87,10 @@ print(response.choices[0].message.content)
 `tools` takes `function` and `custom` tools, which your client runs. A tool of
 any other type, such as a provider's own web search, gets a `400`.
 
+A prompt-cache marker (`cache_control`) can leave out `ttl` or set it to `5m`.
+The gateway prices cache writes for five minutes only, so a marker with any
+other `ttl` gets a `400` if it would reach the provider.
+
 ## Complete raw text
 
 `POST /v1/completions` is OpenAI's text-completions endpoint. The model continues

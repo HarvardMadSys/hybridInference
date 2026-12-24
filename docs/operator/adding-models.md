@@ -331,10 +331,11 @@ A request is charged its route's `pricing`: one price per kind of token,
 regardless of what the request asks for. `input_cache_writes` is a five-minute
 cache write, and no price depends on prompt length. So the native Anthropic
 adapter refuses anything Anthropic bills higher, such as a one-hour cache or
-fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)).
-A provider that bills long prompts at a higher rate is still charged at these
-prices, so enter its long-prompt rate, or long prompts cost you more than the
-gateway charges for them.
+fast mode ([What the Gateway Refuses](../user/claude-code-setup.md#what-the-gateway-refuses)),
+and an OpenAI-compatible route refuses a one-hour cache marker in a chat
+request. A provider that bills long prompts at a higher rate is still charged at
+these prices, so enter its long-prompt rate, or long prompts cost you more than
+the gateway charges for them.
 
 A model also takes `route` (below), `router` and `router_params`
 ([Choosing a router per model](routing.md#choosing-a-router-per-model)), and
