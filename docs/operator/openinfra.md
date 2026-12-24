@@ -151,10 +151,12 @@ What each source needs:
   read once a minute, which needs `docker` (the docker group, which the
   install commands add `openinfra` to, or `sudo -n docker`). Without it the
   page's recent requests stay empty and the reporter logs why once
-  (`journalctl -u openinfra-reporter | grep 'engine logs'`). From vLLM, they
-  come from `/metrics` histograms, which show a request's figures only when it
-  finished alone in its second, so a busy engine lists only those; time to
-  first token is queue plus prefill, from scheduling rather than arrival.
+  (`journalctl -u openinfra-reporter | grep 'engine logs'`). Keep SGLang's
+  default log format: the reporter reads a line only if its message comes
+  first or right after the `[time]` prefix. From vLLM, they come from
+  `/metrics` histograms, which show a request's figures only when it finished
+  alone in its second, so a busy engine lists only those; time to first token
+  is queue plus prefill, from scheduling rather than arrival.
 - **DCGM (optional).** Tensor-core, warp-occupancy, DRAM and NVLink charts
   need NVIDIA's dcgm-exporter, installed with the field list and override in
   `ops/openinfra/dcgm/`; the reporter reads `http://127.0.0.1:9400/metrics`.

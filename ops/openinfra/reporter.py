@@ -53,6 +53,10 @@ _LOG_SKIP = (
     "/flush_cache",
 )
 _LOG_TS = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+#: SGLang's ``[time rank] `` before a message; its 0.5 request lines have none.
+_LOG_PREFIX = re.compile(r"^\[[^\]]*\]\s*")
+#: How a finished request's message starts, as text or as JSON.
+_LOG_FINISHED = re.compile(r'Finish:|\{"timestamp": "[^"]*", "event": "request\.finished"')
 _PREFILL_CACHED = re.compile(r"#cached-token:\s*([\d.]+)")
 _PREFILL_NEW = re.compile(r"#new-token:\s*([\d.]+)")
 _PREFILL_TPUT = re.compile(r"input throughput \(token/s\):\s*([\d.]+)")
@@ -68,10 +72,6 @@ _FINISH_KV = re.compile(
     r"prefill_delay|e2e_latency|time_per_token|time_to_first_token|decode_throughput|"
     r"spec_accept_length|spec_accept_rate|inference_time)[\"']?\s*:\s*"
     r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
-)
-_VLLM_FINISHED = re.compile(
-    r"Finished request.*?prompt[^\d]{0,16}(\d+).*?(?:generation|output|generated)[^\d]{0,16}(\d+)",
-    re.I,
 )
 _HTTP_STATUS = re.compile(r'"POST /[^"]*"\s+(\d{3})')
 MAX_REQUEST_EVENTS = 20
@@ -142,7 +142,7 @@ def container_for_port(port: int) -> str | None:
 
 def _re_f(rx: re.Pattern[str], line: str) -> float | None:
     match = rx.search(line)
-    return float(match.group(1)) if match else None
+    return num(match.group(1)) if match else None
 
 
 def _round(value: float | None, digits: int = 4) -> float | None:
@@ -152,7 +152,10 @@ def _round(value: float | None, digits: int = 4) -> float | None:
 
 
 def _finish_event(ts: float | None, line: str) -> dict[str, Any] | None:
-    found = {k: float(v) for k, v in _FINISH_KV.findall(line)}
+    # The engine's figures come last in the line, in ``meta_info``.
+    _, meta, tail = line.rpartition("meta_info")
+    figures = {k: num(v) for k, v in _FINISH_KV.findall(tail)} if meta else {}
+    found = {k: v for k, v in figures.items() if v is not None}
     if "prompt_tokens" not in found and "completion_tokens" not in found:
         return None
     prompt = found.get("prompt_tokens")
@@ -300,7 +303,8 @@ def parse_engine_log_text(
         while inflight and len(inflight) > max(0, running):
             reconstructed.append(_emit_inflight(inflight.pop(0)))
 
-    for line in text.splitlines():
+    # Not splitlines(): it also splits at characters a line can hold unescaped.
+    for line in text.split("\n"):
         if _TP_OTHER.search(line):
             continue
         match = _LOG_TS.match(line.strip())
@@ -314,33 +318,14 @@ def parse_engine_log_text(
             status_m = _HTTP_STATUS.search(line)
             if status_m and int(status_m.group(1)) >= 400:
                 http_errors.append(ts)
-        if "Finish:" in line or "meta_info" in line:
-            ev = _finish_event(ts, line)
+        # What the engine reports starts its message; further on, a message can
+        # hold any other text.
+        message = _LOG_PREFIX.sub("", line.strip())
+        if _LOG_FINISHED.match(message):
+            ev = _finish_event(ts, message)
             if ev:
                 finish_events.append(ev)
-        vllm_done = _VLLM_FINISHED.search(line)
-        if vllm_done:
-            prompt_n = int(vllm_done.group(1))
-            gen_n = int(vllm_done.group(2))
-            finish_events.append(
-                {
-                    "ts": int((ts or time.time()) * 1000),
-                    "input_len": prompt_n,
-                    "output_len": gen_n,
-                    "cache_len": None,
-                    "uncached_len": prompt_n,
-                    "ttft_s": None,
-                    "queue_s": None,
-                    "prefill_s": None,
-                    "tpot_s": None,
-                    "e2e_s": None,
-                    "decode_tps": None,
-                    "spec_accept_len": None,
-                    "spec_accept_rate": None,
-                    "batch_size": 1,
-                }
-            )
-        if "Prefill batch" in line:
+        if message.startswith("Prefill batch"):
             cached_n = _re_f(_PREFILL_CACHED, line)
             new_n = _re_f(_PREFILL_NEW, line)
             tput_n = _re_f(_PREFILL_TPUT, line)
@@ -386,7 +371,7 @@ def parse_engine_log_text(
             if session.get("pending") == 0:
                 complete_prefill()
             continue
-        if "Decode batch" in line:
+        if message.startswith("Decode batch"):
             tput_n = _re_f(_DECODE_TPUT, line)
             running_n = _re_f(_RUNNING_REQ, line)
             accept_n = _re_f(_ACCEPT_LEN, line)
@@ -521,6 +506,7 @@ def summarize_engine_logs(
             [*cmd, "logs", "--since", f"{seconds}s", name],
             capture_output=True,
             text=True,
+            errors="replace",  # A log can hold any bytes.
             timeout=40,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -580,14 +566,12 @@ GPU_QUERY = ",".join(
 
 
 def num(value: str) -> float | None:
-    """An ``nvidia-smi`` field as a number; None for an empty or ``N/A`` one."""
-    value = value.strip()
-    if value in {"", "[N/A]", "N/A"}:
-        return None
+    """A field of ``nvidia-smi`` or of a log line as a finite number; None for anything else."""
     try:
-        return float(value)
-    except ValueError:
+        number = float(value)
+    except ValueError:  # Empty or N/A, for example.
         return None
+    return number if math.isfinite(number) else None
 
 
 def mean(values: list[float | None]) -> float | None:
