@@ -58,7 +58,7 @@ from serving.utils.key_authorization import (
 )
 from serving.utils.key_exchange_rate_limit import exchange_refused, record_exchange_failure
 from serving.utils.logging import get_logger
-from serving.utils.request_ip import get_client_ip, get_client_ip_info
+from serving.utils.request_ip import ClientIpInfo, get_client_ip, get_client_ip_info
 
 logger = get_logger(__name__)
 
@@ -258,6 +258,21 @@ async def create_key_authorization_code(
     }
 
 
+async def _failed_exchange(
+    client: ClientIpInfo, limited: bool, error: str, description: str
+) -> HTTPException:
+    """Count a failed exchange and return its answer, or 429 when *client* is *limited*."""
+    if limited:
+        return oauth_token_error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "rate_limited",
+            _RATE_LIMITED,
+            headers={"Retry-After": "3600"},
+        )
+    await record_exchange_failure(client, "exchange")
+    return oauth_token_error(status.HTTP_400_BAD_REQUEST, error, description)
+
+
 @router.post("")
 async def exchange_key_authorization_code(
     body: KeyExchangeRequest,
@@ -274,7 +289,8 @@ async def exchange_key_authorization_code(
 
     The code is claimed before the verifier is checked, so each code gets one
     attempt whatever its outcome; see :mod:`serving.utils.identity_tokens` for
-    that trade. Failed attempts are counted per client address
+    that trade. Failed attempts are counted per client address, and refused
+    past a limit that never refuses a valid code
     (:mod:`serving.utils.key_exchange_rate_limit`).
 
     Args:
@@ -300,34 +316,27 @@ async def exchange_key_authorization_code(
     if store is None or not is_configured():
         raise oauth_token_error(status.HTTP_404_NOT_FOUND, "not_configured", _NOT_CONFIGURED)
 
+    # Refuses only an exchange that fails: an application redeems the codes of
+    # all its users from one address.
     client = get_client_ip_info(request)
-    if await exchange_refused(client):
-        raise oauth_token_error(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            "rate_limited",
-            _RATE_LIMITED,
-            headers={"Retry-After": "3600"},
-        )
+    limited = await exchange_refused(client, "exchange")
 
     # The request's own shape, before the code is claimed: it says nothing
     # about the code, so refusing it leaves the code to the caller that has it.
     method = body.code_challenge_method or CHALLENGE_METHOD
     code, verifier = body.code, body.code_verifier
     if method != CHALLENGE_METHOD or not code or verifier is None or not valid_verifier(verifier):
-        await record_exchange_failure(client)
-        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_request", _INVALID_EXCHANGE)
+        raise await _failed_exchange(client, limited, "invalid_request", _INVALID_EXCHANGE)
 
     claim = await store.consume_api_key_authorization_code(hash_code(code))
     # One answer for every way a claimed code can fail: which part of a guess
     # was right is an oracle.
     if claim is None:
-        await record_exchange_failure(client)
-        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
+        raise await _failed_exchange(client, limited, "invalid_grant", _INVALID_GRANT)
     # A callback taken off the allowlist since the code was issued stops it too.
     callback = allowed_callback(claim["callback_url"])
     if callback is None or not verify_pkce(verifier=verifier, challenge=claim["code_challenge"]):
-        await record_exchange_failure(client)
-        raise oauth_token_error(status.HTTP_400_BAD_REQUEST, "invalid_grant", _INVALID_GRANT)
+        raise await _failed_exchange(client, limited, "invalid_grant", _INVALID_GRANT)
 
     # Read again now: a suspension since the approval takes effect before a
     # key exists, not after. So does a suspension of the account's
