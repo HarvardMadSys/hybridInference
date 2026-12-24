@@ -92,6 +92,8 @@ const domPool = isSingleWorkerRun() ? 'forks' : 'vmForks';
 export default defineConfig({
   test: {
     setupFiles: ['./vitest.setup.ts'],
+    // A wait fails where a test asked for it, not in the wrapper of every wait.
+    onStackTrace: (_error, { file }) => !file.endsWith('/src/test-utils/waitsIncludeEffects.ts'),
     vmMemoryLimit: '768MB',
     projects: [
       {

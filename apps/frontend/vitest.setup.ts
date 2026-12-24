@@ -171,6 +171,13 @@ if (typeof window !== 'undefined' && 'happyDOM' in window) {
   }
 }
 
+// `findBy…` and `waitFor` return only after React's effects have run. Tests
+// without a page do not use the testing library and skip loading it.
+if (typeof window !== 'undefined') {
+  const { makeWaitsIncludeEffects } = await import('./src/test-utils/waitsIncludeEffects');
+  makeWaitsIncludeEffects();
+}
+
 let blocked: string[] = [];
 
 function blockedFetch(input: RequestInfo | URL): never {
