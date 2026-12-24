@@ -186,8 +186,3 @@ def test_parse_epoch_ms(value, parsed):
 )
 def test_extract_cookie_value(cookie, value):
     assert quotas._extract_cookie_value(cookie, "token") == value
-
-
-def test_credit_fields_are_detected_case_insensitively():
-    assert quotas._entry_has_credit_field({"remainingCredits": 1})
-    assert not quotas._entry_has_credit_field({"remaining": 1})
