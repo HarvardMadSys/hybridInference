@@ -26,7 +26,11 @@ from serving.protocols import request_limits
 from serving.protocols.request_limits import MAX_MESSAGES
 from serving.servers.routers import anthropic_messages as amod
 from tests.fixtures.anthropic_upstream import record_upstream
-from tests.fixtures.request_bodies import record_decodes, with_too_many_values
+from tests.fixtures.request_bodies import (
+    record_decodes,
+    text_of_too_many_values,
+    with_too_many_values,
+)
 
 NATIVE_MODEL = "claude-opus-4.7"
 OPENAI_MODEL = "glm-4.7"
@@ -475,6 +479,24 @@ async def test_a_body_of_too_many_values_gets_an_anthropic_413_before_it_is_deco
     }
     assert r.json()["error"]["message"].endswith(f". {request_limits.VALUES_ADVICE}.")
     assert decoded == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+async def test_a_tool_input_sent_as_text_of_too_many_values_gets_an_anthropic_413(
+    anthropic_test_client, path
+):
+    """One string of the body, and JSON that the translation to a chat request decodes."""
+    use = {"type": "tool_use", "id": "t", "name": "f", "input": text_of_too_many_values()}
+    messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [use]}]
+    body = {"model": OPENAI_MODEL, "max_tokens": 5, "messages": messages}
+
+    r = await anthropic_test_client.post(path, json=body, headers=_auth())
+
+    assert r.status_code == 413
+    error = r.json()["error"]
+    assert error["type"] == "request_too_large"
+    assert error["message"].startswith("The JSON text of the request's tool calls holds too many")
 
 
 @pytest.mark.asyncio

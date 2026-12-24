@@ -142,8 +142,11 @@ budget; at most four bodies are read at once per caller). A body with more JSON
 values than any request needs gets `413` before decoding (`body_values_problem`
 in `apps/backend/serving/protocols/request_limits.py`). Only what is outside
 its strings counts, so a prompt's text costs nothing however much punctuation
-it holds, and the refusal gives the count. The body is decoded once and no raw
-copy is kept (`apps/backend/serving/servers/request_body.py`).
+it holds, and the refusal gives the count. Tool-call arguments are JSON in a
+string, which the conversion to a provider's format decodes, so the values in
+all of a request's calls are counted the same way once the body is decoded
+(`chat_limit_problem`, `messages_limit_problem`). The body is decoded once and
+no raw copy is kept (`apps/backend/serving/servers/request_body.py`).
 
 #### What a request keeps while it is served
 

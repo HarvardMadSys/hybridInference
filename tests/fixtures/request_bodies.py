@@ -29,6 +29,12 @@ def with_too_many_values(body: dict[str, Any]) -> bytes:
     return head + (b", " if body else b"") + b'"pad": [' + b"0," * count + b"0]}"
 
 
+def text_of_too_many_values() -> str:
+    """JSON text for one tool call: an object of more small values than a body may hold."""
+    count = request_limits.MAX_BODY_VALUES // 2 + 1
+    return '{"pad": [' + "0," * count + "0]}"
+
+
 def record_decodes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """The name of the decoder, for each decode of a request body from now on.
 
