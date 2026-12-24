@@ -928,7 +928,7 @@ async def test_a_restore_does_not_bring_back_a_removed_environment_key(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("left_as", ["in-service", "only-disabled"])
+@pytest.mark.parametrize("left_as", ["in-service", "only-disabled", "listed-twice"])
 async def test_a_restore_that_brings_back_a_removed_environment_key_is_confirmed(
     console_admin, left_as
 ) -> None:
@@ -938,9 +938,12 @@ async def test_a_restore_that_brings_back_a_removed_environment_key_is_confirmed
     _one_removed_env_key(op_store)
     bundle = await _exported(client)
     [removed_key, _other] = bundle["disabled_provider_env_keys"]
-    bundle["disabled_provider_env_keys"] = (
-        [{**removed_key, "removed": False}] if left_as == "only-disabled" else []
-    )
+    only_disabled = {**removed_key, "removed": False}
+    bundle["disabled_provider_env_keys"] = {
+        "in-service": [],
+        "only-disabled": [only_disabled],
+        "listed-twice": [removed_key, only_disabled],  # the last entry counts
+    }[left_as]
 
     preview = await client.post("/admin/config/restore/preview", headers=AUTH, json=bundle)
     changes = preview.json()["security_changes"]
@@ -958,10 +961,10 @@ async def test_a_restore_that_brings_back_a_removed_environment_key_is_confirmed
 
     assert response.status_code == 200, response.text
     assert audit.await_args.kwargs["details"]["security_changes"] == changes
-    if left_as == "only-disabled":
-        assert op_store.disable_provider_env_key.await_args.kwargs["removed"] is False
-    else:
+    if left_as == "in-service":
         op_store.enable_provider_env_key.assert_any_await("acme", "hash-1")
+    else:
+        assert op_store.disable_provider_env_key.await_args.kwargs["removed"] is False
 
 
 @pytest.mark.asyncio

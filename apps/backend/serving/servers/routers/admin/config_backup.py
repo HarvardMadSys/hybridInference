@@ -1237,6 +1237,20 @@ def _restored_without_key(payload: ConfigBackupPayload) -> set[str]:
     }
 
 
+def _target_disabled_env_keys(
+    payload: ConfigBackupPayload,
+) -> dict[tuple[str, str], ConfigBackupDisabledEnvKey]:
+    """The environment keys that a restore of *payload* leaves disabled, by provider and hash.
+
+    The restore and the changes it asks to confirm both read them here: of two
+    entries for one key, the last one counts.
+    """
+    return {
+        (item.provider.strip(), item.key_hash.strip()): item
+        for item in payload.disabled_provider_env_keys
+    }
+
+
 async def _restore_labels(
     payload: ConfigBackupPayload, op_store: Any, summary: app_config.RestoreSummary
 ) -> tuple[list[str], list[str]]:
@@ -1302,13 +1316,14 @@ async def _restore_labels(
         op_store, "list_all_disabled_provider_env_keys", default=[]
     )
     returning = await _removed_env_keys(op_store, disabled_env_keys) - {
-        (item.provider.strip(), item.key_hash.strip())
-        for item in payload.disabled_provider_env_keys
+        env_key
+        for env_key, item in _target_disabled_env_keys(payload).items()
         if item.removed is not False
     }
     for provider, key_hash, prefix in disabled_env_keys:
-        set_again = key_hash in dynamic_keys.configured_env_key_hashes(provider)
-        if (provider, key_hash) in returning and not set_again:
+        if (provider, key_hash) not in returning:
+            continue
+        if key_hash not in dynamic_keys.configured_env_key_hashes(provider):
             changes.add(f"disabled_provider_env_keys:{provider}/{prefix}")
 
     current_defs = {
@@ -1577,10 +1592,7 @@ async def _apply_operational_and_batch_stores(
             "list_all_disabled_provider_env_keys",
             default=[],
         )
-        target_disabled_env = {
-            (item.provider.strip(), item.key_hash.strip()): item
-            for item in payload.disabled_provider_env_keys
-        }
+        target_disabled_env = _target_disabled_env_keys(payload)
         for provider, key_hash, _prefix in current_disabled_env:
             if (str(provider), str(key_hash)) not in target_disabled_env:
                 await _call_store(
