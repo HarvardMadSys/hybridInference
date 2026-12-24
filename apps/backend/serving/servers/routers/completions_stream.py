@@ -1360,7 +1360,7 @@ class StreamSession:
             tools = self._params.get("tools")
             if isinstance(tools, list) and tools:
                 with suppress(TypeError, ValueError):
-                    tool_texts = (json.dumps(tools),)
+                    tool_texts = (json.dumps(tools, ensure_ascii=False),)
             prompt_tokens = estimate_prompt_tokens_bounded(
                 self._messages, extra_texts=(*tool_texts, *tool_and_reasoning_texts(self._messages))
             )

@@ -21,6 +21,7 @@ from serving.adapters.anthropic_translator import (
     openai_usage_record,
 )
 from serving.adapters.base import BaseAdapter, ModelConfig
+from serving.utils.tokens import estimate_text_tokens
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -197,6 +198,25 @@ async def test_a_stream_closed_before_usage_arrives_leaves_the_sink_unflushed():
     assert isinstance(seed, int)
     assert seed > 0
     assert sink == {"input_tokens": 0, "output_tokens": 0}
+
+
+@pytest.mark.asyncio
+async def test_the_seed_counts_tool_definitions_as_written():
+    """Escaped to ASCII, a Chinese description would count several times its tokens."""
+    description = "查询一个城市的天气预报。" * 20
+
+    async def seed(text: str) -> int:
+        tool = {"name": "weather", "description": text, "input_schema": {"type": "object"}}
+        sink: dict[str, Any] = {}
+        body = {**BODY, "tools": [tool]}
+        async for _ in _Adapter(_stream_chunks()).stream_messages(
+            body, request_id="r", usage_sink=sink
+        ):
+            pass
+        return sink[INPUT_SEED_SINK_KEY]
+
+    added = await seed(f"Forecast. {description}") - await seed("Forecast. ")
+    assert added == pytest.approx(estimate_text_tokens(description), abs=2)
 
 
 @pytest.mark.asyncio

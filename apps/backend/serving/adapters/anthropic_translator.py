@@ -1760,7 +1760,7 @@ async def stream_messages_from_chat(
     tools = oai_params.get("tools")
     try:
         input_estimate = estimate_prompt_tokens_bounded(
-            oai_messages, extra_texts=(json.dumps(tools),) if tools else ()
+            oai_messages, extra_texts=(json.dumps(tools, ensure_ascii=False),) if tools else ()
         )
     except Exception:
         input_estimate = 0

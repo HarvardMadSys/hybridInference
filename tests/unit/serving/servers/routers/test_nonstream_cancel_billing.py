@@ -11,6 +11,7 @@ limiter's ``report_sent``), and logged as 504, or as 499 when the client left.
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -223,6 +224,24 @@ async def test_a_request_cut_off_is_billed_for_its_tool_calls(monkeypatch, mock_
     assert await _charged(store, tracker._background_tasks) == pytest.approx(
         calculate_cost(row["usage"], row["pricing"])
     )
+
+
+async def test_a_request_cut_off_pays_for_its_tool_definitions_as_written(
+    monkeypatch, mock_log_store
+):
+    """Not for the escapes of a description outside ASCII, which no upstream reads."""
+    monkeypatch.setenv("USER_AUTH_ENABLED", "0")
+    app, _store, _tracker = _chat_app(_SlowUpstream(), mock_log_store)
+    function = {"name": "weather", "description": "查询一个城市的天气预报。" * 100}
+    tools = [{"type": "function", "function": function}]
+    messages = [{"role": "user", "content": "hi"}]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        await client.post("/v1/chat/completions", json=_chat(messages=messages, tools=tools))
+
+    row = await _logged_row(mock_log_store)
+    as_written = estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
+    assert row["usage"]["prompt_tokens"] == pytest.approx(as_written, rel=0.05)
 
 
 async def test_a_responses_request_the_deadline_cuts_off_after_dispatch_is_billed(
