@@ -26,7 +26,11 @@ class AdminReport:
 
 @dataclass(frozen=True)
 class ResearchExport:
-    """Select the allowed record fields and the permitted value of each content field."""
+    """Select the allowed fields of each consented record.
+
+    For ``"record"``, ``project`` returns a metadata dictionary, possibly empty.
+    For a content field it returns the JSON value to write under that name.
+    """
 
     title: str
     project: Callable[[str, Any], Any]

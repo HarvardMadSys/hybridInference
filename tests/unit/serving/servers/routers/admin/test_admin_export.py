@@ -487,6 +487,34 @@ def test_unregistered_export_is_rejected_before_log_access(option):
     store.log_admin_action.assert_not_awaited()
 
 
+@pytest.mark.parametrize("include_content", [False, True])
+def test_a_projection_can_remove_all_identifying_fields(include_content):
+    from serving.analytics.site_reports import ResearchExport
+
+    def content_only(name, value):
+        return {} if name == "record" else value
+
+    prompt = "x" * export._FIELD_SLICE_CHARS + ' "quoted"'
+    written = "".join(
+        export._record_pieces(
+            _make_mock_row(prompt=prompt, metadata='{"surface":"chat"}'),
+            include_content=include_content,
+            research=ResearchExport("Content only", content_only),
+        )
+    )
+    expected = {}
+    if include_content:
+        expected = {
+            "prompt": prompt,
+            "response": "World",
+            "tools": None,
+            "metadata": {"surface": "chat"},
+            "request_payload": None,
+        }
+    assert json.loads(written) == expected
+    assert written == json.dumps(expected) + "\n"
+
+
 def test_research_projection_runs_for_metadata_only_and_for_every_content_field():
     from serving.analytics.site_reports import ResearchExport
 

@@ -146,17 +146,17 @@ def _record_pieces(
     if not include_content:
         yield json.dumps(record) + "\n"
         return
-    # The content fields follow the others, as json.dumps writes a dict: each
-    # after ", ", its key, then ": ".
+    # The projection may remove every metadata field. In that case the first
+    # content field opens the object without a leading comma.
     yield json.dumps(record)[:-1]
-    for name in _TEXT_FIELDS:
-        yield f', "{name}": '
-        value = research.project(name, row[name]) if research is not None else row[name]
+    separator = ", " if record else ""
+    for name in _TEXT_FIELDS + _JSONB_FIELDS:
+        yield f'{separator}"{name}": '
+        separator = ", "
+        value = _decode_jsonish(row[name]) if name in _JSONB_FIELDS else row[name]
+        if research is not None:
+            value = research.project(name, value)
         yield from _json_pieces(value)
-    for name in _JSONB_FIELDS:
-        yield f', "{name}": '
-        value = _decode_jsonish(row[name])
-        yield json.dumps(research.project(name, value) if research is not None else value)
     yield "}\n"
 
 
