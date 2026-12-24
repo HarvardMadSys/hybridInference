@@ -126,7 +126,6 @@ from serving.observability.rejection_log import RejectionSource, log_rejection_f
 from serving.pricing import effective_pricing, require_source_pricing
 from serving.protocols.reasoning import (
     InvalidReasoning,
-    NativeOutputEffortConflict,
     ReasoningIntent,
     parse_reasoning,
 )
@@ -1502,10 +1501,17 @@ def _extract_forwarded_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 
 def _requested_effort(body: dict[str, Any]) -> Any:
-    """The level a Messages body asks for: ``output_config.effort``, else ``reasoning_effort``."""
+    """The level a Messages body asks for: ``output_config.effort``, else ``reasoning_effort``.
+
+    None for an effort beside disabled thinking, which is off (``parse_reasoning``).
+    """
     requested = body.get("output_config")
     effort = requested.get("effort") if isinstance(requested, dict) else None
-    return body.get("reasoning_effort") if effort is None else effort
+    if effort is None:
+        return body.get("reasoning_effort")
+    thinking = body.get("thinking")
+    off = isinstance(thinking, dict) and thinking.get("type") == "disabled"
+    return None if off and effort != "none" else effort
 
 
 def _undeclared_mapped_effort(body: dict[str, Any], adapter) -> ReasoningEffortRefused | None:
@@ -3159,13 +3165,8 @@ async def execute_messages(
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
-    native_only_error = None
     try:
         intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
-    except NativeOutputEffortConflict as exc:
-        # The original body can carry both fields only on native passthrough.
-        intent = exc.intent
-        native_only_error = f"invalid_reasoning: {exc}"
     except InvalidReasoning as exc:
         return _messages_error(400, f"invalid_reasoning: {exc}")
 
@@ -3309,11 +3310,6 @@ async def execute_messages(
                 )
             ),
         )
-        if native_only_error and (
-            adapter.native_format != "anthropic"
-            or any(entry[0].native_format != "anthropic" for entry in _route.adapters)
-        ):
-            raise HTTPException(400, native_only_error)
     except HTTPException as exc:
         _release_messages_bundle_lease()
         if isinstance(exc.__cause__, BatchRoutesPaused):
@@ -3330,9 +3326,7 @@ async def execute_messages(
             error_code=(
                 NOT_A_CHAT_MODEL
                 if isinstance(exc.__cause__, NotAChatModel)
-                else {400: "invalid_reasoning", 404: "model_not_found"}.get(
-                    exc.status_code, "no_provider_available"
-                )
+                else {404: "model_not_found"}.get(exc.status_code, "no_provider_available")
             ),
             reason=str(exc.detail),
             # The full context, not a {user_id, role} projection: the

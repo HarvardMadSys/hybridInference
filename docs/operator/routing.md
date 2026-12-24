@@ -778,9 +778,10 @@ caller leaves reasoning unspecified. For example, setting
 `chat_template_kwargs.enable_thinking` to `false` in Chat or
 `reasoning.effort` to `none` in Responses prevents Auto from adding an
 effort. Messages requests with explicit reasoning controls also skip the
-small-budget reroute. Conflicting controls return HTTP 400. A Messages route
-with only native Anthropic endpoints can pass through disabled thinking
-alongside `output_config.effort`.
+small-budget reroute. Conflicting controls return HTTP 400. Disabled thinking
+alongside `output_config.effort`, which Claude Code sends, is no conflict in
+Messages: a native Anthropic endpoint gets both as sent, and for any other
+endpoint the request counts as thinking off and its effort is left out.
 
 **Sessions.** A conversation in a tool loop (last message is a tool result)
 stays on its model while it can serve; a new user turn re-ranks. Conversations
