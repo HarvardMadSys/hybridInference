@@ -5085,25 +5085,27 @@ def _count_request_tokens(body: dict[str, Any]) -> int:
     """The ``input_tokens`` count_tokens reports for an Anthropic request body.
 
     The messages as translated for an OpenAI-backed upstream, with the
-    reasoning that carries earlier turns' thinking (#2137), plus the tool
-    schemas, which are billed as input, approximated by their serialized size.
+    reasoning that carries earlier turns' thinking (#2137) and the tool calls
+    of earlier turns, plus the tool schemas, which are billed as input,
+    approximated by their serialized size.
     Runs in the tokenizer pool, on a body no other code is using.
     """
     from serving.adapters.anthropic_translator import anthropic_request_to_openai
 
     oai_messages, oai_params = anthropic_request_to_openai(body)
+    for message in oai_messages:
+        for call in message.get("tool_calls", ()):
+            # Decoded: the translation escapes a character outside ASCII, which
+            # would count a Chinese one as several tokens.
+            call["function"]["arguments"] = json.loads(call["function"]["arguments"])
     tools = oai_params.get("tools")
-    extra_texts = [
-        reasoning
-        for message in oai_messages
-        if isinstance(reasoning := message.get("reasoning_content"), str) and reasoning
-    ]
-    if tools:
-        extra_texts.append(json.dumps(tools))
     return estimate_prompt_tokens_bounded(
         oai_messages,
         max_chars=COUNT_TOKENS_MAX_CHARS,
-        extra_texts=tuple(extra_texts),
+        extra_texts=(
+            *tool_and_reasoning_texts(oai_messages),
+            *([json.dumps(tools)] if tools else []),
+        ),
     )
 
 
