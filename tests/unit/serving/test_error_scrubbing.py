@@ -20,6 +20,7 @@ from serving.exceptions import (
     user_safe_upstream_error,
 )
 from serving.http import MAX_ERROR_BODY_BYTES
+from serving.utils.errors import format_exception_for_db
 
 
 def _make_client_response_error(
@@ -361,6 +362,122 @@ def test_machine_style_quota_tokens_are_suppressed(body):
 )
 def test_non_quota_billing_text_is_not_suppressed(body):
     assert user_safe_upstream_error(body) == body
+
+
+# ----------------------------------------------------------------------
+# The operator's own account at the provider: a message that names it is
+# suppressed as one about a quota is.
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "shown"),
+    [
+        (
+            429,
+            "Rate limit reached for m in organization org-AbCdEfGhIjKl on tokens per min (TPM): "
+            "Limit 30000, Used 29480, Requested 2210. Please try again in 3.38s.",
+            "Rate limit exceeded",
+        ),
+        (
+            429,
+            "Rate limit reached for model `m` in organization `org_01abcdefgh` on requests",
+            "Rate limit exceeded",
+        ),
+        (429, "Rate limit reached for m: Limit 6,000, Used 5,732", "Rate limit exceeded"),
+        (
+            429,
+            "This request would exceed your organization's rate limit of 30,000 input tokens per "
+            "minute (org: 0a1b2c3d-1111-2222-3333-444455556666, model: m).",
+            "Rate limit exceeded",
+        ),
+        (
+            429,
+            "This request would exceed the rate limit for your organization "
+            "(0a1b2c3d-1111-2222-3333-444455556666) of 50 requests per minute.",
+            "Rate limit exceeded",
+        ),
+        (403, "Project `proj_AbCdEfGh1234` does not have access to m", "Authentication failed"),
+        (
+            403,
+            "The API has not been used in project 123456789012 before or it is disabled.",
+            "Authentication failed",
+        ),
+        (
+            413,
+            "Request too large for model `m` in organization `org_01abcdefgh` on tokens per minute "
+            "(TPM): Limit 6000, Requested 12263, please reduce your message size and try again.",
+            "Request too large",
+        ),
+        (403, "Permission denied on resource project my-project.", "Authentication failed"),
+        (
+            403,
+            "Permission denied: Consumer 'project:my-project' has been suspended.",
+            "Authentication failed",
+        ),
+        (
+            403,
+            "Caller does not have required permission to use project my-project. Grant the caller "
+            "the role.",
+            "Authentication failed",
+        ),
+        (
+            403,
+            "This API method requires billing to be enabled. Please enable billing on project "
+            "#my-project then retry.",
+            "Authentication failed",
+        ),
+        (
+            404,
+            "Publisher Model `projects/my-project/locations/global/publishers/p/models/m` was not "
+            "found",
+            "Request failed",
+        ),
+        (
+            403,
+            "User: arn:aws:sts::123456789012:assumed-role/gateway/i-0abc is not authorized",
+            "Authentication failed",
+        ),
+    ],
+)
+def test_a_message_that_names_the_operators_account_is_suppressed(status, message, shown):
+    """The caller gets the generic message, now and in the request log; the operator all of it."""
+    exc = _make_client_response_error(
+        status, error_body=json.dumps({"error": {"message": message, "code": status}})
+    )
+
+    assert scrub_error_for_user(exc, None, status) == shown
+    assert user_safe_error_for_log(format_exception_for_db(exc), status) == shown
+    assert message in operator_safe_error(exc)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "rate limit exceeded for project",
+        "Project not found",
+        "Unknown field org_identifier",
+        "This model has org-specific limits",
+        "Your organization must be verified to use this model",
+        'Invalid tool arguments: {"account": 123456789012}',
+        "limit must be at most 100, used as top_k",
+        "Request too large: limit 8192, requested 9000 tokens",
+    ],
+)
+def test_a_message_without_an_account_or_its_use_is_shown(message):
+    assert user_safe_upstream_error(message) == message
+
+
+def test_an_error_sent_in_an_array_shows_its_message_and_not_its_details():
+    body = [
+        {
+            "error": {
+                "message": "Invalid argument: top_k",
+                "details": [{"metadata": {"consumer": "projects/123456789012"}}],
+            }
+        }
+    ]
+    assert user_safe_upstream_error(json.dumps(body)) == "Invalid argument: top_k"
 
 
 def test_user_safe_error_for_log_falls_back_for_suppressed_quota():
