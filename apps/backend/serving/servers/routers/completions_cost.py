@@ -25,13 +25,10 @@ from serving.pricing import effective_pricing, has_scheduled_pricing
 from serving.servers.routers.routing_info import Pricing, RoutingInfo
 from serving.spend_ledger import ledger_for
 from serving.storage.utils import price_tokens
-from serving.utils.logging import get_logger
 
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Mapping
-
-logger = get_logger(__name__)
 
 
 class PricingLookup:

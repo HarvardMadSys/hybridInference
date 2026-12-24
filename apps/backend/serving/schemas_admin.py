@@ -441,14 +441,6 @@ class UserCostHistoryPoint(MoneyResponse):
     cost: Decimal | None = None
 
 
-class UserCostHistoryResponse(BaseModel):
-    """Daily cost history for a single user."""
-
-    user_id: str
-    days: int
-    points: list[UserCostHistoryPoint]
-
-
 class BulkUserCostHistoryResponse(BaseModel):
     """Daily cost history for many users (one round-trip per page)."""
 
@@ -4022,7 +4014,6 @@ __all__ = [
     "UpstreamConcurrencyConfig",
     "UpstreamConcurrencyResponse",
     "UserCostHistoryPoint",
-    "UserCostHistoryResponse",
     "UserDetailResponse",
     "UserListItem",
     "UsersSummaryResponse",

@@ -706,8 +706,7 @@ _TRUNCATION_MODES = ("auto", "disabled")
 #: The fields of a function tool in the Responses shape; the request forwards them.
 _FUNCTION_TOOL_FIELDS = ("type", "name", "description", "parameters", "strict")
 
-#: The fields of ``text``, ``text.format`` and ``reasoning`` the Responses API defines.
-_TEXT_FIELDS = ("format", "verbosity")
+#: The fields of ``text.format`` and ``reasoning`` the Responses API defines.
 _FORMAT_FIELDS = ("type", "name", "schema", "description", "strict")
 _REASONING_FIELDS = ("effort", "summary", "generate_summary")
 
