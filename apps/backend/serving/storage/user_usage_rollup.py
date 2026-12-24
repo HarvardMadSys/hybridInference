@@ -35,7 +35,10 @@ only counts billable requests.
 A coverage row records the :data:`DEFINITION` it was counted under. A day
 counted under any other -- before a metric was added, or before the ask-question
 tool list changed -- is not stored as far as reads are concerned: it is counted
-live and filled again.
+live and filled again. Unless the day began before the oldest row left in
+``api_logs``: a deployment may delete old rows, and what was stored is then all
+that is left of the day, or more than its remaining rows give. It is read
+whatever it was counted under (:data:`_KEPT`), with 0 for a metric added since.
 
 The user dashboard's sums (``/user/usage``: cost and token sums for today, the
 rolling week, this month and all time) are stored in the same rows,
@@ -218,8 +221,19 @@ _CURRENT_USAGE = f"'{USAGE_DEFINITION}'"
 _FILL_COLUMNS = [column for column, _ in METRICS + USAGE_METRICS]
 _FILL_AGGREGATES = ", ".join(expression for _, expression in METRICS + USAGE_METRICS)
 
-# A coverage row (alias c) under which a day's stored sums may be read.
-_USAGE_COVERED = f"c.definition = {_CURRENT} AND c.usage_definition = {_CURRENT_USAGE}"
+# A stored day (coverage row c) that began before the oldest row left in api_logs.
+# Counting it again would find nothing, or only the rows a delete left of it, so it
+# is read under any definition, and never filled.
+_KEPT = (
+    "(c.day::timestamp AT TIME ZONE 'UTC') < "
+    "COALESCE((SELECT MIN(timestamp) FROM api_logs), 'infinity'::timestamptz)"
+)
+
+# A coverage row (alias c) under which a day's stored metrics, or sums, may be read.
+_COVERED = f"(c.definition = {_CURRENT} OR {_KEPT})"
+_USAGE_COVERED = (
+    f"((c.definition = {_CURRENT} AND c.usage_definition = {_CURRENT_USAGE}) OR {_KEPT})"
+)
 
 
 def _day_start(day_sql: str) -> str:
@@ -238,7 +252,7 @@ FROM generate_series(
 ) AS g(day)
 WHERE NOT EXISTS (
     SELECT 1 FROM user_usage_daily_coverage c
-    WHERE c.day = g.day::date AND c.definition = {_CURRENT}
+    WHERE c.day = g.day::date AND {_COVERED}
 )
 """
 
@@ -295,7 +309,7 @@ def metrics_sql(user_match: str, columns: Iterable[str] | None = None) -> str:
     """
     wanted = _metric_columns(columns)
     aggregates = ", ".join(dict(METRICS)[column] for column in wanted)
-    return _summed_sql(user_match, wanted, aggregates, f"c.definition = {_CURRENT}", _GAP_RUNS_SQL)
+    return _summed_sql(user_match, wanted, aggregates, _COVERED, _GAP_RUNS_SQL)
 
 
 def _summed_sql(
@@ -368,7 +382,7 @@ SELECT user_id, day, SUM(request_count)::bigint AS request_count
 FROM (
     SELECT d.user_id, d.day, d.request_count
     FROM user_usage_daily d
-    JOIN user_usage_daily_coverage c ON c.day = d.day AND c.definition = {_CURRENT}
+    JOIN user_usage_daily_coverage c ON c.day = d.day AND {_COVERED}
     WHERE d.user_id {user_match}
       AND d.day >= $1::date AND d.day <= $2::date AND d.day < {SETTLED_DAY_SQL}
     UNION ALL
@@ -538,6 +552,13 @@ _WINDOW_FILTER = {
 # The day a live row is on.
 _ROW_DAY = "(l.timestamp AT TIME ZONE 'UTC')::date"
 
+# How a stored day's (alias d) dashboard sums are read: as stored, but for the ledger
+# amount of a day kept from before ``0022_ledger_currency`` added its column, which
+# holds the default 0. Its USD sum is what its rows would have counted as.
+_STORED = {column: f"d.{column}" for column in _USAGE_COLUMNS} | {
+    "cost_amount": "COALESCE(NULLIF(d.cost_amount, 0), d.cost_usd)"
+}
+
 # The user's first logged day: where all-time's days not stored can start.
 _USER_FIRST_DAY = (
     "SELECT (MIN(timestamp) AT TIME ZONE 'UTC')::date FROM api_logs WHERE user_id = $1"
@@ -605,7 +626,7 @@ def usage_windows_sql(windows: Iterable[str]) -> str:
         lower, gap_first = f" AND d.day >= {first}", first
         live_from = _day_start(f"GREATEST({SETTLED_DAY_SQL}, {first})")
 
-    stored = ", ".join(f"d.{column}" for column in _USAGE_COLUMNS)
+    stored = ", ".join(f"{_STORED[column]} AS {column}" for column in _USAGE_COLUMNS)
     parts = [
         f"""
 SELECT d.day, FALSE AS head, {stored}
@@ -710,7 +731,7 @@ _SPAN_END = _day_start("$3::date + 1")
 USAGE_DAYS_SQL = f"""
 SELECT p.day, {", ".join(f"SUM(p.{column}) AS {column}" for column in _USAGE_COLUMNS)}
 FROM (
-    SELECT d.day, {", ".join(f"d.{column}" for column in _USAGE_COLUMNS)}
+    SELECT d.day, {", ".join(f"{_STORED[column]} AS {column}" for column in _USAGE_COLUMNS)}
     FROM user_usage_daily d
     JOIN user_usage_daily_coverage c ON c.day = d.day AND {_USAGE_COVERED}
     WHERE d.user_id = $1
@@ -910,7 +931,7 @@ def cost_windows_sql(user_match: str, windows: Iterable[str]) -> str:
     # day, each sum under the first of its days: no window starts at another
     # stored day, as today is never stored. Summing the days in the outer
     # query instead sorted every stored day of every user.
-    stored = ", ".join(f"SUM(d.{column}) AS {column}" for column in _COST_COLUMNS)
+    stored = ", ".join(f"SUM({_STORED[column]}) AS {column}" for column in _COST_COLUMNS)
     parts = [
         f"""
 SELECT d.user_id, MIN(d.day) AS day, {stored}

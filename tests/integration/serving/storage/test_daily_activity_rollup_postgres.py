@@ -241,6 +241,31 @@ async def test_dropped_or_redefined_days_are_counted_live_then_refilled(db):
     await _assert_matches_oracle(pool, today)
 
 
+@pytest.mark.parametrize(
+    "kept",
+    [timedelta(days=8), timedelta(days=2, hours=23, minutes=30)],
+    ids=["whole days", "a day cut in the middle"],
+)
+async def test_days_whose_logs_were_pruned_are_read_under_any_definition(db, kept):
+    """Nothing can count them again, so what they were stored as is all that is left of them."""
+    pool, _, settled, today = db
+    await _seed(pool, settled)
+    await daily_activity_rollup.backfill_missing(pool)
+    first = today - timedelta(days=89)
+    async with pool.acquire() as conn:
+        before = await daily_activity_rollup.load_days(conn, first, today)
+        await conn.execute(
+            "DELETE FROM api_logs WHERE timestamp < $1::timestamp AT TIME ZONE 'UTC'",
+            _midnight(settled) - kept,
+        )
+        await conn.execute("UPDATE daily_activity SET definition = 'retired'")
+        assert await daily_activity_rollup.load_days(conn, first, today) == before
+
+    await daily_activity_rollup.backfill_missing(pool)
+    async with pool.acquire() as conn:
+        assert await daily_activity_rollup.load_days(conn, first, today) == before
+
+
 async def test_clear_errors_drops_exactly_the_days_it_deleted_from(db):
     pool, log_store, settled, today = db
     await _seed(pool, settled)
