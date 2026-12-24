@@ -357,9 +357,10 @@ won't switch such a model to `routewise`, and the router logs
 **Quota sources.** `quota_source:` gives a `provider`, `usage_label` and `unit`
 that must exactly match a usage record from that provider's quota fetcher.
 
-- The gateway ships no fetchers; a backend extension registers one with
-  `register_quota_fetcher` (see
-  [Quota reporting](../developer/backend-extensions.md#quota-reporting)).
+- A backend extension registers a fetcher with `register_quota_fetcher` (see
+  [Quota reporting](../developer/backend-extensions.md#quota-reporting)). The
+  gateway's only built-in one, for OpenCode Go, reports percentages, which
+  RouteWise refuses.
 - A source that never matches silently leaves the route unready and skipped,
   so check it against its fetcher. The
   [local quota example](../../config/examples/models.routewise.quota.json)
