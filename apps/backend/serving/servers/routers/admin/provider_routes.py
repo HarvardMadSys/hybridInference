@@ -2018,7 +2018,7 @@ async def _compile_prepared_candidate(
     *,
     route: Any | None,
     model_id: str,
-    model_type: Literal["chat", "embedding"],
+    model_type: Literal["chat", "completion", "embedding"],
     route_type: str,
     upstream_provider: str,
     target: ProviderTarget,

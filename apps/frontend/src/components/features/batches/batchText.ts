@@ -11,6 +11,8 @@ export function targetLabel(
   switch (batch.target) {
     case 'chat':
       return t('batches.target.chat', 'Chat completions');
+    case 'completions':
+      return t('batches.target.completions', 'Text completions');
     case 'embeddings':
       return t('batches.target.embeddings', 'Embeddings');
     case 'messages':

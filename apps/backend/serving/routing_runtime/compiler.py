@@ -400,7 +400,7 @@ class _CompileContext:
     seed: CatalogModelSeed | None
     is_runtime: bool
     active_nimbus: Mapping[str, Any] | None
-    model_type: Literal["chat", "embedding"]
+    model_type: Literal["chat", "completion", "embedding"]
     required_role: str
     aliases: tuple[str, ...]
     effective_strategy: str
@@ -1466,7 +1466,7 @@ async def compile_candidate_bundle_with_creds(
             committed = False
         if not committed:
             return None, [], [], [], []
-        model_type: Literal["chat", "embedding"] = "chat"
+        model_type: Literal["chat", "completion", "embedding"] = "chat"
         required_role = str(stored_role)
         aliases: tuple[str, ...] = ()
         configured_strategy = stored_strategy or "fixed"
@@ -1497,7 +1497,7 @@ async def compile_candidate_bundle_with_creds(
     validate_model_type_for_strategy(model_type, effective_strategy)
 
     configured_rw_params: dict[str, Any] = {}
-    if registry is not None and model_type == "chat":
+    if registry is not None and model_type != "embedding":
         with contextlib.suppress(KeyError, ValueError, TypeError):
             get_cat_rw = getattr(registry, "get_catalog_routewise_params", None)
             if callable(get_cat_rw):

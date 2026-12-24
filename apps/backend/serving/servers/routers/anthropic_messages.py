@@ -123,6 +123,12 @@ from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
 from serving.protocols.request_limits import messages_limit_problem
+from serving.protocols.text_completions import (
+    NOT_A_CHAT_MODEL,
+    NotAChatModel,
+    chat_refusal,
+    completion_model,
+)
 from serving.routing_runtime.bundle import wrap_stream_with_bundle_lease
 from serving.schemas import CONTENT_BLOCK_MODALITY
 from serving.servers.auth import (
@@ -1176,6 +1182,11 @@ async def _resolve(
         raise HTTPException(404, model_not_found_detail(model_id, canonical, user_ctx=user_ctx))
     if not route.adapters:
         raise HTTPException(404, f"Model '{model_id}' has no adapters")
+    if completion_model(route):
+        # No chat template: a Messages request, or a count of one, could only
+        # be refused by every engine of the model. A string detail, which the
+        # Messages error envelope keeps (safe_detail_text).
+        raise HTTPException(400, chat_refusal("v1/messages")) from NotAChatModel(canonical)
     if not for_dispatch:
         adapter, _ = route.adapters[0]
         return canonical, route, adapter
@@ -3166,7 +3177,7 @@ async def execute_messages(
         cand_bundle, cand_lease = live_table.acquire(resolved_alias)
         if cand_bundle is not None:
             if (
-                cand_bundle.model_type == "chat"
+                cand_bundle.model_type != "embedding"
                 and router_exec.routes.get(resolved_alias) is cand_bundle.route
             ):
                 bound_bundle = cand_bundle
@@ -3234,8 +3245,16 @@ async def execute_messages(
             # _resolve rejects for two different reasons now: the model is
             # not visible to this caller (404), or none of its providers can
             # currently serve (503). Logging both as model_not_found would
-            # hide a provider outage inside the not-found counters.
-            error_code=("model_not_found" if exc.status_code == 404 else "no_provider_available"),
+            # hide a provider outage inside the not-found counters. A
+            # completion model, which takes no Messages request, has a code of
+            # its own, which the failed-request alert leaves out.
+            error_code=(
+                "model_not_found"
+                if exc.status_code == 404
+                else NOT_A_CHAT_MODEL
+                if isinstance(exc.__cause__, NotAChatModel)
+                else "no_provider_available"
+            ),
             reason=str(exc.detail),
             # The full context, not a {user_id, role} projection: the
             # rejection log's probe-trust check also reads
@@ -3273,6 +3292,13 @@ async def execute_messages(
     # the pristine copy above rather than ``body``, which dispatch rewrites from
     # here on; recorded into the log metadata further down.
     declared_session = session_identity(ctx.origin.headers, request_payload_for_log)
+    req_ctx.update(
+        {
+            req_ctx.CLIENT_SESSION: (
+                declared_session.session_id if declared_session is not None else None
+            )
+        }
+    )
     # The body declarations are for the gateway, not for any provider:
     # Anthropic's Messages metadata admits ``user_id`` alone, and the native path
     # forwards this body verbatim, so leaving one in would turn a labelled
@@ -3309,7 +3335,7 @@ async def execute_messages(
                 rerouted_bundle, rerouted_lease = live_table.acquire(canonical)
                 if rerouted_bundle is not None:
                     if (
-                        rerouted_bundle.model_type == "chat"
+                        rerouted_bundle.model_type != "embedding"
                         and router_exec.routes.get(canonical) is rerouted_bundle.route
                     ):
                         bound_bundle = rerouted_bundle

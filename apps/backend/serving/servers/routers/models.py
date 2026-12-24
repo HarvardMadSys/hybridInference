@@ -20,6 +20,12 @@ The dedicated ``/anthropic/v1/models`` route always returns that shape.
 While auto mode is on, the auto models (``auto``, ``auto-<tier>``) are listed
 after the models, each to a caller who may use any of its tier's models.
 
+A completion model (catalog ``model_type: completion``, no chat template)
+answers ``/v1/completions`` only: it is marked ``supported_features:
+["completions"]`` in the OpenAI/OpenRouter shape, as an embedding model is
+marked ``["embeddings"]``, and left out of the Anthropic shape, whose clients
+send Messages.
+
 Each model also says which reasoning-effort values its routes deliver
 (``serving.model_effort_capabilities``): ``reasoning.supported_efforts`` in the
 OpenAI/OpenRouter shape, ``capabilities.effort`` in the Anthropic one. Where the
@@ -49,6 +55,7 @@ from serving.model_effort_capabilities import (
     openai_reasoning,
 )
 from serving.pricing import PricingUnavailableError, effective_pricing, effective_pricing_usd
+from serving.protocols.text_completions import is_completion_model
 from serving.schemas import ModelItem, ModelList
 from serving.servers.auth import (
     _anonymous_context,
@@ -206,7 +213,8 @@ async def _format_anthropic_model_list(
     emitted: set[str] = set()
     for model_id, route in tuple(router_exec.routes.items()):
         configs = [adapter.config for adapter, _ in route.adapters]
-        if not configs:
+        # A completion model takes no Messages request.
+        if not configs or is_completion_model(configs):
             continue
         if not await _listed_for(route, model_id, user_ctx, model_visibility_resolver):
             continue
@@ -336,11 +344,17 @@ async def _build_model_list_async(
 
         # Supported features per OpenRouter provider doc
         supported_features: list[str] = []
-        if any(cfg.supports_tools for cfg in configs):
-            supported_features.append("tools")
-        if any(cfg.supports_structured_output for cfg in configs):
-            supported_features.append("json_mode")
-            supported_features.append("structured_outputs")
+        if is_completion_model(configs):
+            # No chat template: the model answers /v1/completions only, and
+            # the chat features do not apply. The counterpart of the embedding
+            # models' marker below.
+            supported_features.append("completions")
+        else:
+            if any(cfg.supports_tools for cfg in configs):
+                supported_features.append("tools")
+            if any(cfg.supports_structured_output for cfg in configs):
+                supported_features.append("json_mode")
+                supported_features.append("structured_outputs")
 
         # Use the first config for display name/provider/pricing as canonical:
         # the first one interactive requests can reach. A lab route serves

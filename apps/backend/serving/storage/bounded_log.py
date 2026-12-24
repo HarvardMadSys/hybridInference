@@ -24,6 +24,11 @@ cost is bounded by the budget and not by the size of what was sent. Lists keep
 their head and their tail, so a conversation keeps its system prompt and its
 latest turn; text cut in the middle keeps both ends, so a stored error still
 reads ``Model '…' not found`` (the failed-request alerter matches that text).
+
+The row of a batch item keeps its answer without the per-token logprobs
+(:func:`without_logprobs`): the batch item stores the whole answer, and the
+row's copy, held in memory until the row is written, was tens of megabytes
+decoded for a long completion with ``top_logprobs``.
 """
 
 from __future__ import annotations
@@ -513,3 +518,36 @@ def bound_log_payload(log_data: dict[str, Any]) -> dict[str, Any]:
     if cut:
         out["metadata"] = {**(out.get("metadata") or {}), "payload_truncated": True}
     return out
+
+
+def without_logprobs(response: Any) -> Any:
+    """*response*, a chat completion, with a marker for each choice's ``logprobs``.
+
+    For the row of a batch item, whose batch item stores the whole answer. A
+    choice's logprobs become ``{"omitted": "logprobs", "tokens": n}``, *n* the
+    number of tokens they were given for (``"tokens"`` only when ``content`` is
+    a list). The response and its choices are copied shallowly, and only when a
+    choice has logprobs; the logprobs themselves are neither copied nor walked,
+    so the row holds no reference to them. Anything else is returned as it is.
+    """
+    if not isinstance(response, dict):
+        return response
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not any(_has_logprobs(choice) for choice in choices):
+        return response
+    return {**response, "choices": [_choice_without_logprobs(choice) for choice in choices]}
+
+
+def _has_logprobs(choice: Any) -> bool:
+    return isinstance(choice, dict) and choice.get("logprobs") is not None
+
+
+def _choice_without_logprobs(choice: Any) -> Any:
+    if not _has_logprobs(choice):
+        return choice
+    logprobs = choice["logprobs"]
+    marker: dict[str, Any] = {"omitted": "logprobs"}
+    content = logprobs.get("content") if isinstance(logprobs, dict) else None
+    if isinstance(content, list):
+        marker["tokens"] = len(content)
+    return {**choice, "logprobs": marker}

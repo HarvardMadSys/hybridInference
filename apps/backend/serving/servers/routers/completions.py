@@ -58,6 +58,8 @@ from serving.protocols.text_completions import (
     SURFACE as TEXT_COMPLETION_SURFACE,
     TEXT_COMPLETION_PARAM,
     TextCompletion,
+    chat_refusal_detail,
+    completion_model,
     serves_text_completions,
     text_completion_chunk,
     text_completion_refusal,
@@ -105,7 +107,7 @@ from serving.servers.surface_http import (
 )
 from serving.servers.usage_billing import spent_now, with_billing
 from serving.spend_ledger import spend_check_of
-from serving.storage.bounded_log import served_chat_body
+from serving.storage.bounded_log import served_chat_body, without_logprobs
 from serving.storage.utils import json_safe
 from serving.stream import StreamChunk, StreamQueue, format_sse_frame, pump_stream
 from serving.surfaces.context import ExecutionContext, admission_from, read_only
@@ -674,6 +676,9 @@ class ChatOptions:
     #: completions shape (``serving.protocols.text_completions``). Never
     #: buffered: the buffered answer is assembled as a chat message.
     text_completion: TextCompletion | None = None
+    #: The chat endpoint the request came in on, as OpenAI's refusal of a
+    #: completion model names it (``chat_refusal``).
+    chat_endpoint: str = "v1/chat/completions"
 
     @classmethod
     def online(cls, runtime_settings: RuntimeSettings | None) -> ChatOptions:
@@ -688,7 +693,7 @@ class ChatOptions:
     @classmethod
     def delegated(cls) -> ChatOptions:
         """The Responses API: answered as requested, never force-streamed."""
-        return cls(runtime_settings=None)
+        return cls(runtime_settings=None, chat_endpoint="v1/responses")
 
     @classmethod
     def batch(cls) -> ChatOptions:
@@ -1359,7 +1364,7 @@ async def execute_chat(
         cand_bundle, cand_lease = live_table.acquire(model)
         if cand_bundle is not None:
             if (
-                cand_bundle.model_type == "chat"
+                cand_bundle.model_type != "embedding"
                 and router_exec.routes.get(model) is cand_bundle.route
             ):
                 bound_bundle = cand_bundle
@@ -1470,6 +1475,35 @@ async def execute_chat(
     # so its row leaves this unset.
     served_model_id = route_model if ctx.shadow is None else None
 
+    if text is None and completion_model(route):
+        _release_bundle_lease()
+        # A model with no chat template: every engine of it could only answer
+        # 400 to a chat request. Refused before anything runs, with OpenAI's
+        # answer for the case, which points to /v1/completions. Streamed or not,
+        # and for a batch item too, which then fails for good.
+        refusal = chat_refusal_detail(options.chat_endpoint)
+        if log_store and not suppress_synthetic_logging:
+            completions_logger.schedule_log(
+                request_id,
+                {
+                    "request_id": request_id,
+                    "model_id": model,
+                    "served_model_id": served_model_id,
+                    "provider": "router",
+                    "prompt": messages,
+                    "response": None,
+                    "usage": None,
+                    "latency_ms": int((time.time() - start_time) * 1000),
+                    "status_code": 400,
+                    "error": refusal["error"]["message"],
+                    "params": early_params,
+                    "metadata": metadata,
+                    "pricing": None,
+                    "request_payload": body,
+                },
+            )
+        raise HTTPException(status_code=400, detail=refusal)
+
     try:
         require_route_pricing(route)
     except BaseException:
@@ -1541,6 +1575,7 @@ async def execute_chat(
             "request_id": request_id,
             "auth_key_hash": auth_key_hash or "_anon",
             "affinity_key": affinity_key,
+            req_ctx.CLIENT_SESSION: session_id,
             # synthetic_probe is already published, right after the trust
             # check — before the early 404/403 exits above.
             # User identity for blast-radius reporting — the routing layer reads
@@ -1670,7 +1705,10 @@ async def execute_chat(
     )
     if batch_scope is not None and not batch_scope:
         _release_bundle_lease()
-        if batch_scope_paused(effective_router_exec, model, lab_routes=lab_routes):
+        # A text completion waits only for a route that serves one.
+        if batch_scope_paused(
+            effective_router_exec, model, lab_routes=lab_routes, text=text is not None
+        ):
             raise HTTPException(
                 status_code=503, detail=batch_route_paused_message(model)
             ) from BatchRoutesPaused(model)
@@ -1698,11 +1736,20 @@ async def execute_chat(
         # A text completion goes to the routes that serve one and nowhere
         # else: the range narrows every selection, retry and fallback to them,
         # as a batch item's does to the batch routes. A model with none is
-        # refused before anything runs.
+        # refused before anything runs, unless it is a batch item whose only
+        # such routes are lab routes switched off: that waits, as above.
         serving_routes = [adapter for adapter in serving_routes if serves_text_completions(adapter)]
         if not serving_routes:
             _release_bundle_lease()
-            text_refusal = text_completion_refusal(response_model or model)
+            if ctx.batch is not None and batch_scope_paused(
+                effective_router_exec, model, lab_routes=lab_routes, text=True
+            ):
+                raise HTTPException(
+                    status_code=503, detail=batch_route_paused_message(model)
+                ) from BatchRoutesPaused(model)
+            text_refusal = text_completion_refusal(
+                response_model or model, chat=not completion_model(route)
+            )
             if log_store and not suppress_synthetic_logging:
                 completions_logger.schedule_log(
                     request_id,
@@ -1890,6 +1937,10 @@ async def execute_chat(
     timeout_fired = ctx.timeout_probe
     # A batch attempt cut off at its deadline is settled by the batch worker.
     bill_cancellation = ctx.batch is None
+    # A batch item stores its whole answer itself (batch_items.response), so
+    # its row keeps the answer without the logprobs (bounded_log.without_logprobs):
+    # the queued row would otherwise hold them, decoded, until it is written.
+    batch_item = ctx.batch is not None
 
     def _log_failure(exc: Exception, status_code: int, provider: str) -> None:
         """Queue the log row of a request answered with an error."""
@@ -2021,8 +2072,10 @@ async def execute_chat(
                     "served_model_id": served_model_id,
                     "provider": provider,
                     "prompt": messages,
-                    "response": response,
-                    "unfiltered_response": unfiltered_response,
+                    "response": without_logprobs(response) if batch_item else response,
+                    "unfiltered_response": (
+                        without_logprobs(unfiltered_response) if batch_item else unfiltered_response
+                    ),
                     "usage": billed_usage,
                     "latency_ms": int((time.time() - start_time) * 1000),
                     "status_code": 200,

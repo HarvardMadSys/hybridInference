@@ -205,6 +205,19 @@ def test_a_section_loads_and_an_unregistered_candidate_is_only_a_warning(caplog)
     assert "missing: model is not registered" in caplog.text
 
 
+def test_a_completion_candidate_is_only_a_warning(caplog):
+    base = SimpleNamespace(
+        config=_cfg(context_length=8_000, max_output_length=1_000, model_type="completion")
+    )
+    routes = {**_routes("known"), "missing": SimpleNamespace(adapters=[(base, 1.0)])}
+
+    with caplog.at_level(logging.WARNING):
+        auto_mode = auto_mode_from_document(yaml.safe_load(_SECTION), routes)
+
+    assert auto_mode is not None
+    assert "missing: a completion model takes no chat request; skipped" in caplog.text
+
+
 def test_an_invalid_section_turns_auto_off_and_says_why(caplog):
     document = {"auto": {"default_profile": "cheap", "profiles": {}}}
 

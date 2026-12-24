@@ -12,8 +12,8 @@ shadow costs them only the work of handling it in the same process
 ```{note}
 The gateway runs shadows of requests to `/v1/chat/completions`,
 `/completion`, `/v1/responses` and `/v1/messages`, and of chat and Responses
-batch items. `/v1/completions` is not shadowed: its prompt reaches the engine
-untemplated, which no chat shadow reproduces. The
+batch items. Neither `/v1/completions` nor its batch items are shadowed: their
+prompt reaches the engine untemplated, which no chat shadow reproduces. The
 {download}`design record <../agents/specs/2026-12-06-experiments-design.md>`
 explains why, and what may follow.
 ```
@@ -156,6 +156,8 @@ otherwise the save returns `422` with the reason:
 
 - the source or target model, or the named route, doesn't exist, or several of
   the model's routes share the `route_id`;
+- the target model is a `model_type: completion` model, which takes no chat
+  request;
 - an administrator disabled the route or its provider;
 - the route sends each request to several endpoints (a hedged route): name one
   of them instead;

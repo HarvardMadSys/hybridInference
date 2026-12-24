@@ -363,7 +363,7 @@ export function ProviderQuotasSection({
             Quotas
           </h2>
           <p className="mt-1 text-[12px] text-gray-500">
-            What each key&apos;s plan has used of its limits, where a quota extension reports it.
+            What each key&apos;s plan has used of its limits, where the gateway can read it.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -386,7 +386,10 @@ export function ProviderQuotasSection({
         </div>
       ) : shown.length === 0 ? (
         <AdminEmptyState title="No quota data to display.">
-          <p>Quota reporting requires a configured backend extension and data source.</p>
+          <p>
+            The gateway reads OpenCode Go&apos;s usage itself. Other providers need a backend
+            extension.
+          </p>
           <a
             href={quotaDocsUrl}
             target="_blank"

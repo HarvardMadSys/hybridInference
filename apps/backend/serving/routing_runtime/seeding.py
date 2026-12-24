@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from routing.endpoints import endpoint_id_for_adapter, route_id_for_adapter
 from routing.routers import FixedRouter, RouteConfig
+from serving.protocols.text_completions import is_completion_model
 from serving.servers.embedding_fallback import FallbackEmbeddingAdapter
 from serving.servers.routewise_compat import routewise_router_for
 
@@ -64,7 +65,7 @@ class CatalogModelSeed:
     """Immutable boot-time baseline model metadata and adapters."""
 
     model_id: str
-    model_type: Literal["chat", "embedding"]
+    model_type: Literal["chat", "completion", "embedding"]
     aliases: tuple[str, ...]
     required_role: str
     configured_strategy: str
@@ -264,6 +265,11 @@ def _seed_one_chat_model(
         if is_runtime_only
         else list(explicit_baseline if explicit_baseline is not None else live_entries)
     )
+    # Chat and text-only models share a route table. Catalog overrides and
+    # new endpoints must retain the original interface across republishes.
+    model_type: Literal["chat", "completion"] = (
+        "completion" if is_completion_model(a.config for a, _, _ in baseline_entries) else "chat"
+    )
     if not is_runtime_only:
         setattr(route, BASELINE_ENTRIES_ATTR, list(baseline_entries))
     seeds: list[CatalogRouteSeed] = []
@@ -297,7 +303,7 @@ def _seed_one_chat_model(
             ep_origin = "catalog"
         ep_spec = spec_from_existing_adapter(
             model_id=canonical,
-            model_type="chat",
+            model_type=model_type,
             route_id=rid,
             endpoint_id=ep_id,
             weight=float(weight),
@@ -330,7 +336,7 @@ def _seed_one_chat_model(
         router_params = freeze_value(raw_cfg.get("router_params") or {})
         seed = CatalogModelSeed(
             model_id=canonical,
-            model_type="chat",
+            model_type=model_type,
             aliases=aliases,
             required_role=role_for_route,
             configured_strategy=cfg_strategy,
@@ -435,7 +441,7 @@ def _seed_one_chat_model(
 
     boot_bundle = PublishedModelBundle(
         model_id=canonical,
-        model_type="chat",
+        model_type=model_type,
         origin="runtime" if is_runtime_only else "catalog",
         aliases=aliases,
         required_role=role_for_route,

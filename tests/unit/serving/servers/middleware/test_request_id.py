@@ -50,6 +50,9 @@ _PINNED_REQUEST_SCOPED_KEYS = frozenset(
         # leftover would attach the next request's costs to an ended one.
         "spend_reservation",
         "affinity_key",
+        # The session the client declared; a leftover would send the next
+        # request upstream as part of another client's conversation.
+        "client_session",
         "client_error_kind",
         "provider",
         # Published with ``provider`` once routing resolves, for the request
