@@ -63,6 +63,7 @@ from routing.backends_leaf import LeafBackend
 from routing.dispatch import binding_for_adapter
 from routing.endpoint_health import DispatchClaim
 from routing.endpoints import endpoint_id_for_adapter, is_lab_route, route_id_for_adapter
+from routing.protocols import RoutingRequestOptions
 from routing.routers import EXCLUSION_PROVIDER_DISABLED
 from routing.telemetry import adapter_pricing_snapshot
 from serving.adapters.engine_admission import admission_context
@@ -871,11 +872,16 @@ class EngineDispatch:
         Its ``batch`` flag goes too. It would open the target's lab routes, which
         serve batch work only and are checked against their machines' switches
         through that scope alone, so a shadow must never reach one.
+
+        The target is a model only administrators may use (:func:`reached_routes`)
+        and the copied request is a user's: the administrator who started the
+        experiment let it in, so the user's role is not asked for.
         """
         out = dict(params)
-        options = out.get("routing_options")
-        if getattr(options, "endpoint_scope", None) is not None or getattr(options, "batch", False):
-            out["routing_options"] = dataclasses.replace(options, endpoint_scope=None, batch=False)
+        options = out.get("routing_options") or RoutingRequestOptions()
+        out["routing_options"] = dataclasses.replace(
+            options, endpoint_scope=None, batch=False, model_role_exempt=True
+        )
         self._namespace_session(out)
         return out
 
