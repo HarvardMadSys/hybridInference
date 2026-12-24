@@ -66,6 +66,7 @@ from serving.config.batch_routes import (
     routes_paused,
 )
 from serving.model_access import model_access_denial, route_canonical_model_id
+from serving.protocols.reasoning import InvalidReasoning, parse_reasoning
 from serving.protocols.request_limits import (
     chat_limit_problem,
     messages_limit_problem,
@@ -606,8 +607,15 @@ async def _admit_body(target: str, body: Any, ctx: AdmissionContext) -> str:
         TARGET_MESSAGES: messages_limit_problem,
         TARGET_RESPONSES: responses_limit_problem,
     }.get(target)
-    if check_limits is not None and (problem := check_limits(body)) is not None:
-        raise ItemRejected("invalid_request", problem)
+    if check_limits is not None:
+        if (problem := check_limits(body)) is not None:
+            raise ItemRejected("invalid_request", problem)
+        # Each of these endpoints asks this too, before it picks a route. It names
+        # its surfaces as the targets are named.
+        try:
+            parse_reasoning(body, target)
+        except InvalidReasoning as exc:
+            raise ItemRejected("invalid_request", str(exc)) from None
     if target == TARGET_CHAT:
         return await _admit_chat(body, ctx)
     if target == TARGET_COMPLETIONS:
