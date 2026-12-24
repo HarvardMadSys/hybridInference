@@ -89,6 +89,51 @@ def test_optional_endpoint_wrapper_preserves_backup_sentinel_and_provider_fallba
     assert hedging_module._endpoint_id_from_adapter(adapter) == "provider-a"
 
 
+async def _fail(error: Exception) -> None:
+    raise error
+
+
+async def _await_a_failing_task(error: Exception) -> None:
+    await hedging_module._safe_await_task(asyncio.ensure_future(_fail(error)))
+
+
+async def _await_a_failed_task(error: Exception) -> None:
+    task = asyncio.ensure_future(_fail(error))
+    await asyncio.wait([task])
+    await hedging_module._safe_await_task(task)
+
+
+async def _close_a_failing_stream(error: Exception) -> None:
+    async def _cannot_close() -> AsyncGenerator[str, None]:
+        try:
+            yield ""
+        finally:
+            raise error
+
+    stream = _cannot_close()
+    await stream.__anext__()
+    await hedging_module._safe_aclose(stream)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "swallow", [_await_a_failing_task, _await_a_failed_task, _close_a_failing_stream]
+)
+async def test_an_error_the_hedge_swallows_leads_back_to_no_frame(swallow):
+    """It would keep the request: the frames hold the task, and the task the error."""
+    error = RuntimeError("ends in the hedge")
+
+    try:
+        raise ValueError
+    except ValueError as handled:
+        await swallow(error)
+        # The error the caller goes on to raise is left alone.
+        assert handled.__traceback__ is not None
+
+    assert error.__traceback__ is None
+
+
 class _StatusError(Exception):
     def __init__(self, status: int) -> None:
         self.status = status
