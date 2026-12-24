@@ -55,6 +55,10 @@ env:
   # deploy/docker/uv-requirements.txt pins the backend image's uv to this
   # release, with its hashes; bump both together.
   UV_VERSION: "0.5.0"
+  # The image installs uv.lock as it is. Without this, uv would update a lock
+  # that no longer matches pyproject.toml, for this run only, and CI would test
+  # and audit other packages than the image gets.
+  UV_LOCKED: 1
   UV_SYSTEM_PYTHON: 1
   NODE_VERSION: "22"
   GITLEAKS_VERSION: "8.30.1"
@@ -850,10 +854,23 @@ jobs:
             shift
             uv export --no-hashes --format requirements-txt "$@" -o "${requirements}"
             uvx --python "${python}" --from "pip-audit==${PIP_AUDIT_VERSION}" \
-              pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}"
+              pip-audit --progress-spinner off --no-deps --disable-pip -r "${requirements}" "${ignored[@]}"
           }
+          ignored=()
           audit "${PYTHON_VERSION}"
           audit "${DOCS_PYTHON_VERSION}" --only-group docs
+          # The optional Nimbus manager. It takes requests as msgpack from Unix
+          # sockets, not through orjson, and never runs `transformers serve`.
+          ignored=(
+            # orjson 3.13.0: no release fixes these four yet.
+            --ignore-vuln PYSEC-2026-4403
+            --ignore-vuln PYSEC-2026-4404
+            --ignore-vuln PYSEC-2026-4405
+            --ignore-vuln PYSEC-2026-4406
+            # transformers: fixed in 5.25.0, which needs huggingface-hub 2.
+            --ignore-vuln CVE-2026-145808
+          )
+          audit "${PYTHON_VERSION}" --no-dev --extra nimbus-manager
 
   docker-build:
     # No custom name: skipped jobs do not expand matrix expressions in names;
