@@ -33,6 +33,7 @@ from serving.auto_mode import (
     strip_foreign_thinking,
 )
 from serving.exceptions import conceal_served_model
+from serving.protocols.reasoning import parse_reasoning
 from serving.utils import context as req_ctx
 
 
@@ -138,7 +139,9 @@ def test_with_neither_there_is_no_session():
 def test_an_anthropic_body_gets_the_effort_where_claude_code_puts_its_own():
     body = {"model": "auto-balance", "output_config": {"format": {"type": "json"}}}
 
-    apply_to_anthropic_body(_selection(Candidate("m", "high")), body)
+    apply_to_anthropic_body(
+        _selection(Candidate("m", "high")), body, parse_reasoning(body, "messages")
+    )
 
     assert body == {"model": "m", "output_config": {"format": {"type": "json"}, "effort": "high"}}
 

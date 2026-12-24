@@ -122,6 +122,12 @@ from serving.model_effort_capabilities import model_effort_domain
 from serving.observability import detached_tasks
 from serving.observability.rejection_log import RejectionSource, log_rejection_from
 from serving.pricing import effective_pricing, require_source_pricing
+from serving.protocols.reasoning import (
+    InvalidReasoning,
+    NativeOutputEffortConflict,
+    ReasoningIntent,
+    parse_reasoning,
+)
 from serving.protocols.request_limits import messages_limit_problem
 from serving.protocols.text_completions import (
     NOT_A_CHAT_MODEL,
@@ -1386,6 +1392,11 @@ async def may_reroute_small_call(canonical: str, route: Any, body: Mapping[str, 
     """
     adapters = [entry[0] for entry in getattr(route, "adapters", None) or ()]
     if not _small_reasoning_call(canonical, adapters, body):
+        return False
+    try:
+        if parse_reasoning(body, "messages").is_explicit:
+            return False
+    except InvalidReasoning:
         return False
     return await _reroute_enabled()
 
@@ -2733,6 +2744,8 @@ class MessagesConstraints:
     pin_model: bool
     anthropic_version: str | None
     batch_routes_only: bool = False
+    # A Nimbus spill continues the same request with the original caller intent.
+    reasoning_intent: ReasoningIntent | None = None
 
     @classmethod
     def online(cls) -> MessagesConstraints:
@@ -3093,6 +3106,20 @@ async def execute_messages(
     if shape_error is not None:
         return _messages_error(400, shape_error)
 
+    native_only_error = None
+    try:
+        intent = constraints.reasoning_intent or parse_reasoning(body, "messages")
+    except NativeOutputEffortConflict as exc:
+        # The original body can carry both fields only on native passthrough.
+        intent = exc.intent
+        native_only_error = f"invalid_reasoning: {exc}"
+    except InvalidReasoning as exc:
+        return _messages_error(400, f"invalid_reasoning: {exc}")
+
+    if intent.is_explicit:
+        # The fast model for tiny requests need not implement these controls.
+        constraints = replace(constraints, pin_model=True)
+
     # Before dispatch, so this covers the native passthrough as well as the
     # translated path. A native Anthropic upstream is forwarded this body
     # unchanged and rejects an inline `role: "system"` message outright, so
@@ -3155,7 +3182,7 @@ async def execute_messages(
         client_request = _copy_of(body)
         if client_request is None:
             return _messages_error(400, _NESTED_TOO_DEEPLY)
-        apply_to_anthropic_body(auto_selection, body)
+        apply_to_anthropic_body(auto_selection, body, intent)
         hide_served_model(auto_selection)
         model_id = auto_selection.model_id
 
@@ -3229,6 +3256,11 @@ async def execute_messages(
                 )
             ),
         )
+        if native_only_error and (
+            adapter.native_format != "anthropic"
+            or any(entry[0].native_format != "anthropic" for entry in _route.adapters)
+        ):
+            raise HTTPException(400, native_only_error)
     except HTTPException as exc:
         _release_messages_bundle_lease()
         if isinstance(exc.__cause__, BatchRoutesPaused):
@@ -3242,18 +3274,12 @@ async def execute_messages(
             ctx,
             services,
             status_code=exc.status_code,
-            # _resolve rejects for two different reasons now: the model is
-            # not visible to this caller (404), or none of its providers can
-            # currently serve (503). Logging both as model_not_found would
-            # hide a provider outage inside the not-found counters. A
-            # completion model, which takes no Messages request, has a code of
-            # its own, which the failed-request alert leaves out.
             error_code=(
-                "model_not_found"
-                if exc.status_code == 404
-                else NOT_A_CHAT_MODEL
+                NOT_A_CHAT_MODEL
                 if isinstance(exc.__cause__, NotAChatModel)
-                else "no_provider_available"
+                else {400: "invalid_reasoning", 404: "model_not_found"}.get(
+                    exc.status_code, "no_provider_available"
+                )
             ),
             reason=str(exc.detail),
             # The full context, not a {user_id, role} projection: the
@@ -3658,7 +3684,7 @@ async def execute_messages(
             _copy_of(request_payload_for_log),
             ctx,
             services,
-            replace(constraints, pin_model=True),
+            replace(constraints, pin_model=True, reasoning_intent=intent),
             carry=handed,
         )
         if isinstance(outcome, MessagesError) and not handed.dispatched and log_store:
@@ -3822,6 +3848,9 @@ async def execute_messages(
             ]
         lowered_effort = _apply_reasoning_effort(body, adapter, request_id, routes=serving_routes)
         dropped = _sanitize_for_openai_backend(body)
+        if intent.mode == "off" and "reasoning_effort" not in body:
+            # Keep only the normalized switch, never Anthropic budgets or display hints.
+            body["thinking"] = {"type": "disabled"}
         if dropped:
             # DEBUG: the expected translation to an OpenAI-backed model, so a
             # line for nearly every such request. It still names each field.

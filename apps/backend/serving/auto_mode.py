@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import Hashable, Mapping, Sequence
 
     from serving.adapters.base import ModelConfig
+    from serving.protocols.reasoning import ReasoningIntent
     from serving.utils.session_identity import SessionIdentity
 
 logger = get_logger(__name__)
@@ -531,7 +532,7 @@ def anthropic_features(
     )
 
 
-def apply_to_chat_request(selection: AutoSelection, payload: Any) -> None:
+def apply_to_chat_request(selection: AutoSelection, payload: Any, intent: ReasoningIntent) -> None:
     """Rewrite a parsed Chat Completions request for the chosen model.
 
     The model goes on the payload as well as the handler's own variable: the
@@ -539,12 +540,14 @@ def apply_to_chat_request(selection: AutoSelection, payload: Any) -> None:
     """
     payload.model = selection.model_id
     effort = selection.candidate.reasoning_effort
-    if effort is not None and payload.reasoning_effort is None:
+    if effort is not None and not intent.is_explicit:
         payload.reasoning_effort = effort
         selection.effort_applied = True
 
 
-def apply_to_anthropic_body(selection: AutoSelection, body: dict[str, Any]) -> None:
+def apply_to_anthropic_body(
+    selection: AutoSelection, body: dict[str, Any], intent: ReasoningIntent
+) -> None:
     """Rewrite an Anthropic Messages body for the chosen model.
 
     The candidate's effort is written as ``output_config.effort``, the field
@@ -554,10 +557,7 @@ def apply_to_anthropic_body(selection: AutoSelection, body: dict[str, Any]) -> N
     body["model"] = selection.model_id
     effort = selection.candidate.reasoning_effort
     output_config = body.get("output_config")
-    client_effort = body.get("reasoning_effort") is not None or (
-        isinstance(output_config, dict) and output_config.get("effort") is not None
-    )
-    if effort is None or client_effort:
+    if effort is None or intent.is_explicit:
         return
     if output_config is None:
         body["output_config"] = {"effort": effort}
