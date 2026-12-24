@@ -679,9 +679,11 @@ key.
 Reservations apply immediately. New keys accept `min_role` on
 `POST /admin/provider-keys`. Environment reservations survive the key leaving
 rotation, and the most restrictive one wins for a credential configured twice.
-They work only through the key pool (`openai_compat`, `openrouter`, and
-single-key routes once reserved); the `anthropic`, `claude` and `gemini`
-adapters ignore them, so gate those models with `required_role`.
+When you disable or delete its database key, the environment key stays in use
+and takes over the reservation. Reservations work only through the key pool
+(`openai_compat`, `openrouter`, and single-key routes once reserved); the
+`anthropic`, `claude` and `gemini` adapters ignore them, so gate those models
+with `required_role`.
 
 `POST /admin/provider-keys/remove-env` (same body as disable) removes an
 environment key for good: it blanks the settings that contain it and blocks
