@@ -7,6 +7,7 @@ PostgreSQL.
 from __future__ import annotations
 
 import inspect
+import logging
 from typing import Any
 
 from serving.storage import session_retention
@@ -52,6 +53,16 @@ async def test_it_deletes_in_batches_until_one_comes_back_short():
     assert pool.acquired == 3
 
 
+async def test_browsers_go_in_the_same_batches():
+    conn = _Conn([2, 1])
+    pool = _Pool(conn)
+
+    assert await session_retention.purge_ended_browsers(pool, batch=2) == 3
+
+    assert conn.executed == [(session_retention._PURGE_BROWSERS_SQL, (24, 2))] * 2
+    assert pool.acquired == 2
+
+
 async def test_a_run_stops_after_its_batches_and_leaves_the_rest_for_the_next():
     conn = _Conn([2] * 10)
 
@@ -76,6 +87,28 @@ def test_only_ended_sessions_match():
     assert "expires_at < now() - make_interval(hours => $1)" in sql
     assert "revoked IS TRUE AND COALESCE(last_used_at, created_at, expires_at)" in sql
     assert "LIMIT $2" in sql
+
+
+def test_only_ended_browsers_match():
+    """By the same rule, which their columns allow without the NULL cases."""
+    sql = " ".join(session_retention._PURGE_BROWSERS_SQL.split())
+    assert "expires_at < now() - make_interval(hours => $1)" in sql
+    assert "revoked AND COALESCE(last_used_at, created_at)" in sql
+    assert "LIMIT $2" in sql
+
+
+async def test_the_hourly_job_purges_sessions_then_browsers(caplog):
+    conn = _Conn([4, 2])
+
+    with caplog.at_level(logging.INFO):
+        await session_retention.retention_job(_Pool(conn))
+
+    assert [sql for sql, _ in conn.executed] == [
+        session_retention._PURGE_SQL,
+        session_retention._PURGE_BROWSERS_SQL,
+    ]
+    assert "purged=4 browsers=2" in caplog.text
+    assert "outcome=ok" in caplog.text
 
 
 async def test_the_hourly_job_never_raises(caplog):
