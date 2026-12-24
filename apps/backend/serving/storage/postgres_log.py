@@ -47,6 +47,7 @@ from serving.storage.utils import (
     clamp_int32,
     command_tag_count,
     conversation_shape,
+    float_or_none,
     json_safe,
     strip_null_bytes,
     user_message_stats,
@@ -466,6 +467,11 @@ class PostgresLogStore(LogStore):
         seed = (params or {}).get("seed")
         if clamp_int32(seed) != seed:
             seed = None
+        # The Messages surface streams on any truthy value: the row holds what
+        # was served, not a value its BOOLEAN column refuses.
+        stream = (params or {}).get("stream")
+        if stream is not None:
+            stream = bool(stream)
         policy = get_accounting_policy()
         # On a USD ledger the float itself, as before; natively, both exactly.
         cost_usd, cost_amount = policy.usd_and_native(calculated_cost)
@@ -537,11 +543,11 @@ class PostgresLogStore(LogStore):
             request_id,
             model_id,
             provider,
-            (params or {}).get("temperature"),
-            (params or {}).get("top_p"),
+            float_or_none((params or {}).get("temperature")),
+            float_or_none((params or {}).get("top_p")),
             clamp_int32((params or {}).get("max_tokens")),
             seed,
-            (params or {}).get("stream"),
+            stream,
             ttft_ms,
             latency_ms,
             clamp_int32((usage or {}).get("prompt_tokens")),
