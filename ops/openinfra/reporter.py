@@ -57,6 +57,10 @@ _LOG_TS = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _LOG_PREFIX = re.compile(r"^\[[^\]]*\]\s*")
 #: How a finished request's message starts, as text or as JSON.
 _LOG_FINISHED = re.compile(r'Finish:|\{"timestamp": "[^"]*", "event": "request\.finished"')
+#: A quoted text, up to the end of the line if it is cut off, and the colon after a key.
+_QUOTED = re.compile(
+    r"""(?:"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|'[^'\\]*(?:\\.[^'\\]*)*(?:'|\\?$))(\s*:)?"""
+)
 _PREFILL_CACHED = re.compile(r"#cached-token:\s*([\d.]+)")
 _PREFILL_NEW = re.compile(r"#new-token:\s*([\d.]+)")
 _PREFILL_TPUT = re.compile(r"input throughput \(token/s\):\s*([\d.]+)")
@@ -73,7 +77,11 @@ _FINISH_KV = re.compile(
     r"spec_accept_length|spec_accept_rate|inference_time)[\"']?\s*:\s*"
     r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
 )
-_HTTP_STATUS = re.compile(r'"POST /[^"]*"\s+(\d{3})')
+#: An access line, as text or in vLLM's JSON: the client, a dash and the request.
+#: Nothing before the dash is quoted, as a text in another line always is.
+_HTTP_POST = re.compile(
+    r"""(?:\{(?:"\w+": (?:"[^"\\]*"|\d+), )*"message": ")?[^"']* - \\?"POST /(?:[^"]*"\s+(\d{3}))?"""
+)
 MAX_REQUEST_EVENTS = 20
 REQUEST_FLUSH_S = 60.0
 #: How often a flush is logged; failures always are.
@@ -152,7 +160,9 @@ def _round(value: float | None, digits: int = 4) -> float | None:
 
 
 def _finish_event(ts: float | None, line: str) -> dict[str, Any] | None:
-    # The engine's figures come last in the line, in ``meta_info``.
+    # The texts of the request and of its answer are quoted values. Without them, the
+    # last ``meta_info`` in the line is the engine's own key, and its figures follow.
+    line = _QUOTED.sub(lambda quoted: quoted.group() if quoted.group(1) else "", line)
     _, meta, tail = line.rpartition("meta_info")
     figures = {k: num(v) for k, v in _FINISH_KV.findall(tail)} if meta else {}
     found = {k: v for k, v in figures.items() if v is not None}
@@ -304,23 +314,24 @@ def parse_engine_log_text(
             reconstructed.append(_emit_inflight(inflight.pop(0)))
 
     # Not splitlines(): it also splits at characters a line can hold unescaped.
-    for line in text.split("\n"):
-        if _TP_OTHER.search(line):
+    for line in map(str.strip, text.split("\n")):
+        prefix = _LOG_PREFIX.match(line)
+        if prefix and _TP_OTHER.search(prefix.group()):
             continue
-        match = _LOG_TS.match(line.strip())
+        match = _LOG_TS.match(line)
         ts = None
         if match:
             ts = _parse_log_ts(match.group(1))
         if ts is not None and (newest is None or ts > newest):
             newest = ts
-        if '"POST /' in line and not any(skip in line for skip in _LOG_SKIP):
+        post = _HTTP_POST.match(line)
+        if post and not any(skip in line for skip in _LOG_SKIP):
             posts.append(ts)
-            status_m = _HTTP_STATUS.search(line)
-            if status_m and int(status_m.group(1)) >= 400:
+            if int(post.group(1) or 0) >= 400:
                 http_errors.append(ts)
         # What the engine reports starts its message; further on, a message can
         # hold any other text.
-        message = _LOG_PREFIX.sub("", line.strip())
+        message = line[prefix.end() :] if prefix else line
         if _LOG_FINISHED.match(message):
             ev = _finish_event(ts, message)
             if ev:
@@ -516,7 +527,7 @@ def summarize_engine_logs(
         tail = (result.stderr or "").strip().splitlines()[-1:] or [f"exit {result.returncode}"]
         note_no_engine_logs(port, f"`docker logs {name}` failed: {tail[0]}")
         return None
-    text = (result.stdout or "") + (result.stderr or "")
+    text = f"{result.stdout or ''}\n{result.stderr or ''}"
     return parse_engine_log_text(text, since_s, start, end)
 
 
