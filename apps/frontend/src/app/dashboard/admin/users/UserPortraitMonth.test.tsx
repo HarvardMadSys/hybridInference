@@ -80,6 +80,15 @@ it('writes the summary on request and shows it', async () => {
   expect(within(month).queryByText(/No summary yet/)).not.toBeInTheDocument();
 });
 
+it('shows a summary that nests too deeply to render as written', async () => {
+  const summary = `${'- '.repeat(60)}x`;
+  vi.mocked(getUserPortraitMonth).mockResolvedValue({
+    ...MONTH,
+    summary: { ...SUMMARY, summary },
+  });
+  expect(await within(panel()).findByText(summary)).toBeInTheDocument();
+});
+
 it('says when newer portraits arrived and which days an older summary covers', async () => {
   vi.mocked(getUserPortraitMonth).mockResolvedValue({
     ...MONTH,
