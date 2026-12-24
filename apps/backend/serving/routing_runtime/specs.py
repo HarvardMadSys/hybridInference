@@ -23,7 +23,7 @@ from serving.adapters.key_pool import KeyPool
 from serving.adapters.openrouter import openrouter_attribution_headers
 from serving.adapters.reasoning_effort import EFFORT_MAP_FIELD, read_effort_map
 from serving.adapters.upstream_limiter import is_local_endpoint
-from serving.config.provider_names import current_provider_name
+from serving.config.provider_names import by_current_provider, current_provider_name
 from serving.config.settings import ROUTE_TYPE_ORDER, get_settings, parse_provider_route_types
 from serving.servers.registry import (
     ADAPTER_FACTORIES,
@@ -175,12 +175,7 @@ _SAME_PROVIDER_PROTOCOL_FIELDS: frozenset[str] = frozenset(
 
 def route_type_policy() -> dict[str, frozenset[str]]:
     """Return the parsed provider-to-allowed-route-types policy from settings."""
-    policy = parse_provider_route_types(get_settings().provider_route_types)
-    # An entry that names an adapter kind now belonging to a provider limits that
-    # provider, unless the provider has an entry of its own.
-    return {current_provider_name(name): allowed for name, allowed in policy.items()} | {
-        name: allowed for name, allowed in policy.items() if name == current_provider_name(name)
-    }
+    return by_current_provider(parse_provider_route_types(get_settings().provider_route_types))
 
 
 def allowed_route_types(provider: str, policy: Mapping[str, frozenset[str]]) -> list[str]:

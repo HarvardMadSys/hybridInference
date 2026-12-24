@@ -18,12 +18,19 @@ import pytest
 from routing.routers import FixedRouter
 from serving.adapters import ModelConfig, OpenAICompatAdapter, dynamic_keys, provider_registry
 from serving.config import provider_names
+from serving.observability import alert_rules
+from serving.observability.alert_config import ProviderHourlySpend
 from serving.routing_runtime import provider_specs, specs
 from serving.routing_runtime.errors import RoutingValidationError
 from serving.routing_runtime.provider_specs import ProviderTarget
 from serving.schemas_admin import UpdateProviderRouteRequest
 from serving.servers import registry
-from serving.servers.routers.admin import provider_definitions, provider_routes, providers
+from serving.servers.routers.admin import (
+    config_backup,
+    provider_definitions,
+    provider_routes,
+    providers,
+)
 from tests.fixtures.application_documents import seed_models
 
 PLAN_URL = "https://plan.acme.example/v1"
@@ -212,6 +219,69 @@ def test_a_route_type_policy_naming_the_kind_limits_the_provider(monkeypatch):
     # The provider's own entry wins, whichever comes first.
     assert policy("acme=concurrency,acme_plan=quota") == {"acme": frozenset({"concurrency"})}
     assert policy("acme_plan=quota,acme=concurrency") == {"acme": frozenset({"concurrency"})}
+
+
+def test_catalog_metadata_naming_the_kind_does_not_read_as_an_override_provider():
+    """RouteWise counts a quota route locally when these two names differ."""
+    router = FixedRouter()
+    registry.register_from_models_document(
+        router,
+        {
+            "models": [
+                {
+                    "id": MODEL,
+                    "name": "Acme Chat",
+                    "provider": "acme",
+                    "route": [
+                        {
+                            "kind": "acme_plan",
+                            "base_url": PLAN_URL,
+                            "api_keys": ["plan-key-1234567890"],
+                            "route_metadata": {
+                                "route_provider": "acme_plan",
+                                "upstream_provider": "acme",
+                            },
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+
+    metadata = router.routes[MODEL].adapters[0][0].config.route_metadata
+    assert (metadata["route_provider"], metadata["upstream_provider"]) == ("acme", "acme")
+
+
+@pytest.mark.parametrize(("backed_up", "changed"), [("acme_plan", False), ("other", True)])
+def test_restoring_an_older_backup_does_not_move_the_route(backed_up, changed):
+    stored = {"provider": "acme", "base_url": PLAN_URL, "api_key_id": None}
+    target = SimpleNamespace(
+        provider=backed_up, base_url=PLAN_URL, api_key_id=None, deployment_type=None
+    )
+
+    assert (
+        config_backup._route_target_changed(stored, target, allow_none_deployment_type=True)
+        is changed
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_hourly_budget_for_the_kind_covers_the_provider(monkeypatch):
+    alerted: list[str] = []
+
+    async def alert(*, key, **_):
+        alerted.append(key)
+
+    monkeypatch.setattr(alert_rules._alerts, "alert_on_transition", alert)
+    store = SimpleNamespace(query_provider_hourly_spend=AsyncMock(return_value={"acme": 9.0}))
+    job = alert_rules.ProviderHourlySpendJob(
+        ProviderHourlySpend(enabled=True, budgets={"acme_plan": 5.0}), store
+    )
+
+    await job.run()
+
+    assert len(alerted) == 1
+    assert alerted[0].startswith("provider_spend:acme:")
 
 
 def test_a_custom_provider_may_not_take_the_kinds_name():

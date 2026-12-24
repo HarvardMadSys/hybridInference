@@ -26,6 +26,17 @@ def test_a_name_stands_for_itself_until_its_kind_is_assigned():
     assert provider_names.stored_provider_names("acme_plan") == ["acme", "acme_plan"]
 
 
+def test_a_setting_for_the_kind_applies_to_the_provider_unless_it_has_its_own():
+    provider_names.assign_kind_to_provider("acme_plan", "acme")
+
+    assert provider_names.by_current_provider({"acme_plan": 1, "other": 2}) == {
+        "acme": 1,
+        "other": 2,
+    }
+    assert provider_names.by_current_provider({"acme": 1, "acme_plan": 2}) == {"acme": 1}
+    assert provider_names.by_current_provider({"acme_plan": 2, "acme": 1}) == {"acme": 1}
+
+
 def test_a_kind_that_is_its_own_provider_is_not_recorded():
     provider_names.assign_kind_to_provider("acme", "acme")
 

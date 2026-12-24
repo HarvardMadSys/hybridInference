@@ -35,7 +35,9 @@ the kind in the catalog's routes: endpoint IDs contain it. Set the provider's
 entry in `serving.routing_runtime.provider_specs.PROVIDER_TARGETS` to a
 `ProviderTarget` of that kind, which Admin uses for new and edited routes.
 Routes saved, or a provider switched off, under the kind's name count as the
-provider's; usage already logged keeps the old label.
+provider's; usage already logged keeps the old label. Use this only where both
+take the same keys: the provider's keys go to all its routes, and keys stored
+under the kind's name are not moved to it.
 
 ## Cloud Agent access
 

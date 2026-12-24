@@ -1768,7 +1768,14 @@ def register_from_models_document(
                 # catalog is the operator declaring the upstream themselves, which
                 # is how the override-provider quota pattern is configured
                 # (route_provider != upstream_provider). Overwriting it here
-                # would silently undo that declaration.
+                # would silently undo that declaration. A name it gives that is
+                # now a kind of another provider means that provider: left as
+                # written beside the current name, the pair would read as an
+                # override provider.
+                for name_key in ("key_provider", "route_provider", "upstream_provider"):
+                    declared = route_metadata.get(name_key)
+                    if isinstance(declared, str):
+                        route_metadata[name_key] = current_provider_name(declared)
                 if provider_label != canonical_provider:
                     route_metadata.setdefault("key_provider", canonical_provider)
                     route_metadata.setdefault("route_provider", canonical_provider)

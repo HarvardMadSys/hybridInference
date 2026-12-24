@@ -11,11 +11,21 @@ provider's.
 The kind's name may already be stored as a provider, from when it was one: on
 a route saved in Admin, on the list of providers switched off, or in a request's
 pin. :func:`current_provider_name` reads such a name as the provider it is now,
-so nothing stored has to be rewritten for the change, and a release from before
-it still finds the names it wrote.
+so nothing stored has to be rewritten for the change. What is saved after it is
+saved under the provider's name, which a release from before it does not take for
+the kind's.
+
+API keys are the exception. A provider's keys go to every one of its routes, so
+keys stored under the kind's name are not handed to the provider: an
+administrator adds the ones that belong there.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 _PROVIDER_BY_KIND: dict[str, str] = {}
 
@@ -48,6 +58,18 @@ def current_provider_name(name: str) -> str:
 def assigned_kinds() -> frozenset[str]:
     """Return the kinds that belong to another provider; none is a provider's name."""
     return frozenset(_PROVIDER_BY_KIND)
+
+
+def by_current_provider(settings: Mapping[str, _T]) -> dict[str, _T]:
+    """Return per-provider *settings* keyed by the names the providers go by now.
+
+    A setting that names an assigned kind applies to its provider, unless the
+    provider has one of its own.
+    """
+    renamed = {current_provider_name(name): value for name, value in settings.items()}
+    return renamed | {
+        name: value for name, value in settings.items() if name not in _PROVIDER_BY_KIND
+    }
 
 
 def stored_provider_names(provider: str) -> list[str]:
