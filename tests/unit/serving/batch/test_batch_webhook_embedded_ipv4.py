@@ -9,7 +9,6 @@ socket is opened for a refused address.
 
 from __future__ import annotations
 
-import asyncio
 import socket
 
 import pytest
@@ -70,12 +69,7 @@ def test_a_metadata_host_name_is_refused():
 
 @pytest.mark.parametrize("address", EMBEDDED_INSIDE)
 async def test_a_name_resolving_to_an_embedded_internal_address_is_refused(monkeypatch, address):
-    loop = asyncio.get_running_loop()
-
-    async def resolve(host, port, **kwargs):
-        return [_addr_info(address)]
-
-    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [_addr_info(address)])
     with pytest.raises(webhooks.WebhookTargetRefused):
         await webhooks.check_resolves_public("https://inside.example.com/h", allow_private=False)
 

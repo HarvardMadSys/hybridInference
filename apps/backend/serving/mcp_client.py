@@ -27,6 +27,7 @@ from uuid import uuid4
 
 import httpx
 
+from serving.adapters.remote_media import CALLER_HOST_RESOLVER
 from serving.config.settings import get_settings
 from serving.utils.ip_classification import is_public_unicast
 from serving.utils.metadata_addresses import METADATA_HOSTNAMES, is_metadata_address
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
 
 _PROTOCOL_VERSION = "2025-06-18"
 _TIMEOUT_S = 20.0
-_DNS_TIMEOUT_S = 5.0
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 # All the answers to one playground request together: the handshake and a tool call, each at
 # its largest, or every page of a tool listing.
@@ -108,17 +108,14 @@ async def _resolve_target(url: str) -> _Target:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
         try:
-            resolved = await asyncio.wait_for(
-                asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM),
-                timeout=_DNS_TIMEOUT_S,
-            )
-        except (TimeoutError, socket.gaierror, UnicodeError) as exc:
+            resolved = await CALLER_HOST_RESOLVER.resolve(host, 0, socket.AF_UNSPEC)
+        except (OSError, UnicodeError) as exc:
             # UnicodeError: a label the name encoding refuses, empty or too long.
             raise McpError("The MCP server host could not be resolved.") from exc
         addresses = []
         for result in resolved:
             try:
-                addresses.append(ipaddress.ip_address(result[4][0]))
+                addresses.append(ipaddress.ip_address(result["host"]))
             except ValueError as exc:
                 raise McpError("The MCP server resolved to an invalid address.") from exc
 
