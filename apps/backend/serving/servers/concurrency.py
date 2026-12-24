@@ -13,6 +13,7 @@ rejection logs stay coherent across role changes.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -320,6 +321,10 @@ OUTPUT_LIMIT_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 #: The attribute a route's endpoint names the API it serves with (:func:`estimated_as`).
 ESTIMATE_SURFACE_ATTRIBUTE = "estimate_surface"
+#: How long a request waits for the size of the stored conversation it continues
+#: (:func:`_stored_conversation_size`). PostgreSQL measures 17 MB of JSON in
+#: about 0.15 seconds; a store that is slower must not hold the request up.
+STORED_SIZE_TIMEOUT_SEC = 1.0
 
 
 async def _admit_spend(
@@ -339,12 +344,13 @@ async def _admit_spend(
     is what keeps concurrent requests from all fitting into the same remaining
     budget. Raises the same 429 the gate does when the request no longer fits.
     What is reserved is the request's own estimate (:func:`_reserved_cost`),
-    up to what the caller's limits have left: the output it allows read from
-    the fields its route's API reads (:func:`estimated_as`), and for an auto
-    model at the dearest model its tier may serve the caller
-    (:func:`_auto_candidates`), since which of them serves is decided only
-    after admission. ``None`` for a caller with no check (auth disabled, or a
-    gate that a test replaced): nothing to reserve against.
+    up to what the caller's limits have left: its prompt with the stored
+    conversation it continues (:func:`_stored_conversation_size`), the output
+    it allows read from the fields its route's API reads
+    (:func:`estimated_as`), and for an auto model at the dearest model its tier
+    may serve the caller (:func:`_auto_candidates`), since which of them serves
+    is decided only after admission. ``None`` for a caller with no check (auth
+    disabled, or a gate that a test replaced): nothing to reserve against.
 
     In the shared accounting mode the reservation is made in the database
     (:meth:`~serving.spend_ledger.SpendCheck.reserve`) and published in the
@@ -359,6 +365,7 @@ async def _admit_spend(
     if check is None:
         return None
     candidates = await _auto_candidates(request, user, model, router)
+    stored_bytes = await _stored_conversation_size(request, user)
     try:
         reservation, refusal = await check.reserve(
             _reserved_cost(
@@ -367,6 +374,7 @@ async def _admit_spend(
                 router=router,
                 embedding_adapters=embedding_adapters,
                 candidates=candidates,
+                stored_bytes=stored_bytes,
             ),
             operation=operation,
         )
@@ -418,6 +426,35 @@ async def _auto_candidates(
         return None
 
 
+async def _stored_conversation_size(request: Request, user: dict[str, Any]) -> int:
+    """The size of the stored conversation a Responses request continues; 0 when it names none.
+
+    ``previous_response_id`` makes a conversation the gateway stored part of
+    the prompt, beside what the body holds. The route loads it after admission,
+    by the same owner; this reads its size only. A store that fails, or that
+    takes longer than :data:`STORED_SIZE_TIMEOUT_SEC`, counts as 0: an estimate
+    must not cost a request its admission.
+    """
+    body = getattr(request, "_json", None)
+    if not isinstance(body, dict) or _estimate_surface(request) != "responses":
+        return 0
+    response_id = body.get("previous_response_id")
+    if not isinstance(response_id, str) or not response_id:
+        return 0
+    try:
+        store = getattr(getattr(request.app.state, "services", None), "responses_store", None)
+        if store is None:
+            return 0
+        async with asyncio.timeout(STORED_SIZE_TIMEOUT_SEC):
+            size = await store.conversation_size(
+                response_id, user_id=user.get("user_id") or "anonymous"
+            )
+        return size or 0
+    except Exception:
+        logger.debug("user_concurrency: stored conversation not measured", exc_info=True)
+        return 0
+
+
 def estimated_as(surface: str) -> Callable[[_Endpoint], _Endpoint]:
     """Declare the API a route serves, so that its admission reads the body as that API does.
 
@@ -458,14 +495,16 @@ def _reserved_cost(
     router: Any,
     embedding_adapters: dict[str, Any] | None,
     candidates: Iterable[str] | None = None,
+    stored_bytes: int = 0,
 ) -> float:
     """What a request may cost, reserved against its caller's limits while it runs.
 
-    :func:`request_cost_estimate` of the body the request sent and the JSON
-    read from it, read as the API its route serves reads it
-    (:func:`estimated_as`), for the model it names -- or, for an auto model,
-    for *candidates*: the models its tier may serve the caller
-    (:func:`_auto_candidates`). The flat minimum when the body was not read.
+    :func:`request_cost_estimate` of the body the request sent, the JSON read
+    from it, read as the API its route serves reads it (:func:`estimated_as`),
+    and the *stored_bytes* of the conversation it continues, for the model it
+    names -- or, for an auto model, for *candidates*: the models its tier may
+    serve the caller (:func:`_auto_candidates`). The flat minimum when the body
+    was not read.
     """
     return request_cost_estimate(
         getattr(request, "_body", None),
@@ -474,6 +513,7 @@ def _reserved_cost(
         surface=_estimate_surface(request),
         router=router,
         embedding_adapters=embedding_adapters,
+        stored_bytes=stored_bytes,
     )
 
 
@@ -485,6 +525,7 @@ def request_cost_estimate(
     surface: str | None,
     router: Any,
     embedding_adapters: dict[str, Any] | None,
+    stored_bytes: int = 0,
 ) -> float:
     """What a request may cost: what its admission reserves while it runs.
 
@@ -495,8 +536,9 @@ def request_cost_estimate(
     minimum is :func:`serving.quota.estimated_request_cost`.
 
     :func:`serving.quota.estimate_request_cost` of the prompt -- *body*, the
-    bytes the request sends, a token for every four, at most the context
-    window -- and of the output *payload*, the JSON they hold, allows. That
+    bytes the request sends, and *stored_bytes* of a stored conversation it
+    continues, a token for every four, at most the context window -- and of the
+    output *payload*, the JSON the body holds, allows. That
     is the smallest of the fields the request's API, *surface*, reads as its
     output limit (:data:`OUTPUT_LIMIT_FIELDS`: ``max_tokens`` or its alias
     ``max_completion_tokens`` for Chat Completions, ``max_tokens`` for
@@ -529,7 +571,7 @@ def request_cost_estimate(
         output_limit = max(
             token_limit(getattr(config, "max_output_length", 0)) for config in configs
         )
-        prompt_tokens = len(body) // 4
+        prompt_tokens = (len(body) + stored_bytes) // 4
         if context_limit:
             prompt_tokens = min(prompt_tokens, context_limit)
         if surface == "embeddings" or all(
