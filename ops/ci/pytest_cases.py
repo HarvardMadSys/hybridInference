@@ -22,7 +22,7 @@ def pytest_configure(config: Any) -> None:
         del os.environ["PYTEST_PLUGINS"]
     if output and not hasattr(config, "workerinput"):
         replay = os.environ.pop(REPLAY, "") == "1" and os.getenv("GITHUB_RUN_ATTEMPT") == "1"
-        config.pluginmanager.register(CaseReport(Path(output), replay))
+        config.pluginmanager.register(CaseReport(Path(output).absolute(), replay))
 
 
 def case_id(node: str) -> str:
@@ -33,7 +33,7 @@ def case_id(node: str) -> str:
     return f"{name}[{hashlib.sha256(parameter.encode()).hexdigest()[:16]}]"
 
 
-def _diagnose(nodes: list[str]) -> dict[str, Any]:
+def _diagnose(nodes: list[str], root: Path) -> dict[str, Any]:
     """Run only these exact unit cases once, in a new process with the same interpreter."""
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "probe.json"
@@ -53,6 +53,7 @@ def _diagnose(nodes: list[str]) -> dict[str, Any]:
                     "--",
                     *nodes,
                 ],
+                cwd=root,
                 env={
                     **os.environ,
                     REPORT: str(out),
@@ -112,7 +113,7 @@ class CaseReport:
                 and 0 < len(failed) == session.testsfailed <= 5
                 and all(n.startswith(("tests/", "distributions/")) and ".py::" in n for n in failed)
             ):
-                probe = _diagnose(failed)
+                probe = _diagnose(failed, session.config.rootpath)
                 data["diagnostic"] = probe
                 self.path.write_text(json.dumps(data), encoding="utf-8")
                 print(

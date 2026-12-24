@@ -1,11 +1,12 @@
-"""Build the previous complete UTC week's report from Actions metadata only."""
+"""Report a completed UTC week from Actions metadata only."""
 
 import json
+import os
 import subprocess
 from datetime import UTC, date, datetime, timedelta
 
 from ops.ci.report_actions_runs import Attempts, summarize_weeks
-from ops.ci.summarize_actions_run import EVENTS, MetricsError, summarize_jobs
+from ops.ci.summarize_actions_run import DECIDED, EVENTS, MetricsError, summarize_jobs
 
 
 def _api(path: str) -> list[dict]:
@@ -22,10 +23,18 @@ def _api(path: str) -> list[dict]:
     )
 
 
-def weekly_report(today: date) -> str:
+def weekly_report(today: date, week_start: str = "") -> str:
     """Keep PR artifacts out of this trusted job, even on forks."""
     monday = today - timedelta(days=today.weekday())
-    start, end = monday - timedelta(days=7), monday - timedelta(days=1)
+    start = monday - timedelta(days=7)
+    if week_start:
+        try:
+            start = date.fromisoformat(week_start)
+        except ValueError as exc:
+            raise MetricsError("week_start must be a UTC Monday (YYYY-MM-DD)") from exc
+        if start.isoformat() != week_start or start.weekday() != 0 or start >= monday:
+            raise MetricsError("week_start must be the UTC Monday of a completed week (YYYY-MM-DD)")
+    end = start + timedelta(days=6)
     pages = _api(f"workflows/ci.yml/runs?created={start}..{end}&per_page=100")
     runs = {run["id"]: run for page in pages for run in page["workflow_runs"]}
     if not pages or any(len(runs) != page["total_count"] for page in pages):
@@ -55,7 +64,7 @@ def weekly_report(today: date) -> str:
             # attempts contribute latency observations, so skip other job listings.
             jobs = (
                 _api(f"{path}/jobs?per_page=100")
-                if number == 1 and meta["conclusion"] in ("success", "failure")
+                if number == 1 and meta["conclusion"] in DECIDED
                 else [{"total_count": 0, "jobs": []}]
             )
             attempts[number] = summarize_jobs(jobs, meta)
@@ -67,4 +76,4 @@ def weekly_report(today: date) -> str:
 
 
 if __name__ == "__main__":
-    print(weekly_report(datetime.now(UTC).date()))
+    print(weekly_report(datetime.now(UTC).date(), os.environ.get("WEEK_START", "")))

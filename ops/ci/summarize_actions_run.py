@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 VERSION = 2
 EVENTS = ("push", "pull_request")
+FAILURES = frozenset({"failure", "timed_out", "startup_failure"})
+DECIDED = FAILURES | {"success"}
 
 
 class MetricsError(ValueError):
@@ -32,6 +34,7 @@ class JobMetric:
     name: str
     status: str | None
     conclusion: str | None
+    carried_over: bool
     failed_steps: list[dict[str, Any]] | None
     runner_id: int | None
     runner_name: str | None
@@ -161,7 +164,7 @@ def _nearest_rank(values: Sequence[float], percentile: float) -> float:
 
 def timing_summary(jobs: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Pool observations, not percentiles. Skips and cancellations aren't full jobs."""
-    measured = [job for job in jobs if job["conclusion"] in ("success", "failure")]
+    measured = [job for job in jobs if job["conclusion"] in DECIDED and not job.get("carried_over")]
     queue = [job["queue_seconds"] for job in measured if job["queue_seconds"] is not None]
     duration = [job["duration_seconds"] for job in measured if job["duration_seconds"] is not None]
     return {
@@ -200,8 +203,8 @@ def summarize_jobs(payload: Any, run: dict[str, Any]) -> dict[str, Any]:
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
         raise MetricsError("expected a workflow_run repository")
 
-    # created_at stays fixed across reruns. Never charge a job for the days
-    # before someone clicked rerun, or for waiting on its dependencies.
+    # The run and attempt endpoints can return different created_at values.
+    # Rerun latency always starts at the attempt's own run_started_at.
     origin = _parse_timestamp(run.get("created_at"), "run_created_at")
     if attempt > 1:
         started_at = run.get("run_started_at")
@@ -232,9 +235,8 @@ def summarize_jobs(payload: Any, run: dict[str, Any]) -> dict[str, Any]:
             attempt > 1 and origin is not None and completed is not None and completed < origin
         )
         if carried:
-            anomalies.append(JobAnomaly(name, "carried over from an earlier attempt"))
-            started = completed = None
-        if attempt > 1 and origin and created and created < origin:
+            created = started = completed = None
+        elif attempt > 1 and origin and created and created < origin:
             anomalies.append(JobAnomaly(name, "created_at predates this attempt; queue unknown"))
             created = None
         conclusion = job.get("conclusion")
@@ -254,6 +256,7 @@ def summarize_jobs(payload: Any, run: dict[str, Any]) -> dict[str, Any]:
                 name=name,
                 status=job.get("status"),
                 conclusion=conclusion,
+                carried_over=carried,
                 failed_steps=_failed_steps(job.get("steps")),
                 runner_id=job.get("runner_id"),
                 runner_name=job.get("runner_name"),
@@ -343,6 +346,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     )
     for job in report["jobs"]:
         marker = " ⚠️" if job["name"] in flagged else ""
+        if job.get("carried_over"):
+            marker += " (carried over)"
         runner = _text(job["runner_name"])
         if job["runner_group_name"]:
             runner += f" ({_text(job['runner_group_name'])})"

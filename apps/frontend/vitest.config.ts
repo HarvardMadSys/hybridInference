@@ -2,7 +2,7 @@ import { configDefaults, defineConfig } from 'vitest/config';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createRequire } from 'node:module';
-import { caseReport } from './scripts/ci-case-reporter';
+import { ciReporterOptions } from './src/test-utils/ciCaseReporter';
 
 // The generated stub is written by the same resolver the Next config calls, so
 // tests exercise the *resolved* module rather than a second, hand-maintained
@@ -87,9 +87,7 @@ export default defineConfig({
         },
       },
     ],
-    ...(process.env.CI_VITEST_REPORT
-      ? { reporters: ['default', 'github-actions', caseReport(process.env.CI_VITEST_REPORT)] }
-      : {}),
+    ...ciReporterOptions(process.env),
   },
   resolve: {
     alias: {

@@ -19,6 +19,16 @@ def test_first_failure_cannot_pass_on_a_successful_diagnostic(tmp_path: Path):
     tests = tmp_path / "tests"
     tests.mkdir()
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    # Simulate a hook leaving the controller outside the root before replay.
+    (tmp_path / "conftest.py").write_text(
+        """import os, pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session):
+    if not hasattr(session.config, "workerinput"):
+        os.chdir(session.config.rootpath / "tests")
+"""
+    )
     (tests / "test_signal.py").write_text(
         """import pytest
 from pathlib import Path
@@ -77,7 +87,7 @@ def test_other():
     ],
 )
 def test_never_replay_ineligible_failures(tmp_path, monkeypatch, enabled, count, phase, code):
-    monkeypatch.setattr(cases, "_diagnose", lambda _: pytest.fail("unexpected diagnostic"))
+    monkeypatch.setattr(cases, "_diagnose", lambda *_: pytest.fail("unexpected diagnostic"))
     report = cases.CaseReport(tmp_path / "cases.json", enabled)
     for i in range(count):
         report.pytest_runtest_logreport(
@@ -85,7 +95,9 @@ def test_never_replay_ineligible_failures(tmp_path, monkeypatch, enabled, count,
                 nodeid=f"tests/test_sample.py::test_{i}", failed=True, when=phase, duration=0.1
             )
         )
-    report.pytest_sessionfinish(SimpleNamespace(testsfailed=count), code)
+    report.pytest_sessionfinish(
+        SimpleNamespace(testsfailed=count, config=SimpleNamespace(rootpath=tmp_path)), code
+    )
     assert "diagnostic" not in json.loads(report.path.read_text())
 
 

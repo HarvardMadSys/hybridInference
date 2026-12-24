@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ops.ci.summarize_actions_run import (
+    DECIDED,
     EVENTS,
+    FAILURES,
     VERSION,
     MetricsError,
     _nearest_rank,
@@ -62,10 +64,11 @@ def _read_runs(paths: Sequence[Path]) -> dict[str, Attempts]:
             run_id, attempt = report["run_id"], report["run_attempt"]
             attempts = runs[run_id]
             if attempts:
-                previous = next(iter(attempts.values()))
+                # GitHub can return the retry's own created_at for the same run ID.
+                previous = attempts[min(attempts)]
                 if any(
                     report[field] != previous[field]
-                    for field in ("repository", "event", "head_sha", "run_created_at")
+                    for field in ("repository", "event", "head_sha")
                 ):
                     raise MetricsError(f"{path}: inconsistent metadata for run {run_id}")
             if attempts.setdefault(attempt, report) != report:
@@ -94,7 +97,8 @@ def summarize_weeks(observed: dict[str, Attempts]) -> str:
     """Use first attempts for latency; a failed-jobs-only rerun isn't another full CI run."""
     groups: dict[tuple[str, str], list[Attempts]] = defaultdict(list)
     for attempts in observed.values():
-        run = next(iter(attempts.values()))
+        # A rerun can cross a UTC week. File system order is not attempt order.
+        run = attempts[min(attempts)]
         created = datetime.fromisoformat(run["run_created_at"])
         if created.tzinfo is None:
             raise MetricsError("run_created_at lacks a time zone")
@@ -110,9 +114,7 @@ def summarize_weeks(observed: dict[str, Attempts]) -> str:
         all_attempts = [run for attempts in runs for run in attempts.values()]
         cancelled = sum(run["conclusion"] == "cancelled" for run in all_attempts)
         first = [
-            run
-            for run in all_attempts
-            if run["run_attempt"] == 1 and run["conclusion"] in ("success", "failure")
+            run for run in all_attempts if run["run_attempt"] == 1 and run["conclusion"] in DECIDED
         ]
         stats = timing_summary([job for run in first for job in run["jobs"]])
         walls = [
@@ -127,11 +129,11 @@ def summarize_weeks(observed: dict[str, Attempts]) -> str:
         )
         failed = retried = passed = 0
         for attempts in runs:
-            if 1 not in attempts or attempts[1]["conclusion"] != "failure":
+            if 1 not in attempts or attempts[1]["conclusion"] not in FAILURES:
                 continue
             failed += 1
             later = {n: run["conclusion"] for n, run in attempts.items() if n > 1}
-            if not any(result in ("success", "failure") for result in later.values()):
+            if not any(result in DECIDED for result in later.values()):
                 continue
             retried += 1
             successes = [n for n, result in later.items() if result == "success"]
@@ -148,8 +150,9 @@ def summarize_weeks(observed: dict[str, Attempts]) -> str:
         [
             "",
             "CI time is creation to last job for successful first attempts. Queue and job "
-            "timings pool first-attempt jobs. Only successes and failures enter timings and rates.",
-            "Failed first / observed first attempts; retried / failed first; recovered / retried.",
+            "timings pool first-attempt jobs. Failures include failure, timed_out and startup_failure.",
+            "Failed first / decided first attempts; retried / failed first; recovered / retried. "
+            "Only success or failure outcomes count as decided.",
             "Flake candidates, not confirmed flaky (run and attempts): "
             + (", ".join(sorted(recovered)) or "none"),
         ]

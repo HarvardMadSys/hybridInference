@@ -6,6 +6,12 @@ on:
     types: [completed]
   schedule:
     - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      week_start:
+        description: 'UTC Monday (YYYY-MM-DD); leave blank for the previous complete week'
+        type: string
+        required: false
 
 permissions:
   actions: read
@@ -14,22 +20,27 @@ permissions:
 jobs:
   weekly:
     name: Weekly CI trends
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Report latency and recovered failures
         env:
           GH_TOKEN: ${{ github.token }}
+          WEEK_START: ${{ inputs.week_start }}
         run: python3 -m ops.ci.weekly_ci >> "${GITHUB_STEP_SUMMARY}"
 
   summarize:
     name: Summarize CI Timing
-    if: github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request'
+    if: >-
+      github.event_name == 'workflow_run' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out trusted metrics code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

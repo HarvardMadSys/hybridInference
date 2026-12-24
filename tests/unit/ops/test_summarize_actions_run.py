@@ -398,10 +398,11 @@ def test_rerun_does_not_invent_queue_or_step_data() -> None:
     assert report["jobs"][0]["failed_steps"] == []
 
 
-def test_rerun_does_not_charge_previously_successful_jobs_again():
+@pytest.mark.parametrize("copied_created", ["2026-12-23T06:40:44Z", "2026-12-23T06:31:29Z"])
+def test_rerun_does_not_charge_previously_successful_jobs_again(copied_created):
     copied = _job(
         "Security Scan",
-        created="2026-12-23T06:40:44Z",
+        created=copied_created,
         started="2026-12-23T06:31:31Z",
         completed="2026-12-23T06:31:50Z",
     )
@@ -417,6 +418,13 @@ def test_rerun_does_not_charge_previously_successful_jobs_again():
     assert report["wall_seconds"] == 131
     assert report["summary"]["measured_job_count"] == 1
     assert report["summary"]["queue_p50_seconds"] == 1
+    carried, fresh = report["jobs"]
+    assert carried["carried_over"] and not fresh["carried_over"]
+    assert carried["duration_seconds"] is None and carried["queue_seconds"] is None
+    assert not report["anomalies"]
+    markdown = render_markdown(report)
+    assert "Security Scan (carried over)" in markdown
+    assert "[!WARNING]" not in markdown and "⚠️" not in markdown
 
 
 def _run_cli(
@@ -476,15 +484,27 @@ def test_workflow_reads_only_metadata_for_prs_and_uses_the_triggering_attempt() 
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci-observability.yml").read_text())
     triggers = workflow.get("on") or workflow[True]
     assert triggers["workflow_run"] == {"workflows": ["CI"], "types": ["completed"]}
-    assert set(triggers) == {"workflow_run", "schedule"}
+    assert set(triggers) == {"workflow_run", "schedule", "workflow_dispatch"}
+    assert triggers["workflow_dispatch"]["inputs"]["week_start"]["required"] is False
     assert workflow["permissions"] == {"actions": "read", "contents": "read"}
     job = workflow["jobs"]["summarize"]
-    assert workflow["jobs"]["weekly"]["if"] == "github.event_name == 'schedule'"
+    weekly = workflow["jobs"]["weekly"]
+    assert (
+        weekly["if"]
+        == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+    )
+    assert weekly["steps"][0]["with"] == {
+        "ref": "${{ github.event.repository.default_branch }}",
+        "persist-credentials": False,
+    }
+    assert weekly["steps"][1]["env"]["WEEK_START"] == "${{ inputs.week_start }}"
+    assert "${{" not in weekly["steps"][1]["run"]
     assert "permissions" not in job
+    assert job["timeout-minutes"] == 10
     assert job["runs-on"] == "ubuntu-latest"
     assert (
-        job["if"]
-        == "github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request'"
+        job["if"] == "github.event_name == 'workflow_run' && "
+        "(github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'pull_request')"
     )
     steps = job["steps"]
     (checkout,) = [s["with"] for s in steps if "actions/checkout@" in s.get("uses", "")]

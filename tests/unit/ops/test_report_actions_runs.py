@@ -103,6 +103,39 @@ def test_conflicts_do_not_silently_change_the_outcome(tmp_path: Path) -> None:
         render_trends([tmp_path])
 
 
+def test_reruns_with_distinct_creation_times_use_first_attempts_utc_week(tmp_path: Path):
+    first = _write(tmp_path, 1, 1, "failure", created="2026-12-27T23:59:00Z")
+    retry = _write(tmp_path, 1, 2, "success", created="2026-12-28T00:01:00Z")
+    report = render_trends([retry, first])
+    assert report == render_trends([first, retry])
+    assert "2026-W52" in report and "2026-W53" not in report
+    assert "1 (1 → 2)" in report
+    assert "2026-W53" in render_trends([retry])  # first attempt missing
+
+
+@pytest.mark.parametrize("field", ["repository", "head_sha"])
+def test_changed_creation_time_does_not_allow_mixing_runs(tmp_path: Path, field: str):
+    first = _write(tmp_path, 1, 1, "failure")
+    retry = _write(tmp_path, 1, 2, "success", created="2026-01-05T00:00:00Z")
+    retry.write_text(json.dumps({**json.loads(retry.read_text()), field: "different"}))
+    with pytest.raises(MetricsError, match="inconsistent metadata"):
+        render_trends([retry, first])
+
+
+def test_timeout_and_startup_failures_count_but_cancellations_do_not(tmp_path: Path):
+    _write(tmp_path, 1, 1, "timed_out", _job(2, 37, "timed_out"))
+    _write(tmp_path, 1, 2, "success")
+    _write(tmp_path, 2, 1, "startup_failure")
+    _write(tmp_path, 2, 2, "timed_out")
+    _write(tmp_path, 3, 1, "cancelled")
+    _write(tmp_path, 4, 1, "action_required")
+    _write(tmp_path, 5, 1, "success")
+    report = render_trends([tmp_path])
+    assert "7 (1)" in report and "37.0s / 37.0s (1)" in report
+    assert "2/3 | 2/2 | 1/2 |" in report
+    assert "1 (1 → 2)" in report
+
+
 def test_rejects_mismatched_attempts_and_unsupported_or_empty_input(tmp_path: Path) -> None:
     assert main([str(tmp_path)]) == 2
     first = _write(tmp_path, 1, 1, "failure")
@@ -163,3 +196,24 @@ def test_weekly_job_refuses_truncated_results(monkeypatch):
     monkeypatch.setattr(weekly_ci, "_api", lambda _: [{"total_count": 10, "workflow_runs": []}])
     with pytest.raises(MetricsError, match="incomplete week"):
         weekly_ci.weekly_report(date(2026, 12, 21))
+
+
+def test_manual_backfill_queries_exactly_one_complete_iso_week(monkeypatch):
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        return [{"total_count": 0, "workflow_runs": []}]
+
+    monkeypatch.setattr(weekly_ci, "_api", api)
+    weekly_ci.weekly_report(date(2027, 1, 12), "2026-12-28")
+    assert calls == ["workflows/ci.yml/runs?created=2026-12-28..2027-01-03&per_page=100"]
+
+
+@pytest.mark.parametrize(
+    "start", ["20261214", "not-a-date", "2026-12-15", "2026-12-21", "2027-01-04"]
+)
+def test_bad_or_incomplete_week_fails_before_api_access(monkeypatch, start):
+    monkeypatch.setattr(weekly_ci, "_api", lambda _: pytest.fail("unexpected API call"))
+    with pytest.raises(MetricsError, match="week_start"):
+        weekly_ci.weekly_report(date(2026, 12, 24), start)
