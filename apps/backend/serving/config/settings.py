@@ -620,6 +620,8 @@ class Settings(BaseSettings):
         case_sensitive = False
         # Allow extra fields for forward compatibility
         extra = "ignore"
+        # An error between settings would quote part of all their values, secrets included.
+        hide_input_in_errors = True
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod
