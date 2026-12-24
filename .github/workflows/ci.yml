@@ -185,7 +185,7 @@ jobs:
         # after its download. The uv cache above is what keeps the sync fast.
         run: |
           set -euo pipefail
-          uv venv
+          uv venv --python "${PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
             if uv sync --group dev; then
@@ -256,13 +256,11 @@ jobs:
             # A hosted runner is a single-job VM: one worker per CPU is right.
             npm run test
           else
-            # Self-hosted runners share a host four ways (see "Select pytest
-            # worker budget"). Vitest's default of one worker per visible CPU
-            # oversubscribed it, and tests that take a second alone passed the
-            # 5s test timeout on dev pushes: four Frontend Quality failures in
-            # sixteen dev runs, never on PRs, which then ran hosted. Same budget as
-            # pytest's.
-            npm run test -- --maxWorkers=2
+            # Use pytest's per-runner allocation. Vitest's per-visible-CPU
+            # default caused timeouts when several jobs shared a host.
+            workers="$(python3 "${GITHUB_WORKSPACE}/ops/ci/runner_budget.py")"
+            echo "Vitest worker budget: workers=${workers}"
+            npm run test -- --maxWorkers="${workers}"
           fi
 
       # Keep the audit fail-closed, but run it last so an upstream advisory
@@ -585,7 +583,8 @@ jobs:
       - name: Install dependencies
         run: |
           set -euo pipefail
-          uv venv
+          # Installing 3.12 doesn't make it uv's default on a shared runner.
+          uv venv --python "${PYTHON_VERSION}"
           # Bounded retry for residual install-time cache ENOENT.
           for attempt in 1 2 3; do
             if uv sync --group dev; then
@@ -610,9 +609,9 @@ jobs:
             # budget for, so use every core it has.
             pytest_workers="$(nproc)"
           else
-            # Four runner services share each physical host's 8 CPUs. Keep
-            # their combined pytest budget within that.
-            pytest_workers=2
+            # Default to two (four services on eight CPUs). Visible CPUs
+            # below are diagnostic, not this runner's entitlement.
+            pytest_workers="$(python3 "${GITHUB_WORKSPACE}/ops/ci/runner_budget.py")"
           fi
 
           runner_hostname="$(hostname)"
