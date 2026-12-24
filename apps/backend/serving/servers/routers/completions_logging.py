@@ -56,7 +56,7 @@ _LOG_QUEUE_MAXSIZE = 1024
 # unbounded task factory. Four workers remove the single-writer throughput
 # ceiling while leaving the bounded queue as the source of admission control.
 _LOG_WORKERS = 4
-# Batch bounds when the backing store supports atomic multi-row writes
+# Batch bounds when the backing store supports multi-row writes
 # (``PostgresLogStore.batch_log_requests``). One collector coalesces queued
 # rows for up to ``_LOG_BATCH_WINDOW_S`` (skipped immediately when a full
 # batch arrives or ``stop()`` starts) before handing the batch to PostgreSQL.
