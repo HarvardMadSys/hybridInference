@@ -1848,8 +1848,8 @@ msgid "`x-opencode-session`, which Go requires. It stays the same for a whole co
 msgstr "`x-opencode-session`，Go 要求提供它。它在整个对话中保持不变：由调用方和客户端声明的会话算出的摘要；客户端没有声明会话时，改用对话的开头。客户端自己的会话 id 不会被发送。"
 
 #: ../operator/adding-models.md
-msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves. A `User-Agent` in the route's `extra_headers` replaces it."
-msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。路由的 `extra_headers` 中的 `User-Agent` 会替换它。"
+msgid "`User-Agent: hybridinference/1.0`, because Go asks clients to name themselves."
+msgstr "`User-Agent: hybridinference/1.0`，因为 Go 要求客户端表明自己的名称。"
 
 #: ../operator/adding-models.md
 msgid "Go limits usage per 5 hours, week and month. At a limit it refuses requests: they fall back to the model's other routes, and the circuit alert treats it as a spent plan. If **Use balance** is on in your OpenCode account, Go charges your balance instead, and the gateway can't see that."
