@@ -16,7 +16,10 @@ lists at read time.
 A read takes the stored days and counts the rest live from ``api_logs`` -- the
 days from :data:`user_usage_rollup.SETTLED_DAY_SQL` on, and any earlier day of
 the range not stored (not filled yet, invalidated, or counted under another
-:data:`DEFINITION`) -- in one statement, so one snapshot.
+:data:`DEFINITION`) -- in one statement, so one snapshot. A stored day that
+began before the oldest row left in ``api_logs`` is read under any definition,
+as in :mod:`serving.storage.user_usage_rollup`: a deployment may delete old
+rows, and nothing can count that day again in full.
 
 Only the last :data:`RETENTION_DAYS` days are kept: the series looks back 90.
 
@@ -77,6 +80,13 @@ _AGGREGATES = (
 DEFINITION = hashlib.sha256(_AGGREGATES.encode()).hexdigest()[:16]
 _CURRENT = f"'{DEFINITION}'"
 
+# Whether a stored day (alias a) is read rather than counted again: it was counted
+# under the current definition, or began before the oldest row left in api_logs.
+_COVERED = (
+    f"(a.definition = {_CURRENT} OR (a.day::timestamp AT TIME ZONE 'UTC') < "
+    "COALESCE((SELECT MIN(timestamp) FROM api_logs), 'infinity'::timestamptz))"
+)
+
 
 def _day_start(day_sql: str) -> str:
     return f"(({day_sql})::timestamp AT TIME ZONE 'UTC')"
@@ -95,7 +105,7 @@ stored AS (
     SELECT a.day, a.requests, a.tokens, a.user_ids
     FROM daily_activity a
     JOIN wanted w ON w.day = a.day
-    WHERE a.definition = {_CURRENT} AND a.day < {SETTLED_DAY_SQL}
+    WHERE {_COVERED} AND a.day < {SETTLED_DAY_SQL}
 ),
 runs AS (
     -- The wanted days not stored, as runs of consecutive days: one range scan
@@ -146,7 +156,7 @@ _DAY_DUE_SQL = f"""
 SELECT $1::date < {SETTLED_DAY_SQL}
    AND $1::date >= {_FIRST_KEPT_DAY_SQL}
    AND NOT EXISTS (
-       SELECT 1 FROM daily_activity WHERE day = $1::date AND definition = {_CURRENT}
+       SELECT 1 FROM daily_activity a WHERE a.day = $1::date AND {_COVERED}
    )
 """
 
@@ -157,7 +167,7 @@ FROM generate_series(
     {_FIRST_KEPT_DAY_SQL}::timestamp, ({SETTLED_DAY_SQL} - 1)::timestamp, interval '1 day'
 ) AS d
 WHERE NOT EXISTS (
-    SELECT 1 FROM daily_activity a WHERE a.day = d::date AND a.definition = {_CURRENT}
+    SELECT 1 FROM daily_activity a WHERE a.day = d::date AND {_COVERED}
 )
 ORDER BY 1 DESC
 """

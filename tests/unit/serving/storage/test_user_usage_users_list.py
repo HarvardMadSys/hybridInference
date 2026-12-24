@@ -27,7 +27,8 @@ _ALL = "IN (SELECT id FROM filtered_users)"
 
 @pytest.mark.parametrize("windows", [{"month"}, {"today", "month"}])
 def test_without_alltime_nothing_before_the_earliest_window_is_read(windows):
-    sql = user_usage_rollup.cost_windows_sql(_IDS, windows)
+    # Apart from the lookups of the oldest row left, which say which stored days are kept.
+    sql = user_usage_rollup.cost_windows_sql(_IDS, windows).replace(user_usage_rollup._KEPT, "")
 
     # No unbounded part: no rows without a timestamp, no history from the first
     # logged day, and the stored days start at a window's first day.
@@ -42,6 +43,7 @@ def test_without_alltime_nothing_before_the_earliest_window_is_read(windows):
 
 def test_alltime_reads_the_whole_history_once():
     sql = user_usage_rollup.cost_windows_sql(_IDS, {"alltime", "today"})
+    sql = sql.replace(user_usage_rollup._KEPT, "")
 
     assert sql.count("timestamp IS NULL") == 1
     # The days not stored are counted from the first logged day on.
