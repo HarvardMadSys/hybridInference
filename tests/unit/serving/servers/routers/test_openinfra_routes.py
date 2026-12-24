@@ -733,6 +733,15 @@ async def test_ingest_stores_a_snapshot(monkeypatch, headers):
         ({"node": {"hostname": "x"}}, "node.id is required"),
         ({"node": {"id": "a"}, "gpus": [{"index": 1.5}]}, "gpu.index must be"),
         ({"sglang": {"server": {"id": "e"}}}, "sglang requires metrics or prometheus text"),
+        (
+            {
+                "sglang": {
+                    "server": {"id": "e"},
+                    "prometheus": "\n".join(f'vllm:x{{model_name="m{i}"}} 1' for i in range(17)),
+                }
+            },
+            "sglang.prometheus names more than 16 models",
+        ),
     ],
 )
 async def test_ingest_refuses_a_body_of_the_wrong_shape(monkeypatch, body, message):

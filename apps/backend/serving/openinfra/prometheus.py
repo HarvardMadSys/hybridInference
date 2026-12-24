@@ -1,9 +1,10 @@
 """Engine metrics from the Prometheus text an SGLang or vLLM server exposes at ``/metrics``.
 
 A snapshot may carry an engine's raw ``prometheus`` text instead of (or as well
-as) parsed ``metrics``. One server can expose several models; each model found
-in a ``model_name`` label yields its own metrics, and the ingest gives it its
-own engine row. Gauges take the largest value across matching series;
+as) parsed ``metrics``. One server can expose several models, up to
+:data:`~serving.openinfra.wire.MAX_ENGINES`; each model found in a
+``model_name`` label yields its own metrics, and the ingest gives it its own
+engine row. Gauges take the largest value across matching series;
 histogram averages divide ``_sum`` by ``_count`` after averaging the replicas
 of a tensor-, pipeline-, expert- or data-parallel rank, so a model sharded
 over four ranks is not counted four times.
@@ -16,6 +17,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from serving.openinfra.wire import MAX_ENGINES, IngestError
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -23,7 +26,9 @@ _LINE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?P<labels>[^}]*)\})?\s+"
     r"(?P<value>[-+]?(?:Inf|NaN|\d+(?:\.\d+)?(?:[eE][-+]?\d+)?))"
 )
-_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+#: A match starts only where a name starts: tried at each character of a long
+#: name, it took time that grew with the square of the name's length.
+_LABEL = re.compile(r'(?<![a-zA-Z0-9_])([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 #: Labels that tell a series' parallel replicas apart.
 _RANK_LABELS = frozenset({"tp_rank", "pp_rank", "moe_ep_rank", "dp_rank"})
 
@@ -32,18 +37,21 @@ _RANK_LABELS = frozenset({"tp_rank", "pp_rank", "moe_ep_rank", "dp_rank"})
 class Sample:
     """One series value."""
 
-    name: str
     labels: dict[str, str]
     value: float
+
+
+#: Samples by the name of their series, so that a figure looks at its own only.
+Samples = dict[str, list[Sample]]
 
 
 def _unescape(value: str) -> str:
     return value.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
 
 
-def parse(text: str) -> list[Sample]:
+def parse(text: str) -> Samples:
     """Every finite sample in *text*; comments, blank lines and ``Inf``/``NaN`` are skipped."""
-    samples: list[Sample] = []
+    samples: Samples = {}
     for raw_line in text.split("\n"):
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -58,23 +66,25 @@ def parse(text: str) -> list[Sample]:
         if not math.isfinite(value):
             continue
         labels = {key: _unescape(raw) for key, raw in _LABEL.findall(match["labels"] or "")}
-        samples.append(Sample(match["name"], labels, value))
+        samples.setdefault(match["name"], []).append(Sample(labels, value))
     return samples
 
 
-def _matches(sample: Sample, name: str, model: str | None) -> bool:
-    if sample.name != name:
-        return False
-    other = sample.labels.get("model_name")
-    return not model or not other or other == model
+def _series(samples: Samples, name: str, model: str | None) -> list[Sample]:
+    """The samples of series *name* that are *model*'s or name no model."""
+    return [
+        s
+        for s in samples.get(name, ())
+        if not model or s.labels.get("model_name") in (None, "", model)
+    ]
 
 
-def _gauge(samples: list[Sample], name: str, model: str | None) -> float | None:
-    found = [s.value for s in samples if _matches(s, name, model)]
+def _gauge(samples: Samples, name: str, model: str | None) -> float | None:
+    found = [s.value for s in _series(samples, name, model)]
     return max(found) if found else None
 
 
-def _gauge_any(samples: list[Sample], names: tuple[str, ...], model: str | None) -> float | None:
+def _gauge_any(samples: Samples, names: tuple[str, ...], model: str | None) -> float | None:
     for name in names:
         value = _gauge(samples, name, model)
         if value is not None:
@@ -82,27 +92,23 @@ def _gauge_any(samples: list[Sample], names: tuple[str, ...], model: str | None)
     return None
 
 
-def _counter_sum_any(
-    samples: list[Sample], names: tuple[str, ...], model: str | None
-) -> float | None:
+def _counter_sum_any(samples: Samples, names: tuple[str, ...], model: str | None) -> float | None:
     for name in names:
-        found = [s.value for s in samples if _matches(s, name, model)]
+        found = [s.value for s in _series(samples, name, model)]
         if found:
             return sum(found)
     return None
 
 
 def _grouped_sum(
-    samples: list[Sample],
+    samples: Samples,
     name: str,
     model: str | None,
     keep: Callable[[Sample], bool] | None = None,
 ) -> float | None:
     """Sum over label sets, each the mean of its rank replicas; None when no series matched."""
     groups: dict[str, list[float]] = {}
-    for sample in samples:
-        if not _matches(sample, name, model):
-            continue
+    for sample in _series(samples, name, model):
         if keep is not None and not keep(sample):
             continue
         key = ",".join(
@@ -117,7 +123,7 @@ def _grouped_sum(
 
 
 def _histogram_avg(
-    samples: list[Sample],
+    samples: Samples,
     base: str,
     model: str | None,
     keep: Callable[[Sample], bool] | None = None,
@@ -129,10 +135,17 @@ def _histogram_avg(
     return total / count
 
 
-def _models(samples: list[Sample]) -> list[str | None]:
+def _models(samples: Samples) -> list[str | None]:
     models: list[str | None] = list(
-        dict.fromkeys(s.labels["model_name"] for s in samples if "model_name" in s.labels)
+        dict.fromkeys(
+            s.labels["model_name"]
+            for series in samples.values()
+            for s in series
+            if "model_name" in s.labels
+        )
     )
+    if len(models) > MAX_ENGINES:
+        raise IngestError(f"sglang.prometheus names more than {MAX_ENGINES} models")
     return models or [None]
 
 
@@ -141,7 +154,11 @@ def _stage(name: str) -> Callable[[Sample], bool]:
 
 
 def sglang_metrics(text: str) -> list[dict[str, Any]]:
-    """One metrics mapping per model in SGLang's ``/metrics`` text."""
+    """One metrics mapping per model in SGLang's ``/metrics`` text.
+
+    Raises:
+        IngestError: It names more models than a body may carry engines.
+    """
     samples = parse(text)
     out: list[dict[str, Any]] = []
     for model in _models(samples):
@@ -196,9 +213,12 @@ def vllm_metrics(text: str) -> list[dict[str, Any]]:
 
     No ``prefill_tps``: V0's ``vllm:avg_prompt_throughput_toks_per_s`` counted
     cached prompt tokens too, and ``prefill_tps`` holds the uncached rate.
+
+    Raises:
+        IngestError: It names more models than a body may carry engines.
     """
     samples = parse(text)
-    if not any(s.name.startswith("vllm:") for s in samples):
+    if not any(name.startswith("vllm:") for name in samples):
         return []
     out: list[dict[str, Any]] = []
     for model in _models(samples):

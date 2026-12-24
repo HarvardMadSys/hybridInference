@@ -583,10 +583,12 @@ msgstr "`ts`（可选）是 reporter 按自己的时钟记录的快照时间，�
 msgid ""
 "`sglang` lists every engine, vLLM included (`engine` says which), with "
 "parsed `metrics`, raw `prometheus` text, or both. Prometheus text "
-"exposing several models becomes one engine per model, `<id>:<model>`."
+"exposing several models becomes one engine per model, `<id>:<model>`. A "
+"text naming more than 16 models is refused with the whole body."
 msgstr ""
 "`sglang` 列出每个引擎，包括 vLLM（由 `engine` 区分），附带解析好的 `metrics`、原始的 `prometheus` "
 "文本，或两者都有。暴露多个模型的 Prometheus 文本会让每个模型成为一个引擎，即 `<id>:<model>`。"
+"如果一段文本包含超过 16 个模型，整个请求体都会被拒绝。"
 
 #: ../operator/openinfra.md:219
 msgid ""
