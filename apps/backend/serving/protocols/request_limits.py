@@ -88,6 +88,7 @@ __all__ = [
     "counted_values",
     "json_chars_over",
     "messages_limit_problem",
+    "number_chars",
     "responses_limit_problem",
     "text_values",
     "too_many_values",
@@ -335,7 +336,8 @@ def json_chars_over(value: Any, limit: int) -> bool:
     Counted as compact JSON is written, a string by its decoded characters: a
     string's characters and its quotes, a key's with its quotes and colon, two
     brackets for a list or an object, a separator after each value, and four
-    characters for a number, ``true``, ``false`` or ``null``. The walk keeps
+    characters for a number, ``true``, ``false`` or ``null``, or the digits of
+    an integer longer than 64 bits (:func:`number_chars`). The walk keeps
     its own stack, weighs a list by its length before it takes its items, and
     stops once the count passes *limit*: its cost is bounded by *limit*, never
     by the size or the depth of *value*.
@@ -361,11 +363,24 @@ def json_chars_over(value: Any, limit: int) -> bool:
             if 3 * len(node) > left:
                 return True
             stack.extend(node)
+        elif isinstance(node, int):
+            left -= number_chars(node.bit_length()) + 1
         else:
             left -= 5
         if left < 0:
             return True
     return False
+
+
+def number_chars(bits: int) -> int:
+    """The characters a number of *bits* bits is counted as.
+
+    Four up to 64 bits, which hold the ids, seeds and timestamps a request
+    carries. Above that its digits, or one more: worked out from the bits,
+    because writing out a long integer costs far more than counting it.
+    """
+    # log10(2) is just under 0.30103.
+    return 4 if bits <= 64 else bits * 30103 // 100_000 + 1
 
 
 def chat_limit_problem(body: Any) -> str | None:
