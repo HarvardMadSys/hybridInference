@@ -1521,6 +1521,15 @@ msgid ""
 "add another first."
 msgstr "如果会有路由因此没有 key，它返回 409；请先停用这个 key 或添加另一个 key。"
 
+#: ../operator/routing.md:696
+msgid ""
+"Restoring a [backup](configuration.md#backup-and-restore) from before the"
+" removal brings the key back. The preview names the key, and an "
+"administrator has to confirm the restore."
+msgstr ""
+"恢复一份在删除之前生成的[备份](configuration.md#backup-and-restore)会让该 key 重新生效。预览会列出这个"
+" key，并且必须由管理员确认恢复。"
+
 #: ../operator/routing.md:512
 msgid "Auto models"
 msgstr "Auto 模型"

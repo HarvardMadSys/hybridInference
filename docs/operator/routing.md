@@ -693,6 +693,9 @@ re-enabling until it's configured again.
   model left without routes is skipped, as with a setting never set.
 - It returns 409 if a route would be left with no key; disable the key or add
   another first.
+- Restoring a [backup](configuration.md#backup-and-restore) from before the
+  removal brings the key back. The preview names the key, and an administrator
+  has to confirm the restore.
 
 ## Auto models
 

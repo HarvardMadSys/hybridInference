@@ -179,8 +179,9 @@ _SECRET_SITE_SETTING_KEYS: frozenset[str] = frozenset({USAGE_INSIGHTS_API_KEY})
 # guards too), these keys and the keys under these prefixes: a runtime
 # model's required role, an alert type's mute, and the experiments and their
 # global settings, which run users' requests again in shadow. The plan also
-# lists a change to who may use a model or a provider key, and to where and how
-# a route sends requests and keys (:func:`_restore_plan`).
+# lists a change to who may use a model or a provider key, the return of a
+# removed environment key, and a change to where and how a route sends requests
+# and keys (:func:`_restore_plan`).
 _SECURITY_SITE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         SNOOZE_SETTING_KEY,
@@ -1294,6 +1295,21 @@ async def _restore_labels(
         after = target_env_roles.get(env_key, ("", "free"))
         if before[1] != after[1]:
             changes.add(f"provider_env_key_min_roles:{env_key[0]}/{after[0] or before[0]}")
+
+    # Admin turns a removed environment key on only once it is set again. A backup
+    # that would serve it, or list it as merely disabled, undoes the removal.
+    disabled_env_keys = await _call_store(
+        op_store, "list_all_disabled_provider_env_keys", default=[]
+    )
+    returning = await _removed_env_keys(op_store, disabled_env_keys) - {
+        (item.provider.strip(), item.key_hash.strip())
+        for item in payload.disabled_provider_env_keys
+        if item.removed is not False
+    }
+    for provider, key_hash, prefix in disabled_env_keys:
+        set_again = key_hash in dynamic_keys.configured_env_key_hashes(provider)
+        if (provider, key_hash) in returning and not set_again:
+            changes.add(f"disabled_provider_env_keys:{provider}/{prefix}")
 
     current_defs = {
         defn.provider: defn
